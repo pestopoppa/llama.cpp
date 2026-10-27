@@ -21,6 +21,7 @@
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -195,6 +196,7 @@ static void test_attention(const common_params & params, llama_model * model, in
     for (llama_pos d : { 1, 17, 300, 4096 }) {
         double e = -1.0;
         CHECK(llama_chunk_kv_rope_selfcheck(ctx, d, &e));
+        CHECK(!llama_chunk_kv_rope_selfcheck(ctx, std::numeric_limits<llama_pos>::max(), &e));
         printf("rope round-trip delta=%5d  NMSE=%.3e\n", (int) d, e);
         CHECK(e >= 0.0 && e <= 1e-6);
     }
@@ -402,6 +404,20 @@ static void test_attention(const common_params & params, llama_model * model, in
         // truncated blob
         CHECK(llama_chunk_kv_inject(ctx, blob.data(), blob.size() / 2, 6, 5) == 0);
         CHECK(llama_memory_seq_pos_max(llama_get_memory(ctx), 6) < 0);
+        // Reject invalid IDs, overflow and serialized cells outside their header range.
+        CHECK(llama_chunk_kv_export(ctx, nullptr, 0, -1, 0, 1) == 0);
+        CHECK(llama_chunk_kv_inject(ctx, blob.data(), blob.size(), -1, 0) == 0);
+        CHECK(llama_chunk_kv_read_f32(ctx, -1, 0, 1, nullptr, nullptr, nullptr) == 0);
+        CHECK(llama_chunk_kv_inject(ctx, blob.data(), blob.size(), 6, std::numeric_limits<llama_pos>::max()) == 0);
+        std::vector<uint8_t> bad_pos = blob;
+        const size_t first_pos_offset = sizeof(uint32_t) + 2*sizeof(llama_pos) + sizeof(uint32_t);
+        CHECK(bad_pos.size() >= first_pos_offset + sizeof(llama_pos));
+        if (bad_pos.size() >= first_pos_offset + sizeof(llama_pos)) {
+            const llama_pos outside = n_chunk;
+            memcpy(bad_pos.data() + first_pos_offset, &outside, sizeof(outside));
+            CHECK(llama_chunk_kv_inject(ctx, bad_pos.data(), bad_pos.size(), 6, 5) == 0);
+            CHECK(llama_memory_seq_pos_max(llama_get_memory(ctx), 6) < 0);
+        }
         // a hole in the source range refuses the export
         llama_memory_seq_rm(llama_get_memory(ctx), 0, 12, 13);
         CHECK(llama_chunk_kv_export(ctx, nullptr, 0, 0, 8, 24) == 0);

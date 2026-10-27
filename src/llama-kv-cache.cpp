@@ -3979,7 +3979,9 @@ bool llama_kv_cache::chunk_export(llama_io_write_i & io, llama_seq_id seq_id, ll
         return false;
     }
 
-    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return false;
+    }
 
     const uint32_t strm  = seq_to_stream[seq_id];
     const auto &   cells = v_cells[strm];
@@ -3988,9 +3990,11 @@ bool llama_kv_cache::chunk_export(llama_io_write_i & io, llama_seq_id seq_id, ll
         p0 = 0;
     }
     if (p1 < 0) {
-        p1 = cells.seq_pos_max(seq_id) + 1;
+        const llama_pos max_pos = cells.seq_pos_max(seq_id);
+        if (max_pos == std::numeric_limits<llama_pos>::max()) return false;
+        p1 = max_pos + 1;
     }
-    if (p1 <= p0) {
+    if (p1 <= p0 || (uint64_t) (p1 - p0) > cells.size()) {
         return false;
     }
 
@@ -4049,7 +4053,9 @@ bool llama_kv_cache::chunk_inject(llama_io_read_i & io, llama_seq_id seq_id, lla
         return false;
     }
 
-    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return false;
+    }
 
     llama_pos p0, p1;
     uint32_t  cell_count;
@@ -4057,18 +4063,19 @@ bool llama_kv_cache::chunk_inject(llama_io_read_i & io, llama_seq_id seq_id, lla
     io.read(&p1, sizeof(p1));
     io.read(&cell_count, sizeof(cell_count));
 
-    if (p1 <= p0 || cell_count != (uint32_t) (p1 - p0)) {
+    if (p0 < 0 || p1 <= p0 || (int64_t) p1 - p0 != cell_count) {
         LLAMA_LOG_ERROR("%s: malformed chunk header ([%d, %d), %u cells)\n", __func__, (int) p0, (int) p1, cell_count);
         return false;
     }
 
-    const llama_pos q0 = p0 + delta;
-    const llama_pos q1 = p1 + delta;
-
-    if (q0 < 0) {
-        LLAMA_LOG_ERROR("%s: chunk would start at negative position %d\n", __func__, (int) q0);
+    const int64_t q0_wide = (int64_t) p0 + delta;
+    const int64_t q1_wide = (int64_t) p1 + delta;
+    if (q0_wide < 0 || q1_wide > std::numeric_limits<llama_pos>::max()) {
+        LLAMA_LOG_ERROR("%s: shifted chunk range is out of bounds\n", __func__);
         return false;
     }
+    const llama_pos q0 = (llama_pos) q0_wide;
+    const llama_pos q1 = (llama_pos) q1_wide;
 
     const uint32_t strm = seq_to_stream[seq_id];
 
@@ -4094,6 +4101,7 @@ bool llama_kv_cache::chunk_inject(llama_io_read_i & io, llama_seq_id seq_id, lla
 
     ubatch.seq_id_unq[0] = seq_id;
 
+    std::vector<bool> seen(cell_count, false);
     for (uint32_t i = 0; i < cell_count; ++i) {
         llama_pos pos;
         uint32_t  n_seq_id;
@@ -4101,10 +4109,11 @@ bool llama_kv_cache::chunk_inject(llama_io_read_i & io, llama_seq_id seq_id, lla
         io.read(&pos,      sizeof(pos));
         io.read(&n_seq_id, sizeof(n_seq_id));
 
-        if (n_seq_id != 1) {
+        if (n_seq_id != 1 || pos < p0 || pos >= p1 || seen[(size_t) (pos - p0)]) {
             LLAMA_LOG_ERROR("%s: invalid seq_id-agnostic kv cell\n", __func__);
             return false;
         }
+        seen[(size_t) (pos - p0)] = true;
 
         if (has_cell_ext()) {
             llama_kv_cell_ext ext;
@@ -4124,7 +4133,7 @@ bool llama_kv_cache::chunk_inject(llama_io_read_i & io, llama_seq_id seq_id, lla
             io.read(&src_seq, sizeof(src_seq));
         }
 
-        ubatch.pos[i]      = pos + delta;
+        ubatch.pos[i]      = (llama_pos) ((int64_t) pos + delta);
         ubatch.n_seq_id[i] = n_seq_id;
         ubatch.seq_id[i]   = &seq_id;
     }
@@ -4135,6 +4144,12 @@ bool llama_kv_cache::chunk_inject(llama_io_read_i & io, llama_seq_id seq_id, lla
         return false;
     }
 
+    // A supported cache is non-SWA; never overwrite a live cell on a failed read.
+    for (const uint32_t idx : sinfo.idxs[0]) {
+        if (!cells.is_empty(idx)) return false;
+    }
+    const auto old_cells = cells.cp(sinfo.idxs[0]);
+    const auto old_head = v_heads[strm];
     apply_ubatch(sinfo, ubatch);
     if (kv_seq_rm_fast_enabled()) {
         recent_cells.clear();
@@ -4151,7 +4166,8 @@ bool llama_kv_cache::chunk_inject(llama_io_read_i & io, llama_seq_id seq_id, lla
     }
 
     if (!res) {
-        seq_rm(seq_id, q0, q1);
+        cells.set(sinfo.idxs[0], old_cells);
+        v_heads[strm] = old_head;
         LLAMA_LOG_ERROR("%s: failed to read chunk data\n", __func__);
         return false;
     }
@@ -4181,7 +4197,7 @@ bool llama_kv_cache::chunk_range_free(llama_seq_id seq_id, llama_pos p0, llama_p
 }
 
 size_t llama_kv_cache::chunk_read_f32(llama_seq_id seq_id, llama_pos p0, llama_pos p1, float * k_out, float * v_out, size_t * n_v_out) const {
-    if (!chunk_supported() || p1 <= p0) {
+    if (!chunk_supported() || seq_id < 0 || (size_t) seq_id >= seq_to_stream.size() || p0 < 0 || p1 <= p0) {
         return 0;
     }
 
@@ -4189,11 +4205,14 @@ size_t llama_kv_cache::chunk_read_f32(llama_seq_id seq_id, llama_pos p0, llama_p
     const auto &   cells = v_cells[strm];
 
     const size_t n_pos = (size_t) (p1 - p0);
+    if (n_pos > cells.size()) return 0;
 
     std::vector<int64_t> idx(n_pos, -1);
     for (uint32_t i = 0; i < cells.size(); ++i) {
         if (!cells.is_empty(i) && cells.seq_has(i, seq_id) && cells.pos_in(i, p0, p1)) {
-            idx[(size_t) (cells.pos_get(i) - p0)] = i;
+            const size_t pos_idx = (size_t) (cells.pos_get(i) - p0);
+            if (idx[pos_idx] >= 0) return 0;
+            idx[pos_idx] = i;
         }
     }
     for (size_t k = 0; k < n_pos; ++k) {
@@ -4276,7 +4295,7 @@ bool llama_kv_cache::chunk_rope_selfcheck(llama_context * lctx, llama_pos delta,
         LLAMA_LOG_WARN("%s: rope self-check skipped: %s\n", __func__, why.c_str());
         return false;
     }
-    if (delta <= 0) {
+    if (delta <= 0 || (int64_t) delta + 7*31 > std::numeric_limits<int32_t>::max()) {
         return false;
     }
 
@@ -4315,6 +4334,7 @@ bool llama_kv_cache::chunk_rope_selfcheck(llama_context * lctx, llama_pos delta,
         }
     }
 
+    if (cfgs.empty()) return false;
     auto * sched = lctx->get_sched();
 
     ggml_backend_sched_reset(sched);
@@ -4388,7 +4408,12 @@ bool llama_kv_cache::chunk_rope_selfcheck(llama_context * lctx, llama_pos delta,
             num += d*d;
             den += (double) in[c][i]*(double) in[c][i];
         }
-        worst = std::max(worst, den > 0.0 ? num/den : num);
+        const double error = den > 0.0 ? num/den : num;
+        if (!std::isfinite(error)) {
+            ggml_backend_sched_reset(sched);
+            return false;
+        }
+        worst = std::max(worst, error);
     }
 
     ggml_backend_sched_reset(sched);

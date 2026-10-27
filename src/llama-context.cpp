@@ -5924,6 +5924,10 @@ bool llama_fused_decode_env_enabled(void) {
 static constexpr uint32_t chunk_kv_magic = 0x31564b43; // "CKV1"
 
 static llama_kv_cache * chunk_kv_cache(const llama_context * ctx, std::string * why) {
+    if (ctx->get_cparams().dca_chunk_size > 0) {
+        if (why) *why = "dual chunk attention does not support K-shift";
+        return nullptr;
+    }
     auto * kv = dynamic_cast<llama_kv_cache *>(ctx->get_memory());
     if (!kv) {
         if (why) {
@@ -6026,6 +6030,10 @@ size_t llama_chunk_kv_read_f32(struct llama_context * ctx, llama_seq_id seq_id, 
     }
     ctx->synchronize();
     ctx->memory_update(false);
+    if (kv->get_has_shift()) {
+        LLAMA_LOG_ERROR("%s: pending K-shift could not be applied\n", __func__);
+        return 0;
+    }
 
     return kv->chunk_read_f32(seq_id, p0, p1, k_out, v_out, n_v_out);
 }
