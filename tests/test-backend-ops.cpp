@@ -15657,6 +15657,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // AK-MMID-SPLIT16 correctness (opt-in): A3B Q8_0 expert shapes at 9..16 rows plus the 7/8 boundary, and a
     // Q4_K control. Run OFF and with GGML_CUDA_MMVQ_MOE_SPLIT16=1 (9..16 then route MMVQ_MMID in 8-column chunks).
+    // MMID-HELPER-N10 correctness (opt-in): n_expert_used = 10 (Q38FN top-10 of 512) now takes the fast
+    // mm_ids_helper path (upstream f1793c1c4), padded to 16 lanes per token. Token counts straddle the
+    // lane-group stride (warp 64 / 16 = 4, warp 32 / 16 = 2) and reach prefill sizes so MMQ uses the helper.
+    if (test_backend_ops_extra_case_set("mmid_n10")) {
+        for (int n_mats : {16, 512}) {
+            for (int64_t n : {16, 33, 64, 129, 512, 2048}) {
+                test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0,   GGML_TYPE_F32, n_mats, 10, false, 256, n, 512));
+                test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_XS, GGML_TYPE_F32, n_mats, 10, false, 256, n, 512));
+            }
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, n_mats, 10, true, 256, 129, 512));
+        }
+    }
     if (test_backend_ops_extra_case_set("mmid_split16")) {
         for (int64_t n : {7, 8, 9, 10, 11, 12, 13, 14, 15, 16}) {
             test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, 8, false, 512, n, 2048));
