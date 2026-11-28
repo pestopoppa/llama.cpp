@@ -1876,13 +1876,6 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 return false;
             }
 
-            if (!copy_load) {
-                data.clear();
-                data.shrink_to_fit();
-            }
-#ifdef LLAMA_LB7_PROBES
-            lb7p_free_tgt_us = ggml_time_us() - lb7p_tb;
-#endif
         }
 
         {
@@ -1910,19 +1903,30 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                     return false;
                 }
 
-                if (!copy_load) {
-                    data.clear();
-                    data.shrink_to_fit();
-                }
-#ifdef LLAMA_LB7_PROBES
-                lb7p_free_dft_us = ggml_time_us() - lb7p_tb;
-#endif
             }
         }
 
         if (copy_load) {
             prompt = it_best->prompt.clone();
         } else {
+            // Retain both serialized states until target and draft have both restored.
+            // A failed draft restore must leave a retryable target entry in RAM.
+            auto release = [](std::vector<uint8_t> & data) {
+                data.clear();
+                data.shrink_to_fit();
+            };
+#ifdef LLAMA_LB7_PROBES
+            const int64_t lb7p_tgt_free_start = ggml_time_us();
+#endif
+            release(it_best->data.main);
+#ifdef LLAMA_LB7_PROBES
+            const int64_t lb7p_dft_free_start = ggml_time_us();
+            lb7p_free_tgt_us = lb7p_dft_free_start - lb7p_tgt_free_start;
+#endif
+            release(it_best->data.drft);
+#ifdef LLAMA_LB7_PROBES
+            lb7p_free_dft_us = ggml_time_us() - lb7p_dft_free_start;
+#endif
             prompt = std::move(it_best->prompt);
 
             states.erase(it_best);
