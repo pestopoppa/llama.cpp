@@ -3872,8 +3872,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                         logits_staged.data = staged.get();
                         static std::atomic<bool> stage_logged{false};
                         if (!stage_logged.exchange(true)) {
-                            GGML_LOG_INFO("%s: C16-TOPK-STAGE staged-logits topk-moe fusion active (rows=%lld)\n",
+                            GGML_LOG_WARN("%s: C16-TOPK-STAGE staged-logits topk-moe fusion active (rows=%lld)\n",
                                           __func__, (long long) ggml_nrows(logits));
+                            fprintf(stderr, "%s: C16-TOPK-STAGE staged-logits topk-moe fusion active (rows=%lld)\n",
+                                    __func__, (long long) ggml_nrows(logits));
                         }
                         ggml_cuda_op_topk_moe(*cuda_ctx, &logits_staged, weights, ids, clamp, scale, bias, args);
                         return ops.size() - 1;
