@@ -436,6 +436,14 @@ if (NOT LLAMA_SANITIZE_ADDRESS AND NOT GGML_SCHED_NO_REALLOC)
   llama_build_and_test(test-opt.cpp)
 endif()
 llama_build_and_test(test-backend-ops.cpp)
+if (GGML_HIP)
+    add_executable(test-i8pc-f16-direct test-i8pc-f16-direct.cpp)
+    target_link_libraries(test-i8pc-f16-direct PRIVATE ggml ggml-hip)
+    llama_test_cmd(${CMAKE_COMMAND} NAME test-i8pc-f16-direct LABEL gpu ARGS
+        -DTEST_EXECUTABLE=$<TARGET_FILE:test-i8pc-f16-direct>
+        -DTEST_OUTPUT_DIR=${CMAKE_CURRENT_BINARY_DIR}
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/test-i8pc-f16-direct.cmake)
+endif()
 llama_build_and_test(test-fused-decode-prev-logits.cpp) # FUSED-DECODE-ZERO-ROW-LOGITS guard
 llama_build_and_test(test-moe-fused-upgate.cpp) # CH-19 Q8_0 opt-in; external gate checks ACTIVE marker
 llama_build_and_test(test-mm-sibling-fuse.cpp) # AK-Q38FN-CPU-GDNPROJ-FUSE: fused sibling MUL_MAT bit-exact vs stock

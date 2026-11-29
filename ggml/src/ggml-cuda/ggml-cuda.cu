@@ -2361,11 +2361,112 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
 static bool ggml_cuda_compute_forward_impl(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst);
 
+#if defined(GGML_USE_HIP)
+static bool ggml_cuda_i8pc_f16_direct_in_buffer(const ggml_tensor * tensor, ggml_backend_buffer_type_t buft) {
+    if (!tensor->buffer || ggml_backend_buffer_get_type(tensor->buffer) != buft ||
+            !tensor->data || (uintptr_t) tensor->data % 16 != 0 ||
+            tensor->view_src || tensor->view_offs != 0 || !ggml_is_contiguous(tensor) ||
+            tensor->ne[2] != 1 || tensor->ne[3] != 1) {
+        return false;
+    }
+    const uintptr_t base = (uintptr_t) ggml_backend_buffer_get_base(tensor->buffer);
+    const uintptr_t data = (uintptr_t) tensor->data;
+    const size_t size = ggml_backend_buffer_get_size(tensor->buffer);
+    return data >= base && data - base <= size && ggml_nbytes(tensor) <= size - (data - base);
+}
+
+static bool ggml_cuda_i8pc_f16_direct_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    const uintptr_t lhs = (uintptr_t) a->data;
+    const uintptr_t rhs = (uintptr_t) b->data;
+    return lhs <= rhs ? rhs - lhs < ggml_nbytes(a) : lhs - rhs < ggml_nbytes(b);
+}
+
+static bool ggml_cuda_try_i8pc_f16_direct(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_HIP_I8PC_F16_DIRECT");
+        return env && strcmp(env, "1") == 0;
+    }();
+    if (!enabled || dst->op != GGML_OP_MUL_MAT || ctx.curr_stream_no != 0) {
+        return false;
+    }
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    if (!src0 || !src1 || src0->type != GGML_TYPE_Q8_0 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+            ggml_get_op_params_i32(dst, 0) != GGML_PREC_DEFAULT || ggml_get_op_params_i32(dst, 1) != 0 ||
+            getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE") || !ggml_cuda_h20_enabled() ||
+            std::any_of(dst->src + 2, dst->src + GGML_MAX_SRC, [](const ggml_tensor * src) { return src != nullptr; })) {
+        return false;
+    }
+
+    const int64_t k = src0->ne[0];
+    const int64_t m = src0->ne[1];
+    const int64_t n = src1->ne[1];
+    if ((k != 5120 && k != 6144 && k != 17408) || m <= 0 || m > INT_MAX || m % 64 != 0 ||
+            (n != 256 && n != 508 && n != 512) || src1->ne[0] != k || dst->ne[0] != m || dst->ne[1] != n) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (cc != GGML_CUDA_CC_CDNA2 || ggml_cuda_get_device() != ctx.device || !fast_fp16_hardware_available(cc)) {
+        return false;
+    }
+    const auto buft = ggml_backend_cuda_buffer_type(ctx.device);
+    if (!ggml_cuda_i8pc_f16_direct_in_buffer(src0, buft) ||
+            !ggml_cuda_i8pc_f16_direct_in_buffer(src1, buft) ||
+            !ggml_cuda_i8pc_f16_direct_in_buffer(dst, buft) ||
+            ggml_backend_buffer_get_usage(src0->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+            !ggml_cuda_q8pc_is_registered_base(src0) ||
+            ggml_cuda_i8pc_f16_direct_overlap(src0, src1) ||
+            ggml_cuda_i8pc_f16_direct_overlap(src0, dst) ||
+            ggml_cuda_i8pc_f16_direct_overlap(src1, dst)) {
+        return false;
+    }
+
+    // Check the natural Q8_0 selector. Floating paths and packed small-width readers cannot take these operands.
+    if (ggml_cuda_q8_mf_eligible(src0, src1, dst, cc) || ggml_cuda_q8_wvsk_eligible(src0, src1, dst, cc) ||
+            ggml_cuda_q8_skinny_eligible(src0, src1, dst, cc) || ggml_cuda_should_use_mmvq(src0->type, cc, n) ||
+            ggml_cuda_should_use_mmq(src0->type, cc, n, 0)) {
+        return false;
+    }
+    const cudaStream_t stream = ctx.stream();
+
+    // Conversion and BLAS use the same stream and capture-aware pool as legacy staging.
+    ggml_cuda_pool_alloc<half> weights(ctx.pool(), k*m);
+    if ((uintptr_t) weights.get() % 16 != 0) {
+        return false;
+    }
+    ggml_cuda_q8pc_convert_f16(src0->data, weights.get(), m, k, stream);
+    ggml_tensor staged = {};
+    staged.type = GGML_TYPE_F16;
+    staged.data = weights.get();
+    staged.ne[0] = k;
+    staged.ne[1] = m;
+    staged.ne[2] = staged.ne[3] = 1;
+    staged.nb[0] = sizeof(half);
+    staged.nb[1] = k*staged.nb[0];
+    staged.nb[2] = staged.nb[3] = m*staged.nb[1];
+    ggml_cuda_log_mul_mat_route("CUBLAS_I8PC_F16_DIRECT", src0, src1, dst, cc, n);
+    if (ggml_cuda_log_mmvq_route_enabled()) {
+        hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+        CUDA_CHECK(hipStreamIsCapturing(stream, &capture));
+        if (capture == hipStreamCaptureStatusActive) {
+            GGML_LOG_INFO("GGML_HIP_I8PC_F16_DIRECT_CAPTURE src0=%s dst=%s ne11=%" PRId64 "\n", src0->name, dst->name, n);
+        }
+    }
+    ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, &staged, src1, dst);
+    return true;
+}
+#endif
+
 // DTREE-0-Q8MF-REPACK-INPLACE: ops other than the V3 MUL_MAT read a transient natural copy of an in-place packed weight
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
     if (!ggml_cuda_q8ip_any()) {
         return ggml_cuda_compute_forward_impl(ctx, dst);
     }
+#if defined(GGML_USE_HIP)
+    if (ggml_cuda_try_i8pc_f16_direct(ctx, dst)) {
+        return true;
+    }
+#endif
     ggml_cuda_q8ip_subst s;
     ggml_cuda_q8ip_substitute(ctx, dst, s);
     const bool ok = ggml_cuda_compute_forward_impl(ctx, dst);

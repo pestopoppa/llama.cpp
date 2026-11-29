@@ -1244,7 +1244,14 @@ static bool q8pc_on() {
     return on;
 }
 
-static std::map<const void *, int> q8pc_set;   // data -> 1, guarded by q8ip_mu; subset of q8ip_packed
+struct q8pc_registration {
+    ggml_backend_buffer_t buffer;
+    int64_t k;
+    int64_t rows;
+};
+
+// Guarded by q8ip_mu; subset of q8ip_packed.
+static std::map<const void *, q8pc_registration> q8pc_set;
 
 static bool q8pc_shape_ok(const ggml_tensor * t) {
     static const bool any = q8mf_env_int("GGML_HIP_I8PC_ANYSHAPE", 0) != 0;
@@ -1265,6 +1272,20 @@ static bool q8pc_is_base(const ggml_tensor * b) {
 static bool ggml_cuda_q8pc_is_packed(const ggml_tensor * t) {
     return t != nullptr && q8pc_is_base(t);
 }
+
+#if defined(GGML_USE_HIP)
+bool ggml_cuda_q8pc_is_registered_base(const ggml_tensor * t) {
+    if (t->type != GGML_TYPE_Q8_0 || t->view_src || t->view_offs != 0 || !q8pc_shape_ok(t)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(q8ip_mu);
+    const auto packed = q8ip_packed.find(t->data);
+    const auto pc = q8pc_set.find(t->data);
+    return packed != q8ip_packed.end() && packed->second == ggml_nbytes(t) &&
+        pc != q8pc_set.end() && pc->second.buffer == t->buffer && pc->second.k == t->ne[0] &&
+        pc->second.rows == t->ne[1];
+}
+#endif
 
 static __host__ __device__ __forceinline__ int64_t q8pc_off(const int64_t r, const int64_t k, const int S) {
     return (((r / Q8MF_RT) * S + k / 256) * Q8MF_RT + r % Q8MF_RT) * 256 + k % 256;
@@ -1331,6 +1352,43 @@ static __global__ void q8pc_unpack(const char * __restrict__ src, const float * 
         }
     }
 }
+
+#if defined(GGML_USE_HIP)
+static __global__ void q8pc_to_f16_h20(
+        const char * __restrict__ packed, const float * __restrict__ row_scale,
+        half * __restrict__ natural_f16, int64_t k, int64_t elements, int stages) {
+    const int64_t first = 8 * ((int64_t) blockDim.x * blockIdx.x + threadIdx.x);
+    const int64_t step = 8 * (int64_t) gridDim.x * blockDim.x;
+    for (int64_t i = first; i < elements; i += step) {
+        const int64_t row = i / k;
+        const int64_t column = i - row * k;
+        const auto * q16 = reinterpret_cast<const uint16_t *>(packed + q8pc_off(row, column, stages));
+        const half d = __float2half(row_scale[row]);
+        alignas(16) half2 fragment[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint16_t q = q16[j];
+            const int8_t q0 = static_cast<int8_t>(q & 0xff);
+            const int8_t q1 = static_cast<int8_t>(q >> 8);
+            fragment[j] = __hmul2(make_half2(q0, q1), __half2half2(d));
+        }
+        __builtin_memcpy(natural_f16 + i, fragment, sizeof(fragment));
+    }
+}
+
+void ggml_cuda_q8pc_convert_f16(const void * packed, half * natural_f16,
+        int64_t rows, int64_t k, cudaStream_t stream) {
+    GGML_ASSERT(rows > 0 && k > 0 && rows % Q8MF_RT == 0 && k % 256 == 0);
+    GGML_ASSERT((uintptr_t) packed % alignof(float) == 0 && (uintptr_t) natural_f16 % 16 == 0);
+    const int64_t elements = rows * k;
+    const auto * bytes = static_cast<const char *>(packed);
+    const auto * scales = reinterpret_cast<const float *>(bytes + elements);
+    constexpr int block = 256;
+    const int grid = (int) std::min<int64_t>((elements / 8 + block - 1) / block, 65535);
+    q8pc_to_f16_h20<<<grid, block, 0, stream>>>(bytes, scales, natural_f16, k, elements, (int) (k / 256));
+    CUDA_CHECK(cudaGetLastError());
+}
+#endif
 
 // in place natural -> I8PC: ascending tile batches (the I8PC output of batch t ends at (t0+nt)*64*K <= the natural start
 // of batch t+1), scales collected in a transient buffer and written at N*K after the last batch (that range still holds
@@ -1456,7 +1514,7 @@ void ggml_cuda_q8ip_after_write(ggml_tensor * t, size_t offset, size_t size, boo
     }
     std::lock_guard<std::mutex> lk(q8ip_mu);
     if (pc) {
-        q8pc_set[t->data] = 1;
+        q8pc_set[t->data] = {t->buffer, t->ne[0], t->ne[1]};
         static std::atomic<int64_t> n_pc{0};
         const int64_t n = n_pc.fetch_add(1) + 1;
         if (n == 1 || (n & (n - 1)) == 0) {
