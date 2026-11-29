@@ -1,4 +1,5 @@
 #include "speculative.h"
+#include "speculative-mtp.h"
 #include "speculative-tree.h"
 
 #include "common.h"
@@ -2138,6 +2139,34 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     }
 };
 
+void common_speculative_mtp_pack_catchup(
+        llama_batch & batch, const llama_batch & batch_in, int32_t n_embd, const float * h_tgt,
+        const std::vector<std::vector<float>> & pending_h) {
+    common_batch_clear(batch);
+    const size_t row_bytes = (size_t) n_embd * sizeof(float);
+    std::vector<int32_t> prev_row(pending_h.size(), -1);
+
+    for (int k = 0; k < batch_in.n_tokens; ++k) {
+        const llama_seq_id s = batch_in.seq_id[k][0];
+        if (s < 0 || (size_t) s >= pending_h.size()) {
+            continue;
+        }
+
+        const llama_pos pos = batch_in.pos[k];
+        common_batch_add(batch, batch_in.token[k], pos, { s }, 0);
+        float * h_input = batch.embd + (size_t) (batch.n_tokens - 1) * n_embd;
+        if (pos == 0) {
+            // After a cold reset there is no predecessor for the first token.
+            std::fill_n(h_input, n_embd, 0.0f);
+        } else {
+            // The previous row of this sequence may be nonadjacent on an accepted tree path.
+            const float * h_row = prev_row[s] < 0 ? pending_h[s].data() : h_tgt + (size_t) prev_row[s] * n_embd;
+            std::memcpy(h_input, h_row, row_bytes);
+        }
+        prev_row[s] = k;
+    }
+}
+
 struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
 
@@ -2325,28 +2354,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
         if (!is_mem_shared) {
-            common_batch_clear(batch);
-
-            // rows of sequences this drafter does not track (AK-DTREE-1 alternative tree paths, or rows
-            // relabelled to -1 after an alternative won) are skipped. A kept row reads the target hidden state
-            // of the previous batch row of its own sequence (each sequence is contiguous in the batch), the first
-            // row of a sequence reads the pending state of the previous run. With every row kept this is exactly
-            // the former right-shift-by-one copy followed by the pending overwrite.
-            {
-                const float * h_tgt = llama_get_embeddings_nextn(ctx_tgt);
-                // [AK-DTREE-2] previous row of the same sequence (not k-1: an accepted tree path is not contiguous)
-                std::vector<int32_t> prev_row(n_seq, -1);
-                for (int k = 0; k < n_tokens; ++k) {
-                    const llama_seq_id s = batch_in.seq_id[k][0];
-                    if (s < 0 || s >= (llama_seq_id) n_seq) {
-                        continue;
-                    }
-                    common_batch_add(batch, batch_in.token[k], batch_in.pos[k], { s }, 0);
-                    const float * h_row = prev_row[s] < 0 ? pending_h[s].data() : h_tgt + (size_t) prev_row[s] * n_embd;
-                    prev_row[s] = k;
-                    std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd, h_row, row_bytes);
-                }
-            }
+            common_speculative_mtp_pack_catchup(batch, batch_in, n_embd,
+                    llama_get_embeddings_nextn(ctx_tgt), pending_h);
 
             auto * mem_dft = llama_get_memory(ctx_dft);
 
