@@ -430,6 +430,19 @@ if (Python3_Interpreter_FOUND)
     set_tests_properties(test-llama-bench-params-init PROPERTIES LABELS "main;python")
 endif()
 
+# The multiworker probe validates the loaded shared CPU backend and the OpenMP publication boundary.
+if (GGML_CPU_PROF AND GGML_OPENMP AND BUILD_SHARED_LIBS AND NOT GGML_BACKEND_DL
+    AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET ggml-cpu AND Python3_Interpreter_FOUND)
+    add_executable(test-cpu-prof-identity test-cpu-prof-identity.cpp)
+    target_compile_definitions(test-cpu-prof-identity PRIVATE GGML_CPU_PROF)
+    target_include_directories(test-cpu-prof-identity PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(test-cpu-prof-identity PRIVATE ggml-cpu ggml-base ${CMAKE_DL_LIBS})
+    llama_test_cmd("${Python3_EXECUTABLE}" NAME test-cpu-prof-identity LABEL "main;python"
+        ARGS "${CMAKE_CURRENT_SOURCE_DIR}/test-cpu-prof-identity.py"
+            $<TARGET_FILE:test-cpu-prof-identity> $<TARGET_FILE:ggml-cpu>)
+    set_tests_properties(test-cpu-prof-identity PROPERTIES TIMEOUT 90)
+endif()
+
 if (NOT LLAMA_SANITIZE_ADDRESS AND NOT GGML_SCHED_NO_REALLOC)
   # TODO: repair known memory leaks
   llama_build_and_test(test-opt.cpp)
