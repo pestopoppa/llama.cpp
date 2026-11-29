@@ -430,6 +430,12 @@ if (Python3_Interpreter_FOUND)
     set_tests_properties(test-llama-bench-params-init PROPERTIES LABELS "main;python")
 endif()
 
+if (GGML_CPU_PROF)
+    add_executable(test-cpu-prof-retain test-cpu-prof-retain.c)
+    target_include_directories(test-cpu-prof-retain PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cpu)
+    llama_test(test-cpu-prof-retain LABEL "main")
+endif()
+
 # The multiworker probe validates the loaded shared CPU backend and the OpenMP publication boundary.
 if (GGML_CPU_PROF AND GGML_OPENMP AND BUILD_SHARED_LIBS AND NOT GGML_BACKEND_DL
     AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET ggml-cpu AND Python3_Interpreter_FOUND)

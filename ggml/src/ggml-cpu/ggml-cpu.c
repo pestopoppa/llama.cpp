@@ -6318,6 +6318,8 @@ void ggml_cpu_init(void) {
 }
 
 #ifdef GGML_CPU_PROF
+#include "cpu-prof-retain.h"
+
 // AKX-ALL-LB3.2a (2026-10-24): per-EVALUATION record of the INF-70 per-node profile.
 //
 // The INF-70 accumulators are summed over every accumulated graph evaluation of the process and dumped once at exit,
@@ -6358,12 +6360,6 @@ struct ggml_cpu_prof_eval_rec {
     uint64_t tot_comp;
     size_t   off;      // into ggml_cpu_prof_eval_buf, 2*n_nodes uint32 (wall, compute); SIZE_MAX = no node data
 };
-struct ggml_cpu_prof_eval_shape {
-    uint64_t key;
-    int      n_nodes;
-    size_t   descriptor_bytes;
-    void *   descriptors;   // fixed, zero-initialized descriptor rows, rendered once at exit
-};
 static int                               ggml_cpu_prof_eval_state  = -1;  // -1 unknown, 0 off, 1 on
 static struct ggml_cpu_prof_eval_rec *   ggml_cpu_prof_evals       = NULL;
 static size_t                            ggml_cpu_prof_evals_n     = 0;
@@ -6378,8 +6374,7 @@ static uint64_t                          ggml_cpu_prof_eval_prev_tw = 0;
 static uint64_t                          ggml_cpu_prof_eval_prev_tc = 0;
 static int                               ggml_cpu_prof_eval_is_open = 0;
 static int                               ggml_cpu_prof_eval_truncated = 0;
-static struct ggml_cpu_prof_eval_shape * ggml_cpu_prof_eval_shapes = NULL;
-static int                               ggml_cpu_prof_eval_shapes_n = 0;
+static struct ggml_cpu_prof_archive ggml_cpu_prof_topologies;
 #define GGML_CPU_PROF_EVAL_MAX_U32 ((size_t) 1 << 28)   // 1 GiB of node deltas, then stop recording (T line says so)
 
 // Tensor addresses are internal lookup keys only. The serialized identity contains graph
@@ -6388,6 +6383,8 @@ static int                               ggml_cpu_prof_eval_shapes_n = 0;
 #define GGML_CPU_PROF_SCRATCH_BYTES ((size_t)8 << 20)
 #define GGML_CPU_PROF_VIEW_LIMIT 8
 #define GGML_CPU_PROF_SHAPE_LIMIT 4096
+#define GGML_CPU_PROF_TSV_BYTES ((size_t)2 << 30)
+#define GGML_CPU_PROF_TSV_FOOTER 256
 
 struct ggml_cpu_prof_tensor_desc {
     int64_t  ne[GGML_MAX_DIMS];
@@ -6397,14 +6394,15 @@ struct ggml_cpu_prof_tensor_desc {
     char name[GGML_MAX_NAME];
 };
 
-static size_t ggml_cpu_prof_meta_bytes;
 static const char * ggml_cpu_prof_identity_failure;
 static struct ggml_cpu_prof_tensor_desc * ggml_cpu_prof_scratch;
 static struct ggml_hash_set ggml_cpu_prof_ordinal_map;
 static int * ggml_cpu_prof_ordinals;
 
 static bool ggml_cpu_prof_identity_fail(const char * reason) {
-    ggml_cpu_prof_identity_failure = reason;
+    if (!ggml_cpu_prof_identity_failure) {
+        ggml_cpu_prof_identity_failure = reason;
+    }
     ggml_cpu_prof_eval_truncated = 1;
     return false;
 }
@@ -6487,6 +6485,48 @@ static bool ggml_cpu_prof_describe_graph(const struct ggml_cgraph * graph, size_
     return true;
 }
 
+static uint64_t ggml_cpu_prof_hash_bytes(uint64_t key, const void * bytes, size_t size) {
+    const unsigned char * data = bytes;
+    for (size_t i = 0; i < size; ++i) {
+        key = (key ^ data[i]) * 1099511628211ULL;
+    }
+    return key;
+}
+
+static const char * ggml_cpu_prof_validate_topology(size_t index, size_t * tsv_bound) {
+    const struct ggml_cpu_prof_archive * archive = &ggml_cpu_prof_topologies;
+    const struct ggml_cpu_prof_topology * record = &archive->records[index];
+    struct ggml_cpu_prof_topology_reader reader;
+    struct ggml_cpu_prof_tensor_desc row;
+    if (record->raw_size > GGML_CPU_PROF_SCRATCH_BYTES || record->raw_size % sizeof(row) ||
+        !ggml_cpu_prof_archive_open(archive, index, &reader)) {
+        return "retained_topology_invalid";
+    }
+
+    uint64_t key = 1469598103934665603ULL ^ (uint64_t)record->n_nodes;
+    *tsv_bound = 64;
+    for (size_t off = 0; off < record->raw_size; off += sizeof(row)) {
+        if (!ggml_cpu_prof_archive_read(&reader, (unsigned char *) &row, sizeof(row))) {
+            return "retained_topology_invalid";
+        }
+        key = ggml_cpu_prof_hash_bytes(key, &row, sizeof(row));
+        if (row.op < 0 || row.op >= GGML_OP_COUNT || row.type < 0 || row.type >= GGML_TYPE_COUNT) {
+            return "retained_topology_invalid";
+        }
+        const char * op = ggml_op_name(row.op);
+        const char * type = ggml_type_name(row.type);
+        if (!op || !type || !memchr(row.name, 0, sizeof(row.name))) {
+            return "retained_topology_invalid";
+        }
+        // Record kind, four int32s, nine int64s, names, delimiters and escaped bytes.
+        *tsv_bound += 256 + 3 * sizeof(row.name) + strlen(op) + strlen(type);
+    }
+    if (!ggml_cpu_prof_archive_read(&reader, NULL, 0) || key != record->key) {
+        return "retained_topology_invalid";
+    }
+    return NULL;
+}
+
 static uint64_t ggml_cpu_prof_eval_identity(const struct ggml_cgraph * graph) {
     size_t count = 0;
     if (!ggml_cpu_prof_describe_graph(graph, &count)) {
@@ -6494,48 +6534,61 @@ static uint64_t ggml_cpu_prof_eval_identity(const struct ggml_cgraph * graph) {
     }
     const size_t bytes = count * sizeof(*ggml_cpu_prof_scratch);
     const unsigned char * data = (const unsigned char *) ggml_cpu_prof_scratch;
-    uint64_t key = 1469598103934665603ULL ^ (uint64_t)graph->n_nodes;
-    for (size_t i = 0; i < bytes; ++i) {
-        key = (key ^ data[i]) * 1099511628211ULL;
-    }
-    for (int i = 0; i < ggml_cpu_prof_eval_shapes_n; ++i) {
-        const struct ggml_cpu_prof_eval_shape * shape = &ggml_cpu_prof_eval_shapes[i];
-        if (shape->key == key) {
-            if (shape->n_nodes != graph->n_nodes || shape->descriptor_bytes != bytes ||
-                    memcmp(shape->descriptors, data, bytes) != 0) {
-                ggml_cpu_prof_identity_fail("topology_hash_collision");
-            }
+    const uint64_t key = ggml_cpu_prof_hash_bytes(1469598103934665603ULL ^ (uint64_t)graph->n_nodes, data, bytes);
+    struct ggml_cpu_prof_archive * archive = &ggml_cpu_prof_topologies;
+    switch (ggml_cpu_prof_archive_match(archive, key, graph->n_nodes, data, bytes)) {
+        case GGML_CPU_PROF_EQUAL:
             return key;
-        }
+        case GGML_CPU_PROF_COLLISION:
+            ggml_cpu_prof_identity_fail("topology_hash_collision");
+            return 0;
+        case GGML_CPU_PROF_INVALID:
+            ggml_cpu_prof_identity_fail("retained_topology_invalid");
+            return 0;
+        case GGML_CPU_PROF_NEW:
+            break;
     }
-    if (bytes > GGML_CPU_PROF_META_BYTES - ggml_cpu_prof_meta_bytes ||
-            ggml_cpu_prof_eval_shapes_n == GGML_CPU_PROF_SHAPE_LIMIT) {
-        ggml_cpu_prof_identity_fail("retained_topology_cap");
+    if (!archive->records && !ggml_cpu_prof_archive_init(archive, GGML_CPU_PROF_META_BYTES,
+                                                       GGML_CPU_PROF_SHAPE_LIMIT, GGML_CPU_PROF_SCRATCH_BYTES)) {
+        ggml_cpu_prof_identity_fail("topology_archive_allocation");
         return 0;
     }
-    struct ggml_cpu_prof_eval_shape * shapes = realloc(ggml_cpu_prof_eval_shapes,
-        (size_t)(ggml_cpu_prof_eval_shapes_n + 1) * sizeof(*shapes));
-    if (!shapes) {
-        ggml_cpu_prof_identity_fail("topology_table_allocation");
+    const char * failure = ggml_cpu_prof_archive_add(archive, key, graph->n_nodes, data, bytes);
+    if (failure) {
+        ggml_cpu_prof_identity_fail(failure);
         return 0;
     }
-    ggml_cpu_prof_eval_shapes = shapes;
-    void * owned = malloc(bytes ? bytes : 1);
-    if (!owned) {
-        ggml_cpu_prof_identity_fail("topology_descriptor_allocation");
-        return 0;
-    }
-    memcpy(owned, data, bytes);
-    shapes[ggml_cpu_prof_eval_shapes_n++] = (struct ggml_cpu_prof_eval_shape){key, graph->n_nodes, bytes, owned};
-    ggml_cpu_prof_meta_bytes += bytes;
     return key;
 }
 
-static void ggml_cpu_prof_eval_write_shape(FILE * f, const struct ggml_cpu_prof_eval_shape * shape) {
-    const struct ggml_cpu_prof_tensor_desc * rows = shape->descriptors;
-    fprintf(f, "S\t%016llx\t%d\n", (unsigned long long)shape->key, shape->n_nodes);
-    for (size_t i = 0; i < shape->descriptor_bytes / sizeof(*rows); ++i) {
-        const struct ggml_cpu_prof_tensor_desc * r = &rows[i];
+static bool ggml_cpu_prof_tsv_fits(FILE * f, size_t bound) {
+    const long pos = ftell(f);
+    const size_t budget = GGML_CPU_PROF_TSV_BYTES - GGML_CPU_PROF_TSV_FOOTER;
+    return pos >= 0 && (size_t)pos <= budget && bound <= budget - (size_t)pos;
+}
+
+static const char * ggml_cpu_prof_eval_write_shape(FILE * f, size_t index) {
+    const struct ggml_cpu_prof_archive * archive = &ggml_cpu_prof_topologies;
+    const struct ggml_cpu_prof_topology * record = &archive->records[index];
+    size_t bound;
+    const char * failure = ggml_cpu_prof_validate_topology(index, &bound);
+    if (failure) {
+        return failure;
+    }
+    if (!ggml_cpu_prof_tsv_fits(f, bound)) {
+        return "eval_tsv_cap";
+    }
+    struct ggml_cpu_prof_topology_reader reader;
+    if (!ggml_cpu_prof_archive_open(archive, index, &reader)) {
+        return "retained_topology_invalid";
+    }
+    fprintf(f, "S\t%016llx\t%d\n", (unsigned long long)record->key, record->n_nodes);
+    struct ggml_cpu_prof_tensor_desc row;
+    const struct ggml_cpu_prof_tensor_desc * r = &row;
+    for (size_t off = 0; off < record->raw_size; off += sizeof(row)) {
+        if (!ggml_cpu_prof_archive_read(&reader, (unsigned char *) &row, sizeof(row))) {
+            return "retained_topology_invalid";
+        }
         fprintf(f, "%c\t%d\t%d\t%d\t%d\t%llu\t%s\t%s\t%lld,%lld,%lld,%lld\t%llu,%llu,%llu,%llu\t",
                 r->slot < 0 ? 'N' : 'A', r->node, r->slot, r->depth, r->ordinal,
                 (unsigned long long)r->view_offset, ggml_op_name(r->op), ggml_type_name(r->type),
@@ -6552,6 +6605,7 @@ static void ggml_cpu_prof_eval_write_shape(FILE * f, const struct ggml_cpu_prof_
         }
         fputc('\n', f);
     }
+    return NULL;
 }
 
 static void ggml_cpu_prof_eval_close(void) {
@@ -6608,11 +6662,22 @@ static void ggml_cpu_prof_eval_write(void) {
         return;
     }
     fprintf(f, "# ggml-cpu-prof-eval/2 units=us clock=CLOCK_MONOTONIC origin=prepublication\n");
-    for (int i = 0; i < ggml_cpu_prof_eval_shapes_n; i++) {
-        ggml_cpu_prof_eval_write_shape(f, &ggml_cpu_prof_eval_shapes[i]);
+    for (size_t i = 0; i < ggml_cpu_prof_topologies.count; i++) {
+        const char * failure = ggml_cpu_prof_eval_write_shape(f, i);
+        if (failure) {
+            ggml_cpu_prof_identity_fail(failure);
+            ggml_cpu_prof_evals_n = 0;
+            break;
+        }
     }
     for (size_t e = 0; e < ggml_cpu_prof_evals_n; e++) {
         const struct ggml_cpu_prof_eval_rec * r = &ggml_cpu_prof_evals[e];
+        const size_t bound = 256 + (r->off == SIZE_MAX ? 0 : 40 * (size_t)r->n_nodes);
+        if (!ggml_cpu_prof_tsv_fits(f, bound)) {
+            ggml_cpu_prof_identity_fail("eval_tsv_cap");
+            ggml_cpu_prof_evals_n = e;
+            break;
+        }
         fprintf(f, "E\t%llu\t%d\t%016llx\t%d\t%d\t%lld\t%lld\t%llu\t%llu\t%lld\t%d\n", (unsigned long long) r->gi, r->acc,
                 (unsigned long long) r->key, r->n_nodes, r->nth, (long long) r->t_open, (long long) r->t_last,
                 (unsigned long long) r->tot_wall, (unsigned long long) r->tot_comp,
@@ -6633,6 +6698,7 @@ static void ggml_cpu_prof_eval_write(void) {
     }
     fprintf(f, "T\t%d\t%llu\n", ggml_cpu_prof_eval_truncated, (unsigned long long) ggml_cpu_prof_evals_n);
     fclose(f);
+    ggml_cpu_prof_archive_free(&ggml_cpu_prof_topologies);
     fprintf(stderr, "[cpu_prof] wrote %s (%llu evals)\n", path, (unsigned long long) ggml_cpu_prof_evals_n);
 }
 
