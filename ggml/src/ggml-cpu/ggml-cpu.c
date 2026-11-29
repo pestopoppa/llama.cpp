@@ -5207,6 +5207,21 @@ static int ggml_cpu_try_fuse_ops(
 }
 
 #ifdef GGML_CPU_PROF
+static void ggml_cpu_prof_record_node(int index, uint64_t dt, uint64_t wall) {
+    if (index < ggml_cpu_prof_node_cap) {
+        ggml_cpu_prof_node_ns[index]      += dt;
+        ggml_cpu_prof_node_wall_ns[index] += wall;
+        ggml_cpu_prof_node_cnt[index]     += 1;
+        if (wall > ggml_cpu_prof_node_wall_max[index]) {
+            ggml_cpu_prof_node_wall_max[index]    = wall;
+            ggml_cpu_prof_node_wall_max_ev[index] = ggml_cpu_prof_graphs_acc;
+        }
+        if (wall > (uint64_t) ggml_cpu_prof_spike_thresh()) {
+            ggml_cpu_prof_node_spikes[index] += 1;
+        }
+    }
+}
+
 // The dispatcher owns this state until the existing publication/barrier.
 // No worker executes a node while per-graph profile metadata is built.
 static void ggml_cpu_prof_prepare_graph(struct ggml_threadpool * tp, int nth) {
@@ -5338,6 +5353,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
             if (last > node_n) {
 #ifdef GGML_CPU_PROF
+                const int prof_node_idx = node_n;
                 const int64_t st0 = (state->ith == 0 && ggml_cpu_prof_is_enabled() && prof_acc) ? ggml_time_us() : 0;
                 int solo_n = 0;
 #endif
@@ -5377,6 +5393,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
                     const uint64_t wall = (uint64_t)(ggml_time_us() - st0); ggml_cpu_prof_eval_t_last = st0 + (int64_t) wall;
                     ggml_cpu_prof_total_ns      += dt;
                     ggml_cpu_prof_total_wall_ns += wall;
+                    // Like a fused group, charge the measured region to its first executable node.
+                    ggml_cpu_prof_record_node(prof_node_idx, dt, wall);
                     ggml_cpu_prof_ns[node->op]      += dt;
                     ggml_cpu_prof_wall_ns[node->op] += wall;
                     ggml_cpu_prof_cnt[node->op]     += solo_n;
@@ -5435,18 +5453,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             const uint64_t wall = (uint64_t)(ggml_time_us() - t0); ggml_cpu_prof_eval_t_last = t0 + (int64_t) wall;
             ggml_cpu_prof_total_ns      += dt;
             ggml_cpu_prof_total_wall_ns += wall;
-            if (prof_node_idx < ggml_cpu_prof_node_cap) {
-                ggml_cpu_prof_node_ns[prof_node_idx]      += dt;
-                ggml_cpu_prof_node_wall_ns[prof_node_idx] += wall;
-                ggml_cpu_prof_node_cnt[prof_node_idx]     += 1;
-                if (wall > ggml_cpu_prof_node_wall_max[prof_node_idx]) {
-                    ggml_cpu_prof_node_wall_max[prof_node_idx]    = wall;
-                    ggml_cpu_prof_node_wall_max_ev[prof_node_idx] = ggml_cpu_prof_graphs_acc;
-                }
-                if (wall > (uint64_t) ggml_cpu_prof_spike_thresh()) {
-                    ggml_cpu_prof_node_spikes[prof_node_idx] += 1;
-                }
-            }
+            ggml_cpu_prof_record_node(prof_node_idx, dt, wall);
             if (n_fused > 0) {
                 ggml_cpu_prof_fused_ns      += dt;
                 ggml_cpu_prof_fused_wall_ns += wall;
@@ -6332,7 +6339,8 @@ void ggml_cpu_init(void) {
 //   X <reason>                                                 incomplete identity, if any
 //   W <idx>:<wall_us>:<compute_us> ...                         nodes with a non-zero delta of the preceding E
 //   T <truncated 0|1> <n_evals>                                trailer
-// tot_wall_us includes INF-70 SYNC-2 solo runs, which are charged to no node index: solo = tot_wall - sum(W wall).
+// A fused or collapsed solo region is charged once at its first executable node.
+// A group anchor classifies the region conservatively, without assigning its time to individual ops.
 // Dispatcher builds bounded identity and snapshots before work publication. The observer
 // field also includes legacy graph setup and prior EVAL finalization, ending at t_open.
 // The parent caller wall includes this delay and no subtraction corrects the observer.
@@ -6555,13 +6563,36 @@ static void ggml_cpu_prof_eval_close(void) {
     r->t_last   = ggml_cpu_prof_eval_t_last;
     r->tot_wall = ggml_cpu_prof_total_wall_ns - ggml_cpu_prof_eval_prev_tw;
     r->tot_comp = ggml_cpu_prof_total_ns      - ggml_cpu_prof_eval_prev_tc;
-    if (r->off != SIZE_MAX) {
+    const char * failure = NULL;
+    if (r->off != SIZE_MAX && (r->n_nodes < 0 || r->n_nodes > ggml_cpu_prof_node_cap ||
+                              r->n_nodes > ggml_cpu_prof_eval_prev_cap ||
+                              r->off > ggml_cpu_prof_eval_buf_n ||
+                              (size_t) r->n_nodes > (ggml_cpu_prof_eval_buf_n - r->off) / 2)) {
+        failure = "eval_delta_bounds";
+    } else if (r->off != SIZE_MAX) {
         uint32_t * b = ggml_cpu_prof_eval_buf + r->off;
+        uint64_t wall_sum = 0, comp_sum = 0;
         for (int i = 0; i < r->n_nodes; i++) {
-            const int in = i < ggml_cpu_prof_node_cap && i < ggml_cpu_prof_eval_prev_cap;
-            b[2*i + 0] = in ? (uint32_t) (ggml_cpu_prof_node_wall_ns[i] - ggml_cpu_prof_eval_prev_w[i]) : 0;
-            b[2*i + 1] = in ? (uint32_t) (ggml_cpu_prof_node_ns[i]      - ggml_cpu_prof_eval_prev_c[i]) : 0;
+            const uint64_t wall = ggml_cpu_prof_node_wall_ns[i] - ggml_cpu_prof_eval_prev_w[i];
+            const uint64_t comp = ggml_cpu_prof_node_ns[i]      - ggml_cpu_prof_eval_prev_c[i];
+            if (wall > UINT32_MAX || comp > UINT32_MAX) {
+                failure = "eval_delta_overflow";
+                break;
+            }
+            b[2*i + 0] = (uint32_t) wall;
+            b[2*i + 1] = (uint32_t) comp;
+            wall_sum += wall;
+            comp_sum += comp;
         }
+        if (!failure && (wall_sum != r->tot_wall || comp_sum != r->tot_comp)) {
+            failure = "eval_delta_totals";
+        }
+    } else if (r->acc || r->tot_wall || r->tot_comp) {
+        failure = "eval_missing_deltas";
+    }
+    if (failure) {
+        ggml_cpu_prof_evals_n--;
+        ggml_cpu_prof_identity_fail(failure);
     }
 }
 
@@ -6637,7 +6668,11 @@ static void ggml_cpu_prof_eval_open(const struct ggml_cgraph * cgraph, uint64_t 
     struct ggml_cpu_prof_eval_rec * r = &ggml_cpu_prof_evals[ggml_cpu_prof_evals_n];
     r->gi = gi; r->acc = acc; r->n_nodes = cgraph->n_nodes; r->nth = nth; r->key = key;
     r->tot_wall = 0; r->tot_comp = 0; r->off = SIZE_MAX;
-    if (acc && cgraph->n_nodes <= ggml_cpu_prof_node_cap) {
+    if (acc) {
+        if (cgraph->n_nodes < 0 || cgraph->n_nodes > ggml_cpu_prof_node_cap) {
+            ggml_cpu_prof_identity_fail("eval_delta_bounds");
+            return;
+        }
         const size_t need = 2*(size_t) cgraph->n_nodes;
         if (ggml_cpu_prof_eval_buf_n + need > GGML_CPU_PROF_EVAL_MAX_U32) {
             ggml_cpu_prof_eval_truncated = 1;

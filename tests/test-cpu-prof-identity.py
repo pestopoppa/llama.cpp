@@ -14,11 +14,16 @@ def run_cases(root, binary, expected_dso):
         ("limited", 2, None),
         ("cap", 4, "TOY_CAP"),
         ("malformed", 4, "TOY_UNTERMINATED"),
+        ("solo-off", 4, "TOY_SOLO"),
+        ("solo-one", 1, "TOY_SOLO"),
+        ("solo-two", 2, "TOY_SOLO"),
+        ("solo-four", 4, "TOY_SOLO"),
+        ("solo-disabled", 4, "TOY_SOLO"),
     )
     environment = {
         name: value
         for name, value in os.environ.items()
-        if not name.startswith("GGML_CPU_PROF") and not name.startswith("TOY_")
+        if not name.startswith(("GGML_CPU_PROF", "GGML_TINY_SOLO", "TOY_"))
     }
     for label, limit, knob in cases:
         env = {
@@ -29,8 +34,10 @@ def run_cases(root, binary, expected_dso):
             "GGML_CPU_PROF_GRAPH_SPANS": str(root / f"{label}.graph.tsv"),
             "GGML_CPU_PROF_SERVER_SPANS": str(root / f"{label}.server.tsv"),
         }
-        if label != "off":
+        if label not in ("off", "solo-off"):
             env["GGML_CPU_PROF"] = "1"
+        if label == "solo-disabled":
+            env["GGML_TINY_SOLO"] = "0"
         if knob:
             env[knob] = "1"
         run = subprocess.run([binary], env=env, text=True, capture_output=True, timeout=15)
@@ -62,7 +69,28 @@ def spans(root, name, kind):
     assert len(data) == 6
     return data[:-1]
 
+def validate_solo(root):
+    baseline, = output(root, "solo-off")
+    assert not (root / "solo-off.eval.tsv").exists()
+    for label, workers, indexes in (
+        ("solo-one", 1, {0, 1, 2}),
+        ("solo-two", 2, {0, 2}),
+        ("solo-four", 4, {0, 2}),
+        ("solo-disabled", 4, {0, 1, 2}),
+    ):
+        data, (evaluation,) = evals(root, label, 1)
+        out, = output(root, label)
+        assert out == [str(workers), *baseline[1:]]
+        assert evaluation[5] == str(workers)
+        delta, = [line for line in data if line[0] == "W"]
+        times = [tuple(map(int, entry.split(":"))) for entry in delta[1:]]
+        assert {index for index, _, _ in times} == indexes
+        assert all(wall >= 100 and wall >= compute for _, wall, compute in times)
+        assert [sum(row[i] for row in times) for i in (1, 2)] == list(map(int, evaluation[8:10]))
+
+
 def validate(root):
+    validate_solo(root)
     for name, expected_nth in (("on", 4), ("limited", 2)):
         data, seen = evals(root, name, 5)
         observed = output(root, name)

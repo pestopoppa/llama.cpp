@@ -82,6 +82,40 @@ static void one_case(const char * tag, int size, size_t offset, bool share, char
     ggml_free(ctx);
 }
 
+static bool pause_for_wall(void *) {
+    const auto start = ggml_time_us();
+    while (ggml_time_us() < start + 100) {
+    }
+    return false;
+}
+
+static void solo_group() {
+    auto * ctx = ggml_init({1 << 20, nullptr, false});
+    assert(ctx);
+    auto * input = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 8);
+    for (int i = 0; i < 8; ++i) {
+        static_cast<float *>(input->data)[i] = static_cast<float>(i);
+    }
+    auto * first = ggml_add(ctx, input, input);
+    auto * second = ggml_scale(ctx, first, 2.f);
+    witness timing;
+    auto * sum = ggml_map_custom2(ctx, second, input, add, GGML_N_TASKS_MAX, &timing);
+    auto * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, sum);
+    assert(graph->n_nodes == 3 && graph->nodes[0] == first && graph->nodes[1] == second);
+    auto plan = ggml_graph_plan(graph, 4, nullptr);
+    plan.abort_callback = pause_for_wall;
+    assert(plan.work_size == 0);
+    assert(ggml_graph_compute(graph, &plan) == GGML_STATUS_SUCCESS);
+    std::printf("%d", timing.actual);
+    for (int i = 0; i < 8; ++i) {
+        assert(static_cast<float *>(sum->data)[i] == static_cast<float>(5 * i));
+        std::printf("\t%.1f", static_cast<float *>(sum->data)[i]);
+    }
+    std::putchar('\n');
+    ggml_free(ctx);
+}
+
 static void scratch_cap() {
     auto * ctx = ggml_init({64 << 20, nullptr, false});
     assert(ctx);
@@ -101,7 +135,9 @@ int main() {
     Dl_info cpu{};
     assert(dladdr(reinterpret_cast<void *>(ggml_graph_compute), &cpu));
     std::fprintf(stderr, "cpu_dso=%s\n", cpu.dli_fname);
-    if (std::getenv("TOY_CAP")) {
+    if (std::getenv("TOY_SOLO")) {
+        solo_group();
+    } else if (std::getenv("TOY_CAP")) {
         scratch_cap();
     } else if (std::getenv("TOY_UNTERMINATED")) {
         one_case("malformed", 8, 0, true, 'X', true);
