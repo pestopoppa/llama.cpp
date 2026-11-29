@@ -14810,10 +14810,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // plus mid-chunk tails; with the env unset these gate the C21 kernel, with it set the RF launch regime.
     for (int64_t kv : {8192, 32768, 65536}) {
         for (int64_t nb : {1, 2, 4, 8}) {
-            // The main C22 suite already registers these six aligned shapes.
-            if ((kv == 8192 || kv == 32768) && (nb == 1 || nb == 2 || nb == 8)) {
-                continue;
-            }
             test_cases.emplace_back(new test_fa_gqa_verify(256, 24, 4, kv, nb, 1, GGML_TYPE_Q8_0, 0));
         }
         test_cases.emplace_back(new test_fa_gqa_verify(256, 24, 4, kv, 8, 1, GGML_TYPE_Q8_0, 1001));
