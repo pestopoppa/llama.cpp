@@ -16,6 +16,7 @@
 #include "fit.h"
 #include "llama.h"
 #include "../../src/llama-kv-compress.h"
+#include "../../src/llama-cpu-prof-span.h"
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -4758,6 +4759,9 @@ private:
 
         // generate the actual drafts (if any)
         {
+#ifdef GGML_CPU_PROF
+            llama_cpu_prof_span<true> span("draft_generate", ctx_tgt, (int64_t) drafting.size(), 0);
+#endif
             common_speculative_draft(spec.get());
         }
 
@@ -5929,7 +5933,33 @@ private:
                     n_verification_rows, batch_view.n_tokens, rowexact_verify ? "true" : "false");
         }
 
-        const int ret = llama_decode(ctx_tgt, batch_view);
+        const int ret = [&]() {
+#ifdef GGML_CPU_PROF
+            int verify_rows = 0;
+            int prompt_slots = 0;
+            int active_slots = 0;
+            if (llama_cpu_prof_span<true>::enabled()) {
+                iterate(slots, [&](server_slot & slot) {
+                    if (!slot.is_processing()) {
+                        return;
+                    }
+                    ++active_slots;
+                    prompt_slots += slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT;
+                    for (const int32_t i : slot.spec_i_batch) {
+                        verify_rows += i >= off && i < off + batch_view.n_tokens;
+                    }
+                });
+            }
+            // Prefill classification is deliberately limited to the single-slot role.
+            // Tree, partial/mixed verifier and extra slots stay unknown, regardless of width.
+            const char * kind = active_slots != 1 ? "target_unknown" :
+                verify_rows == batch_view.n_tokens && prompt_slots == 0 ? "target_verify" :
+                verify_rows == 0 && prompt_slots == 1 ? "target_prefill" :
+                verify_rows == 0 && prompt_slots == 0 ? "target_decode" : "target_mixed";
+            llama_cpu_prof_span<true> span(kind, ctx_tgt, batch_view.n_tokens, verify_rows);
+#endif
+            return llama_decode(ctx_tgt, batch_view);
+        }();
         if (reset_rowexact.active) {
             llama_set_rowexact(ctx_tgt, false);
             reset_rowexact.active = false;
@@ -6006,7 +6036,13 @@ private:
             zos2_worker.submit(spec.get(), batch_view);
         } else {
             scoped_timer t_process(t_zos2_process, n_zos2_process);
-        if (!common_speculative_process(spec.get(), proc_view)) {
+        const bool process_ok = [&]() {
+#ifdef GGML_CPU_PROF
+            llama_cpu_prof_span<true> span("draft_process", ctx_tgt, proc_view.n_tokens, 0);
+#endif
+            return common_speculative_process(spec.get(), proc_view);
+        }();
+        if (!process_ok) {
             SRV_ERR("%s", "failed to process speculative batch\n");
 
             // TODO: handle error
@@ -6126,7 +6162,12 @@ private:
             GGML_ASSERT(add_ok);
             serial_batch.render();
 
-            const int ret = llama_decode(slot.ctx_tgt, serial_batch.batch);
+            const int ret = [&]() {
+#ifdef GGML_CPU_PROF
+                llama_cpu_prof_span<true> span("target_verify_serial", slot.ctx_tgt, serial_batch.batch.n_tokens, slot.id);
+#endif
+                return llama_decode(slot.ctx_tgt, serial_batch.batch);
+            }();
             metrics.on_decoded(slots);
             if (ret != 0) {
                 throw std::runtime_error(string_format(
@@ -6181,7 +6222,12 @@ private:
 
         auto decode = [&](server_batch & sb, const char * what) {
             sb.render();
-            const int ret = llama_decode(slot.ctx_tgt, sb.batch);
+            const int ret = [&]() {
+#ifdef GGML_CPU_PROF
+                llama_cpu_prof_span<true> span("target_exact_replay", slot.ctx_tgt, sb.batch.n_tokens, slot.id);
+#endif
+                return llama_decode(slot.ctx_tgt, sb.batch);
+            }();
             metrics.on_decoded(slots);
             if (ret != 0) {
                 throw std::runtime_error(string_format("LLAMA_SPEC_EXACT %s decode failed: llama_decode returned %d", what, ret));

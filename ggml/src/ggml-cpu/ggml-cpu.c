@@ -616,6 +616,9 @@ struct ggml_threadpool {
 
     struct ggml_cgraph * cgraph;
     struct ggml_cplan  * cplan;
+#ifdef GGML_CPU_PROF
+    int prof_acc; // prepared before work publication; read by worker zero
+#endif
 
     // synchronization primitives
     atomic_int n_graph;       // updated when there is work to be done (i.e each graph) holds graph and active thread counts.
@@ -4092,7 +4095,7 @@ struct ggml_cpu_prof_meta {
 static struct ggml_cpu_prof_meta * ggml_cpu_prof_meta = NULL;
 static int                         ggml_cpu_prof_meta_n = 0;
 
-static uint64_t ggml_cpu_prof_graph_idx     = 0; static void ggml_cpu_prof_eval_open(const struct ggml_cgraph * cgraph, uint64_t gi, int nth, int acc); static int64_t ggml_cpu_prof_eval_t_last = 0;   // graph evaluations seen; AKX-ALL-LB3.2a per-eval record: see end of file
+static uint64_t ggml_cpu_prof_graph_idx     = 0; static void ggml_cpu_prof_eval_open(const struct ggml_cgraph * cgraph, uint64_t gi, int nth, int acc, int64_t observer_start); static int64_t ggml_cpu_prof_eval_t_last = 0;   // graph evaluations seen; AKX-ALL-LB3.2a per-eval record: see end of file
 static uint64_t ggml_cpu_prof_graphs_acc    = 0;   // graph evaluations accumulated
 static int      ggml_cpu_prof_skip          = -1;
 static int      ggml_cpu_prof_nodes_written = 0;
@@ -5203,6 +5206,58 @@ static int ggml_cpu_try_fuse_ops(
     return 0;
 }
 
+#ifdef GGML_CPU_PROF
+// The dispatcher owns this state until the existing publication/barrier.
+// No worker executes a node while per-graph profile metadata is built.
+static void ggml_cpu_prof_prepare_graph(struct ggml_threadpool * tp, int nth) {
+    tp->prof_acc = 0;
+    if (!ggml_cpu_prof_is_enabled()) {
+        return;
+    }
+    const struct ggml_cgraph * cgraph = tp->cgraph;
+    const int64_t observer_start = getenv("GGML_CPU_PROF_EVAL_FILE") != NULL ? ggml_time_us() : 0;
+    int prof_acc;
+    const uint64_t gi = ggml_cpu_prof_graph_idx++;
+    prof_acc = (gi >= (uint64_t) ggml_cpu_prof_skip_graphs()) ? 1 : 0;
+    if (!ggml_cpu_prof_shape_ok(cgraph->n_nodes)) {
+        prof_acc = 0;
+    }
+    ggml_cpu_prof_barrier_on = prof_acc;
+    if (prof_acc) {
+        if (ggml_cpu_prof_graphs_acc == 0) {
+            // widest MUL_MAT src0 ne[1] in the graph == the output projection (lm_head)
+            for (int i = 0; i < cgraph->n_nodes; i++) {
+                const struct ggml_tensor * nd = cgraph->nodes[i];
+                if (nd->op == GGML_OP_MUL_MAT && nd->src[0] &&
+                    nd->src[0]->ne[1] > ggml_cpu_prof_lm_head_ne1) {
+                    ggml_cpu_prof_lm_head_ne1 = nd->src[0]->ne[1];
+                }
+            }
+            ggml_cpu_prof_snapshot_meta(cgraph);
+            ggml_cpu_prof_write_nodes(cgraph, nth);
+            if (!ggml_cpu_prof_atexit_done) {
+                ggml_cpu_prof_atexit_done = 1;
+                atexit(ggml_cpu_prof_atexit);
+            }
+        }
+        ggml_cpu_prof_ensure_nodes(cgraph->n_nodes);
+        ggml_cpu_prof_ensure_nt(cgraph->n_nodes, nth);
+        ggml_cpu_prof_graphs_acc++;
+        ggml_cpu_prof_last_nnodes = cgraph->n_nodes;
+    }
+    // DS41-C4: one stderr write per graph evaluation is one write per decode token.  It
+    // is useful when discovering graph shapes and is pure overhead afterwards, so it is
+    // now opt-in.  The shape census it provided is in the JSON dump's "shapes" array.
+    if (ggml_cpu_prof_verbose_on()) {
+        fprintf(stderr, "[cpu_prof] graph_eval idx=%llu n_nodes=%d nth=%d acc=%d\n",
+                (unsigned long long) gi, cgraph->n_nodes, nth, prof_acc);
+    }
+    ggml_cpu_prof_shape_seen(cgraph->n_nodes, prof_acc);
+    ggml_cpu_prof_last_nth = nth; ggml_cpu_prof_eval_open(cgraph, gi, nth, prof_acc, observer_start);
+    tp->prof_acc = prof_acc;
+}
+#endif
+
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
     struct ggml_threadpool    * tp    = state->threadpool;
@@ -5233,48 +5288,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #endif
 
 #ifdef GGML_CPU_PROF
-    // INF-70: one-time-per-graph-eval setup, thread 0 only.  prof_acc says whether this
-    // evaluation is accumulated (GGML_CPU_PROF_SKIP excludes prefill/warmup graphs).
-    int prof_acc = 0;
-    if (state->ith == 0 && ggml_cpu_prof_is_enabled()) {
-        const uint64_t gi = ggml_cpu_prof_graph_idx++;
-        prof_acc = (gi >= (uint64_t) ggml_cpu_prof_skip_graphs()) ? 1 : 0;
-        if (!ggml_cpu_prof_shape_ok(cgraph->n_nodes)) {
-            prof_acc = 0;
-        }
-        ggml_cpu_prof_barrier_on = prof_acc;
-        if (prof_acc) {
-            if (ggml_cpu_prof_graphs_acc == 0) {
-                // widest MUL_MAT src0 ne[1] in the graph == the output projection (lm_head)
-                for (int i = 0; i < cgraph->n_nodes; i++) {
-                    const struct ggml_tensor * nd = cgraph->nodes[i];
-                    if (nd->op == GGML_OP_MUL_MAT && nd->src[0] &&
-                        nd->src[0]->ne[1] > ggml_cpu_prof_lm_head_ne1) {
-                        ggml_cpu_prof_lm_head_ne1 = nd->src[0]->ne[1];
-                    }
-                }
-                ggml_cpu_prof_snapshot_meta(cgraph);
-                ggml_cpu_prof_write_nodes(cgraph, params.nth);
-                if (!ggml_cpu_prof_atexit_done) {
-                    ggml_cpu_prof_atexit_done = 1;
-                    atexit(ggml_cpu_prof_atexit);
-                }
-            }
-            ggml_cpu_prof_ensure_nodes(cgraph->n_nodes);
-            ggml_cpu_prof_ensure_nt(cgraph->n_nodes, params.nth);
-            ggml_cpu_prof_graphs_acc++;
-            ggml_cpu_prof_last_nnodes = cgraph->n_nodes;
-        }
-        // DS41-C4: one stderr write per graph evaluation is one write per decode token.  It
-        // is useful when discovering graph shapes and is pure overhead afterwards, so it is
-        // now opt-in.  The shape census it provided is in the JSON dump's "shapes" array.
-        if (ggml_cpu_prof_verbose_on()) {
-            fprintf(stderr, "[cpu_prof] graph_eval idx=%llu n_nodes=%d nth=%d acc=%d\n",
-                    (unsigned long long) gi, cgraph->n_nodes, params.nth, prof_acc);
-        }
-        ggml_cpu_prof_shape_seen(cgraph->n_nodes, prof_acc);
-        ggml_cpu_prof_last_nth = params.nth; ggml_cpu_prof_eval_open(cgraph, gi, params.nth, prof_acc);
-    }
+    const int prof_acc = state->ith == 0 ? tp->prof_acc : 0;
 #endif
 
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
@@ -5377,8 +5391,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #ifdef GGML_CPU_PROF
         const int64_t t0 = (state->ith == 0 && ggml_cpu_prof_is_enabled() && prof_acc) ? ggml_time_us() : 0;
         // SYNC-1: every thread times its own compute when GGML_CPU_PROF_THREADS is set.
-        // ggml_cpu_prof_barrier_on is thread 0's prof_acc, published at graph start; a
-        // one-eval race at a graph boundary is possible and is <= 1.5% of a 69-eval run.
+        // The existing graph publication delivers ggml_cpu_prof_barrier_on before worker execution.
         const int64_t tt0 = (ggml_cpu_prof_nt_ns != NULL && ggml_cpu_prof_barrier_on) ? ggml_time_us() : 0;
 #endif
 
@@ -5723,13 +5736,23 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     if (n_threads > 1) {
         #pragma omp parallel num_threads(n_threads)
         {
+#ifdef GGML_CPU_PROF
+            #pragma omp master
+#else
             #pragma omp single
+#endif
             {
                 // update the number of threads from the actual number of threads that we got from OpenMP
                 n_threads = omp_get_num_threads();
+#ifdef GGML_CPU_PROF
+                ggml_cpu_prof_prepare_graph(threadpool, n_threads);
+#endif
                 atomic_store_explicit(&threadpool->n_graph, n_threads, memory_order_relaxed);
             }
 
+#ifdef GGML_CPU_PROF
+            #pragma omp barrier
+#endif
             // Apply thread CPU mask and priority
             int ith = omp_get_thread_num();
 
@@ -5740,6 +5763,9 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
             ggml_graph_compute_thread(&threadpool->workers[ith]);
         }
     } else {
+#ifdef GGML_CPU_PROF
+        ggml_cpu_prof_prepare_graph(threadpool, 1);
+#endif
         atomic_store_explicit(&threadpool->n_graph, 1, memory_order_relaxed);
         ggml_graph_compute_thread(&threadpool->workers[0]);
     }
@@ -5748,6 +5774,10 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         GGML_LOG_WARN("cplan requested more threads (%d) than available (%d)\n", n_threads, threadpool->n_threads);
         n_threads = threadpool->n_threads;
     }
+
+#ifdef GGML_CPU_PROF
+    ggml_cpu_prof_prepare_graph(threadpool, n_threads);
+#endif
 
     // Kick all threads to start the new graph
     ggml_graph_compute_kickoff(threadpool, n_threads);
@@ -6296,12 +6326,16 @@ void ggml_cpu_init(void) {
 //
 // File format (tab separated):
 //   S <key-hex> <n_nodes>                                      one per distinct graph topology (op+name sequence)
-//   N <idx> <op> <name> <src0-name> <src1-name> <ne0> <ne1> <ne2> <ne3>   node table of the preceding S
-//   E <gi> <acc> <key-hex> <n_nodes> <nth> <t_open_us> <t_last_us> <tot_wall_us> <tot_compute_us>
+//   N/A <idx> <slot> <view_depth> <ordinal> <view_offset> <op> <dtype> <ne> <nb> <escaped_name>
+//   N is the node; A is the operand or its view ancestor. slot GGML_MAX_SRC is node view_src.
+//   E <gi> <acc> <key-hex> <n_nodes> <nth> <t_open_us> <t_last_us> <tot_wall_us> <tot_compute_us> <observer_prepare_us> <preparer_thread>
+//   X <reason>                                                 incomplete identity, if any
 //   W <idx>:<wall_us>:<compute_us> ...                         nodes with a non-zero delta of the preceding E
 //   T <truncated 0|1> <n_evals>                                trailer
 // tot_wall_us includes INF-70 SYNC-2 solo runs, which are charged to no node index: solo = tot_wall - sum(W wall).
-// Cost: thread 0, at graph start, one FNV-1a pass over the node names plus a copy of two uint64 arrays.
+// Dispatcher builds bounded identity and snapshots before work publication. The observer
+// field also includes legacy graph setup and prior EVAL finalization, ending at t_open.
+// The parent caller wall includes this delay and no subtraction corrects the observer.
 struct ggml_cpu_prof_eval_rec {
     uint64_t gi;
     int      acc;
@@ -6310,6 +6344,8 @@ struct ggml_cpu_prof_eval_rec {
     uint64_t key;
     int64_t  t_open;
     int64_t  t_last;
+    int64_t  observer_prepare_us;
+    int      preparer_thread;
     uint64_t tot_wall;
     uint64_t tot_comp;
     size_t   off;      // into ggml_cpu_prof_eval_buf, 2*n_nodes uint32 (wall, compute); SIZE_MAX = no node data
@@ -6317,7 +6353,8 @@ struct ggml_cpu_prof_eval_rec {
 struct ggml_cpu_prof_eval_shape {
     uint64_t key;
     int      n_nodes;
-    char *   text;     // pre-formatted N lines
+    size_t   descriptor_bytes;
+    void *   descriptors;   // fixed, zero-initialized descriptor rows, rendered once at exit
 };
 static int                               ggml_cpu_prof_eval_state  = -1;  // -1 unknown, 0 off, 1 on
 static struct ggml_cpu_prof_eval_rec *   ggml_cpu_prof_evals       = NULL;
@@ -6337,54 +6374,176 @@ static struct ggml_cpu_prof_eval_shape * ggml_cpu_prof_eval_shapes = NULL;
 static int                               ggml_cpu_prof_eval_shapes_n = 0;
 #define GGML_CPU_PROF_EVAL_MAX_U32 ((size_t) 1 << 28)   // 1 GiB of node deltas, then stop recording (T line says so)
 
-static uint64_t ggml_cpu_prof_eval_key(const struct ggml_cgraph * cgraph) {
-    uint64_t h = 1469598103934665603ULL;
-    for (int i = 0; i < cgraph->n_nodes; i++) {
-        const struct ggml_tensor * nd = cgraph->nodes[i];
-        h = (h ^ (uint64_t) (nd->op + 1)) * 1099511628211ULL;
-        for (const char * c = nd->name; *c; c++) {
-            h = (h ^ (uint64_t) (unsigned char) *c) * 1099511628211ULL;
-        }
-        h = (h ^ 0xffu) * 1099511628211ULL;
-    }
-    return h ^ (uint64_t) cgraph->n_nodes;
+// Tensor addresses are internal lookup keys only. The serialized identity contains graph
+// ordinals and tensor metadata. Allocate the bounded scratch once in the profiler owner.
+#define GGML_CPU_PROF_META_BYTES ((size_t)64 << 20)
+#define GGML_CPU_PROF_SCRATCH_BYTES ((size_t)8 << 20)
+#define GGML_CPU_PROF_VIEW_LIMIT 8
+#define GGML_CPU_PROF_SHAPE_LIMIT 4096
+
+struct ggml_cpu_prof_tensor_desc {
+    int64_t  ne[GGML_MAX_DIMS];
+    uint64_t nb[GGML_MAX_DIMS];
+    uint64_t view_offset;
+    int32_t node, slot, depth, ordinal, op, type;
+    char name[GGML_MAX_NAME];
+};
+
+static size_t ggml_cpu_prof_meta_bytes;
+static const char * ggml_cpu_prof_identity_failure;
+static struct ggml_cpu_prof_tensor_desc * ggml_cpu_prof_scratch;
+static struct ggml_hash_set ggml_cpu_prof_ordinal_map;
+static int * ggml_cpu_prof_ordinals;
+
+static bool ggml_cpu_prof_identity_fail(const char * reason) {
+    ggml_cpu_prof_identity_failure = reason;
+    ggml_cpu_prof_eval_truncated = 1;
+    return false;
 }
 
-static void ggml_cpu_prof_eval_note_shape(const struct ggml_cgraph * cgraph, uint64_t key) {
-    for (int i = 0; i < ggml_cpu_prof_eval_shapes_n; i++) {
-        if (ggml_cpu_prof_eval_shapes[i].key == key) {
-            return;
+static bool ggml_cpu_prof_describe(size_t * count, const struct ggml_tensor * tensor,
+                                  int node, int slot, int depth, int ordinal) {
+    if (*count == GGML_CPU_PROF_SCRATCH_BYTES / sizeof(*ggml_cpu_prof_scratch)) {
+        return ggml_cpu_prof_identity_fail("topology_scratch_cap");
+    }
+    const char * name_end = memchr(tensor->name, '\0', sizeof(tensor->name));
+    if (!name_end) {
+        return ggml_cpu_prof_identity_fail("unterminated_tensor_name");
+    }
+    struct ggml_cpu_prof_tensor_desc * dst = &ggml_cpu_prof_scratch[(*count)++];
+    memset(dst, 0, sizeof(*dst));
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        dst->ne[i] = tensor->ne[i];
+        dst->nb[i] = tensor->nb[i];
+    }
+    dst->view_offset = tensor->view_src ? tensor->view_offs : 0;
+    dst->node = node;
+    dst->slot = slot;
+    dst->depth = depth;
+    dst->ordinal = ordinal;
+    dst->op = tensor->op;
+    dst->type = tensor->type;
+    memcpy(dst->name, tensor->name, (size_t)(name_end - tensor->name));
+    return true;
+}
+
+static bool ggml_cpu_prof_describe_graph(const struct ggml_cgraph * graph, size_t * count) {
+    const size_t cap = GGML_CPU_PROF_SCRATCH_BYTES / sizeof(*ggml_cpu_prof_scratch);
+    if ((size_t)graph->n_nodes > cap) {
+        return ggml_cpu_prof_identity_fail("graph_node_cap");
+    }
+    if (!ggml_cpu_prof_scratch) {
+        ggml_cpu_prof_scratch = malloc(cap * sizeof(*ggml_cpu_prof_scratch));
+        ggml_cpu_prof_ordinal_map = ggml_hash_set_new(2 * cap + 1);
+        ggml_cpu_prof_ordinals = malloc(ggml_cpu_prof_ordinal_map.size * sizeof(*ggml_cpu_prof_ordinals));
+        if (!ggml_cpu_prof_scratch || !ggml_cpu_prof_ordinals || !ggml_cpu_prof_ordinal_map.keys ||
+                !ggml_cpu_prof_ordinal_map.used) {
+            return ggml_cpu_prof_identity_fail("topology_scratch_allocation");
         }
     }
-    struct ggml_cpu_prof_eval_shape * ns = (struct ggml_cpu_prof_eval_shape *) realloc(ggml_cpu_prof_eval_shapes,
-        (size_t) (ggml_cpu_prof_eval_shapes_n + 1) * sizeof(struct ggml_cpu_prof_eval_shape));
-    if (ns == NULL) {
-        ggml_cpu_prof_eval_truncated = 1;
-        return;
+    struct ggml_hash_set * map = &ggml_cpu_prof_ordinal_map;
+    ggml_hash_set_reset(map);
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        const size_t position = ggml_hash_insert(map, graph->nodes[i]);
+        if (position == GGML_HASHSET_ALREADY_EXISTS) {
+            return ggml_cpu_prof_identity_fail("duplicate_node_ordinal");
+        }
+        ggml_cpu_prof_ordinals[position] = i + 1;
     }
-    ggml_cpu_prof_eval_shapes = ns;
-    const size_t per = 64 + 3*GGML_MAX_NAME + 4*24;
-    char * text = (char *) malloc((size_t) cgraph->n_nodes * per + 1);
-    if (text == NULL) {
-        ggml_cpu_prof_eval_truncated = 1;
-        return;
-    }
-    size_t len = 0;
-    text[0] = '\0';
-    for (int i = 0; i < cgraph->n_nodes; i++) {
-        const struct ggml_tensor * nd = cgraph->nodes[i];
-        const int w = snprintf(text + len, per, "N\t%d\t%s\t%s\t%s\t%s\t%lld\t%lld\t%lld\t%lld\n", i,
-                               ggml_op_name(nd->op), nd->name,
-                               nd->src[0] ? nd->src[0]->name : "-", nd->src[1] ? nd->src[1]->name : "-",
-                               (long long) nd->ne[0], (long long) nd->ne[1], (long long) nd->ne[2], (long long) nd->ne[3]);
-        if (w > 0) {
-            len += ((size_t) w < per) ? (size_t) w : per - 1;
+    int external = 0;
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        struct ggml_tensor * node = graph->nodes[i];
+        if (!ggml_cpu_prof_describe(count, node, i, -1, 0, i + 1)) {
+            return false;
+        }
+        for (int slot = 0; slot <= GGML_MAX_SRC; ++slot) {
+            struct ggml_tensor * src = slot == GGML_MAX_SRC ? node->view_src : node->src[slot];
+            for (int depth = 0; src; ++depth, src = src->view_src) {
+                if (depth == GGML_CPU_PROF_VIEW_LIMIT) {
+                    return ggml_cpu_prof_identity_fail("unsupported_or_cyclic_view_chain");
+                }
+                const size_t position = ggml_hash_find(map, src);
+                if (position == GGML_HASHSET_FULL) {
+                    return ggml_cpu_prof_identity_fail("topology_ordinal_cap");
+                }
+                if (!ggml_bitset_get(map->used, position)) {
+                    ggml_hash_find_or_insert(map, src);
+                    ggml_cpu_prof_ordinals[position] = --external;
+                }
+                if (!ggml_cpu_prof_describe(count, src, i, slot, depth, ggml_cpu_prof_ordinals[position])) {
+                    return false;
+                }
+            }
         }
     }
-    struct ggml_cpu_prof_eval_shape * s = &ggml_cpu_prof_eval_shapes[ggml_cpu_prof_eval_shapes_n++];
-    s->key     = key;
-    s->n_nodes = cgraph->n_nodes;
-    s->text    = text;
+    return true;
+}
+
+static uint64_t ggml_cpu_prof_eval_identity(const struct ggml_cgraph * graph) {
+    size_t count = 0;
+    if (!ggml_cpu_prof_describe_graph(graph, &count)) {
+        return 0;
+    }
+    const size_t bytes = count * sizeof(*ggml_cpu_prof_scratch);
+    const unsigned char * data = (const unsigned char *) ggml_cpu_prof_scratch;
+    uint64_t key = 1469598103934665603ULL ^ (uint64_t)graph->n_nodes;
+    for (size_t i = 0; i < bytes; ++i) {
+        key = (key ^ data[i]) * 1099511628211ULL;
+    }
+    for (int i = 0; i < ggml_cpu_prof_eval_shapes_n; ++i) {
+        const struct ggml_cpu_prof_eval_shape * shape = &ggml_cpu_prof_eval_shapes[i];
+        if (shape->key == key) {
+            if (shape->n_nodes != graph->n_nodes || shape->descriptor_bytes != bytes ||
+                    memcmp(shape->descriptors, data, bytes) != 0) {
+                ggml_cpu_prof_identity_fail("topology_hash_collision");
+            }
+            return key;
+        }
+    }
+    if (bytes > GGML_CPU_PROF_META_BYTES - ggml_cpu_prof_meta_bytes ||
+            ggml_cpu_prof_eval_shapes_n == GGML_CPU_PROF_SHAPE_LIMIT) {
+        ggml_cpu_prof_identity_fail("retained_topology_cap");
+        return 0;
+    }
+    struct ggml_cpu_prof_eval_shape * shapes = realloc(ggml_cpu_prof_eval_shapes,
+        (size_t)(ggml_cpu_prof_eval_shapes_n + 1) * sizeof(*shapes));
+    if (!shapes) {
+        ggml_cpu_prof_identity_fail("topology_table_allocation");
+        return 0;
+    }
+    ggml_cpu_prof_eval_shapes = shapes;
+    void * owned = malloc(bytes ? bytes : 1);
+    if (!owned) {
+        ggml_cpu_prof_identity_fail("topology_descriptor_allocation");
+        return 0;
+    }
+    memcpy(owned, data, bytes);
+    shapes[ggml_cpu_prof_eval_shapes_n++] = (struct ggml_cpu_prof_eval_shape){key, graph->n_nodes, bytes, owned};
+    ggml_cpu_prof_meta_bytes += bytes;
+    return key;
+}
+
+static void ggml_cpu_prof_eval_write_shape(FILE * f, const struct ggml_cpu_prof_eval_shape * shape) {
+    const struct ggml_cpu_prof_tensor_desc * rows = shape->descriptors;
+    fprintf(f, "S\t%016llx\t%d\n", (unsigned long long)shape->key, shape->n_nodes);
+    for (size_t i = 0; i < shape->descriptor_bytes / sizeof(*rows); ++i) {
+        const struct ggml_cpu_prof_tensor_desc * r = &rows[i];
+        fprintf(f, "%c\t%d\t%d\t%d\t%d\t%llu\t%s\t%s\t%lld,%lld,%lld,%lld\t%llu,%llu,%llu,%llu\t",
+                r->slot < 0 ? 'N' : 'A', r->node, r->slot, r->depth, r->ordinal,
+                (unsigned long long)r->view_offset, ggml_op_name(r->op), ggml_type_name(r->type),
+                (long long)r->ne[0], (long long)r->ne[1], (long long)r->ne[2], (long long)r->ne[3],
+                (unsigned long long)r->nb[0], (unsigned long long)r->nb[1],
+                (unsigned long long)r->nb[2], (unsigned long long)r->nb[3]);
+        for (size_t c = 0; c < sizeof(r->name) && r->name[c]; ++c) {
+            const unsigned char ch = r->name[c];
+            if (ch < 32 || ch >= 127 || ch == '%') {
+                fprintf(f, "%%%02x", (unsigned)ch);
+            } else {
+                fputc(ch, f);
+            }
+        }
+        fputc('\n', f);
+    }
 }
 
 static void ggml_cpu_prof_eval_close(void) {
@@ -6417,16 +6576,16 @@ static void ggml_cpu_prof_eval_write(void) {
         fprintf(stderr, "[cpu_prof] could not open GGML_CPU_PROF_EVAL_FILE=%s\n", path);
         return;
     }
-    fprintf(f, "# ggml-cpu-prof-eval/1 units=us clock=CLOCK_MONOTONIC\n");
+    fprintf(f, "# ggml-cpu-prof-eval/2 units=us clock=CLOCK_MONOTONIC origin=prepublication\n");
     for (int i = 0; i < ggml_cpu_prof_eval_shapes_n; i++) {
-        fprintf(f, "S\t%016llx\t%d\n", (unsigned long long) ggml_cpu_prof_eval_shapes[i].key, ggml_cpu_prof_eval_shapes[i].n_nodes);
-        fputs(ggml_cpu_prof_eval_shapes[i].text, f);
+        ggml_cpu_prof_eval_write_shape(f, &ggml_cpu_prof_eval_shapes[i]);
     }
     for (size_t e = 0; e < ggml_cpu_prof_evals_n; e++) {
         const struct ggml_cpu_prof_eval_rec * r = &ggml_cpu_prof_evals[e];
-        fprintf(f, "E\t%llu\t%d\t%016llx\t%d\t%d\t%lld\t%lld\t%llu\t%llu\n", (unsigned long long) r->gi, r->acc,
+        fprintf(f, "E\t%llu\t%d\t%016llx\t%d\t%d\t%lld\t%lld\t%llu\t%llu\t%lld\t%d\n", (unsigned long long) r->gi, r->acc,
                 (unsigned long long) r->key, r->n_nodes, r->nth, (long long) r->t_open, (long long) r->t_last,
-                (unsigned long long) r->tot_wall, (unsigned long long) r->tot_comp);
+                (unsigned long long) r->tot_wall, (unsigned long long) r->tot_comp,
+                (long long) r->observer_prepare_us, r->preparer_thread);
         if (r->off != SIZE_MAX) {
             fputs("W", f);
             const uint32_t * b = ggml_cpu_prof_eval_buf + r->off;
@@ -6438,13 +6597,16 @@ static void ggml_cpu_prof_eval_write(void) {
             fputs("\n", f);
         }
     }
+    if (ggml_cpu_prof_identity_failure) {
+        fprintf(f, "X\t%s\n", ggml_cpu_prof_identity_failure);
+    }
     fprintf(f, "T\t%d\t%llu\n", ggml_cpu_prof_eval_truncated, (unsigned long long) ggml_cpu_prof_evals_n);
     fclose(f);
     fprintf(stderr, "[cpu_prof] wrote %s (%llu evals)\n", path, (unsigned long long) ggml_cpu_prof_evals_n);
 }
 
-// thread 0, at graph start, right after the INF-70 setup (so the node accumulators already cover n_nodes when acc)
-static void ggml_cpu_prof_eval_open(const struct ggml_cgraph * cgraph, uint64_t gi, int nth, int acc) {
+// Dispatcher, after INF-70 setup and before any worker can enter the node loop.
+static void ggml_cpu_prof_eval_open(const struct ggml_cgraph * cgraph, uint64_t gi, int nth, int acc, int64_t observer_start) {
     if (ggml_cpu_prof_eval_state < 0) {
         ggml_cpu_prof_eval_state = getenv("GGML_CPU_PROF_EVAL_FILE") != NULL ? 1 : 0;
         if (ggml_cpu_prof_eval_state) {
@@ -6455,7 +6617,6 @@ static void ggml_cpu_prof_eval_open(const struct ggml_cgraph * cgraph, uint64_t 
         return;
     }
     ggml_cpu_prof_eval_close();
-    const int64_t t_open = ggml_time_us();
     if (ggml_cpu_prof_eval_truncated) {
         return;
     }
@@ -6469,11 +6630,13 @@ static void ggml_cpu_prof_eval_open(const struct ggml_cgraph * cgraph, uint64_t 
         ggml_cpu_prof_evals     = ne;
         ggml_cpu_prof_evals_cap = cap;
     }
-    const uint64_t key = ggml_cpu_prof_eval_key(cgraph);
-    ggml_cpu_prof_eval_note_shape(cgraph, key);
+    const uint64_t key = ggml_cpu_prof_eval_identity(cgraph);
+    if (ggml_cpu_prof_eval_truncated) {
+        return;
+    }
     struct ggml_cpu_prof_eval_rec * r = &ggml_cpu_prof_evals[ggml_cpu_prof_evals_n];
     r->gi = gi; r->acc = acc; r->n_nodes = cgraph->n_nodes; r->nth = nth; r->key = key;
-    r->t_open = t_open; r->t_last = t_open; r->tot_wall = 0; r->tot_comp = 0; r->off = SIZE_MAX;
+    r->tot_wall = 0; r->tot_comp = 0; r->off = SIZE_MAX;
     if (acc && cgraph->n_nodes <= ggml_cpu_prof_node_cap) {
         const size_t need = 2*(size_t) cgraph->n_nodes;
         if (ggml_cpu_prof_eval_buf_n + need > GGML_CPU_PROF_EVAL_MAX_U32) {
@@ -6513,7 +6676,16 @@ static void ggml_cpu_prof_eval_open(const struct ggml_cgraph * cgraph, uint64_t 
     }
     ggml_cpu_prof_eval_prev_tw = ggml_cpu_prof_total_wall_ns;
     ggml_cpu_prof_eval_prev_tc = ggml_cpu_prof_total_ns;
-    ggml_cpu_prof_eval_t_last  = t_open;
+    const int64_t t_open = ggml_time_us();
+    r->t_open = t_open;
+    r->t_last = t_open;
+    r->observer_prepare_us = observer_start ? t_open - observer_start : 0;
+#ifdef GGML_USE_OPENMP
+    r->preparer_thread = omp_get_thread_num();
+#else
+    r->preparer_thread = 0;
+#endif
+    ggml_cpu_prof_eval_t_last = t_open;
     ggml_cpu_prof_evals_n++;
     ggml_cpu_prof_eval_is_open = 1;
 }

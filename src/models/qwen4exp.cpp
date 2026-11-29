@@ -757,7 +757,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
     k_all = ggml_view_3d(ctx0, k_all, idx_dim, n_kv, n_stream, k_all->nb[2], k_all->nb[3], 0);
 
     // gathers per stream: blk_cells row s indexes stream s's own cells
+#ifdef GGML_CPU_PROF
+    static const bool profiler_names = std::getenv("GGML_CPU_PROF") != nullptr &&
+                                       std::getenv("GGML_CPU_PROF_EVAL_FILE") != nullptr;
+    const auto name = [&](ggml_tensor * node, const char * role, int64_t member = -1) {
+        if (profiler_names) {
+            ggml_format_name(node, "%s-%d-%lld", role, il, (long long) member);
+        }
+    };
+#endif
     ggml_tensor * members = ggml_get_rows(ctx0, k_all, inp->blk_cells);
+#ifdef GGML_CPU_PROF
+    name(members, "qsa_key_gather");
+#endif
     members = ggml_reshape_4d(ctx0, members, idx_dim, r, n_blocks, n_stream);
 
     // mean over the block members; r is small, so summing slices beats a transpose plus sum_rows
@@ -766,32 +778,70 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         ggml_tensor * slice = ggml_cont(ctx0,
                 ggml_view_3d(ctx0, members, idx_dim, n_blocks, n_stream,
                         members->nb[2], members->nb[3], i*members->nb[1]));
-        pooled = pooled ? ggml_add(ctx0, pooled, slice) : slice;
+#ifdef GGML_CPU_PROF
+        name(slice, "qsa_key_copy", i);
+#endif
+        if (pooled) {
+            pooled = ggml_add(ctx0, pooled, slice);
+#ifdef GGML_CPU_PROF
+            name(pooled, "qsa_key_pool_add", i);
+#endif
+        } else {
+            pooled = slice;
+        }
     }
     pooled = ggml_scale(ctx0, pooled, 1.0f/(float) r);
     cb(pooled, "indexer_k_pooled", il);
+#ifdef GGML_CPU_PROF
+    name(pooled, "qsa_key_scale");
+#endif
 
     // rope wants [n_dims, n_head, n_tokens]: lay every stream's blocks flat, split after.
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_blocks*n_stream);
     pooled = build_norm(pooled, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
+#ifdef GGML_CPU_PROF
+    if (pooled->op == GGML_OP_MUL && pooled->src[0] && pooled->src[0]->op == GGML_OP_RMS_NORM) {
+        name(pooled->src[0], "qsa_key_rms");
+        name(pooled, "qsa_key_norm_weight");
+    } else if (pooled->op == GGML_OP_RMS_NORM) {
+        name(pooled, "qsa_key_rms");
+    }
+#endif
     pooled = ggml_rope_multi(ctx0, pooled, inp->blk_pos, nullptr,
             n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
             ext_factor, attn_factor, beta_fast, beta_slow);
+#ifdef GGML_CPU_PROF
+    name(pooled, "qsa_key_rope");
+#endif
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, n_blocks, n_stream);
     cb(pooled, "indexer_k", il);
 
     ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
     q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
     q = build_norm(q, model.layers[il].index_q_norm, nullptr, LLM_NORM_RMS, il);
+#ifdef GGML_CPU_PROF
+    if (q->op == GGML_OP_MUL && q->src[0] && q->src[0]->op == GGML_OP_RMS_NORM) {
+        name(q->src[0], "qsa_query_rms");
+        name(q, "qsa_query_norm_weight");
+    } else if (q->op == GGML_OP_RMS_NORM) {
+        name(q, "qsa_query_rms");
+    }
+#endif
     q = ggml_rope_multi(ctx0, q, inp_pos, nullptr,
             n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
             ext_factor, attn_factor, beta_fast, beta_slow);
     cb(q, "indexer_q", il);
+#ifdef GGML_CPU_PROF
+    name(q, "qsa_query_rope");
+#endif
 
     // rectify each head dot product before the sum, as in the DeepSeek lightning indexer
     // mul_mat matches ne[2], so the queries of stream s only meet the blocks of stream s
     ggml_tensor * score = ggml_mul_mat(ctx0, pooled,
             ggml_reshape_3d(ctx0, ggml_cont(ctx0, q), idx_dim, n_idx_h*n_tps, n_stream));
+#ifdef GGML_CPU_PROF
+    name(score, "qsa_query_score");
+#endif
     score = ggml_reshape_4d(ctx0, score, n_blocks, n_idx_h, n_tps, n_stream);
     score = ggml_relu(ctx0, score);
     score = ggml_cont(ctx0, ggml_permute(ctx0, score, 1, 0, 2, 3));

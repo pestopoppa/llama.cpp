@@ -1523,6 +1523,8 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+#include "llama-cpu-prof-span.h"
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     // C17-FIX-LAZY: a deferred logits download must complete BEFORE this ubatch's graph is reset/rebuilt
     // (graph_compute's flush runs after the rebuild, when the tensor may already belong to the new graph)
@@ -1705,7 +1707,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             }
         }
     }
-    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    const auto status = [&]() {
+#ifdef GGML_CPU_PROF
+        llama_cpu_prof_span<false> span("graph_compute", this, ubatch.n_tokens, (int) gtype);
+#endif
+        return graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    }();
     if (getenv("GGML_FUSED_DUMP_GLAYERS") != NULL && ubatch.n_tokens == 1) {
         const ggml_tensor * tk = res->get_inp_tokens();
         fprintf(stderr, "after compute:  inp_tokens %02x %02x %02x %02x\n",
