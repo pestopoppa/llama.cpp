@@ -181,8 +181,11 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
     GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
     const int gqa_ratio = Q->ne[2] / K->ne[2];
 
-    // On Volta the GQA optimizations aren't as impactful vs. minimizing wasted compute:
-    if (cc == GGML_CUDA_CC_VOLTA) {
+    // On Volta the GQA optimizations aren't as impactful vs. minimizing wasted compute.
+    // Also when attention sinks are present (DKQ <= 256), pick ncols2 dividing gqa_ratio so
+    // sinks_f[jc % ncols2] never reads out of bounds on padded GQA columns (#32813, zero VGPR/SGPR cost).
+    const bool sinks_exact_gqa = (DKQ <= 256) && (dst->src[4] != nullptr);
+    if (cc == GGML_CUDA_CC_VOLTA || sinks_exact_gqa) {
         if (use_gqa_opt && gqa_ratio % 8 == 0) {
             ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 8>(ctx, dst);
             return;
