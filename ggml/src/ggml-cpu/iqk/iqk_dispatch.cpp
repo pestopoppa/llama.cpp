@@ -547,7 +547,17 @@ extern "C" bool ggml_iqk_try_mul_mat(const struct ggml_compute_params * params, 
     // Default OFF (GGML_QSPLIT unset).
     const int64_t grain      = (activation_type == GGML_TYPE_Q8_K) ? QK_K : 128;
     const int64_t ngrain_row = (ne10 + grain - 1) / grain;
+    static const int64_t priv_max_elems = []() -> int64_t {
+        const char * s = getenv("GGML_IQK_PRIV_MAX_ELEMS");
+        return (s && *s) ? (int64_t) atoll(s) : 0;
+    }();
+    const bool iqk_priv_small =
+        ne13 == 1 && ne12 == 1 && ne11 >= 2 && ne11 <= 4 &&
+        ne11 * ne10 <= priv_max_elems &&
+        params->wsize >= (size_t) nth * nbw3;
+
     const bool iqk_qsplit =
+        !iqk_priv_small &&
         iqk_qsplit_enabled() && nth > 1 && rows_total < nth &&
         (rows_total > 1 || ne10 >= iqk_qsplit_min());
 
@@ -563,6 +573,16 @@ extern "C" bool ggml_iqk_try_mul_mat(const struct ggml_compute_params * params, 
     if (iqk_batch1) {
         wdata += (size_t) ith * nbw3;
         iqk_quantize_activation(activation_type, (const float *) src1->data, wdata, ne10);
+    } else if (iqk_priv_small) {
+        // DS41F #35h: small-batch (ne11=2..4) private activation quantization eliminates ~280 96T barriers/step.
+        // Every thread quantizes the tiny 2..4 rows into its own L1D-hot slice; bit-identical to shared path.
+        wdata += (size_t) ith * nbw3;
+        for (int64_t i11 = 0; i11 < ne11; ++i11) {
+            iqk_quantize_activation(
+                activation_type,
+                (const float *) ((const char *) src1->data + i11 * nb11),
+                wdata + i11 * nbw1, ne10);
+        }
     } else if (iqk_qsplit) {
         // Grain: Q8_K quantizes 256 elements per block; Q8_2_X4 quantizes 32 and packs them in
         // groups of 4, so a segment must start on a 128-element boundary for the packed layout
@@ -952,9 +972,20 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
         (mmid_rowexact && (tA == GGML_TYPE_Q4_K || tA == GGML_TYPE_Q5_K) && max_cne1 <= ggml_cpu_rowexact_n()) ||
         (iqk_slab_weighted_all_enabled() && ids->ne[1] > 1)
     );
+    auto slab_expert_weight = [tA](int64_t cne1) -> int64_t {
+        // MXFP4 ZMM kernels read weight rows once per <=8-token chunk (memory-BW bound),
+        // so work scales primarily with chunk passes rather than linearly with cne1.
+        if (tA == GGML_TYPE_MXFP4) {
+            return ((cne1 + 7) / 8) * 16 + cne1;
+        }
+        return cne1;
+    };
     int64_t work_total = 0;
     for (int cur_a = 0; slab_weighted && cur_a < n_as; ++cur_a) {
-        work_total += matrix_row_counts[cur_a] * units_per_expert;
+        const int64_t cne1 = matrix_row_counts[cur_a];
+        if (cne1 > 0) {
+            work_total += slab_expert_weight(cne1) * units_per_expert;
+        }
     }
     const int64_t work0 = work_total * ith / nth;
     const int64_t work1 = work_total * (ith + 1) / nth;
@@ -969,13 +1000,14 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
         const char * A = (const char *) src0->data + (size_t) cur_a * src0->nb[2];
         const iqk_mmid * rmap = matrix_rows + (size_t) cur_a * n_ids * ids->ne[1];
         if (slab_weighted) {
-            const int64_t expert_work = cne1 * units_per_expert;
+            const int64_t ew = slab_expert_weight(cne1);
+            const int64_t expert_work = ew * units_per_expert;
             const int64_t local0 = work0 <= work_prefix ? 0 :
                 (work0 < work_prefix + expert_work ? work0 - work_prefix : expert_work);
             const int64_t local1 = work1 <= work_prefix ? 0 :
                 (work1 < work_prefix + expert_work ? work1 - work_prefix : expert_work);
-            const int64_t unit0 = (local0 + cne1 - 1) / cne1;
-            const int64_t unit1 = (local1 + cne1 - 1) / cne1;
+            const int64_t unit0 = (local0 + ew - 1) / ew;
+            const int64_t unit1 = (local1 + ew - 1) / ew;
             work_prefix += expert_work;
             if (unit0 < unit1) {
                 for (int64_t off = 0; off < cne1; off += 8) {
@@ -1484,9 +1516,18 @@ extern "C" bool ggml_iqk_try_moe_up_gate_slab(
     }
 
     const int64_t units_per_expert = ne01 / slab_gran;
+    auto slab_expert_weight = [tA](int64_t cne1) -> int64_t {
+        if (tA == GGML_TYPE_MXFP4) {
+            return ((cne1 + 7) / 8) * 16 + cne1;
+        }
+        return cne1;
+    };
     int64_t work_total = 0;
     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
-        work_total += matrix_row_counts[cur_a] * units_per_expert;
+        const int64_t cne1 = matrix_row_counts[cur_a];
+        if (cne1 > 0) {
+            work_total += slab_expert_weight(cne1) * units_per_expert;
+        }
     }
     const int64_t work0 = work_total * ith / nth;
     const int64_t work1 = work_total * (ith + 1) / nth;
@@ -1495,13 +1536,14 @@ extern "C" bool ggml_iqk_try_moe_up_gate_slab(
     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
         const int64_t cne1 = matrix_row_counts[cur_a];
         if (cne1 == 0) continue;
-        const int64_t expert_work = cne1 * units_per_expert;
+        const int64_t ew = slab_expert_weight(cne1);
+        const int64_t expert_work = ew * units_per_expert;
         const int64_t local0 = work0 <= work_prefix ? 0 :
             (work0 < work_prefix + expert_work ? work0 - work_prefix : expert_work);
         const int64_t local1 = work1 <= work_prefix ? 0 :
             (work1 < work_prefix + expert_work ? work1 - work_prefix : expert_work);
-        const int64_t unit0 = (local0 + cne1 - 1) / cne1;
-        const int64_t unit1 = (local1 + cne1 - 1) / cne1;
+        const int64_t unit0 = (local0 + ew - 1) / ew;
+        const int64_t unit1 = (local1 + ew - 1) / ew;
         work_prefix += expert_work;
         if (unit0 < unit1) {
             const char * Au = (const char *) Wu->data + (size_t) cur_a * Wu->nb[2];

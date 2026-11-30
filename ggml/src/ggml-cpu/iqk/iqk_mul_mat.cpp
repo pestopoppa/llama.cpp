@@ -738,9 +738,13 @@ static bool iqk_mul_mat_impl(long Nx, long Ny, long ne00,
         return true;
     }
 
-    auto nrc_x = (Nx/num_rows + nth - 1)/nth;
-    auto first_x = ith*nrc_x;
-    if (first_x + nrc_x > Nx/num_rows) nrc_x = Nx/num_rows - first_x;
+    const long n_blocks = Nx / num_rows;
+    const long first_x  = (n_blocks * ith) / nth;
+    const long end_x    = (n_blocks * (ith + 1)) / nth;
+    const long nrc_x    = end_x - first_x;
+    if (nrc_x <= 0) {
+        return true;
+    }
 
     DataInfo info{C + first_x*num_rows, (const char *)B, (size_t)stride_C, row_size_qy, 0, 1, nullptr, 0};
     info.allow_rowexact = rowexact;

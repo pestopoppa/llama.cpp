@@ -1667,6 +1667,12 @@ void ggml_compute_forward_mul_mat(
     const int64_t mm_t0 = ggml_cpu_prof_mm_enabled() ? ggml_time_us() : 0;
 #endif
 
+    // DS41F #35h: AVX-512 multi-column F32 and K-split F16 MUL_MAT fast paths
+    // (must run before iqk/llamafile, which otherwise claim skinny ne01<=64 F16/F32 shapes with <=24 active threads)
+    if (!params->use_ref && !ggml_cpu_rowexact_batch(params, ne11) && ggml_cpu_try_mul_mat_float_avx512(params, dst)) {
+        return;
+    }
+
 #if defined(GGML_USE_IQK_MULMAT)
     // iqk port: fast quantized GEMM (ik_llama kernels) for supported quant types.
     // Runtime-gated by env GGML_IQK=1; returns false (falls through) otherwise or
@@ -3053,16 +3059,18 @@ static bool ggml_cpu_node_is_solo(const struct ggml_tensor * node) {
     // Check both tensors: binary/unary/scale/dup/glu partition src[0], while fill partitions dst.
     const bool small_sum_rows = node->op == GGML_OP_SUM_ROWS && node->src[0] &&
         ggml_nelements(node) <= 4096 && ggml_nelements(node->src[0]) <= 4096;
-    if (!small_sum_rows && ggml_nrows(node) > 5) {
+    const bool small_hc_comb = node->op == GGML_OP_DSV4_HC_COMB &&
+        ggml_nelements(node) <= 1024;
+    if (!small_sum_rows && !small_hc_comb && ggml_nrows(node) > 5) {
         return false;
     }
-    if (!small_sum_rows && node->src[0] && ggml_nrows(node->src[0]) > 5) {
+    if (!small_sum_rows && !small_hc_comb && node->src[0] && ggml_nrows(node->src[0]) > 5) {
         return false;
     }
     if (ggml_nelements(node) > ggml_cpu_tiny_solo_max) {
         return false;
     }
-    if (ggml_nrows(node) > 1 && ggml_nelements(node) > ggml_cpu_tiny_solo_rows_max) {
+    if (!small_hc_comb && ggml_nrows(node) > 1 && ggml_nelements(node) > ggml_cpu_tiny_solo_rows_max) {
         return false;
     }
 
@@ -3080,6 +3088,7 @@ static bool ggml_cpu_node_is_solo(const struct ggml_tensor * node) {
         case GGML_OP_SIN:
         case GGML_OP_COS:
         case GGML_OP_SUM_ROWS:   // kernel is already ith==0 only
+        case GGML_OP_DSV4_HC_COMB:
         case GGML_OP_UNARY:
         case GGML_OP_GLU:
             return true;
@@ -3270,9 +3279,12 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_SUM:
         case GGML_OP_SUM_ROWS:
         case GGML_OP_MEAN:
-        case GGML_OP_ARGMAX:
             {
                 n_tasks = 1;
+            } break;
+        case GGML_OP_ARGMAX:
+            {
+                n_tasks = MIN(n_threads, MAX(1, (int) node->src[0]->ne[1]));
             } break;
         case GGML_OP_MEAN_D1:
             {
@@ -3885,6 +3897,10 @@ struct ggml_cplan ggml_graph_plan(
                             cur = ggml_type_size(GGML_TYPE_F32) * node->src[1]->ne[0] * n_tasks;
                         }
                     } break;
+                case GGML_OP_RMS_NORM:
+                    {
+                        cur = sizeof(double) * (size_t) n_tasks;
+                    } break;
                 case GGML_OP_COUNT_EQUAL:
                     {
                         cur = ggml_type_size(node->type)*n_tasks;
@@ -3906,6 +3922,13 @@ struct ggml_cplan ggml_graph_plan(
                                 cur *= n_tasks;
                             }
                         }
+                        if (node->src[0]->type == GGML_TYPE_F16 && node->src[1]->type == GGML_TYPE_F32 &&
+                                node->src[0]->ne[1] < n_tasks && node->src[1]->ne[1] <= 32) {
+                            const size_t ksplit_bytes = sizeof(float) * (size_t) n_tasks * (size_t) node->src[1]->ne[1];
+                            if (ksplit_bytes > cur) {
+                                cur = ksplit_bytes;
+                            }
+                        }
 #if defined(GGML_USE_IQK_MULMAT)
                         // Option R planner fix: the iqk Q8_0 route quantizes src1 to Q8_2_X4
                         // (36 B / 32), not Q8_0 (34 B / 32), and silently fell back to the native
@@ -3917,8 +3940,13 @@ struct ggml_cplan ggml_graph_plan(
                         if (node->src[0]->type == GGML_TYPE_Q8_0 && node->src[1]->type == GGML_TYPE_F32 &&
                                 node->src[1]->ne[0] % 32 == 0 &&
                                 node->src[1]->ne[1] >= ggml_iqk_q8_0_route_min_rows()) {
-                            const size_t iqk_act = (size_t) (node->src[1]->ne[0]/32) * 36 *
+                            size_t iqk_act = (size_t) (node->src[1]->ne[0]/32) * 36 *
                                 (size_t) (node->src[1]->ne[1]*node->src[1]->ne[2]*node->src[1]->ne[3]);
+                            if (node->src[1]->ne[2] == 1 && node->src[1]->ne[3] == 1 &&
+                                    node->src[1]->ne[1] <= 4 &&
+                                    node->src[1]->ne[0] * node->src[1]->ne[1] <= 32768) {
+                                iqk_act *= (size_t) n_tasks;
+                            }
                             cur = MAX(cur, iqk_act);
                         }
                         if (node->src[0]->type == GGML_TYPE_MXFP4 && node->src[1]->type == GGML_TYPE_F32 &&
