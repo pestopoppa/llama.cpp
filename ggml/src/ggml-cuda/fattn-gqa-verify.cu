@@ -196,30 +196,79 @@ static __device__ __forceinline__ void gv_compute_chunk(
                 S[nb][v] = S[nb][v] * scale + mv;
                 rmax[v] = fmaxf(rmax[v], S[nb][v]);
             }
+        }
+#if defined(__gfx90a__)
+        // Interleaved 4-chain DPP quad_perm (0 s_nop!) + ds_swizzle XOR-4/8 (replaces 16 ds_bpermutes)
+        asm volatile(
+            "s_nop 1\n\t"
+            "v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "v_max_f32_dpp %1, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "v_max_f32_dpp %2, %2, %2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "v_max_f32_dpp %3, %3, %3 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "v_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "v_max_f32_dpp %1, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "v_max_f32_dpp %2, %2, %2 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "v_max_f32_dpp %3, %3, %3 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0"
+            : "+v"(rmax[0]), "+v"(rmax[1]), "+v"(rmax[2]), "+v"(rmax[3]));
+#pragma unroll
+        for (int v = 0; v < 4; ++v) {
+            rmax[v] = fmaxf(rmax[v], __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(rmax[v]), (4 << 10) | 0x1f)));
+            rmax[v] = fmaxf(rmax[v], __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(rmax[v]), (8 << 10) | 0x1f)));
+        }
+#else
+#pragma unroll
+        for (int v = 0; v < 4; ++v) {
 #pragma unroll
             for (int off = 1; off < 16; off <<= 1) {
                 rmax[v] = fmaxf(rmax[v], __shfl_xor(rmax[v], off, 64));
             }
         }
+#endif
 
+        float rsum[4];
 #pragma unroll
         for (int v = 0; v < 4; ++v) {
             const float m_new = fmaxf(m_run[v], rmax[v]);
             alpha[v] = __expf(m_run[v] - m_new);
-            float rsum = 0.0f;
+            float rs = 0.0f;
 #pragma unroll
             for (int nb = 0; nb < GV_KC / 16; ++nb) {
                 const float p = __expf(S[nb][v] - m_new);
-                rsum += p;
+                rs += p;
                 sP[(4 * kq + v) * GV_PSTR + nb * 16 + li] = (_Float16) p;
             }
-#pragma unroll
-            for (int off = 1; off < 16; off <<= 1) {
-                rsum += __shfl_xor(rsum, off, 64);
-            }
-            l_run[v] = l_run[v] * alpha[v] + rsum;
+            rsum[v] = rs;
             m_run[v] = m_new;
         }
+#if defined(__gfx90a__)
+        // Interleaved 4-chain DPP quad_perm (0 s_nop!) + ds_swizzle XOR-4/8 (replaces 16 ds_bpermutes)
+        asm volatile(
+            "s_nop 1\n\t"
+            "v_add_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "v_add_f32_dpp %1, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "v_add_f32_dpp %2, %2, %2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "v_add_f32_dpp %3, %3, %3 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "v_add_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "v_add_f32_dpp %1, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "v_add_f32_dpp %2, %2, %2 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "v_add_f32_dpp %3, %3, %3 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0"
+            : "+v"(rsum[0]), "+v"(rsum[1]), "+v"(rsum[2]), "+v"(rsum[3]));
+#pragma unroll
+        for (int v = 0; v < 4; ++v) {
+            rsum[v] += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(rsum[v]), (4 << 10) | 0x1f));
+            rsum[v] += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(rsum[v]), (8 << 10) | 0x1f));
+            l_run[v] = l_run[v] * alpha[v] + rsum[v];
+        }
+#else
+#pragma unroll
+        for (int v = 0; v < 4; ++v) {
+#pragma unroll
+            for (int off = 1; off < 16; off <<= 1) {
+                rsum[v] += __shfl_xor(rsum[v], off, 64);
+            }
+            l_run[v] = l_run[v] * alpha[v] + rsum[v];
+        }
+#endif
     }
     __syncthreads();
     mid();

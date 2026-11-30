@@ -24,7 +24,8 @@ static __device__ __forceinline__ half2 q8_1_make_ds_isum(const float d, const f
     return make_half2(__float2half(d), __short_as_half(short(qsum)));
 }
 
-template <bool q4k_isum>
+// ds_mode: 0 = Q8_0 (d only, skip sum reduction), 1 = float sum (legacy/IQ), 2 = q4k_isum (int16 quantized sum)
+template <int ds_mode>
 __launch_bounds__(CUDA_QUANTIZE_BLOCK_SIZE, 1)
 static __global__ void quantize_q8_1(
         const float * x_ptr, void * vy_ptr,
@@ -35,9 +36,11 @@ static __global__ void quantize_q8_1(
     void        * GGML_CUDA_RESTRICT vy = vy_ptr;
     const int64_t i0 = (int64_t)blockDim.x*blockIdx.x + threadIdx.x;
 
+#if !defined(__gfx90a__)
     if (i0 >= ne0) {
         return;
     }
+#endif // !defined(__gfx90a__)
 
     const int64_t i3 = fastdiv(blockIdx.z, ne2);
     const int64_t i2 = blockIdx.z - i3*ne2.z;
@@ -56,37 +59,91 @@ static __global__ void quantize_q8_1(
     const int64_t iqs = i_cont % QK8_1; // quant index
 
     ggml_cuda_pdl_sync();
-    const float xi = i0 < ne00 ? x[i03*s03 + i02*s02 + i01*s01 + i00] : 0.0f;
+    const float xi = (i0 < ne0 && i0 < ne00) ? x[i03*s03 + i02*s02 + i01*s01 + i00] : 0.0f;
     float amax = fabsf(xi);
     float sum = 0.0f;
 
+#if defined(__gfx90a__)
+    if constexpr (ds_mode == 1) {
+        sum = xi;
+        amax = fmaxf(amax, quantize_q8_1_shuffle_xor_gfx90a<16>(amax));
+        sum += quantize_q8_1_shuffle_xor_gfx90a<16>(sum);
+        amax = fmaxf(amax, quantize_q8_1_shuffle_xor_gfx90a<8>(amax));
+        sum += quantize_q8_1_shuffle_xor_gfx90a<8>(sum);
+        amax = fmaxf(amax, quantize_q8_1_shuffle_xor_gfx90a<4>(amax));
+        sum += quantize_q8_1_shuffle_xor_gfx90a<4>(sum);
+        asm volatile(
+            "s_nop 1\n\t"
+            "v_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "s_nop 0\n\t"
+            "v_add_f32_dpp %1, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "s_nop 0\n\t"
+            "v_add_f32_dpp %1, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0"
+            : "+v"(amax), "+v"(sum));
+    } else {
+        amax = fmaxf(amax, quantize_q8_1_shuffle_xor_gfx90a<16>(amax));
+        amax = fmaxf(amax, quantize_q8_1_shuffle_xor_gfx90a<8>(amax));
+        amax = fmaxf(amax, quantize_q8_1_shuffle_xor_gfx90a<4>(amax));
+        asm volatile(
+            "s_nop 1\n\t"
+            "v_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "s_nop 1\n\t"
+            "v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0"
+            : "+v"(amax));
+    }
+    __builtin_amdgcn_wave_barrier();
+    if constexpr (ds_mode == 2) {
+        const float d_q = amax / 127.0f;
+        float qs_sum = amax == 0.0f ? 0.0f : float(int8_t(roundf(xi / d_q)));
+        qs_sum += quantize_q8_1_shuffle_xor_gfx90a<16>(qs_sum);
+        qs_sum += quantize_q8_1_shuffle_xor_gfx90a<8>(qs_sum);
+        qs_sum += quantize_q8_1_shuffle_xor_gfx90a<4>(qs_sum);
+        asm volatile(
+            "s_nop 1\n\t"
+            "v_add_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "s_nop 1\n\t"
+            "v_add_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0"
+            : "+v"(qs_sum));
+        __builtin_amdgcn_wave_barrier();
+        sum = qs_sum;
+    }
+    if (i0 >= ne0) {
+        return;
+    }
+#else
     amax = warp_reduce_max<QK8_1>(amax);
-    if constexpr (!q4k_isum) {
+    if constexpr (ds_mode == 1) {
         sum = warp_reduce_sum<QK8_1>(xi);
     }
+#endif // defined(__gfx90a__)
 
     const float  d = amax / 127.0f;
     const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
 
     y[ib].qs[iqs] = q;
 
-    if constexpr (q4k_isum) {
+#if !defined(__gfx90a__)
+    if constexpr (ds_mode == 2) {
         // float sum of int8 values is exact (|sum| <= 4064 < 2^24)
         sum = warp_reduce_sum<QK8_1>(float(q));
     }
+#endif // !defined(__gfx90a__)
 
     if (iqs > 0) {
         return;
     }
 
-    if constexpr (q4k_isum) {
+    if constexpr (ds_mode == 2) {
         y[ib].ds = q8_1_make_ds_isum(d, sum);
+    } else if constexpr (ds_mode == 0) {
+        y[ib].ds = make_half2(d, 0.0f);
     } else {
         y[ib].ds = make_half2(d, sum);
     }
 }
 
-template <bool q4k_isum>
+template <int ds_mode>
 __launch_bounds__(CUDA_QUANTIZE_BLOCK_SIZE, 1)
 static __global__ void quantize_q8_1_1d(
         const float * x_ptr, void * vy_ptr, const int64_t ne00, const int64_t ne0) {
@@ -117,7 +174,7 @@ static __global__ void quantize_q8_1_1d(
     float sum = 0.0f;
 
 #if defined(__gfx90a__)
-    if constexpr (!q4k_isum) {
+    if constexpr (ds_mode == 1) {
         sum = xi;
         amax = fmaxf(amax, quantize_q8_1_shuffle_xor_gfx90a<16>(amax));
         sum += quantize_q8_1_shuffle_xor_gfx90a<16>(sum);
@@ -147,7 +204,7 @@ static __global__ void quantize_q8_1_1d(
             : "+v"(amax));
     }
     __builtin_amdgcn_wave_barrier();
-    if constexpr (q4k_isum) {
+    if constexpr (ds_mode == 2) {
         // Quantized-sum reduction before the out-of-range exit, with the same swizzle/DPP pattern as above
         // (float adds of int8 values are exact). Replaces the float sum, which this layout does not store.
         const float d_q = amax / 127.0f;
@@ -169,7 +226,7 @@ static __global__ void quantize_q8_1_1d(
     }
 #else
     amax = warp_reduce_max<QK8_1>(amax);
-    if constexpr (!q4k_isum) {
+    if constexpr (ds_mode == 1) {
         sum = warp_reduce_sum<QK8_1>(xi);
     }
 #endif // defined(__gfx90a__)
@@ -180,7 +237,7 @@ static __global__ void quantize_q8_1_1d(
     y[ib].qs[iqs] = q;
 
 #if !defined(__gfx90a__)
-    if constexpr (q4k_isum) {
+    if constexpr (ds_mode == 2) {
         sum = warp_reduce_sum<QK8_1>(float(q)); // exact: int8 values, |sum| <= 4064
     }
 #endif // !defined(__gfx90a__)
@@ -189,8 +246,10 @@ static __global__ void quantize_q8_1_1d(
         return;
     }
 
-    if constexpr (q4k_isum) {
+    if constexpr (ds_mode == 2) {
         y[ib].ds = q8_1_make_ds_isum(d, sum);
+    } else if constexpr (ds_mode == 0) {
+        y[ib].ds = make_half2(d, 0.0f);
     } else {
         y[ib].ds = make_half2(d, sum);
     }
@@ -579,26 +638,30 @@ void quantize_row_q8_1_cuda(
     GGML_ASSERT(ne0 % QK8_1 == 0);
 
     const bool is_1d = ne1 == 1 && ne2 == 1 && ne3 == 1;
-    const int block_size_x = is_1d && ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_CDNA2 ?
-        64 : CUDA_QUANTIZE_BLOCK_SIZE;
+    const bool is_cdna2 = ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_CDNA2;
+    const int block_size_x = is_cdna2 ? 64 : CUDA_QUANTIZE_BLOCK_SIZE;
     const int64_t block_num_x = (ne0 + block_size_x - 1) / block_size_x;
     const dim3 num_blocks(block_num_x, ne1, ne2*ne3);
     const dim3 block_size(block_size_x, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(num_blocks, block_size, 0, stream);
-    // q4_K MMVQ consumers read the exact quantized block sum from ds.y (C6-Q4-MMVQ-FIX isum).
-    const bool q4k_isum = type_src0 == GGML_TYPE_Q4_K;
+    // ds_mode: 0 = Q8_0 (d only), 2 = Q4_K (exact int16 qsum, C6-Q4-MMVQ-FIX), 1 = float sum
+    const int ds_mode = (type_src0 == GGML_TYPE_Q8_0) ? 0 : (type_src0 == GGML_TYPE_Q4_K ? 2 : 1);
     if (is_1d) {
-        if (q4k_isum) {
-            ggml_cuda_kernel_launch(quantize_q8_1_1d<true>, launch_params, x, vy, ne00, ne0);
+        if (ds_mode == 0) {
+            ggml_cuda_kernel_launch(quantize_q8_1_1d<0>, launch_params, x, vy, ne00, ne0);
+        } else if (ds_mode == 2) {
+            ggml_cuda_kernel_launch(quantize_q8_1_1d<2>, launch_params, x, vy, ne00, ne0);
         } else {
-            ggml_cuda_kernel_launch(quantize_q8_1_1d<false>, launch_params, x, vy, ne00, ne0);
+            ggml_cuda_kernel_launch(quantize_q8_1_1d<1>, launch_params, x, vy, ne00, ne0);
         }
     } else {
         const uint3 ne2_fastdiv = init_fastdiv_values(ne2);
-        if (q4k_isum) {
-            ggml_cuda_kernel_launch(quantize_q8_1<true>, launch_params, x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
+        if (ds_mode == 0) {
+            ggml_cuda_kernel_launch(quantize_q8_1<0>, launch_params, x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
+        } else if (ds_mode == 2) {
+            ggml_cuda_kernel_launch(quantize_q8_1<2>, launch_params, x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
         } else {
-            ggml_cuda_kernel_launch(quantize_q8_1<false>, launch_params, x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
+            ggml_cuda_kernel_launch(quantize_q8_1<1>, launch_params, x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
         }
     }
 }

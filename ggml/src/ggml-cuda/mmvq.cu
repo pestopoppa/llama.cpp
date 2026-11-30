@@ -2362,7 +2362,9 @@ struct mmvq_q8_1_graph_arena {
 struct mmvq_q8_1_graph_cache_entry {
     const ggml_tensor * src1 = nullptr;
     ggml_type type = GGML_TYPE_COUNT;
-    bool q4k_isum = false; // ds.y holds the int16 quantized sum (q4_K consumers) instead of the float sum
+    int ds_mode = 1; // 0 = Q8_0 d-only, 1 = float sum, 2 = q4k_isum int16
+    bool contiguous = false;
+    int64_t total_rows = 0;
     int64_t ne[GGML_MAX_DIMS] = {};
     size_t nb[GGML_MAX_DIMS] = {};
     int64_t ne10_padded = 0;
@@ -2415,12 +2417,40 @@ static bool mmvq_q8_1_reuse_batch_enabled() {
     return on;
 }
 
+static bool mmvq_q8_1_reuse_moe_enabled() {
+    static const bool on = [] {
+        const char * v = getenv("GGML_HIP_Q8_1_REUSE_MOE");
+        return v == nullptr || atoi(v) != 0; // default ON (=0 disables for A/B)
+    }();
+    return on;
+}
+
+static const ggml_tensor * mmvq_q8_1_canonical_src1(const ggml_tensor * src1) {
+    const ggml_tensor * cur = src1;
+    while (cur->view_src != nullptr &&
+           cur->view_offs == 0 &&
+           ggml_is_contiguous(cur) &&
+           ggml_is_contiguous(cur->view_src) &&
+           cur->type == cur->view_src->type &&
+           cur->ne[0] == cur->view_src->ne[0] &&
+           ggml_nelements(cur) == ggml_nelements(cur->view_src)) {
+        cur = cur->view_src;
+    }
+    return cur;
+}
+
 static bool mmvq_q8_1_graph_cache_matches(
-        const mmvq_q8_1_graph_cache_entry & entry, const ggml_tensor * src1,
-        const int64_t ne10_padded, const size_t q8_1_size, const bool q4k_isum) {
-    if (entry.src1 != src1 || entry.type != src1->type || entry.q4k_isum != q4k_isum ||
-        entry.ne10_padded != ne10_padded || entry.q8_1_size != q8_1_size) {
+        const mmvq_q8_1_graph_cache_entry & entry, const ggml_tensor * cache_src1,
+        const ggml_tensor * src1, const bool is_cont, const int64_t total_rows,
+        const int64_t ne10_padded, const size_t q8_1_size, const int ds_mode) {
+    const bool ds_ok = (entry.ds_mode == ds_mode) || (ds_mode == 0 && entry.ds_mode == 1);
+    if (entry.src1 != cache_src1 || entry.type != src1->type || !ds_ok ||
+        entry.ne10_padded != ne10_padded || entry.q8_1_size != q8_1_size ||
+        entry.total_rows != total_rows || entry.ne[0] != src1->ne[0]) {
         return false;
+    }
+    if (is_cont && entry.contiguous) {
+        return true;
     }
     for (int i = 0; i < GGML_MAX_DIMS; ++i) {
         if (entry.ne[i] != src1->ne[i] || entry.nb[i] != src1->nb[i]) {
@@ -2515,9 +2545,16 @@ void ggml_cuda_mul_mat_vec_q(
 
     bool reuse_src1_q8_1 = false;
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GRAPHS)
-    const bool cache_eligible = ctx.curr_stream_no == 0 && ids == nullptr &&
+    const int64_t total_rows = ne11 * ne12;
+    const bool moe_reuse_ok = ids == nullptr || (mmvq_q8_1_reuse_moe_enabled() && total_rows <= MMVQ_MOE_SPLIT16_MAX_BATCH);
+    const bool dense_rows_ok = (ids != nullptr) ||
+        (ne12 == 1 && (ne11 == 1 || (mmvq_q8_1_reuse_batch_enabled() && ne11 <= MMVQ_MAX_BATCH_SIZE)));
+    const bool cache_eligible = ctx.curr_stream_no == 0 && moe_reuse_ok && dense_rows_ok &&
         (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_Q8_0) &&
-        (ne11 == 1 || (mmvq_q8_1_reuse_batch_enabled() && ne11 <= MMVQ_MAX_BATCH_SIZE)) && ne12 == 1 && ne13 == 1;
+        ne13 == 1;
+    const int ds_mode = (src0->type == GGML_TYPE_Q8_0) ? 0 : (src0->type == GGML_TYPE_Q4_K ? 2 : 1);
+    const bool is_cont = ggml_is_contiguous(src1);
+    const ggml_tensor * cache_src1 = mmvq_q8_1_reuse_moe_enabled() ? mmvq_q8_1_canonical_src1(src1) : src1;
     hipStreamCaptureStatus capture_status = hipStreamCaptureStatusNone;
     unsigned long long capture_id = 0;
     if (cache_eligible) {
@@ -2540,10 +2577,18 @@ void ggml_cuda_mul_mat_vec_q(
         }
 
         for (const mmvq_q8_1_graph_cache_entry & entry : cache.entries) {
-            if (mmvq_q8_1_graph_cache_matches(entry, src1, ne10_padded, src1_q8_1_size, src0->type == GGML_TYPE_Q4_K)) {
+            if (mmvq_q8_1_graph_cache_matches(entry, cache_src1, src1, is_cont, total_rows, ne10_padded, src1_q8_1_size, ds_mode)) {
                 src1_q8_1 = entry.q8_1;
                 reuse_src1_q8_1 = true;
-                if (ne11 > 1) {
+                if (ids != nullptr) {
+                    static std::atomic<int64_t> n_moe_hits{0};
+                    if (n_moe_hits.fetch_add(1) == 0) {
+                        fprintf(stderr, "mmvq_q8_1_reuse_moe: GGML_HIP_Q8_1_REUSE_MOE reused q8_1 src1 for MUL_MAT_ID (ne11=%d ne12=%d ds_mode=%d)\n",
+                                (int) ne11, (int) ne12, ds_mode);
+                        GGML_LOG_INFO("mmvq_q8_1_reuse_moe: GGML_HIP_Q8_1_REUSE_MOE reused q8_1 src1 for MUL_MAT_ID (ne11=%d ne12=%d ds_mode=%d)\n",
+                                (int) ne11, (int) ne12, ds_mode);
+                    }
+                } else if (ne11 > 1) {
                     // AK-GAP2-Q81-REUSE witness (gate packets grep it; also the build's strings content marker)
                     static std::atomic<int64_t> n_batch_hits{0};
                     if (n_batch_hits.fetch_add(1) == 0) {
@@ -2557,9 +2602,11 @@ void ggml_cuda_mul_mat_vec_q(
         if (!reuse_src1_q8_1) {
             cache.entries.emplace_back();
             mmvq_q8_1_graph_cache_entry & entry = cache.entries.back();
-            entry.src1 = src1;
+            entry.src1 = cache_src1;
             entry.type = src1->type;
-            entry.q4k_isum = src0->type == GGML_TYPE_Q4_K;
+            entry.ds_mode = ds_mode;
+            entry.contiguous = is_cont;
+            entry.total_rows = total_rows;
             for (int i = 0; i < GGML_MAX_DIMS; ++i) {
                 entry.ne[i] = src1->ne[i];
                 entry.nb[i] = src1->nb[i];
