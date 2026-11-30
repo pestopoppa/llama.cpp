@@ -41,7 +41,7 @@ static int q8sk_env_int(const char * name, int def) {
 }
 
 struct q8sk_cfg {
-    bool enabled; bool det; int mmin; int mmax; int waves; int64_t max_bytes;
+    bool enabled; bool det; bool poison; bool tamper; int mmin; int mmax; int waves; int64_t max_bytes;
 };
 
 // Shape gate (derived post hoc from gate r5, 2026-11-05, MI210, 39 cells x M 5/8/16): the fast path beat C6 on every
@@ -56,6 +56,8 @@ static const q8sk_cfg & q8sk_get_cfg() {
         q8sk_cfg c;
         c.enabled = q8sk_env_int("GGML_HIP_Q8_SKINNY", 1) != 0;
         c.det     = q8sk_env_int("GGML_HIP_Q8_SKINNY_DET", 1) != 0;
+        c.poison  = q8sk_env_int("GGML_HIP_Q8_SKINNY_POISON", 0) != 0;
+        c.tamper  = q8sk_env_int("GGML_HIP_Q8_SKINNY_TAMPER", 0) != 0;
         c.mmin    = std::max(2, q8sk_env_int("GGML_HIP_Q8_SKINNY_MIN", 5));
         c.mmax    = std::min(Q8SK_MAXM, q8sk_env_int("GGML_HIP_Q8_SKINNY_MAX", Q8SK_MAXM));
         c.waves   = std::max(0, q8sk_env_int("GGML_HIP_Q8_SKINNY_WAVES", 0));
@@ -396,10 +398,22 @@ void ggml_cuda_mul_mat_q8_skinny(ggml_backend_cuda_context & ctx, const ggml_ten
     }
     float * dstd = (float *) dst->data;
     if (cfg.det) {
-        ggml_cuda_pool_alloc<float> part(ctx.pool(), (size_t) nwaves * 2 * 256);
+        const size_t part_elems = (size_t) nwaves * 2 * 256;
+        ggml_cuda_pool_alloc<float> part(ctx.pool(), part_elems);
         uint32_t * tickets = q8sk_get_tickets(ctx.device, (size_t) n_tiles, stream);
+        if (cfg.poison) {
+            CUDA_CHECK(cudaMemsetAsync(part.get(), 0xa5, part_elems * sizeof(float), stream));
+            CUDA_CHECK(cudaMemsetAsync(dstd, 0xa5, (size_t) M * dst_s1 * sizeof(float), stream));
+        }
         q8sk_mul_mat<true><<<nwaves, 64, 0, stream>>>((const char *) src0->data, src0->nb[1], nblk, N, M, yq.get(), yd.get(),
                                                       (int) n_items, nwaves, dstd, dst_s1, part.get(), tickets);
+        if (cfg.tamper && N > 0 && M > 0) {
+            uint32_t bits = 0;
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CUDA_CHECK(cudaMemcpy(&bits, dstd, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            bits ^= 1u;
+            CUDA_CHECK(cudaMemcpy(dstd, &bits, sizeof(uint32_t), cudaMemcpyHostToDevice));
+        }
     } else {
         {
             const dim3 grid((N + 255) / 256, M, 1);

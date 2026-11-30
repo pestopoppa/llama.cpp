@@ -1155,10 +1155,10 @@ static bool iqk_vbmi_iq23_enabled() {
 static bool iqk_iq3s_vbmi_enabled() {
     static const bool e = []() {
         const char * s = getenv("GGML_IQK_IQ3S_VBMI");
-        const bool on = s != nullptr && *s != '\0' && atoi(s) != 0;
-        if (on) {
-            fprintf(stderr, "[iqk] INFO: GGML_IQK_IQ3S_VBMI=1 (C26 #38 A/B: AVX-512 VBMI vpermi2b for IQ3_S ny=1)\n");
-        }
+        // C26-IQK-VBMI-IQ23-SMOKE KEEP (Zen 5 E22): 2.118x 48T / 1.436x 96T op GFLOP/s,
+        // +4.1% tg128 / +5.7% pp512 on 4B-IQ3_S, 28/28 TBO PASS. Default ON (=0 opts out).
+        const bool on = (s == nullptr || *s == '\0') ? true : (atoi(s) != 0);
+        fprintf(stderr, "[iqk] INFO: GGML_IQK_IQ3S_VBMI=%d (C26 #38 KEEP: AVX-512 VBMI vpermi2b for IQ3_S ny=1)\n", on ? 1 : 0);
         return on;
     }();
     return e;

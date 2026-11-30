@@ -120,7 +120,7 @@ static int q8mf_env_int(const char * name, int def) {
 }
 
 struct q8mf_cfg {
-    int variant; bool det; int mmin; int mmax; int wg; int slc; int repack; int64_t min_bytes;
+    int variant; bool det; bool poison; bool tamper; int mmin; int mmax; int wg; int slc; int repack; int64_t min_bytes;
     int64_t rows_exact; int64_t rows_exact_min_k;   // AK-BW-27B-ATTN-KV-CONCAT arm (a)
 };
 
@@ -134,6 +134,8 @@ static const q8mf_cfg & q8mf_get_cfg() {
         // C26-SPLITK-DETERMINISTIC-PLAN-1 (#37b): default-ON agent-scope deterministic ticket barrier
         // for q8mf2/q8mf3/q8mf6/q8pc split-K reductions (GGML_HIP_Q8_MF_DET=0 restores legacy atomic fallback).
         c.det     = q8mf_env_int("GGML_HIP_Q8_MF_DET", 1) != 0;
+        c.poison  = q8mf_env_int("GGML_HIP_Q8_MF_POISON", 0) != 0;
+        c.tamper  = q8mf_env_int("GGML_HIP_Q8_MF_TAMPER", 0) != 0;
         c.slc     = q8mf_env_int("GGML_HIP_Q8_MF_SLC", 0) != 0 ? 1 : 0;
         c.mmin    = std::max(1, q8mf_env_int("GGML_HIP_Q8_MF_MIN", c.variant == 5 ? 1 : 9));
         c.mmax    = std::min(Q8MF_MAXM, q8mf_env_int("GGML_HIP_Q8_MF_MAX", 16));
@@ -2480,12 +2482,24 @@ static void ggml_cuda_mul_mat_q8_mf6(ggml_backend_cuda_context & ctx, const ggml
     const char *   W      = (const char *) src0->data;
     const uint32_t wbytes = (uint32_t) ggml_nbytes(src0);
     if (cfg.det) {
-        ggml_cuda_pool_alloc<float> part(ctx.pool(), (size_t) G * 2 * Q8MF_MAXM * 32);
+        const size_t part_elems = (size_t) G * 2 * Q8MF_MAXM * 32;
+        ggml_cuda_pool_alloc<float> part(ctx.pool(), part_elems);
         uint32_t * tickets = q8mf_get_tickets(ctx.device, (size_t) n_ht, stream);
+        if (cfg.poison) {
+            CUDA_CHECK(cudaMemsetAsync(part.get(), 0xa5, part_elems * sizeof(float), stream));
+            CUDA_CHECK(cudaMemsetAsync(d, 0xa5, (size_t) M * dst_s1 * sizeof(float), stream));
+        }
         if (cfg.slc) {
             q8mf6_mul_mat_det<2, 2><<<G, Q8MF_NT, 0, stream>>>(W, wbytes, act_ptr, (uint32_t) abytes, S, U, G, M, d, dst_s1, part.get(), tickets);
         } else {
             q8mf6_mul_mat_det<2, 0><<<G, Q8MF_NT, 0, stream>>>(W, wbytes, act_ptr, (uint32_t) abytes, S, U, G, M, d, dst_s1, part.get(), tickets);
+        }
+        if (cfg.tamper && N > 0 && M > 0) {
+            uint32_t bits = 0;
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CUDA_CHECK(cudaMemcpy(&bits, d, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            bits ^= 1u;
+            CUDA_CHECK(cudaMemcpy(d, &bits, sizeof(uint32_t), cudaMemcpyHostToDevice));
         }
     } else {
 #define Q8MF6_L(PP, AA) q8mf6_mul_mat<PP, AA><<<G, Q8MF_NT, 0, stream>>>(W, wbytes, act_ptr, (uint32_t) abytes, S, U, G, M, d, dst_s1)
@@ -3295,8 +3309,13 @@ static void ggml_cuda_mul_mat_q8_pc(ggml_backend_cuda_context & ctx, const ggml_
     const float *  wsc    = (const float *) (W + (int64_t) N * src0->ne[0]);
     if (cfg.det) {
         const size_t max_m = m32 ? (size_t) (2 * Q8MF_MAXM) : (size_t) Q8MF_MAXM;
-        ggml_cuda_pool_alloc<float> part(ctx.pool(), (size_t) G * 2 * max_m * 32);
+        const size_t part_elems = (size_t) G * 2 * max_m * 32;
+        ggml_cuda_pool_alloc<float> part(ctx.pool(), part_elems);
         uint32_t * tickets = q8mf_get_tickets(ctx.device, (size_t) n_ht, stream);
+        if (cfg.poison) {
+            CUDA_CHECK(cudaMemsetAsync(part.get(), 0xa5, part_elems * sizeof(float), stream));
+            CUDA_CHECK(cudaMemsetAsync(d, 0xa5, (size_t) M * dst_s1 * sizeof(float), stream));
+        }
         if (m32) {
             if (cfg.slc) {
                 q8pc_mul_mat_m32_det<2, 2><<<G, Q8MF_NT, 0, stream>>>(W, wbytes, wsc, act_ptr, (uint32_t) abytes, S, U, G, M, d, dst_s1, part.get(), tickets);
@@ -3307,6 +3326,13 @@ static void ggml_cuda_mul_mat_q8_pc(ggml_backend_cuda_context & ctx, const ggml_
             q8pc_mul_mat_det<2, 2><<<G, Q8MF_NT, 0, stream>>>(W, wbytes, wsc, act_ptr, (uint32_t) abytes, S, U, G, M, d, dst_s1, part.get(), tickets);
         } else {
             q8pc_mul_mat_det<2, 0><<<G, Q8MF_NT, 0, stream>>>(W, wbytes, wsc, act_ptr, (uint32_t) abytes, S, U, G, M, d, dst_s1, part.get(), tickets);
+        }
+        if (cfg.tamper && N > 0 && M > 0) {
+            uint32_t bits = 0;
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CUDA_CHECK(cudaMemcpy(&bits, d, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            bits ^= 1u;
+            CUDA_CHECK(cudaMemcpy(d, &bits, sizeof(uint32_t), cudaMemcpyHostToDevice));
         }
     } else if (m32) {
         if (cfg.slc) {
@@ -3587,7 +3613,12 @@ void ggml_cuda_mul_mat_q8_mf(ggml_backend_cuda_context & ctx, const ggml_tensor 
         pre_cnt  = cnt_ptr;
         pre_ncnt = n_tiles;
     }
-    ggml_cuda_pool_alloc<float> part(ctx.pool(), (size_t) G * 2 * Q8MF_MAXM * Q8MF_RT);
+    const size_t part_elems = (size_t) G * 2 * Q8MF_MAXM * Q8MF_RT;
+    ggml_cuda_pool_alloc<float> part(ctx.pool(), part_elems);
+    if (cfg.poison && cfg.det) {
+        CUDA_CHECK(cudaMemsetAsync(part.get(), 0xa5, part_elems * sizeof(float), stream));
+        CUDA_CHECK(cudaMemsetAsync(dst->data, 0xa5, (size_t) M * dst_s1 * sizeof(float), stream));
+    }
     {
         const dim3 grid((nblk + 7) / 8, Q8MF_MAXM, 1);
         if (cfg.variant == 1 || cfg.variant == 3) {
@@ -3633,6 +3664,13 @@ void ggml_cuda_mul_mat_q8_mf(ggml_backend_cuda_context & ctx, const ggml_tensor 
         Q8MF3_CASE(6, 3, 0) Q8MF3_CASE(7, 3, 2) Q8MF3_CASE(8, 4, 0) Q8MF3_CASE(9, 4, 2)
 #undef Q8MF3_CASE
         default: GGML_ABORT("q8_mf: bad variant %d", cfg.variant);
+    }
+    if (cfg.tamper && cfg.det && N > 0 && M > 0) {
+        uint32_t bits = 0;
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(cudaMemcpy(&bits, d, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        bits ^= 1u;
+        CUDA_CHECK(cudaMemcpy(d, &bits, sizeof(uint32_t), cudaMemcpyHostToDevice));
     }
     CUDA_CHECK(cudaGetLastError());
 }
