@@ -19,6 +19,8 @@ struct dummy_backend_context {
     size_t alignment       = 8;
 
     ggml_backend_buffer_i              buffer_interface;
+    ggml_backend_device                device;
+    ggml_backend                       backend;
     std::vector<ggml_backend_buffer_t> buffers;
 
     size_t allocated_total() const {
@@ -83,7 +85,27 @@ static void dummy_backend_buffer_get_tensor(ggml_backend_buffer_t, const ggml_te
 
 static void dummy_backend_buffer_clear(ggml_backend_buffer_t, uint8_t) {}
 
-// dummy_backend (not really a full backend, just provides what gallocr needs)
+// ggml_backend_device interface
+
+static enum ggml_backend_dev_type dummy_backend_device_get_type(ggml_backend_dev_t) {
+    return GGML_BACKEND_DEVICE_TYPE_CPU;
+}
+
+static bool dummy_backend_device_supports_op(ggml_backend_dev_t, const ggml_tensor *) {
+    return true;
+}
+
+static bool dummy_backend_device_supports_buft(ggml_backend_dev_t device, ggml_backend_buffer_type_t buft) {
+    return device->context == buft->context;
+}
+
+// ggml_backend interface
+
+static const char * dummy_backend_get_name(ggml_backend_t) {
+    return "dummy_backend";
+}
+
+// dummy_backend
 
 struct dummy_backend {
     std::unique_ptr<dummy_backend_context> context;
@@ -104,6 +126,16 @@ static dummy_backend dummy_backend_init(size_t max_buffer_size, size_t alignment
     b.context->buffer_interface.get_tensor    = dummy_backend_buffer_get_tensor;
     b.context->buffer_interface.clear         = dummy_backend_buffer_clear;
 
+    b.context->device.context             = b.context.get();
+    b.context->device.iface.get_type      = dummy_backend_device_get_type;
+    b.context->device.iface.supports_op   = dummy_backend_device_supports_op;
+    b.context->device.iface.supports_buft = dummy_backend_device_supports_buft;
+
+    b.context->backend.context        = b.context.get();
+    b.context->backend.device         = &b.context->device;
+    b.context->backend.iface.get_name = dummy_backend_get_name;
+
+    b.buffer_type.device              = &b.context->device;
     b.buffer_type.context             = b.context.get();
     b.buffer_type.iface.get_name      = dummy_backend_buffer_type_get_name;
     b.buffer_type.iface.alloc_buffer  = dummy_backend_buffer_type_alloc_buffer;
@@ -583,14 +615,122 @@ static void test_reallocation() {
     }
 }
 
+static void test_backend_graph_optimize(ggml_backend_t, ggml_cgraph * graph, ggml_backend_graph_optimize_params * params) {
+    GGML_ASSERT(graph->n_nodes == 3);
+    params->add_alloc_dep(params->user_data, graph->nodes[0], graph->nodes[2]);
+}
+
+static bool graph_reuses_allocation(bool add_alloc_dep) {
+    auto [ctx, graph, ctx_ptr] = make_context();
+
+    ggml_tensor * x[4];
+    x[0] = make_input_with_size(ctx, 16);
+    x[1] = ggml_scale(ctx, x[0], 2.0f);
+    x[2] = ggml_scale(ctx, x[1], 2.0f);
+    x[3] = ggml_scale(ctx, x[2], 2.0f);
+
+    ggml_set_output(x[3]);
+    ggml_build_forward_expand(graph, x[3]);
+
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+    if (add_alloc_dep) {
+        backend.context->backend.iface.graph_optimize = test_backend_graph_optimize;
+    }
+
+    ggml_backend_t             backend_ptr = &backend.context->backend;
+    ggml_backend_buffer_type_t buft        = &backend.buffer_type;
+    ggml_backend_sched_ptr     sched(ggml_backend_sched_new(&backend_ptr, &buft, 1, 8, false, true));
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph));
+
+    return x[1]->data == x[2]->data;
+}
+
+static void test_graph_optimize_alloc_dep() {
+    GGML_ASSERT(graph_reuses_allocation(false));
+    GGML_ASSERT(!graph_reuses_allocation(true));
+}
+
+// scratch tensors requested by test_backend_graph_optimize_scratch
+static ggml_tensor * test_scratch[2];
+
+static void test_backend_graph_optimize_scratch(ggml_backend_t /*backend*/, ggml_cgraph * graph, ggml_backend_graph_optimize_params * params) {
+    // nodes: x1 = cont(x0), x2 = scale(x1), x3 = scale(x2), x4 = scale(x3)
+    GGML_ASSERT(graph->n_nodes == 4);
+    // live from before x1 is computed until x2 has been computed
+    test_scratch[0] = params->add_scratch(params->user_data, 32, graph->nodes[0], graph->nodes[1]);
+    // live only while x3 is computed (32 B fits in s0's freed slot even while input x0 stays pinned per INF-64 2794abc7f)
+    test_scratch[1] = params->add_scratch(params->user_data, 32, graph->nodes[2], graph->nodes[2]);
+}
+
+static bool tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    const uint8_t * a0 = (const uint8_t *) a->data;
+    const uint8_t * b0 = (const uint8_t *) b->data;
+    return a->buffer == b->buffer && a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+}
+
+static void test_graph_optimize_scratch() {
+    auto [ctx, graph, ctx_ptr] = make_context();
+
+    // x1 is not computed in place, so x0 is freed once x1 has been computed:
+    // a scratch tensor allocated too late would take the memory of x0
+    ggml_tensor * x[5];
+    x[0] = make_input_with_size(ctx, 32);
+    x[1] = ggml_cont(ctx, x[0]);
+    for (int i = 2; i < 5; i++) {
+        x[i] = ggml_scale(ctx, x[i - 1], 2.0f);
+    }
+    assign_names(ctx);
+
+    ggml_set_output(x[4]);
+    ggml_build_forward_expand(graph, x[4]);
+
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+    backend.context->backend.iface.graph_optimize = test_backend_graph_optimize_scratch;
+
+    ggml_backend_t             backend_ptr = &backend.context->backend;
+    ggml_backend_buffer_type_t buft        = &backend.buffer_type;
+    ggml_backend_sched_ptr     sched(ggml_backend_sched_new(&backend_ptr, &buft, 1, 8, false, true));
+    GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), graph));
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph));
+    check_all_allocated(graph);
+
+    ggml_tensor * s0 = test_scratch[0];
+    ggml_tensor * s1 = test_scratch[1];
+    GGML_ASSERT(s0 && s1 && s0 != s1);
+    GGML_ASSERT(s0->type == GGML_TYPE_I8 && ggml_nbytes(s0) == 32);
+    GGML_ASSERT(s1->type == GGML_TYPE_I8 && ggml_nbytes(s1) == 32);
+    GGML_ASSERT(s0->data != nullptr && s0->buffer != nullptr);
+    GGML_ASSERT(s1->data != nullptr && s1->buffer != nullptr);
+
+    // tensors that are live at some point between `first` and `last` must not share memory with the scratch
+    for (int i : { 0, 1, 2 }) {
+        GGML_ASSERT(!tensors_overlap(s0, x[i]));
+    }
+    for (int i : { 2, 3 }) {
+        GGML_ASSERT(!tensors_overlap(s1, x[i]));
+    }
+
+    // s0 is freed once x2 has been computed: x2-x4 are computed in place over x1,
+    // and s1 only fits into the memory that x0 and s0 leave free
+    GGML_ASSERT(tensors_overlap(s0, s1));
+}
+
+static const char * g_test_filter = nullptr;
+
 static void run(const char * name, void (*f)()) {
+    if (g_test_filter && strstr(name, g_test_filter) == nullptr) {
+        return;
+    }
     printf("%s ", name);
     fflush(stdout);
     f();
     printf("PASSED\n");
 }
 
-int main() {
+int main(int argc, char ** argv) {
+    if (argc > 1) {
+        g_test_filter = argv[1];
+    }
     run("test_max_size_too_many_tensors", test_max_size_too_many_tensors);
     run("test_max_size_tensor_too_large", test_max_size_tensor_too_large);
     run("test_tensor_larger_than_max_size", test_tensor_larger_than_max_size);
@@ -604,5 +744,7 @@ int main() {
     run("test_multiple_buffer_types", test_multiple_buffer_types);
     run("test_buffer_size_zero", test_buffer_size_zero);
     run("test_reallocation", test_reallocation);
+    run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
+    run("test_graph_optimize_scratch", test_graph_optimize_scratch);
     return 0;
 }
