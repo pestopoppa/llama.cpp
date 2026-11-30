@@ -1463,3 +1463,10 @@ void ggml_cuda_mul_mat_q(
         bool fuse_glu = false);
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts);
+
+bool ggml_cuda_mmq_scratch_enabled();
+
+bool ggml_cuda_mmq_compute_scratch_layout(
+        int cc, size_t smpbo,
+        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst,
+        size_t & off_ids_dst, size_t & off_exp_bounds, size_t & off_q8_1, size_t & total_bytes, int & J_best);

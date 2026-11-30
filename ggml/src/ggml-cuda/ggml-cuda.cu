@@ -5075,6 +5075,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     cuda_ctx->graph_compute_epoch++; // scopes the FA asm mask classification cache (fattn-asm-gfx90a.cu)
     cuda_ctx->ak_tf3_act_ready.clear();
     cuda_ctx->ak_tf3_dst_zeroed.clear();
+    cuda_ctx->mmq_scratch_ready.clear();
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
@@ -5190,6 +5191,76 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     cuda_ctx->ak_tf3_consumer_act.clear();
     cuda_ctx->ak_tf3_act_ready.clear();
     cuda_ctx->ak_tf3_dst_zeroed.clear();
+    cuda_ctx->mmq_scratch_map.clear();
+    cuda_ctx->mmq_scratch_ready.clear();
+
+    // C26-MMQ-SCRATCH (#31898 add_scratch): share quantized Q8_1 activations (and ids_dst/expert_bounds for MUL_MAT_ID)
+    // across sibling MMQ / MMQ_MMID nodes (e.g. A3B ffn_gate_exps + ffn_up_exps on pp512/pp2048).
+    if (params != nullptr && params->add_scratch != nullptr && ggml_cuda_mmq_scratch_enabled()) {
+        const int    cc    = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        const size_t smpbo = ggml_cuda_info().devices[cuda_ctx->device].smpbo;
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            ggml_tensor * n0 = cgraph->nodes[i];
+            if (n0 == nullptr || cuda_ctx->mmq_scratch_map.count(n0) > 0) {
+                continue;
+            }
+            const bool is_mmid = (n0->op == GGML_OP_MUL_MAT_ID);
+            if (!is_mmid && n0->op != GGML_OP_MUL_MAT) {
+                continue;
+            }
+            const ggml_tensor * src0 = n0->src[0];
+            const ggml_tensor * src1 = n0->src[1];
+            const ggml_tensor * ids  = is_mmid ? n0->src[2] : nullptr;
+            if (!src0 || !src1 || (is_mmid && !ids) || src1->op == GGML_OP_GLU ||
+                src1->type != GGML_TYPE_F32 || n0->type != GGML_TYPE_F32 || !ggml_is_quantized(src0->type)) {
+                continue;
+            }
+            if (is_mmid) {
+                if (n0->ne[2] <= MMVQ_MAX_BATCH_SIZE ||
+                    (n0->ne[2] <= MMVQ_MOE_SPLIT16_MAX_BATCH && ggml_cuda_mmvq_moe_split16_enabled()) ||
+                    !ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], src0->ne[2])) {
+                    continue;
+                }
+            } else {
+                if (src1->ne[1] <= 32 || !ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[1], 0)) {
+                    continue;
+                }
+            }
+
+            std::vector<ggml_tensor *> sibs;
+            sibs.push_back(n0);
+            const bool fb0 = ggml_cuda_mmq_needs_fallback(src0->ne[1]);
+            const int scan_end = std::min(cgraph->n_nodes, i + 24);
+            for (int j = i + 1; j < scan_end; ++j) {
+                ggml_tensor * nj = cgraph->nodes[j];
+                if (nj == nullptr) {
+                    continue;
+                }
+                if (nj == src1 || (ids != nullptr && nj == ids)) {
+                    break;
+                }
+                if (nj->op == n0->op && nj->src[1] == src1 && (!is_mmid || nj->src[2] == ids) &&
+                    nj->src[0] != nullptr && nj->src[0]->type == src0->type &&
+                    nj->src[0]->ne[0] == src0->ne[0] && nj->src[0]->ne[2] == src0->ne[2] &&
+                    nj->type == GGML_TYPE_F32 &&
+                    ggml_cuda_mmq_needs_fallback(nj->src[0]->ne[1]) == fb0 &&
+                    cuda_ctx->mmq_scratch_map.count(nj) == 0) {
+                    sibs.push_back(nj);
+                }
+            }
+            if (sibs.size() >= 2) {
+                ggml_backend_cuda_context::mmq_scratch_plan plan;
+                plan.is_mmid = is_mmid;
+                if (ggml_cuda_mmq_compute_scratch_layout(cc, smpbo, src0, src1, ids, n0,
+                        plan.off_ids_dst, plan.off_exp_bounds, plan.off_q8_1, plan.total_bytes, plan.J_best)) {
+                    plan.scratch = params->add_scratch(params->user_data, plan.total_bytes, sibs.front(), sibs.back());
+                    for (ggml_tensor * s : sibs) {
+                        cuda_ctx->mmq_scratch_map[s] = plan;
+                    }
+                }
+            }
+        }
+    }
 
     // AK-RF-27B-TAIL-FUSE-2 G2 + #27301 add_alloc_dep: keep GLU(SWIGLU, a, b) inputs live until the fused
     // MUL_MAT(w, glu) finishes so gallocr never aliases mm->data onto a or b (q8mf_pre_i8 zeros mm while reading a, b).

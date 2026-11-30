@@ -1480,6 +1480,20 @@ struct ggml_backend_cuda_context {
     std::unordered_set<const ggml_tensor *>                   ak_tf3_act_ready;
     std::unordered_set<const ggml_tensor *>                   ak_tf3_dst_zeroed;
 
+    // C26-MMQ-SCRATCH (#31898 add_scratch): share quantized Q8_1 activations (and ids_dst/expert_bounds for MUL_MAT_ID)
+    // across sibling MMQ / MMQ_MMID consumers (e.g. A3B ffn_gate_exps + ffn_up_exps during prefill).
+    struct mmq_scratch_plan {
+        ggml_tensor * scratch        = nullptr;
+        size_t        off_ids_dst    = 0;
+        size_t        off_exp_bounds = 0;
+        size_t        off_q8_1       = 0;
+        size_t        total_bytes    = 0;
+        int           J_best         = 0;
+        bool          is_mmid        = false;
+    };
+    std::unordered_map<const ggml_tensor *, mmq_scratch_plan> mmq_scratch_map;
+    std::unordered_set<const ggml_tensor *>                   mmq_scratch_ready;
+
     // C8-5-H20: persistent f16 copy of the last cuBLAS src1 (activation) so consecutive GEMMs that
     // share one input (gate/up, q/k/v, GDN in-projections) convert it once. GGML_HIP_H20_REUSE=0 disables.
     void *              h20_src1_buf   = nullptr;
