@@ -1335,6 +1335,13 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
         mutable ggml_tensor * shared_topk       = nullptr; // last index source's selection
         mutable ggml_tensor * shared_candidates = nullptr; // candidate_source_layer's block mask
 
+        // DS41F #35c (LLAMA_DSV41_SPARSE=0 disables): sorted top-k sparse gather shared across
+        // consumer layers per (storage layer, index source layer).
+        bool sparse = true;
+        mutable std::map<int32_t, ggml_tensor *>                     gather_sel_of;
+        mutable std::map<std::pair<int32_t, int32_t>, ggml_tensor *> gather_k_of;
+        mutable std::map<int32_t, ggml_tensor *>                     gather_mask_of;
+
         // Pool `ratio` rows of compressor state into one latent, normalise it, and hand it back
         // BEFORE RoPE -- the indexer key is derived from the unrotated form (SPEC.md 4, 5.1).
         // score_state == nullptr selects the ungated ratio-1 compressor (SPEC.md 4.1).
