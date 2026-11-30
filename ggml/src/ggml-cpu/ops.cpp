@@ -13689,6 +13689,69 @@ static void ggml_compute_forward_dsv4_hc_pre_f32(
     const int64_t ir0 = dr * ith;
     const int64_t ir1 = MIN(ir0 + dr, nr);
 
+    const bool contiguous = (nbx0 == sizeof(float) && nbd0 == sizeof(float));
+    if (contiguous) {
+        int64_t ir = ir0;
+        while (ir < ir1) {
+            const int64_t it       = ir / n_embd;
+            const int64_t i0_start = ir - it * n_embd;
+            const int64_t i0_end   = MIN(n_embd, i0_start + (ir1 - ir));
+            const char *  x_base   = (const char *) x->data + it * nbx2;
+            const char *  w_base   = (const char *) weights->data + it * nbw1;
+            float *       dst_ptr  = (float *) ((char *) dst->data + it * nbd1);
+
+            if (hc == 4) {
+                const float * x0 = (const float *) (x_base + 0 * nbx1);
+                const float * x1 = (const float *) (x_base + 1 * nbx1);
+                const float * x2 = (const float *) (x_base + 2 * nbx1);
+                const float * x3 = (const float *) (x_base + 3 * nbx1);
+                const float w0 = *(const float *) (w_base + 0 * nbw0);
+                const float w1 = *(const float *) (w_base + 1 * nbw0);
+                const float w2 = *(const float *) (w_base + 2 * nbw0);
+                const float w3 = *(const float *) (w_base + 3 * nbw0);
+                int64_t i0 = i0_start;
+#if defined(__AVX512F__)
+                const __m512 vw0 = _mm512_set1_ps(w0);
+                const __m512 vw1 = _mm512_set1_ps(w1);
+                const __m512 vw2 = _mm512_set1_ps(w2);
+                const __m512 vw3 = _mm512_set1_ps(w3);
+                for (; i0 + 16 <= i0_end; i0 += 16) {
+                    __m512 acc = _mm512_mul_ps(_mm512_loadu_ps(x0 + i0), vw0);
+                    acc = _mm512_fmadd_ps(_mm512_loadu_ps(x1 + i0), vw1, acc);
+                    acc = _mm512_fmadd_ps(_mm512_loadu_ps(x2 + i0), vw2, acc);
+                    acc = _mm512_fmadd_ps(_mm512_loadu_ps(x3 + i0), vw3, acc);
+                    _mm512_storeu_ps(dst_ptr + i0, acc);
+                }
+#endif
+                for (; i0 < i0_end; ++i0) {
+                    dst_ptr[i0] = x0[i0] * w0 + x1[i0] * w1 + x2[i0] * w2 + x3[i0] * w3;
+                }
+            } else {
+                for (int64_t i0 = i0_start; i0 < i0_end; ++i0) {
+                    dst_ptr[i0] = 0.0f;
+                }
+                for (int64_t ih = 0; ih < hc; ++ih) {
+                    const float * xh = (const float *) (x_base + ih * nbx1);
+                    const float   wh = *(const float *) (w_base + ih * nbw0);
+                    int64_t i0 = i0_start;
+#if defined(__AVX512F__)
+                    const __m512 vwh = _mm512_set1_ps(wh);
+                    for (; i0 + 16 <= i0_end; i0 += 16) {
+                        __m512 acc = _mm512_loadu_ps(dst_ptr + i0);
+                        acc = _mm512_fmadd_ps(_mm512_loadu_ps(xh + i0), vwh, acc);
+                        _mm512_storeu_ps(dst_ptr + i0, acc);
+                    }
+#endif
+                    for (; i0 < i0_end; ++i0) {
+                        dst_ptr[i0] += xh[i0] * wh;
+                    }
+                }
+            }
+            ir += (i0_end - i0_start);
+        }
+        return;
+    }
+
     for (int64_t ir = ir0; ir < ir1; ++ir) {
         const int64_t i0 = ir % n_embd;
         const int64_t it = ir / n_embd;
@@ -13765,6 +13828,84 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
     const int64_t dr  = (nr + nth - 1) / nth;
     const int64_t ir0 = dr * ith;
     const int64_t ir1 = MIN(ir0 + dr, nr);
+
+    const bool contiguous = (nbx0 == sizeof(float) && nbr0 == sizeof(float) && nbd0 == sizeof(float));
+    if (contiguous) {
+        int64_t ir = ir0;
+        while (ir < ir1) {
+            const int64_t row      = ir / n_embd;
+            const int64_t it       = row / hc;
+            const int64_t idst     = row - it * hc;
+            const int64_t i0_start = ir - row * n_embd;
+            const int64_t i0_end   = MIN(n_embd, i0_start + (ir1 - ir));
+            const float * x_ptr    = (const float *) ((const char *) x->data + it * nbx1);
+            const char *  r_base   = (const char *) residual->data + it * nbr2;
+            const char *  c_base   = (const char *) comb->data + idst * nbc0 + it * nbc2;
+            const float   pv       = *(const float *) ((const char *) post->data + idst * nbp0 + it * nbp1);
+            float *       dst_ptr  = (float *) ((char *) dst->data + idst * nbd1 + it * nbd2);
+
+            if (hc == 4) {
+                const float * r0 = (const float *) (r_base + 0 * nbr1);
+                const float * r1 = (const float *) (r_base + 1 * nbr1);
+                const float * r2 = (const float *) (r_base + 2 * nbr1);
+                const float * r3 = (const float *) (r_base + 3 * nbr1);
+                const float c0 = *(const float *) (c_base + 0 * nbc1);
+                const float c1 = *(const float *) (c_base + 1 * nbc1);
+                const float c2 = *(const float *) (c_base + 2 * nbc1);
+                const float c3 = *(const float *) (c_base + 3 * nbc1);
+                int64_t i0 = i0_start;
+#if defined(__AVX512F__)
+                const __m512 vpv = _mm512_set1_ps(pv);
+                const __m512 vc0 = _mm512_set1_ps(c0);
+                const __m512 vc1 = _mm512_set1_ps(c1);
+                const __m512 vc2 = _mm512_set1_ps(c2);
+                const __m512 vc3 = _mm512_set1_ps(c3);
+                for (; i0 + 16 <= i0_end; i0 += 16) {
+                    __m512 acc = _mm512_mul_ps(_mm512_loadu_ps(x_ptr + i0), vpv);
+                    acc = _mm512_fmadd_ps(_mm512_loadu_ps(r0 + i0), vc0, acc);
+                    acc = _mm512_fmadd_ps(_mm512_loadu_ps(r1 + i0), vc1, acc);
+                    acc = _mm512_fmadd_ps(_mm512_loadu_ps(r2 + i0), vc2, acc);
+                    acc = _mm512_fmadd_ps(_mm512_loadu_ps(r3 + i0), vc3, acc);
+                    _mm512_storeu_ps(dst_ptr + i0, acc);
+                }
+#endif
+                for (; i0 < i0_end; ++i0) {
+                    dst_ptr[i0] = x_ptr[i0] * pv + r0[i0] * c0 + r1[i0] * c1 + r2[i0] * c2 + r3[i0] * c3;
+                }
+            } else {
+                {
+                    int64_t i0 = i0_start;
+#if defined(__AVX512F__)
+                    const __m512 vpv = _mm512_set1_ps(pv);
+                    for (; i0 + 16 <= i0_end; i0 += 16) {
+                        _mm512_storeu_ps(dst_ptr + i0, _mm512_mul_ps(_mm512_loadu_ps(x_ptr + i0), vpv));
+                    }
+#endif
+                    for (; i0 < i0_end; ++i0) {
+                        dst_ptr[i0] = x_ptr[i0] * pv;
+                    }
+                }
+                for (int64_t isrc = 0; isrc < hc; ++isrc) {
+                    const float * rs = (const float *) (r_base + isrc * nbr1);
+                    const float   cv = *(const float *) (c_base + isrc * nbc1);
+                    int64_t i0 = i0_start;
+#if defined(__AVX512F__)
+                    const __m512 vcv = _mm512_set1_ps(cv);
+                    for (; i0 + 16 <= i0_end; i0 += 16) {
+                        __m512 acc = _mm512_loadu_ps(dst_ptr + i0);
+                        acc = _mm512_fmadd_ps(_mm512_loadu_ps(rs + i0), vcv, acc);
+                        _mm512_storeu_ps(dst_ptr + i0, acc);
+                    }
+#endif
+                    for (; i0 < i0_end; ++i0) {
+                        dst_ptr[i0] += rs[i0] * cv;
+                    }
+                }
+            }
+            ir += (i0_end - i0_start);
+        }
+        return;
+    }
 
     for (int64_t ir = ir0; ir < ir1; ++ir) {
         const int64_t i0     = ir % n_embd;
