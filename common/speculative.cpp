@@ -1549,11 +1549,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         {
             const char * env = getenv("LLAMA_DFLASH_DEV_INJECT");
             if (env && atoi(env) != 0) {
-                if (((is_dflash2 && !is_lilicorr && !is_dspark) || is_dspark41) && n_seq == 1) {
+                if ((is_dflash2 && !is_lilicorr && !is_dspark && n_seq == 1) || is_dspark41) {
                     dev_inject = llama_set_dflash_dev_inject(ctx_dft, true);
                 }
-                LOG_INF("%s: LLAMA_DFLASH_DEV_INJECT=%s -> dev_inject=%d (dflash2=%d dspark41=%d np=%d)\n",
-                        __func__, env, (int) dev_inject, (int) is_dflash2, (int) is_dspark41, (int) n_seq);
+                LOG_INF("%s: LLAMA_DFLASH_DEV_INJECT=%s -> dev_inject=%d (dflash2=%d dspark41=%d np=%d kv_unified=%d)\n",
+                        __func__, env, (int) dev_inject, (int) is_dflash2, (int) is_dspark41, (int) n_seq,
+                        (int) llama_get_kv_unified(ctx_dft));
             }
         }
 
@@ -1636,6 +1637,116 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             if (s >= 0 && s < (llama_seq_id) n_seq) {
                 seq_rows[s].push_back(k);
             }
+        }
+
+        // Batched multi-slot DSpark41 ring write under unified KV cache: pack all active slots'
+        // rows (ordered by seq_id for per-sequence contiguity) into one llama_encode + one
+        // llama_decode per n_ubatch chunk (with device-resident dev_inject when enabled),
+        // eliminating n_seq serial encode/D2H/H2D/decode/sync round-trips per step.
+        if (is_dspark41 && !is_lilicorr && n_seq > 1 && llama_get_kv_unified(ctx_dft)) {
+            std::vector<int32_t> all_rows;
+            all_rows.reserve(n_tokens);
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                all_rows.insert(all_rows.end(), seq_rows[seq_id].begin(), seq_rows[seq_id].end());
+            }
+
+            const int32_t n_rows = (int32_t) all_rows.size();
+            for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
+                const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
+
+                features_buf.resize((size_t) n_chunk * n_embd_enc);
+                for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
+                    const int32_t target_layer_id = target_layer_ids[k];
+                    const float * layer = target_layer_id == n_layer_tgt
+                        ? llama_get_embeddings_nextn(ctx_tgt)
+                        : llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_id);
+                    if (!layer) {
+                        GGML_ABORT("DFlash: target hidden state %d not extracted.", target_layer_id);
+                    }
+                    for (int32_t i = 0; i < n_chunk; ++i) {
+                        float       * dst = features_buf.data() + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
+                        const float * src = layer + (size_t) all_rows[offset + i] * n_embd_tgt;
+                        std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
+                    }
+                }
+
+                size_t n_bad = 0;
+                for (auto & value : features_buf) {
+                    if (!std::isfinite(value)) {
+                        value = value != value ? 0.0f : (value > 0.0f ? 65504.0f : -65504.0f);
+                        ++n_bad;
+                    }
+                }
+                if (n_bad > 0) {
+                    static std::atomic<uint64_t> n_bad_total = 0;
+                    const uint64_t total = n_bad_total.fetch_add(n_bad, std::memory_order_relaxed) + n_bad;
+                    const size_t n_bad_limit = std::min<size_t>(16, std::max<size_t>(1, features_buf.size() / 100));
+                    if (n_bad > n_bad_limit) {
+                        LOG_ERR(
+                                "%s: rejecting DFlash batch after %zu/%zu non-finite target features "
+                                "(limit=%zu, cumulative=%llu)\n",
+                                __func__, n_bad, features_buf.size(), n_bad_limit,
+                                (unsigned long long) total);
+                        return false;
+                    }
+                    LOG_WRN(
+                            "%s: sanitized %zu isolated non-finite target features "
+                            "(limit=%zu, cumulative=%llu)\n",
+                            __func__, n_bad, n_bad_limit, (unsigned long long) total);
+                }
+
+                llama_batch enc_batch = {
+                    /*.n_tokens =*/ n_chunk,
+                    /*.token    =*/ nullptr,
+                    /*.embd     =*/ features_buf.data(),
+                    /*.pos      =*/ nullptr,
+                    /*.n_seq_id =*/ nullptr,
+                    /*.seq_id   =*/ nullptr,
+                    /*.logits   =*/ nullptr,
+                };
+
+                int32_t rc = llama_encode(ctx_dft, enc_batch);
+                if (rc != 0) {
+                    LOG_ERR("%s: batched llama_encode(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
+                            __func__, rc, (int) n_chunk, (int) offset);
+                    return false;
+                }
+
+                const float * inp_g = dev_inject ? nullptr : llama_get_embeddings_nextn(ctx_dft);
+                GGML_ASSERT((dev_inject || inp_g) && "DFlash encoder produced no output.");
+
+                batch_inject.n_tokens = n_chunk;
+                if (!dev_inject) {
+                    std::memcpy(batch_inject.embd, inp_g, (size_t) n_chunk * n_embd_dec * sizeof(float));
+                }
+
+                for (int32_t i = 0; i < n_chunk; ++i) {
+                    const int32_t row = all_rows[offset + i];
+                    batch_inject.pos[i]       = batch_in.pos[row];
+                    batch_inject.n_seq_id[i]  = 1;
+                    batch_inject.seq_id[i][0] = batch_in.seq_id[row][0];
+                    batch_inject.logits[i]    = false;
+                }
+
+                rc = llama_decode(ctx_dft, batch_inject);
+                if (rc != 0) {
+                    LOG_ERR("%s: batched llama_decode(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
+                            __func__, rc, (int) n_chunk, (int) offset);
+                    return false;
+                }
+
+                if (!dev_inject) {
+                    llama_synchronize(ctx_dft);
+                }
+            }
+
+            static std::atomic<bool> logged_batched = false;
+            if (!logged_batched.exchange(true, std::memory_order_relaxed)) {
+                LOG_INF("%s: DSpark41 batched multi-slot process() active (np=%d, dev_inject=%d, n_rows=%d)\n",
+                        __func__, (int) n_seq, (int) dev_inject, (int) n_rows);
+            }
+
+            return true;
         }
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {

@@ -1357,6 +1357,11 @@ bool llama_context::set_dflash_dev_inject(bool enable) {
         LLAMA_LOG_WARN("%s: dflash dev inject requires a DFlash/DSpark draft model\n", __func__);
         return false;
     }
+    if (cparams.n_seq_max > 1 && !cparams.kv_unified) {
+        LLAMA_LOG_WARN("%s: dflash dev inject with n_seq_max=%u requires kv_unified=true\n",
+                __func__, cparams.n_seq_max);
+        return false;
+    }
     if (cparams.dflash_dev_inject) {
         return true;
     }
@@ -2423,6 +2428,10 @@ int llama_context::decode(const llama_batch & batch_inp) {
         }
 
         ggml_status status;
+
+        if (batch_inp.embd != nullptr && cparams.dflash_dev_inject != nullptr) {
+            GGML_ASSERT(n_tokens_prev == 0 && "dflash_dev_inject requires single-ubatch embd decode");
+        }
 
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
@@ -4649,6 +4658,10 @@ bool llama_set_dflash_dev_inject(llama_context * ctx, bool enable) {
 
 bool llama_get_dflash_dev_inject(const llama_context * ctx) {
     return ctx->get_dflash_dev_inject();
+}
+
+bool llama_get_kv_unified(const llama_context * ctx) {
+    return ctx->get_kv_unified();
 }
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
