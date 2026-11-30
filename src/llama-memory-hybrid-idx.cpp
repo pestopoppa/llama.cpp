@@ -229,6 +229,25 @@ void llama_memory_hybrid_idx::clear(bool data) {
     }
 }
 
+bool llama_memory_hybrid_idx::tree_accept(llama_seq_id seq_id, const int32_t * cols, int32_t n_cols) {
+    // [TAG_QSA_IDXK_CACHE] invalidate cached pooled blocks overlapping the accepted/dropped tree tail
+    if (idxk && mem_idx) {
+        const uint32_t  strm  = mem_idx->get_seq_stream(seq_id);
+        const llama_pos p_max = mem_idx->seq_pos_max(seq_id);
+        idxk->on_write((int32_t) strm, std::max<llama_pos>(0, p_max - 64));
+    }
+
+    if (!llama_memory_hybrid::tree_accept(seq_id, cols, n_cols)) {
+        return false;
+    }
+
+    if (mem_idx) {
+        return mem_idx->tree_accept(seq_id, cols, n_cols);
+    }
+
+    return true;
+}
+
 bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     // [TAG_QSA_IDXK_CACHE] before the removal, and even if it is refused: a rollback then re-decodes
     // these positions, possibly into the same cells with other tokens
@@ -536,15 +555,18 @@ const llama_memory_hybrid_idx_context::idxk_plan & llama_memory_hybrid_idx_conte
         if (kvc->get_s0() + s != mem->get_mem_idx()->get_seq_stream(seq)) {
             return pl;
         }
+        for (uint32_t ii = 0; ii < n_tps; ++ii) {
+            pl.min_pos[s] = std::min(pl.min_pos[s], ub.pos[s*n_tps + ii]);
+        }
+        const llama_pos tree_cut = ub.parent ? (pl.min_pos[s] / (llama_pos) r) * (llama_pos) r : INT_MAX;
         const auto & cells = kvc->get_cells(seq);
         for (uint32_t j = 0; j < n_kv; ++j) {
-            cell_pos[j] = cells.is_empty(j) ? -1 : cells.pos_get(j);
+            const llama_pos p = cells.is_empty(j) ? -1 : cells.pos_get(j);
+            // [AK-DTREE-2] tree siblings share positions >= min_pos; leave tail blocks overlapping the tree unpooled
+            cell_pos[j] = (p >= tree_cut) ? -1 : p;
         }
         if (!llama_qsa_idxk_map(r, n_blocks, cell_pos.data(), n_kv, pl.blk_cells[s].data(), pl.filled[s].data())) {
             return pl;   // a position past the block window
-        }
-        for (uint32_t ii = 0; ii < n_tps; ++ii) {
-            pl.min_pos[s] = std::min(pl.min_pos[s], ub.pos[s*n_tps + ii]);
         }
         n_reuse = std::min(n_reuse, vs[s0 + s].n_reusable(pl.blk_cells[s].data(), pl.filled[s].data(), n_blocks));
     }
@@ -640,6 +662,19 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
         std::fill(filled.begin(),  filled.end(),   0);
         std::fill(cur_blk_cells, cur_blk_cells + r*n_blocks, 0);
 
+        // [AK-DTREE-2] in a tree batch, sibling columns share positions >= tree_p0; keep all blocks
+        // starting at tree_p0/r unpooled and always in the QSA tail (causal tree kq_mask filters siblings)
+        llama_pos tree_cut = INT_MAX;
+        if (ubatch->parent != nullptr) {
+            llama_pos tree_p0 = INT_MAX;
+            for (int64_t ii = 0; ii < n_tps; ++ii) {
+                tree_p0 = std::min(tree_p0, ubatch->pos[s*n_tps + ii]);
+            }
+            if (tree_p0 >= 0 && tree_p0 < INT_MAX) {
+                tree_cut = (tree_p0 / r) * r;
+            }
+        }
+
         // a cell no block covers needs its own -inf, which a per-block bias cannot carry
         // every cache path keeps the position below the cell window, so this stays false
         bool oor = false;
@@ -658,8 +693,10 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
             }
 
             blk_of[j] = (int32_t) b;
-            cur_blk_cells[b*r + (p%r)] = (int32_t) j;
-            filled[b]++;
+            if (p < tree_cut) {
+                cur_blk_cells[b*r + (p%r)] = (int32_t) j;
+                filled[b]++;
+            }
         }
 
         GGML_ASSERT((!blk_bias || !oor) && "qsa: cell position runs past the cell window");
@@ -679,7 +716,7 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
             const llama_pos    q      = ubatch->pos[i];
 
             // the tail is an incomplete block and is always visible, as in the reference
-            const llama_pos tail_start = (q + 1)/r*r;
+            const llama_pos tail_start = std::min<llama_pos>((q + 1)/r*r, tree_cut);
 
             if (blk_bias) {
                 // a block sits wholly inside or outside the tail, so one value covers it

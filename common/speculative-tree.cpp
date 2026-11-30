@@ -155,7 +155,8 @@ void softmax_d(const float * s, int32_t K, std::vector<double> & out) {
 } // namespace
 
 std::vector<std::vector<int32_t>> common_dtree_build_greedy(
-        int32_t D, int32_t K, const common_dtree_scores_fn & scores, int32_t n_nodes, bool branch_follows_main) {
+        int32_t D, int32_t K, const common_dtree_scores_fn & scores, int32_t n_nodes, bool branch_follows_main,
+        double min_prob) {
     std::vector<std::vector<int32_t>> paths;
     if (D <= 0 || K <= 0 || n_nodes < 2) {
         return paths;
@@ -207,6 +208,9 @@ std::vector<std::vector<int32_t>> common_dtree_build_greedy(
     push_children({}, 1.0);
     while ((int32_t) tree.size() < n_nodes - 1 && !heap.empty()) {
         greedy_node n = heap.top();
+        if (min_prob > 0.0 && n.v < min_prob) {
+            break;
+        }
         heap.pop();
         tree.push_back(n.path);
         push_children(n.path, n.v);
@@ -248,6 +252,22 @@ int32_t common_dtree_policy() {
         return e != nullptr && std::strcmp(e, "greedy") == 0 ? 1 : 0;
     }();
     return policy;
+}
+
+double common_dtree_min_prob() {
+    static const double mp = [] {
+        const char * e = std::getenv("LLAMA_DTREE_MIN_PROB");
+        if (e == nullptr || e[0] == '\0') {
+            return 0.0;
+        }
+        const double v = std::atof(e);
+        if (v > 0.0 && std::isfinite(v)) {
+            fprintf(stderr, "llama_dtree_min_prob: ENABLED (LLAMA_DTREE_MIN_PROB=%.4f; cumulative-prob pruning on greedy tree)\n", v);
+            return v;
+        }
+        return 0.0;
+    }();
+    return mp;
 }
 
 int32_t common_dtree_n_columns(const std::vector<std::vector<int32_t>> & paths) {

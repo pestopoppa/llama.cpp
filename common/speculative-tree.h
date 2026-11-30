@@ -44,10 +44,14 @@ std::vector<std::vector<int32_t>> common_dtree_build_paths(
 // shorter than D), paths 1.. are the other leaves' root paths (any length <= D), in insertion order of the leaves.
 // The tree is the prefix closure of the returned paths; it exactly matches tree_sim.py grow(r, W) (raw probs).
 std::vector<std::vector<int32_t>> common_dtree_build_greedy(
-        int32_t D, int32_t K, const common_dtree_scores_fn & scores, int32_t n_nodes, bool branch_follows_main);
+        int32_t D, int32_t K, const common_dtree_scores_fn & scores, int32_t n_nodes, bool branch_follows_main,
+        double min_prob = 0.0);
 
 // LLAMA_DTREE_POLICY: 0 = static paths (default, common_dtree_build_paths), 1 = greedy (common_dtree_build_greedy)
 int32_t common_dtree_policy();
+
+// LLAMA_DTREE_MIN_PROB: cumulative path probability floor for common_dtree_build_greedy (default 0.0 = disabled)
+double common_dtree_min_prob();
 
 // A tree round appends the anchor and the MAIN draft to the slot's prompt tokens before the verify. When an
 // alternative wins, the accept path rolls the prompt back by the WINNER's draft length (keep_first(n - n_draft)),

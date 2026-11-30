@@ -1921,12 +1921,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     dp.tree_alts->clear();
                 }
                 if (dp.tree_alts && dp.tree_nodes > 0 && dp.temperature > 0.0f && n_block_tokens > 1 &&
-                        common_dtree_sampled_enabled() && dp.dists && (int32_t) main_idx.size() == n_block_tokens - 1 &&
+                        common_dtree_sampled_enabled() && dp.dists && !main_idx.empty() &&
                         dp.dists->size() >= main_idx.size()) {
                     // SPEC-DTREE-SAMPLED-V2: siblings of the SAMPLED main chain from the drafter's own distribution
                     // (top-q per depth, greedy continuation over the lattice); the tree verify decides them by
                     // recursive rejection sampling against these same dists (path 0 keeps the served rejection)
-                    const int32_t D = n_block_tokens - 1;
+                    const int32_t D = (int32_t) main_idx.size();
                     const common_dtree_scores_fn scores = [&](int32_t j, int32_t pred) {
                         return lattice + (size_t) (beg + j + 1) * n_embd_dec + selector_top_k + (size_t) pred * selector_top_k;
                     };
@@ -1952,14 +1952,20 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     const common_dtree_scores_fn scores = [&](int32_t j, int32_t pred) {
                         return lattice + (size_t) (beg + j + 1) * n_embd_dec + selector_top_k + (size_t) pred * selector_top_k;
                     };
-                    // DTREE-TREE-QUALITY: LLAMA_DTREE_POLICY=greedy grows a best-first tree; the main draft is then the
-                    // greedy chain's prefix inside the tree (it may be shorter than D) and alternatives vary in length
-                    const bool greedy = common_dtree_policy() == 1;
+                    // DTREE-TREE-QUALITY: LLAMA_DTREE_POLICY=greedy grows a best-first tree; optional
+                    // LLAMA_DTREE_MIN_PROB prunes low-expected-gain frontier nodes (critical on MoE verify cost).
+                    const bool   greedy   = common_dtree_policy() == 1;
+                    const double min_prob = common_dtree_min_prob();
                     const auto paths = greedy
-                            ? common_dtree_build_greedy(D, selector_top_k, scores, dp.tree_nodes, false)
+                            ? common_dtree_build_greedy(D, selector_top_k, scores, dp.tree_nodes, false, min_prob)
                             : common_dtree_build_paths(D, selector_top_k, scores, dp.tree_nodes, COMMON_DTREE_MAX_PATHS);
-                    if (greedy && !paths.empty() && paths[0].size() < result.size()) {
-                        result.resize(paths[0].size());
+                    if (greedy && !paths.empty()) {
+                        // keep main chain (result) strictly synchronized with paths[0]
+                        result.clear();
+                        result.reserve(paths[0].size());
+                        for (size_t j = 0; j < paths[0].size(); ++j) {
+                            result.push_back((llama_token) lattice[(size_t) (beg + j + 1) * n_embd_dec + paths[0][j]]);
+                        }
                     }
                     for (size_t p = 1; p < paths.size(); ++p) {
                         llama_tokens alt;

@@ -904,7 +904,12 @@ struct server_slot {
             // pending rollback) from this slot's sequence, with the same anchor and positions
             spec_tree_i_batch.clear();
             spec_tree_batch_round = false;
-            if (!serial_speculative_verify && spec_tree_batch && spec_tree_cols > 0) {
+            static const bool dtree_batch_pad = [] {
+                const char * e = std::getenv("LLAMA_DTREE_BATCH_PAD");
+                return e == nullptr || std::atoi(e) != 0;
+            }();
+            if (!serial_speculative_verify && spec_tree_batch && spec_tree_cols > 0 && !spec_draft.empty() &&
+                    (dtree_batch_pad || !spec_tree_alts.empty())) {
                 spec_tree_batch_round = true;
                 // [AK-DTREE-2] the alternatives' unique columns join this slot's own sequence with explicit tree
                 // parents; a shared prefix with the main draft reuses the main rows
@@ -950,9 +955,12 @@ struct server_slot {
                 spec_tree_i_batch = std::move(rows_kept);
                 // a constant verify width keeps the target graph (and its HIP graph) reusable across rounds whose
                 // alternatives differ in number or length: pad to the round's column budget with dummy children of the
-                // anchor (Infernix: "columns past the live count repeat the anchor"); they belong to no path
-                for (int32_t c = n_cols; c < spec_tree_cols; ++c) {
-                    add_ok &= batch.add(id, sampled, pa + 1, true, spec_i_batch[0]);
+                // anchor (Infernix: "columns past the live count repeat the anchor"); they belong to no path.
+                // LLAMA_DTREE_BATCH_PAD=0 skips dummy padding on CPU MoE where every padded column reads extra experts.
+                if (dtree_batch_pad) {
+                    for (int32_t c = n_cols; c < spec_tree_cols; ++c) {
+                        add_ok &= batch.add(id, sampled, pa + 1, true, spec_i_batch[0]);
+                    }
                 }
             } else if (!serial_speculative_verify && !spec_tree_alts.empty() && spec_tree_seq0 >= 0) {
                 spec_tree_i_batch.resize(spec_tree_alts.size());
