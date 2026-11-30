@@ -229,6 +229,18 @@ inline bool iqk_iq4_nl_enabled() {
     }();
     return e;
 }
+inline bool iqk_slab_weighted_all_enabled() {
+    static const bool e = []() {
+        const char * s = getenv("GGML_IQK_SLAB_WEIGHTED_ALL");
+        const bool on = s && atoi(s) != 0;
+        if (on) {
+            fprintf(stderr, "[iqk] INFO: GGML_IQK_SLAB_WEIGHTED_ALL=1 (weighted MoE slabs enabled for all IQK types when n_tok>1)\n");
+        }
+        return on;
+    }();
+    return e;
+}
+
 inline bool iqk_typeA_supported_rt(int t) {
     return iqk_typeA_supported(t) || (t == GGML_TYPE_IQ4_NL && iqk_iq4_nl_enabled());
 }
@@ -779,8 +791,10 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
     // when the row-exact MTP verify path runs a Q4_K/Q5_K MoE, split the slab units across threads in proportion to
     // each expert's row count instead of equally per active expert. Same row slices, kernels and reduction order,
     // only the thread->slice assignment changes. Every other case keeps the champion's equal-units partition.
-    const bool slab_weighted = slab_ok && mmid_rowexact && (tA == GGML_TYPE_Q4_K || tA == GGML_TYPE_Q5_K) &&
-        max_cne1 <= ggml_cpu_rowexact_n();
+    const bool slab_weighted = slab_ok && (
+        (mmid_rowexact && (tA == GGML_TYPE_Q4_K || tA == GGML_TYPE_Q5_K) && max_cne1 <= ggml_cpu_rowexact_n()) ||
+        (iqk_slab_weighted_all_enabled() && ids->ne[1] > 1)
+    );
     int64_t work_total = 0;
     for (int cur_a = 0; slab_weighted && cur_a < n_as; ++cur_a) {
         work_total += matrix_row_counts[cur_a] * units_per_expert;

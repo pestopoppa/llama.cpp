@@ -1269,8 +1269,6 @@ static void mul_mat_iq4_xs_r8_q8_k_avx2(int n, const void * vx, size_t bx, const
     auto values = load_iq4nl_values_256();
 #endif
     int nbl = n / QK_K;
-    using helper_t = union { __m256i vec[2]; uint64_t val[8]; };
-    helper_t h;
     __m256  acc[nrc_y] = {};
     __m256i qx[4];
     for (int ix = 0; ix < nrc_x; ix += 8) {
@@ -1282,12 +1280,20 @@ static void mul_mat_iq4_xs_r8_q8_k_avx2(int n, const void * vx, size_t bx, const
             auto sl2 = _mm256_and_si256(_mm256_srli_epi16(slbits, 4), m4);
             auto shbits = _mm_loadu_si128((const __m128i*)iq4[ibl].scales_h);
             auto sh = MM256_SET_M128I(_mm_srli_epi16(shbits, 2), shbits);
-            h.vec[0] = _mm256_sub_epi8(_mm256_or_si256(sl1, _mm256_and_si256(_mm256_slli_epi16(sh, 4), m30)), m32);
-            h.vec[1] = _mm256_sub_epi8(_mm256_or_si256(sl2, _mm256_and_si256(sh, m30)), m32);
+            const __m256i hv0 = _mm256_sub_epi8(_mm256_or_si256(sl1, _mm256_and_si256(_mm256_slli_epi16(sh, 4), m30)), m32);
+            const __m256i hv1 = _mm256_sub_epi8(_mm256_or_si256(sl2, _mm256_and_si256(sh, m30)), m32);
+            const __m128i hv0l = _mm256_castsi256_si128(hv0), hv0h = _mm256_extracti128_si256(hv0, 1);
+            const __m128i hv1l = _mm256_castsi256_si128(hv1), hv1h = _mm256_extracti128_si256(hv1, 1);
+            const __m128i h64[8] = {
+                _mm_unpacklo_epi64(hv0l, hv0l), _mm_unpackhi_epi64(hv0l, hv0l),
+                _mm_unpacklo_epi64(hv0h, hv0h), _mm_unpackhi_epi64(hv0h, hv0h),
+                _mm_unpacklo_epi64(hv1l, hv1l), _mm_unpackhi_epi64(hv1l, hv1l),
+                _mm_unpacklo_epi64(hv1h, hv1h), _mm_unpackhi_epi64(hv1h, hv1h),
+            };
             __m256i isum[nrc_y] = {};
             for (int ib = 0; ib < QK_K/32; ++ib) {
 #ifdef HAVE_FANCY_SIMD
-                auto iscales = _mm256_cvtepi8_epi32(_mm_set1_epi64x(h.val[ib]));
+                auto iscales = _mm256_cvtepi8_epi32(h64[ib]);
                 auto scales  = _mm256_mul_ps(d4, _mm256_cvtepi32_ps(iscales));
                 auto scales_m = _mm256_mul_ps(scales, _mm256_set1_ps(-128.f));
                 for (int iy = 0; iy < nrc_y; ++iy) {
@@ -1295,7 +1301,7 @@ static void mul_mat_iq4_xs_r8_q8_k_avx2(int n, const void * vx, size_t bx, const
                     acc[iy] = _mm256_fmadd_ps(scales_m, _mm256_set1_ps(m8), acc[iy]);
                 }
 #else
-                auto iscales = _mm256_shuffle_epi8(_mm256_cvtepi8_epi16(_mm_set1_epi64x(h.val[ib])), s_shuffle);
+                auto iscales = _mm256_shuffle_epi8(_mm256_cvtepi8_epi16(h64[ib]), s_shuffle);
 #endif
                 auto bits1 = _mm256_loadu_si256((const __m256i *)iq4[ibl].qs+4*ib+0);
                 auto bits2 = _mm256_loadu_si256((const __m256i *)iq4[ibl].qs+4*ib+1);
@@ -1386,8 +1392,6 @@ static void mul_mat_iq4_xs_r8_q8_k(int n, const void * vx, size_t bx, const Data
     auto m4 = _mm512_set1_epi8(0xf);
     auto values = load_iq4nl_values_512();
     int nbl = n / QK_K;
-    using helper_t = union { __m512i vec; uint32_t val[16]; };
-    helper_t h;
     __m512  acc[nrc_y] = {};
     __m512i isum[nrc_y] = {};
     __m512i qx[4];
@@ -1411,9 +1415,21 @@ static void mul_mat_iq4_xs_r8_q8_k(int n, const void * vx, size_t bx, const Data
             auto sl_h = MM256_SET_M128I(slbits_h, _mm_slli_epi16(slbits_h, 4));
             auto sh_h = MM256_SET_M128I(shbits_h, _mm_slli_epi16(shbits_h, 4));
             auto shb = _mm512_and_si512(_mm512_inserti32x8(_mm512_castsi256_si512(sl_h), sh_h, 1), _mm512_set1_epi8(0x30));
-            h.vec = _mm512_sub_epi8(_mm512_or_si512(slb, shb), _mm512_set1_epi8(32));
+            const __m512i hv  = _mm512_sub_epi8(_mm512_or_si512(slb, shb), _mm512_set1_epi8(32));
+            const __m128i hv0 = _mm512_extracti32x4_epi32(hv, 0), hv1 = _mm512_extracti32x4_epi32(hv, 1);
+            const __m128i hv2 = _mm512_extracti32x4_epi32(hv, 2), hv3 = _mm512_extracti32x4_epi32(hv, 3);
+            const __m128i l0 = _mm_unpacklo_epi32(hv0, hv0), l1 = _mm_unpackhi_epi32(hv0, hv0);
+            const __m128i h0 = _mm_unpacklo_epi32(hv2, hv2), h1 = _mm_unpackhi_epi32(hv2, hv2);
+            const __m128i l2 = _mm_unpacklo_epi32(hv1, hv1), l3 = _mm_unpackhi_epi32(hv1, hv1);
+            const __m128i h2 = _mm_unpacklo_epi32(hv3, hv3), h3 = _mm_unpackhi_epi32(hv3, hv3);
+            const __m128i s128[8] = {
+                _mm_unpacklo_epi64(l0, h0), _mm_unpackhi_epi64(l0, h0),
+                _mm_unpacklo_epi64(l1, h1), _mm_unpackhi_epi64(l1, h1),
+                _mm_unpacklo_epi64(l2, h2), _mm_unpackhi_epi64(l2, h2),
+                _mm_unpacklo_epi64(l3, h3), _mm_unpackhi_epi64(l3, h3),
+            };
             for (int ib = 0; ib < QK_K/32; ++ib) {
-                auto iscales = _mm512_cvtepi8_epi32(_mm_blend_epi32(_mm_set1_epi32(h.val[ib+0]), _mm_set1_epi32(h.val[ib+8]), 0x0c));
+                auto iscales = _mm512_cvtepi8_epi32(s128[ib]);
                 auto scales  = _mm512_cvtepi32_ps(iscales);
                 auto scales_m = _mm512_mul_ps(scales, d4x64);
                 auto bits1 = _mm512_inserti32x8(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *)iq4l[ibl].qs+2*ib+0)),
@@ -1762,7 +1778,6 @@ static void mul_mat_q4_k_r4_q8_k(int n, const void * vx, size_t bx, const DataIn
     auto mf = _mm256_set1_epi8(0xf);
     auto m3 = _mm256_set1_epi8(0x30);
     int nbl = n / QK_K;
-    union { __m256i vec; uint32_t val[8]; } hd;
     __m256  acc[nrc_y] = {};
     __m256i isum[nrc_y] = {};
     __m256i qx[4];
@@ -1775,14 +1790,21 @@ static void mul_mat_q4_k_r4_q8_k(int n, const void * vx, size_t bx, const DataIn
             auto lbits = _mm256_loadu_si256((const __m256i *)iq4[ibl].scales_l);
             auto hbits128 = _mm_loadu_si128((const __m128i *)iq4[ibl].scales_h);
             auto hbits = MM256_SET_M128I(hbits128, _mm_slli_epi16(hbits128, 4));
-            hd.vec = _mm256_or_si256(_mm256_and_si256(lbits, mf), _mm256_and_si256(hbits, m3));
+            const __m256i hdv = _mm256_or_si256(_mm256_and_si256(lbits, mf), _mm256_and_si256(hbits, m3));
+            const __m128i hd0 = _mm256_castsi256_si128(hdv), hd1 = _mm256_extracti128_si256(hdv, 1);
+            const __m128i hd32[8] = {
+                _mm_shuffle_epi32(hd0, 0x00), _mm_shuffle_epi32(hd0, 0x55),
+                _mm_shuffle_epi32(hd0, 0xaa), _mm_shuffle_epi32(hd0, 0xff),
+                _mm_shuffle_epi32(hd1, 0x00), _mm_shuffle_epi32(hd1, 0x55),
+                _mm_shuffle_epi32(hd1, 0xaa), _mm_shuffle_epi32(hd1, 0xff),
+            };
             auto mins = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(lbits, 4), mf), _mm256_and_si256(_mm256_srli_epi16(hbits, 2), m3));
             process_min_r4_b32(ibl, m4, mins, q8, acc);
             for (int ib = 0; ib < QK_K/32; ++ib) {
 #ifdef HAVE_VNNI256
-                auto scales_d = _mm256_cvtepi8_epi32(_mm_set1_epi32(hd.val[ib]));
+                auto scales_d = _mm256_cvtepi8_epi32(hd32[ib]);
 #else
-                auto aux = _mm_set1_epi32(hd.val[ib]);
+                auto aux = hd32[ib];
                 aux = _mm_cvtepu8_epi16(_mm_unpacklo_epi8(aux, aux));
                 auto scales_d = MM256_SET_M128I(aux, aux);
 #endif
@@ -1831,7 +1853,6 @@ static void mul_mat_q5_k_r4_q8_k(int n, const void * vx, size_t bx, const DataIn
     auto m10 = _mm256_set1_epi8(0x10);
     auto m30 = _mm256_set1_epi8(0x30);
     int nbl = n / QK_K;
-    union { __m256i vec; uint32_t val[8]; } hd;
     __m256  acc[nrc_y] = {};
     __m256i isum[nrc_y] = {};
     __m256i qx[4];
@@ -1844,14 +1865,21 @@ static void mul_mat_q5_k_r4_q8_k(int n, const void * vx, size_t bx, const DataIn
             auto lbits = _mm256_loadu_si256((const __m256i *)iq5[ibl].scales_l);
             auto hbits128 = _mm_loadu_si128((const __m128i *)iq5[ibl].scales_h);
             auto hbits = MM256_SET_M128I(hbits128, _mm_slli_epi16(hbits128, 4));
-            hd.vec = _mm256_or_si256(_mm256_and_si256(lbits, mf), _mm256_and_si256(hbits, m30));
+            const __m256i hdv = _mm256_or_si256(_mm256_and_si256(lbits, mf), _mm256_and_si256(hbits, m30));
+            const __m128i hd0 = _mm256_castsi256_si128(hdv), hd1 = _mm256_extracti128_si256(hdv, 1);
+            const __m128i hd32[8] = {
+                _mm_shuffle_epi32(hd0, 0x00), _mm_shuffle_epi32(hd0, 0x55),
+                _mm_shuffle_epi32(hd0, 0xaa), _mm_shuffle_epi32(hd0, 0xff),
+                _mm_shuffle_epi32(hd1, 0x00), _mm_shuffle_epi32(hd1, 0x55),
+                _mm_shuffle_epi32(hd1, 0xaa), _mm_shuffle_epi32(hd1, 0xff),
+            };
             auto mins = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(lbits, 4), mf), _mm256_and_si256(_mm256_srli_epi16(hbits, 2), m30));
             process_min_r4_b32(ibl, m4, mins, q8, acc);
             for (int ib = 0; ib < QK_K/32; ++ib) {
 #ifdef HAVE_VNNI256
-                auto scales_d = _mm256_cvtepi8_epi32(_mm_set1_epi32(hd.val[ib]));
+                auto scales_d = _mm256_cvtepi8_epi32(hd32[ib]);
 #else
-                auto aux = _mm_set1_epi32(hd.val[ib]);
+                auto aux = hd32[ib];
                 aux = _mm_cvtepu8_epi16(_mm_unpacklo_epi8(aux, aux));
                 auto scales_d = MM256_SET_M128I(aux, aux);
 #endif
