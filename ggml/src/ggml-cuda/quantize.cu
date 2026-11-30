@@ -256,6 +256,110 @@ static __global__ void quantize_q8_1_1d(
     }
 }
 
+// C26-QUANT-Q81-VEC4 (C24-A3B-QUANT-Q81-MULTIROW): 4 floats/thread (float4 load, char4 32-bit store, 8 lanes/block),
+// 8-lane reduction via 3 pure 1-cycle DPP ops (quad_perm:[1,0,3,2], quad_perm:[2,3,0,1], row_half_mirror) — ZERO ds_swizzle!
+template <int ds_mode, bool is_1d>
+__launch_bounds__(64, 4)
+static __global__ void quantize_q8_1_vec4(
+        const float * x_ptr, void * vy_ptr,
+        const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
+        const int64_t ne0, const uint32_t ne1, const uint3 ne2) {
+#if defined(__gfx90a__)
+    const float * GGML_CUDA_RESTRICT x  = x_ptr;
+    block_q8_1  * GGML_CUDA_RESTRICT y  = (block_q8_1 *) vy_ptr;
+
+    const int64_t i0_4 = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
+    const int64_t i0   = i0_4 * 4;
+
+    int64_t i1 = 0, i2 = 0, i3 = 0;
+    if constexpr (!is_1d) {
+        i3 = fastdiv(blockIdx.z, ne2);
+        i2 = blockIdx.z - i3 * ne2.z;
+        i1 = blockIdx.y;
+    }
+
+    const int64_t row_off  = is_1d ? 0 : (i3 * s03 + i2 * s02 + i1 * s01);
+    const int64_t i_cont_4 = is_1d ? i0_4 : (((i3 * ne2.z + i2) * ne1 + i1) * (ne0 >> 2) + i0_4);
+    const int64_t ib       = i_cont_4 >> 3;   // 8 float4s = 32 floats = 1 block_q8_1
+    const int     iq4      = (int) (i_cont_4 & 7);
+
+    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (i0 < ne0 && i0 < ne00) {
+        v = *(const float4 *) (x + row_off + i0);
+    }
+
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    float sum  = 0.0f;
+
+    if constexpr (ds_mode == 1) {
+        sum = (v.x + v.y) + (v.z + v.w);
+        asm volatile(
+            "s_nop 2\n\t"
+            "v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "v_add_f32_dpp %1, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "s_nop 1\n\t"
+            "v_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "v_add_f32_dpp %1, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "s_nop 1\n\t"
+            "v_max_f32_dpp %0, %0, %0 row_half_mirror row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "v_add_f32_dpp %1, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf bound_ctrl:0"
+            : "+v"(amax), "+v"(sum));
+    } else {
+        asm volatile(
+            "s_nop 2\n\t"
+            "v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "s_nop 2\n\t"
+            "v_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "s_nop 2\n\t"
+            "v_max_f32_dpp %0, %0, %0 row_half_mirror row_mask:0xf bank_mask:0xf bound_ctrl:0"
+            : "+v"(amax));
+    }
+
+    const float d  = amax / 127.0f;
+    const bool  nz = d > 0.0f;
+    char4 q4;
+    q4.x = nz ? (int8_t) roundf(v.x / d) : 0;
+    q4.y = nz ? (int8_t) roundf(v.y / d) : 0;
+    q4.z = nz ? (int8_t) roundf(v.z / d) : 0;
+    q4.w = nz ? (int8_t) roundf(v.w / d) : 0;
+
+    if constexpr (ds_mode == 2) {
+        float qs_sum = (float) ((int) q4.x + (int) q4.y + (int) q4.z + (int) q4.w);
+        asm volatile(
+            "s_nop 2\n\t"
+            "v_add_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "s_nop 2\n\t"
+            "v_add_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "s_nop 2\n\t"
+            "v_add_f32_dpp %0, %0, %0 row_half_mirror row_mask:0xf bank_mask:0xf bound_ctrl:0"
+            : "+v"(qs_sum));
+        sum = qs_sum;
+    }
+
+    if (i0 >= ne0) {
+        return;
+    }
+
+    ((char4 *) y[ib].qs)[iq4] = q4;
+
+    if (iq4 > 0) {
+        return;
+    }
+
+    if constexpr (ds_mode == 2) {
+        y[ib].ds = q8_1_make_ds_isum(d, sum);
+    } else if constexpr (ds_mode == 0) {
+        y[ib].ds = make_half2(d, 0.0f);
+    } else {
+        y[ib].ds = make_half2(d, sum);
+    }
+#else
+    GGML_UNUSED(x_ptr); GGML_UNUSED(vy_ptr); GGML_UNUSED(ne00); GGML_UNUSED(s01); GGML_UNUSED(s02);
+    GGML_UNUSED(s03); GGML_UNUSED(ne0); GGML_UNUSED(ne1); GGML_UNUSED(ne2);
+    NO_DEVICE_CODE;
+#endif // defined(__gfx90a__)
+}
+
 __device__ __forceinline__ uint8_t compute_e8m0_scale(float amax) {
     if (!(amax > 0.0f)) {
         return 0;
@@ -675,13 +779,36 @@ void quantize_row_q8_1_cuda(
 
     const bool is_1d = ne1 == 1 && ne2 == 1 && ne3 == 1;
     const bool is_cdna2 = ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_CDNA2;
+    // ds_mode: 0 = Q8_0 (d only), 2 = Q4_K (exact int16 qsum, C6-Q4-MMVQ-FIX), 1 = float sum
+    const int ds_mode = (type_src0 == GGML_TYPE_Q8_0) ? 0 : (type_src0 == GGML_TYPE_Q4_K ? 2 : 1);
+
+    static const bool use_vec4_env = [] {
+        const char * e = getenv("GGML_HIP_QUANT_Q81_VEC4");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    const int64_t vec4_blocks_x = (ne0 + 255) / 256;
+    const int64_t vec4_total_blocks = vec4_blocks_x * ne1 * ne2 * ne3;
+    if (is_cdna2 && use_vec4_env && !is_1d && vec4_total_blocks >= 104 &&
+        (ne00 & 3) == 0 && (((uintptr_t) x) & 15) == 0 && (((uintptr_t) vy) & 3) == 0 &&
+        (s01 & 3) == 0 && (s02 & 3) == 0 && (s03 & 3) == 0) {
+        const dim3 num_blocks(vec4_blocks_x, ne1, ne2 * ne3);
+        const dim3 block_size(64, 1, 1);
+        const uint3 ne2_fastdiv = init_fastdiv_values(ne2);
+        if (ds_mode == 0) {
+            quantize_q8_1_vec4<0, false><<<num_blocks, block_size, 0, stream>>>(x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
+        } else if (ds_mode == 2) {
+            quantize_q8_1_vec4<2, false><<<num_blocks, block_size, 0, stream>>>(x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
+        } else {
+            quantize_q8_1_vec4<1, false><<<num_blocks, block_size, 0, stream>>>(x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
+        }
+        return;
+    }
+
     const int block_size_x = is_cdna2 ? 64 : CUDA_QUANTIZE_BLOCK_SIZE;
     const int64_t block_num_x = (ne0 + block_size_x - 1) / block_size_x;
     const dim3 num_blocks(block_num_x, ne1, ne2*ne3);
     const dim3 block_size(block_size_x, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(num_blocks, block_size, 0, stream);
-    // ds_mode: 0 = Q8_0 (d only), 2 = Q4_K (exact int16 qsum, C6-Q4-MMVQ-FIX), 1 = float sum
-    const int ds_mode = (type_src0 == GGML_TYPE_Q8_0) ? 0 : (type_src0 == GGML_TYPE_Q4_K ? 2 : 1);
     if (is_1d) {
         if (ds_mode == 0) {
             ggml_cuda_kernel_launch(quantize_q8_1_1d<0>, launch_params, x, vy, ne00, ne0);
