@@ -140,6 +140,11 @@ static bool gv_vattn_rf7() {
     return v;
 }
 
+static bool gv_vattn_rf7_mt() {
+    static const bool v = gv_env_int("GGML_HIP_VATTN_RF7_MT", 1) != 0;
+    return v;
+}
+
 static bool gv_debug() {
     static const bool v = gv_env_int("GGML_CUDA_FA_GQA_VERIFY_DEBUG", 0) != 0;
     return v;
@@ -932,6 +937,12 @@ static __device__ __forceinline__ void gv7_pv(const gv7_vraw & r, const gv_halfx
     const gv7_halfx2 vs01 = __builtin_bit_cast(gv7_halfx2, (uint32_t) sc[0] | ((uint32_t) sc[1] << 16));
     const gv7_halfx2 vs23 = __builtin_bit_cast(gv7_halfx2, (uint32_t) sc[2] | ((uint32_t) sc[3] << 16));
     const gv7_halfx2 off = {(_Float16) 1152.0f, (_Float16) 1152.0f};
+    if (__any(alpha != 1.0f)) {
+#pragma unroll
+        for (int n = 0; n < GV_D / 16; ++n) {
+            o[n] *= alpha;
+        }
+    }
 #pragma unroll
     for (int n = 0; n < GV_D / 16; ++n) {
         const int w = n / 4;
@@ -942,7 +953,6 @@ static __device__ __forceinline__ void gv7_pv(const gv7_vraw & r, const gv_halfx
         const gv7_halfx2 a01 = (__builtin_bit_cast(gv7_halfx2, x01) - off) * vs01;
         const gv7_halfx2 a23 = (__builtin_bit_cast(gv7_halfx2, x23) - off) * vs23;
         const gv_halfx4 va = {a01.x, a01.y, a23.x, a23.y};
-        o[n] *= alpha;
         o[n] = __builtin_amdgcn_mfma_f32_16x16x16f16(va, pb, o[n], 0, 0, 0);
     }
 }
@@ -1218,6 +1228,318 @@ static __global__ void __launch_bounds__(64 * GV7_WAVES, 2) gv7_kernel(
 #endif // defined(GGML_USE_HIP) && defined(AMD_MFMA_AVAILABLE)
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// RF7-v2 Shared-KV Multi-Tile Verify FA (gv7_mt_kernel<NT>, NT in {2, 3}, PREC=0 FP16 MFMA):
+// Shares each K and V HBM load AND i8->f16 dequantization across NT contiguous 16-row query tiles (32 or 48 query rows),
+// eliminating NT-fold redundant KV HBM bandwidth at verify widths M=3..8 (e.g. 27B DFlash2 M=8: R=48 -> NT=3 = 3.0x less
+// KV HBM traffic!). Zero __syncthreads() inside the KV loop; 1 WG/CU (512 total VGPR+AGPR per SIMD on gfx90a -> 0 spills).
+#if defined(GGML_USE_HIP) && defined(AMD_MFMA_AVAILABLE)
+struct gv7_konly {
+    gv7_u32x4 k[4];
+    uint32_t  k16;
+};
+
+static __device__ __forceinline__ void gv7_load_k_only(gv7_konly & r, const char * __restrict__ kc, const uint32_t koff) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        r.k[i] = *(const gv7_u32x4_a4 *) (kc + koff + 16 * i);
+    }
+    r.k16 = *(const uint32_t *) (kc + koff + 64);
+}
+
+template <int NT>
+static __device__ __forceinline__ void gv7_qk_mt(
+        const gv7_konly & r, const _Float16 * __restrict__ sq0, gv_floatx4 (&S)[NT]) {
+    uint32_t kd[17];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        kd[i] = r.k[i / 4][i % 4];
+    }
+    kd[16] = r.k16;
+    const _Float16 ks0 = __builtin_bit_cast(_Float16, (uint16_t) (kd[0] & 0xffffu));
+    const _Float16 ks1 = __builtin_bit_cast(_Float16, (uint16_t) (kd[8] >> 16));
+    const gv7_halfx2 ks0x2 = {ks0, ks0};
+    const gv7_halfx2 ks1x2 = {ks1, ks1};
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        S[t] = (gv_floatx4) {0.0f, 0.0f, 0.0f, 0.0f};
+    }
+#pragma unroll
+    for (int s = 0; s < 16; ++s) {
+        const uint32_t x = s < 8 ? __builtin_amdgcn_alignbyte(kd[s + 1], kd[s], 2) : kd[s + 1];
+        const gv_halfx4 ka = gv7_deq4(x, s < 8 ? ks0x2 : ks1x2);
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const gv_halfx4 qb = *(const gv_halfx4 *) (sq0 + t * (16 * GV7_QSTR) + 4 * s);
+            S[t] = __builtin_amdgcn_mfma_f32_16x16x16f16(ka, qb, S[t], 0, 0, 0);
+        }
+    }
+}
+
+template <int NT>
+static __device__ __forceinline__ void gv7_pv_mt(
+        const gv7_vraw & r, const gv_halfx4 (&pb)[NT], const float (&alpha)[NT],
+        gv_floatx4 (&o)[NT][GV_D / 16], const int vshift, const int sshift) {
+    uint32_t vq[4][4];
+    uint16_t sc[4];
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        vq[t][0] = __builtin_amdgcn_alignbyte(r.v[t][1], r.v[t][0], vshift) ^ 0x80808080u;
+        vq[t][1] = __builtin_amdgcn_alignbyte(r.v[t][2], r.v[t][1], vshift) ^ 0x80808080u;
+        vq[t][2] = __builtin_amdgcn_alignbyte(r.v[t][3], r.v[t][2], vshift) ^ 0x80808080u;
+        vq[t][3] = __builtin_amdgcn_alignbyte(r.v4[t],   r.v[t][3], vshift) ^ 0x80808080u;
+        sc[t] = (uint16_t) ((r.vs[t] >> sshift) & 0xffffu);
+    }
+    const gv7_halfx2 vs01 = __builtin_bit_cast(gv7_halfx2, (uint32_t) sc[0] | ((uint32_t) sc[1] << 16));
+    const gv7_halfx2 vs23 = __builtin_bit_cast(gv7_halfx2, (uint32_t) sc[2] | ((uint32_t) sc[3] << 16));
+    const gv7_halfx2 off = {(_Float16) 1152.0f, (_Float16) 1152.0f};
+    if constexpr (NT == 2) {
+#pragma unroll
+        for (int mt = 0; mt < NT; ++mt) {
+            const float am = alpha[mt];
+            if (__any(am != 1.0f)) {
+#pragma unroll
+                for (int n = 0; n < GV_D / 16; ++n) {
+                    o[mt][n] *= am;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        gv_halfx4 va[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int n = half * 8 + j;
+            const int w = n / 4;
+            const int b = n % 4;
+            const uint32_t sel = (uint32_t) b | 0x0c00u | ((uint32_t) (4 + b) << 16) | 0x0c000000u;
+            const uint32_t x01 = __builtin_amdgcn_perm(vq[1][w], vq[0][w], sel) | 0x64006400u;
+            const uint32_t x23 = __builtin_amdgcn_perm(vq[3][w], vq[2][w], sel) | 0x64006400u;
+            const gv7_halfx2 a01 = (__builtin_bit_cast(gv7_halfx2, x01) - off) * vs01;
+            const gv7_halfx2 a23 = (__builtin_bit_cast(gv7_halfx2, x23) - off) * vs23;
+            va[j] = (gv_halfx4) {a01.x, a01.y, a23.x, a23.y};
+        }
+#pragma unroll
+        for (int mt = 0; mt < NT; ++mt) {
+            const float am = alpha[mt];
+            const gv_halfx4 pm = pb[mt];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int n = half * 8 + j;
+                if constexpr (NT != 2) {
+                    o[mt][n] *= am;
+                }
+                o[mt][n] = __builtin_amdgcn_mfma_f32_16x16x16f16(va[j], pm, o[mt][n], 0, 0, 0);
+            }
+            if constexpr (NT != 2) {
+                __builtin_amdgcn_sched_barrier(0);
+            }
+        }
+    }
+}
+#endif // defined(GGML_USE_HIP) && defined(AMD_MFMA_AVAILABLE)
+
+template <int NT>
+static __global__ void __launch_bounds__(64 * GV7_WAVES, NT == 2 ? 2 : 1) gv7_mt_kernel(
+        const char * __restrict__ Q, const char * __restrict__ K, const char * __restrict__ V,
+        const char * __restrict__ mask, float * __restrict__ Opart, float2 * __restrict__ MLpart,
+        const float scale, const int n_q, const int gqa, const int n_head_kv, const int chunks_per_split, const int n_chunks,
+        const int64_t nb01, const int64_t nb02, const int64_t nb11, const int64_t nb12,
+        const int64_t nb21, const int64_t nb22, const int64_t nb31) {
+#if defined(GGML_USE_HIP) && defined(AMD_MFMA_AVAILABLE)
+    constexpr int Q_FLOATS = (NT * 16 * GV7_QSTR) / 2;
+    __shared__ float sbuf[Q_FLOATS > GV7_SLOT ? Q_FLOATS : GV7_SLOT];
+    __shared__ float sml[GV7_WAVES * 32];
+    _Float16 * sQ = (_Float16 *) sbuf;
+
+    const int tile_base = blockIdx.x * NT;
+    const int split     = blockIdx.y;
+    const int hkv       = blockIdx.z;
+    const int tid       = threadIdx.x;
+    const int w         = __builtin_amdgcn_readfirstlane(tid / 64);
+    const int l         = tid % 64;
+    const int li        = l % 16;
+    const int kq        = l / 16;
+    const int R         = gqa * n_q;
+
+    // Load NT x 16 Q rows -> LDS as f16
+    {
+        const int rr = tid / 16;
+        const int c4 = tid % 16;
+#pragma unroll
+        for (int mt = 0; mt < NT; ++mt) {
+            const int r  = 16 * (tile_base + mt) + rr;
+            const bool ok = r < R;
+            const int h = ok ? r / n_q : 0;
+            const int q = ok ? r % n_q : 0;
+            const float4 * Qr = (const float4 *) (Q + (int64_t) (hkv * gqa + h) * nb02 + (int64_t) q * nb01) + 4 * c4;
+            gv_halfx4 * dq = (gv_halfx4 *) (sQ + (mt * 16 + rr) * GV7_QSTR + 16 * c4);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float4 f = ok ? Qr[i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                dq[i] = (gv_halfx4) {(_Float16) f.x, (_Float16) f.y, (_Float16) f.z, (_Float16) f.w};
+            }
+        }
+    }
+    __syncthreads();
+
+    const _Float16 * sq0 = sQ + li * GV7_QSTR + 64 * kq;
+    uint32_t moff[NT];
+    float    m_run[NT];
+    float    l_run[NT];
+    gv_floatx4 o[NT][GV_D / 16];
+#pragma unroll
+    for (int mt = 0; mt < NT; ++mt) {
+        const int r_i = 16 * (tile_base + mt) + li;
+        const int qm  = (r_i < R) ? (r_i % n_q) : 0;
+        moff[mt]  = (uint32_t) qm * (uint32_t) nb31 + 8u * (uint32_t) kq;
+        m_run[mt] = -FLT_MAX;
+        l_run[mt] = 0.0f;
+#pragma unroll
+        for (int n = 0; n < GV_D / 16; ++n) {
+            o[mt][n] = (gv_floatx4) {0.0f, 0.0f, 0.0f, 0.0f};
+        }
+    }
+
+    const int vb     = li / 2;
+    const int vh     = li % 2;
+    const int va     = 34 * vb + 2 + 16 * vh;
+    const int vshift = va & 3;
+    const int sshift = 8 * ((34 * vb) & 3);
+    const uint32_t vrow  = (uint32_t) (4 * kq) * (uint32_t) nb21;
+    const uint32_t vsoff = vrow + (uint32_t) ((34 * vb) & ~3);
+    const uint32_t vwoff = vrow + (uint32_t) (va & ~3);
+    const uint32_t v4off = vwoff + (vshift ? 16u : 12u);
+    const uint32_t koff  = (uint32_t) li * (uint32_t) nb11 + 68u * (uint32_t) kq;
+
+    const char * Kh = K + (int64_t) hkv * nb12;
+    const char * Vh = V + (int64_t) hkv * nb22;
+    const int cb = split * chunks_per_split;
+    const int ce = min(cb + chunks_per_split, n_chunks);
+
+#define GV7_KC_PTR(C_) (Kh + (int64_t) (C_) * GV7_KC * nb11)
+#define GV7_VC_PTR(C_) (Vh + (int64_t) (C_) * GV7_KC * nb21)
+#define GV7_MC_PTR(C_) (mask + (int64_t) (C_) * GV7_KC * 2)
+    gv7_konly rk;
+    int c = cb + w;
+    if (c < ce) {
+        gv7_load_k_only(rk, GV7_KC_PTR(c), koff);
+    }
+    for (; c < ce; c += GV7_WAVES) {
+        const int cn = c + GV7_WAVES;
+        gv7_vraw rv;
+        gv7_load_v(rv, GV7_VC_PTR(c), nb21, vsoff, vwoff, v4off);
+        gv7_u32x2 mcur[NT];
+        const char * mc = GV7_MC_PTR(c);
+#pragma unroll
+        for (int mt = 0; mt < NT; ++mt) {
+            mcur[mt] = *(const gv7_u32x2 *) (mc + moff[mt]);
+        }
+        gv_floatx4 S[NT];
+        gv7_qk_mt<NT>(rk, sq0, S);
+        if (cn < ce) {
+            gv7_load_k_only(rk, GV7_KC_PTR(cn), koff);
+        }
+        float     alpha[NT];
+        gv_halfx4 pb[NT];
+        float     pf_unused[4];
+#pragma unroll
+        for (int mt = 0; mt < NT; ++mt) {
+            pb[mt] = gv7_softmax(S[mt], mcur[mt], m_run[mt], l_run[mt], scale, alpha[mt], pf_unused);
+        }
+        gv7_pv_mt<NT>(rv, pb, alpha, o, vshift, sshift);
+    }
+#undef GV7_KC_PTR
+#undef GV7_VC_PTR
+#undef GV7_MC_PTR
+
+    // Deterministic per-tile combine reusing sbuf (all waves done with sQ after the first barrier)
+    // MUST unroll so o[mt][n] stays in VGPR/AGPR instead of spilling 768 B to private scratch!
+#pragma unroll
+    for (int mt = 0; mt < NT; ++mt) {
+        const int r_i = 16 * (tile_base + mt) + li;
+        l_run[mt] += __shfl_xor(l_run[mt], 16);
+        l_run[mt] += __shfl_xor(l_run[mt], 32);
+        if (kq == 0) {
+            sml[w * 32 + li]      = m_run[mt];
+            sml[w * 32 + 16 + li] = l_run[mt];
+        }
+        __syncthreads();
+        float M = -FLT_MAX;
+#pragma unroll
+        for (int u = 0; u < GV7_WAVES; ++u) {
+            if (sml[u * 32 + 16 + li] > 0.0f) {
+                M = fmaxf(M, sml[u * 32 + li]);
+            }
+        }
+        float Lt = 0.0f;
+#pragma unroll
+        for (int u = GV7_WAVES - 1; u >= 0; --u) {
+            const float lu = sml[u * 32 + 16 + li];
+            Lt += lu > 0.0f ? __expf(sml[u * 32 + li] - M) * lu : 0.0f;
+        }
+        const float f_self = l_run[mt] > 0.0f ? __expf(m_run[mt] - M) : 0.0f;
+#pragma unroll
+        for (int n = 0; n < GV_D / 16; ++n) {
+            o[mt][n] *= f_self;
+        }
+#pragma unroll
+        for (int u = GV7_WAVES - 1; u >= 0; --u) {
+            if (w == u) {
+                if (u < GV7_WAVES - 1) {
+#pragma unroll
+                    for (int n = 0; n < GV_D / 16; ++n) {
+#pragma unroll
+                        for (int v = 0; v < 4; ++v) {
+                            o[mt][n][v] += sbuf[(n * 4 + v) * 64 + l];
+                        }
+                    }
+                }
+                if (u > 0) {
+#pragma unroll
+                    for (int n = 0; n < GV_D / 16; ++n) {
+#pragma unroll
+                        for (int v = 0; v < 4; ++v) {
+                            sbuf[(n * 4 + v) * 64 + l] = o[mt][n][v];
+                        }
+                    }
+                }
+            }
+            if (u > 0) {
+                __syncthreads();
+            }
+        }
+        if (w == 0 && r_i < R) {
+            const int64_t row = ((int64_t) split * n_head_kv + hkv) * R + r_i;
+            float * op = Opart + row * GV_D;
+#pragma unroll
+            for (int v = 0; v < 4; ++v) {
+#pragma unroll
+                for (int n4 = 0; n4 < 4; ++n4) {
+                    float4 f;
+                    f.x = o[mt][4 * n4 + 0][v];
+                    f.y = o[mt][4 * n4 + 1][v];
+                    f.z = o[mt][4 * n4 + 2][v];
+                    f.w = o[mt][4 * n4 + 3][v];
+                    *(float4 *) (op + 16 * (4 * kq + v) + 4 * n4) = f;
+                }
+            }
+            if (kq == 0) {
+                MLpart[row] = make_float2(M, Lt);
+            }
+        }
+        if (mt + 1 < NT) {
+            __syncthreads();
+        }
+    }
+#else
+    GGML_UNUSED_VARS(Q, K, V, mask, Opart, MLpart, scale, n_q, gqa, n_head_kv, chunks_per_split, n_chunks,
+                     nb01, nb02, nb11, nb12, nb21, nb22, nb31);
+    NO_DEVICE_CODE;
+#endif // defined(GGML_USE_HIP) && defined(AMD_MFMA_AVAILABLE)
+}
+
 // parallel deterministic split merge: one block per (row r, KV head), one thread per d; splits <= 256
 static __global__ void __launch_bounds__(GV_D) gv7_merge_kernel(
         const float * __restrict__ Opart, const float2 * __restrict__ MLpart, float * __restrict__ dst,
@@ -1427,9 +1749,25 @@ static void gv_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int
         const int nrt      = (R + 15) / 16;
         const int n_chunks = n_kv / GV7_KC;
         const int nsm      = ggml_cuda_info().devices[ctx.device].nsm;
-        // one resident round at 2 WG/CU (8 waves per CU), >= 4 chunks per wave
+        static const int prec = std::max(0, std::min(2, gv_env_int("GGML_HIP_VATTN_RF7_PREC", 0)));
+        static const int mt_env = gv_env_int("GGML_HIP_VATTN_RF7_MT", 1);
+        // Crossover: at kv < 16384, single-tile 3-WG/CU wins; at kv >= 16384, shared-KV multi-tile wins.
+        // mt_env == 2 forces NT=2 even for nrt==3 (for A/B vs NT=3); mt_env == 0 forces NT=1.
+        int mt = 1;
+        if (prec == 0 && mt_env != 0 && nrt >= 2 && (n_kv >= 16384 || mt_env == 2 || mt_env == 3)) {
+            if (mt_env == 2) {
+                mt = 2;
+            } else if (mt_env == 3) {
+                mt = 3;
+            } else {
+                mt = (nrt == 2) ? 2 : 3;
+            }
+        }
+        const int nrt_grid = (nrt + mt - 1) / mt;
+        const int wg_per_cu = (mt == 3) ? 1 : 2;
+        // resident round (1 WG/CU for multi-tile 512-reg mode, 2 WG/CU for single-tile), >= 4 chunks per wave
         int n_splits = gv_splits_env() > 0 ? gv_splits_env() :
-            std::min(std::max(1, (2 * nsm) / (n_head_kv * nrt)), std::max(1, n_chunks / (4 * GV7_WAVES)));
+            std::min(std::max(1, (wg_per_cu * nsm) / (n_head_kv * nrt_grid)), std::max(1, n_chunks / (4 * GV7_WAVES)));
         n_splits = std::max(1, std::min(n_splits, std::min(n_chunks, GV_D)));
         const int chunks_per_split = (n_chunks + n_splits - 1) / n_splits;
         n_splits = (n_chunks + chunks_per_split - 1) / chunks_per_split;
@@ -1438,18 +1776,26 @@ static void gv_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int
         ggml_cuda_pool_alloc<float>  Opart(ctx.pool(), n_rows_part * GV_D);
         ggml_cuda_pool_alloc<float2> MLpart(ctx.pool(), n_rows_part);
         cudaStream_t stream = ctx.stream();
-        static const int prec = std::max(0, std::min(2, gv_env_int("GGML_HIP_VATTN_RF7_PREC", 0)));
 #define GV7_LAUNCH(P_) gv7_kernel<P_><<<dim3(nrt, n_splits, n_head_kv), dim3(64 * GV7_WAVES), 0, stream>>>( \
             (const char *) Q->data, (const char *) K->data, (const char *) V->data, (const char *) mask->data, \
             Opart.get(), MLpart.get(), scale, n_q, gqa, n_head_kv, chunks_per_split, n_chunks, \
             Q->nb[1], Q->nb[2], K->nb[1], K->nb[2], V->nb[1], V->nb[2], mask->nb[1])
-        if (prec == 2) {
+#define GV7_MT_LAUNCH(NT_) gv7_mt_kernel<NT_><<<dim3(nrt_grid, n_splits, n_head_kv), dim3(64 * GV7_WAVES), 0, stream>>>( \
+            (const char *) Q->data, (const char *) K->data, (const char *) V->data, (const char *) mask->data, \
+            Opart.get(), MLpart.get(), scale, n_q, gqa, n_head_kv, chunks_per_split, n_chunks, \
+            Q->nb[1], Q->nb[2], K->nb[1], K->nb[2], V->nb[1], V->nb[2], mask->nb[1])
+        if (mt == 3) {
+            GV7_MT_LAUNCH(3);
+        } else if (mt == 2) {
+            GV7_MT_LAUNCH(2);
+        } else if (prec == 2) {
             GV7_LAUNCH(2);
         } else if (prec == 1) {
             GV7_LAUNCH(1);
         } else {
             GV7_LAUNCH(0);
         }
+#undef GV7_MT_LAUNCH
 #undef GV7_LAUNCH
         CUDA_CHECK(cudaGetLastError());
         gv7_merge_kernel<<<dim3(R, n_head_kv), dim3(GV_D), 0, stream>>>(
@@ -1457,9 +1803,10 @@ static void gv_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int
         CUDA_CHECK(cudaGetLastError());
         static int n_rf7_calls = 0;
         if (n_rf7_calls++ == 0) {
-            fprintf(stderr, "ggml_cuda_fattn_gqa_verify: GGML_HIP_VATTN_RF=7 wave-stream launch ran (prec=%d splits=%d tiles=%d R=%d chunks/split=%d)\n", prec, n_splits, nrt, R, chunks_per_split);
-            GGML_LOG_INFO("ggml_cuda_fattn_gqa_verify: GGML_HIP_VATTN_RF=7 wave-stream launch ran (prec=%d splits=%d tiles=%d R=%d chunks/split=%d)\n",
-                prec, n_splits, nrt, R, chunks_per_split);
+            fprintf(stderr, "ggml_cuda_fattn_gqa_verify: GGML_HIP_VATTN_RF=7 wave-stream launch ran (prec=%d mt=%d splits=%d tiles=%d/%d R=%d chunks/split=%d)\n",
+                prec, mt, n_splits, nrt, nrt_grid, R, chunks_per_split);
+            GGML_LOG_INFO("ggml_cuda_fattn_gqa_verify: GGML_HIP_VATTN_RF=7 wave-stream launch ran (prec=%d mt=%d splits=%d tiles=%d/%d R=%d chunks/split=%d)\n",
+                prec, mt, n_splits, nrt, nrt_grid, R, chunks_per_split);
         }
         return;
     }
