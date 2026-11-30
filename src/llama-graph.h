@@ -1281,6 +1281,15 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il) const;
 
+    // store K and V of layer il in the cache without attention (for graphs that read no outputs, e.g. MTP catch-up)
+    void build_attn_kv_store(
+            llm_graph_input_attn_kv * inp,
+            ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
+            ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
+                    int   il) const;
+
+    bool mtp_kv_only_catchup_enabled() const;
+
     llm_graph_input_attn_k  * build_attn_inp_k() const;
 
     ggml_tensor * build_attn(

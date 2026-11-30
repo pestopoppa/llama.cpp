@@ -3515,6 +3515,45 @@ ggml_tensor * llm_graph_context::build_attn(
     return cur;
 }
 
+bool llm_graph_context::mtp_kv_only_catchup_enabled() const {
+    static const bool enabled = []() {
+        const char * env = std::getenv("LLAMA_MTP_KV_ONLY_CATCHUP");
+        return !env || env[0] == '\0' || std::atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+void llm_graph_context::build_attn_kv_store(
+        llm_graph_input_attn_kv * inp,
+        ggml_tensor * k_cur,
+        ggml_tensor * v_cur,
+            int       il) const {
+    if (inp->self_k_rot) {
+        k_cur = llama_mul_mat_hadamard(ctx0, k_cur, inp->self_k_rot);
+    }
+
+    if (inp->self_v_rot) {
+        v_cur = llama_mul_mat_hadamard(ctx0, v_cur, inp->self_v_rot);
+    }
+
+    // same order as in build_attn, so that rope can fuse into the k-v cache write
+    ggml_build_forward_expand(gf, v_cur);
+    ggml_build_forward_expand(gf, k_cur);
+
+    const auto * mctx_cur = inp->mctx;
+
+    ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, inp->get_k_idxs(), il));
+    ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, inp->get_v_idxs(), il));
+
+    static std::atomic<int64_t> n_calls{0};
+    if (n_calls.fetch_add(1) == 0) {
+        fprintf(stderr, "llama_graph_mtp: KV-only catch-up path ran (PR #31750 + qwen4exp, il=%d, n_tokens=%lld, LLAMA_MTP_KV_ONLY_CATCHUP=1)\n",
+                il, (long long) n_tokens);
+        LLAMA_LOG_INFO("llama_graph_mtp: KV-only catch-up path ran (PR #31750 + qwen4exp, il=%d, n_tokens=%lld, LLAMA_MTP_KV_ONLY_CATCHUP=1)\n",
+                       il, (long long) n_tokens);
+    }
+}
+
 ggml_tensor * llm_graph_context::build_attn_dca(
         llm_graph_input_attn_kv * inp,
         ggml_tensor * wo,
