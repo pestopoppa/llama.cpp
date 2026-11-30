@@ -692,10 +692,30 @@ ggml_tensor * llama_model_deepseek41::graph::build_v41_compressed_kv_from_state(
     return comp;
 }
 
+static bool dsv41_fused_lid_enabled() {
+    static const bool v = [] {
+        const char * e = std::getenv("LLAMA_DSV41_FUSED_INDEXER");
+        if (!e || !*e) {
+            e = std::getenv("LLAMA_DSV41_FUSED_LID");
+        }
+        return !(e && *e && std::atoi(e) == 0);
+    }();
+    return v;
+}
+
+static bool dsv41_cand_compact_enabled() {
+    static const bool v = [] {
+        const char * e = std::getenv("LLAMA_DSV41_CAND_COMPACT");
+        return !(e && *e && std::atoi(e) == 0);
+    }();
+    return v;
+}
+
 ggml_tensor * llama_model_deepseek41::graph::build_v41_candidate_mask(
         ggml_tensor * scores,
         ggml_tensor * n_visible,
-        int il) const {
+        int il,
+        bool skip_dense_if_compact) const {
     const int64_t block  = hparams.dsv41_candidate_block_size;
     const int64_t n_comp = scores->ne[0];
     const int64_t nt     = scores->ne[1];
@@ -748,6 +768,46 @@ ggml_tensor * llama_model_deepseek41::graph::build_v41_candidate_mask(
     GGML_ASSERT(n_keep > 0);
 
     ggml_tensor * top = ggml_cont(ctx0, ggml_top_k(ctx0, pooled, n_keep));
+
+    shared_cand_rows  = nullptr;
+    shared_cand_n_lid = 0;
+
+    // DS41F #35g-d64k: expand top candidate block IDs into global row IDs [n_cand, nt, 1, 1]
+    // for downstream indexers (L24/28/32/36). Guarded on exact block-aligned n_comp (guaranteed
+    // by GGML_PAD(plan.n_kv, 256u) for block=8), n_cand < n_comp, exact F32 integer range
+    // (<= 2^24), single stream, and small nt (<= 8, decode + DSpark verify only — never prefill
+    // nt=512..2048 where nt * 16384 * 128 * 2 B would bloat VRAM).
+    const int64_t n_cand = n_keep * block;
+    const bool can_compact = dsv41_cand_compact_enabled() &&
+            ns == 1 && nt <= 8 &&
+            n_comp % block == 0 &&
+            n_cand < n_comp &&
+            n_cand >= (int64_t) hparams.indexer_top_k &&
+            n_comp <= (INT64_C(1) << 24);
+    if (can_compact) {
+        ggml_tensor * top_f32 = ggml_scale(ctx0, ggml_cast(ctx0, top, GGML_TYPE_F32), (float) block);
+        top_f32 = ggml_reshape_4d(ctx0, top_f32, 1, n_keep, nt, 1);
+        top_f32 = ggml_repeat_4d(ctx0, top_f32, block, n_keep, nt, 1);
+        ggml_tensor * offs     = ggml_reshape_4d(ctx0, ggml_arange(ctx0, 0.0f, (float) block, 1.0f), block, 1, 1, 1);
+        ggml_tensor * rows_f32 = ggml_add(ctx0, top_f32, offs);
+        shared_cand_rows  = ggml_cast(ctx0, ggml_reshape_4d(ctx0, rows_f32, n_cand, nt, 1, 1), GGML_TYPE_I32);
+        shared_cand_n_lid = n_comp;
+        cb(shared_cand_rows, "cand_rows", il);
+
+        if (skip_dense_if_compact) {
+            bool same_ratio_after = true;
+            for (uint32_t jl = (uint32_t) il + 1; jl < hparams.n_layer_all; ++jl) {
+                if (hparams.dsv41_is_index_source[jl] &&
+                        hparams.dsv4_compress_ratios[jl] != hparams.dsv4_compress_ratios[il]) {
+                    same_ratio_after = false;
+                    break;
+                }
+            }
+            if (same_ratio_after) {
+                return nullptr;
+            }
+        }
+    }
 
     // scatter zeros onto a -inf plane, exactly as build_top_k_mask does for positions
     ggml_tensor * all = ggml_fill(ctx0, ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, n_blk, nt, 1, ns), -INFINITY);
@@ -849,34 +909,92 @@ ggml_tensor * llama_model_deepseek41::graph::build_v41_lid_top_k(
             indexer_weights->ne[0], indexer_weights->ne[1]/n_stream, indexer_weights->ne[2], n_stream,
             indexer_weights->nb[1], indexer_weights->nb[2]/n_stream, indexer_weights->nb[3]/n_stream, 0);
 
-    // Always the explicit path: the candidate stage has to see the masked scores, and the fused
-    // lightning-indexer op folds the mask and the top-k together. SPEC.md 6 / NOTES.md.
-    indexer_q = ggml_permute(ctx0, indexer_q, 0, 2, 1, 3);
-    indexer_k = ggml_permute(ctx0, indexer_k, 0, 2, 1, 3);
+    const int  cand_src      = (int) hparams.dsv41_candidate_source_layer;
+    const bool use_fused_lid = cparams.fused_lid && dsv41_fused_lid_enabled() &&
+            inp_idx.kq_mask != nullptr && inp_idx.kq_mask->type == GGML_TYPE_F16;
+    const bool use_cand_compact = dsv41_cand_compact_enabled() &&
+            use_fused_lid &&
+            hparams.dsv41_candidate_block_size != 0 &&
+            il > cand_src &&
+            shared_cand_rows != nullptr &&
+            n_lid == shared_cand_n_lid &&
+            n_stream == 1 &&
+            shared_cand_rows->ne[1] == nt &&
+            shared_cand_rows->ne[0] < n_lid;
 
-    ggml_tensor * indexer_kq = ggml_mul_mat(ctx0, indexer_k, indexer_q);
-    indexer_kq = ggml_cont(ctx0, ggml_permute(ctx0, indexer_kq, 2, 1, 0, 3));
-    cb(indexer_kq, "lid_kq", il);
+    ggml_tensor * indexer_score = nullptr;
+    if (use_cand_compact) {
+        // DS41F #35g-d64k: gather only the n_cand (<= 16,384) candidate K and mask rows once per
+        // idx_src_il (4.0 MiB/tok in F16 — L2-resident across L24/28/32/36), score via
+        // ggml_lightning_indexer with each query token as a stream, then remap local top-k back
+        // to global [0..n_lid-1] row IDs.
+        const int64_t n_cand = shared_cand_rows->ne[0];
 
-    ggml_tensor * indexer_score = ggml_relu(ctx0, indexer_kq);
-    indexer_score = ggml_mul(ctx0, indexer_score, indexer_weights);
-    indexer_score = ggml_sum_rows(ctx0, indexer_score);
-    indexer_score = ggml_cont(ctx0, ggml_permute(ctx0, indexer_score, 2, 1, 0, 3));
-    cb(indexer_score, "lid_score", il);
+        ggml_tensor *& k_cand = cand_k_of[idx_src_il];
+        if (!k_cand) {
+            ggml_tensor * src_rows = ggml_view_2d(ctx0, indexer_k,
+                    n_embd_indexer_head, n_lid, indexer_k->nb[2], 0);
+            ggml_tensor * flat_ids = ggml_reshape_1d(ctx0, shared_cand_rows, n_cand * nt);
+            k_cand = ggml_get_rows(ctx0, src_rows, flat_ids);
+            if (indexer_k->type != GGML_TYPE_F32) {
+                k_cand = ggml_cast(ctx0, k_cand, GGML_TYPE_F16);
+            }
+            k_cand = ggml_reshape_4d(ctx0, k_cand, n_embd_indexer_head, 1, n_cand, nt);
+            cb(k_cand, "lid_k_cand", il);
+        }
 
-    ggml_tensor * lid_mask = inp_idx.kq_mask;
-    if (lid_mask->type != GGML_TYPE_F32) {
-        lid_mask = ggml_cast(ctx0, lid_mask, GGML_TYPE_F32);
+        ggml_tensor *& mask_cand = cand_mask_of[idx_src_il];
+        if (!mask_cand) {
+            ggml_tensor * mask_3d = ggml_reshape_3d(ctx0, inp_idx.kq_mask, 1, n_lid, nt);
+            ggml_tensor * ids_2d  = ggml_reshape_2d(ctx0, shared_cand_rows, n_cand, nt);
+            mask_cand = ggml_get_rows(ctx0, mask_3d, ids_2d);
+            mask_cand = ggml_cast(ctx0, ggml_reshape_4d(ctx0, mask_cand, n_cand, 1, 1, nt), GGML_TYPE_F16);
+            cb(mask_cand, "lid_mask_cand", il);
+        }
+
+        ggml_tensor * q_cand = ggml_reshape_4d(ctx0, indexer_q,
+                n_embd_indexer_head, n_indexer_head, 1, nt);
+        ggml_tensor * w_cand = ggml_reshape_4d(ctx0, indexer_weights,
+                n_indexer_head, 1, 1, nt);
+
+        indexer_score = ggml_lightning_indexer(ctx0, q_cand, k_cand, w_cand, mask_cand);
+        cb(indexer_score, "lid_score_cand", il);
+        res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, indexer_score, il});
+        indexer_score = ggml_reshape_4d(ctx0, indexer_score, n_cand, nt, 1, 1);
+    } else if (use_fused_lid) {
+        // DS41F #35g-1: ggml_lightning_indexer outputs masked F32 scores [n_lid, nt, 1, n_stream]
+        // (same as deepseek4.cpp:684-688), preserving the downstream candidate stage while avoiding
+        // 32x HBM K re-reads and ~8.86 GiB of unfused [n_lid, n_ubatch, 32] F32 intermediates.
+        indexer_score = ggml_lightning_indexer(ctx0, indexer_q, indexer_k, indexer_weights, inp_idx.kq_mask);
+        cb(indexer_score, "lid_score_masked", il);
+        res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, indexer_score, il});
+    } else {
+        indexer_q = ggml_permute(ctx0, indexer_q, 0, 2, 1, 3);
+        indexer_k = ggml_permute(ctx0, indexer_k, 0, 2, 1, 3);
+
+        ggml_tensor * indexer_kq = ggml_mul_mat(ctx0, indexer_k, indexer_q);
+        indexer_kq = ggml_cont(ctx0, ggml_permute(ctx0, indexer_kq, 2, 1, 0, 3));
+        cb(indexer_kq, "lid_kq", il);
+
+        indexer_score = ggml_relu(ctx0, indexer_kq);
+        indexer_score = ggml_mul(ctx0, indexer_score, indexer_weights);
+        indexer_score = ggml_sum_rows(ctx0, indexer_score);
+        indexer_score = ggml_cont(ctx0, ggml_permute(ctx0, indexer_score, 2, 1, 0, 3));
+        cb(indexer_score, "lid_score", il);
+
+        ggml_tensor * lid_mask = inp_idx.kq_mask;
+        if (lid_mask->type != GGML_TYPE_F32) {
+            lid_mask = ggml_cast(ctx0, lid_mask, GGML_TYPE_F32);
+        }
+        indexer_score = ggml_add(ctx0, indexer_score, lid_mask);
+        cb(indexer_score, "lid_score_masked", il);
     }
-    indexer_score = ggml_add(ctx0, indexer_score, lid_mask);
-    cb(indexer_score, "lid_score_masked", il);
 
     // --- two-level candidate selection (SPEC.md 6) ------------------------------------------
-    const int cand_src = (int) hparams.dsv41_candidate_source_layer;
     if (hparams.dsv41_candidate_block_size != 0) {
         if (il == cand_src) {
-            shared_candidates = build_v41_candidate_mask(indexer_score, inp_idx.n_visible, il);
-        } else if (il > cand_src && shared_candidates) {
+            shared_candidates = build_v41_candidate_mask(indexer_score, inp_idx.n_visible, il, use_fused_lid);
+        } else if (il > cand_src && !use_cand_compact && shared_candidates) {
             indexer_score = ggml_add(ctx0, indexer_score, shared_candidates);
             cb(indexer_score, "lid_score_candidates", il);
         }
@@ -885,6 +1003,11 @@ ggml_tensor * llama_model_deepseek41::graph::build_v41_lid_top_k(
     const uint32_t n_top_k = indexer_score->ne[0] < hparams.indexer_top_k ?
         indexer_score->ne[0] : hparams.indexer_top_k;
     ggml_tensor * top_k = ggml_cont(ctx0, ggml_top_k(ctx0, indexer_score, n_top_k));
+    if (use_cand_compact) {
+        ggml_tensor * cand_3d = ggml_reshape_3d(ctx0, shared_cand_rows, 1, shared_cand_rows->ne[0], nt);
+        ggml_tensor * loc_2d  = ggml_reshape_2d(ctx0, top_k, n_top_k, nt);
+        top_k = ggml_reshape_4d(ctx0, ggml_get_rows(ctx0, cand_3d, loc_2d), n_top_k, nt, 1, 1);
+    }
     cb(top_k, "lid_top_k", il);
 
     return top_k;
@@ -1416,6 +1539,15 @@ llama_model_deepseek41::graph::graph(const llama_model & model, const llm_graph_
         cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
 
+        // DS41F #35g-1: schedule GPU shared expert before CPU-offloaded routed MoE so MI210
+        // executes ffn_shexp concurrently with the CPU MoE split rather than serialized after it.
+        ggml_tensor * ffn_shexp = build_ffn(cur,
+                layer.ffn_up_shexp, nullptr, nullptr,
+                layer.ffn_gate_shexp, nullptr, nullptr,
+                layer.ffn_down_shexp, nullptr, nullptr,
+                nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
+        cb(ffn_shexp, "ffn_shexp", il);
+
         // SPEC.md 8. V4.1 has no token-hash routed layers, so there is no tid2eid branch.
         ggml_tensor * moe_out = build_moe_ffn(cur,
                 layer.ffn_gate_inp,
@@ -1429,13 +1561,6 @@ llama_model_deepseek41::graph::graph(const llama_model & model, const llm_graph_
                 (llama_expert_gating_func_type) hparams.expert_gating_func,
                 il);
         cb(moe_out, "ffn_moe_out", il);
-
-        ggml_tensor * ffn_shexp = build_ffn(cur,
-                layer.ffn_up_shexp, nullptr, nullptr,
-                layer.ffn_gate_shexp, nullptr, nullptr,
-                layer.ffn_down_shexp, nullptr, nullptr,
-                nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
-        cb(ffn_shexp, "ffn_shexp", il);
 
         cur = ggml_add(ctx0, moe_out, ffn_shexp);
         cb(cur, "ffn_out", il);

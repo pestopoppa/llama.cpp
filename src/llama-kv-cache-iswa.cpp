@@ -66,19 +66,36 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
         return  model.hparams.is_swa(il);
     };
 
-    const uint32_t size_base = kv_size;
+    bool has_base = false;
+    for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+        if (hparams.has_kv(il) && filter_base(il)) {
+            has_base = true;
+            break;
+        }
+    }
 
     // note: the SWA cache is always padded to 256 for performance
     //       https://github.com/ggml-org/llama.cpp/issues/17037
-    uint32_t size_swa = GGML_PAD(std::min(size_base, hparams.n_swa*(unified ? n_seq_max : 1) + n_ubatch), 256);
+    uint32_t size_swa = GGML_PAD(std::min(kv_size, hparams.n_swa*(unified ? n_seq_max : 1) + n_ubatch), 256);
 
     // when using full-size SWA cache, we set the SWA cache size to be equal to the base cache size
     if (swa_full) {
         LLAMA_LOG_WARN("%s: using full-size SWA cache (ref: %s)\n",
                 __func__, "https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055");
 
-        size_swa = size_base;
+        size_swa = kv_size;
     }
+
+    // When filter_base matches 0 layers (e.g. all-SWA DSpark / DSV4 raw caches), mirror size_swa
+    // with SWA eviction on kv_base instead of allocating n_ctx (e.g. 73,728) unused cells so
+    // seq_rm doesn't linearly scan 73,728 empty cells on every draft while preserving n_pad
+    // alignment and multi-token prepare() / find_slot() invariants.
+    const bool compact_base = !has_base && !mem_other && !swa_full &&
+                              hparams.swa_type != LLAMA_SWA_TYPE_NONE && size_swa < kv_size;
+
+    const uint32_t       size_base     = compact_base ? size_swa         : kv_size;
+    const uint32_t       n_swa_base    = compact_base ? hparams.n_swa    : 0;
+    const llama_swa_type swa_type_base = compact_base ? hparams.swa_type : LLAMA_SWA_TYPE_NONE;
 
     LLAMA_LOG_INFO("%s: creating non-SWA KV cache, size = %u cells\n", __func__, size_base);
 
@@ -95,7 +112,7 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     kv_base = std::make_unique<llama_kv_cache>(
             model, hparams, type_k, type_v,
             v_trans, offload, unified, size_base, n_seq_max, n_pad,
-            0, LLAMA_SWA_TYPE_NONE, mem_other_base, filter_base, reuse, share);
+            n_swa_base, swa_type_base, mem_other_base, filter_base, reuse, share);
 
     LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
 
@@ -249,6 +266,13 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_update(llama_context * lctx, 
 }
 
 bool llama_kv_cache_iswa::get_can_shift() const {
+    if (kv_base->get_layer_ids().empty()) {
+        std::string why;
+        if (!kv_base->chunk_supported(&why) && why == "sliding-window attention") {
+            return false;
+        }
+    }
+
     return kv_base->get_can_shift() &&
            kv_swa->get_can_shift() &&
            kv_base->get_size() == kv_swa->get_size();

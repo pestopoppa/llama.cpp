@@ -1335,6 +1335,14 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
         mutable ggml_tensor * shared_topk       = nullptr; // last index source's selection
         mutable ggml_tensor * shared_candidates = nullptr; // candidate_source_layer's block mask
 
+        // DS41F #35g-d64k (LLAMA_DSV41_CAND_COMPACT=0 disables): candidate row IDs from
+        // candidate_source_layer (I32 [n_cand, nt, 1, 1]) and per-idx-source compacted K/mask
+        // shared across downstream indexers (L24/28/32/36).
+        mutable ggml_tensor * shared_cand_rows  = nullptr;
+        mutable int64_t       shared_cand_n_lid = 0;
+        mutable std::map<int32_t, ggml_tensor *> cand_k_of;
+        mutable std::map<int32_t, ggml_tensor *> cand_mask_of;
+
         // DS41F #35c (LLAMA_DSV41_SPARSE=0 disables): sorted top-k sparse gather shared across
         // consumer layers per (storage layer, index source layer).
         bool sparse = true;
@@ -1358,11 +1366,12 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
 
         // Level one of the two-level selection: an additive [n_comp, n_tokens] mask keeping only
         // the top `candidate_topk_blocks` blocks, with the query's own newest block pinned
-        // (SPEC.md 6).
+        // (SPEC.md 6). Also publishes shared_cand_rows when candidate compaction is eligible.
         ggml_tensor * build_v41_candidate_mask(
                 ggml_tensor * scores,
                 ggml_tensor * n_visible,
-                int il) const;
+                int il,
+                bool skip_dense_if_compact = false) const;
 
         ggml_tensor * build_v41_lid_top_k(
                 const llama_model * model,

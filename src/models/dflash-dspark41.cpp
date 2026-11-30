@@ -143,6 +143,13 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llama_model & model, const ll
         res->t_h_nextn = cur;
 
         ggml_build_forward_expand(gf, cur);
+
+        // Q8-SERVED-DEV-INJECT-1 / #35g-d64k: keep main_x on the device for the ring-write decode
+        if (ggml_tensor * dst = cparams.dflash_dev_inject) {
+            GGML_ASSERT(cur->ne[0] == dst->ne[0] && n_tokens <= dst->ne[1]);
+            ggml_tensor * view = ggml_view_2d(ctx0, dst, dst->ne[0], n_tokens, dst->nb[1], 0);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, cur, view));
+        }
         return;
     }
 
@@ -167,21 +174,28 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llama_model & model, const ll
     // mode 1: EMBD ubatch -- write the window ring (model.py:1039-1041, :1065)
     //
     if (ubatch.embd) {
-        auto inp = std::make_unique<llm_graph_input_embd>(n_embd);
+        ggml_tensor * main_x = nullptr;
+        if (ggml_tensor * src = cparams.dflash_dev_inject) {
+            // Q8-SERVED-DEV-INJECT-1 / #35g-d64k: read main_x straight from the persistent device
+            // buffer written by the encoder graph; batch.embd only selects this mode (no H2D).
+            GGML_ASSERT(src->ne[0] == n_embd && n_tokens <= src->ne[1]);
+            main_x = ggml_view_2d(ctx0, src, n_embd, n_tokens, src->nb[1], 0);
+        } else {
+            auto inp = std::make_unique<llm_graph_input_embd>(n_embd);
 
-        // The driver hands in main_x at the DRAFT hidden width -- the encoder graph above has
-        // already applied main_proj/main_norm. This batch goes through llama_decode, whose batch
-        // allocator is sized at n_embd_inp() (llama-context.cpp:2020), so any other width here is
-        // silently mis-strided by llama-batch.cpp:778 before the graph ever sees it.
-        inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
-        ggml_set_input(inp->embd);
+            // The driver hands in main_x at the DRAFT hidden width -- the encoder graph above has
+            // already applied main_proj/main_norm. This batch goes through llama_decode, whose batch
+            // allocator is sized at n_embd_inp() (llama-context.cpp:2020), so any other width here is
+            // silently mis-strided by llama-batch.cpp:778 before the graph ever sees it.
+            inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
+            ggml_set_input(inp->embd);
 
-        GGML_ASSERT(inp->embd->ne[0] == n_embd && "ring-write embd width must be the draft n_embd");
+            GGML_ASSERT(inp->embd->ne[0] == n_embd && "ring-write embd width must be the draft n_embd");
 
-        ggml_tensor * main_x = inp->embd;
+            main_x = inp->embd;
+            res->add_input(std::move(inp));
+        }
         cb(main_x, "inp_g_embeddings", -1);
-
-        res->add_input(std::move(inp));
 
         for (int il = 0; il < n_layer; ++il) {
             ggml_tensor * kv = build_dspark_kv(model, main_x, inp_pos, il);

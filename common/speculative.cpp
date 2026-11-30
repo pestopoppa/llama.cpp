@@ -1549,11 +1549,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         {
             const char * env = getenv("LLAMA_DFLASH_DEV_INJECT");
             if (env && atoi(env) != 0) {
-                if (is_dflash2 && !is_lilicorr && !is_dspark && !is_dspark41 && n_seq == 1) {
+                if (((is_dflash2 && !is_lilicorr && !is_dspark) || is_dspark41) && n_seq == 1) {
                     dev_inject = llama_set_dflash_dev_inject(ctx_dft, true);
                 }
-                LOG_INF("%s: LLAMA_DFLASH_DEV_INJECT=%s -> dev_inject=%d (dflash2=%d np=%d)\n",
-                        __func__, env, (int) dev_inject, (int) is_dflash2, (int) n_seq);
+                LOG_INF("%s: LLAMA_DFLASH_DEV_INJECT=%s -> dev_inject=%d (dflash2=%d dspark41=%d np=%d)\n",
+                        __func__, env, (int) dev_inject, (int) is_dflash2, (int) is_dspark41, (int) n_seq);
             }
         }
 

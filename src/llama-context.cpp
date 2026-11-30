@@ -1353,8 +1353,8 @@ bool llama_context::set_dflash_dev_inject(bool enable) {
         dev_inject_ctx.reset();
         return true;
     }
-    if (model.arch != LLM_ARCH_DFLASH) {
-        LLAMA_LOG_WARN("%s: dflash dev inject requires a DFlash draft model\n", __func__);
+    if (model.arch != LLM_ARCH_DFLASH && model.arch != LLM_ARCH_DEEPSEEK41_DSPARK) {
+        LLAMA_LOG_WARN("%s: dflash dev inject requires a DFlash/DSpark draft model\n", __func__);
         return false;
     }
     if (cparams.dflash_dev_inject) {
