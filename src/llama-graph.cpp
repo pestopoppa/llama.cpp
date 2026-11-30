@@ -2022,13 +2022,25 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     ggml_tensor * res = ggml_mul_mat(ctx0, w, cur);
 
     if (ggml_type_is_exl3(w->type)) {
-        // EXL3: the input/output Hadamard vectors are part of the operator (src2 = svh, src3 = suh)
+        // EXL3: input/output Hadamard vectors ride on the op (src2 = svh [null if out_scales=none], src3 = suh),
+        // and packed (n_halfwords << 16) | (window << 8) | codebook | flags rides in op_params[2]
+        // (op_params[0] holds GGML_PREC, op_params[1] holds GGML_HINT).
         const auto it = exl3_aux ? exl3_aux->find(w) : llama_exl3_aux_map::const_iterator();
         if (!exl3_aux || it == exl3_aux->end()) {
             GGML_ABORT("EXL3 weight %s has no suh/svh in the model's aux map", w->name);
         }
         res->src[2] = it->second.svh;
         res->src[3] = it->second.suh;
+        int32_t exl3_cfg = w->op_params[LLAMA_EXL3_OP_PARAM_IDX];
+        if (exl3_cfg == 0) {
+            exl3_cfg = llama_exl3_pack_op_param(
+                uint16_t(ggml_exl3_bits(w->type) * 16),
+                16u,
+                uint8_t(ggml_exl3_codebook(w->type)),
+                it->second.svh != nullptr,
+                false);
+        }
+        res->op_params[LLAMA_EXL3_OP_PARAM_IDX] = exl3_cfg;
     }
 
     if (w_s) {
@@ -2069,13 +2081,24 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
         ggml_mul_mat_id(ctx0, cached ? moe_cache->get_experts(w) : w, cur, slots);
 
     if (ggml_type_is_exl3(w->type)) {
-        // EXL3 experts: svh [n, n_expert] and suh [k, n_expert] ride on the op (src3 / src4)
+        // EXL3 experts: svh [n, n_expert] (null if out_scales=none) and suh [k, n_expert] ride on the op
+        // (src3 / src4), and packed (n_halfwords << 16) | (window << 8) | codebook | flags rides in op_params[2].
         const auto it = exl3_aux ? exl3_aux->find(w) : llama_exl3_aux_map::const_iterator();
         if (!exl3_aux || it == exl3_aux->end()) {
             GGML_ABORT("EXL3 expert weight %s has no suh/svh in the model's aux map", w->name);
         }
         res->src[3] = it->second.svh;
         res->src[4] = it->second.suh;
+        int32_t exl3_cfg = w->op_params[LLAMA_EXL3_OP_PARAM_IDX];
+        if (exl3_cfg == 0) {
+            exl3_cfg = llama_exl3_pack_op_param(
+                uint16_t(ggml_exl3_bits(w->type) * 16),
+                16u,
+                uint8_t(ggml_exl3_codebook(w->type)),
+                it->second.svh != nullptr,
+                false);
+        }
+        res->op_params[LLAMA_EXL3_OP_PARAM_IDX] = exl3_cfg;
     }
 
     if (w_s) {

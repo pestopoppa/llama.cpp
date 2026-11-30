@@ -9,6 +9,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
 #include <mutex>
 #include <unordered_set>
 #include <cinttypes>
@@ -1196,13 +1199,26 @@ struct ggml_tensor * llama_model_loader::borrow_shared_tensor(const LLM_TN_IMPL 
 
     LLAMA_LOG_INFO("%s: tensor %s taken from the target model\n", __func__, name.c_str());
 
-    // an EXL3 tensor brings its Hadamard vectors along (the draft's graph attaches them)
+    // an EXL3 tensor brings its Hadamard vectors & companion metadata along (the draft's graph attaches them)
     if (ggml_type_is_exl3(src->type)) {
-        const auto it = model_shared->exl3_aux.find(src);
-        if (it == model_shared->exl3_aux.end()) {
-            throw std::runtime_error(format("%s: target's EXL3 tensor '%s' has no suh/svh", __func__, name.c_str()));
+        const auto it_meta = model_shared->exl3_meta.find(src);
+        if (it_meta != model_shared->exl3_meta.end()) {
+            exl3_aux[src] = it_meta->second;
+        } else {
+            const auto it = model_shared->exl3_aux.find(src);
+            if (it == model_shared->exl3_aux.end()) {
+                throw std::runtime_error(format("%s: target's EXL3 tensor '%s' has no suh/svh", __func__, name.c_str()));
+            }
+            exl3_aux[src] = {
+                it->second.suh,
+                it->second.svh,
+                uint16_t(ggml_exl3_bits(src->type) * 16),
+                uint8_t(ggml_exl3_codebook(src->type)),
+                16u,
+                it->second.svh != nullptr,
+                false,
+            };
         }
-        exl3_aux[src] = { it->second.suh, it->second.svh };
     }
 
     // not counted in n_created/size_data: not in this file, neither allocated nor freed here
@@ -1495,46 +1511,564 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     return tensor;
 }
 
-static std::string llama_exl3_aux_name(const char * weight_name, const char * suffix) {
+static std::string llama_exl3_base_name(const char * weight_name) {
     std::string base = weight_name;
     const std::string w = ".weight";
     if (base.size() > w.size() && base.compare(base.size() - w.size(), w.size(), w) == 0) {
         base.resize(base.size() - w.size());
     }
-    return base + "." + suffix;
+    return base;
+}
+
+static std::string llama_exl3_aux_name(const char * weight_name, const char * suffix) {
+    return llama_exl3_base_name(weight_name) + "." + suffix;
+}
+
+static bool llama_exl3_valid_sha256_hex(const std::string & s) {
+    if (s.size() != 64) {
+        return false;
+    }
+    for (char c : s) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int llama_exl3_parse_codebook_str(const std::string & s, const char * key) {
+    if (s == "mul1") {
+        return 0;
+    }
+    if (s == "mcg") {
+        return 1;
+    }
+    throw std::runtime_error(format("EXL3 %s='%s' unsupported (expected 'mul1' or 'mcg')", key, s.c_str()));
+}
+
+static bool llama_exl3_parse_out_scales_str(const std::string & s, const char * key) {
+    if (s == "svh") {
+        return true;
+    }
+    if (s == "none") {
+        return false;
+    }
+    throw std::runtime_error(format("EXL3 %s='%s' unsupported (expected 'svh' or 'none')", key, s.c_str()));
+}
+
+static bool llama_exl3_parse_layout_str(const std::string & s, const char * key) {
+    if (s == "band8-v1") {
+        return false;
+    }
+    if (s == "native-v1") {
+        return true;
+    }
+    throw std::runtime_error(format("EXL3 %s='%s' unsupported (expected 'band8-v1' or 'native-v1')", key, s.c_str()));
+}
+
+static bool llama_exl3_read_gguf_u32(const struct gguf_context * ctx, const char * key, uint32_t & out) {
+    const int64_t kid = gguf_find_key(ctx, key);
+    if (kid < 0) {
+        return false;
+    }
+    switch (gguf_get_kv_type(ctx, kid)) {
+        case GGUF_TYPE_UINT8:  out = gguf_get_val_u8(ctx, kid);  return true;
+        case GGUF_TYPE_UINT16: out = gguf_get_val_u16(ctx, kid); return true;
+        case GGUF_TYPE_UINT32: out = gguf_get_val_u32(ctx, kid); return true;
+        case GGUF_TYPE_INT8: {
+            const int8_t v = gguf_get_val_i8(ctx, kid);
+            if (v < 0) throw std::runtime_error(format("EXL3 %s=%d must be non-negative", key, int(v)));
+            out = uint32_t(v);
+            return true;
+        }
+        case GGUF_TYPE_INT16: {
+            const int16_t v = gguf_get_val_i16(ctx, kid);
+            if (v < 0) throw std::runtime_error(format("EXL3 %s=%d must be non-negative", key, int(v)));
+            out = uint32_t(v);
+            return true;
+        }
+        case GGUF_TYPE_INT32: {
+            const int32_t v = gguf_get_val_i32(ctx, kid);
+            if (v < 0) throw std::runtime_error(format("EXL3 %s=%" PRId32 " must be non-negative", key, v));
+            out = uint32_t(v);
+            return true;
+        }
+        case GGUF_TYPE_UINT64: {
+            const uint64_t v = gguf_get_val_u64(ctx, kid);
+            if (v > 0xFFFFFFFFull) throw std::runtime_error(format("EXL3 %s=%" PRIu64 " out of uint32 range", key, v));
+            out = uint32_t(v);
+            return true;
+        }
+        case GGUF_TYPE_INT64: {
+            const int64_t v = gguf_get_val_i64(ctx, kid);
+            if (v < 0 || v > 0xFFFFFFFFll) throw std::runtime_error(format("EXL3 %s=%" PRId64 " out of uint32 range", key, v));
+            out = uint32_t(v);
+            return true;
+        }
+        default:
+            throw std::runtime_error(format("EXL3 %s has non-integer GGUF KV type", key));
+    }
+}
+
+static bool llama_exl3_read_gguf_str(const struct gguf_context * ctx, const char * key, std::string & out) {
+    const int64_t kid = gguf_find_key(ctx, key);
+    if (kid < 0) {
+        return false;
+    }
+    if (gguf_get_kv_type(ctx, kid) != GGUF_TYPE_STRING) {
+        throw std::runtime_error(format("EXL3 %s must be a GGUF string", key));
+    }
+    out = gguf_get_val_str(ctx, kid);
+    return true;
+}
+
+llama_exl3_file_meta llama_exl3_parse_gguf_meta(const struct gguf_context * ctx) {
+    if (!ctx) {
+        throw std::runtime_error("EXL3 metadata parse: null gguf_context");
+    }
+    llama_exl3_file_meta meta{};
+
+    // exl3.layout (required: "band8-v1" | "native-v1")
+    std::string layout;
+    if (!llama_exl3_read_gguf_str(ctx, "exl3.layout", layout)) {
+        throw std::runtime_error("EXL3 metadata missing required key 'exl3.layout' (expected 'band8-v1' or 'native-v1')");
+    }
+    meta.layout_native = llama_exl3_parse_layout_str(layout, "exl3.layout");
+    meta.layout        = layout;
+
+    // exl3.codebook (optional; if present: "mul1" | "mcg")
+    std::string cb_str;
+    if (llama_exl3_read_gguf_str(ctx, "exl3.codebook", cb_str)) {
+        meta.codebook = llama_exl3_parse_codebook_str(cb_str, "exl3.codebook");
+    }
+
+    // exl3.window (optional, default 16; fail-closed if < 8 || > 16; Sushi-3bpw = 14, NOT 15)
+    uint32_t win = 16;
+    if (llama_exl3_read_gguf_u32(ctx, "exl3.window", win)) {
+        if (!llama_exl3_valid_window(win)) {
+            throw std::runtime_error(format("EXL3 exl3.window=%u out of range [8, 16]", win));
+        }
+        meta.window = static_cast<uint8_t>(win);
+    }
+
+    // exl3.n_halfwords (optional, default 0 -> derive 16*bits per tensor; fail-closed if invalid)
+    uint32_t n_hw = 0;
+    if (llama_exl3_read_gguf_u32(ctx, "exl3.n_halfwords", n_hw)) {
+        if (!llama_exl3_valid_n_halfwords(n_hw)) {
+            throw std::runtime_error(format("EXL3 exl3.n_halfwords=%u invalid (expected even in [32, 64] or 16*k in [16, 128])", n_hw));
+        }
+        meta.n_halfwords = static_cast<uint16_t>(n_hw);
+    }
+
+    // exl3.out_scales (optional, default "svh"; "svh" | "none")
+    std::string out_scales;
+    if (llama_exl3_read_gguf_str(ctx, "exl3.out_scales", out_scales)) {
+        meta.has_svh = llama_exl3_parse_out_scales_str(out_scales, "exl3.out_scales");
+    }
+
+    // exl3.imatrix_sha256 (optional provenance: 64 lowercase hex chars if non-empty)
+    std::string imatrix;
+    if (llama_exl3_read_gguf_str(ctx, "exl3.imatrix_sha256", imatrix) && !imatrix.empty()) {
+        if (!llama_exl3_valid_sha256_hex(imatrix)) {
+            throw std::runtime_error(format("EXL3 exl3.imatrix_sha256='%s' is not a valid 64-char lowercase SHA-256 hex digest", imatrix.c_str()));
+        }
+        meta.imatrix_sha256 = imatrix;
+    }
+
+    meta.checked = true;
+    return meta;
+}
+
+static bool llama_exl3_parse_u32_strict(const std::string & s, uint32_t & out) {
+    if (s.empty()) {
+        return false;
+    }
+    uint64_t val = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+        val = val * 10u + uint64_t(c - '0');
+        if (val > 0xFFFFFFFFull) {
+            return false;
+        }
+    }
+    out = static_cast<uint32_t>(val);
+    return true;
+}
+
+static bool llama_exl3_parse_k_str(const std::string & s, uint16_t & out_nhw) {
+    if (s.empty()) {
+        return false;
+    }
+    char * end = nullptr;
+    const double k = std::strtod(s.c_str(), &end);
+    if (end != s.c_str() + s.size() || !std::isfinite(k) || k <= 0.0) {
+        return false;
+    }
+    const double raw = k * 16.0;
+    const double rnd = std::round(raw);
+    if (std::fabs(raw - rnd) > 1e-6 || rnd < 16.0 || rnd > 128.0) {
+        return false;
+    }
+    const uint32_t nhw = static_cast<uint32_t>(rnd);
+    if (!llama_exl3_valid_n_halfwords(nhw)) {
+        return false;
+    }
+    out_nhw = static_cast<uint16_t>(nhw);
+    return true;
+}
+
+llama_exl3_file_meta llama_exl3_parse_safetensors_meta(
+        const std::string & header_json,
+        uint16_t            tensor_n_halfwords) {
+    struct JsonScanner {
+        const std::string & s;
+        size_t p = 0;
+        void ws() {
+            while (p < s.size() && std::isspace(static_cast<unsigned char>(s[p]))) {
+                ++p;
+            }
+        }
+        char peek() {
+            ws();
+            if (p >= s.size()) {
+                throw std::runtime_error("EXL3 safetensors header: unexpected JSON EOF");
+            }
+            return s[p];
+        }
+        void expect(char ch) {
+            if (peek() != ch) {
+                throw std::runtime_error(format("EXL3 safetensors header: expected '%c'", ch));
+            }
+            ++p;
+        }
+        std::string str() {
+            expect('"');
+            std::string out;
+            while (p < s.size() && s[p] != '"') {
+                if (s[p] == '\\') {
+                    ++p;
+                    if (p >= s.size()) {
+                        throw std::runtime_error("EXL3 safetensors header: truncated JSON string escape");
+                    }
+                    out.push_back(s[p++]);
+                } else {
+                    out.push_back(s[p++]);
+                }
+            }
+            expect('"');
+            return out;
+        }
+        void skip_value() {
+            const char c = peek();
+            if (c == '"') {
+                str();
+            } else if (c == '{') {
+                expect('{');
+                if (peek() != '}') {
+                    for (;;) {
+                        str();
+                        expect(':');
+                        skip_value();
+                        if (peek() == ',') {
+                            expect(',');
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                expect('}');
+            } else if (c == '[') {
+                expect('[');
+                if (peek() != ']') {
+                    for (;;) {
+                        skip_value();
+                        if (peek() == ',') {
+                            expect(',');
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                expect(']');
+            } else {
+                const size_t start = p;
+                while (p < s.size() && s[p] != ',' && s[p] != '}' && s[p] != ']' &&
+                       !std::isspace(static_cast<unsigned char>(s[p]))) {
+                    ++p;
+                }
+                if (p == start) {
+                    throw std::runtime_error("EXL3 safetensors header: invalid JSON token");
+                }
+            }
+        }
+    };
+
+    std::map<std::string, std::string> md;
+    JsonScanner sc { header_json, 0 };
+    sc.expect('{');
+    if (sc.peek() != '}') {
+        for (;;) {
+            const std::string key = sc.str();
+            sc.expect(':');
+            if (key == "__metadata__") {
+                sc.expect('{');
+                if (sc.peek() != '}') {
+                    for (;;) {
+                        const std::string mk = sc.str();
+                        sc.expect(':');
+                        const std::string mv = sc.str();
+                        md[mk] = mv;
+                        if (sc.peek() == ',') {
+                            sc.expect(',');
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                sc.expect('}');
+            } else {
+                sc.skip_value();
+            }
+            if (sc.peek() == ',') {
+                sc.expect(',');
+                continue;
+            }
+            break;
+        }
+    }
+    sc.expect('}');
+
+    llama_exl3_file_meta meta{};
+    meta.layout        = "native-v1";
+    meta.layout_native = true;
+    meta.codebook      = 0; // safetensors EXL3 fixtures default to mul1 when __metadata__.codebook is omitted
+    meta.window        = 16;
+    meta.has_svh       = true;
+
+    auto find_md = [&](const char * short_key, const char * prefixed_key, std::string & val) -> bool {
+        auto it = md.find(prefixed_key);
+        if (it != md.end()) {
+            val = it->second;
+            return true;
+        }
+        it = md.find(short_key);
+        if (it != md.end()) {
+            val = it->second;
+            return true;
+        }
+        return false;
+    };
+
+    std::string val;
+    if (find_md("layout", "exl3.layout", val)) {
+        meta.layout_native = llama_exl3_parse_layout_str(val, "safetensors.__metadata__.layout");
+        meta.layout        = val;
+    }
+    if (find_md("codebook", "exl3.codebook", val)) {
+        meta.codebook = llama_exl3_parse_codebook_str(val, "safetensors.__metadata__.codebook");
+    }
+    if (find_md("window", "exl3.window", val)) {
+        uint32_t win = 0;
+        if (!llama_exl3_parse_u32_strict(val, win) || !llama_exl3_valid_window(win)) {
+            throw std::runtime_error(format("EXL3 safetensors __metadata__.window='%s' invalid (expected integer in [8, 16])", val.c_str()));
+        }
+        meta.window = static_cast<uint8_t>(win);
+    }
+    uint16_t nhw_from_key = 0;
+    if (find_md("n_halfwords", "exl3.n_halfwords", val)) {
+        uint32_t nhw = 0;
+        if (!llama_exl3_parse_u32_strict(val, nhw) || !llama_exl3_valid_n_halfwords(nhw)) {
+            throw std::runtime_error(format("EXL3 safetensors __metadata__.n_halfwords='%s' invalid", val.c_str()));
+        }
+        nhw_from_key = static_cast<uint16_t>(nhw);
+    }
+    if (find_md("k", "exl3.k", val)) {
+        uint16_t nhw_from_k = 0;
+        if (!llama_exl3_parse_k_str(val, nhw_from_k)) {
+            throw std::runtime_error(format("EXL3 safetensors __metadata__.k='%s' invalid", val.c_str()));
+        }
+        if (nhw_from_key != 0 && nhw_from_key != nhw_from_k) {
+            throw std::runtime_error(format("EXL3 safetensors __metadata__ k='%s' (n_hw=%u) conflicts with n_halfwords=%u",
+                                            val.c_str(), unsigned(nhw_from_k), unsigned(nhw_from_key)));
+        }
+        nhw_from_key = nhw_from_k;
+    }
+    if (tensor_n_halfwords != 0) {
+        if (!llama_exl3_valid_n_halfwords(tensor_n_halfwords)) {
+            throw std::runtime_error(format("EXL3 safetensors trellis n_halfwords=%u invalid", unsigned(tensor_n_halfwords)));
+        }
+        if (nhw_from_key != 0 && nhw_from_key != tensor_n_halfwords) {
+            throw std::runtime_error(format("EXL3 safetensors __metadata__ n_halfwords=%u conflicts with trellis shape n_halfwords=%u",
+                                            unsigned(nhw_from_key), unsigned(tensor_n_halfwords)));
+        }
+        meta.n_halfwords = tensor_n_halfwords;
+    } else {
+        meta.n_halfwords = nhw_from_key;
+    }
+    if (find_md("out_scales", "exl3.out_scales", val)) {
+        meta.has_svh = llama_exl3_parse_out_scales_str(val, "safetensors.__metadata__.out_scales");
+    }
+    if (find_md("imatrix_sha256", "exl3.imatrix_sha256", val) && !val.empty()) {
+        if (!llama_exl3_valid_sha256_hex(val)) {
+            throw std::runtime_error(format("EXL3 safetensors __metadata__.imatrix_sha256='%s' invalid", val.c_str()));
+        }
+        meta.imatrix_sha256 = val;
+    }
+
+    meta.checked = true;
+    return meta;
+}
+
+void llama_exl3_validate_gate_up_pair(
+        const char *                   gate_name,
+        const llama_exl3_tensor_meta & gate_meta,
+        const char *                   up_name,
+        const llama_exl3_tensor_meta & up_meta) {
+    if (gate_meta.n_halfwords != up_meta.n_halfwords ||
+        gate_meta.codebook    != up_meta.codebook    ||
+        gate_meta.window      != up_meta.window      ||
+        gate_meta.has_svh     != up_meta.has_svh) {
+        throw std::runtime_error(format(
+            "Exl3GateUpRateMismatch: '%s' (n_halfwords=%u, codebook=%u, window=%u, has_svh=%d) "
+            "vs '%s' (n_halfwords=%u, codebook=%u, window=%u, has_svh=%d)",
+            gate_name, unsigned(gate_meta.n_halfwords), unsigned(gate_meta.codebook), unsigned(gate_meta.window), int(gate_meta.has_svh),
+            up_name,   unsigned(up_meta.n_halfwords),   unsigned(up_meta.codebook),   unsigned(up_meta.window),   int(up_meta.has_svh)));
+    }
+}
+
+static std::string llama_exl3_gate_up_pair_key(const std::string & base) {
+    auto match_suffix = [&](const char * suffix, const char * kind, std::string & out) -> bool {
+        const size_t slen = std::strlen(suffix);
+        if (base == suffix) {
+            out = std::string(kind) + ":";
+            return true;
+        }
+        if (base.size() > slen && base[base.size() - slen - 1] == '.' &&
+            base.compare(base.size() - slen, slen, suffix) == 0) {
+            out = std::string(kind) + ":" + base.substr(0, base.size() - slen - 1);
+            return true;
+        }
+        return false;
+    };
+    std::string key;
+    if (match_suffix("ffn_gate_exps", "exps", key) || match_suffix("ffn_up_exps", "exps", key) ||
+        match_suffix("ffn_gate", "dense", key)     || match_suffix("ffn_up", "dense", key)) {
+        return key;
+    }
+    return {};
 }
 
 void llama_model_loader::create_exl3_aux(ggml_context * ctx, ggml_tensor * w) {
-    if (!exl3_layout_checked) {
-        // the trellis byte order is a property of the file, not of the type id (EXL3-CPU-DESIGN.md s.1)
-        const int kid = gguf_find_key(metadata, "exl3.layout");
-        const std::string layout = kid >= 0 && gguf_get_kv_type(metadata, kid) == GGUF_TYPE_STRING ? gguf_get_val_str(metadata, kid) : "";
-        if (layout != "band8-v1") {
-            throw std::runtime_error(format("EXL3 tensor %s but exl3.layout is '%s' (expected band8-v1)", w->name, layout.c_str()));
-        }
-        exl3_layout_checked = true;
+    if (!exl3_file_meta.checked) {
+        // The trellis byte order and companion decode parameters are file-level properties
+        // (EXL3-CPU-DESIGN.md s.1; EXL3-5 / Sushi-3bpw k=3, mcg, w14, svh).
+        exl3_file_meta = llama_exl3_parse_gguf_meta(metadata);
     }
     if (w->ne[0] % 128 || w->ne[1] % 128 || w->ne[3] != 1) {
         throw std::runtime_error(format("EXL3 tensor %s: dims [%" PRId64 ", %" PRId64 "] not multiples of 128", w->name, w->ne[0], w->ne[1]));
     }
-    ggml_tensor * out[2] = { nullptr, nullptr };
-    const char * suffixes[2] = { "exl3_suh", "exl3_svh" };
-    const int64_t widths[2] = { w->ne[0], w->ne[1] };
-    for (int i = 0; i < 2; ++i) {
-        const std::string name = llama_exl3_aux_name(w->name, suffixes[i]);
+
+    const std::string base = llama_exl3_base_name(w->name);
+    const int type_bits    = ggml_exl3_bits(w->type);
+    const int type_cb      = ggml_exl3_codebook(w->type);
+
+    // Resolve per-tensor overrides if present, else fall back to validated file-level metadata.
+    int resolved_cb = exl3_file_meta.codebook;
+    std::string tmp_str;
+    const std::string k_cb = base + ".exl3.codebook";
+    if (llama_exl3_read_gguf_str(metadata, k_cb.c_str(), tmp_str)) {
+        resolved_cb = llama_exl3_parse_codebook_str(tmp_str, k_cb.c_str());
+    }
+    if (resolved_cb >= 0 && resolved_cb != type_cb) {
+        throw std::runtime_error(format("EXL3 tensor %s: metadata codebook=%s conflicts with tensor type %s",
+                                        w->name, resolved_cb ? "mcg" : "mul1", ggml_type_name(w->type)));
+    }
+    const uint8_t final_cb = static_cast<uint8_t>(type_cb);
+
+    uint8_t final_win = exl3_file_meta.window;
+    uint32_t tmp_u32 = 0;
+    const std::string k_win = base + ".exl3.window";
+    if (llama_exl3_read_gguf_u32(metadata, k_win.c_str(), tmp_u32)) {
+        if (!llama_exl3_valid_window(tmp_u32)) {
+            throw std::runtime_error(format("EXL3 tensor %s: %s=%u out of range [8, 16]", w->name, k_win.c_str(), tmp_u32));
+        }
+        final_win = static_cast<uint8_t>(tmp_u32);
+    }
+
+    uint16_t final_nhw = exl3_file_meta.n_halfwords;
+    const std::string k_nhw = base + ".exl3.n_halfwords";
+    if (llama_exl3_read_gguf_u32(metadata, k_nhw.c_str(), tmp_u32)) {
+        if (!llama_exl3_valid_n_halfwords(tmp_u32)) {
+            throw std::runtime_error(format("EXL3 tensor %s: %s=%u invalid", w->name, k_nhw.c_str(), tmp_u32));
+        }
+        final_nhw = static_cast<uint16_t>(tmp_u32);
+    }
+    if (final_nhw == 0) {
+        final_nhw = static_cast<uint16_t>(type_bits * 16);
+    }
+    if (!llama_exl3_valid_n_halfwords(final_nhw) || int((final_nhw + 15u) / 16u) != type_bits) {
+        throw std::runtime_error(format("EXL3 tensor %s: n_halfwords=%u incompatible with tensor type %s (bits=%d)",
+                                        w->name, unsigned(final_nhw), ggml_type_name(w->type), type_bits));
+    }
+
+    bool final_has_svh = exl3_file_meta.has_svh;
+    const std::string k_os = base + ".exl3.out_scales";
+    if (llama_exl3_read_gguf_str(metadata, k_os.c_str(), tmp_str)) {
+        final_has_svh = llama_exl3_parse_out_scales_str(tmp_str, k_os.c_str());
+    }
+
+    auto load_aux_vec = [&](const char * suffix, int64_t width) -> ggml_tensor * {
+        const std::string name = llama_exl3_aux_name(w->name, suffix);
         const ggml_tensor * meta = get_tensor_meta(name.c_str());
         if (!meta) {
             throw std::runtime_error(format("EXL3 tensor %s has no %s", w->name, name.c_str()));
         }
-        if (meta->type != GGML_TYPE_F16 || meta->ne[0] != widths[i] || meta->ne[1] != w->ne[2] || meta->ne[2] != 1 || meta->ne[3] != 1) {
-            throw std::runtime_error(format("EXL3 aux %s: expected f16 [%" PRId64 ", %" PRId64 "]", name.c_str(), widths[i], w->ne[2]));
+        if (meta->type != GGML_TYPE_F16 || meta->ne[0] != width || meta->ne[1] != w->ne[2] || meta->ne[2] != 1 || meta->ne[3] != 1) {
+            throw std::runtime_error(format("EXL3 aux %s: expected f16 [%" PRId64 ", %" PRId64 "]", name.c_str(), width, w->ne[2]));
         }
         ggml_tensor * t = ggml_dup_tensor(ctx, meta);
         ggml_set_name(t, name.c_str());
         n_created++;
-        out[i] = t;
+        return t;
+    };
+
+    ggml_tensor * suh = load_aux_vec("exl3_suh", w->ne[0]);
+    ggml_tensor * svh = nullptr;
+    if (final_has_svh) {
+        svh = load_aux_vec("exl3_svh", w->ne[1]);
+    } else {
+        const std::string svh_name = llama_exl3_aux_name(w->name, "exl3_svh");
+        if (get_tensor_meta(svh_name.c_str()) != nullptr) {
+            throw std::runtime_error(format("EXL3 tensor %s has unexpected %s while out_scales='none'", w->name, svh_name.c_str()));
+        }
     }
-    exl3_aux[w] = { out[0], out[1] };
+
+    const llama_exl3_tensor_meta tmeta {
+        suh,
+        svh,
+        final_nhw,
+        final_cb,
+        final_win,
+        final_has_svh,
+        exl3_file_meta.layout_native,
+    };
+
+    // Enforce paired gate/up EXL3 weights share identical (n_halfwords, codebook, window, has_svh).
+    const std::string pair_key = llama_exl3_gate_up_pair_key(base);
+    if (!pair_key.empty()) {
+        const auto it = exl3_gate_up_pairs.find(pair_key);
+        if (it != exl3_gate_up_pairs.end()) {
+            llama_exl3_validate_gate_up_pair(it->second.first.c_str(), it->second.second, w->name, tmeta);
+        } else {
+            exl3_gate_up_pairs.emplace(pair_key, std::make_pair(std::string(w->name), tmeta));
+        }
+    }
+
+    exl3_aux[w] = tmeta;
+    w->op_params[LLAMA_EXL3_OP_PARAM_IDX] = llama_exl3_pack_op_param(
+        final_nhw, final_win, final_cb, final_has_svh, exl3_file_meta.layout_native);
 }
 
 void llama_model_loader::skip_exl3_aux(const ggml_tensor * w_meta) {

@@ -10,11 +10,91 @@
 #include "ggml-cpp.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <map>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
+
+// EXL3 companion metadata & packed op_params[2] contract (EXL3-5 / Sushi-3bpw k=3, mcg, w14, svh).
+// Shared bit-exact layout with ggml/src/ggml-cpu/exl3.{h,cpp}:
+//   op_params[0] = GGML_PREC, op_params[1] = GGML_HINT, op_params[2] = EXL3 packed config:
+//     bits  0.. 7: codebook       (0 = mul1, 1 = mcg)
+//     bits  8..15: window         (8..16; 14 for Sushi-3bpw, NOT 15; 16 default)
+//     bits 16..23: n_halfwords    (even in [32, 64] or legacy 16*k in [16, 128]; 48 = k=3)
+//     bit      24: flag_no_svh    (0 = svh present, 1 = out_scales == "none")
+//     bit      25: flag_native    (0 = band8-v1, 1 = native-v1)
+#ifndef LLAMA_EXL3_SPEC_DEFINED
+#define LLAMA_EXL3_SPEC_DEFINED
+static constexpr int      LLAMA_EXL3_OP_PARAM_IDX = 2;
+static constexpr uint32_t LLAMA_EXL3_FLAG_NO_SVH  = 1u << 24;
+static constexpr uint32_t LLAMA_EXL3_FLAG_NATIVE  = 1u << 25;
+
+struct llama_exl3_tensor_meta {
+    ggml_tensor * suh           = nullptr;
+    ggml_tensor * svh           = nullptr;
+    uint16_t      n_halfwords   = 0;     // 32..64 even, or 16*k (48 = k=3)
+    uint8_t       codebook      = 0;     // 0 = mul1, 1 = mcg
+    uint8_t       window        = 16;    // 8..16 (14 for Sushi-3bpw, NOT 15)
+    bool          has_svh       = true;  // true = "svh", false = "none"
+    bool          layout_native = false; // false = "band8-v1", true = "native-v1"
+};
+
+struct llama_exl3_file_meta {
+    bool        checked       = false;
+    bool        layout_native = false; // false = "band8-v1", true = "native-v1"
+    int         codebook      = -1;    // -1 = unspecified, 0 = mul1, 1 = mcg
+    uint16_t    n_halfwords   = 0;     // 0 = derive 16*bits per tensor
+    uint8_t     window        = 16;    // 8..16 (14 for Sushi-3bpw)
+    bool        has_svh       = true;  // "svh" (default) vs "none"
+    std::string layout;
+    std::string imatrix_sha256;
+};
+
+static inline bool llama_exl3_valid_n_halfwords(uint32_t n_hw) {
+    return (n_hw >= 32u && n_hw <= 64u && (n_hw % 2u == 0u)) ||
+           (n_hw >= 16u && n_hw <= 128u && (n_hw % 16u == 0u));
+}
+
+static inline bool llama_exl3_valid_window(uint32_t window) {
+    return window >= 8u && window <= 16u;
+}
+
+static inline int32_t llama_exl3_pack_op_param(
+        uint16_t n_halfwords, uint8_t window, uint8_t codebook,
+        bool has_svh = true, bool layout_native = false) {
+    const uint32_t packed =
+        ((uint32_t(n_halfwords) & 0xFFu) << 16) |
+        ((uint32_t(window)      & 0xFFu) <<  8) |
+        ((uint32_t(codebook)    & 0xFFu)      ) |
+        (has_svh       ? 0u : LLAMA_EXL3_FLAG_NO_SVH) |
+        (layout_native ? LLAMA_EXL3_FLAG_NATIVE : 0u);
+    return static_cast<int32_t>(packed);
+}
+#endif
+
+// Parse & fail-closed validate EXL3 GGUF metadata keys:
+//   exl3.layout ("band8-v1" | "native-v1"), exl3.codebook ("mul1" | "mcg"),
+//   exl3.window (8..16, default 16; 14 for Sushi-3bpw), exl3.n_halfwords (32..64 even or 16*k),
+//   exl3.out_scales ("svh" | "none", default "svh"), optional exl3.imatrix_sha256 (64 lowercase hex).
+LLAMA_API llama_exl3_file_meta llama_exl3_parse_gguf_meta(const struct gguf_context * ctx);
+
+// Parse & fail-closed validate EXL3 companion metadata from a safetensors header JSON's
+// "__metadata__" object (supports compact keys {"k","codebook","window","out_scales","layout",
+// "n_halfwords","imatrix_sha256"} and "exl3.*"-prefixed keys).
+LLAMA_API llama_exl3_file_meta llama_exl3_parse_safetensors_meta(
+    const std::string & header_json,
+    uint16_t            tensor_n_halfwords = 0);
+
+// Enforce that paired gate/up EXL3 weights share identical (n_halfwords, codebook, window, has_svh).
+// Throws std::runtime_error containing "Exl3GateUpRateMismatch" on mismatch.
+LLAMA_API void llama_exl3_validate_gate_up_pair(
+    const char *                   gate_name,
+    const llama_exl3_tensor_meta & gate_meta,
+    const char *                   up_name,
+    const llama_exl3_tensor_meta & up_meta);
 
 using llama_buf_map = std::unordered_map<uint32_t, ggml_backend_buffer_t>;
 
@@ -75,9 +155,11 @@ struct llama_model_loader {
     int n_tensors = 0;
     int n_created = 0;
 
-    // EXL3 weight -> {suh, svh}, created next to the weight (same context / buffer type)
-    std::unordered_map<const ggml_tensor *, std::pair<ggml_tensor *, ggml_tensor *>> exl3_aux;
-    bool exl3_layout_checked = false;
+    // EXL3 weight -> companion metadata {suh, svh, n_halfwords, codebook, window, has_svh, layout},
+    // created next to the weight (same context / buffer type).
+    std::unordered_map<const ggml_tensor *, llama_exl3_tensor_meta> exl3_aux;
+    llama_exl3_file_meta exl3_file_meta;
+    std::unordered_map<std::string, std::pair<std::string, llama_exl3_tensor_meta>> exl3_gate_up_pairs;
     void create_exl3_aux(ggml_context * ctx, ggml_tensor * w);
     void skip_exl3_aux(const ggml_tensor * w_meta);
 

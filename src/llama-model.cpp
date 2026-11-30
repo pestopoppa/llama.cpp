@@ -1856,7 +1856,11 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         if (it == ml.exl3_aux.end()) {
             throw std::runtime_error(format("EXL3 tensor %s was created without its suh/svh", tn.str().c_str()));
         }
-        exl3_aux[t] = { it->second.first, it->second.second };
+        exl3_aux[t]  = { it->second.suh, it->second.svh };
+        exl3_meta[t] = it->second;
+        if (!exl3_file_meta.checked && ml.exl3_file_meta.checked) {
+            exl3_file_meta = ml.exl3_file_meta;
+        }
     }
     return t;
 }

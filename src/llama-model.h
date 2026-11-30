@@ -20,6 +20,56 @@ struct llama_cparams;
 struct llama_ubatch;
 struct llama_model_loader;
 
+// EXL3 companion metadata & packed op_params[2] contract (EXL3-5 / Sushi-3bpw k=3, mcg, w14, svh).
+#ifndef LLAMA_EXL3_SPEC_DEFINED
+#define LLAMA_EXL3_SPEC_DEFINED
+static constexpr int      LLAMA_EXL3_OP_PARAM_IDX = 2;
+static constexpr uint32_t LLAMA_EXL3_FLAG_NO_SVH  = 1u << 24;
+static constexpr uint32_t LLAMA_EXL3_FLAG_NATIVE  = 1u << 25;
+
+struct llama_exl3_tensor_meta {
+    ggml_tensor * suh           = nullptr;
+    ggml_tensor * svh           = nullptr;
+    uint16_t      n_halfwords   = 0;     // 32..64 even, or 16*k (48 = k=3)
+    uint8_t       codebook      = 0;     // 0 = mul1, 1 = mcg
+    uint8_t       window        = 16;    // 8..16 (14 for Sushi-3bpw, NOT 15)
+    bool          has_svh       = true;  // true = "svh", false = "none"
+    bool          layout_native = false; // false = "band8-v1", true = "native-v1"
+};
+
+struct llama_exl3_file_meta {
+    bool        checked       = false;
+    bool        layout_native = false; // false = "band8-v1", true = "native-v1"
+    int         codebook      = -1;    // -1 = unspecified, 0 = mul1, 1 = mcg
+    uint16_t    n_halfwords   = 0;     // 0 = derive 16*bits per tensor
+    uint8_t     window        = 16;    // 8..16 (14 for Sushi-3bpw)
+    bool        has_svh       = true;  // "svh" (default) vs "none"
+    std::string layout;
+    std::string imatrix_sha256;
+};
+
+static inline bool llama_exl3_valid_n_halfwords(uint32_t n_hw) {
+    return (n_hw >= 32u && n_hw <= 64u && (n_hw % 2u == 0u)) ||
+           (n_hw >= 16u && n_hw <= 128u && (n_hw % 16u == 0u));
+}
+
+static inline bool llama_exl3_valid_window(uint32_t window) {
+    return window >= 8u && window <= 16u;
+}
+
+static inline int32_t llama_exl3_pack_op_param(
+        uint16_t n_halfwords, uint8_t window, uint8_t codebook,
+        bool has_svh = true, bool layout_native = false) {
+    const uint32_t packed =
+        ((uint32_t(n_halfwords) & 0xFFu) << 16) |
+        ((uint32_t(window)      & 0xFFu) <<  8) |
+        ((uint32_t(codebook)    & 0xFFu)      ) |
+        (has_svh       ? 0u : LLAMA_EXL3_FLAG_NO_SVH) |
+        (layout_native ? LLAMA_EXL3_FLAG_NATIVE : 0u);
+    return static_cast<int32_t>(packed);
+}
+#endif
+
 // available models
 enum llm_type {
     LLM_TYPE_UNKNOWN,
@@ -605,6 +655,17 @@ struct llama_model {
 
     // EXL3 weight -> {suh, svh} (empty unless the GGUF carries GGML_TYPE_EXL3_* tensors)
     llama_exl3_aux_map exl3_aux;
+
+    // EXL3 weight -> rich companion metadata (n_halfwords, codebook, window, has_svh, layout)
+    // and file-level EXL3 metadata/provenance (exl3.layout, exl3.codebook, exl3.window,
+    // exl3.n_halfwords, exl3.out_scales, exl3.imatrix_sha256).
+    // Residency & License Note (Sushi-3bpw, intake-3227): 49.33 GiB GPU weights (144 trunk +
+    // 3 MTP EXL3 k=3 mcg w14 svh shards + 8-bit affine trunk) -> 14.67 GiB spare HBM2e on 1x
+    // MI210 (4.09 GiB for 4x32K FP16 KV+GDN), with 95.4 GiB BF16 ngram_table.bin pinned in
+    // 1.13 TB DDR5-5600 host RAM (<2 us/tok PCIe). Qwen Community License 1.0: internal EPYC
+    // research permitted; commercial MaaS / AI Work Assistant excluded.
+    std::unordered_map<const ggml_tensor *, llama_exl3_tensor_meta> exl3_meta;
+    llama_exl3_file_meta exl3_file_meta;
 
     std::string name = "n/a";
 

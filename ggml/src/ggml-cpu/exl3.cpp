@@ -191,15 +191,17 @@ constexpr bool byte_pair_ok() {
 // scalar primitives (the reference)
 // -------------------------------------------------------------------------------------------
 
-inline uint16_t state_scalar(const uint16_t * tile, int bits, int t) {
-    const int len   = 256 * bits;
-    const int start = ((t + 1) * bits - 16 + len) % len;
-    const int a     = start / 32;
-    const int off   = start % 32;
+inline uint16_t state_scalar_nhw(const uint16_t * tile, int n_hw, int t, uint16_t win_mask) {
+    const int len     = 16 * n_hw;
+    const int bit_end = ((t + 1) * n_hw) >> 4;
+    const int start   = (bit_end - 16 + len) % len;
+    const int words32 = n_hw >> 1;
+    const int a       = start / 32;
+    const int off     = start % 32;
     uint32_t w0, w1;
     std::memcpy(&w0, tile + 2 * a, 4);
-    std::memcpy(&w1, tile + 2 * ((a + 1) % (8 * bits)), 4);
-    return uint16_t(((uint64_t(w0) << 32) | w1) >> (48 - off));
+    std::memcpy(&w1, tile + 2 * ((a + 1) % words32), 4);
+    return uint16_t((((uint64_t(w0) << 32) | w1) >> (48 - off)) & win_mask);
 }
 
 inline int bytesum_mul1(uint32_t state) {
@@ -243,9 +245,15 @@ inline void epilogue(float * v, float corr, const ggml_fp16_t * svh, float * dst
         for (int i = 0; i < HB; ++i) v[i] = v[i] + corr;
     }
     had128(v);
-    for (int i = 0; i < HB; ++i) {
-        const float s = GGML_CPU_FP16_TO_FP32(svh[i]);
-        dst[i] = (v[i] * HAD_SCALE) * s;
+    if (svh) {
+        for (int i = 0; i < HB; ++i) {
+            const float s = GGML_CPU_FP16_TO_FP32(svh[i]);
+            dst[i] = (v[i] * HAD_SCALE) * s;
+        }
+    } else {
+        for (int i = 0; i < HB; ++i) {
+            dst[i] = v[i] * HAD_SCALE;
+        }
     }
 }
 
@@ -307,19 +315,18 @@ struct RowsQ8 {
     const float   * fb[MAX_M];
 };
 
-template <int bits>
-void gemv_band_scalar(const uint16_t * band, int kb0, int kb1, int m, const RowsQ8 & rq, float (*out)[HB]) {
+void gemv_band_scalar_nhw(const uint16_t * band, int kb0, int kb1, int m, const RowsQ8 & rq, float (*out)[HB],
+                          int n_hw, uint16_t win_mask, int tile_row_stride) {
     constexpr auto perm = make_tc_perm();
-    constexpr int words = 16 * bits;
     int32_t acc[MAX_M][HB];
     for (int kb = kb0; kb < kb1; ++kb) {
         std::memset(acc, 0, sizeof(acc));
         for (int kk = 0; kk < 8; ++kk) {
             const int kt = kb * 8 + kk;
             for (int b = 0; b < 8; ++b) {
-                const uint16_t * tile = band + (size_t(kt) * 8 + b) * words;
+                const uint16_t * tile = band + (size_t(kt) * tile_row_stride + b) * n_hw;
                 for (int t = 0; t < 256; ++t) {
-                    const int bs  = bytesum_mul1(state_scalar(tile, bits, t));
+                    const int bs  = bytesum_mul1(state_scalar_nhw(tile, n_hw, t, win_mask));
                     const int pos = perm[t];
                     const int r = pos / 16, c = pos % 16;
                     for (int i = 0; i < m; ++i) {
@@ -333,6 +340,11 @@ void gemv_band_scalar(const uint16_t * band, int kb0, int kb1, int m, const Rows
             for (int c = 0; c < HB; ++c) out[i][c] = std::fma(float(acc[i][c]), f, out[i][c]);
         }
     }
+}
+
+template <int bits>
+void gemv_band_scalar(const uint16_t * band, int kb0, int kb1, int m, const RowsQ8 & rq, float (*out)[HB], uint16_t win_mask) {
+    gemv_band_scalar_nhw(band, kb0, kb1, m, rq, out, 16 * bits, win_mask, 8);
 }
 
 #if EXL3_X86
@@ -388,26 +400,26 @@ EXL3_T_BW EXL3_INLINE void dword_gather(__m512i p0, __m512i p1, __m512i p2, __m5
 }
 
 template <int bits, int row>
-EXL3_T_BW EXL3_INLINE __m512i dword_codes(__m512i a, __m512i b) {
+EXL3_T_BW EXL3_INLINE __m512i dword_codes(__m512i a, __m512i b, __m512i v_win_mask) {
     constexpr int s0 = row_shift<bits, row>(0);
     constexpr int s1 = row_shift<bits, row>(8);
     if constexpr (s0 == s1) {
         const __m512i c = _mm512_or_si512(_mm512_srli_epi32(b, s0), _mm512_slli_epi32(a, 32 - s0));
-        return _mm512_and_si512(c, _mm512_set1_epi32(0xffff));
+        return _mm512_and_si512(c, v_win_mask);
     } else {
         alignas(64) static constexpr auto sh  = make_lane_shifts<s0, s1>();
         alignas(64) static constexpr auto shc = make_lane_shifts<32 - s0, 32 - s1>();
         const __m512i c = _mm512_or_si512(_mm512_srlv_epi32(b, _mm512_load_si512(sh.data())),
                                           _mm512_sllv_epi32(a, _mm512_load_si512(shc.data())));
-        return _mm512_and_si512(c, _mm512_set1_epi32(0xffff));
+        return _mm512_and_si512(c, v_win_mask);
     }
 }
 
 template <int bits, int row>
-EXL3_T_BW EXL3_INLINE __m512i extract_row_dword(__m512i p0, __m512i p1, __m512i p2, __m512i p3) {
+EXL3_T_BW EXL3_INLINE __m512i extract_row_dword(__m512i p0, __m512i p1, __m512i p2, __m512i p3, __m512i v_win_mask) {
     __m512i a, b;
     dword_gather<bits, row>(p0, p1, p2, p3, a, b);
-    return dword_codes<bits, row>(a, b);
+    return dword_codes<bits, row>(a, b, v_win_mask);
 }
 
 // ---- byte extraction (VBMI tier) ----
@@ -436,39 +448,39 @@ EXL3_T_VBMI EXL3_INLINE __m512i gather_row_bytes(__m512i p0, __m512i p1, __m512i
 }
 
 template <int bits, int row, int delta>
-EXL3_T_VBMI EXL3_INLINE __m512i shift_mask_row(__m512i g) {
+EXL3_T_VBMI EXL3_INLINE __m512i shift_mask_row(__m512i g, __m512i v_win_mask) {
     constexpr int s0 = row_shift<bits, row>(0) % 8 - delta;
     constexpr int s1 = row_shift<bits, row>(8) % 8 - delta;
     static_assert(s0 >= 0 && s1 >= 0, "pairing delta exceeds sub-byte shift headroom");
     if constexpr (s0 == s1) {
-        return _mm512_and_si512(_mm512_srli_epi32(g, s0), _mm512_set1_epi32(0xffff));
+        return _mm512_and_si512(_mm512_srli_epi32(g, s0), v_win_mask);
     } else {
         return _mm512_and_si512(_mm512_mask_blend_epi32(0xff00, _mm512_srli_epi32(g, s0), _mm512_srli_epi32(g, s1)),
-                                _mm512_set1_epi32(0xffff));
+                                v_win_mask);
     }
 }
 
 template <int bits, int row>
-EXL3_T_VBMI EXL3_INLINE __m512i extract_row_byte(__m512i p0, __m512i p1, __m512i p2, __m512i p3) {
-    return shift_mask_row<bits, row, 0>(gather_row_bytes<bits, row>(p0, p1, p2, p3));
+EXL3_T_VBMI EXL3_INLINE __m512i extract_row_byte(__m512i p0, __m512i p1, __m512i p2, __m512i p3, __m512i v_win_mask) {
+    return shift_mask_row<bits, row, 0>(gather_row_bytes<bits, row>(p0, p1, p2, p3), v_win_mask);
 }
 
 // ---- accumulate: rows pairs (VBMI, byte pairing) ----
 
 template <int bits, int M, int B, int P>
 EXL3_T_VBMI EXL3_INLINE void vbmi_rows(__m512i p0, __m512i p1, __m512i p2, __m512i p3, int b,
-                                        const int32_t * const * sp, __m512i (&acc)[B][M]) {
+                                        const int32_t * const * sp, __m512i (&acc)[B][M], __m512i v_win_mask) {
     if constexpr (P < 8) {
         constexpr int R = P * 2;
         const __m512i mult = _mm512_set1_epi32(int32_t(MUL1_MULT));
         __m512i c0, c1;
         if constexpr (byte_pair_ok<bits, R>()) {
             const __m512i g = gather_row_bytes<bits, R>(p0, p1, p2, p3);
-            c0 = shift_mask_row<bits, R, 0>(g);
-            c1 = shift_mask_row<bits, R, bits>(g);
+            c0 = shift_mask_row<bits, R, 0>(g, v_win_mask);
+            c1 = shift_mask_row<bits, R, bits>(g, v_win_mask);
         } else {
-            c0 = extract_row_byte<bits, R>(p0, p1, p2, p3);
-            c1 = extract_row_byte<bits, R + 1>(p0, p1, p2, p3);
+            c0 = extract_row_byte<bits, R>(p0, p1, p2, p3, v_win_mask);
+            c1 = extract_row_byte<bits, R + 1>(p0, p1, p2, p3, v_win_mask);
         }
         const __m512i prod0 = _mm512_mullo_epi32(c0, mult);
         const __m512i prod1 = _mm512_mullo_epi32(c1, mult);
@@ -476,27 +488,28 @@ EXL3_T_VBMI EXL3_INLINE void vbmi_rows(__m512i p0, __m512i p1, __m512i p2, __m51
             acc[b][i] = _mm512_dpbusd_epi32(acc[b][i], prod0, _mm512_set1_epi32(sp[i][R]));
             acc[b][i] = _mm512_dpbusd_epi32(acc[b][i], prod1, _mm512_set1_epi32(sp[i][R + 1]));
         }
-        vbmi_rows<bits, M, B, P + 1>(p0, p1, p2, p3, b, sp, acc);
+        vbmi_rows<bits, M, B, P + 1>(p0, p1, p2, p3, b, sp, acc, v_win_mask);
     }
 }
 
 template <int bits, int M, int B, int R>
 EXL3_T_VNNI EXL3_INLINE void vnni_rows(__m512i p0, __m512i p1, __m512i p2, __m512i p3, int b,
-                                        const int32_t * const * sp, __m512i (&acc)[B][M]) {
+                                        const int32_t * const * sp, __m512i (&acc)[B][M], __m512i v_win_mask) {
     if constexpr (R < 16) {
-        const __m512i code = extract_row_dword<bits, R>(p0, p1, p2, p3);
+        const __m512i code = extract_row_dword<bits, R>(p0, p1, p2, p3, v_win_mask);
         const __m512i prod = _mm512_mullo_epi32(code, _mm512_set1_epi32(int32_t(MUL1_MULT)));
         for (int i = 0; i < M; ++i) {
             acc[b][i] = _mm512_dpbusd_epi32(acc[b][i], prod, _mm512_set1_epi32(sp[i][R]));
         }
-        vnni_rows<bits, M, B, R + 1>(p0, p1, p2, p3, b, sp, acc);
+        vnni_rows<bits, M, B, R + 1>(p0, p1, p2, p3, b, sp, acc, v_win_mask);
     }
 }
 
 // one pass over tiles [b0, b0+B) of the band for all k
 template <int bits, int M, int B, bool VBMI>
-EXL3_T_VBMI void gemv_pass(const uint16_t * band, int kb0, int kb1, int b0, const RowsQ8 & rq, float (*out)[HB]) {
+EXL3_T_VBMI void gemv_pass(const uint16_t * band, int kb0, int kb1, int b0, const RowsQ8 & rq, float (*out)[HB], uint16_t win_mask) {
     constexpr int words = 16 * bits;
+    const __m512i v_win_mask = _mm512_set1_epi32(int32_t(win_mask));
     for (int kb = kb0; kb < kb1; ++kb) {
         __m512i acc[B][M];
         for (int b = 0; b < B; ++b) {
@@ -512,9 +525,9 @@ EXL3_T_VBMI void gemv_pass(const uint16_t * band, int kb0, int kb1, int b0, cons
                 __m512i p0, p1, p2, p3;
                 load_tile<bits>(row + (b0 + b) * words, p0, p1, p2, p3);
                 if constexpr (VBMI && bits < 8) {
-                    vbmi_rows<bits, M, B, 0>(p0, p1, p2, p3, b, sp, acc);
+                    vbmi_rows<bits, M, B, 0>(p0, p1, p2, p3, b, sp, acc, v_win_mask);
                 } else {
-                    vnni_rows<bits, M, B, 0>(p0, p1, p2, p3, b, sp, acc);
+                    vnni_rows<bits, M, B, 0>(p0, p1, p2, p3, b, sp, acc, v_win_mask);
                 }
             }
         }
@@ -529,25 +542,25 @@ EXL3_T_VBMI void gemv_pass(const uint16_t * band, int kb0, int kb1, int b0, cons
 }
 
 template <int bits, int M, bool VBMI>
-void gemv_band_simd(const uint16_t * band, int kb0, int kb1, const RowsQ8 & rq, float (*out)[HB]) {
+void gemv_band_simd(const uint16_t * band, int kb0, int kb1, const RowsQ8 & rq, float (*out)[HB], uint16_t win_mask) {
     if constexpr (M <= 2) {
-        gemv_pass<bits, M, 8, VBMI>(band, kb0, kb1, 0, rq, out);
+        gemv_pass<bits, M, 8, VBMI>(band, kb0, kb1, 0, rq, out, win_mask);
     } else {
-        gemv_pass<bits, M, 4, VBMI>(band, kb0, kb1, 0, rq, out);
-        gemv_pass<bits, M, 4, VBMI>(band, kb0, kb1, 4, rq, out);
+        gemv_pass<bits, M, 4, VBMI>(band, kb0, kb1, 0, rq, out, win_mask);
+        gemv_pass<bits, M, 4, VBMI>(band, kb0, kb1, 4, rq, out, win_mask);
     }
 }
 
 // ---- band decode to fp32 (prefill), canonical codebook ----
 
 template <int bits, int CB, int R>
-EXL3_T_VBMI EXL3_INLINE void decode_rows(__m512i p0, __m512i p1, __m512i p2, __m512i p3, bool vbmi, float * dst /* row stride HB */) {
+EXL3_T_VBMI EXL3_INLINE void decode_rows(__m512i p0, __m512i p1, __m512i p2, __m512i p3, bool vbmi, float * dst /* row stride HB */, __m512i v_win_mask) {
     if constexpr (R < 16) {
         __m512i code;
         if constexpr (bits < 8) {
-            code = vbmi ? extract_row_byte<bits, R>(p0, p1, p2, p3) : extract_row_dword<bits, R>(p0, p1, p2, p3);
+            code = vbmi ? extract_row_byte<bits, R>(p0, p1, p2, p3, v_win_mask) : extract_row_dword<bits, R>(p0, p1, p2, p3, v_win_mask);
         } else {
-            code = extract_row_dword<bits, R>(p0, p1, p2, p3);
+            code = extract_row_dword<bits, R>(p0, p1, p2, p3, v_win_mask);
         }
         __m512 v;
         if constexpr (CB == 0) {
@@ -564,19 +577,20 @@ EXL3_T_VBMI EXL3_INLINE void decode_rows(__m512i p0, __m512i p1, __m512i p2, __m
         }
         const __m512 h = _mm512_cvtph_ps(_mm512_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
         _mm512_storeu_ps(dst + R * HB, h);
-        decode_rows<bits, CB, R + 1>(p0, p1, p2, p3, vbmi, dst);
+        decode_rows<bits, CB, R + 1>(p0, p1, p2, p3, vbmi, dst, v_win_mask);
     }
 }
 
 // decode k-tiles [kt0, kt0+nkt) of a band into w[(kt-kt0)*16 + r][128]
 template <int bits, int CB>
-EXL3_T_VBMI void decode_band_simd(const uint16_t * band, int kt0, int nkt, bool vbmi, float * w) {
+EXL3_T_VBMI void decode_band_simd(const uint16_t * band, int kt0, int nkt, bool vbmi, float * w, uint16_t win_mask) {
     constexpr int words = 16 * bits;
+    const __m512i v_win_mask = _mm512_set1_epi32(int32_t(win_mask));
     for (int kt = kt0; kt < kt0 + nkt; ++kt) {
         for (int b = 0; b < 8; ++b) {
             __m512i p0, p1, p2, p3;
             load_tile<bits>(band + (size_t(kt) * 8 + b) * words, p0, p1, p2, p3);
-            decode_rows<bits, CB, 0>(p0, p1, p2, p3, vbmi, w + size_t(kt - kt0) * 16 * HB + b * 16);
+            decode_rows<bits, CB, 0>(p0, p1, p2, p3, vbmi, w + size_t(kt - kt0) * 16 * HB + b * 16, v_win_mask);
         }
     }
 }
@@ -611,21 +625,25 @@ EXL3_T_BW void gemm_block(const float * x, int64_t xs, int kc, const float * w, 
 
 #endif // EXL3_X86
 
-template <int bits>
-void decode_band_scalar(const uint16_t * band, int kt0, int nkt, int cb, float * w) {
+void decode_band_scalar_nhw(const uint16_t * band, int kt0, int nkt, int cb, float * w,
+                            int n_hw, uint16_t win_mask, int tile_row_stride) {
     constexpr auto perm = make_tc_perm();
-    constexpr int words = 16 * bits;
     for (int kt = kt0; kt < kt0 + nkt; ++kt) {
         for (int b = 0; b < 8; ++b) {
-            const uint16_t * tile = band + (size_t(kt) * 8 + b) * words;
+            const uint16_t * tile = band + (size_t(kt) * tile_row_stride + b) * n_hw;
             for (int t = 0; t < 256; ++t) {
                 const int pos = perm[t];
                 const int r = pos / 16, c = pos % 16;
-                const uint16_t st = state_scalar(tile, bits, t);
+                const uint16_t st = state_scalar_nhw(tile, n_hw, t, win_mask);
                 w[(size_t(kt - kt0) * 16 + r) * HB + b * 16 + c] = cb == 0 ? mul1_canonical(bytesum_mul1(st)) : mcg_canonical(st);
             }
         }
     }
+}
+
+template <int bits>
+void decode_band_scalar(const uint16_t * band, int kt0, int nkt, int cb, float * w, uint16_t win_mask) {
+    decode_band_scalar_nhw(band, kt0, nkt, cb, w, 16 * bits, win_mask, 8);
 }
 
 void gemm_block_scalar(const float * x, int64_t xs, int m, int kc, const float * w, float * acc) {
@@ -667,7 +685,7 @@ Isa detect_isa() {
 Isa g_hw_isa = detect_isa();
 std::atomic<int> g_isa { int(g_hw_isa) };
 
-using GemvFn = void (*)(const uint16_t *, int, int, const RowsQ8 &, float (*)[HB]);
+using GemvFn = void (*)(const uint16_t *, int, int, const RowsQ8 &, float (*)[HB], uint16_t);
 
 template <int bits>
 GemvFn gemv_for(Isa isa, int m) {
@@ -706,57 +724,67 @@ GemvFn gemv_dispatch(int bits, Isa isa, int m) {
     }
 }
 
-void gemv_band(int bits, Isa isa, const uint16_t * band, int kb0, int kb1, int m, const RowsQ8 & rq, float (*out)[HB]) {
+void gemv_band(int bits, int n_hw, uint16_t win_mask, bool layout_native, int tiles_n,
+               Isa isa, const uint16_t * band, int kb0, int kb1, int m, const RowsQ8 & rq, float (*out)[HB]) {
+    if (layout_native || n_hw != 16 * bits) {
+        gemv_band_scalar_nhw(band, kb0, kb1, m, rq, out, n_hw, win_mask, layout_native ? tiles_n : 8);
+        return;
+    }
     if (isa != Isa::scalar) {
-        gemv_dispatch(bits, isa, m)(band, kb0, kb1, rq, out);
+        gemv_dispatch(bits, isa, m)(band, kb0, kb1, rq, out, win_mask);
         return;
     }
     switch (bits) {
-        case 1: gemv_band_scalar<1>(band, kb0, kb1, m, rq, out); break;
-        case 2: gemv_band_scalar<2>(band, kb0, kb1, m, rq, out); break;
-        case 3: gemv_band_scalar<3>(band, kb0, kb1, m, rq, out); break;
-        case 4: gemv_band_scalar<4>(band, kb0, kb1, m, rq, out); break;
-        case 5: gemv_band_scalar<5>(band, kb0, kb1, m, rq, out); break;
-        case 6: gemv_band_scalar<6>(band, kb0, kb1, m, rq, out); break;
-        case 7: gemv_band_scalar<7>(band, kb0, kb1, m, rq, out); break;
-        default: gemv_band_scalar<8>(band, kb0, kb1, m, rq, out); break;
+        case 1: gemv_band_scalar<1>(band, kb0, kb1, m, rq, out, win_mask); break;
+        case 2: gemv_band_scalar<2>(band, kb0, kb1, m, rq, out, win_mask); break;
+        case 3: gemv_band_scalar<3>(band, kb0, kb1, m, rq, out, win_mask); break;
+        case 4: gemv_band_scalar<4>(band, kb0, kb1, m, rq, out, win_mask); break;
+        case 5: gemv_band_scalar<5>(band, kb0, kb1, m, rq, out, win_mask); break;
+        case 6: gemv_band_scalar<6>(band, kb0, kb1, m, rq, out, win_mask); break;
+        case 7: gemv_band_scalar<7>(band, kb0, kb1, m, rq, out, win_mask); break;
+        default: gemv_band_scalar<8>(band, kb0, kb1, m, rq, out, win_mask); break;
     }
 }
 
 #if EXL3_X86
 template <int CB>
-void decode_band_simd_cb(int bits, const uint16_t * band, int kt0, int nkt, bool vbmi, float * w) {
+void decode_band_simd_cb(int bits, const uint16_t * band, int kt0, int nkt, bool vbmi, float * w, uint16_t win_mask) {
     switch (bits) {
-        case 1: decode_band_simd<1, CB>(band, kt0, nkt, vbmi, w); return;
-        case 2: decode_band_simd<2, CB>(band, kt0, nkt, vbmi, w); return;
-        case 3: decode_band_simd<3, CB>(band, kt0, nkt, vbmi, w); return;
-        case 4: decode_band_simd<4, CB>(band, kt0, nkt, vbmi, w); return;
-        case 5: decode_band_simd<5, CB>(band, kt0, nkt, vbmi, w); return;
-        case 6: decode_band_simd<6, CB>(band, kt0, nkt, vbmi, w); return;
-        case 7: decode_band_simd<7, CB>(band, kt0, nkt, vbmi, w); return;
-        default: decode_band_simd<8, CB>(band, kt0, nkt, vbmi, w); return;
+        case 1: decode_band_simd<1, CB>(band, kt0, nkt, vbmi, w, win_mask); return;
+        case 2: decode_band_simd<2, CB>(band, kt0, nkt, vbmi, w, win_mask); return;
+        case 3: decode_band_simd<3, CB>(band, kt0, nkt, vbmi, w, win_mask); return;
+        case 4: decode_band_simd<4, CB>(band, kt0, nkt, vbmi, w, win_mask); return;
+        case 5: decode_band_simd<5, CB>(band, kt0, nkt, vbmi, w, win_mask); return;
+        case 6: decode_band_simd<6, CB>(band, kt0, nkt, vbmi, w, win_mask); return;
+        case 7: decode_band_simd<7, CB>(band, kt0, nkt, vbmi, w, win_mask); return;
+        default: decode_band_simd<8, CB>(band, kt0, nkt, vbmi, w, win_mask); return;
     }
 }
 #endif
 
-void decode_band(int bits, int cb, Isa isa, const uint16_t * band, int kt0, int nkt, float * w) {
+void decode_band(int bits, int n_hw, int cb, uint16_t win_mask, bool layout_native, int tiles_n,
+                 Isa isa, const uint16_t * band, int kt0, int nkt, float * w) {
+    if (layout_native || n_hw != 16 * bits) {
+        decode_band_scalar_nhw(band, kt0, nkt, cb, w, n_hw, win_mask, layout_native ? tiles_n : 8);
+        return;
+    }
 #if EXL3_X86
     if (isa != Isa::scalar) {
         const bool vbmi = isa == Isa::vbmi;
-        if (cb == 0) decode_band_simd_cb<0>(bits, band, kt0, nkt, vbmi, w);
-        else         decode_band_simd_cb<1>(bits, band, kt0, nkt, vbmi, w);
+        if (cb == 0) decode_band_simd_cb<0>(bits, band, kt0, nkt, vbmi, w, win_mask);
+        else         decode_band_simd_cb<1>(bits, band, kt0, nkt, vbmi, w, win_mask);
         return;
     }
 #endif
     switch (bits) {
-        case 1: decode_band_scalar<1>(band, kt0, nkt, cb, w); break;
-        case 2: decode_band_scalar<2>(band, kt0, nkt, cb, w); break;
-        case 3: decode_band_scalar<3>(band, kt0, nkt, cb, w); break;
-        case 4: decode_band_scalar<4>(band, kt0, nkt, cb, w); break;
-        case 5: decode_band_scalar<5>(band, kt0, nkt, cb, w); break;
-        case 6: decode_band_scalar<6>(band, kt0, nkt, cb, w); break;
-        case 7: decode_band_scalar<7>(band, kt0, nkt, cb, w); break;
-        default: decode_band_scalar<8>(band, kt0, nkt, cb, w); break;
+        case 1: decode_band_scalar<1>(band, kt0, nkt, cb, w, win_mask); break;
+        case 2: decode_band_scalar<2>(band, kt0, nkt, cb, w, win_mask); break;
+        case 3: decode_band_scalar<3>(band, kt0, nkt, cb, w, win_mask); break;
+        case 4: decode_band_scalar<4>(band, kt0, nkt, cb, w, win_mask); break;
+        case 5: decode_band_scalar<5>(band, kt0, nkt, cb, w, win_mask); break;
+        case 6: decode_band_scalar<6>(band, kt0, nkt, cb, w, win_mask); break;
+        case 7: decode_band_scalar<7>(band, kt0, nkt, cb, w, win_mask); break;
+        default: decode_band_scalar<8>(band, kt0, nkt, cb, w, win_mask); break;
     }
 }
 
@@ -781,12 +809,65 @@ void gemm_rows(Isa isa, const float * x, int64_t xs, int m, int kc, const float 
 // op geometry
 // -------------------------------------------------------------------------------------------
 
+inline bool valid_n_halfwords(int n_hw) {
+    return (n_hw >= 32 && n_hw <= 64 && (n_hw % 2 == 0)) ||
+           (n_hw >= 16 && n_hw <= 128 && (n_hw % 16 == 0));
+}
+
+inline bool valid_window(int window) {
+    return window >= 8 && window <= 16;
+}
+
+struct Exl3OpCfg {
+    int      n_halfwords;
+    int      codebook;
+    int      window;
+    uint16_t win_mask;
+    bool     has_svh;
+    bool     layout_native;
+    bool     valid;
+};
+
+Exl3OpCfg decode_op_cfg(const ggml_tensor * dst, const ggml_tensor * w) {
+    Exl3OpCfg c{};
+    const int bits = ggml_exl3_bits(w->type);
+    const int cb_t = ggml_exl3_codebook(w->type);
+    const uint32_t packed = static_cast<uint32_t>(ggml_get_op_params_i32(dst, GGML_EXL3_OP_PARAM_IDX));
+    if (packed == 0u) {
+        c.n_halfwords   = 16 * bits;
+        c.codebook      = cb_t;
+        c.window        = 16;
+        c.win_mask      = 0xFFFFu;
+        c.has_svh       = true;
+        c.layout_native = false;
+        c.valid         = true;
+        return c;
+    }
+    c.codebook      = int(packed & 0xFFu);
+    c.window        = int((packed >> 8) & 0xFFu);
+    c.n_halfwords   = int((packed >> 16) & 0xFFu);
+    c.has_svh       = (packed & GGML_EXL3_OP_FLAG_NO_SVH) == 0u;
+    c.layout_native = (packed & GGML_EXL3_OP_FLAG_NATIVE) != 0u;
+    c.valid = (c.codebook == cb_t) &&
+              (c.codebook == 0 || c.codebook == 1) &&
+              valid_window(c.window) &&
+              valid_n_halfwords(c.n_halfwords) &&
+              ((c.n_halfwords + 15) / 16 == bits);
+    c.win_mask = c.valid ? uint16_t((1u << c.window) - 1u) : 0u;
+    return c;
+}
+
 struct Geometry {
     bool grouped;
     const ggml_tensor * w, * x, * ids, * svh, * suh;
     int64_t k, n, n_exp;
     int bits;
+    int n_halfwords;  // halfwords per 16x16 tile (48 for k=3, 40 for k=2.5, etc.)
     int codebook;     // 0 = mul1, 1 = mcg
+    int window;       // codeword bit width in [8, 16] (14 for Sushi-3bpw)
+    uint16_t win_mask;
+    bool has_svh;
+    bool layout_native;
     int64_t n_inst;   // dense: rows; grouped: ids->ne[0]*ids->ne[1]
     int64_t n_rows_max; // largest possible per-expert instance count
 };
@@ -803,7 +884,13 @@ Geometry geometry(const ggml_tensor * dst) {
     g.n = g.w->ne[1];
     g.n_exp = g.w->ne[2];
     g.bits = ggml_exl3_bits(g.w->type);
-    g.codebook = ggml_exl3_codebook(g.w->type);
+    const Exl3OpCfg cfg = decode_op_cfg(dst, g.w);
+    g.n_halfwords   = cfg.n_halfwords;
+    g.codebook      = cfg.codebook;
+    g.window        = cfg.window;
+    g.win_mask      = cfg.win_mask;
+    g.has_svh       = cfg.has_svh;
+    g.layout_native = cfg.layout_native;
     if (g.grouped) {
         g.n_inst = g.ids->ne[0] * g.ids->ne[1];
         g.n_rows_max = g.ids->ne[1];
@@ -971,6 +1058,8 @@ bool ggml_cpu_exl3_supports(const struct ggml_tensor * dst) {
     if (w->ne[0] % HB || w->ne[1] % HB || !ggml_is_contiguous(w) || w->ne[3] != 1) return false;
     if (x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) || x->ne[0] != w->ne[0]) return false;
     if (dst->type != GGML_TYPE_F32 || dst->nb[0] != sizeof(float)) return false;
+    const Exl3OpCfg cfg = decode_op_cfg(dst, w);
+    if (!cfg.valid) return false;
     const bool grouped = dst->op == GGML_OP_MUL_MAT_ID;
     const ggml_tensor * svh = dst->src[grouped ? 3 : 2];
     const ggml_tensor * suh = dst->src[grouped ? 4 : 3];
@@ -983,7 +1072,10 @@ bool ggml_cpu_exl3_supports(const struct ggml_tensor * dst) {
     }
     // loader placement probes are built before the aux sources are attached
     if (!svh && !suh) return true;
-    return aux_ok(svh, w->ne[1], w->ne[2]) && aux_ok(suh, w->ne[0], w->ne[2]);
+    if (cfg.has_svh) {
+        return aux_ok(svh, w->ne[1], w->ne[2]) && aux_ok(suh, w->ne[0], w->ne[2]);
+    }
+    return svh == nullptr && aux_ok(suh, w->ne[0], w->ne[2]);
 }
 
 size_t ggml_cpu_exl3_work_size(const struct ggml_tensor * dst, int n_threads) {
@@ -1019,7 +1111,7 @@ void ggml_cpu_exl3_set_splitk_target(int target) {
 void ggml_cpu_exl3_compute(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
     GGML_ASSERT(ggml_cpu_exl3_supports(dst));
     const Geometry g = geometry(dst);
-    GGML_ASSERT(g.svh && g.suh && "EXL3 matmul without svh/suh: weight not wired through the EXL3 aux map");
+    GGML_ASSERT(g.suh && (!g.has_svh || g.svh) && "EXL3 matmul without required suh/svh: weight not wired through the EXL3 aux map");
     const int ith = params->ith, nth = params->nth;
     const Layout L = layout(g, nth);
     GGML_ASSERT(params->wsize >= L.total);
@@ -1074,8 +1166,11 @@ void ggml_cpu_exl3_compute(const struct ggml_compute_params * params, struct ggm
 
     // ---- phase 2: units ----
     const int tiles_k = int(k / 16);
-    const size_t band_words = size_t(tiles_k) * 8 * 16 * g.bits;
-    const size_t exp_words  = size_t(g.n / 16) * tiles_k * 16 * g.bits;
+    const int tiles_n = int(g.n / 16);
+    const size_t band_words = g.layout_native
+        ? size_t(8) * g.n_halfwords
+        : size_t(tiles_k) * 8 * g.n_halfwords;
+    const size_t exp_words  = g.n_exp > 1 ? (g.w->nb[2] / sizeof(uint16_t)) : 0;
     const uint16_t * W = (const uint16_t *) g.w->data;
     float * wbuf = TH;                  // [KC][128]
     float * abuf = TH + size_t(KC) * HB; // [rows][128]
@@ -1086,7 +1181,9 @@ void ggml_cpu_exl3_compute(const struct ggml_compute_params * params, struct ggm
         const Unit & un = units[u];
         const Group & gr = groups[un.group];
         const uint16_t * band = W + size_t(gr.expert) * exp_words + size_t(un.band) * band_words;
-        const ggml_fp16_t * svh = (const ggml_fp16_t *) ((const char *) g.svh->data + gr.expert * g.svh->nb[1]) + un.band * HB;
+        const ggml_fp16_t * svh = g.svh
+            ? (const ggml_fp16_t *) ((const char *) g.svh->data + gr.expert * g.svh->nb[1]) + un.band * HB
+            : nullptr;
         if (un.chunk >= 0) {
             const int32_t r0 = gr.first + un.chunk * MAX_M;
             const int m = std::min<int>(MAX_M, gr.first + gr.count - r0);
@@ -1100,7 +1197,7 @@ void ggml_cpu_exl3_compute(const struct ggml_compute_params * params, struct ggm
             std::memset(abuf, 0, sizeof(float) * HB * m);
             const int kb0 = int(int64_t(un.ks) * kb_n / S);
             const int kb1 = int(int64_t(un.ks + 1) * kb_n / S);
-            gemv_band(g.bits, isa, band, kb0, kb1, m, rq, out);
+            gemv_band(g.bits, g.n_halfwords, g.win_mask, g.layout_native, tiles_n, isa, band, kb0, kb1, m, rq, out);
             if (S == 1) {
                 for (int i = 0; i < m; ++i) {
                     epilogue(out[i], corr_of(prep_of(r0 + i), kb_n), svh, inst[r0 + i].y + un.band * HB);
@@ -1115,7 +1212,7 @@ void ggml_cpu_exl3_compute(const struct ggml_compute_params * params, struct ggm
             std::memset(abuf, 0, sizeof(float) * HB * m);
             for (int kt0 = 0; kt0 < tiles_k; kt0 += KC / 16) {
                 const int nkt = std::min(KC / 16, tiles_k - kt0);
-                decode_band(g.bits, g.codebook, isa, band, kt0, nkt, wbuf);
+                decode_band(g.bits, g.n_halfwords, g.codebook, g.win_mask, g.layout_native, tiles_n, isa, band, kt0, nkt, wbuf);
                 gemm_rows(isa, XF + int64_t(gr.first) * k + kt0 * 16, k, m, nkt * 16, wbuf, abuf);
             }
             for (int i = 0; i < m; ++i) {
@@ -1133,7 +1230,9 @@ void ggml_cpu_exl3_compute(const struct ggml_compute_params * params, struct ggm
         float acc[HB];
         for (const Group & gr : groups) {
             if (gr.count > gemv_max) continue;
-            const ggml_fp16_t * svh0 = (const ggml_fp16_t *) ((const char *) g.svh->data + gr.expert * g.svh->nb[1]);
+            const ggml_fp16_t * svh0 = g.svh
+                ? (const ggml_fp16_t *) ((const char *) g.svh->data + gr.expert * g.svh->nb[1])
+                : nullptr;
             for (int32_t j = 0; j < gr.count; ++j) {
                 const int64_t i = int64_t(gr.first) + j;
                 for (int64_t b = 0; b < bands; ++b, ++task) {
@@ -1143,7 +1242,7 @@ void ggml_cpu_exl3_compute(const struct ggml_compute_params * params, struct ggm
                         const float * pp = PART + (size_t(ks) * g.n_inst + i) * g.n + b * HB;
                         for (int c = 0; c < HB; ++c) acc[c] = acc[c] + pp[c];
                     }
-                    epilogue(acc, corr_of(prep_of(i), kb_n), svh0 + b * HB, inst[i].y + b * HB);
+                    epilogue(acc, corr_of(prep_of(i), kb_n), svh0 ? svh0 + b * HB : nullptr, inst[i].y + b * HB);
                 }
             }
         }
