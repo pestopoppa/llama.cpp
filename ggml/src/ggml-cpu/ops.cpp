@@ -10841,6 +10841,300 @@ static bool ggml_iqk_try_flash_attn_ext(const ggml_compute_params * params, ggml
 }
 #endif // GGML_IQK_FLASH_ATTENTION
 
+// [C25-CPU-FA-SPARSE-TOPK] Constant O(n_top_k) CPU FlashAttention path consuming dst->src[5] (top_k_3d)
+// attached by qwen4exp QSA sparse attention. Walks only the n_top_k (e.g. 2051) selected KV cells instead of
+// scanning all nek1 (32k-256k) masked-out cells, using register-blocked AVX-512 fa_vacc_f16_block for F16 V
+// and software prefetching on scattered K/V rows. Default OFF (opt-in via GGML_CPU_FA_SPARSE_TOPK=1).
+static std::atomic<int> g_fa_sparse_topk{-1};
+
+extern "C" void ggml_cpu_set_fa_sparse_topk(int on) {
+    g_fa_sparse_topk.store(on ? 1 : 0, std::memory_order_relaxed);
+}
+
+static bool ggml_cpu_fa_sparse_topk_enabled(void) {
+    int v = g_fa_sparse_topk.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_FA_SPARSE_TOPK");
+        v = (e != nullptr && atoi(e) != 0) ? 1 : 0;
+        g_fa_sparse_topk.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+static bool ggml_cpu_try_flash_attn_ext_sparse_topk(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    if (params->use_ref || !ggml_cpu_fa_sparse_topk_enabled()) {
+        return false;
+    }
+    const ggml_tensor * q         = dst->src[0];
+    const ggml_tensor * k         = dst->src[1];
+    const ggml_tensor * v         = dst->src[2];
+    const ggml_tensor * mask      = dst->src[3];
+    const ggml_tensor * sinks     = dst->src[4];
+    const ggml_tensor * tk        = dst->src[5];
+    const ggml_tensor * base_mask = dst->src[6];
+
+    if (tk == nullptr || base_mask == nullptr || mask == nullptr) {
+        return false;
+    }
+    if (q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) ||
+        mask->type != GGML_TYPE_F16 || tk->type != GGML_TYPE_I32 || tk->nb[0] != sizeof(int32_t)) {
+        return false;
+    }
+
+    float scale = 1.0f, max_bias = 0.0f, logit_softcap = 0.0f;
+    memcpy(&scale,         (const float *) dst->op_params + 0, sizeof(float));
+    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+    if (max_bias != 0.0f || logit_softcap != 0.0f) {
+        return false;
+    }
+
+    GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
+    GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
+    GGML_TENSOR_LOCALS(int64_t, nek, k,   ne)
+    GGML_TENSOR_LOCALS(size_t,  nbk, k,   nb)
+    GGML_TENSOR_LOCALS(int64_t, nev, v,   ne)
+    GGML_TENSOR_LOCALS(size_t,  nbv, v,   nb)
+    GGML_TENSOR_LOCALS(int64_t, ne,  dst, ne)
+    GGML_TENSOR_LOCALS(size_t,  nb,  dst, nb)
+
+    const int64_t n_top_k = tk->ne[0];
+    if (n_top_k <= 0 || n_top_k >= nek1 || tk->ne[1] != neq1 || tk->ne[2] != neq3) {
+        return false;
+    }
+
+    const int64_t DK = nek0;
+    const int64_t DV = nev0;
+    const int64_t rk2 = neq2 / nek2;
+    const int64_t rk3 = neq3 / nek3;
+    const int64_t rv2 = neq2 / nev2;
+    const int64_t rv3 = neq3 / nev3;
+
+    ggml_type         const k_vec_dot_type = ggml_get_type_traits_cpu(k->type)->vec_dot_type;
+    ggml_from_float_t const q_to_vec_dot   = ggml_get_type_traits_cpu(k_vec_dot_type)->from_float;
+    ggml_vec_dot_t    const kq_vec_dot     = ggml_get_type_traits_cpu(k->type)->vec_dot;
+    ggml_to_float_t   const v_to_float     = ggml_get_type_traits(v->type)->to_float;
+    if (!q_to_vec_dot || !kq_vec_dot || (v->type != GGML_TYPE_F32 && !v_to_float)) {
+        return false;
+    }
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const int64_t nr = neq1 * neq2 * neq3;
+    const int64_t wdata_per_thread = DK + 2*DV + CACHE_LINE_SIZE_F32;
+
+    int64_t n_splits = 1;
+    if (nr < nth && n_top_k >= 256) {
+        const int64_t cand = std::min<int64_t>(nth / nr, 8);
+        const int64_t partial_size = 2 + DV;
+        const size_t  need_bytes = (size_t) (nth * wdata_per_thread + nr * cand * partial_size) * sizeof(float);
+        if (cand >= 2 && need_bytes <= params->wsize) {
+            n_splits = cand;
+        }
+    }
+
+    if (ith == 0) {
+        static std::atomic<int> n_log{0};
+        if (n_log.fetch_add(1, std::memory_order_relaxed) == 0) {
+            fprintf(stderr, "[GGML_CPU_FA_SPARSE_TOPK] engaged (n_top_k=%lld / n_kv=%lld, nr=%lld, splits=%lld, k_type=%d, v_type=%d)\n",
+                (long long) n_top_k, (long long) nek1, (long long) nr, (long long) n_splits, (int) k->type, (int) v->type);
+        }
+    }
+
+#if defined(__AVX512F__)
+    const fa_vacc_f16_block_t vacc_reg = (v->type == GGML_TYPE_F16) ? fa_vacc_f16_select(DV) : nullptr;
+#else
+    const void * vacc_reg = nullptr;
+#endif
+
+    float * VKQ32 = (float *) params->wdata + ith * wdata_per_thread;
+    float * V32   = VKQ32 + DV;
+    void  * Q_q   = (void *) (VKQ32 + 2*DV);
+
+    auto run_range = [&](int64_t ir, int64_t t0, int64_t t1, float & out_M, float & out_S) {
+        const int64_t iq3 = ir / (neq2 * neq1);
+        const int64_t rem = ir - iq3 * neq2 * neq1;
+        const int64_t iq1 = rem / neq2;
+        const int64_t iq2 = rem - iq1 * neq2;
+
+        const int64_t ik3 = iq3 / rk3;
+        const int64_t ik2 = iq2 / rk2;
+        const int64_t iv3 = iq3 / rv3;
+        const int64_t iv2 = iq2 / rv2;
+
+        const float * pq = (const float *) ((const char *) q->data + iq1*nbq1 + iq2*nbq2 + iq3*nbq3);
+        q_to_vec_dot(pq, Q_q, DK);
+
+        const int32_t * tk_row = (const int32_t *) ((const char *) tk->data + iq1*tk->nb[1] + iq3*tk->nb[2]);
+        const ggml_fp16_t * mp = (const ggml_fp16_t *) ((const char *) mask->data +
+            iq1*mask->nb[1] + (iq2 % mask->ne[2])*mask->nb[2] + (iq3 % mask->ne[3])*mask->nb[3]);
+
+        const char * k_base = (const char *) k->data + ik2*nbk2 + ik3*nbk3;
+        const char * v_base = (const char *) v->data + iv2*nbv2 + iv3*nbv3;
+
+        memset(VKQ32, 0, DV * sizeof(float));
+        float M = -INFINITY;
+        float S = 0.0f;
+
+        constexpr int BLK = GGML_FA_REG_BLK;
+        float        scores[BLK];
+        float        weights[BLK];
+        const char * vrows[BLK];
+
+        for (int64_t tb = t0; tb < t1; tb += BLK) {
+            const int64_t tend = std::min<int64_t>(tb + BLK, t1);
+            int nv = 0;
+            float bmax = -INFINITY;
+            for (int64_t t = tb; t < tend; ++t) {
+                if (t + 4 < tend) {
+                    const int32_t pic = tk_row[t + 4];
+                    if ((uint32_t) pic < (uint32_t) nek1) {
+                        __builtin_prefetch(k_base + (int64_t) pic * nbk1, 0, 1);
+                        __builtin_prefetch(v_base + (int64_t) pic * nbv1, 0, 1);
+                    }
+                }
+                const int32_t ic = tk_row[t];
+                if ((uint32_t) ic >= (uint32_t) nek1) {
+                    continue;
+                }
+                uint16_t mh;
+                memcpy(&mh, mp + ic, sizeof(mh));
+                if (mh == 0xFC00u) {
+                    continue;
+                }
+                const float mv = (mh == 0x0000u) ? 0.0f : GGML_CPU_FP16_TO_FP32(mp[ic]);
+                if (mv == -INFINITY) {
+                    continue;
+                }
+                float s = 0.0f;
+                kq_vec_dot(DK, &s, 0, k_base + (int64_t) ic * nbk1, 0, Q_q, 0, 1);
+                s = s * scale + mv;
+                scores[nv] = s;
+                vrows[nv]  = v_base + (int64_t) ic * nbv1;
+                if (s > bmax) {
+                    bmax = s;
+                }
+                ++nv;
+            }
+            if (nv == 0) {
+                continue;
+            }
+            const float Mnew = fmaxf(M, bmax);
+            const float ms   = (M == -INFINITY) ? 0.0f : expf(M - Mnew);
+            M = Mnew;
+            float bsum = 0.0f;
+            for (int m = 0; m < nv; ++m) {
+                const float w = expf(scores[m] - Mnew);
+                weights[m] = w;
+                bsum += w;
+            }
+            S = S * ms + bsum;
+#if defined(__AVX512F__)
+            if (vacc_reg != nullptr) {
+                vacc_reg(VKQ32, ms, vrows, weights, nv);
+                continue;
+            }
+#endif
+            if (ms != 1.0f) {
+                ggml_vec_scale_f32(DV, VKQ32, ms);
+            }
+            for (int m = 0; m < nv; ++m) {
+                if (v->type == GGML_TYPE_F32) {
+                    ggml_vec_mad_f32(DV, VKQ32, (const float *) vrows[m], weights[m]);
+                } else {
+                    v_to_float(vrows[m], V32, DV);
+                    ggml_vec_mad_f32(DV, VKQ32, V32, weights[m]);
+                }
+            }
+        }
+        out_M = M;
+        out_S = S;
+    };
+
+    if (n_splits == 1) {
+        for (int64_t ir = ith; ir < nr; ir += nth) {
+            float M = -INFINITY, S = 0.0f;
+            run_range(ir, 0, n_top_k, M, S);
+
+            const int64_t iq3 = ir / (neq2 * neq1);
+            const int64_t rem = ir - iq3 * neq2 * neq1;
+            const int64_t iq1 = rem / neq2;
+            const int64_t iq2 = rem - iq1 * neq2;
+
+            if (sinks) {
+                const float s = ((const float *) sinks->data)[iq2];
+                float ms = 1.0f, vs = 1.0f;
+                if (s > M) {
+                    ms = (M == -INFINITY) ? 0.0f : expf(M - s);
+                    ggml_vec_scale_f32(DV, VKQ32, ms);
+                } else {
+                    vs = expf(s - M);
+                }
+                S = S * ms + vs;
+            }
+            const float S_inv = S == 0.0f ? 0.0f : 1.0f / S;
+            ggml_vec_scale_f32(DV, VKQ32, S_inv);
+            memcpy((char *) dst->data + (iq3*ne2*ne1 + iq2 + iq1*ne1)*nb1, VKQ32, nb1);
+        }
+    } else {
+        const int64_t partial_size = 2 + DV;
+        float * partials_base = (float *) params->wdata + nth * wdata_per_thread;
+        if (ith < nr * n_splits) {
+            const int64_t ir = ith / n_splits;
+            const int64_t sp = ith % n_splits;
+            const int64_t t0 = (n_top_k * sp) / n_splits;
+            const int64_t t1 = (n_top_k * (sp + 1)) / n_splits;
+            float M = -INFINITY, S = 0.0f;
+            run_range(ir, t0, t1, M, S);
+            float * p = partials_base + (ir * n_splits + sp) * partial_size;
+            p[0] = M;
+            p[1] = S;
+            memcpy(p + 2, VKQ32, DV * sizeof(float));
+        }
+        ggml_barrier(params->threadpool);
+        for (int64_t ir = ith; ir < nr; ir += nth) {
+            float M_final = -INFINITY;
+            for (int64_t sp = 0; sp < n_splits; ++sp) {
+                const float * p = partials_base + (ir * n_splits + sp) * partial_size;
+                if (p[1] > 0.0f && p[0] > M_final) {
+                    M_final = p[0];
+                }
+            }
+            memset(VKQ32, 0, DV * sizeof(float));
+            float S_final = 0.0f;
+            for (int64_t sp = 0; sp < n_splits; ++sp) {
+                const float * p = partials_base + (ir * n_splits + sp) * partial_size;
+                if (p[1] > 0.0f) {
+                    const float sc = expf(p[0] - M_final);
+                    S_final += p[1] * sc;
+                    ggml_vec_mad_f32(DV, VKQ32, p + 2, sc);
+                }
+            }
+            const int64_t iq3 = ir / (neq2 * neq1);
+            const int64_t rem = ir - iq3 * neq2 * neq1;
+            const int64_t iq1 = rem / neq2;
+            const int64_t iq2 = rem - iq1 * neq2;
+            if (sinks) {
+                const float s = ((const float *) sinks->data)[iq2];
+                float ms = 1.0f, vs = 1.0f;
+                if (s > M_final) {
+                    ms = (M_final == -INFINITY) ? 0.0f : expf(M_final - s);
+                    ggml_vec_scale_f32(DV, VKQ32, ms);
+                } else {
+                    vs = expf(s - M_final);
+                }
+                S_final = S_final * ms + vs;
+            }
+            const float S_inv = S_final == 0.0f ? 0.0f : 1.0f / S_final;
+            ggml_vec_scale_f32(DV, VKQ32, S_inv);
+            memcpy((char *) dst->data + (iq3*ne2*ne1 + iq2 + iq1*ne1)*nb1, VKQ32, nb1);
+        }
+    }
+    return true;
+}
+
 static void ggml_compute_forward_flash_attn_ext_f16(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -10885,6 +11179,10 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 
     const int ith = params->ith;
     const int nth = params->nth;
+
+    if (ggml_cpu_try_flash_attn_ext_sparse_topk(params, dst)) {
+        return;
+    }
 
 #ifdef GGML_IQK_FLASH_ATTENTION
     // AKX-ALL-LB4: iqk CPU flash attention (never under use_ref; falls back for anything it does not cover)
