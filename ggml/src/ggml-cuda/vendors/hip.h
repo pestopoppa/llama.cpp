@@ -308,3 +308,42 @@ static __device__ __forceinline__ unsigned int __vcmpne4(unsigned int a, unsigne
     }
     return c;
 }
+
+// DPP control codes (PR #32215 — GCN/CDNA wave64 reductions without LDS ds_bpermute).
+#define GGML_HIP_DPP_QUAD_PERM_1032  0x0b1 // quad_perm:[1,0,3,2]
+#define GGML_HIP_DPP_QUAD_PERM_2301  0x04e // quad_perm:[2,3,0,1]
+#define GGML_HIP_DPP_ROW_HALF_MIRROR 0x141 // row_half_mirror
+#define GGML_HIP_DPP_ROW_ROR_8       0x128 // row_ror:8
+#define GGML_HIP_DPP_ROW_BCAST_15    0x142 // row_bcast:15, GCN/CDNA only
+#define GGML_HIP_DPP_ROW_BCAST_31    0x143 // row_bcast:31, GCN/CDNA only
+#define GGML_HIP_DPP_WAVE_ROR_1      0x13c // wave_ror:1
+
+// DS swizzle mask codes.
+#define GGML_HIP_SWIZZLE_SWAP16      0x401F // XOR16 within each 32-lane group
+
+template <int dpp_ctrl, typename T>
+static __device__ __forceinline__ T ggml_hip_dpp_update(T x) {
+    static_assert(sizeof(T) == 4, "DPP updates require 32-bit values");
+    union { T t; int i; } value;
+    value.t = x;
+    value.i = __builtin_amdgcn_update_dpp(value.i, value.i, dpp_ctrl, 0xf, 0xf, true);
+    return value.t;
+}
+
+template <int swizzle_mask, typename T>
+static __device__ __forceinline__ T ggml_hip_swizzle(T x) {
+    static_assert(sizeof(T) == 4, "DS swizzle requires 32-bit values");
+    union { T t; int i; } value;
+    value.t = x;
+    value.i = __builtin_amdgcn_ds_swizzle(value.i, swizzle_mask);
+    return value.t;
+}
+
+template <int lane, typename T>
+static __device__ __forceinline__ T ggml_hip_readlane(T x) {
+    static_assert(sizeof(T) == 4, "readlane requires 32-bit values");
+    union { T t; int i; } value;
+    value.t = x;
+    value.i = __builtin_amdgcn_readlane(value.i, lane);
+    return value.t;
+}

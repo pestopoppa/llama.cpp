@@ -746,7 +746,7 @@ gated_delta_net_cuda(const float * q,
                 attn_partial += s_shard[r] * q_reg[r];
             }
 
-            float attn_col = warp_reduce_sum<warp_size>(attn_partial);
+            float attn_col = warp_reduce_sum<warp_size, true>(attn_partial);
 
             if (lane == 0) {
                 attn_data[col] = gdn_store<state_t>(attn_col * scale);
@@ -775,7 +775,7 @@ gated_delta_net_cuda(const float * q,
                 attn_partial += s_shard[r] * q_reg[r];
             }
 
-            float attn_col = warp_reduce_sum<warp_size>(attn_partial);
+            float attn_col = warp_reduce_sum<warp_size, true>(attn_partial);
 
             if (lane == 0) {
                 attn_data[col] = gdn_store<state_t>(attn_col * scale);
@@ -1395,7 +1395,7 @@ gdn_fused_cuda(const float * __restrict__ q, const float * __restrict__ k, const
                 for (int i = wl; i < S_v; i += WARP) {
                     a += k_s[t][i] * q_s[t][i];
                 }
-                a = warp_reduce_sum<WARP>(a);
+                a = warp_reduce_sum<WARP, true>(a);
                 if (wl == 0) {
                     kq_s[t] = a;
                 }

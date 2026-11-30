@@ -1125,7 +1125,7 @@ static __global__ void mul_mat_vec_q8_0_prefetch(
     for (int l = 0; l < nwarps-1; ++l) {
         acc += tmp_shared[l][threadIdx.x];
     }
-    acc = warp_reduce_sum<warp_size>(acc);
+    acc = warp_reduce_sum<warp_size, true>(acc);
 
     if (threadIdx.x == 0) {
         dst_ptr[sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0] = acc;
@@ -1712,7 +1712,7 @@ static __global__ void mul_mat_vec_q_moe(
     // Warp-level reduction only - no shared memory needed
 #pragma unroll
     for (int i = 0; i < c_rows_per_block; ++i) {
-        tmp[i] = warp_reduce_sum<warp_size>(tmp[i]);
+        tmp[i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp[i]) : warp_reduce_sum<warp_size>(tmp[i]);
     }
 
     // Write results

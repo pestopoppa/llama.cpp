@@ -923,7 +923,7 @@ q8mf5_mul_mat(const char * __restrict__ W, const int nb01, const int N, const bl
     for (int r = 0; r < RPW; ++r) {
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
-            const float v = warp_reduce_sum<64>(acc[r][c]);
+            const float v = (r == 0 && c == 0) ? warp_reduce_sum<64, true>(acc[r][c]) : warp_reduce_sum<64>(acc[r][c]);
             if (lane == ((r * NC + c) & 63) && c < M && row0 + r < N) {
                 dst[(int64_t) c * dst_s1 + row0 + r] = v;
             }
