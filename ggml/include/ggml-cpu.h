@@ -178,6 +178,7 @@ extern "C" {
     //       (compiled GGML_IQK_Q8_0_PREFILL_MIN_ROWS; 0 = built with GGML_IQK_Q8_0_PREFILL=OFF)
     typedef uint64_t (*ggml_backend_cpu_iqk_q8_0_n_calls_t)(void);
     typedef int64_t  (*ggml_backend_cpu_iqk_q8_0_prefill_min_rows_t)(void);
+    typedef int64_t  (*ggml_backend_cpu_iqk_q8_0_zmm_min_rows_t)(void);
 
     // AK-Q38FN-CPU-GDNPROJ-FUSE (GGML_Q38FN_GDNPROJ_FUSE=1, default off) test witness:
     //   "ggml_backend_cpu_mm_sibling_fuse_n_calls" -> ggml_backend_cpu_mm_sibling_fuse_n_calls_t

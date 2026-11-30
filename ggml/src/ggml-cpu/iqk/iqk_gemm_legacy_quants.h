@@ -13,4 +13,6 @@ void iqk_gemm_legacy_fa(int D, int nq, int type_k, const char * k, size_t stride
 
 bool iqk_convert_legacy_quants_q8_r8(int type, int n, const void * vx, size_t bx, void * vy, int nrc_x);
 
+void iqk_convert_q80_q80_r16u(int n, const void * vx, size_t bx, void * vy, int nrc_x);
+
 #endif

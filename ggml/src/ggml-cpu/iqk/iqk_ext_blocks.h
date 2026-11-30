@@ -187,6 +187,15 @@ typedef struct {
 static_assert(sizeof(block_q8_0_r8) == 8*sizeof(block_q8_0), "wrong q8_0_r8 block size/padding");
 #endif
 
+#ifndef IQK_HAVE_BLOCK_Q8_0_R16U
+#define IQK_HAVE_BLOCK_Q8_0_R16U
+typedef struct {
+    ggml_half d[16];          // 32 B: 16 row FP16 scales -> 1x _mm512_cvtph_ps(_mm256_loadu_si256(d))
+    uint8_t   qs[16*QK8_0];   // 512 B: [8 groups of 4 k][16 rows][4 bytes], ALREADY XOR 0x80
+} block_q8_0_r16u;
+static_assert(sizeof(block_q8_0_r16u) == 16*sizeof(block_q8_0), "wrong q8_0_r16u block size/padding");
+#endif
+
 #ifndef IQK_HAVE_BLOCK_Q8_0_X4
 #define IQK_HAVE_BLOCK_Q8_0_X4
 typedef struct {

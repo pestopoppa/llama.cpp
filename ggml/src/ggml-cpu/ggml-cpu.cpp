@@ -809,6 +809,10 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
         ggml_backend_cpu_iqk_q8_0_prefill_min_rows_t fct = ggml_cpu_iqk_q8_0_prefill_min_rows;
         return (void *)fct;
     }
+    if (strcmp(name, "ggml_backend_cpu_iqk_q8_0_zmm_min_rows") == 0) {
+        ggml_backend_cpu_iqk_q8_0_zmm_min_rows_t fct = ggml_cpu_iqk_q8_0_zmm_min_rows;
+        return (void *)fct;
+    }
 #endif
 #ifdef GGML_IQK_FLASH_ATTENTION
     // AKX-ALL-LB4.5: iqk flash-attention runtime switch (NULL = the build has no iqk FA kernel)

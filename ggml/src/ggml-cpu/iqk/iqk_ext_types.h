@@ -139,6 +139,9 @@
 #ifndef GGML_TYPE_Q8_0_R8
 #define GGML_TYPE_Q8_0_R8 ((ggml_type)208)
 #endif
+#ifndef GGML_TYPE_Q8_0_R16U
+#define GGML_TYPE_Q8_0_R16U ((ggml_type)209)
+#endif
 #ifndef GGML_TYPE_Q8_K32
 #define GGML_TYPE_Q8_K32 ((ggml_type)148)
 #endif

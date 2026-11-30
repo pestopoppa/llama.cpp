@@ -15,6 +15,10 @@
 #if defined(IQK_IMPLEMENT) && defined(GGML_USE_IQK_MULMAT)
 
 #include "iqk_mul_mat.h"
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstdlib>
@@ -84,6 +88,49 @@ inline bool iqk_q8_0_eligible(int64_t logical_rows) {
     return iqk_q8_0_enabled() && logical_rows >= iqk_q8_0_min_rows();
 }
 
+// P5b (#30036): Zen 5 AVX-512 VNNI Q8_0 ZMM kernels (6x32 Q8_0_R16U + fused 16xR + K-paired ny1).
+// Default 1 (on) on AVX-512 VNNI: verified 48T/96T KEEP (A3B 96T pp +24.0%, decode +5.6%; 48T pp +11.6%,
+// decode +1.76%; Q38FN 96T pp +18.9%; 4000x lower FP32 cancellation error vs legacy +127 r8). Set =0 to disable.
+inline int64_t iqk_q8_0_zmm_min_rows() {
+    static const int64_t v = []() -> int64_t {
+        const char * s = getenv("GGML_IQK_Q8_0_ZMM_MIN_ROWS");
+        if (s == nullptr || *s == '\0') {
+            return 2;
+        }
+        errno = 0;
+        char * end = nullptr;
+        const long long parsed = strtoll(s, &end, 10);
+        return errno == 0 && end != s && *end == '\0' && parsed >= 2 ? (int64_t) parsed : 2;
+    }();
+    return v;
+}
+
+extern "C" IQK_API bool iqk_q8_0_zmm_enabled(void) {
+#ifdef HAVE_FANCY_SIMD
+    static const bool enabled = []() {
+        const char * s = getenv("GGML_IQK_Q8_0_ZMM");
+        return s == nullptr || s[0] == '\0' || strcmp(s, "0") != 0;
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+extern "C" IQK_API int iqk_q8_0_zmm_repack_min_ny(void) {
+    static const int v = []() -> int {
+        const char * s = getenv("GGML_IQK_Q8_0_ZMM_REPACK_MIN");
+        if (s == nullptr || *s == '\0') {
+            return 9;
+        }
+        errno = 0;
+        char * end = nullptr;
+        const long long parsed = strtoll(s, &end, 10);
+        return errno == 0 && end != s && *end == '\0' && parsed >= 2 ? (int) parsed : 9;
+    }();
+    return v;
+}
+
 // Option R (cpu-int8-prefill-port-20261105): Q8_0 prefill on the iqk route by default.
 // A compiled threshold, not a runtime knob (ONE-champion rule): a Q8_0 MUL_MAT / MUL_MAT_ID whose
 // LOGICAL row count (ne11 dense, ids->ne[1] MoE: tokens, never the broadcast/top-k expansion) is at
@@ -115,7 +162,8 @@ inline bool iqk_q8_0_prefill(int64_t logical_rows) {
     return k_q8_0_prefill_min_rows > 0 && logical_rows >= k_q8_0_prefill_min_rows;
 }
 inline bool iqk_q8_0_route(int64_t logical_rows) {
-    return iqk_q8_0_prefill(logical_rows) || iqk_q8_0_eligible(logical_rows);
+    return iqk_q8_0_prefill(logical_rows) || iqk_q8_0_eligible(logical_rows) ||
+        (iqk_q8_0_zmm_enabled() && logical_rows >= iqk_q8_0_zmm_min_rows());
 }
 static_assert(!(k_q8_0_prefill_min_rows > 0) || k_q8_0_prefill_min_rows > 1,
               "a Q8_0 prefill threshold of 1 would move decode onto the iqk route");
@@ -140,6 +188,12 @@ inline void iqk_q8_0_count(int ith, int weight_type, int64_t logical_rows) {
 #else
     (void) logical_rows;
 #endif
+    static std::atomic<bool> zmm_logged{false};
+    if (iqk_q8_0_zmm_enabled() && logical_rows >= iqk_q8_0_zmm_min_rows() &&
+        !zmm_logged.exchange(true, std::memory_order_relaxed)) {
+        fprintf(stderr, "[iqk] ACTIVE: Q8_0 Zen5 ZMM VNNI route (GGML_IQK_Q8_0_ZMM=1, min_rows=%lld, repack_min=%d, first rows=%lld)\n",
+                (long long) iqk_q8_0_zmm_min_rows(), iqk_q8_0_zmm_repack_min_ny(), (long long) logical_rows);
+    }
 }
 
 // INF-70 SYNC-15: GGML_QSPLIT / GGML_QSPLIT_MIN — the activation-quantization split.
@@ -329,23 +383,49 @@ void quantize_row_q8_2_x4_h(const float * x, void * vy, int64_t k) {
     block_q8_2_x4 * y4 = (block_q8_2_x4 *) vy;
     block_q8_2    * y  = (block_q8_2 *) vy;
     block_q8_0 tmp[4];
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+    const __m256i ones = _mm256_set1_epi8(1);
+    const __m256i zero = _mm256_setzero_si256();
+    auto hsum8 = [](__m256i v) -> int {
+        __m128i lo = _mm256_castsi256_si128(v);
+        __m128i hi = _mm256_extracti128_si256(v, 1);
+        __m128i s  = _mm_add_epi32(lo, hi);
+        s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4e));
+        s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xb1));
+        return _mm_cvtsi128_si32(s);
+    };
+#endif
     for (int64_t i4 = 0; i4 < nb4; ++i4) {
         quantize_row_q8_0(x + 4*QK8_0*i4, tmp, 4*QK8_0);
         for (int j = 0; j < 4; ++j) {
+            y4[i4].d[j] = tmp[j].d;
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+            __m256i q = _mm256_loadu_si256((const __m256i *) tmp[j].qs);
+            int isum  = hsum8(_mm256_dpbusd_epi32(zero, ones, q));
+            y4[i4].d[j+4] = (uint16_t) (int16_t) isum;
+            _mm256_storeu_si256((__m256i *) (y4[i4].qs + QK8_0*j), q);
+#else
             int isum = 0;
             for (int l = 0; l < QK8_0; ++l) isum += tmp[j].qs[l];
-            y4[i4].d[j]   = tmp[j].d;
             y4[i4].d[j+4] = (uint16_t) (int16_t) isum;
             memcpy(y4[i4].qs + QK8_0*j, tmp[j].qs, QK8_0);
+#endif
         }
     }
     for (int64_t i = 4*nb4; i < nb; ++i) {
         quantize_row_q8_0(x + QK8_0*i, tmp, QK8_0);
+        y[i].d = tmp[0].d;
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+        __m256i q = _mm256_loadu_si256((const __m256i *) tmp[0].qs);
+        int isum  = hsum8(_mm256_dpbusd_epi32(zero, ones, q));
+        y[i].s    = (int16_t) isum;
+        _mm256_storeu_si256((__m256i *) y[i].qs, q);
+#else
         int isum = 0;
         for (int l = 0; l < QK8_0; ++l) isum += tmp[0].qs[l];
-        y[i].d = tmp[0].d;
         y[i].s = (int16_t) isum;
         memcpy(y[i].qs, tmp[0].qs, QK8_0);
+#endif
     }
 }
 
@@ -389,8 +469,13 @@ extern "C" bool ggml_iqk_try_mul_mat(const struct ggml_compute_params * params, 
     // ne11 is the row count of each logical matrix (the token axis for model
     // projections). ne12/ne13 are broadcast/head batches and must not turn a
     // one-token MLA projection into an apparent large prefill batch.
-    // Option R: compiled prefill threshold OR the legacy env route (both on ne11).
+    // Option R + P5b: compiled prefill threshold OR legacy env OR Zen5 ZMM route (all on ne11).
     if (src0->type == GGML_TYPE_Q8_0 && !iqk_q8_0_route(ne11)) return false;
+    if (src0->type == GGML_TYPE_Q8_0 && !params->disable_rowexact &&
+        ne11 > 1 && ne11 <= ggml_cpu_rowexact_n() &&
+        !(k_q8_0_prefill_min_rows > 0 && ne11 >= k_q8_0_prefill_min_rows)) {
+        return false;
+    }
     const int activation_type = iqk_activation_type((int) src0->type);
     if (activation_type == GGML_TYPE_Q8_K ? ne00 % QK_K != 0 : ne00 % 32 != 0) return false;
 
@@ -561,9 +646,13 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
     // Carve wdata in the native layout: a Q8_K-sized activation region followed
     // by matrix_row_counts[n_as] and matrix_rows[n_as*n_ids*ids->ne[1]].
     const size_t act_row = iqk_activation_row_size(activation_type, ne10);
+    const size_t nbw1 = act_row, nbw2 = nbw1 * ne11;
+    const size_t qact_bytes = std::max<size_t>(
+        ggml_row_size(GGML_TYPE_Q8_K, ggml_nelements(src1)),
+        (size_t) ne12 * nbw2);
     char * base = (char *) params->wdata;
     char * qact = base;
-    char * wc   = base + GGML_PAD(ggml_row_size(GGML_TYPE_Q8_K, ggml_nelements(src1)), sizeof(int64_t));
+    char * wc   = base + GGML_PAD(qact_bytes, sizeof(int64_t));
     int64_t * matrix_row_counts = (int64_t *) wc;
     wc += GGML_PAD(n_as * sizeof(int64_t), sizeof(int64_t));
     iqk_mmid * matrix_rows = (iqk_mmid *) wc;
@@ -571,7 +660,6 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
     if (params->wsize < (size_t)(wc - base)) return false; // safety (should always fit: Q8_2_X4 <= Q8_K)
 
     // 1) quantize src1, row layout [i12*ne11 + i11]
-    const size_t nbw1 = act_row, nbw2 = nbw1 * ne11;
 
     // INF-70 D1: single-token fast path — no internal barrier. Every thread quantizes the
     // whole activation block into its own private slice, builds the trivial row->expert map
@@ -755,7 +843,9 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
     ggml_barrier(params->threadpool);
 
     bool slab_ok = iqk_mmid_slab_enabled() && ids->ne[1] >= 2 && ids->ne[1] <= 8;
-    const int64_t slab_gran = slab_ok ? iqk_mul_mat_moe_row_granularity(tA) : 1;
+    const int64_t base_gran = slab_ok ? iqk_mul_mat_moe_row_granularity(tA) : 1;
+    const int64_t slab_gran = (slab_ok && tA == GGML_TYPE_Q8_0 && iqk_q8_0_zmm_enabled() && ne01 % 16 == 0)
+        ? 16 : base_gran;
     slab_ok = slab_ok && slab_gran > 0 && ne01 > 0 && ne01 % slab_gran == 0;
     int64_t n_active = 0;
     int64_t max_cne1 = 0;
@@ -986,6 +1076,10 @@ extern "C" int64_t ggml_cpu_iqk_q8_0_prefill_min_rows(void) {
     return k_q8_0_prefill_min_rows;
 }
 
+extern "C" int64_t ggml_cpu_iqk_q8_0_zmm_min_rows(void) {
+    return iqk_q8_0_zmm_enabled() ? iqk_q8_0_zmm_min_rows() : 0;
+}
+
 // Planner side of option R (see ggml_graph_plan): the smallest logical row count at which
 // iqk_q8_0_route() can be true while the family gate is on, INT64_MAX if never. Same predicates
 // as the hooks, so the plan grows exactly where the route can engage: with GGML_IQK unset, or at
@@ -998,10 +1092,21 @@ extern "C" int64_t ggml_iqk_q8_0_route_min_rows(void) {
     if (iqk_q8_0_enabled() && iqk_q8_0_min_rows() < m) {
         m = iqk_q8_0_min_rows();
     }
+    if (iqk_q8_0_zmm_enabled() && iqk_q8_0_zmm_min_rows() < m) {
+        m = iqk_q8_0_zmm_min_rows();
+    }
     return m;
 }
 
 #else  // iqk not implemented / disabled — no-op hook
+
+extern "C" IQK_API bool iqk_q8_0_zmm_enabled(void) {
+    return false;
+}
+
+extern "C" IQK_API int iqk_q8_0_zmm_repack_min_ny(void) {
+    return 9;
+}
 
 extern "C" int64_t ggml_iqk_q8_0_route_min_rows(void) {
     return INT64_MAX;
@@ -1012,6 +1117,10 @@ extern "C" uint64_t ggml_cpu_iqk_q8_0_n_calls(void) {
 }
 
 extern "C" int64_t ggml_cpu_iqk_q8_0_prefill_min_rows(void) {
+    return 0;
+}
+
+extern "C" int64_t ggml_cpu_iqk_q8_0_zmm_min_rows(void) {
     return 0;
 }
 

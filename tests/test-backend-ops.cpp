@@ -7697,6 +7697,7 @@ struct iqk_q8_0_witness {
     int64_t  logical_rows      = 0;
     bool     armed             = false;
     int64_t  compiled_min_rows = 0;
+    int64_t  zmm_min_rows      = 0;
     uint64_t calls_before      = 0;
     ggml_backend_cpu_iqk_q8_0_n_calls_t n_calls = nullptr;
 
@@ -7710,10 +7711,13 @@ struct iqk_q8_0_witness {
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_iqk_q8_0_n_calls");
         auto min_rows = (ggml_backend_cpu_iqk_q8_0_prefill_min_rows_t)
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_iqk_q8_0_prefill_min_rows");
+        auto zmm_min = (ggml_backend_cpu_iqk_q8_0_zmm_min_rows_t)
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_iqk_q8_0_zmm_min_rows");
         if (n_calls == nullptr || min_rows == nullptr) {
             return;
         }
         compiled_min_rows = min_rows();
+        zmm_min_rows      = zmm_min ? zmm_min() : 0;
         calls_before      = n_calls();
         armed             = true;
     }
@@ -7726,9 +7730,10 @@ struct iqk_q8_0_witness {
         const uint64_t advanced = n_calls() - calls_before;
         const bool iqk_on  = iqk_q8_0_witness_env_flag("GGML_IQK");
         const bool legacy  = iqk_q8_0_witness_env_flag("GGML_IQK_Q8_0");
+        const bool zmm_hit = zmm_min_rows > 0 && logical_rows >= zmm_min_rows;
         const bool prefill = compiled_min_rows > 0 && logical_rows >= compiled_min_rows;
-        const bool must_run  = iqk_on && prefill;
-        const bool must_skip = !iqk_on || (!prefill && !legacy);
+        const bool must_run  = iqk_on && (prefill || zmm_hit);
+        const bool must_skip = !iqk_on || (!prefill && !legacy && !zmm_hit);
         std::string reason;
         if (must_run && advanced == 0) {
             reason = "IQK_Q8_0_WITNESS: iqk Q8_0 route did not run (silent fallback?)";
