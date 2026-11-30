@@ -25,16 +25,16 @@ struct sib { ggml_type type; int64_t rows; };
 
 static ggml_backend_cpu_mm_sibling_fuse_n_calls_t g_calls = nullptr;
 
-static std::vector<std::vector<float>> run(const std::vector<sib> & sibs, int64_t K, int nth, bool adjacent, uint64_t * fused) {
+static std::vector<std::vector<float>> run(const std::vector<sib> & sibs, int64_t K, int64_t ne11, int nth, bool adjacent, uint64_t * fused) {
     size_t mem = 64u * 1024 * 1024;
-    for (const auto & s : sibs) { mem += (size_t) s.rows * K * 4 + (size_t) s.rows * 16; }
+    for (const auto & s : sibs) { mem += (size_t) s.rows * K * 4 + (size_t) s.rows * ne11 * 16; }
     ggml_init_params ip = { mem, nullptr, false };
     ggml_context * ctx = ggml_init(ip);
     std::mt19937 rng(4321 + (unsigned) K);
     std::normal_distribution<float> nd(0.0f, 1.0f);
 
-    ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, 1);
-    for (int64_t i = 0; i < K; ++i) { ((float *) x->data)[i] = nd(rng); }
+    ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, ne11);
+    for (int64_t i = 0; i < K * ne11; ++i) { ((float *) x->data)[i] = nd(rng); }
     ggml_tensor * y = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 64);
     for (int64_t i = 0; i < 64; ++i) { ((float *) y->data)[i] = nd(rng); }
 
@@ -75,6 +75,7 @@ static std::vector<std::vector<float>> run(const std::vector<sib> & sibs, int64_
 
 int main() {
     setenv("GGML_Q38FN_GDNPROJ_FUSE", "1", 1);
+    setenv("GGML_ROWEXACT_N", "8", 1);
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
     g_calls = (ggml_backend_cpu_mm_sibling_fuse_n_calls_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_mm_sibling_fuse_n_calls");
     if (!g_calls) { fprintf(stderr, "FAIL: witness ggml_backend_cpu_mm_sibling_fuse_n_calls missing\n"); return 1; }
@@ -86,22 +87,24 @@ int main() {
         { "f32-pair",          512, { { GGML_TYPE_F32, 3 }, { GGML_TYPE_F32, 200 } } },
     };
     int fails = 0;
-    for (const auto & c : cases) {
-        for (int nth : { 1, 3, 7, 24 }) {
-            uint64_t fa = 0, fb = 0;
-            const auto a = run(c.sibs, c.K, nth, true,  &fa);
-            const auto b = run(c.sibs, c.K, nth, false, &fb);
-            size_t diff = 0, n = 0;
-            for (size_t i = 0; i < a.size(); ++i) {
-                n += a[i].size();
-                for (size_t j = 0; j < a[i].size(); ++j) {
-                    if (memcmp(&a[i][j], &b[i][j], sizeof(float)) != 0) { diff++; }
+    for (int64_t ne11 : { 1, 2, 3, 4, 5 }) {
+        for (const auto & c : cases) {
+            for (int nth : { 1, 3, 7, 24 }) {
+                uint64_t fa = 0, fb = 0;
+                const auto a = run(c.sibs, c.K, ne11, nth, true,  &fa);
+                const auto b = run(c.sibs, c.K, ne11, nth, false, &fb);
+                size_t diff = 0, n = 0;
+                for (size_t i = 0; i < a.size(); ++i) {
+                    n += a[i].size();
+                    for (size_t j = 0; j < a[i].size(); ++j) {
+                        if (memcmp(&a[i][j], &b[i][j], sizeof(float)) != 0) { diff++; }
+                    }
                 }
+                const bool ok = diff == 0 && fa == 1 && fb == 0;
+                printf("%-18s ne11=%-2lld nth=%-2d elems=%zu bitdiff=%zu fused(A)=%llu fused(B)=%llu %s\n",
+                       c.name, (long long) ne11, nth, n, diff, (unsigned long long) fa, (unsigned long long) fb, ok ? "OK" : "FAIL");
+                fails += ok ? 0 : 1;
             }
-            const bool ok = diff == 0 && fa == 1 && fb == 0;
-            printf("%-18s nth=%-2d elems=%zu bitdiff=%zu fused_groups(A)=%llu fused_groups(B)=%llu %s\n",
-                   c.name, nth, n, diff, (unsigned long long) fa, (unsigned long long) fb, ok ? "OK" : "FAIL");
-            fails += ok ? 0 : 1;
         }
     }
     printf("%s\n", fails == 0 ? "PASS" : "FAIL");

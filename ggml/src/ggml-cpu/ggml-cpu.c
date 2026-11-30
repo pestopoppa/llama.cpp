@@ -4965,7 +4965,7 @@ static bool ggml_cpu_mm_sibling_ok(const struct ggml_tensor * t, const struct gg
     if (w->ne[0] != x->ne[0] || w->ne[2] != 1 || w->ne[3] != 1 || w->nb[0] != ggml_type_size(w->type)) {
         return false;
     }
-    if (t->ne[0] != w->ne[1] || t->ne[1] != 1 || t->ne[2] != 1 || t->ne[3] != 1 || t->ne[0] <= 0) {
+    if (t->ne[0] != w->ne[1] || t->ne[1] != x->ne[1] || t->ne[2] != 1 || t->ne[3] != 1 || t->ne[0] <= 0) {
         return false;
     }
     if (w->type == GGML_TYPE_Q8_0) {
@@ -4974,7 +4974,7 @@ static bool ggml_cpu_mm_sibling_ok(const struct ggml_tensor * t, const struct gg
         }
 #if defined(GGML_USE_IQK_MULMAT)
         // the iqk Q8_0 route would compute this node with a different kernel: keep it stock
-        if (ggml_iqk_q8_0_route_min_rows() <= 1) {
+        if (ggml_iqk_q8_0_route_min_rows() <= x->ne[1]) {
             return false;
         }
 #endif
@@ -4997,7 +4997,7 @@ static int ggml_cpu_mm_sibling_group(
     const struct ggml_tensor * first = cgraph->nodes[node_n];
     const struct ggml_tensor * x     = first->src[1];
     if (x == NULL || x->type != GGML_TYPE_F32 || x->data == NULL || !ggml_is_contiguous(x) ||
-        x->ne[1] != 1 || x->ne[2] != 1 || x->ne[3] != 1) {
+        x->ne[1] < 1 || x->ne[1] > 8 || x->ne[2] != 1 || x->ne[3] != 1) {
         return 0;
     }
     if (!ggml_cpu_mm_sibling_ok(first, x)) {
@@ -5029,8 +5029,9 @@ static int ggml_cpu_mm_sibling_group(
             }
         }
     }
-    if (any_q8 && (params->wdata == NULL ||
-                   params->wsize < (size_t) params->nth * ggml_row_size(GGML_TYPE_Q8_0, x->ne[0]))) {
+    const size_t q8_need = (size_t) x->ne[1] * ggml_row_size(GGML_TYPE_Q8_0, x->ne[0]);
+    if (any_q8 && q8_need > 65536u &&
+        (params->wdata == NULL || params->wsize < (size_t) params->nth * q8_need)) {
         return 0;
     }
     return k;
@@ -5046,6 +5047,7 @@ static void ggml_compute_forward_mul_mat_siblings(
         int node_n, int k) {
     const struct ggml_tensor * x = cgraph->nodes[node_n]->src[1];
     const int64_t ne10 = x->ne[0];
+    const int64_t ne11 = x->ne[1];
     const int ith = params->ith;
     const int nth = params->nth;
 
@@ -5060,7 +5062,10 @@ static void ggml_compute_forward_mul_mat_siblings(
     const int64_t b0 = (total * ith) / nth;
     const int64_t b1 = (total * (ith + 1)) / nth;
 
-    // private Q8_0 activation (D1 batch-1 layout: one whole row per thread, no barrier)
+    // private Q8_0 activation (stack-resident <=64 KiB for zero wdata limit & private L1, else wdata)
+    const size_t q8_row_bytes = ggml_row_size(GGML_TYPE_Q8_0, ne10);
+    const size_t q8_need = (size_t) ne11 * q8_row_bytes;
+    _Alignas(64) char stack_xq[65536];
     const void * xq = NULL;
     int64_t off = 0;
     for (int s = 0; s < k; s++) {
@@ -5076,22 +5081,39 @@ static void ggml_compute_forward_mul_mat_siblings(
             continue;
         }
         const enum ggml_type vdt = type_traits_cpu[w->type].vec_dot_type;
-        const void * xr = x->data;
+        const char * xr = (const char *) x->data;
+        size_t x_row_bytes = (size_t) ne10 * sizeof(float);
         if (vdt != x->type) {
             GGML_ASSERT(vdt == GGML_TYPE_Q8_0);
             if (xq == NULL) {
-                char * wp = (char *) params->wdata + (size_t) ith * ggml_row_size(vdt, ne10);
-                type_traits_cpu[vdt].from_float((const float *) x->data, wp, ne10);
+                char * wp = (q8_need <= sizeof(stack_xq))
+                    ? stack_xq
+                    : ((char *) params->wdata + (size_t) ith * q8_need);
+                for (int64_t c = 0; c < ne11; c++) {
+                    type_traits_cpu[vdt].from_float((const float *) x->data + c * ne10, wp + c * q8_row_bytes, ne10);
+                }
                 xq = wp;
             }
-            xr = xq;
+            xr = (const char *) xq;
+            x_row_bytes = q8_row_bytes;
         }
         ggml_vec_dot_t const vec_dot = type_traits_cpu[w->type].vec_dot;
         const char * wrow = (const char *) w->data;
         const size_t nb01 = w->nb[1];
         float * dst = (float *) t->data;
-        for (int64_t r = r0; r < r1; r++) {
-            vec_dot((int) ne10, &dst[r], 0, wrow + r * nb01, 0, xr, 0, 1);
+        const size_t dst_col_stride = t->nb[1] / sizeof(float);
+        if (ne11 == 1) {
+            for (int64_t r = r0; r < r1; r++) {
+                vec_dot((int) ne10, &dst[r], 0, wrow + r * nb01, 0, xr, 0, 1);
+            }
+        } else {
+            // Reuse each weight row in L1 across all ne11 MTP-verify columns (row-exact with ne11==1)
+            for (int64_t r = r0; r < r1; r++) {
+                const char * wr = wrow + r * nb01;
+                for (int64_t c = 0; c < ne11; c++) {
+                    vec_dot((int) ne10, &dst[r + c * dst_col_stride], 0, wr, 0, xr + c * x_row_bytes, 0, 1);
+                }
+            }
         }
     }
 
