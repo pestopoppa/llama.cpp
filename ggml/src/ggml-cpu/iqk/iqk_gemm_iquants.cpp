@@ -1069,75 +1069,7 @@ static void mul_mat_iq3s_q8_K_reuse(int n, const void * vx, size_t bx, const Dat
         const __m512i low = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)qs));
         return _mm512_i32gather_epi32(_mm512_mask_add_epi32(low, (__mmask16) high, low, offset), (const void *)iq3s_grid, 4);
     };
-    // 2-row unroll doubles vpgatherdd ILP and halves q8 activation loads while keeping
-    // exact per-row lane accumulation order (bit-identical to single-row decode).
-    DequantizerIQ3S deq1(vx, bx);
-    int ix = 0;
-    for (; ix + 1 < nrc_x; ix += 2) {
-        __m256 accd0[nrc_y], accd1[nrc_y];
-        for (int iy = 0; iy < nrc_y; ++iy) {
-            accd0[iy] = _mm256_setzero_ps();
-            accd1[iy] = _mm256_setzero_ps();
-        }
-        deq.new_row(ix);
-        deq1.new_row(ix + 1);
-        for (int i = 0; i < nb; ++i) {
-            __m256i all_scales0[1], all_scales1[1];
-            deq.new_block(i, all_scales0);
-            deq1.new_block(i, all_scales1);
-            __m512i sumi0[nrc_y], sumi1[nrc_y];
-            for (int iy = 0; iy < nrc_y; ++iy) {
-                sumi0[iy] = zero;
-                sumi1[iy] = zero;
-            }
-            for (int j = 0; j < QK_K/128; ++j) {
-                const uint8_t * qs0 = deq.x[i].qs + 32*j;
-                const uint8_t * qh0 = deq.x[i].qh +  4*j;
-                const uint8_t * sg0 = deq.x[i].signs + 16*j;
-                const uint8_t * qs1 = deq1.x[i].qs + 32*j;
-                const uint8_t * qh1 = deq1.x[i].qh +  4*j;
-                const uint8_t * sg1 = deq1.x[i].signs + 16*j;
-                uint64_t sb0[2], sb1[2];
-                std::memcpy(sb0, sg0, sizeof(sb0));
-                std::memcpy(sb1, sg1, sizeof(sb1));
-                const __m512i g01_0 = gather16(qs0 +  0, qh0 + 0);
-                const __m512i g01_1 = gather16(qs1 +  0, qh1 + 0);
-                const __m512i g23_0 = gather16(qs0 + 16, qh0 + 2);
-                const __m512i g23_1 = gather16(qs1 + 16, qh1 + 2);
-                __m256i sc8_0[2], sc8_1[2];
-                set_scales_8_iq(j, all_scales0[0], sc8_0);
-                set_scales_8_iq(j, all_scales1[0], sc8_1);
-                const __m512i scales16_0 = _mm512_inserti64x4(_mm512_castsi256_si512(sc8_0[0]), sc8_0[1], 1);
-                const __m512i scales16_1 = _mm512_inserti64x4(_mm512_castsi256_si512(sc8_1[0]), sc8_1[1], 1);
-                for (int iy = 0; iy < nrc_y; ++iy) {
-                    const __m512i q8_01 = q8.load_quants64(iy, i, 2*j+0);
-                    const __m512i q8_23 = q8.load_quants64(iy, i, 2*j+1);
-                    const __m512i d01_0 = _mm512_dpbusd_epi32(zero, g01_0, _mm512_mask_sub_epi8(q8_01, (__mmask64) sb0[0], zero, q8_01));
-                    const __m512i d23_0 = _mm512_dpbusd_epi32(zero, g23_0, _mm512_mask_sub_epi8(q8_23, (__mmask64) sb0[1], zero, q8_23));
-                    const __m512i d01_1 = _mm512_dpbusd_epi32(zero, g01_1, _mm512_mask_sub_epi8(q8_01, (__mmask64) sb1[0], zero, q8_01));
-                    const __m512i d23_1 = _mm512_dpbusd_epi32(zero, g23_1, _mm512_mask_sub_epi8(q8_23, (__mmask64) sb1[1], zero, q8_23));
-                    const __m512i pk0 = _mm512_packs_epi32(_mm512_shuffle_i64x2(d01_0, d23_0, 0x44),
-                                                           _mm512_shuffle_i64x2(d01_0, d23_0, 0xEE));
-                    const __m512i pk1 = _mm512_packs_epi32(_mm512_shuffle_i64x2(d01_1, d23_1, 0x44),
-                                                           _mm512_shuffle_i64x2(d01_1, d23_1, 0xEE));
-                    sumi0[iy] = _mm512_dpwssd_epi32(sumi0[iy], scales16_0, pk0);
-                    sumi1[iy] = _mm512_dpwssd_epi32(sumi1[iy], scales16_1, pk1);
-                }
-            }
-            for (int iy = 0; iy < nrc_y; ++iy) {
-                const float ys = q8.scale(iy, i);
-                const __m256i s0 = _mm256_add_epi32(_mm512_castsi512_si256(sumi0[iy]), _mm512_extracti64x4_epi64(sumi0[iy], 1));
-                const __m256i s1 = _mm256_add_epi32(_mm512_castsi512_si256(sumi1[iy]), _mm512_extracti64x4_epi64(sumi1[iy], 1));
-                accd0[iy] = _mm256_fmadd_ps(_mm256_set1_ps(deq.d * ys),  _mm256_cvtepi32_ps(s0), accd0[iy]);
-                accd1[iy] = _mm256_fmadd_ps(_mm256_set1_ps(deq1.d * ys), _mm256_cvtepi32_ps(s1), accd1[iy]);
-            }
-        }
-        for (int iy = 0; iy < nrc_y; ++iy) {
-            info.store(ix,     iy, hsum_float_8(accd0[iy]));
-            info.store(ix + 1, iy, hsum_float_8(accd1[iy]));
-        }
-    }
-    for (; ix < nrc_x; ++ix) {
+    for (int ix = 0; ix < nrc_x; ++ix) {
         __m256 accd[nrc_y];
         for (int iy = 0; iy < nrc_y; ++iy) accd[iy] = _mm256_setzero_ps();
         deq.new_row(ix);

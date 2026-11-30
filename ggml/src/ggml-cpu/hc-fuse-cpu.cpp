@@ -85,10 +85,17 @@ extern "C" void ggml_cpu_hc_fuse_free(void * plan_ptr) {
     delete static_cast<ggml_cuda_hc_plan *>(plan_ptr);
 }
 
-extern "C" void ggml_cpu_hc_fuse_run(
+extern "C"
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
+void ggml_cpu_hc_fuse_run(
         const struct ggml_compute_params * params,
         struct ggml_tensor * dst,
         const void * plan_ptr) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
     GGML_ASSERT(plan_ptr != nullptr);
     const auto * plan = static_cast<const ggml_cuda_hc_plan *>(plan_ptr);
     const auto it = plan->anchors.find(dst);
@@ -119,14 +126,26 @@ extern "C" void ggml_cpu_hc_fuse_run(
                 const int64_t len = std::min<int64_t>(E - e0, i1 - pos);
                 const int64_t t   = th / H;
 
-                const float u = an.s1 * inj[th] + an.b1;
-                const float w = an.s2 * (1.0f / (1.0f + expf(-u))) + an.b2;
+                float u = 0.0f;
+                if (an.b1 != 0.0f) {
+                    ggml_vec_mad1_f32(1, &u, &inj[th], an.s1, an.b1);
+                } else {
+                    u = inj[th] * an.s1;
+                }
+                const float sg = 1.0f / (1.0f + expf(-u));
+                float w = 0.0f;
+                if (an.b2 != 0.0f) {
+                    ggml_vec_mad1_f32(1, &w, &sg, an.s2, an.b2);
+                } else {
+                    w = sg * an.s2;
+                }
 
                 const float * r_p = res + pos;
                 const float * b_p = bo  + t * E + e0;
                 float       * o_p = out + pos;
                 for (int64_t j = 0; j < len; ++j) {
-                    o_p[j] = r_p[j] + b_p[j] * w;
+                    const float prod = b_p[j] * w;
+                    o_p[j] = r_p[j] + prod;
                 }
                 pos += len;
             }
@@ -137,17 +156,17 @@ extern "C" void ggml_cpu_hc_fuse_run(
             const int64_t T = dst->ne[2];
             const int64_t H = ggml_nelements(an.a) / (E * T);
             const int64_t N = E * T;
-            const int64_t i0 = (N * ith) / nth;
-            const int64_t i1 = (N * (ith + 1)) / nth;
+            const int64_t n16 = (N + 15) / 16;
+            const int64_t i0 = std::min<int64_t>(N, ((n16 * ith) / nth) * 16);
+            const int64_t i1 = std::min<int64_t>(N, ((n16 * (ith + 1)) / nth) * 16);
 
             const float * xn  = (const float *) an.a->data;
             const float * u   = (const float *) an.b->data;
             float       * out = (float *)       dst->data;
-            const float inv_h = 1.0f / (float) H;
+            const float   hf  = (float) H;
 
             constexpr int64_t TILE = 256;
             float acc[TILE];
-            float sig[TILE];
 
             int64_t pos = i0;
             while (pos < i1) {
@@ -158,15 +177,17 @@ extern "C" void ggml_cpu_hc_fuse_run(
                 memset(acc, 0, (size_t) len * sizeof(float));
                 for (int64_t h = 0; h < H; ++h) {
                     const int64_t off = (t * H + h) * E + e0;
-                    ggml_vec_sigmoid_f32((int) len, sig, u + off);
+                    const float * u_p = u + off;
                     const float * x_p = xn + off;
                     for (int64_t j = 0; j < len; ++j) {
-                        acc[j] += x_p[j] * sig[j];
+                        const float sg   = 1.0f / (1.0f + expf(-u_p[j]));
+                        const float prod = x_p[j] * sg;
+                        acc[j] = acc[j] + prod;
                     }
                 }
                 float * o_p = out + pos;
                 for (int64_t j = 0; j < len; ++j) {
-                    o_p[j] = acc[j] * inv_h;
+                    o_p[j] = acc[j] / hf;
                 }
                 pos += len;
             }
@@ -224,8 +245,9 @@ extern "C" void ggml_cpu_hc_fuse_run(
 
         case HC_FUSE_SCALE_SILU: {
             const int64_t N  = ggml_nelements(dst);
-            const int64_t i0 = (N * ith) / nth;
-            const int64_t i1 = (N * (ith + 1)) / nth;
+            const int64_t n16 = (N + 15) / 16;
+            const int64_t i0 = std::min<int64_t>(N, ((n16 * ith) / nth) * 16);
+            const int64_t i1 = std::min<int64_t>(N, ((n16 * (ith + 1)) / nth) * 16);
 
             const float * x   = (const float *) an.a->data;
             float       * out = (float *)       dst->data;
@@ -234,9 +256,13 @@ extern "C" void ggml_cpu_hc_fuse_run(
             float tmp[TILE];
             for (int64_t pos = i0; pos < i1; pos += TILE) {
                 const int64_t len = std::min<int64_t>(TILE, i1 - pos);
-                const float * x_p = x + pos;
-                for (int64_t j = 0; j < len; ++j) {
-                    tmp[j] = an.s1 * x_p[j] + an.b1;
+                if (an.b1 != 0.0f) {
+                    ggml_vec_mad1_f32((int) len, tmp, x + pos, an.s1, an.b1);
+                } else {
+                    const float * x_p = x + pos;
+                    for (int64_t j = 0; j < len; ++j) {
+                        tmp[j] = x_p[j] * an.s1;
+                    }
                 }
                 ggml_vec_silu_f32((int) len, out + pos, tmp);
             }

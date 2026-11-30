@@ -3244,7 +3244,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
     }
 
     if ((node->flags & GGML_CPU_TFLAG_HC_ANCHOR) != 0) {
-        return MIN(n_threads, MAX(1, (int) (ggml_nelements(node) / 256)));
+        return n_threads;
     }
 
     switch (node->op) {

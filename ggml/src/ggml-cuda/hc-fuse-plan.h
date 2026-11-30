@@ -250,6 +250,11 @@ inline void ggml_hc_fuse_plan_build(const ggml_cgraph * cgraph, bool rms_enabled
     hc_ctx c;
     c.graph       = cgraph;
     c.rms_enabled = rms_enabled;
+    c.pos.reserve((size_t) cgraph->n_nodes * 2);
+    c.uses.reserve((size_t) cgraph->n_nodes * 2);
+    plan.skip.reserve(1024);
+    plan.anchors.reserve(384);
+    plan.chains.reserve(384);
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * n = cgraph->nodes[i];
         c.pos[n] = i;

@@ -96,13 +96,15 @@ int main() {
             const auto ref = run_hc_graph(2560, 4, T, nth, false, &h_off);
             const auto got = run_hc_graph(2560, 4, T, nth, true,  &h_on);
             float max_err = 0.0f;
+            size_t bitdiff = 0;
             for (size_t i = 0; i < ref.size(); ++i) {
                 const float e = fabsf(ref[i] - got[i]);
                 if (e > max_err) max_err = e;
+                if (memcmp(&ref[i], &got[i], sizeof(float)) != 0) bitdiff++;
             }
             const bool ok = (h_off == 0) && (h_on == 4) && (max_err <= 2e-6f);
-            printf("hc-fuse-cpu E=2560 H=4 T=%-2lld nth=%-2d hits=%lld/%lld max_err=%.3e %s\n",
-                   (long long) T, nth, h_off, h_on, max_err, ok ? "OK" : "FAIL");
+            printf("hc-fuse-cpu E=2560 H=4 T=%-2lld nth=%-2d hits=%lld/%lld max_err=%.3e bitdiff=%zu %s\n",
+                   (long long) T, nth, h_off, h_on, max_err, bitdiff, ok ? "OK" : "FAIL");
             if (!ok) fails++;
         }
     }
