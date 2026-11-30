@@ -283,6 +283,422 @@ static void top_k_fast_cuda(ggml_cuda_pool & pool, const float * src, int * dst,
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// C26-SPLITK-DETERMINISTIC-PLAN-1 (#37c) + DS41F d64k multi-CU wave64 LDS Top-K & cand_topk:
+//  1. ggml_cuda_cand_topk: wave64-safe 1024-bin LDS histogram -> threshold -> gather into packed
+//     [head[0]=count, head[1]=thresh_bin, idx[cap], val[cap]] per row (<= 4,160 B LDS, 0 spills).
+//  2. top_k_cand_exact_cuda: multi-CU (up to 104 WGs/row) exact TOP_K for ncols > 1024, k > 16,
+//     nrows <= 32 (covers DS41F 8x lid_top_k(k=512) + 1x cand_topk(k=2048) + TBO large-k shapes).
+//     Early-skips bitwise -INFINITY (0xFF800000u) before LDS atomicAdd to eliminate the 70%
+//     bucket collision in DS41F L24/28/32/36, with exact -INFINITY backfill if non_neginf < k.
+
+static const char topk_cand_build_marker[] __attribute__((used)) =
+    "ggml-cuda: wave64 LDS multi-CU top-k + cand_topk with -inf early-skip (GGML_HIP_TOPK_CAND)";
+
+bool ggml_cuda_top_k_cand_enabled() {
+    static const bool v = [] {
+        const char * s = getenv("GGML_HIP_TOPK_CAND");
+        return s == nullptr || atoi(s) != 0;   // default ON (=0 disables)
+    }();
+    return v;
+}
+
+static constexpr int TOPK_CAND_BINS = 1024;
+static constexpr int TOPK_CAND_BLK  = 256;
+
+static __device__ __forceinline__ bool top_k_is_neginf(const float f) {
+    return __float_as_uint(f) == 0xFF800000u;
+}
+
+static __device__ __forceinline__ int top_k_cand_bin_linear(const float v, const float lo, const float inv_w) {
+    const int b = (int) ((v - lo) * inv_w);
+    return b < 0 ? 0 : (b >= TOPK_CAND_BINS ? TOPK_CAND_BINS - 1 : b);
+}
+
+// Pass 1 (shared by cand_topk and exact multi-CU TOP_K): 4 KiB LDS 1024-bin histogram per WG.
+// In IEEE mode (LINEAR == false), early-skips -INFINITY before atomicAdd to avoid LDS bucket serialization.
+template <bool LINEAR>
+static __global__ void __launch_bounds__(TOPK_CAND_BLK)
+k_cand_hist(const float * __restrict__ x, int * __restrict__ part,
+            const int ncols, const int per, const int n_part,
+            const float lo, const float inv_w) {
+    __shared__ int h[TOPK_CAND_BINS]; // 4,096 B LDS
+    const int t = threadIdx.x;
+#pragma unroll
+    for (int j = t; j < TOPK_CAND_BINS; j += TOPK_CAND_BLK) {
+        h[j] = 0;
+    }
+    __syncthreads();
+
+    const int64_t row   = blockIdx.y;
+    const int     b     = blockIdx.x;
+    const int     start = b * per;
+    const int     end   = min(ncols, start + per);
+    const float * xr    = x + row * ncols;
+
+    for (int i = start + t; i < end; i += TOPK_CAND_BLK) {
+        const float v = xr[i];
+        int bin;
+        if constexpr (LINEAR) {
+            bin = top_k_cand_bin_linear(v, lo, inv_w);
+        } else {
+            if (top_k_is_neginf(v)) {
+                continue;
+            }
+            bin = (int) (top_k_radix_key(v) >> 22);
+        }
+        atomicAdd(&h[bin], 1);
+    }
+    __syncthreads();
+
+    int * dst = part + ((size_t) row * (size_t) n_part + (size_t) b) * TOPK_CAND_BINS;
+#pragma unroll
+    for (int j = t; j < TOPK_CAND_BINS; j += TOPK_CAND_BLK) {
+        dst[j] = h[j];
+    }
+}
+
+// Wave64-safe threshold scan helper (4,160 B LDS on gfx90a wave64, 4,224 B on wave32).
+static __device__ __forceinline__ void cand_threshold_scan(
+        const int * __restrict__ prow, const int n_part, int & c_out, int & above_out) {
+    constexpr int WS = ggml_cuda_get_physical_warp_size();
+    constexpr int NW = TOPK_CAND_BINS / WS; // 16 on gfx90a (wave64), 32 on NVIDIA (wave32)
+    __shared__ int cnt[TOPK_CAND_BINS];     // 4,096 B
+    __shared__ int wcnt[NW];                //    64 B (gfx90a) / 128 B (NVIDIA)
+
+    const int j    = threadIdx.x;
+    const int lane = j & (WS - 1);
+    const int warp = j / WS;
+
+    int c = 0;
+    for (int b = 0; b < n_part; ++b) {
+        c += prow[(size_t) b * TOPK_CAND_BINS + j];
+    }
+    cnt[j] = c;
+
+    int ws = c;
+#pragma unroll
+    for (int o = WS / 2; o > 0; o >>= 1) {
+        ws += __shfl_xor(ws, o, WS);
+    }
+    if (lane == 0) {
+        wcnt[warp] = ws;
+    }
+    __syncthreads();
+
+    int above = 0;
+    for (int w = warp + 1; w < NW; ++w) {
+        above += wcnt[w];
+    }
+    for (int i = j + 1; i < (warp + 1) * WS; ++i) {
+        above += cnt[i];
+    }
+
+    c_out     = c;
+    above_out = above;
+}
+
+// Pass 2 (cand_topk packed output): writes row_out[0] = 0 (count), row_out[1] = thresh_bin (-1 if non_neginf < K).
+static __global__ void __launch_bounds__(TOPK_CAND_BINS)
+k_cand_threshold_packed(const int * __restrict__ part, const int n_part, const int K,
+                        const int row_stride_i32, int32_t * __restrict__ out_packed) {
+    const int64_t row  = blockIdx.x;
+    const int *   prow = part + (size_t) row * (size_t) n_part * TOPK_CAND_BINS;
+    int c = 0, above = 0;
+    cand_threshold_scan(prow, n_part, c, above);
+
+    const int j = threadIdx.x;
+    int32_t * hrow = out_packed + (size_t) row * (size_t) row_stride_i32;
+    if (above < K && above + c >= K) {
+        hrow[1] = j;
+    }
+    if (j == 0) {
+        hrow[0] = 0;
+        if (above + c < K) {
+            hrow[1] = -1; // fewer than K non-(-inf) entries: gather all up to cap
+        }
+    }
+}
+
+// Pass 3 (cand_topk packed output): 0 B LDS, gathers elements with bin >= thresh_bin into out_packed.
+template <bool LINEAR>
+static __global__ void __launch_bounds__(TOPK_CAND_BLK)
+k_cand_gather_packed(const float * __restrict__ x, const int ncols, const int cap,
+                     const int row_stride_i32, int32_t * __restrict__ out_packed,
+                     const float lo, const float inv_w) {
+    const int64_t row = blockIdx.y;
+    const int     i   = blockIdx.x * TOPK_CAND_BLK + threadIdx.x;
+    if (i >= ncols) {
+        return;
+    }
+    int32_t * hrow = out_packed + (size_t) row * (size_t) row_stride_i32;
+    const int tb   = hrow[1];
+    const float v  = x[row * ncols + i];
+
+    bool take = false;
+    if constexpr (LINEAR) {
+        take = (tb < 0) || (top_k_cand_bin_linear(v, lo, inv_w) >= tb);
+    } else {
+        if (tb < 0) {
+            take = true;
+        } else if (!top_k_is_neginf(v)) {
+            take = ((int) (top_k_radix_key(v) >> 22) >= tb);
+        }
+    }
+    if (take) {
+        const int at = atomicAdd(&hrow[0], 1);
+        if (at < cap) {
+            hrow[2 + at]       = i;
+            hrow[2 + cap + at] = (int32_t) __float_as_uint(v);
+        }
+    }
+}
+
+void ggml_cuda_cand_topk(ggml_cuda_pool & pool,
+                         const float *    x,
+                         int              n_vocab,
+                         int              n_rows,
+                         int              K,
+                         int              cap,
+                         int32_t *        out_packed,
+                         cudaStream_t     stream,
+                         float            softcap) {
+    if (n_rows <= 0 || n_vocab <= 0 || cap <= 0) {
+        return;
+    }
+    const int target_wgs = (n_rows <= 4) ? 104 : (n_rows <= 8 ? 208 : 256);
+    const int max_parts  = std::max(1, std::min(104, target_wgs / n_rows));
+    const int n_part     = std::max(1, std::min(max_parts, (n_vocab + TOPK_CAND_BLK - 1) / TOPK_CAND_BLK));
+    const int per        = (n_vocab + n_part - 1) / n_part;
+    const int row_stride = 2 + 2 * cap;
+
+    ggml_cuda_pool_alloc<int> part(pool, (size_t) n_rows * (size_t) n_part * TOPK_CAND_BINS);
+
+    if (softcap > 0.0f) {
+        const float lo    = -softcap;
+        const float inv_w = (float) TOPK_CAND_BINS / (2.0f * softcap);
+        k_cand_hist<true><<<dim3(n_part, n_rows, 1), TOPK_CAND_BLK, 0, stream>>>(
+            x, part.get(), n_vocab, per, n_part, lo, inv_w);
+        k_cand_threshold_packed<<<n_rows, TOPK_CAND_BINS, 0, stream>>>(
+            part.get(), n_part, K, row_stride, out_packed);
+        k_cand_gather_packed<true><<<dim3((n_vocab + TOPK_CAND_BLK - 1) / TOPK_CAND_BLK, n_rows, 1), TOPK_CAND_BLK, 0, stream>>>(
+            x, n_vocab, cap, row_stride, out_packed, lo, inv_w);
+    } else {
+        k_cand_hist<false><<<dim3(n_part, n_rows, 1), TOPK_CAND_BLK, 0, stream>>>(
+            x, part.get(), n_vocab, per, n_part, 0.0f, 0.0f);
+        k_cand_threshold_packed<<<n_rows, TOPK_CAND_BINS, 0, stream>>>(
+            part.get(), n_part, K, row_stride, out_packed);
+        k_cand_gather_packed<false><<<dim3((n_vocab + TOPK_CAND_BLK - 1) / TOPK_CAND_BLK, n_rows, 1), TOPK_CAND_BLK, 0, stream>>>(
+            x, n_vocab, cap, row_stride, out_packed, 0.0f, 0.0f);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// Pass 2 (exact multi-CU TOP_K): head[row*5 + 0..4] = {gt_cnt=0, tb, n_gt_expected, n_eq_bin, eq_cnt=0}.
+// If non_neginf < k, sets tb=-1, n_gt_expected=non_neginf, n_eq_bin=0 (Pass 3 fills remaining slots with -inf).
+static __global__ void __launch_bounds__(TOPK_CAND_BINS)
+k_cand_threshold_exact(const int * __restrict__ part, const int n_part, const int k, int * __restrict__ head) {
+    const int64_t row  = blockIdx.x;
+    const int *   prow = part + (size_t) row * (size_t) n_part * TOPK_CAND_BINS;
+    int c = 0, above = 0;
+    cand_threshold_scan(prow, n_part, c, above);
+
+    const int j    = threadIdx.x;
+    int *     hrow = head + (size_t) row * 5;
+    if (above < k && above + c >= k) {
+        hrow[1] = j;
+        hrow[2] = above;
+        hrow[3] = c;
+    }
+    if (j == 0) {
+        hrow[0] = 0;
+        hrow[4] = 0;
+        if (above + c < k) {
+            hrow[1] = -1;
+            hrow[2] = above + c;
+            hrow[3] = 0;
+        }
+    }
+}
+
+// Pass 3 (exact multi-CU TOP_K): multi-WG split. Writes bin > tb directly to dst, compacts bin == tb into (eq_idx, eq_key).
+// Early-skips -INFINITY when tb >= 0; backfills exact (k - n_gt_expected) -INFINITY indices when tb < 0.
+static __global__ void __launch_bounds__(TOPK_CAND_BLK)
+k_cand_exact_split(const float * __restrict__ src, int * __restrict__ dst,
+                   int * __restrict__ head, int * __restrict__ eq_idx, uint32_t * __restrict__ eq_key,
+                   const int ncols, const int per, const int k) {
+    const int64_t row   = blockIdx.y;
+    const int     b     = blockIdx.x;
+    const int     t     = threadIdx.x;
+    const int     start = b * per;
+    const int     end   = min(ncols, start + per);
+
+    const float * x    = src + row * ncols;
+    int *         y    = dst + row * k;
+    int *         hrow = head + (size_t) row * 5;
+    const int     tb   = hrow[1];
+    const int     n_gt = hrow[2];
+
+    if (tb < 0) {
+        const int rem_inf = k - n_gt;
+        for (int i = start + t; i < end; i += TOPK_CAND_BLK) {
+            const float v = x[i];
+            if (!top_k_is_neginf(v)) {
+                y[atomicAdd(&hrow[0], 1)] = i;
+            } else if (rem_inf > 0 && *(const volatile int *) &hrow[4] < rem_inf) {
+                const int s = atomicAdd(&hrow[4], 1);
+                if (s < rem_inf) {
+                    y[n_gt + s] = i;
+                }
+            }
+        }
+        return;
+    }
+
+    const int  n_eq_bin  = hrow[3];
+    const bool exact_bin = (n_eq_bin == k - n_gt);
+    int *      eq_i      = eq_idx + row * ncols;
+    uint32_t * eq_k      = eq_key + row * ncols;
+
+    for (int i = start + t; i < end; i += TOPK_CAND_BLK) {
+        const float v = x[i];
+        if (top_k_is_neginf(v)) {
+            continue;
+        }
+        const uint32_t key = top_k_radix_key(v);
+        const int      bin = (int) (key >> 22);
+        if (bin > tb || (exact_bin && bin == tb)) {
+            y[atomicAdd(&hrow[0], 1)] = i;
+        } else if (bin == tb) {
+            const int s = atomicAdd(&hrow[4], 1);
+            eq_i[s] = i;
+            eq_k[s] = key;
+        }
+    }
+}
+
+// Pass 4 (exact multi-CU TOP_K): 1 WG/row refines ONLY the boundary bin (remaining 22 bits: 8+8+6) in 1,044 B LDS.
+static __global__ void __launch_bounds__(TOPK_CAND_BLK)
+k_cand_exact_refine(const int * __restrict__ eq_idx, const uint32_t * __restrict__ eq_key,
+                    const int * __restrict__ head, int * __restrict__ dst,
+                    const int ncols, const int k) {
+    const int64_t row  = blockIdx.x;
+    const int *   hrow = head + (size_t) row * 5;
+    const int     tb   = hrow[1];
+    const int     n_gt = hrow[2];
+    const int     n_eq_bin = hrow[3];
+    const int     rem  = k - n_gt;
+    if (tb < 0 || rem <= 0 || n_eq_bin <= rem) {
+        return;
+    }
+
+    __shared__ uint32_t hist[256]; // 1,024 B LDS
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_mask;
+    __shared__ int      s_remaining;
+    __shared__ int      s_gt;
+    __shared__ int      s_eq;
+
+    const int        t    = threadIdx.x;
+    const int *      eq_i = eq_idx + row * ncols;
+    const uint32_t * eq_k = eq_key + row * ncols;
+    int *            y    = dst + row * k + n_gt;
+
+    if (t == 0) {
+        s_prefix    = (uint32_t) tb << 22;
+        s_mask      = 0xFFC00000u;
+        s_remaining = rem;
+        s_gt        = 0;
+        s_eq        = 0;
+    }
+    __syncthreads();
+
+    constexpr int shifts[3] = { 14, 6, 0 };
+    constexpr int nbins[3]  = { 256, 256, 64 };
+    constexpr uint32_t dmasks[3] = { 0xFFu, 0xFFu, 0x3Fu };
+
+    for (int pass = 0; pass < 3; ++pass) {
+        const int      shift = shifts[pass];
+        const int      nb    = nbins[pass];
+        const uint32_t dmask = dmasks[pass];
+        if (t < nb) {
+            hist[t] = 0;
+        }
+        __syncthreads();
+
+        const uint32_t prefix = s_prefix;
+        const uint32_t mask   = s_mask;
+        for (int i = t; i < n_eq_bin; i += TOPK_CAND_BLK) {
+            const uint32_t key = eq_k[i];
+            if ((key & mask) == prefix) {
+                atomicAdd(&hist[(key >> shift) & dmask], 1u);
+            }
+        }
+        __syncthreads();
+
+        if (t == 0) {
+            int remaining = s_remaining;
+            int b = nb - 1;
+            for (; b > 0; --b) {
+                const int c = (int) hist[b];
+                if (c >= remaining) {
+                    break;
+                }
+                remaining -= c;
+            }
+            s_remaining = remaining;
+            s_prefix    = prefix | ((uint32_t) b << shift);
+            s_mask      = mask | (dmask << shift);
+        }
+        __syncthreads();
+    }
+
+    const uint32_t T        = s_prefix;
+    const int      n_eq     = s_remaining;
+    const int      n_gt_bin = rem - n_eq;
+
+    for (int i = t; i < n_eq_bin; i += TOPK_CAND_BLK) {
+        const uint32_t key = eq_k[i];
+        if (key > T) {
+            y[atomicAdd(&s_gt, 1)] = eq_i[i];
+        } else if (key == T) {
+            const int e = atomicAdd(&s_eq, 1);
+            if (e < n_eq) {
+                y[n_gt_bin + e] = eq_i[i];
+            }
+        }
+    }
+}
+
+static void top_k_cand_exact_cuda(ggml_cuda_pool & pool, const float * src, int * dst,
+                                  const int ncols, const int64_t nrows, const int k, cudaStream_t stream) {
+    const int target_wgs = (nrows <= 4) ? 104 : (nrows <= 8 ? 208 : 256);
+    const int max_parts  = std::max(1, std::min(104, target_wgs / (int) nrows));
+    const int n_part     = std::max(1, std::min(max_parts, (ncols + TOPK_CAND_BLK - 1) / TOPK_CAND_BLK));
+    const int per        = (ncols + n_part - 1) / n_part;
+
+    ggml_cuda_pool_alloc<int>      part(pool, (size_t) nrows * (size_t) n_part * TOPK_CAND_BINS);
+    ggml_cuda_pool_alloc<int>      head(pool, (size_t) nrows * 5);
+    ggml_cuda_pool_alloc<int>      eq_idx(pool, (size_t) nrows * (size_t) ncols);
+    ggml_cuda_pool_alloc<uint32_t> eq_key(pool, (size_t) nrows * (size_t) ncols);
+
+    k_cand_hist<false><<<dim3(n_part, (unsigned) nrows, 1), TOPK_CAND_BLK, 0, stream>>>(
+        src, part.get(), ncols, per, n_part, 0.0f, 0.0f);
+    k_cand_threshold_exact<<<(unsigned) nrows, TOPK_CAND_BINS, 0, stream>>>(
+        part.get(), n_part, k, head.get());
+    k_cand_exact_split<<<dim3(n_part, (unsigned) nrows, 1), TOPK_CAND_BLK, 0, stream>>>(
+        src, dst, head.get(), eq_idx.get(), eq_key.get(), ncols, per, k);
+    k_cand_exact_refine<<<(unsigned) nrows, TOPK_CAND_BLK, 0, stream>>>(
+        eq_idx.get(), eq_key.get(), head.get(), dst, ncols, k);
+
+    static int n_calls = 0;
+    if (n_calls++ == 0) {
+        GGML_LOG_INFO("ggml_cuda_top_k_cand: GGML_HIP_TOPK_CAND multi-CU wave64 LDS top-k ran "
+                      "(call 1, ncols=%d k=%d nrows=%lld n_part=%d, %s)\n",
+                      ncols, k, (long long) nrows, n_part, topk_cand_build_marker);
+    }
+}
+
 void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0   = dst->src[0];
     const float *       src0_d = (const float *) src0->data;
@@ -333,6 +749,10 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 #else                             // GGML_CUDA_USE_CUB
     if (ncols > 1024 && k <= TOPK_FAST_KMAX && nrows <= 65535 && ggml_cuda_top_k_fast_enabled()) {
         top_k_fast_cuda(pool, src0_d, dst_d, (int) ncols, nrows, (int) k, stream);
+        return;
+    }
+    if (ncols > 1024 && k > TOPK_FAST_KMAX && k <= ncols && nrows <= 32 && ggml_cuda_top_k_cand_enabled()) {
+        top_k_cand_exact_cuda(pool, src0_d, dst_d, (int) ncols, nrows, (int) k, stream);
         return;
     }
     if (ncols > 1024 && ggml_cuda_top_k_radix_enabled()) {

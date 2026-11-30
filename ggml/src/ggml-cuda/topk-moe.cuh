@@ -1,7 +1,17 @@
+#pragma once
+
 #include "common.cuh"
 #include "ggml.h"
 
 #include <initializer_list>
+
+// Kernel config struct - passed by value to CUDA/HIP kernel (shared by topk-moe.cu and moe-router-plan.cu)
+struct topk_moe_config {
+    bool use_sigmoid;
+    bool use_sqrt_softplus;
+    bool with_norm;
+    bool delayed_softmax;
+};
 
 struct ggml_cuda_topk_moe_args {
     bool sigmoid{};

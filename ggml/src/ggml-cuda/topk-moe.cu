@@ -7,13 +7,7 @@
 #include <cmath>
 #include <initializer_list>
 
-// Kernel config struct - passed by value to CUDA kernel
-struct topk_moe_config {
-    bool use_sigmoid;
-    bool use_sqrt_softplus;
-    bool with_norm;
-    bool delayed_softmax;
-};
+// topk_moe_config is declared in topk-moe.cuh (shared with moe-router-plan.cu).
 
 // Warp-local softmax used for both the pre-top-k logits and the post-top-k delayed path.
 template <int experts_per_thread, bool use_limit>
