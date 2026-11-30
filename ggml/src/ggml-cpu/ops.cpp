@@ -10953,7 +10953,45 @@ static bool ggml_cpu_try_flash_attn_ext_sparse_topk(
     float * V32   = VKQ32 + DV;
     void  * Q_q   = (void *) (VKQ32 + 2*DV);
 
-    auto run_range = [&](int64_t ir, int64_t t0, int64_t t1, float & out_M, float & out_S) {
+    // Cache ascending-sorted, deduplicated, valid KV indices per (iq1, iq3) on stack so:
+    //  1) K/V rows stream in ascending address order (DDR5 hardware prefetcher + L2/L3 reuse),
+    //  2) softmax/V reduction order matches dense ascending ic=0..nek1-1 order,
+    //  3) duplicate indices (if any) are idempotent just like ggml_set_rows(kq_mask_top_k).
+    constexpr int64_t MAX_SORT_TOPK = 4096;
+    int32_t sorted_tk_buf[MAX_SORT_TOPK];
+    int64_t sorted_iq1 = -1;
+    int64_t sorted_iq3 = -1;
+    int64_t sorted_n   = 0;
+
+    auto ensure_sorted_tk = [&](int64_t iq1, int64_t iq3, const int32_t * tk_row) -> const int32_t * {
+        if (n_top_k > MAX_SORT_TOPK) {
+            return nullptr;
+        }
+        if (iq1 == sorted_iq1 && iq3 == sorted_iq3) {
+            return sorted_tk_buf;
+        }
+        int64_t cnt = 0;
+        for (int64_t t = 0; t < n_top_k; ++t) {
+            const int32_t ic = tk_row[t];
+            if ((uint32_t) ic < (uint32_t) nek1) {
+                sorted_tk_buf[cnt++] = ic;
+            }
+        }
+        std::sort(sorted_tk_buf, sorted_tk_buf + cnt);
+        // deduplicate in-place (matches set_rows semantics)
+        int64_t uniq = 0;
+        for (int64_t t = 0; t < cnt; ++t) {
+            if (uniq == 0 || sorted_tk_buf[t] != sorted_tk_buf[uniq - 1]) {
+                sorted_tk_buf[uniq++] = sorted_tk_buf[t];
+            }
+        }
+        sorted_iq1 = iq1;
+        sorted_iq3 = iq3;
+        sorted_n   = uniq;
+        return sorted_tk_buf;
+    };
+
+    auto run_range = [&](int64_t ir, int64_t sp_idx, int64_t sp_cnt, float & out_M, float & out_S) {
         const int64_t iq3 = ir / (neq2 * neq1);
         const int64_t rem = ir - iq3 * neq2 * neq1;
         const int64_t iq1 = rem / neq2;
@@ -10965,9 +11003,18 @@ static bool ggml_cpu_try_flash_attn_ext_sparse_topk(
         const int64_t iv2 = iq2 / rv2;
 
         const float * pq = (const float *) ((const char *) q->data + iq1*nbq1 + iq2*nbq2 + iq3*nbq3);
-        q_to_vec_dot(pq, Q_q, DK);
+        const bool k_f16_f32dot = (k->type == GGML_TYPE_F16);
+        if (!k_f16_f32dot) {
+            q_to_vec_dot(pq, Q_q, DK);
+        }
 
-        const int32_t * tk_row = (const int32_t *) ((const char *) tk->data + iq1*tk->nb[1] + iq3*tk->nb[2]);
+        const int32_t * raw_tk = (const int32_t *) ((const char *) tk->data + iq1*tk->nb[1] + iq3*tk->nb[2]);
+        const int32_t * stk = ensure_sorted_tk(iq1, iq3, raw_tk);
+        const int32_t * tk_row = stk ? stk : raw_tk;
+        const int64_t   tk_len = stk ? sorted_n : n_top_k;
+        const int64_t   t0     = (tk_len * sp_idx) / sp_cnt;
+        const int64_t   t1     = (tk_len * (sp_idx + 1)) / sp_cnt;
+
         const ggml_fp16_t * mp = (const ggml_fp16_t *) ((const char *) mask->data +
             iq1*mask->nb[1] + (iq2 % mask->ne[2])*mask->nb[2] + (iq3 % mask->ne[3])*mask->nb[3]);
 
@@ -11009,7 +11056,34 @@ static bool ggml_cpu_try_flash_attn_ext_sparse_topk(
                     continue;
                 }
                 float s = 0.0f;
-                kq_vec_dot(DK, &s, 0, k_base + (int64_t) ic * nbk1, 0, Q_q, 0, 1);
+                if (k_f16_f32dot) {
+                    const ggml_fp16_t * kp = (const ggml_fp16_t *) (k_base + (int64_t) ic * nbk1);
+#if defined(__AVX512F__)
+                    __m512 sum0 = _mm512_setzero_ps();
+                    __m512 sum1 = _mm512_setzero_ps();
+                    int64_t d = 0;
+                    for (; d + 32 <= DK; d += 32) {
+                        __m512 k0 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(kp + d)));
+                        __m512 k1 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(kp + d + 16)));
+                        sum0 = _mm512_fmadd_ps(k0, _mm512_loadu_ps(pq + d), sum0);
+                        sum1 = _mm512_fmadd_ps(k1, _mm512_loadu_ps(pq + d + 16), sum1);
+                    }
+                    for (; d + 16 <= DK; d += 16) {
+                        __m512 k0 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(kp + d)));
+                        sum0 = _mm512_fmadd_ps(k0, _mm512_loadu_ps(pq + d), sum0);
+                    }
+                    s = _mm512_reduce_add_ps(_mm512_add_ps(sum0, sum1));
+                    for (; d < DK; ++d) {
+                        s += GGML_CPU_FP16_TO_FP32(kp[d]) * pq[d];
+                    }
+#else
+                    for (int64_t d = 0; d < DK; ++d) {
+                        s += GGML_CPU_FP16_TO_FP32(kp[d]) * pq[d];
+                    }
+#endif
+                } else {
+                    kq_vec_dot(DK, &s, 0, k_base + (int64_t) ic * nbk1, 0, Q_q, 0, 1);
+                }
                 s = s * scale + mv;
                 scores[nv] = s;
                 vrows[nv]  = v_base + (int64_t) ic * nbv1;
@@ -11054,9 +11128,13 @@ static bool ggml_cpu_try_flash_attn_ext_sparse_topk(
     };
 
     if (n_splits == 1) {
-        for (int64_t ir = ith; ir < nr; ir += nth) {
+        // Contiguous ir slicing keeps all query heads of the same (iq3, iq1) on the same core
+        // so sorted_tk is computed once per token and shared GQA K/V rows stay hot in L2/L3.
+        const int64_t ir0 = (nr * ith) / nth;
+        const int64_t ir1 = (nr * (ith + 1)) / nth;
+        for (int64_t ir = ir0; ir < ir1; ++ir) {
             float M = -INFINITY, S = 0.0f;
-            run_range(ir, 0, n_top_k, M, S);
+            run_range(ir, 0, 1, M, S);
 
             const int64_t iq3 = ir / (neq2 * neq1);
             const int64_t rem = ir - iq3 * neq2 * neq1;
@@ -11084,10 +11162,8 @@ static bool ggml_cpu_try_flash_attn_ext_sparse_topk(
         if (ith < nr * n_splits) {
             const int64_t ir = ith / n_splits;
             const int64_t sp = ith % n_splits;
-            const int64_t t0 = (n_top_k * sp) / n_splits;
-            const int64_t t1 = (n_top_k * (sp + 1)) / n_splits;
             float M = -INFINITY, S = 0.0f;
-            run_range(ir, t0, t1, M, S);
+            run_range(ir, sp, n_splits, M, S);
             float * p = partials_base + (ir * n_splits + sp) * partial_size;
             p[0] = M;
             p[1] = S;
