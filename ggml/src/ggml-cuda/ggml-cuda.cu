@@ -4897,6 +4897,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 #endif // USE_CUDA_GRAPH
 
+    if (ggml_cuda_q8ip_any() && (!use_cuda_graph || cuda_graph_update_required)) {
+        ggml_cuda_q8ip_prepare_graph(cgraph, cuda_ctx->stream());
+    }
+
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
         {

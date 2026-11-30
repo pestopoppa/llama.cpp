@@ -121,6 +121,7 @@ static int q8mf_env_int(const char * name, int def) {
 
 struct q8mf_cfg {
     int variant; int mmin; int mmax; int wg; int slc; int repack; int64_t min_bytes;
+    int64_t rows_exact; int64_t rows_exact_min_k;   // AK-BW-27B-ATTN-KV-CONCAT arm (a)
 };
 
 static const q8mf_cfg & q8mf_get_cfg() {
@@ -139,9 +140,37 @@ static const q8mf_cfg & q8mf_get_cfg() {
         c.repack  = std::max(0, std::min(2, q8mf_env_int("GGML_HIP_Q8_MF_REPACK", 0)));
         const char * mb = getenv("GGML_HIP_Q8_MF_MIN_BYTES");
         c.min_bytes = (mb && *mb) ? std::max(0ll, atoll(mb)) : (c.variant == 5 ? 0ll : (6ll << 20));
+        // AK-BW-27B-ATTN-KV-CONCAT arm (a): GGML_HIP_Q8_MF_KV_ROWS=R (default 0 = off) lets Q8_0 weights with EXACTLY R rows
+        // and K >= GGML_HIP_Q8_MF_KV_MIN_K (default 4096) bypass the MIN_BYTES floor. Targets the 27B full-attention K/V
+        // projections (1024 x 5120 Q8_0, 5.6 MB < 6 MiB) without routing tiny tensors (ssm_alpha/beta) the way MIN_BYTES=0 does.
+        c.rows_exact       = std::max(0, q8mf_env_int("GGML_HIP_Q8_MF_KV_ROWS", 0));
+        c.rows_exact_min_k = std::max(1, q8mf_env_int("GGML_HIP_Q8_MF_KV_MIN_K", 4096));
         return c;
     }();
     return cfg;
+}
+
+static const char q8mf_kv_rows_marker[] __attribute__((used)) =
+    "ggml-cuda: Q8_0 MF exact-row-count MIN_BYTES bypass (GGML_HIP_Q8_MF_KV_ROWS)";
+
+// size gate shared by the MF route and the in-place repack (they must agree, or a packed weight takes the natural path)
+static bool q8mf_size_ok(const ggml_tensor * w, const int64_t nbytes) {
+    const q8mf_cfg & cfg = q8mf_get_cfg();
+    if (nbytes >= (int64_t) INT32_MAX - 4096) {
+        return false;
+    }
+    if (nbytes > cfg.min_bytes) {
+        return true;
+    }
+    if (cfg.rows_exact > 0 && w->ne[1] == cfg.rows_exact && w->ne[0] >= cfg.rows_exact_min_k) {
+        static std::atomic<int> n_hit{0};
+        if (n_hit.fetch_add(1) == 0) {
+            GGML_LOG_INFO("ggml_cuda_q8_mf: KV_ROWS bypass engaged (GGML_HIP_Q8_MF_KV_ROWS=%lld, %s %lldx%lld, %lld B <= MIN_BYTES)\n",
+                (long long) cfg.rows_exact, w->name, (long long) w->ne[0], (long long) w->ne[1], (long long) nbytes);
+        }
+        return true;
+    }
+    return false;
 }
 
 bool ggml_cuda_q8_mf_eligible(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc) {
@@ -158,7 +187,7 @@ bool ggml_cuda_q8_mf_eligible(const ggml_tensor * src0, const ggml_tensor * src1
             ggml_is_contiguous(src0) && src0->ne[0] % (32 * Q8MF5_KC) == 0 &&
             src1->nb[0] == sizeof(float) && src1->nb[1] % sizeof(float) == 0 &&
             dst->nb[0] == sizeof(float) && dst->nb[1] % sizeof(float) == 0 &&
-            nbytes > cfg.min_bytes && nbytes < (int64_t) INT32_MAX - 4096;
+            q8mf_size_ok(src0, nbytes);
     }
     return src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
         src1->ne[1] >= cfg.mmin && src1->ne[1] <= cfg.mmax &&
@@ -168,7 +197,7 @@ bool ggml_cuda_q8_mf_eligible(const ggml_tensor * src0, const ggml_tensor * src1
         ((uintptr_t) src0->data) % 16 == 0 &&             // dwordx4 weight chunks
         src1->nb[0] == sizeof(float) && src1->nb[1] % sizeof(float) == 0 &&
         dst->nb[0] == sizeof(float) && dst->nb[1] % sizeof(float) == 0 &&
-        nbytes > cfg.min_bytes && nbytes < (int64_t) INT32_MAX - 4096;
+        q8mf_size_ok(src0, nbytes);
 #else
     GGML_UNUSED(src0); GGML_UNUSED(src1); GGML_UNUSED(dst); GGML_UNUSED(cc);
     return false;
@@ -1134,7 +1163,6 @@ static bool q8ip_nopack_getrows() {
 }
 
 static bool q8ip_shape_ok(const ggml_tensor * t) {
-    const q8mf_cfg & cfg = q8mf_get_cfg();
     const int64_t nbytes = (int64_t) ggml_nbytes(t);
     // both DFlash2 GET_ROWS selectors (llama-arch.cpp: SELECTOR_PREV/NEXT -> GGML_OP_GET_ROWS); selector_hidden is a
     // MUL_MAT weight and stays packed
@@ -1148,7 +1176,7 @@ static bool q8ip_shape_ok(const ggml_tensor * t) {
     }
     return t->type == GGML_TYPE_Q8_0 && t->view_src == nullptr && t->ne[2] == 1 && t->ne[3] == 1 &&
         ggml_is_contiguous(t) && t->ne[0] % 256 == 0 && t->ne[1] % Q8MF_RT == 0 && ((uintptr_t) t->data) % 16 == 0 &&
-        nbytes > cfg.min_bytes && nbytes < (int64_t) INT32_MAX - 4096 && strncmp(t->name, "token_embd", 10) != 0;
+        q8mf_size_ok(t, nbytes) && strncmp(t->name, "token_embd", 10) != 0;
 }
 
 // Q8-W8-INPLACE-E2E-1: the q8wp layout wins for a tensor both layouts accept
@@ -1267,13 +1295,14 @@ static bool q8pc_shape_ok(const ggml_tensor * t) {
     return any || K == 5120 || K == 6144 || K == 17408;
 }
 
-// base tensor (not a view) packed as I8PC?
+// base tensor (not a view) packed as I8PC with matching shape?
 static bool q8pc_is_base(const ggml_tensor * b) {
     if (b == nullptr || !ggml_cuda_q8ip_any()) {
         return false;
     }
     std::lock_guard<std::mutex> lk(q8ip_mu);
-    return q8pc_set.count(b->data) != 0;
+    const auto it = q8pc_set.find(b->data);
+    return it != q8pc_set.end() && it->second.rows == b->ne[1] && it->second.k == b->ne[0];
 }
 
 // same lookup-by-data semantics as ggml_cuda_q8ip_is_packed (a slice view has other data and gets a natural copy)
@@ -1698,6 +1727,185 @@ void ggml_cuda_q8ip_restore(ggml_tensor * dst, ggml_cuda_q8ip_subst & s) {
             dst->src[i] = s.orig[i];
             s.orig[i]   = nullptr;
         }
+    }
+}
+
+// AK-BW-27B-ATTN-KV-CONCAT + I8PC/V5I compatibility: a zero-copy row-concat alias (e.g. wqkv_cat = [wq|wk|wv]) is bound
+// AFTER load-time in-place packing of wq (and optionally wk, wv). Before graph capture/compute, coalesce any partial
+// packed sub-tensors inside [lo, lo + total_bytes) into ONE unified I8PC (unpacking sub-tensors then packing the full
+// concat tensor once — idempotent on already-I8PC rows and putting all N row scales at lo + N*K) or ONE unified V5I
+// stage-packed tensor (packing only natural gaps). Runs once per concat tensor; steady-state graph replays skip it.
+void ggml_cuda_q8ip_prepare_graph(const ggml_cgraph * cgraph, cudaStream_t stream) {
+    if (!ggml_cuda_q8ip_any() || cgraph == nullptr) {
+        return;
+    }
+    std::vector<const ggml_tensor *> cands;
+    {
+        std::lock_guard<std::mutex> lk(q8ip_mu);
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            const ggml_tensor * node = cgraph->nodes[i];
+            if (node == nullptr || node->op != GGML_OP_MUL_MAT) {
+                continue;
+            }
+            const ggml_tensor * s0 = node->src[0];
+            if (s0 == nullptr || s0->type != GGML_TYPE_Q8_0 || s0->view_src != nullptr ||
+                s0->ne[2] != 1 || s0->ne[3] != 1 || !ggml_is_contiguous(s0) ||
+                s0->ne[0] % 256 != 0 || s0->ne[1] % Q8MF_RT != 0 || ((uintptr_t) s0->data) % 16 != 0) {
+                continue;
+            }
+            const size_t total = ggml_nbytes(s0);
+            if (!q8mf_size_ok(s0, (int64_t) total)) {
+                continue;
+            }
+            const char * lo = (const char *) s0->data;
+            const char * hi = lo + total;
+            auto it = q8ip_packed.lower_bound(lo);
+            if (it == q8ip_packed.end() || (const char *) it->first >= hi) {
+                continue;
+            }
+            if (it->first == lo && it->second == total) {
+                continue;   // already packed as one exact tensor
+            }
+            bool dup = false;
+            for (const ggml_tensor * prev : cands) {
+                if (prev->data == s0->data) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                cands.push_back(s0);
+            }
+        }
+    }
+    if (cands.empty()) {
+        return;
+    }
+
+    int n_coal_pc = 0, n_coal_st = 0;
+    for (const ggml_tensor * s0 : cands) {
+        const char * lo    = (const char *) s0->data;
+        const size_t total = ggml_nbytes(s0);
+        const char * hi    = lo + total;
+        const int64_t K    = s0->ne[0];
+        const int64_t N    = s0->ne[1];
+        const int64_t nb01 = K / 32 * 34;
+
+        // Safety: refuse coalescing if another node in the same graph reads a strict sub-tensor inside [lo, hi)
+        bool sub_used = false;
+        for (int i = 0; i < cgraph->n_nodes && !sub_used; ++i) {
+            const ggml_tensor * node = cgraph->nodes[i];
+            if (!node) continue;
+            for (int k = 0; k < GGML_MAX_SRC; ++k) {
+                const ggml_tensor * sk = node->src[k];
+                if (!sk || sk == s0) continue;
+                const ggml_tensor * sb = sk->view_src ? sk->view_src : sk;
+                if (sb->data >= (const void *) lo && sb->data < (const void *) hi && ggml_nbytes(sb) < total) {
+                    sub_used = true;
+                    break;
+                }
+            }
+        }
+        if (sub_used) {
+            continue;
+        }
+
+        struct sub_entry {
+            char *  ptr;
+            size_t  sz;
+            bool    is_pc;
+            int64_t pc_k;
+            int64_t pc_rows;
+            bool    is_wp;
+        };
+        std::vector<sub_entry> subs;
+        bool any_pc = false;
+        {
+            std::lock_guard<std::mutex> lk(q8ip_mu);
+            for (auto it = q8ip_packed.lower_bound(lo); it != q8ip_packed.end() && (const char *) it->first < hi; ++it) {
+                if ((const char *) it->first + it->second > hi) {
+                    subs.clear();
+                    break;
+                }
+                sub_entry e{ (char *) it->first, it->second, false, 0, 0, q8ip_wp.count(it->first) != 0 };
+                const auto pit = q8pc_set.find(it->first);
+                if (pit != q8pc_set.end()) {
+                    e.is_pc   = true;
+                    e.pc_k    = pit->second.k;
+                    e.pc_rows = pit->second.rows;
+                    any_pc    = true;
+                }
+                subs.push_back(e);
+            }
+        }
+        if (subs.empty()) {
+            continue;
+        }
+
+        const bool want_pc = any_pc && q8pc_on() && q8pc_shape_ok(s0);
+        if (want_pc) {
+            for (const auto & e : subs) {
+                if (e.is_pc) {
+                    q8pc_unpack_inplace(e.ptr, e.pc_rows, e.pc_k, stream);
+                } else if (e.is_wp) {
+                    ggml_cuda_q8wp_permute_inplace(e.ptr, (int64_t) (e.sz / nb01), K, false, stream);
+                } else {
+                    q8ip_permute_inplace(e.ptr, (int64_t) (e.sz / nb01), K, false, stream);
+                }
+            }
+            q8pc_pack_inplace((char *) lo, N, K, stream);
+            {
+                std::lock_guard<std::mutex> lk(q8ip_mu);
+                for (const auto & e : subs) {
+                    q8pc_set.erase(e.ptr);
+                    q8ip_wp.erase(e.ptr);
+                    if (q8ip_packed.erase(e.ptr) > 0) {
+                        q8ip_count.fetch_sub(1);
+                    }
+                }
+                q8pc_set[lo]    = { s0->buffer, K, N };
+                q8ip_packed[lo] = total;
+                q8ip_count.fetch_add(1);
+            }
+            ++n_coal_pc;
+        } else {
+            const char * cur = lo;
+            for (const auto & e : subs) {
+                if (e.ptr > cur) {
+                    q8ip_permute_inplace((char *) cur, (int64_t) ((e.ptr - cur) / nb01), K, true, stream);
+                }
+                if (e.is_pc) {
+                    q8pc_unpack_inplace(e.ptr, e.pc_rows, e.pc_k, stream);
+                    q8ip_permute_inplace(e.ptr, (int64_t) (e.sz / nb01), K, true, stream);
+                } else if (e.is_wp) {
+                    ggml_cuda_q8wp_permute_inplace(e.ptr, (int64_t) (e.sz / nb01), K, false, stream);
+                    q8ip_permute_inplace(e.ptr, (int64_t) (e.sz / nb01), K, true, stream);
+                }
+                cur = e.ptr + e.sz;
+            }
+            if (cur < hi) {
+                q8ip_permute_inplace((char *) cur, (int64_t) ((hi - cur) / nb01), K, true, stream);
+            }
+            {
+                std::lock_guard<std::mutex> lk(q8ip_mu);
+                for (const auto & e : subs) {
+                    q8pc_set.erase(e.ptr);
+                    q8ip_wp.erase(e.ptr);
+                    if (q8ip_packed.erase(e.ptr) > 0) {
+                        q8ip_count.fetch_sub(1);
+                    }
+                }
+                q8ip_packed[lo] = total;
+                q8ip_count.fetch_add(1);
+            }
+            ++n_coal_st;
+        }
+    }
+    if (n_coal_pc > 0 || n_coal_st > 0) {
+        GGML_LOG_INFO("ggml_cuda_q8ip: coalesced %d I8PC + %d V5I stage-packed concat weight(s) in place\n",
+            n_coal_pc, n_coal_st);
+        fprintf(stderr, "[ggml_cuda_q8ip] coalesced %d I8PC + %d V5I stage-packed concat weight(s) in place\n",
+            n_coal_pc, n_coal_st);
     }
 }
 
