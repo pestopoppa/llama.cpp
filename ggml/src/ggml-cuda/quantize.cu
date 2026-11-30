@@ -779,8 +779,12 @@ void quantize_row_q8_1_cuda(
 
     const bool is_1d = ne1 == 1 && ne2 == 1 && ne3 == 1;
     const bool is_cdna2 = ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_CDNA2;
-    // ds_mode: 0 = Q8_0 (d only), 2 = Q4_K (exact int16 qsum, C6-Q4-MMVQ-FIX), 1 = float sum
-    const int ds_mode = (type_src0 == GGML_TYPE_Q8_0) ? 0 : (type_src0 == GGML_TYPE_Q4_K ? 2 : 1);
+    // ds_mode: 0 = d only (skip sum reduction), 2 = Q4_K (exact int16 qsum, C6-Q4-MMVQ-FIX), 1 = float sum
+    // Q8_0, MXFP4, IQ4_NL, IQ4_XS, and IQ3_S only read __low2float(bq8_1->ds) (never ds.y / sum).
+    const int ds_mode = (type_src0 == GGML_TYPE_Q8_0 || type_src0 == GGML_TYPE_MXFP4 ||
+                         type_src0 == GGML_TYPE_IQ4_NL || type_src0 == GGML_TYPE_IQ4_XS ||
+                         type_src0 == GGML_TYPE_IQ3_S) ? 0
+                      : (type_src0 == GGML_TYPE_Q4_K ? 2 : 1);
 
     static const bool use_vec4_env = [] {
         const char * e = getenv("GGML_HIP_QUANT_Q81_VEC4");

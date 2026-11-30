@@ -808,6 +808,24 @@ static constexpr __device__ ggml_cuda_mmq_write_back_t ggml_cuda_mmq_get_write_b
 
 // ---------------------------------------------------------------------------------------------
 
+static constexpr __device__ bool ggml_cuda_mmq_use_iq3s_lds(ggml_type type) {
+#if defined(GGML_USE_HIP) && defined(CDNA)
+    return type == GGML_TYPE_IQ3_S;
+#else
+    GGML_UNUSED(type);
+    return false;
+#endif
+}
+
+static __host__ bool ggml_cuda_mmq_use_iq3s_lds(ggml_type type, int cc) {
+#if defined(GGML_USE_HIP)
+    return type == GGML_TYPE_IQ3_S && GGML_CUDA_CC_IS_CDNA(cc);
+#else
+    GGML_UNUSED_VARS(type, cc);
+    return false;
+#endif
+}
+
 template <ggml_type type, int J, bool fallback, bool fixup>
 static __device__ __forceinline__ void mul_mat_q_process_tile(
         const char * __restrict__ x, const int offset_x, const int * __restrict__ y,
@@ -819,12 +837,13 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     constexpr int              nwarps     = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
     constexpr int              qk         = ggml_cuda_type_traits<type>::qk;
     constexpr int              I          = ggml_cuda_mmq_get_I(type, J, fallback);
-    constexpr ggml_cuda_mmq_load_tiles_t load_tiles = ggml_cuda_mmq_get_load_tiles<type, J, fallback>();
+    [[maybe_unused]] constexpr ggml_cuda_mmq_load_tiles_t load_tiles = ggml_cuda_mmq_get_load_tiles<type, J, fallback>();
     constexpr ggml_cuda_mmq_vec_dot_t    vec_dot    = ggml_cuda_mmq_get_vec_dot<type, J, fallback>();
     constexpr ggml_cuda_mmq_write_back_t write_back = ggml_cuda_mmq_get_write_back<type, J, fallback>();
 
     extern __shared__ int data_mul_mat_q[];
-    int * tile_y = data_mul_mat_q + J;
+    constexpr int iq3s_grid_offset = ggml_cuda_mmq_use_iq3s_lds(type) ? 512 : 0;
+    int * tile_y = data_mul_mat_q + J + iq3s_grid_offset;
     int * tile_x = tile_y + GGML_PAD(J*MMQ_TILE_Y_K, nwarps*warp_size);
 
 #if defined(BLACKWELL_MMA_AVAILABLE)
@@ -842,7 +861,13 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
 
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
-        load_tiles(x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x);
+        if constexpr (ggml_cuda_mmq_use_iq3s_lds(type)) {
+            const uint32_t * s_iq3s_grid = (const uint32_t *) (data_mul_mat_q + J);
+            ggml_cuda_mmq_load_tiles_iq3_s_grid<type, J, fallback>(
+                x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x, s_iq3s_grid);
+        } else {
+            load_tiles(x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x);
+        }
         {
             const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
 #pragma unroll
@@ -922,6 +947,15 @@ static __global__ void mul_mat_q(
         }
 
         ids_dst_shared[j] = j;
+    }
+    if constexpr (ggml_cuda_mmq_use_iq3s_lds(type)) {
+        uint32_t * s_iq3s_grid = (uint32_t *) (ids_dst_shared + J);
+        constexpr int nthreads = nwarps * warp_size;
+        const int tid = threadIdx.y * warp_size + threadIdx.x;
+#pragma unroll
+        for (int g = tid; g < 512; g += nthreads) {
+            s_iq3s_grid[g] = iq3s_grid[g];
+        }
     }
     __syncthreads();
 
@@ -1275,10 +1309,11 @@ struct mmq_args {
 };
 
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {
-    const size_t nbs_ids = config.J*sizeof(int);
-    const size_t nbs_x = ggml_cuda_mmq_get_nbytes_shared_x(config, cc);
-    const size_t nbs_y = config.J * (sizeof(block_q8_1_mmq));
-    return nbs_ids + nbs_x + GGML_PAD(nbs_y, config.nthreads*sizeof(int));
+    const size_t nbs_ids  = config.J*sizeof(int);
+    const size_t nbs_iq3s = ggml_cuda_mmq_use_iq3s_lds(config.type, cc) ? 512*sizeof(uint32_t) : 0;
+    const size_t nbs_x    = ggml_cuda_mmq_get_nbytes_shared_x(config, cc);
+    const size_t nbs_y    = config.J * (sizeof(block_q8_1_mmq));
+    return nbs_ids + nbs_iq3s + nbs_x + GGML_PAD(nbs_y, config.nthreads*sizeof(int));
 }
 
 template <ggml_type type, int J, bool fallback>
