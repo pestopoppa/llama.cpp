@@ -161,8 +161,12 @@ int llama_server(common_params & params, int argc, char ** argv) {
                 params.speculative.types.end(),
                 COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != params.speculative.types.end();
         if (spec_dspark && params.n_parallel != 1) {
-            SRV_ERR("%s", "draft-dspark currently requires --parallel 1; multi-slot mode is disabled pending resolution of llama.cpp issue #26741\n");
-            return 1;
+            const char * allow_ms = std::getenv("LLAMA_DSPARK_ALLOW_MULTI_SLOT");
+            if (!allow_ms || std::atoi(allow_ms) == 0) {
+                SRV_ERR("%s", "draft-dspark currently requires --parallel 1; multi-slot mode is disabled pending resolution of llama.cpp issue #26741 (set LLAMA_DSPARK_ALLOW_MULTI_SLOT=1 to test)\n");
+                return 1;
+            }
+            SRV_WRN("draft-dspark multi-slot enabled via LLAMA_DSPARK_ALLOW_MULTI_SLOT=1 (n_parallel=%d)\n", params.n_parallel);
         }
     }
 

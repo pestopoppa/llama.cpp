@@ -898,7 +898,8 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
     }
     ggml_barrier(params->threadpool);
 
-    bool slab_ok = iqk_mmid_slab_enabled() && ids->ne[1] >= 2 && ids->ne[1] <= 8;
+    const int64_t slab_max_ntok = (tA == GGML_TYPE_MXFP4) ? 32 : 8;
+    bool slab_ok = iqk_mmid_slab_enabled() && ids->ne[1] >= 2 && ids->ne[1] <= slab_max_ntok;
     const int64_t base_gran = slab_ok ? iqk_mul_mat_moe_row_granularity(tA) : 1;
     const int64_t slab_gran = (slab_ok && tA == GGML_TYPE_Q8_0 && iqk_q8_0_zmm_enabled() && ne01 % 16 == 0)
         ? 16
@@ -913,21 +914,28 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
         const int64_t cne1 = matrix_row_counts[cur_a];
         if (cne1 == 0) continue;
         if (cne1 > max_cne1) max_cne1 = cne1;
-        if (cne1 > 8 || iqk_dequant_type(tA, (int) cne1) != tA) {
+        if (tA != GGML_TYPE_MXFP4 && cne1 > 8) {
             slab_ok = false;
             break;
         }
         ++n_active;
-        const unsigned count_bit = 1u << cne1;
-        if (checked_counts & count_bit) continue;
-        checked_counts |= count_bit;
         const char * A = (const char *) src0->data + (size_t) cur_a * src0->nb[2];
         const iqk_mmid * rmap = matrix_rows + (size_t) cur_a * n_ids * ids->ne[1];
-        // Check each kernel selection on every thread before assigning any rows.
-        if (!iqk_mul_mat_moe_rows(ne01, cne1, ne10, (int) ne11,
-                tA, A, src0->nb[1], activation_type, qact, act_row,
-                (float *) dst->data, dst->nb[1], dst->nb[2], rmap, 0, 0)) {
-            slab_ok = false;
+        for (int64_t off = 0; slab_ok && off < cne1; off += 8) {
+            const int64_t chunk = (cne1 - off) > 8 ? 8 : (cne1 - off);
+            if (iqk_dequant_type(tA, (int) chunk) != tA) {
+                slab_ok = false;
+                break;
+            }
+            const unsigned count_bit = 1u << chunk;
+            if (checked_counts & count_bit) continue;
+            checked_counts |= count_bit;
+            // Check each kernel selection on every thread before assigning any rows.
+            if (!iqk_mul_mat_moe_rows(ne01, chunk, ne10, (int) ne11,
+                    tA, A, src0->nb[1], activation_type, qact, act_row,
+                    (float *) dst->data, dst->nb[1], dst->nb[2], rmap + off, 0, 0)) {
+                slab_ok = false;
+            }
         }
     }
     const int64_t units_per_expert = slab_ok ? ne01 / slab_gran : 0;
@@ -969,12 +977,17 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
             const int64_t unit0 = (local0 + cne1 - 1) / cne1;
             const int64_t unit1 = (local1 + cne1 - 1) / cne1;
             work_prefix += expert_work;
-            if (unit0 < unit1 && !iqk_mul_mat_moe_rows(ne01, cne1, ne10, (int) ne11,
-                    tA, A, src0->nb[1],
-                    activation_type, qact, act_row,
-                    (float *) dst->data, dst->nb[1], dst->nb[2],
-                    rmap, unit0 * slab_gran, (unit1 - unit0) * slab_gran)) {
-                return false;
+            if (unit0 < unit1) {
+                for (int64_t off = 0; off < cne1; off += 8) {
+                    const int64_t chunk = (cne1 - off) > 8 ? 8 : (cne1 - off);
+                    if (!iqk_mul_mat_moe_rows(ne01, chunk, ne10, (int) ne11,
+                            tA, A, src0->nb[1],
+                            activation_type, qact, act_row,
+                            (float *) dst->data, dst->nb[1], dst->nb[2],
+                            rmap + off, unit0 * slab_gran, (unit1 - unit0) * slab_gran)) {
+                        return false;
+                    }
+                }
             }
             continue;
         }
@@ -982,12 +995,17 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
             const int64_t first = u0 > expert_unit ? u0 : expert_unit;
             const int64_t end = u1 < expert_unit + units_per_expert ? u1 : expert_unit + units_per_expert;
             // Each row keeps its activation bytes, kernel and reduction order.
-            if (first < end && !iqk_mul_mat_moe_rows(ne01, cne1, ne10, (int) ne11,
-                    tA, A, src0->nb[1],
-                    activation_type, qact, act_row,
-                    (float *) dst->data, dst->nb[1], dst->nb[2],
-                    rmap, (first - expert_unit) * slab_gran, (end - first) * slab_gran)) {
-                return false;
+            if (first < end) {
+                for (int64_t off = 0; off < cne1; off += 8) {
+                    const int64_t chunk = (cne1 - off) > 8 ? 8 : (cne1 - off);
+                    if (!iqk_mul_mat_moe_rows(ne01, chunk, ne10, (int) ne11,
+                            tA, A, src0->nb[1],
+                            activation_type, qact, act_row,
+                            (float *) dst->data, dst->nb[1], dst->nb[2],
+                            rmap + off, (first - expert_unit) * slab_gran, (end - first) * slab_gran)) {
+                        return false;
+                    }
+                }
             }
             expert_unit += units_per_expert;
             continue;
@@ -1347,11 +1365,23 @@ extern "C" bool ggml_iqk_try_moe_up_gate_slab(
     }
 
     // -----------------------------------------------------------------------
-    // Multi-token spec-verify path (n_tok in 2..8): parallel src1 quantization,
-    // 1 barrier, weighted flat-slab fused up+gate+clamp+SwiGLU.
+    // Multi-token spec-verify / multi-slot path (n_tok in 2..32 for MXFP4):
+    // parallel src1 quantization, 1 barrier, weighted flat-slab fused
+    // up+gate+clamp+SwiGLU with 8-row expert chunking when cne1 > 8.
+    // Non-MXFP4 (IQ3_S/IQ4_XS/IQ4_NL) keep the unfused IQ3S_REUSE multi-token
+    // path at n_tok > 1 unless opted in via GGML_IQK_FUSE_UPGATE_ALL_MT=1.
     // -----------------------------------------------------------------------
-    if (n_tok < 2 || n_tok > 8) {
+    if (n_tok < 2 || n_tok > 32) {
         return false;
+    }
+    if (tA != GGML_TYPE_MXFP4) {
+        static const bool all_mt = []() {
+            const char * s = getenv("GGML_IQK_FUSE_UPGATE_ALL_MT");
+            return s && atoi(s) != 0;
+        }();
+        if (!all_mt || n_tok > 8) {
+            return false;
+        }
     }
 
     const size_t q8k_act = (size_t) ggml_type_size(GGML_TYPE_Q8_K) * (size_t) ggml_nelements(src1) /
@@ -1415,22 +1445,25 @@ extern "C" bool ggml_iqk_try_moe_up_gate_slab(
     for (int cur_a = 0; slab_ok && cur_a < n_as; ++cur_a) {
         const int64_t cne1 = matrix_row_counts[cur_a];
         if (cne1 == 0) continue;
-        if (cne1 > 8 || iqk_dequant_type(tA, (int) cne1) != tA) {
-            slab_ok = false;
-            break;
-        }
-        const unsigned count_bit = 1u << cne1;
-        if (checked_counts & count_bit) continue;
-        checked_counts |= count_bit;
         const char * Au = (const char *) Wu->data + (size_t) cur_a * Wu->nb[2];
         const char * Ag = (const char *) Wg->data + (size_t) cur_a * Wg->nb[2];
         const iqk_mmid * rmap = matrix_rows + (size_t) cur_a * n_ids * n_tok;
-        if (!iqk_moe_fused_up_gate_rows(ne01, cne1, ne10, (int) ne11, (int) GGML_UNARY_OP_SILU,
-                tA, Au, Ag, Wu->nb[1],
-                activation_type, qact, act_row,
-                (float *) glu->data, glu->nb[1], glu->nb[2],
-                rmap, limit, 0, 0)) {
-            slab_ok = false;
+        for (int64_t off = 0; slab_ok && off < cne1; off += 8) {
+            const int64_t chunk = (cne1 - off) > 8 ? 8 : (cne1 - off);
+            if (iqk_dequant_type(tA, (int) chunk) != tA) {
+                slab_ok = false;
+                break;
+            }
+            const unsigned count_bit = 1u << chunk;
+            if (checked_counts & count_bit) continue;
+            checked_counts |= count_bit;
+            if (!iqk_moe_fused_up_gate_rows(ne01, chunk, ne10, (int) ne11, (int) GGML_UNARY_OP_SILU,
+                    tA, Au, Ag, Wu->nb[1],
+                    activation_type, qact, act_row,
+                    (float *) glu->data, glu->nb[1], glu->nb[2],
+                    rmap + off, limit, 0, 0)) {
+                slab_ok = false;
+            }
         }
     }
     if (!slab_ok) {
@@ -1474,13 +1507,16 @@ extern "C" bool ggml_iqk_try_moe_up_gate_slab(
             const char * Au = (const char *) Wu->data + (size_t) cur_a * Wu->nb[2];
             const char * Ag = (const char *) Wg->data + (size_t) cur_a * Wg->nb[2];
             const iqk_mmid * rmap = matrix_rows + (size_t) cur_a * n_ids * n_tok;
-            if (!iqk_moe_fused_up_gate_rows(ne01, cne1, ne10, (int) ne11, (int) GGML_UNARY_OP_SILU,
-                    tA, Au, Ag, Wu->nb[1],
-                    activation_type, qact, act_row,
-                    (float *) glu->data, glu->nb[1], glu->nb[2],
-                    rmap, limit,
-                    unit0 * slab_gran, (unit1 - unit0) * slab_gran)) {
-                GGML_ABORT("IQK fused up-gate multi-tok preflight mismatch");
+            for (int64_t off = 0; off < cne1; off += 8) {
+                const int64_t chunk = (cne1 - off) > 8 ? 8 : (cne1 - off);
+                if (!iqk_moe_fused_up_gate_rows(ne01, chunk, ne10, (int) ne11, (int) GGML_UNARY_OP_SILU,
+                        tA, Au, Ag, Wu->nb[1],
+                        activation_type, qact, act_row,
+                        (float *) glu->data, glu->nb[1], glu->nb[2],
+                        rmap + off, limit,
+                        unit0 * slab_gran, (unit1 - unit0) * slab_gran)) {
+                    GGML_ABORT("IQK fused up-gate multi-tok preflight mismatch");
+                }
             }
         }
     }
