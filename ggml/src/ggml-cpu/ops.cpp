@@ -4242,59 +4242,64 @@ static void ggml_compute_forward_rms_norm_f32(
     memcpy(&eps, dst_rms_norm->op_params, sizeof(float));
     GGML_ASSERT(eps >= 0.0f);
 
-    // TODO: optimize
-    for (int64_t i03 = 0; i03 < ne03; i03++) {
-        for (int64_t i02 = 0; i02 < ne02; i02++) {
-            for (int64_t i01 = ith; i01 < ne01; i01 += nth) {
-                const float * x = (float *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
+    // Flatten (ne01, ne02, ne03) across threads so shapes with ne01==1, ne02>>1 (e.g. Q38FN indexer
+    // [128, 1, N] / QK-norm) parallelize across all threads with contiguous cache-line ranges (bit-identical).
+    const int64_t nr  = ne01 * ne02 * ne03;
+    const int64_t ir0 = (nr * ith) / nth;
+    const int64_t ir1 = (nr * (ith + 1)) / nth;
+    const int64_t ne01_ne02 = ne01 * ne02;
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t i03 = ir / ne01_ne02;
+        const int64_t rem = ir - i03 * ne01_ne02;
+        const int64_t i02 = rem / ne01;
+        const int64_t i01 = rem - i02 * ne01;
+        const float * x = (float *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
 
-                double sum0 = 0.0, sum1 = 0.0, sum2 = 0.0, sum3 = 0.0;
-                double sum4 = 0.0, sum5 = 0.0, sum6 = 0.0, sum7 = 0.0;
-                int64_t i00 = 0;
-                for (; i00 + 7 < ne00; i00 += 8) {
-                    sum0 += (double)(x[i00 + 0] * x[i00 + 0]);
-                    sum1 += (double)(x[i00 + 1] * x[i00 + 1]);
-                    sum2 += (double)(x[i00 + 2] * x[i00 + 2]);
-                    sum3 += (double)(x[i00 + 3] * x[i00 + 3]);
-                    sum4 += (double)(x[i00 + 4] * x[i00 + 4]);
-                    sum5 += (double)(x[i00 + 5] * x[i00 + 5]);
-                    sum6 += (double)(x[i00 + 6] * x[i00 + 6]);
-                    sum7 += (double)(x[i00 + 7] * x[i00 + 7]);
-                }
-                ggml_float sum = sum0;
-                sum += sum1;
-                sum += sum2;
-                sum += sum3;
-                sum += sum4;
-                sum += sum5;
-                sum += sum6;
-                sum += sum7;
-                for (; i00 < ne00; i00++) {
-                    sum += (ggml_float)(x[i00] * x[i00]);
-                }
+        double sum0 = 0.0, sum1 = 0.0, sum2 = 0.0, sum3 = 0.0;
+        double sum4 = 0.0, sum5 = 0.0, sum6 = 0.0, sum7 = 0.0;
+        int64_t i00 = 0;
+        for (; i00 + 7 < ne00; i00 += 8) {
+            sum0 += (double)(x[i00 + 0] * x[i00 + 0]);
+            sum1 += (double)(x[i00 + 1] * x[i00 + 1]);
+            sum2 += (double)(x[i00 + 2] * x[i00 + 2]);
+            sum3 += (double)(x[i00 + 3] * x[i00 + 3]);
+            sum4 += (double)(x[i00 + 4] * x[i00 + 4]);
+            sum5 += (double)(x[i00 + 5] * x[i00 + 5]);
+            sum6 += (double)(x[i00 + 6] * x[i00 + 6]);
+            sum7 += (double)(x[i00 + 7] * x[i00 + 7]);
+        }
+        ggml_float sum = sum0;
+        sum += sum1;
+        sum += sum2;
+        sum += sum3;
+        sum += sum4;
+        sum += sum5;
+        sum += sum6;
+        sum += sum7;
+        for (; i00 < ne00; i00++) {
+            sum += (ggml_float)(x[i00] * x[i00]);
+        }
 
-                const float mean  = sum/ne00;
-                const float scale = 1.0f/sqrtf(mean + eps);
+        const float mean  = sum/ne00;
+        const float scale = 1.0f/sqrtf(mean + eps);
 
-                // if you hit this, likely you got an inf somewhere earlier
-                assert(scale > 0.0f);
+        // if you hit this, likely you got an inf somewhere earlier
+        assert(scale > 0.0f);
 
-                float * y = (float *) ((char *) dst->data + i01*nb1 + i02*nb2 + i03*nb3);
+        float * y = (float *) ((char *) dst->data + i01*nb1 + i02*nb2 + i03*nb3);
 
-                if constexpr (FUSE_OP == GGML_RMS_NORM_FUSE_OP_MUL) {
-                    const int64_t i11 = i01 % ne11;
-                    const int64_t i12 = i02 % ne12;
-                    const int64_t i13 = i03 % ne13;
-                    const float * w = (float *) ((char *) src1->data + i11*nb11 + i12*nb12 + i13*nb13);
+        if constexpr (FUSE_OP == GGML_RMS_NORM_FUSE_OP_MUL) {
+            const int64_t i11 = i01 % ne11;
+            const int64_t i12 = i02 % ne12;
+            const int64_t i13 = i03 % ne13;
+            const float * w = (float *) ((char *) src1->data + i11*nb11 + i12*nb12 + i13*nb13);
 
-                    for (int64_t i00 = 0; i00 < ne00; i00++) {
-                        y[i00] = x[i00] * scale * w[i00];
-                    }
-                } else {
-                    for (int64_t i00 = 0; i00 < ne00; i00++) {
-                        y[i00] = x[i00] * scale;
-                    }
-                }
+            for (int64_t i00 = 0; i00 < ne00; i00++) {
+                y[i00] = x[i00] * scale * w[i00];
+            }
+        } else {
+            for (int64_t i00 = 0; i00 < ne00; i00++) {
+                y[i00] = x[i00] * scale;
             }
         }
     }
