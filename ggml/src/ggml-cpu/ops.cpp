@@ -9,12 +9,12 @@
 #include "vec.h"
 #ifdef GGML_IQK_FLASH_ATTENTION
 #include "iqk/iqk_mul_mat.h" // AKX-ALL-LB4: iqk_flash_attn_noalibi
-#include <atomic>
 #include <functional>
 #include <climits>
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <cstdlib>
 #include <cstring>
