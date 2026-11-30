@@ -14,11 +14,13 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstring>
+#include <deque>
 #include <forward_list>
 #include <limits>
 #include <map>
 #include <queue>
 #include <set>
+#include <string_view>
 #include <unordered_map>
 
 //
@@ -271,7 +273,6 @@ struct llm_bigram_bpe {
     using queue = llama_priority_queue<llm_bigram_bpe, queue_storage, comparator>;
     llm_symbol::index left;
     llm_symbol::index right;
-    std::string text;
     int rank;
     size_t size;
 };
@@ -649,13 +650,9 @@ struct llm_tokenizer_bpe_session {
                 auto & left_symbol = symbols[bigram.left];
                 auto & right_symbol = symbols[bigram.right];
 
-                if (left_symbol.n == 0 || right_symbol.n == 0) {
-                    continue;
-                }
-                std::string left_token = std::string(left_symbol.text, left_symbol.n);
-                std::string right_token = std::string(right_symbol.text, right_symbol.n);
-                if (left_token + right_token != bigram.text) {
-                    continue;  // Skip this bigram if it's outdated
+                if (left_symbol.n == 0 || right_symbol.n == 0 ||
+                    left_symbol.n + right_symbol.n != bigram.size) {
+                    continue;  // Skip this bigram if it's outdated (#32859 length-based staleness check)
                 }
 
                 // merge the right sym into the left one
@@ -727,12 +724,10 @@ private:
         if (left == -1 || right == -1) {
             return;
         }
-        std::string left_token  = std::string(symbols[left].text,  symbols[left].n);
-        std::string right_token = std::string(symbols[right].text, symbols[right].n);
+        const std::string_view left_token (symbols[left].text,  symbols[left].n);
+        const std::string_view right_token(symbols[right].text, symbols[right].n);
 
-        int rank_found = -1;
-
-        rank_found = vocab.find_bpe_rank(left_token, right_token);
+        const int rank_found = vocab.find_bpe_rank(left_token, right_token);
 
         if (rank_found < 0) {
             return;
@@ -742,7 +737,6 @@ private:
 
         bigram.left  = left;
         bigram.right = right;
-        bigram.text  = left_token + right_token;
         bigram.size  = left_token.size() + right_token.size();
         bigram.rank  = rank_found;
 
@@ -1825,12 +1819,13 @@ struct llama_vocab::impl {
     std::vector<llama_token> cache_special_tokens;
     std::vector<std::string> cache_token_to_piece; // llama_token_to_piece(special = true);
     struct pair_hash {
-        size_t operator()(const std::pair<std::string, std::string> & p) const {
-            return std::hash<std::string>{}(p.first) ^  //create some hash for pair
-                   (std::hash<std::string>{}(p.second) << 1);
+        size_t operator()(const std::pair<std::string_view, std::string_view> & p) const {
+            return std::hash<std::string_view>{}(p.first) ^
+                   (std::hash<std::string_view>{}(p.second) << 1);
         }
     };
-    std::unordered_map<std::pair<std::string, std::string>, int, pair_hash> bpe_ranks;
+    std::deque<std::string> bpe_rank_strings;
+    std::unordered_map<std::pair<std::string_view, std::string_view>, int, pair_hash> bpe_ranks;
 
     // set of all tokens that cause "end of generation"
     std::set<llama_token> special_eog_ids;
@@ -1999,7 +1994,9 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
                         second = word.substr(pos + 1);
                     }
 
-                    bpe_ranks.emplace(std::make_pair(first, second), i);
+                    const std::string & s1 = bpe_rank_strings.emplace_back(std::move(first));
+                    const std::string & s2 = bpe_rank_strings.emplace_back(std::move(second));
+                    bpe_ranks.emplace(std::make_pair(std::string_view(s1), std::string_view(s2)), i);
                 }
             }
 
@@ -2090,7 +2087,9 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
                         second = word.substr(pos + 1);
                     }
 
-                    bpe_ranks.emplace(std::make_pair(first, second), i);
+                    const std::string & s1 = bpe_rank_strings.emplace_back(std::move(first));
+                    const std::string & s2 = bpe_rank_strings.emplace_back(std::move(second));
+                    bpe_ranks.emplace(std::make_pair(std::string_view(s1), std::string_view(s2)), i);
                 }
             }
 
@@ -4015,9 +4014,9 @@ int llama_vocab::max_token_len() const {
     return pimpl->max_token_len;
 }
 
-int llama_vocab::find_bpe_rank(const std::string & token_left, const std::string & token_right) const {
-    GGML_ASSERT(token_left.find(' ')   == std::string::npos);
-    GGML_ASSERT(token_right.find(' ')  == std::string::npos);
+int llama_vocab::find_bpe_rank(std::string_view token_left, std::string_view token_right) const {
+    GGML_ASSERT(token_left.find(' ')   == std::string_view::npos);
+    GGML_ASSERT(token_right.find(' ')  == std::string_view::npos);
 
     auto it = pimpl->bpe_ranks.find(std::make_pair(token_left, token_right));
     if (it == pimpl->bpe_ranks.end()) {
@@ -4031,7 +4030,12 @@ std::vector<std::string> llama_vocab::get_bpe_merges() const {
     std::vector<std::string> result(pimpl->bpe_ranks.size());
 
     for (const auto & pair : pimpl->bpe_ranks) {
-        result[pair.second] = pair.first.first + " " + pair.first.second;
+        std::string merge;
+        merge.reserve(pair.first.first.size() + 1 + pair.first.second.size());
+        merge.append(pair.first.first);
+        merge.push_back(' ');
+        merge.append(pair.first.second);
+        result[pair.second] = std::move(merge);
     }
 
     return result;
