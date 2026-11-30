@@ -2528,6 +2528,16 @@ extern "C" {
     // device buffer of `key` on every device of the backend; synchronous (returns once the data is on the device).
     typedef bool (*ggml_backend_fa_rows_set_t)(int32_t key, const int32_t * rows, int64_t n_rows, int64_t n_slices);
 
+    // [TAG_FA_SPLIT_KV_OVERRIDE] per-node override of the CPU split-across-KV decode path (op_params[5]):
+    // 0 = follow GGML_FA_SPLIT_KV (default), 1 = force on, 2 = force off. Lets one graph (e.g. an MTP draft
+    // head) choose the path without changing the process-wide env.
+    GGML_API void ggml_flash_attn_ext_set_split_kv(
+            struct ggml_tensor * a,
+            int32_t              mode);
+
+    GGML_API int32_t ggml_flash_attn_ext_get_split_kv(
+            const struct ggml_tensor * a);
+
     GGML_API void ggml_flash_attn_ext_add_sinks(
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);

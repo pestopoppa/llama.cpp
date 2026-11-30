@@ -10693,7 +10693,8 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 
 #ifdef GGML_IQK_FLASH_ATTENTION
     // AKX-ALL-LB4: iqk CPU flash attention (never under use_ref; falls back for anything it does not cover)
-    if (ggml_iqk_try_flash_attn_ext(params, dst)) {
+    // [TAG_FA_SPLIT_KV_OVERRIDE] a node forced onto the split-KV path (op_params[5] == 1) skips iqk so the path runs
+    if (ggml_get_op_params_i32(dst, 5) != 1 && ggml_iqk_try_flash_attn_ext(params, dst)) {
         return;
     }
 #endif
@@ -10722,12 +10723,15 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         const char * e = getenv("GGML_CPU_FA_SPLIT_KV");
         return e ? (atoi(e) != 0) : true; // C16: default ON (=0 disables)
     }();
-    // Under the knob, N == 1 takes the split path too, even with GGML_FA_SPLIT_KV=0 (the C10 serving env): every
-    // width 1..MAX_N then uses the same KV chunking and merge order, so the INF-70 1-row vs n-row consistency
-    // that GGML_FA_SPLIT_KV=0 buys is kept (both widths split) instead of broken (only the n-row width split).
-    const bool split_kv_rows_ok = cpu_fa_split_kv_batch
+    // [TAG_FA_SPLIT_KV_OVERRIDE] per-node override (op_params[5]): 1 = force on, 2 = force off, else env
+    const int32_t split_kv_mode = ggml_get_op_params_i32(dst, 5);
+    const bool split_kv_rows_ok = split_kv_mode == 1
         ? (neq1 >= 1 && neq1 <= GGML_CPU_FA_SPLIT_KV_MAX_N)
-        : (neq1 == 1 && fa_split_kv_enabled);
+        : (split_kv_mode == 2
+            ? false
+            : (cpu_fa_split_kv_batch
+                ? (neq1 >= 1 && neq1 <= GGML_CPU_FA_SPLIT_KV_MAX_N)
+                : (neq1 == 1 && fa_split_kv_enabled)));
     const bool use_split_kv_path = split_kv_rows_ok && !use_ref && neq3 == 1 && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
 
     if (use_split_kv_path) {
