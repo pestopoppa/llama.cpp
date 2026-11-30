@@ -58,6 +58,15 @@ static int ggml_cuda_fattn_cdna_d256_mma_min_rows() {
     return min_rows;
 }
 
+// CDNA2 (gfx90a) MFMA FlashAttention for DKQ=512, DV=512 (DS41F GQA=64; replaces 5,600 B/lane spilling tile<512,512>).
+static bool ggml_cuda_fattn_cdna_d512_mma() {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_FA_CDNA_D512_MMA");
+        return !(e && atoi(e) == 0);
+    }();
+    return enabled;
+}
+
 template <int DV, int ncols1, int ncols2>
 static void launch_fattn_vec(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel, const int nwarps, const size_t nbytes_shared,
@@ -317,6 +326,21 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
             break;
         case 512:
             GGML_ASSERT(V->ne[0] == 512);
+            if (amd_mfma_available(cc) && Q->ne[2] % K->ne[2] == 0) {
+                const int gqa_ratio = Q->ne[2] / K->ne[2];
+                if (gqa_ratio % 32 == 0 && Q->ne[1] == 1) {
+                    ggml_cuda_flash_attn_ext_mma_f16_case<512, 512, 1, 32>(ctx, dst);
+                    break;
+                }
+                if (gqa_ratio % 16 == 0 && Q->ne[1] == 2) {
+                    ggml_cuda_flash_attn_ext_mma_f16_case<512, 512, 2, 16>(ctx, dst);
+                    break;
+                }
+                if (gqa_ratio % 16 == 0 && Q->ne[1] == 1) {
+                    ggml_cuda_flash_attn_ext_mma_f16_case<512, 512, 1, 16>(ctx, dst);
+                    break;
+                }
+            }
             ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2<512, 512>(ctx, dst);
             break;
         case 576: {
@@ -674,6 +698,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_ex(const int device, co
         return BEST_FATTN_KERNEL_TILE;
     }
 
+    if (amd_mfma_available(cc) && Q->ne[0] == 512 && V->ne[0] == 512 && gqa_opt_applies && ggml_cuda_fattn_cdna_d512_mma()) {
+        return BEST_FATTN_KERNEL_MMA_F16;
+    }
+
     // AMD MFMA needs a certain minimum batch size to outscale the tile kernel for large head sizes.
     // CDNA D=256 crossover override (GGML_CUDA_FA_CDNA_D256_MMA_MIN_ROWS): MMA from min_rows on; below it skip the
     // upstream MFMA crossover and fall through to the tile/vec selection at the end of this function.
@@ -831,6 +859,13 @@ static const char * ggml_cuda_fattn_kernel_stub_why(const int device, const best
 #if defined(GGML_USE_HIP)
             if (!amd_mfma_available(cc) && !amd_wmma_available(cc)) {
                 return "mma: no AMD MFMA/WMMA";
+            }
+            if (amd_wmma_available(cc) && DKQ > 128) {
+                return "mma: DKQ > 128 compiled out on AMD WMMA";
+            }
+            if (amd_mfma_available(cc) && DKQ > 256 &&
+                    !(DKQ == 320 && DV == 256) && !(DKQ == 512 && DV == 512)) {
+                return "mma: DKQ > 256 compiled out on AMD MFMA";
             }
 #endif
             if (softcap && !(DKQ == 128 || DKQ == 256 || DKQ == 512)) {
