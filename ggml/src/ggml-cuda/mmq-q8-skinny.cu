@@ -41,7 +41,7 @@ static int q8sk_env_int(const char * name, int def) {
 }
 
 struct q8sk_cfg {
-    bool enabled; int mmin; int mmax; int waves; int64_t max_bytes;
+    bool enabled; bool det; int mmin; int mmax; int waves; int64_t max_bytes;
 };
 
 // Shape gate (derived post hoc from gate r5, 2026-11-05, MI210, 39 cells x M 5/8/16): the fast path beat C6 on every
@@ -55,6 +55,7 @@ static const q8sk_cfg & q8sk_get_cfg() {
     static const q8sk_cfg cfg = [] {
         q8sk_cfg c;
         c.enabled = q8sk_env_int("GGML_HIP_Q8_SKINNY", 1) != 0;
+        c.det     = q8sk_env_int("GGML_HIP_Q8_SKINNY_DET", 1) != 0;
         c.mmin    = std::max(2, q8sk_env_int("GGML_HIP_Q8_SKINNY_MIN", 5));
         c.mmax    = std::min(Q8SK_MAXM, q8sk_env_int("GGML_HIP_Q8_SKINNY_MAX", Q8SK_MAXM));
         c.waves   = std::max(0, q8sk_env_int("GGML_HIP_Q8_SKINNY_WAVES", 0));
@@ -101,11 +102,13 @@ static __global__ void q8sk_quantize(const float * __restrict__ y, const int64_t
     for (int o = 16; o > 0; o >>= 1) {
         amax = fmaxf(amax, __shfl_xor(amax, o, 32));
     }
-    const float d  = amax / 127.0f;
-    const int   q  = amax == 0.0f ? 0 : (int) roundf(x / d);
+    const float d     = amax / 127.0f;
+    const float d_inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
+    const bool  ok_d  = (d > 0.0f) && isfinite(d_inv);
+    const int   q     = ok_d ? (int) roundf(x * d_inv) : 0;
     yq[((int64_t) c * nblk + blk) * 32 + i] = (int8_t) q;
     if (i == 0) {
-        yd[(int64_t) c * nblk + blk] = d;
+        yd[(int64_t) c * nblk + blk] = ok_d ? d : 0.0f;
     }
 }
 
@@ -138,12 +141,30 @@ static __device__ __forceinline__ int q8sk_lds_u32_at_u16(const unsigned short *
 }
 #endif // defined(GGML_USE_HIP)
 
+static __device__ __forceinline__ int q8sk_wg_of_item(const int item, const int n_items, const int nwaves) {
+    return (int) (((int64_t) (item + 1) * nwaves - 1) / n_items);
+}
+
+static __device__ __forceinline__ int q8sk_part_slot(const int wg, const int tile, const int S, const int n_items, const int nwaves) {
+    const int wg_first_tile = (int) (((int64_t) wg * n_items / nwaves) / S);
+    return tile > wg_first_tile ? 1 : 0;
+}
+
+// Non-blocking last-CTA deterministic ticket reduction (C26-SPLITK-DETERMINISTIC-PLAN-1 / #37a, intake-3204):
+//  - Single-WG tiles (g0 == g1) store directly to dst with zero atomics and zero partial traffic.
+//  - Split tiles (g0 < g1) write each WG's partial into part[(wg*2 + slot)*256 + lane*4 + v], signal an
+//    agent-scope release ticket on tickets[tile], and ONLY the last-arriving WG acquires + sums partials
+//    in exact ascending WG order gg = g0..g1 via agent-scope loads (glc), stores dst, and self-resets
+//    tickets[tile] = 0. Zero spin-wait, zero q8sk_zero launch, zero steady-state memset, bit-exact across runs.
+template <bool DET>
 static __global__ void __launch_bounds__(64)
 q8sk_mul_mat(const char * __restrict__ W, const int64_t nb01, const int nblk, const int N, const int M,
              const int8_t * __restrict__ yq, const float * __restrict__ yd, const int n_items, const int nwaves,
-             float * __restrict__ dst, const int64_t dst_s1) {
+             float * __restrict__ dst, const int64_t dst_s1,
+             float * __restrict__ part, uint32_t * __restrict__ tickets) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
     __shared__ uint32_t slab[2][Q8SK_ITEM_DW];
+    __shared__ uint32_t s_last;
 
     const int lane = threadIdx.x;
     const int r    = lane % 16;   // srcA row / srcB column
@@ -234,12 +255,69 @@ q8sk_mul_mat(const char * __restrict__ W, const int64_t nb01, const int nblk, co
 
         const int tile = it / S;
         if (it + 1 == i1 || (it + 1) / S != tile) {
-            if (r < M) {
+            if constexpr (!DET) {
+                if (r < M) {
 #pragma unroll
-                for (int v = 0; v < 4; ++v) {
-                    const int row = tile * 16 + 4 * q + v;
-                    if (row < N) {
-                        unsafeAtomicAdd(&dst[(int64_t) r * dst_s1 + row], f[v]);
+                    for (int v = 0; v < 4; ++v) {
+                        const int row = tile * 16 + 4 * q + v;
+                        if (row < N) {
+                            unsafeAtomicAdd(&dst[(int64_t) r * dst_s1 + row], f[v]);
+                        }
+                    }
+                }
+            } else {
+                const int g0 = q8sk_wg_of_item(tile * S, n_items, nwaves);
+                const int g1 = q8sk_wg_of_item((tile + 1) * S - 1, n_items, nwaves);
+                if (g0 == g1) {
+                    if (r < M) {
+#pragma unroll
+                        for (int v = 0; v < 4; ++v) {
+                            const int row = tile * 16 + 4 * q + v;
+                            if (row < N) {
+                                dst[(int64_t) r * dst_s1 + row] = f[v];
+                            }
+                        }
+                    }
+                } else {
+                    const int my_slot = q8sk_part_slot((int) blockIdx.x, tile, S, n_items, nwaves);
+                    float * my_part = part + ((size_t) blockIdx.x * 2 + (size_t) my_slot) * 256 + lane * 4;
+                    if (r < M) {
+#pragma unroll
+                        for (int v = 0; v < 4; ++v) {
+                            __hip_atomic_store(&my_part[v], f[v], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                        }
+                    }
+                    __syncthreads();
+                    if (lane == 0) {
+                        const uint32_t prev = __hip_atomic_fetch_add(
+                            &tickets[tile], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                        s_last = (prev == (uint32_t) (g1 - g0)) ? 1u : 0u;
+                    }
+                    __syncthreads();
+                    if (s_last) {
+                        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+                        if (r < M) {
+                            float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                            for (int gg = g0; gg <= g1; ++gg) {
+                                const int sl = q8sk_part_slot(gg, tile, S, n_items, nwaves);
+                                const float * gp = part + ((size_t) gg * 2 + (size_t) sl) * 256 + lane * 4;
+#pragma unroll
+                                for (int v = 0; v < 4; ++v) {
+                                    sum[v] += __hip_atomic_load(&gp[v], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                                }
+                            }
+#pragma unroll
+                            for (int v = 0; v < 4; ++v) {
+                                const int row = tile * 16 + 4 * q + v;
+                                if (row < N) {
+                                    dst[(int64_t) r * dst_s1 + row] = sum[v];
+                                }
+                            }
+                        }
+                        __syncthreads();
+                        if (lane == 0) {
+                            __hip_atomic_store(&tickets[tile], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                        }
                     }
                 }
             }
@@ -252,8 +330,26 @@ q8sk_mul_mat(const char * __restrict__ W, const int64_t nb01, const int nblk, co
 #else
     GGML_UNUSED(W); GGML_UNUSED(nb01); GGML_UNUSED(nblk); GGML_UNUSED(N); GGML_UNUSED(M); GGML_UNUSED(yq);
     GGML_UNUSED(yd); GGML_UNUSED(n_items); GGML_UNUSED(nwaves); GGML_UNUSED(dst); GGML_UNUSED(dst_s1);
+    GGML_UNUSED(part); GGML_UNUSED(tickets);
     NO_DEVICE_CODE;
 #endif // defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+}
+
+static uint32_t * q8sk_get_tickets(int device, size_t n_tiles, cudaStream_t stream) {
+    static uint32_t * buf[GGML_CUDA_MAX_DEVICES] = {nullptr};
+    static size_t     cap[GGML_CUDA_MAX_DEVICES] = {0};
+    if (n_tiles > cap[device]) {
+        if (buf[device]) {
+            CUDA_CHECK(cudaFree(buf[device]));
+            buf[device] = nullptr;
+            cap[device] = 0;
+        }
+        const size_t new_cap = std::max(n_tiles, cap[device] ? cap[device] * 2 : (size_t) 4096);
+        CUDA_CHECK(cudaMalloc(&buf[device], new_cap * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMemsetAsync(buf[device], 0, new_cap * sizeof(uint32_t), stream));
+        cap[device] = new_cap;
+    }
+    return buf[device];
 }
 
 void ggml_cuda_mul_mat_q8_skinny(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -262,7 +358,8 @@ void ggml_cuda_mul_mat_q8_skinny(ggml_backend_cuda_context & ctx, const ggml_ten
         // Path witness (gate packets grep it; also the build's strings content marker).
         static std::atomic<int64_t> n_calls{0};
         if (n_calls.fetch_add(1) == 0) {
-            GGML_LOG_INFO("ggml_cuda_q8_skinny: gfx90a skinny-M Q8_0 split-K path ran (call 1, reduce=atomic, stream-k lds-dma)\n");
+            GGML_LOG_INFO("ggml_cuda_q8_skinny: gfx90a skinny-M Q8_0 split-K path ran (call 1, reduce=%s, stream-k lds-dma)\n",
+                          cfg.det ? "det-ticket" : "atomic");
         }
     }
     cudaStream_t stream = ctx.stream();
@@ -278,7 +375,11 @@ void ggml_cuda_mul_mat_q8_skinny(ggml_backend_cuda_context & ctx, const ggml_ten
     static int waves_per_cu[GGML_CUDA_MAX_DEVICES] = {0};
     if (waves_per_cu[ctx.device] == 0) {
         int nb = 0;
-        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, q8sk_mul_mat, 64, 0));
+        if (cfg.det) {
+            CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, q8sk_mul_mat<true>, 64, 0));
+        } else {
+            CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, q8sk_mul_mat<false>, 64, 0));
+        }
         waves_per_cu[ctx.device] = std::max(1, nb);
     }
     const int64_t n_tiles = (N + 15) / 16;
@@ -294,11 +395,18 @@ void ggml_cuda_mul_mat_q8_skinny(ggml_backend_cuda_context & ctx, const ggml_ten
         q8sk_quantize<<<grid, 256, 0, stream>>>((const float *) src1->data, s1, nblk, M, yq.get(), yd.get());
     }
     float * dstd = (float *) dst->data;
-    {
-        const dim3 grid((N + 255) / 256, M, 1);
-        q8sk_zero<<<grid, 256, 0, stream>>>(dstd, N, dst_s1);
+    if (cfg.det) {
+        ggml_cuda_pool_alloc<float> part(ctx.pool(), (size_t) nwaves * 2 * 256);
+        uint32_t * tickets = q8sk_get_tickets(ctx.device, (size_t) n_tiles, stream);
+        q8sk_mul_mat<true><<<nwaves, 64, 0, stream>>>((const char *) src0->data, src0->nb[1], nblk, N, M, yq.get(), yd.get(),
+                                                      (int) n_items, nwaves, dstd, dst_s1, part.get(), tickets);
+    } else {
+        {
+            const dim3 grid((N + 255) / 256, M, 1);
+            q8sk_zero<<<grid, 256, 0, stream>>>(dstd, N, dst_s1);
+        }
+        q8sk_mul_mat<false><<<nwaves, 64, 0, stream>>>((const char *) src0->data, src0->nb[1], nblk, N, M, yq.get(), yd.get(),
+                                                       (int) n_items, nwaves, dstd, dst_s1, nullptr, nullptr);
     }
-    q8sk_mul_mat<<<nwaves, 64, 0, stream>>>((const char *) src0->data, src0->nb[1], nblk, N, M, yq.get(), yd.get(),
-                                            (int) n_items, nwaves, dstd, dst_s1);
     CUDA_CHECK(cudaGetLastError());
 }

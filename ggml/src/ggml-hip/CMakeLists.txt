@@ -288,6 +288,20 @@ if (GGML_HIP_EXPORT_METRICS)
     set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} -Rpass-analysis=kernel-resource-usage --save-temps")
 endif()
 
+# C26-SPLITK-DETERMINISTIC-PLAN-1 (#37a, intake-3216): ROCm 6.2 gfx90a -ffp-contract=on audit:
+# Global -ffp-contract=on causes +32 VGPR spills / +96 B/lane scratch in mul_mat_q and
+# +18 VGPR spills / +68 B/lane scratch in ck_tile FmhaFwdKernel (caught by check_hip_kernel_resources.py).
+# Default global switch OFF and scope -ffp-contract=on strictly to deterministic split-K TUs (0 spills).
+option(GGML_HIP_FP_CONTRACT_ON "ggml: pass -ffp-contract=on globally to HIP compiler (audit switch; regresses mul_mat_q/ck_tile)" OFF)
+if (GGML_HIP_FP_CONTRACT_ON)
+    set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} -ffp-contract=on")
+    if (CXX_IS_HIPCC)
+        set_source_files_properties(${GGML_SOURCES_ROCM} APPEND PROPERTY COMPILE_OPTIONS "-ffp-contract=on")
+    endif()
+else()
+    set_source_files_properties(../ggml-cuda/mmq-q8-skinny.cu APPEND PROPERTY COMPILE_OPTIONS "-ffp-contract=on")
+endif()
+
 # Fast math for HIP, like CUDA's -use_fast_math. Not -ffast-math: that implies -ffinite-math-only, which breaks ggml's INFINITY masking and produces NaNs.
 
 if (NOT GGML_CUDA_FA)
