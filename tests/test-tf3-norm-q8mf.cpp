@@ -13,6 +13,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <random>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -197,6 +198,95 @@ static bool run_case(ggml_backend_t gpu, ggml_backend_t cpu, int K, int N0, int 
     return ok;
 }
 
+static bool run_swiglu_m32_case(ggml_backend_t gpu, ggml_backend_t cpu, int K, int N, int M) {
+    struct ggml_init_params wp = { 16 * 1024 * 1024, nullptr, true };
+    ggml_context * wctx = ggml_init(wp);
+    ggml_tensor * w = ggml_new_tensor_2d(wctx, GGML_TYPE_Q8_0, K, N);
+    ggml_set_name(w, "blk.0.ffn_down.weight");
+    ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, gpu);
+    ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    std::mt19937 rng(777 + K + N + M);
+    std::uniform_real_distribution<float> dist(-0.35f, 0.35f);
+    std::vector<float> wf((size_t) K * N);
+    for (float & v : wf) v = dist(rng);
+    std::vector<uint8_t> wq(ggml_nbytes(w));
+    ggml_quantize_chunk(GGML_TYPE_Q8_0, wf.data(), wq.data(), 0, N, K, nullptr);
+    ggml_backend_tensor_set(w, wq.data(), 0, wq.size());
+
+    std::vector<float> h_a((size_t) K * M), h_b((size_t) K * M);
+    for (float & v : h_a) v = dist(rng);
+    for (float & v : h_b) v = dist(rng);
+
+    std::vector<float> y_gpu((size_t) N * M);
+    {
+        ggml_backend_t backends[2] = { gpu, cpu };
+        ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, 1024, false, true);
+        struct ggml_init_params gp = { 16 * 1024 * 1024, nullptr, true };
+        ggml_context * gctx = ggml_init(gp);
+        ggml_tensor * ta = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, K, M);
+        ggml_tensor * tb = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, K, M);
+        ggml_set_input(ta); ggml_set_input(tb);
+        ggml_tensor * glu = ggml_swiglu_split(gctx, ta, tb);
+        ggml_tensor * mm  = ggml_mul_mat(gctx, w, glu);
+        ggml_set_output(mm);
+        ggml_cgraph * gf = ggml_new_graph(gctx);
+        ggml_build_forward_expand(gf, mm);
+        ggml_backend_sched_alloc_graph(sched, gf);
+        ggml_backend_tensor_set(ta, h_a.data(), 0, h_a.size() * sizeof(float));
+        ggml_backend_tensor_set(tb, h_b.data(), 0, h_b.size() * sizeof(float));
+        ggml_backend_sched_graph_compute(sched, gf);
+        ggml_backend_tensor_get(mm, y_gpu.data(), 0, y_gpu.size() * sizeof(float));
+        ggml_free(gctx);
+        ggml_backend_sched_free(sched);
+    }
+
+    // CPU reference
+    std::vector<float> h_glu((size_t) K * M);
+    for (size_t i = 0; i < h_glu.size(); ++i) {
+        h_glu[i] = (h_a[i] / (1.0f + std::exp(-h_a[i]))) * h_b[i];
+    }
+    std::vector<float> y_cpu((size_t) N * M);
+    {
+        struct ggml_init_params cp = { 32 * 1024 * 1024, nullptr, true };
+        ggml_context * cctx = ggml_init(cp);
+        ggml_tensor * wc = ggml_new_tensor_2d(cctx, GGML_TYPE_Q8_0, K, N);
+        ggml_tensor * xc = ggml_new_tensor_2d(cctx, GGML_TYPE_F32, K, M);
+        ggml_tensor * yc = ggml_mul_mat(cctx, wc, xc);
+        ggml_backend_buffer_t cbuf = ggml_backend_alloc_ctx_tensors(cctx, cpu);
+        ggml_backend_tensor_set(wc, wq.data(), 0, wq.size());
+        ggml_backend_tensor_set(xc, h_glu.data(), 0, h_glu.size() * sizeof(float));
+        ggml_cgraph * cg = ggml_new_graph(cctx);
+        ggml_build_forward_expand(cg, yc);
+        ggml_backend_graph_compute(cpu, cg);
+        ggml_backend_tensor_get(yc, y_cpu.data(), 0, y_cpu.size() * sizeof(float));
+        ggml_backend_buffer_free(cbuf);
+        ggml_free(cctx);
+    }
+
+    double num = 0.0, den = 0.0;
+    float max_e = 0.0f;
+    for (size_t i = 0; i < y_cpu.size(); ++i) {
+        if (!std::isfinite(y_gpu[i])) {
+            fprintf(stderr, "FAIL non-finite swiglu_m32 idx=%zu\n", i);
+            ggml_backend_buffer_free(wbuf);
+            ggml_free(wctx);
+            return false;
+        }
+        float d = std::fabs(y_gpu[i] - y_cpu[i]);
+        max_e = std::max(max_e, d);
+        num += (double) d * d;
+        den += (double) y_cpu[i] * y_cpu[i];
+    }
+    double nmse = den > 0.0 ? num / den : num;
+    bool ok = nmse < 1e-3;
+    printf("  swiglu_i8pc (K=%d N=%d M=%d): max_e=%.4e nmse=%.3e y0=(%.4f vs %.4f) y16=(%.4f vs %.4f) %s\n",
+           K, N, M, max_e, nmse, y_gpu[0], y_cpu[0], y_gpu[(size_t)16*N], y_cpu[(size_t)16*N], ok ? "OK" : "FAIL");
+    ggml_backend_buffer_free(wbuf);
+    ggml_free(wctx);
+    return ok;
+}
+
 int main() {
     ggml_backend_load_all();
     ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
@@ -214,6 +304,12 @@ int main() {
             all_ok &= run_case(gpu, cpu, 2048, 4096, 4096, M, has_add);
             all_ok &= run_case(gpu, cpu, 5120, 2048, 2048, M, has_add);
         }
+    }
+    // C26-Q8PC-M32: M = 17..32 single-weight-stream I8PC (both standalone & G2 SwiGLU)
+    for (int M : { 17, 24, 31, 32 }) {
+        all_ok &= run_case(gpu, cpu, 2048, 4096, 4096, M, false);
+        all_ok &= run_case(gpu, cpu, 5120, 2048, 2048, M, false);
+        all_ok &= run_swiglu_m32_case(gpu, cpu, 5120, 2048, M);
     }
 
     ggml_backend_free(gpu);

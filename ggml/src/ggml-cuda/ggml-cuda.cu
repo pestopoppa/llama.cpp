@@ -5191,6 +5191,24 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     cuda_ctx->ak_tf3_act_ready.clear();
     cuda_ctx->ak_tf3_dst_zeroed.clear();
 
+    // AK-RF-27B-TAIL-FUSE-2 G2 + #27301 add_alloc_dep: keep GLU(SWIGLU, a, b) inputs live until the fused
+    // MUL_MAT(w, glu) finishes so gallocr never aliases mm->data onto a or b (q8mf_pre_i8 zeros mm while reading a, b).
+    if (params != nullptr && params->add_alloc_dep != nullptr && ggml_cuda_ak_tf2_enabled(2) && ggml_cuda_q8ip_any()) {
+        for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
+            ggml_tensor * node = cgraph->nodes[i];
+            ggml_tensor * next = cgraph->nodes[i + 1];
+            if (node->op == GGML_OP_GLU && next->op == GGML_OP_MUL_MAT &&
+                ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_GLU, GGML_OP_MUL_MAT }, { i + 1 }) &&
+                ggml_cuda_q8_mf6_glu_supported(node, next)) {
+                params->add_alloc_dep(params->user_data, node->src[0], next);
+                if (node->src[1] != node->src[0]) {
+                    params->add_alloc_dep(params->user_data, node->src[1], next);
+                }
+                ++i;
+            }
+        }
+    }
+
     if (params != nullptr && params->add_scratch != nullptr &&
         ggml_cuda_ak_tf3_norm_q8mf_enabled() && ggml_cuda_q8ip_any()) {
         constexpr size_t Q8MF_A1_L = 8 * 512 + 8 * 64; // 4608 B per 256-k stage
