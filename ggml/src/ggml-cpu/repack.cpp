@@ -4467,6 +4467,17 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 
 #define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id) * ne12 + (i1)]
 
+        // #26631 / llama-moe-cache: zero dst rows whose expert id is < 0 (computed on another backend)
+        for (int32_t iid1 = ith; iid1 < ids->ne[1]; iid1 += nth) {
+            for (int32_t id = 0; id < n_ids; ++id) {
+                const int32_t i02 =
+                    *(const int32_t *) ((const char *) ids->data + iid1 * ids->nb[1] + id * ids->nb[0]);
+                if (i02 < 0) {
+                    memset((char *) dst->data + id * nb1 + iid1 * nb2, 0, ne01 * sizeof(float));
+                }
+            }
+        }
+
         if (ith == 0) {
             // initialize matrix_row_counts
             memset(matrix_row_counts, 0, n_as * sizeof(int64_t));
@@ -4477,6 +4488,9 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                     const int32_t i02 =
                         *(const int32_t *) ((const char *) ids->data + iid1 * ids->nb[1] + id * ids->nb[0]);
 
+                    if (i02 < 0) {
+                        continue;
+                    }
                     GGML_ASSERT(i02 >= 0 && i02 < n_as);
 
                     MMID_MATRIX_ROW(i02, matrix_row_counts[i02]) = { id, iid1 };
@@ -4571,6 +4585,12 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
             // forward claims them before the iqk hook (smoke ak-q38fn-cpu-gemv2-gate-20261125: knob set, never engaged).
             static const bool iq4nl_on = []() { const char * s = getenv("GGML_IQK_IQ4_NL"); return s && atoi(s) != 0; }();
             if (iq4nl_on && cur->type == GGML_TYPE_IQ4_NL) {
+                return nullptr;
+            }
+            // DS41F #35a: GGML_IQK_MXFP4=1 routes MXFP4 through iqk kernels instead of CPU_REPACK
+            // (eliminates ~276 GiB anon repack and prevents llama-moe-cache .is_host collision).
+            static const bool mxfp4_on = []() { const char * s = getenv("GGML_IQK_MXFP4"); return s && atoi(s) != 0; }();
+            if (mxfp4_on && cur->type == GGML_TYPE_MXFP4) {
                 return nullptr;
             }
         }

@@ -144,12 +144,28 @@ struct ScaleHelperQ8_2S {
     template <typename Q> static inline float prepare1(float d, const Q * y) { return d*prepare1(y); }
 };
 
+static inline __m128 iqk_e8m0_to_fp32_half_x4(uint8_t e0, uint8_t e1, uint8_t e2, uint8_t e3) {
+#ifdef __SSE4_1__
+    const __m128i e    = _mm_set_epi32((int) e3, (int) e2, (int) e1, (int) e0);
+    const __m128i norm = _mm_slli_epi32(_mm_sub_epi32(e, _mm_set1_epi32(1)), 23);
+    const __m128i is_0 = _mm_cmpeq_epi32(e, _mm_setzero_si128());
+    const __m128i is_1 = _mm_cmpeq_epi32(e, _mm_set1_epi32(1));
+    __m128i bits = _mm_blendv_epi8(norm, _mm_set1_epi32(0x00200000), is_0);
+    bits         = _mm_blendv_epi8(bits, _mm_set1_epi32(0x00400000), is_1);
+    return _mm_castsi128_ps(bits);
+#else
+    float s[4] = {
+        GGML_E8M0_TO_FP32_HALF(e0), GGML_E8M0_TO_FP32_HALF(e1),
+        GGML_E8M0_TO_FP32_HALF(e2), GGML_E8M0_TO_FP32_HALF(e3),
+    };
+    return _mm_loadu_ps(s);
+#endif
+}
+
 struct ScaleHelperQ_0_MXFP4 {
-    float scales[4];
     template <typename Q>
     inline __m128 prepare4(const Q * y) {
-        for (int j = 0; j < 4; ++j) scales[j] = GGML_E8M0_TO_FP32_HALF(y[j].e);
-        return _mm_loadu_ps(scales);
+        return iqk_e8m0_to_fp32_half_x4(y[0].e, y[1].e, y[2].e, y[3].e);
     }
     template <typename Q>
     inline __m128 prepare4(__m128 other_scales, const Q * y) {
@@ -184,11 +200,9 @@ struct ScaleHelperQ_0_1 {
 
 template <int min_value>
 struct ScaleHelperQ_0_1_MXFP4 {
-    float scales[4];
     template <typename Q>
     inline __m256 prepare4(const Q * y) {
-        for (int j = 0; j < 4; ++j) scales[j] = GGML_E8M0_TO_FP32_HALF(y[j].e);
-        auto s4 = _mm_loadu_ps(scales);
+        auto s4 = iqk_e8m0_to_fp32_half_x4(y[0].e, y[1].e, y[2].e, y[3].e);
         return _mm256_set_m128(_mm_mul_ps(s4, min), s4);
     }
     template <typename Q>
@@ -2623,6 +2637,10 @@ bool iqk_set_kernels_legacy_quants(int ne00, int typeA, int typeB, std::array<mu
         }
         if (typeA == GGML_TYPE_IQ4_NL) {   // Q38FN-GEMV2: fp16-scale activations for GGML_IQK_IQ4_NL
             IQK_SET_MUL_MAT_FUNCTIONS_T(mul_mat_qX_1_q8_2H_T, IQ4_NL_UnpackerU, kernels)
+            return true;
+        }
+        if (typeA == GGML_TYPE_MXFP4) {    // DS41F #35a: fp16-scale activations for GGML_IQK_MXFP4
+            IQK_SET_MUL_MAT_FUNCTIONS_T(mul_mat_qX_1_q8_2H_T, MXFP4_Unpacker, kernels)
             return true;
         }
         return false;

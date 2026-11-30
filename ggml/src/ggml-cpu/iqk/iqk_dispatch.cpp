@@ -283,6 +283,17 @@ inline bool iqk_iq4_nl_enabled() {
     }();
     return e;
 }
+// DS41F-C26 #35a: GGML_IQK_MXFP4=1 routes MXFP4 weights through iqk MXFP4_Unpacker x Q8_2_X4_H
+// (avoiding CPU_REPACK's ~276 GiB anon repack and enabling fused IQK AVX-512 MoE slabs).
+inline bool iqk_mxfp4_enabled() {
+    static const bool e = []() {
+        const char * s = getenv("GGML_IQK_MXFP4");
+        const bool on = s && atoi(s) != 0;
+        fprintf(stderr, "[iqk] INFO: GGML_IQK_MXFP4=%d (DS41F #35a: MXFP4 weights via iqk kernels)\n", on ? 1 : 0);
+        return on;
+    }();
+    return e;
+}
 inline bool iqk_slab_weighted_all_enabled() {
     static const bool e = []() {
         const char * s = getenv("GGML_IQK_SLAB_WEIGHTED_ALL");
@@ -296,7 +307,9 @@ inline bool iqk_slab_weighted_all_enabled() {
 }
 
 inline bool iqk_typeA_supported_rt(int t) {
-    return iqk_typeA_supported(t) || (t == GGML_TYPE_IQ4_NL && iqk_iq4_nl_enabled());
+    return iqk_typeA_supported(t) ||
+        (t == GGML_TYPE_IQ4_NL && iqk_iq4_nl_enabled()) ||
+        (t == GGML_TYPE_MXFP4  && iqk_mxfp4_enabled());
 }
 
 // Keep rejected types out of both dense and MoE hooks: eligibility is checked
@@ -372,6 +385,7 @@ inline int iqk_activation_type(int weight_type) {
     // Q38FN-GEMV2: IQ4_NL (GGML_IQK_IQ4_NL) takes the same fp16-scale Q8_0-rounded activations as the CPU_REPACK
     // iq4_nl_8x8_q8_0 path it replaces (Q8_2_X4 stores a bf16 scale: the r3 KLD gate failed on that).
     if (weight_type == GGML_TYPE_IQ4_NL) return GGML_TYPE_Q8_2_X4_H;
+    if (weight_type == GGML_TYPE_MXFP4)  return GGML_TYPE_Q8_2_X4_H;
 #endif
     return iqk_weight_uses_q8_k(weight_type) ? GGML_TYPE_Q8_K : GGML_TYPE_Q8_2_X4;
 }

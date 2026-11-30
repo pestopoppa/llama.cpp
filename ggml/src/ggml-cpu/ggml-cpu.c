@@ -3921,6 +3921,18 @@ struct ggml_cplan ggml_graph_plan(
                                 (size_t) (node->src[1]->ne[1]*node->src[1]->ne[2]*node->src[1]->ne[3]);
                             cur = MAX(cur, iqk_act);
                         }
+                        if (node->src[0]->type == GGML_TYPE_MXFP4 && node->src[1]->type == GGML_TYPE_F32 &&
+                                node->src[1]->ne[0] % 32 == 0) {
+                            const char * e = getenv("GGML_IQK_MXFP4");
+                            if (e && atoi(e) != 0) {
+                                size_t iqk_act = (size_t) (node->src[1]->ne[0]/32) * 36 *
+                                    (size_t) (node->src[1]->ne[1]*node->src[1]->ne[2]*node->src[1]->ne[3]);
+                                if (node->src[1]->ne[1]*node->src[1]->ne[2]*node->src[1]->ne[3] == 1) {
+                                    iqk_act *= n_tasks;
+                                }
+                                cur = MAX(cur, iqk_act);
+                            }
+                        }
 #endif
                     } break;
                 case GGML_OP_MUL_MAT_ID:
@@ -3969,6 +3981,18 @@ struct ggml_cplan ggml_graph_plan(
                         // carve; at one token (D1 fast path) every thread needs a private activation slice.
                         if (src0->type == GGML_TYPE_IQ4_NL && src1->type == GGML_TYPE_F32) {
                             const char * e = getenv("GGML_IQK_IQ4_NL");
+                            if (e && atoi(e) != 0) {
+                                const size_t q8k_act = ggml_type_size(GGML_TYPE_Q8_K) * (size_t) ggml_nelements(src1) /
+                                                       (size_t) ggml_blck_size(GGML_TYPE_Q8_K);
+                                const size_t n_act = ids->ne[1] == 1 ? (size_t) n_tasks : 1;
+                                const size_t iqk_carve = n_act * GGML_PAD(q8k_act, sizeof(int64_t)) +
+                                    GGML_PAD((size_t) n_as * sizeof(int64_t), sizeof(int64_t)) +
+                                    (size_t) n_as * ids->ne[0] * ids->ne[1] * sizeof(struct mmid_row_mapping);
+                                cur = MAX(cur, iqk_carve);
+                            }
+                        }
+                        if (src0->type == GGML_TYPE_MXFP4 && src1->type == GGML_TYPE_F32) {
+                            const char * e = getenv("GGML_IQK_MXFP4");
                             if (e && atoi(e) != 0) {
                                 const size_t q8k_act = ggml_type_size(GGML_TYPE_Q8_K) * (size_t) ggml_nelements(src1) /
                                                        (size_t) ggml_blck_size(GGML_TYPE_Q8_K);
