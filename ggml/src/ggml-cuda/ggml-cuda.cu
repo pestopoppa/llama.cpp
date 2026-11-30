@@ -1940,6 +1940,67 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
     return true;
 }
 
+static bool ggml_cuda_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    if (a == nullptr || b == nullptr || a->buffer == nullptr || b->buffer == nullptr) {
+        return false;
+    }
+    const uintptr_t a_start = (uintptr_t) a->data;
+    const uintptr_t a_end   = a_start + ggml_backend_buft_get_alloc_size(a->buffer->buft, const_cast<ggml_tensor *>(a));
+
+    const uintptr_t b_start = (uintptr_t) b->data;
+    const uintptr_t b_end   = b_start + ggml_backend_buft_get_alloc_size(b->buffer->buft, const_cast<ggml_tensor *>(b));
+
+    return (b_start <= a_start && a_start < b_end) || (a_start <= b_start && b_start < a_end);
+}
+
+static bool ggml_cuda_should_fuse_glu_mmq(const ggml_tensor * glu, const ggml_tensor * dst, const int cc) {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_HIP_GLU_MMQ");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    if (!enabled) {
+        return false;
+    }
+    if (dst->op == GGML_OP_MUL_MAT_ID && glu->ne[1] == 1 && dst->src[2]->ne[0] > 1) {
+        return false;
+    }
+
+    const ggml_tensor * weight = dst->src[0];
+    const ggml_tensor * gate   = glu->src[0];
+    const ggml_tensor * up     = glu->src[1] != nullptr ? glu->src[1] : gate;
+
+    // C25 hijack guard: never fuse over in-place packed weights (I8PC/V5I/q8wp/TF2-G2)
+    if (ggml_cuda_q8ip_any() && ggml_cuda_q8ip_is_packed(weight->view_src ? weight->view_src : weight)) {
+        return false;
+    }
+
+    // native FP4 has its own activation quantization path
+    const bool native_fp4 = blackwell_mma_available(cc) && (weight->type == GGML_TYPE_MXFP4);
+
+    // a padded weight buffer gets cleared on first use; the fused path must not skip that
+    const bool bad_padding_clear = ggml_backend_buffer_get_usage(weight->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+        ggml_nbytes(weight) != ggml_backend_buffer_get_alloc_size(weight->buffer, const_cast<ggml_tensor *>(weight)) && weight->view_src;
+
+    const bool layout_ok =
+        gate->type == GGML_TYPE_F32 && up->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        glu->ne[0] % 4 == 0 &&
+        ggml_is_contiguous(glu) && ggml_is_contiguous(gate) && ggml_is_contiguous(up) &&
+        ((uintptr_t) gate->data % sizeof(float4) == 0) && ((uintptr_t) up->data % sizeof(float4) == 0);
+
+    // C25 hijack guard: only fuse on genuine prefill MMQ (ne1/ne2 > 16, protecting q8mf/q8wvsk/q8sk/AK-MMID-SPLIT16)
+    const bool use_mmq = dst->op == GGML_OP_MUL_MAT ?
+        (glu->ne[1] > 16 &&
+            !ggml_cuda_should_use_mmvq(weight->type, cc, glu->ne[1]) &&
+            ggml_cuda_should_use_mmq(weight->type, cc, glu->ne[1], /*n_experts=*/0)) :
+        (glu->ne[2] > std::max<int64_t>(16, ggml_cuda_mmvq_mmid_effective_max_batch(weight->type, cc)) &&
+            ggml_cuda_should_use_mmq(weight->type, cc, glu->ne[2], weight->ne[2]));
+
+    static constexpr std::array<ggml_glu_op, 3> valid_glu_ops = { GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU, GGML_GLU_OP_SWIGLU_OAI };
+
+    return layout_ok && !native_fp4 && !bad_padding_clear && use_mmq &&
+        std::find(valid_glu_ops.begin(), valid_glu_ops.end(), ggml_get_glu_op(glu)) != valid_glu_ops.end();
+}
+
 static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
     ggml_tensor *       src0 = tensor->src[0];
     if (ggml_cuda_q8ip_is_packed(src0)) {
@@ -3741,7 +3802,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
 }
 
 // try and fuse nodes and return the number of nodes to skip
-static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i, std::vector<bool> & nodes_fused) {
 
     static bool disable_fusion = getenv("GGML_CUDA_DISABLE_FUSION") != nullptr && std::atoi(getenv("GGML_CUDA_DISABLE_FUSION"));
     if (disable_fusion) {
@@ -3809,6 +3870,56 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         ggml_cuda_q8_mf6_glu_supported(node, cgraph->nodes[i + 1])) {
         ggml_cuda_q8_mf6_glu(*cuda_ctx, node, cgraph->nodes[i + 1]);
         return 1;
+    }
+
+    // PR #30489: fuse GLU into the Q8_1 activation quantization of prefill MMQ (MUL_MAT / MUL_MAT_ID)
+    if (node->op == GGML_OP_GLU && cuda_ctx->stream_context().concurrent_events.empty()) {
+        ggml_tensor * glu = cgraph->nodes[i];
+        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        const int j_end = std::min(i + 8, cgraph->n_nodes);
+        for (int j = i + 1; j < j_end; ++j) {
+            ggml_tensor * dst = cgraph->nodes[j];
+            if (dst->op != GGML_OP_MUL_MAT && dst->op != GGML_OP_MUL_MAT_ID) {
+                continue;
+            }
+            if (dst->src[1] != glu || ggml_is_empty(dst)) {
+                continue;
+            }
+            const int idxs[2] = { i, j };
+            const ggml_op ops[2] = { GGML_OP_GLU, dst->op };
+            const int out_nodes[1] = { j };
+            if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 2, ops, out_nodes, 1) ||
+                !ggml_cuda_should_fuse_glu_mmq(glu, dst, cc)) {
+                break;
+            }
+            bool output_safe = true;
+            for (int k = i + 1; k < j && output_safe; ++k) {
+                output_safe = !ggml_cuda_tensors_overlap(dst, cgraph->nodes[k]);
+                for (int s = 0; s < GGML_MAX_SRC && output_safe; ++s) {
+                    const ggml_tensor * src = cgraph->nodes[k]->src[s];
+                    output_safe = src == nullptr || !ggml_cuda_tensors_overlap(dst, src);
+                }
+                if (!ggml_cuda_is_view_or_noop(cgraph->nodes[k])) {
+                    for (const ggml_tensor * src : { dst->src[0], dst->src[2] }) {
+                        if (src && ggml_cuda_tensors_overlap(src, cgraph->nodes[k])) {
+                            output_safe = false;
+                        }
+                    }
+                }
+            }
+            if (output_safe) {
+                static std::atomic<int> n_glu_mmq_log{0};
+                if (n_glu_mmq_log.fetch_add(1, std::memory_order_relaxed) == 0) {
+                    fprintf(stderr, "[GGML_HIP_GLU_MMQ] fused GLU(%d)+%s into quantize_mmq_q8_1 (ne0=%lld ne1=%lld ne2=%lld)\n",
+                        (int) ggml_get_glu_op(glu), ggml_op_name(dst->op),
+                        (long long) glu->ne[0], (long long) glu->ne[1], (long long) glu->ne[2]);
+                }
+                ggml_cuda_mul_mat_q(*cuda_ctx, dst->src[0], glu, dst->op == GGML_OP_MUL_MAT_ID ? dst->src[2] : nullptr, dst, true);
+                nodes_fused[i] = true;
+                nodes_fused[j] = true;
+            }
+            break;
+        }
     }
 
     // AK-ASM-H14: rms_norm + mul + rope [+ view + set_rows] (GGML_CUDA_AK_H14=0 disables)
@@ -4680,8 +4791,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 ggml_cuda_hc_fuse_plan(cgraph, hc_plan);
             }
 
+            std::vector<bool> nodes_fused(cgraph->n_nodes, false);
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
+                if (nodes_fused[i]) {
+                    continue;
+                }
                 if (is_concurrent_event_active) {
                     GGML_ASSERT(concurrent_event);
 
@@ -4733,7 +4848,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     }
                 }
 
-                int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i, nodes_fused);
+
+                if (nodes_fused[i]) {
+                    continue;
+                }
 
                 if (nodes_to_skip != 0) {
 #ifdef GGML_CUDA_DEBUG
