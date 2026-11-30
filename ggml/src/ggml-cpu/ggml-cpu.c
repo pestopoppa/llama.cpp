@@ -3870,8 +3870,9 @@ struct ggml_cplan ggml_graph_plan(
                     } break;
                 case GGML_OP_TOP_K:
                     {
-                        // [Q38FN-TOPK-SELECT] select mode keeps one 64-bit key per element (+ the per-task pad)
-                        cur += ggml_cpu_topk_select_enabled()
+                        // [Q38FN-TOPK-SELECT / TOPK-EXACT-V2] reserve 2 int32 per element per task (+ pad)
+                        extern int ggml_cpu_topk_exact_enabled(void);
+                        cur += (ggml_cpu_topk_select_enabled() || ggml_cpu_topk_exact_enabled())
                             ? sizeof(int32_t)*(2*node->src[0]->ne[0] + CACHE_LINE_SIZE_F32)*n_tasks
                             : sizeof(int32_t)*node->src[0]->ne[0]*n_tasks;
                     } break;

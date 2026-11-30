@@ -10,6 +10,7 @@
 #ifdef GGML_IQK_FLASH_ATTENTION
 #include "iqk/iqk_mul_mat.h" // AKX-ALL-LB4: iqk_flash_attn_noalibi
 #include <atomic>
+#include <functional>
 #include <climits>
 #endif
 
@@ -36,6 +37,7 @@ static bool ggml_static_chunks(void) {
 // it -- not the counters, not their headers, not their strings.
 #ifdef GGML_CPU_PROF
 #include <atomic>
+#include <functional>
 #include <mutex>
 
 // gather_rows_e4m3_e8m0 level-2 profiling attributes page faults to the op through per-thread
@@ -9451,14 +9453,30 @@ static void ggml_compute_forward_top_k_f32_select(
     }
 }
 
+extern "C" int ggml_cpu_topk_exact_enabled(void) {
+    static const int on = [] {
+        const char * e = getenv("GGML_CPU_TOPK_EXACT");
+        return (e != nullptr && atoi(e) != 0) ? 1 : 0;
+    }();
+    return on;
+}
+
+static inline uint32_t ggml_topk_f32_to_ord(float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+static inline float ggml_topk_ord_to_f32(uint32_t o) {
+    const uint32_t u = (o & 0x80000000u) ? (o & 0x7fffffffu) : ~o;
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
 static void ggml_compute_forward_top_k_f32(
     const ggml_compute_params * params,
     ggml_tensor * dst) {
-
-    if (ggml_cpu_topk_select_enabled()) {
-        ggml_compute_forward_top_k_f32_select(params, dst);
-        return;
-    }
 
     const ggml_tensor * src0 = dst->src[0];
 
@@ -9473,6 +9491,178 @@ static void ggml_compute_forward_top_k_f32(
 
     const int top_k = ne0;
 
+    // [TAG_TOPK_EXACT_V2] GGML_CPU_TOPK_EXACT=1: exact row-split TOP_K with 32-step IEEE-754 threshold
+    // search over sorted chunk tops, AVX-512 _mm512_mask_compressstoreu_epi32 candidate compaction, and
+    // contiguous (value, index) heap replay. Bit-for-bit identical to std::partial_sort (set AND order).
+    const int64_t tpr_avail = nr > 0 ? nth / nr : 0;
+    const int64_t tpr = std::min<int64_t>(tpr_avail, 16);
+    const int64_t k   = top_k;
+    const int64_t row_i32 = (ne00 + 16) + (tpr + 1) * k + (tpr + 1) + 2 * k + 32;
+    const size_t  need_bytes = (size_t) nr * (size_t) row_i32 * sizeof(int32_t);
+    if (ggml_cpu_topk_exact_enabled() && tpr >= 2 && ne00 >= 4096 && top_k > 0 && top_k < ne00 &&
+        ne00 <= (int64_t) INT32_MAX && need_bytes <= params->wsize) {
+        const int64_t row  = ith / tpr;
+        const int64_t sub  = ith % tpr;
+        const int64_t span = ne00 - k;
+        int32_t * ra  = nullptr;
+        float   * rb  = nullptr;
+        int32_t * cnt = nullptr;
+        ggml_topk_pair * heap_buf = nullptr;
+        const float * src_data = nullptr;
+        int64_t c0 = 0, c1 = 0;
+        if (row < nr) {
+            int32_t * row_base = (int32_t *) params->wdata + row * row_i32;
+            ra       = row_base;
+            rb       = (float *) (ra + ne00 + 16);
+            cnt      = (int32_t *) (rb + (tpr + 1) * k);
+            // align heap_buf to 8 bytes
+            uintptr_t hp = ((uintptr_t) (cnt + tpr + 1) + 7u) & ~(uintptr_t) 7u;
+            heap_buf = (ggml_topk_pair *) hp;
+            src_data = (const float *)((const char *) src0->data + row*nb01);
+            c0 = k + (span * sub) / tpr;
+            c1 = k + (span * (sub + 1)) / tpr;
+            float * fs = (float *) (ra + c0);
+            const int64_t len = c1 - c0;
+            std::copy(src_data + c0, src_data + c1, fs);
+            const int64_t m = std::min<int64_t>(k, len);
+            if (len > m) {
+                std::nth_element(fs, fs + m, fs + len, std::greater<float>());
+            }
+            std::sort(fs, fs + m, std::greater<float>());
+            float * slot = rb + sub * k;
+            std::copy(fs, fs + m, slot);
+            cnt[sub] = (int32_t) m;
+            if (sub == 0) {
+                float * s0 = rb + tpr * k;
+                std::copy(src_data, src_data + k, s0);
+                std::sort(s0, s0 + k, std::greater<float>());
+            }
+        }
+        ggml_barrier(params->threadpool);
+        if (row < nr) {
+            // Exact k-th largest value L of [0, c0) via 32-step IEEE-754 threshold search across
+            // the (sub + 1) descending sorted lists (O(32 * (sub+1) * log k) vs O(k * sub)).
+            const int64_t nl = sub + 1;
+            bool has_nan = false;
+            float lo_f = INFINITY, hi_f = -INFINITY;
+            for (int64_t l = 0; l < nl; ++l) {
+                const int64_t sl  = l == 0 ? tpr : l - 1;
+                const int64_t lim = sl == tpr ? k : cnt[sl];
+                if (lim > 0) {
+                    const float * arr = rb + sl * k;
+                    if (std::isnan(arr[0]) || std::isnan(arr[lim - 1])) {
+                        has_nan = true;
+                        break;
+                    }
+                    if (arr[0] > hi_f)       hi_f = arr[0];
+                    if (arr[lim - 1] < lo_f) lo_f = arr[lim - 1];
+                }
+            }
+            float L = -INFINITY;
+            if (!has_nan && lo_f <= hi_f) {
+                uint32_t lo = ggml_topk_f32_to_ord(lo_f);
+                uint32_t hi = ggml_topk_f32_to_ord(hi_f);
+                while (lo < hi) {
+                    const uint32_t mid_o = lo + ((hi - lo + 1u) >> 1);
+                    const float mid = ggml_topk_ord_to_f32(mid_o);
+                    int64_t cnt_ge = 0;
+                    for (int64_t l = 0; l < nl; ++l) {
+                        const int64_t sl  = l == 0 ? tpr : l - 1;
+                        const int64_t lim = sl == tpr ? k : cnt[sl];
+                        const float * arr = rb + sl * k;
+                        int64_t a = 0, b = lim;
+                        while (a < b) {
+                            const int64_t mid_i = (a + b) >> 1;
+                            if (arr[mid_i] >= mid) a = mid_i + 1;
+                            else                   b = mid_i;
+                        }
+                        cnt_ge += a;
+                    }
+                    if (cnt_ge >= k) lo = mid_o;
+                    else             hi = mid_o - 1u;
+                }
+                L = ggml_topk_ord_to_f32(lo);
+            }
+            ggml_barrier(params->threadpool); // all threads done reading cnt[] before overwriting
+            int32_t * cand_out = ra + c0;
+            int32_t n = 0;
+            int64_t j = c0;
+#if defined(__AVX512F__)
+            {
+                const __m512  vL  = _mm512_set1_ps(L);
+                const __m512i v16 = _mm512_set1_epi32(16);
+                __m512i vidx = _mm512_add_epi32(
+                    _mm512_set1_epi32((int32_t) c0),
+                    _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15));
+                for (; j + 16 <= c1; j += 16) {
+                    const __m512 vx = _mm512_loadu_ps(src_data + j);
+                    const __mmask16 mask = _mm512_cmp_ps_mask(vx, vL, _CMP_GT_OQ);
+                    if (mask) {
+                        _mm512_mask_compressstoreu_epi32(cand_out + n, mask, vidx);
+                        n += __builtin_popcount((unsigned) mask);
+                    }
+                    vidx = _mm512_add_epi32(vidx, v16);
+                }
+            }
+#endif
+            for (; j < c1; ++j) {
+                if (src_data[j] > L) {
+                    cand_out[n++] = (int32_t) j;
+                }
+            }
+            cnt[sub] = n;
+        } else {
+            ggml_barrier(params->threadpool);
+        }
+        ggml_barrier(params->threadpool);
+        if (row < nr && sub == 0) {
+            // Replay exact libstdc++ heap select + sort on contiguous (value, index) pairs
+            for (int64_t j = 0; j < k; ++j) {
+                heap_buf[j] = { src_data[j], (int32_t) j };
+            }
+            if (k >= 2) {
+                for (int64_t parent = (k - 2) / 2; ; --parent) {
+                    ggml_topk_adjust_heap(heap_buf, parent, k, heap_buf[parent]);
+                    if (parent == 0) {
+                        break;
+                    }
+                }
+            }
+            float top = heap_buf[0].v;
+            for (int64_t t = 0; t < tpr; ++t) {
+                const int64_t t0 = k + (span * t) / tpr;
+                const int32_t * cand = ra + t0;
+                const int32_t cn = cnt[t];
+                for (int32_t ci = 0; ci < cn; ++ci) {
+                    const int32_t idx = cand[ci];
+                    const float   val = src_data[idx];
+                    if (val > top) {
+                        ggml_topk_adjust_heap(heap_buf, 0, k, { val, idx });
+                        top = heap_buf[0].v;
+                    }
+                }
+            }
+            for (int64_t last = k; last > 1; ) {
+                --last;
+                const ggml_topk_pair value = heap_buf[last];
+                heap_buf[last] = heap_buf[0];
+                ggml_topk_adjust_heap(heap_buf, 0, last, value);
+            }
+            int32_t * dst_data = (int32_t *)((char *) dst->data + row*nb1);
+            for (int64_t t = 0; t < k; ++t) {
+                dst_data[t] = heap_buf[t].i;
+            }
+            if (top_k > 1) {
+                std::swap(dst_data[0], dst_data[1]);
+            }
+        }
+        return;
+    }
+
+    if (ggml_cpu_topk_select_enabled()) {
+        ggml_compute_forward_top_k_f32_select(params, dst);
+        return;
+    }
     int32_t * tmp = (int32_t *) params->wdata + (ne00 + CACHE_LINE_SIZE_F32) * ith;
 
     for (int64_t i = ith; i < nr; i += nth) {
