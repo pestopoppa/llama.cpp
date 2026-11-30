@@ -3783,6 +3783,33 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return 2;
     }
 
+    // AK-RF-27B-TAIL-FUSE-2 G5: GDN gated norm RMS_NORM -> MUL(w) -> SILU(z) -> MUL in one launch (GGML_CUDA_AK_TF2_G5=1)
+    // (the model emits RESHAPE(z) between the two: no-op view nodes there are skipped, they run nothing on this backend)
+    if (node->op == GGML_OP_RMS_NORM && ggml_cuda_ak_tf2_enabled(5) && i + 3 < cgraph->n_nodes) {
+        int j = i + 2;
+        while (j < cgraph->n_nodes && j < i + 6 && ggml_op_is_empty(cgraph->nodes[j]->op)) {
+            ++j;
+        }
+        if (j + 1 < cgraph->n_nodes) {
+            const int          idxs[4] = { i, i + 1, j, j + 1 };
+            const enum ggml_op ops[4]  = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
+            const int          outs[1] = { j + 1 };
+            if (ggml_can_fuse_subgraph_ext(cgraph, idxs, 4, ops, outs, 1) &&
+                ggml_cuda_ak_tf2_g5_supported(node, cgraph->nodes[i + 1], cgraph->nodes[j], cgraph->nodes[j + 1])) {
+                ggml_cuda_ak_tf2_g5(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[j], cgraph->nodes[j + 1]);
+                return j + 1 - i;
+            }
+        }
+    }
+
+    // AK-RF-27B-TAIL-FUSE-2 G2: FFN SwiGLU folded into the down-proj q8mf6 pre-pass (GGML_CUDA_AK_TF2_G2=1, default off)
+    if (node->op == GGML_OP_GLU && ggml_cuda_ak_tf2_enabled(2) && i + 1 < cgraph->n_nodes &&
+        ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_GLU, GGML_OP_MUL_MAT }, { i + 1 }) &&
+        ggml_cuda_q8_mf6_glu_supported(node, cgraph->nodes[i + 1])) {
+        ggml_cuda_q8_mf6_glu(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        return 1;
+    }
+
     // AK-ASM-H14: rms_norm + mul + rope [+ view + set_rows] (GGML_CUDA_AK_H14=0 disables)
     if (node->op == GGML_OP_RMS_NORM) {
         const int n_skip = ggml_cuda_ak_h14_try(*cuda_ctx, cgraph, i);
@@ -3897,6 +3924,28 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                     return ops.size() - 1;
                 }
             }
+        }
+    }
+
+    // AK-RF-27B-TAIL-FUSE-2 G6: multi-section (M/IM)RoPE + view + set_rows into the KV cache in one launch
+    // (GGML_CUDA_AK_TF2_G6=1, default off; upstream fuses only the norm / neox modes)
+    if (node->op == GGML_OP_ROPE && ggml_cuda_ak_tf2_enabled(6) && i + 2 < cgraph->n_nodes &&
+        ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, { i + 2 })) {
+        ggml_tensor * rope     = node;
+        ggml_tensor * view     = cgraph->nodes[i + 1];
+        ggml_tensor * set_rows = cgraph->nodes[i + 2];
+        const int     mode     = ((const int32_t *) rope->op_params)[2];
+        const bool    mrope    = (mode & GGML_ROPE_TYPE_MROPE) && mode != GGML_ROPE_TYPE_VISION;
+        if (mrope && view->src[0] == rope && set_rows->src[0] == view && rope->src[0]->ne[3] == 1 &&
+            rope->type == GGML_TYPE_F32 && rope->src[0]->type == GGML_TYPE_F32 &&
+            (set_rows->type == GGML_TYPE_F32 || set_rows->type == GGML_TYPE_F16) &&
+            set_rows->src[1]->type == GGML_TYPE_I64 && ggml_is_contiguous(view) &&
+            view->ne[0] == rope->ne[0] * rope->ne[1] && set_rows->ne[0] == view->ne[0] &&
+            set_rows->nb[0] == ggml_type_size(set_rows->type) && set_rows->nb[1] % ggml_type_size(set_rows->type) == 0 &&
+            ggml_nrows(view) == rope->ne[2]) {
+            ggml_cuda_ak_tf2_note(6, "mrope+view+set_rows");
+            ggml_cuda_op_rope_fused(*cuda_ctx, rope, set_rows);
+            return 2;
         }
     }
 

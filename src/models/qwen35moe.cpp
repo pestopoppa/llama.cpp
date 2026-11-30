@@ -260,6 +260,8 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen35moe::graph::build_qkvz
 
     ggml_tensor * z = build_lora_mm(model.layers[il].wqkv_gate, input, model.layers[il].wqkv_gate_s);
     cb(z, "z", il);
+    // Expand z while input is L2-hot so MUL_MAT(wqkv_gate) does not sit between RMS_NORM*w and SILU(z) (unlocks TF2 G5).
+    ggml_build_forward_expand(gf, z);
 
     return { qkv_mixed, z };
 }

@@ -2,6 +2,7 @@
 #include "ak-tf2.cuh"
 
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -14,7 +15,8 @@ bool ggml_cuda_ak_tf2_enabled(int group) {
         int m = 0;
         // literal names (not snprintf'd) so each knob is a findable string in the library (content proof / preflight)
         static const char * const names[AK_TF2_NG] = {
-            nullptr, nullptr, nullptr, "GGML_CUDA_AK_TF2_G3", nullptr, nullptr, nullptr, nullptr, nullptr };
+            nullptr, nullptr, "GGML_CUDA_AK_TF2_G2", "GGML_CUDA_AK_TF2_G3", nullptr, "GGML_CUDA_AK_TF2_G5",
+            "GGML_CUDA_AK_TF2_G6", nullptr, nullptr };
         for (int g = 0; g < AK_TF2_NG; ++g) {
             const char * e = names[g] ? getenv(names[g]) : nullptr;
             if (e != nullptr && atoi(e) == 1) {
@@ -32,6 +34,8 @@ uint64_t ggml_cuda_ak_tf2_n_calls(int group) {
 
 void ggml_cuda_ak_tf2_note(int group, const char * what) {
     if (g_ak_tf2_n_calls[group].fetch_add(1) == 0) {
+        fprintf(stderr, "ggml_cuda_ak_tf2: AK-RF-27B-TAIL-FUSE-2 G%d %s fused path ran (call 1, GGML_CUDA_AK_TF2_G%d=1)\n",
+                group, what, group);
         GGML_LOG_INFO("ggml_cuda_ak_tf2: AK-RF-27B-TAIL-FUSE-2 G%d %s fused path ran (call 1, GGML_CUDA_AK_TF2_G%d=1)\n",
                       group, what, group);
     }

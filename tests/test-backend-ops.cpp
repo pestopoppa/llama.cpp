@@ -4693,6 +4693,133 @@ struct test_ak_tf2_g3 : public test_ak_tf2_base {
     }
 };
 
+// AK-RF-27B-TAIL-FUSE-2 G5 (GGML_CUDA_AK_TF2_G5=1): qwen35 build_norm_gated = MUL(MUL(RMS_NORM(x), w), SILU(z)), x / z
+// [ncols, n_heads, n_tokens]; z_view = z is a row-strided view (the qkvz split). Must not fuse: ncols 1536, a 2-row w.
+struct test_ak_tf2_g5 : public test_ak_tf2_base {
+    const int64_t ncols, nh, nt, w_rows;
+    const bool    z_view;
+    const float   eps;
+
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "AK_TF2_G5"; }
+    std::string vars() override { return VARS_TO_STR6(ncols, nh, nt, w_rows, z_view, eps); }
+    int  tf2_group() const override { return 5; }
+    bool tf2_eligible() const override { return ncols != 1536 && w_rows == 1; }
+
+    test_ak_tf2_g5(int64_t ncols, int64_t nh, int64_t nt, int64_t w_rows = 1, bool z_view = false, float eps = 1e-6f)
+        : ncols(ncols), nh(nh), nt(nt), w_rows(w_rows), z_view(z_view), eps(eps) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ncols, nh, nt);
+        ggml_set_name(x, "x");
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ncols, w_rows);
+        ggml_set_name(w, "w");
+        ggml_tensor * z;
+        if (z_view) {
+            // matches qwen35/qwen35moe: z = [ncols*nh, nt] reshaped to [ncols, nh, nt] (empty node before SILU)
+            ggml_tensor * zz = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ncols * nh, nt);
+            ggml_set_name(zz, "zz");
+            z = ggml_reshape_3d(ctx, zz, ncols, nh, nt);
+        } else {
+            z = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ncols, nh, nt);
+            ggml_set_name(z, "z");
+        }
+        ggml_tensor * nw  = ggml_mul(ctx, ggml_rms_norm(ctx, x, eps), w);
+        ggml_tensor * out = ggml_mul(ctx, nw, ggml_silu(ctx, z));
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// AK-RF-27B-TAIL-FUSE-2 G2 (GGML_CUDA_AK_TF2_G2=1): FFN down-proj MUL_MAT(W Q8_0 [k, m], SWIGLU(gate, up) [k, n]) with the
+// SwiGLU folded into the V5 (MF=6) activation pre-pass. Fuses only on the packed-weight V5 route, so run it with
+// GGML_HIP_Q8_MF=6 GGML_HIP_Q8_MF_MIN=1 GGML_HIP_Q8_MF_INPLACE=2 GGML_HIP_Q8_MF_MIN_BYTES=0 (the witness expects the fusion
+// only then, and only for k % 256 == 0, m % 64 == 0, n <= 16). Must not fuse: k = 4992 / m = 1000 (never packed), n 17.
+struct test_ak_tf2_g2 : public test_ak_tf2_base {
+    const int64_t m, n, k;
+
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "AK_TF2_G2"; }
+    std::string vars() override { return VARS_TO_STR3(m, n, k); }
+    double max_nmse_err() override { return 5e-4; }
+    int  tf2_group() const override { return 2; }
+    bool tf2_eligible() const override {
+        auto env_is = [](const char * name, int v) { const char * e = getenv(name); return e != nullptr && atoi(e) == v; };
+        return env_is("GGML_HIP_Q8_MF", 6) && env_is("GGML_HIP_Q8_MF_INPLACE", 2) && k % 256 == 0 && m % 64 == 0 &&
+               n >= 1 && n <= 16;
+    }
+
+    test_ak_tf2_g2(int64_t m, int64_t n, int64_t k) : m(m), n(n), k(k) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, m);
+        ggml_set_name(w, "w");
+        ggml_tensor * gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(gate, "gate");
+        ggml_tensor * up = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(up, "up");
+        ggml_tensor * out = ggml_mul_mat(ctx, w, ggml_swiglu_split(ctx, gate, up));
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// AK-RF-27B-TAIL-FUSE-2 G6 (GGML_CUDA_AK_TF2_G6=1): the qwen35 K prologue tail, multi-section RoPE (IMROPE / MROPE,
+// partial n_dims < head dim as the 27B's 64 of 256) -> VIEW -> SET_ROWS into an F16 / F32 cache at I64 row ids. NORMAL
+// mode is the must-not-fuse witness (upstream's own rope+set_rows fusion takes it, not G6).
+struct test_ak_tf2_g6 : public test_ak_tf2_base {
+    const ggml_type type;
+    const int64_t   hd, nh, nt;
+    const int       n_dims, mode;
+    const int       n_ctx = 512;
+
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "AK_TF2_G6"; }
+    std::string vars() override { return VARS_TO_STR6(type, hd, nh, nt, n_dims, mode); }
+    int  tf2_group() const override { return 6; }
+    bool tf2_eligible() const override { return (mode & GGML_ROPE_TYPE_MROPE) && mode != GGML_ROPE_TYPE_VISION; }
+
+    test_ak_tf2_g6(ggml_type type, int64_t hd, int64_t nh, int64_t nt, int n_dims, int mode)
+        : type(type), hd(hd), nh(nh), nt(nt), n_dims(n_dims), mode(mode) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hd, nh, nt);
+        ggml_set_name(a, "a");
+        const bool    mrope = mode & GGML_ROPE_TYPE_MROPE;
+        ggml_tensor * pos   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, mrope ? nt * 4 : nt);
+        ggml_set_name(pos, "pos");
+        ggml_tensor * rope;
+        if (mrope) {
+            int sections[4] = { 11, 11, 10, 0 };   // qwen35 rope.dimension_sections
+            rope = ggml_rope_multi(ctx, a, pos, nullptr, n_dims, sections, mode, 0, 10000000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        } else {
+            rope = ggml_rope_ext(ctx, a, pos, nullptr, n_dims, mode, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        }
+        ggml_tensor * view = ggml_view_2d(ctx, rope, hd * nh, nt, rope->nb[2], 0);
+        ggml_tensor * dst  = ggml_new_tensor_2d(ctx, type, hd * nh, n_ctx);
+        ggml_set_name(dst, "dst");
+        ggml_tensor * row_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, nt);
+        ggml_set_name(row_idxs, "row_idxs");
+        ggml_tensor * out = ggml_set_rows(ctx, dst, view, row_idxs);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "row_idxs") == 0) {
+                init_set_rows_row_ids(t, n_ctx);
+            } else if (t->type == GGML_TYPE_I32) {
+                std::mt19937     rng = suite_seed_rng();
+                std::vector<int> data(ggml_nelements(t));
+                for (auto & v : data) {
+                    v = rng() % n_ctx;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // qwen35 build_layer_attn_linear: CONCAT(conv_state, qkv^T) -> (VIEW, VIEW, CPY) x K -> SSM_CONV -> SILU
 // -> VIEW -> L2_NORM(q) -> VIEW -> L2_NORM(k). The trailing CONCAT/SUM/ADD only make every output
 // reachable from one root while keeping the fused chain contiguous in graph order.
@@ -14092,6 +14219,42 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_ak_cpy_batch(10240, 8, 1, 4, 1));
     test_cases.emplace_back(new test_ak_cpy_batch(10240, 1, 1, 4, 1));
+
+    // AK-RF-27B-TAIL-FUSE-2 G5 (GGML_CUDA_AK_TF2_G5=1): 27B head_v_dim 128 x 48 v-heads, 256, a 1024-thread width, a
+    // reshaped z; 1536 and a 2-row w must not fuse
+    for (int64_t nt : { 1, 8, 16 }) {
+        test_cases.emplace_back(new test_ak_tf2_g5(128, 48, nt));
+        test_cases.emplace_back(new test_ak_tf2_g5(128, 48, nt, 1, true));
+        test_cases.emplace_back(new test_ak_tf2_g5(256, 16, nt));
+        test_cases.emplace_back(new test_ak_tf2_g5(2048, 4, nt));
+        test_cases.emplace_back(new test_ak_tf2_g5(1536, 4, nt));
+        test_cases.emplace_back(new test_ak_tf2_g5(128, 48, nt, 2));
+    }
+    for (float eps : { 0.0f, 1e-5f, 1.0f }) {
+        test_cases.emplace_back(new test_ak_tf2_g5(128, 48, 8, 1, false, eps));
+    }
+
+    // AK-RF-27B-TAIL-FUSE-2 G2 (GGML_CUDA_AK_TF2_G2=1 + the V5 packed env): the 27B down-proj 5120 x 17408, a small
+    // 1024 x 2048, odd M; k = 4992 / m = 1000 (never packed) and n = 17 (above MAXM) must not fuse
+    {
+        static const std::array<int64_t, 2> g2_shapes[] = {{5120, 17408}, {1024, 2048}, {1000, 2048}, {1024, 4992}};
+        for (const auto & sh : g2_shapes) {
+            for (int64_t nt : { 1, 5, 8, 16, 17 }) {
+                test_cases.emplace_back(new test_ak_tf2_g2(sh[0], nt, sh[1]));
+            }
+        }
+    }
+
+    // AK-RF-27B-TAIL-FUSE-2 G6 (GGML_CUDA_AK_TF2_G6=1): 27B K 256 x 4 kv-heads with n_rot 64, a full-width rope, F16 and
+    // F32 caches; NORMAL mode must not fuse (upstream's fusion owns it)
+    for (ggml_type type : { GGML_TYPE_F16, GGML_TYPE_F32 }) {
+        for (int64_t nt : { 1, 8, 16 }) {
+            test_cases.emplace_back(new test_ak_tf2_g6(type, 256, 4, nt, 64, GGML_ROPE_TYPE_IMROPE));
+            test_cases.emplace_back(new test_ak_tf2_g6(type, 256, 4, nt, 64, GGML_ROPE_TYPE_MROPE));
+            test_cases.emplace_back(new test_ak_tf2_g6(type, 128, 8, nt, 128, GGML_ROPE_TYPE_IMROPE));
+            test_cases.emplace_back(new test_ak_tf2_g6(type, 256, 4, nt, 64, GGML_ROPE_TYPE_NORMAL));
+        }
+    }
 
     // AK-RF-27B-TAIL-FUSE G1 (GGML_CUDA_AK_ADD_RMS_NORM=1): 27B n_embd 5120, A3B 2048, a < 1024 (256-thread) width,
     // a ragged width, multi-channel rows; 1536 (float4 variant) and a broadcast weight are the must-not-fuse witnesses
