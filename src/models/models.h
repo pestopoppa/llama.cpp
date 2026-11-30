@@ -2245,17 +2245,22 @@ struct llama_model_qwen35 : public llama_model_base {
     struct graph : public llm_build_delta_net_base {
         graph(const llama_model & model, const llm_graph_params & params);
     private:
+        struct euler_gdn_cache;
+
         ggml_tensor * build_layer_attn(
         llm_graph_input_attn_kv * inp_attn,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
                             int * sections,
-                            int   il);
+                            int   il,
+                           bool   write_kv = true);
 
         ggml_tensor * build_layer_attn_linear(
              llm_graph_input_rs * inp,
                     ggml_tensor * cur,
-                            int   il);
+                            int   il,
+                           bool   write_state = true,
+                euler_gdn_cache * gdn_cache   = nullptr);
 
         ggml_tensor * build_layer_ffn(
                     ggml_tensor * cur,

@@ -1,5 +1,227 @@
 #include "models.h"
+#include "llama-impl.h"
+#include "llama-kv-cache.h"
 #include "llama-memory-recurrent.h"
+
+#include <algorithm>
+#include <atomic>
+#include <climits>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace {
+
+enum qwen35_euler_mode {
+    QWEN35_EULER_MODE_BLOCK = 0, // loop contiguous block [start, end) K times
+    QWEN35_EULER_MODE_LAYER = 1, // loop each layer il in [start, end) K times
+};
+
+struct qwen35_euler_config {
+    bool              enabled       = false;
+    int               start         = 0;
+    int               end           = 0;
+    int               K             = 1;
+    qwen35_euler_mode mode          = QWEN35_EULER_MODE_BLOCK;
+    std::string       mode_name     = "block";
+    float             omega         = 0.0f;
+    float             step          = 1.0f;
+    bool              custom_step   = false;
+    bool              kv_first      = false; // false: "overwrite", true: "first"
+    bool              decode_bypass = false;
+};
+
+bool parse_strict_int(const std::string & s, int & out) {
+    if (s.empty()) {
+        return false;
+    }
+    char * endptr = nullptr;
+    const long v = std::strtol(s.c_str(), &endptr, 10);
+    if (endptr == s.c_str() || *endptr != '\0' || v < INT_MIN || v > INT_MAX) {
+        return false;
+    }
+    out = (int) v;
+    return true;
+}
+
+bool parse_strict_float(const std::string & s, float & out) {
+    if (s.empty()) {
+        return false;
+    }
+    char * endptr = nullptr;
+    const float v = std::strtof(s.c_str(), &endptr);
+    if (endptr == s.c_str() || *endptr != '\0' || !std::isfinite(v)) {
+        return false;
+    }
+    out = v;
+    return true;
+}
+
+void log_euler_warn_once(const char * msg, const char * env_val) {
+    static std::atomic<bool> warned{false};
+    if (!warned.exchange(true)) {
+        fprintf(stderr, "[qwen35-euler-loop] WARNING: %s (LLAMA_QWEN35_EULER_LOOP='%s') -- disabled\n", msg, env_val);
+        LLAMA_LOG_WARN("[qwen35-euler-loop] WARNING: %s (LLAMA_QWEN35_EULER_LOOP='%s') -- disabled\n", msg, env_val);
+    }
+}
+
+qwen35_euler_config get_qwen35_euler_config(int n_layer) {
+    qwen35_euler_config cfg;
+    const char * env = std::getenv("LLAMA_QWEN35_EULER_LOOP");
+    if (env == nullptr || env[0] == '\0' ||
+        std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0 || std::strcmp(env, "none") == 0) {
+        return cfg;
+    }
+
+    // Format: start:end:K[:mode[:omega[:kv_mode]]]
+    std::vector<std::string> parts;
+    {
+        const char * p = env;
+        while (true) {
+            const char * colon = std::strchr(p, ':');
+            if (colon == nullptr) {
+                parts.emplace_back(p);
+                break;
+            }
+            parts.emplace_back(p, (size_t) (colon - p));
+            p = colon + 1;
+        }
+    }
+
+    if (parts.size() < 3 || parts.size() > 6) {
+        log_euler_warn_once("expected format start:end:K[:mode[:omega[:kv_mode]]]", env);
+        return cfg;
+    }
+
+    if (!parse_strict_int(parts[0], cfg.start) ||
+        !parse_strict_int(parts[1], cfg.end) ||
+        !parse_strict_int(parts[2], cfg.K)) {
+        log_euler_warn_once("failed to parse start:end:K integers", env);
+        return cfg;
+    }
+
+    if (cfg.K <= 1) {
+        return cfg;
+    }
+    if (cfg.K > 8) {
+        static std::atomic<bool> clamped_warn{false};
+        if (!clamped_warn.exchange(true)) {
+            fprintf(stderr, "[qwen35-euler-loop] WARNING: K=%d exceeds cap 8, clamping to 8\n", cfg.K);
+            LLAMA_LOG_WARN("[qwen35-euler-loop] WARNING: K=%d exceeds cap 8, clamping to 8\n", cfg.K);
+        }
+        cfg.K = 8;
+    }
+
+    if (cfg.start < 0 || cfg.end <= cfg.start || cfg.end > n_layer) {
+        log_euler_warn_once("invalid layer range (require 0 <= start < end <= n_layer)", env);
+        return cfg;
+    }
+
+    if (parts.size() >= 4 && !parts[3].empty()) {
+        const std::string & m = parts[3];
+        if (m == "block" || m == "block_ema" || m == "ema") {
+            cfg.mode      = QWEN35_EULER_MODE_BLOCK;
+            cfg.mode_name = m;
+        } else if (m == "layer") {
+            cfg.mode      = QWEN35_EULER_MODE_LAYER;
+            cfg.mode_name = m;
+        } else {
+            log_euler_warn_once("unknown mode (expected block|layer|block_ema|ema)", env);
+            return cfg;
+        }
+    }
+
+    if (parts.size() >= 5 && !parts[4].empty()) {
+        if (!parse_strict_float(parts[4], cfg.omega)) {
+            log_euler_warn_once("failed to parse omega float", env);
+            return cfg;
+        }
+    }
+
+    if (parts.size() >= 6 && !parts[5].empty()) {
+        const std::string & kv = parts[5];
+        if (kv == "overwrite") {
+            cfg.kv_first = false;
+        } else if (kv == "first") {
+            cfg.kv_first = true;
+        } else {
+            log_euler_warn_once("unknown kv_mode (expected overwrite|first)", env);
+            return cfg;
+        }
+    }
+
+    cfg.step = 1.0f / (float) cfg.K;
+    if (const char * step_env = std::getenv("LLAMA_QWEN35_EULER_STEP"); step_env != nullptr && step_env[0] != '\0') {
+        float s = 0.0f;
+        if (parse_strict_float(step_env, s) && s > 0.0f) {
+            cfg.step        = s;
+            cfg.custom_step = true;
+        } else {
+            static std::atomic<bool> step_warn{false};
+            if (!step_warn.exchange(true)) {
+                fprintf(stderr, "[qwen35-euler-loop] WARNING: invalid LLAMA_QWEN35_EULER_STEP='%s', using 1/K=%.4f\n",
+                        step_env, (double) cfg.step);
+                LLAMA_LOG_WARN("[qwen35-euler-loop] WARNING: invalid LLAMA_QWEN35_EULER_STEP='%s', using 1/K=%.4f\n",
+                        step_env, (double) cfg.step);
+            }
+        }
+    }
+
+    if (const char * bypass_env = std::getenv("LLAMA_QWEN35_EULER_DECODE_BYPASS"); bypass_env != nullptr && bypass_env[0] != '\0') {
+        cfg.decode_bypass = (std::atoi(bypass_env) != 0);
+    }
+
+    cfg.enabled = true;
+    return cfg;
+}
+
+void log_qwen35_euler_active_once(const qwen35_euler_config & cfg) {
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        const char * kv_str = cfg.kv_first ? "first" : "overwrite";
+        const int    bypass = cfg.decode_bypass ? 1 : 0;
+        if (cfg.custom_step) {
+            fprintf(stderr, "[qwen35-euler-loop] ACTIVE: layers=[%d,%d) K=%d mode=%s omega=%.3f kv=%s decode_bypass=%d step=%.4f\n",
+                    cfg.start, cfg.end, cfg.K, cfg.mode_name.c_str(), (double) cfg.omega, kv_str, bypass, (double) cfg.step);
+            LLAMA_LOG_INFO("[qwen35-euler-loop] ACTIVE: layers=[%d,%d) K=%d mode=%s omega=%.3f kv=%s decode_bypass=%d step=%.4f\n",
+                    cfg.start, cfg.end, cfg.K, cfg.mode_name.c_str(), (double) cfg.omega, kv_str, bypass, (double) cfg.step);
+        } else {
+            fprintf(stderr, "[qwen35-euler-loop] ACTIVE: layers=[%d,%d) K=%d mode=%s omega=%.3f kv=%s decode_bypass=%d\n",
+                    cfg.start, cfg.end, cfg.K, cfg.mode_name.c_str(), (double) cfg.omega, kv_str, bypass);
+            LLAMA_LOG_INFO("[qwen35-euler-loop] ACTIVE: layers=[%d,%d) K=%d mode=%s omega=%.3f kv=%s decode_bypass=%d\n",
+                    cfg.start, cfg.end, cfg.K, cfg.mode_name.c_str(), (double) cfg.omega, kv_str, bypass);
+        }
+    }
+}
+
+// Training-free LoopCD-Hidden (arXiv:2610.02185v1 Eq. 2 + _rms_match):
+//   h_cd = h_K + omega * (h_K - h_1)
+//   h_cd = h_cd * (rms(h_K) / rms(h_cd))
+ggml_tensor * apply_loopcd_hidden(
+        ggml_context * ctx0,
+        ggml_tensor  * h_1,
+        ggml_tensor  * h_K,
+        float          omega,
+        float          eps) {
+    ggml_tensor * diff      = ggml_sub(ctx0, h_K, h_1);
+    ggml_tensor * h_cd      = ggml_add(ctx0, h_K, ggml_scale(ctx0, diff, omega));
+    ggml_tensor * h_cd_unit = ggml_rms_norm(ctx0, h_cd, eps);
+    ggml_tensor * rms_K     = ggml_sqrt(ctx0, ggml_scale_bias(ctx0, ggml_mean(ctx0, ggml_sqr(ctx0, h_K)), 1.0f, eps));
+    return ggml_mul(ctx0, h_cd_unit, rms_K);
+}
+
+} // namespace
+
+struct llama_model_qwen35::graph::euler_gdn_cache {
+    ggml_tensor * conv_states = nullptr;
+    ggml_tensor * ssm_state   = nullptr;
+    ggml_tensor * pk          = nullptr;
+    ggml_tensor * pv          = nullptr;
+    ggml_tensor * pgb         = nullptr;
+};
 
 void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
@@ -151,55 +373,150 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
-    for (int il = 0; il < n_layer; ++il) {
-        res->t_layer_inp[il] = inpL;
+    const qwen35_euler_config euler_cfg = get_qwen35_euler_config(n_layer);
+    if (euler_cfg.enabled) {
+        log_qwen35_euler_active_once(euler_cfg);
+    }
+    const bool euler_active = euler_cfg.enabled && !(euler_cfg.decode_bypass && n_tokens == 1);
 
-        ggml_tensor * inpSA = inpL;
+    auto run_layer = [&](int il, ggml_tensor * layer_in, bool write_state, bool write_kv,
+                         euler_gdn_cache * gdn_cache, bool allow_last_mask) -> ggml_tensor * {
+        if (res->t_layer_inp[il] == nullptr) {
+            res->t_layer_inp[il] = layer_in;
+        }
 
-        cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
+        ggml_tensor * inpSA = layer_in;
 
-        ggml_build_forward_expand(gf, cur);
+        ggml_tensor * lcur = build_norm(layer_in, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
+        cb(lcur, "attn_norm", il);
+
+        ggml_build_forward_expand(gf, lcur);
 
         // Determine layer type and build appropriate attention mechanism
         if (hparams.is_recr(il)) {
             // Linear attention layer (gated delta net)
-            cur = build_layer_attn_linear(inp->get_recr(), cur, il);
+            lcur = build_layer_attn_linear(inp->get_recr(), lcur, il, write_state, gdn_cache);
         } else {
             // Full attention layer
-            cur = build_layer_attn(inp->get_attn(), cur, inp_pos, sections, il);
+            lcur = build_layer_attn(inp->get_attn(), lcur, inp_pos, sections, il, write_kv);
         }
 
-        if (il == n_layer - 1 && inp_out_ids && cparams.embeddings_nextn_masked) {
-            cur   = ggml_get_rows(ctx0, cur,   inp_out_ids);
+        if (allow_last_mask && il == n_layer - 1 && inp_out_ids && cparams.embeddings_nextn_masked) {
+            lcur  = ggml_get_rows(ctx0, lcur,  inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
 
         // Residual connection
-        cur = ggml_add(ctx0, cur, inpSA);
-        cb(cur, "attn_residual", il);
+        lcur = ggml_add(ctx0, lcur, inpSA);
+        cb(lcur, "attn_residual", il);
 
         // Save the tensor before post-attention norm for residual connection
-        ggml_tensor * ffn_residual = cur;
+        ggml_tensor * ffn_residual = lcur;
 
         // Post-attention norm
-        ggml_tensor * attn_post_norm = build_norm(cur, model.layers[il].attn_post_norm, nullptr, LLM_NORM_RMS, il);
+        ggml_tensor * attn_post_norm = build_norm(lcur, model.layers[il].attn_post_norm, nullptr, LLM_NORM_RMS, il);
         cb(attn_post_norm, "attn_post_norm", il);
 
         // Dense FFN layer - without residual connection
-        cur = build_layer_ffn(attn_post_norm, il);
-        cb(cur, "ffn_out", il);
+        lcur = build_layer_ffn(attn_post_norm, il);
+        cb(lcur, "ffn_out", il);
 
         // Residual connection for FFN - add to the tensor from before post_attention_layernorm
-        cur = ggml_add(ctx0, cur, ffn_residual);
-        cb(cur, "post_ffn", il);
+        lcur = ggml_add(ctx0, lcur, ffn_residual);
+        cb(lcur, "post_ffn", il);
 
-        cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
+        lcur = build_cvec(lcur, il);
+        cb(lcur, "l_out", il);
 
-        // Input for next layer
-        inpL = cur;
+        return lcur;
+    };
+
+    // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
+    if (!euler_active) {
+        for (int il = 0; il < n_layer; ++il) {
+            inpL = run_layer(il, inpL, /*write_state=*/true, /*write_kv=*/true, /*gdn_cache=*/nullptr, /*allow_last_mask=*/true);
+        }
+    } else {
+        const float eps_cd = hparams.f_norm_rms_eps > 0.0f ? hparams.f_norm_rms_eps : 1e-6f;
+        const auto blend_euler = [&](ggml_tensor * x_in, ggml_tensor * x_out) -> ggml_tensor * {
+            if (euler_cfg.step == 1.0f) {
+                return x_out;
+            }
+            return ggml_add(ctx0,
+                    ggml_scale(ctx0, x_in,  1.0f - euler_cfg.step),
+                    ggml_scale(ctx0, x_out, euler_cfg.step));
+        };
+
+        // Pre-loop layers: standard 1-pass execution
+        for (int il = 0; il < euler_cfg.start; ++il) {
+            inpL = run_layer(il, inpL, /*write_state=*/true, /*write_kv=*/true, /*gdn_cache=*/nullptr, /*allow_last_mask=*/true);
+        }
+
+        if (euler_cfg.mode == QWEN35_EULER_MODE_BLOCK) {
+            const int n_loop_layers = euler_cfg.end - euler_cfg.start;
+            std::vector<euler_gdn_cache> gdn_caches((size_t) n_loop_layers);
+            ggml_tensor * h_1 = nullptr;
+
+            for (int k = 0; k < euler_cfg.K; ++k) {
+                const bool write_state = (k == euler_cfg.K - 1);
+                const bool write_kv    = !euler_cfg.kv_first || (k == 0);
+
+                ggml_tensor * x_in  = inpL;
+                ggml_tensor * x_cur = x_in;
+
+                for (int il = euler_cfg.start; il < euler_cfg.end; ++il) {
+                    x_cur = run_layer(il, x_cur, write_state, write_kv,
+                                      &gdn_caches[(size_t) (il - euler_cfg.start)], /*allow_last_mask=*/false);
+                }
+
+                if (k == 0) {
+                    h_1 = x_cur;
+                }
+
+                inpL = blend_euler(x_in, x_cur);
+                cb(inpL, "euler_block_step", euler_cfg.end - 1);
+            }
+
+            if (euler_cfg.omega != 0.0f && h_1 != nullptr) {
+                inpL = apply_loopcd_hidden(ctx0, h_1, inpL, euler_cfg.omega, eps_cd);
+                cb(inpL, "euler_block_loopcd", euler_cfg.end - 1);
+            }
+        } else {
+            for (int il = euler_cfg.start; il < euler_cfg.end; ++il) {
+                euler_gdn_cache gdn_cache;
+                ggml_tensor * h_1 = nullptr;
+
+                for (int k = 0; k < euler_cfg.K; ++k) {
+                    const bool write_state = (k == euler_cfg.K - 1);
+                    const bool write_kv    = !euler_cfg.kv_first || (k == 0);
+
+                    ggml_tensor * x_in  = inpL;
+                    ggml_tensor * x_out = run_layer(il, x_in, write_state, write_kv,
+                                                    &gdn_cache, /*allow_last_mask=*/false);
+
+                    if (k == 0) {
+                        h_1 = x_out;
+                    }
+
+                    inpL = blend_euler(x_in, x_out);
+                    cb(inpL, "euler_layer_step", il);
+                }
+
+                if (euler_cfg.omega != 0.0f && h_1 != nullptr) {
+                    inpL = apply_loopcd_hidden(ctx0, h_1, inpL, euler_cfg.omega, eps_cd);
+                    cb(inpL, "euler_layer_loopcd", il);
+                }
+            }
+        }
+
+        if (euler_cfg.end == n_layer && inp_out_ids && cparams.embeddings_nextn_masked) {
+            inpL = ggml_get_rows(ctx0, inpL, inp_out_ids);
+        }
+
+        // Post-loop layers: standard 1-pass execution
+        for (int il = euler_cfg.end; il < n_layer; ++il) {
+            inpL = run_layer(il, inpL, /*write_state=*/true, /*write_kv=*/true, /*gdn_cache=*/nullptr, /*allow_last_mask=*/true);
+        }
     }
     cur = inpL;
 
@@ -258,7 +575,8 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
         ggml_tensor *             cur,
         ggml_tensor *             inp_pos,
         int *                     sections,
-        int                       il) {
+        int                       il,
+        bool                      write_kv) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
 
@@ -266,14 +584,19 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
 
     // Qwen3Next uses a single Q projection that outputs query + gate
     const auto & L = model.layers[il];
+    // kv_mode="first" on passes k >= 1: compute fresh Q + gate only, skip K/V projection and KV write
+    const bool skip_kv_write = !write_kv && cparams.dca_chunk_size == 0;
     // AK-BW-27B-ATTN-KV-CONCAT arm (b): one MUL_MAT over the zero-copy [wq|wk|wv] view, Q|gate / K / V split as views
     // (bound only under LLAMA_QKV_CONCAT=1; LoRA adapters see wq/wk/wv by identity, so they keep the separate path)
-    const bool use_cat = L.wqkv_cat != nullptr && (loras == nullptr || loras->empty());
+    const bool use_cat = !skip_kv_write && L.wqkv_cat != nullptr && (loras == nullptr || loras->empty());
 
-    ggml_tensor * Qcur_full;
-    ggml_tensor * Kcur;
-    ggml_tensor * Vcur;
-    if (use_cat) {
+    ggml_tensor * Qcur_full = nullptr;
+    ggml_tensor * Kcur      = nullptr;
+    ggml_tensor * Vcur      = nullptr;
+    if (skip_kv_write) {
+        Qcur_full = build_lora_mm(L.wq, cur, L.wq_s); // [ (n_embd_head * 2) * n_head, n_tokens ]
+        cb(Qcur_full, "Qcur_full", il);
+    } else if (use_cat) {
         ggml_tensor * qkv = ggml_mul_mat(ctx0, L.wqkv_cat, cur); // [nq + nk + nv, n_tokens]
         cb(qkv, "wqkv_cat", il);
         const int64_t nq = L.wq->ne[1];
@@ -282,14 +605,17 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
         Qcur_full = ggml_view_2d(ctx0, qkv, nq, n_tokens, qkv->nb[1], 0);
         Kcur = ggml_view_3d(ctx0, qkv, n_embd_head, n_head_kv, n_tokens, es * n_embd_head, qkv->nb[1], es * nq);
         Vcur = ggml_view_3d(ctx0, qkv, n_embd_head, n_head_kv, n_tokens, es * n_embd_head, qkv->nb[1], es * (nq + nk));
+        cb(Qcur_full, "Qcur_full", il);
+        cb(Kcur, "Kcur", il);
+        cb(Vcur, "Vcur", il);
     } else {
         Qcur_full = build_lora_mm(L.wq, cur, L.wq_s); // [ (n_embd_head * 2) * n_head, n_tokens ]
         Kcur = build_lora_mm(L.wk, cur, L.wk_s);
         Vcur = build_lora_mm(L.wv, cur, L.wv_s);
+        cb(Qcur_full, "Qcur_full", il);
+        cb(Kcur, "Kcur", il);
+        cb(Vcur, "Vcur", il);
     }
-    cb(Qcur_full, "Qcur_full", il);
-    cb(Kcur, "Kcur", il);
-    cb(Vcur, "Vcur", il);
 
     // row stride of Qcur_full: n_embd_head * 2 * n_head elements when separate, the concat row when fused
     ggml_tensor * Qcur = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
@@ -301,12 +627,14 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
     Qcur = build_norm(Qcur, L.attn_q_norm, nullptr, LLM_NORM_RMS, il);
     cb(Qcur, "Qcur_normed", il);
 
-    // Apply K normalization
-    if (!use_cat) {
-        Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+    if (!skip_kv_write) {
+        // Apply K normalization
+        if (!use_cat) {
+            Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+        }
+        Kcur = build_norm(Kcur, L.attn_k_norm, nullptr, LLM_NORM_RMS, il);
+        cb(Kcur, "Kcur_normed", il);
     }
-    Kcur = build_norm(Kcur, L.attn_k_norm, nullptr, LLM_NORM_RMS, il);
-    cb(Kcur, "Kcur_normed", il);
 
     ggml_tensor * gate = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
         ggml_element_size(Qcur_full) * n_embd_head * 2,
@@ -315,7 +643,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
     gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
     cb(gate, "gate_reshaped", il);
 
-    if (!use_cat) {
+    if (!skip_kv_write && !use_cat) {
         Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
     }
 
@@ -329,21 +657,45 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
             n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
             ext_factor, attn_factor, beta_fast, beta_slow
             );
-
-    Kcur = ggml_rope_multi(
-            ctx0, Kcur, inp_pos, nullptr,
-            n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
-            ext_factor, attn_factor, beta_fast, beta_slow
-            );
-
     cb(Qcur, "Qcur", il);
-    cb(Kcur, "Kcur", il);
-    cb(Vcur, "Vcur", il);
+
+    if (!skip_kv_write) {
+        Kcur = ggml_rope_multi(
+                ctx0, Kcur, inp_pos, nullptr,
+                n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
+                ext_factor, attn_factor, beta_fast, beta_slow
+                );
+        cb(Kcur, "Kcur", il);
+        cb(Vcur, "Vcur", il);
+    }
 
     // Attention computation
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
-    if (cparams.dca_chunk_size > 0) {
+    if (skip_kv_write) {
+        // Attend fresh Q against pass-0 K/V already stored in cache (skip cpy_k / cpy_v).
+        if (inp->self_k_rot) {
+            Qcur = llama_mul_mat_hadamard(ctx0, Qcur, inp->self_k_rot);
+        }
+        ggml_build_forward_expand(gf, Qcur);
+
+        const auto * mctx_cur = inp->mctx;
+        ggml_tensor * k = mctx_cur->get_k(ctx0, il);
+        ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+
+        fa_rows_key      = inp->kv_rows_key;
+        fa_rows_n_rows   = inp->kv_rows_n_rows;
+        fa_rows_n_slices = inp->kv_rows_n_slices;
+        fa_rows_used     = &inp->kv_rows_used;
+        cur = build_attn_mha(Qcur, k, v, nullptr, inp->get_kq_mask(), nullptr, nullptr, kq_scale, il);
+        fa_rows_key      = 0;
+        fa_rows_used     = nullptr;
+        cb(cur, "kqv_out", il);
+
+        if (inp->self_v_rot) {
+            cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot);
+        }
+    } else if (cparams.dca_chunk_size > 0) {
         cur = build_attn_dca(inp,
                     nullptr, nullptr, nullptr,
                     Qraw, Kraw, Vcur, n_rot, sections, kq_scale, il);
@@ -369,7 +721,9 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
 ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
         llm_graph_input_rs * inp,
         ggml_tensor *        cur,
-        int                  il) {
+        int                  il,
+        bool                 write_state,
+        euler_gdn_cache *    gdn_cache) {
     const auto * mctx_cur = inp->mctx;
 
     const int64_t d_inner      = hparams.ssm_d_inner;
@@ -416,13 +770,129 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     const int64_t conv_kernel_size = conv_kernel->ne[0];
     const int64_t conv_channels    = d_inner + 2 * hparams.ssm_n_group * hparams.ssm_d_state;
 
-    ggml_tensor * conv_input = build_conv_state(inp, conv_states_all, qkv_mixed, conv_kernel_size, conv_channels, il);
+    ggml_tensor * conv_input = nullptr;
+    ggml_tensor * state      = nullptr;
 
-    // [TAG_GDN_STATE_BF16] preserve the (optionally BF16) state dtype through the gather so the
-    // recurrent state reaches the gated-delta-net op at its stored precision (no bf16->f32 expand).
-    ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs, ggml_get_rows_keep_type);
-    state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
-    cb(state, "state_predelta", il);
+    if (write_state && gdn_cache == nullptr) {
+        conv_input = build_conv_state(inp, conv_states_all, qkv_mixed, conv_kernel_size, conv_channels, il);
+
+        // [TAG_GDN_STATE_BF16] preserve the (optionally BF16) state dtype through the gather so the
+        // recurrent state reaches the gated-delta-net op at its stored precision (no bf16->f32 expand).
+        state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs, ggml_get_rows_keep_type);
+        state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
+        cb(state, "state_predelta", il);
+    } else {
+        // Euler-loop state isolation: read initial conv & SSM states ONCE on pass 0 (before any
+        // writeback) and reuse them unchanged across passes 0..K-1; commit writebacks ONLY on
+        // pass K-1 (write_state == true).
+        if (cparams.rs_replay) {
+            const int64_t n_conv = conv_kernel_size - 1;
+            const int64_t n_hist = n_conv + cparams.n_rs_seq + 1;
+            GGML_ASSERT(conv_states_all->ne[0] == conv_channels * n_hist);
+            GGML_ASSERT(n_conv <= inp->n_conv);
+
+            ggml_tensor * hist = gdn_cache ? gdn_cache->conv_states : nullptr;
+            if (hist == nullptr) {
+                ggml_tensor * hist_rows = build_rs(inp, conv_states_all, (int32_t) conv_states_all->ne[0], n_seqs);
+                hist = ggml_reshape_3d(ctx0, hist_rows, conv_channels, n_hist, n_seqs);
+                cb(hist, "conv_hist", il);
+                if (gdn_cache) {
+                    gdn_cache->conv_states = hist;
+                }
+            }
+
+            ggml_tensor * win_cols = (n_conv == inp->rep_cols_r->ne[0]) ? inp->rep_cols_r : inp->rep_cols_p;
+            GGML_ASSERT(win_cols && win_cols->ne[0] == n_conv);
+
+            ggml_tensor * cols = ggml_concat(ctx0, ggml_get_rows(ctx0, hist, win_cols), qkv_mixed, 1);
+            conv_input = ggml_cont(ctx0, ggml_transpose(ctx0, cols));
+            cb(conv_input, "conv_input", il);
+
+            if (write_state) {
+                const auto    kv_head = mctx_cur->get_head();
+                const bool    keep    = n_seq_tokens >= 2 && n_seq_tokens <= (int64_t) cparams.n_rs_seq + 1;
+                const int64_t n_dst   = keep ? n_conv + n_seq_tokens : n_conv;
+
+                ggml_tensor * tail = ggml_view_3d(ctx0, cols, conv_channels, n_dst, n_seqs,
+                        cols->nb[1], cols->nb[2], (n_conv + n_seq_tokens - n_dst) * cols->nb[1]);
+                ggml_tensor * hist_all = ggml_reshape_3d(ctx0, conv_states_all, conv_channels, n_hist, conv_states_all->ne[1]);
+                ggml_tensor * hist_dst = ggml_view_3d(ctx0, hist_all, conv_channels, n_dst, n_seqs,
+                        hist_all->nb[1], hist_all->nb[2], kv_head * hist_all->nb[2]);
+                ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail, hist_dst));
+            }
+        } else {
+            ggml_tensor * conv_states = gdn_cache ? gdn_cache->conv_states : nullptr;
+            if (conv_states == nullptr) {
+                conv_states = build_rs(inp, conv_states_all, hparams.n_embd_r(), n_seqs);
+                cb(conv_states, "conv_states", il);
+                conv_states = ggml_reshape_3d(ctx0, conv_states, conv_kernel_size - 1, conv_channels, n_seqs);
+                cb(conv_states, "conv_states_reshaped", il);
+                if (gdn_cache) {
+                    gdn_cache->conv_states = conv_states;
+                }
+            }
+
+            ggml_tensor * qkv_mixed_t = ggml_transpose(ctx0, qkv_mixed);
+            cb(qkv_mixed_t, "qkv_mixed_transposed", il);
+
+            conv_input = ggml_concat(ctx0, conv_states, qkv_mixed_t, 0);
+            cb(conv_input, "conv_input", il);
+
+            if (write_state) {
+                const auto    kv_head   = mctx_cur->get_head();
+                const auto    mem_size  = mctx_cur->get_size();
+                const int64_t row_count = (conv_kernel_size - 1) * conv_channels;
+                const size_t  row_size  = ggml_row_size(conv_states_all->type, row_count);
+
+                if (ubatch.parent) {
+                    const int64_t W  = ubatch.n_seq_tokens;
+                    const int64_t nk = conv_kernel_size - 1;
+                    GGML_ASSERT(W <= (int64_t) cparams.n_rs_seq + 1 && "tree batch wider than the recurrent rollback slots");
+                    llm_graph_input_tree * it = build_inp_tree(conv_kernel_size);
+
+                    ggml_tensor * cols = ggml_cont(ctx0, ggml_transpose(ctx0, conv_input));
+                    ggml_tensor * win  = ggml_get_rows(ctx0, cols, it->conv_idx);
+                    win = ggml_reshape_4d(ctx0, win, conv_channels, nk, W, n_seqs);
+                    win = ggml_cont(ctx0, ggml_permute(ctx0, win, 1, 0, 2, 3));
+                    cb(win, "conv_state_tree", il);
+
+                    ggml_tensor * src = ggml_reshape_3d(ctx0, win, row_count, W, n_seqs);
+                    ggml_tensor * dst = ggml_view_3d(ctx0, conv_states_all, row_count, W, n_seqs,
+                            (size_t) mem_size * row_size, conv_states_all->nb[1], (size_t) kv_head * row_size);
+                    ggml_build_forward_expand(gf, ggml_cpy(ctx0, src, dst));
+                } else {
+                    const int64_t K_rs = (int64_t) cparams.n_rs_seq + 1;
+                    for (int64_t t = 1; t <= K_rs; ++t) {
+                        const int64_t s_idx  = std::max<int64_t>(0, conv_input->ne[0] - conv_states->ne[0] - K_rs + t);
+                        const int64_t s_slot = K_rs - t;
+
+                        ggml_tensor * conv_state_last = ggml_view_3d(ctx0, conv_input,
+                                conv_kernel_size - 1, conv_channels, n_seqs,
+                                conv_input->nb[1], conv_input->nb[2],
+                                ggml_row_size(conv_input->type, s_idx));
+                        cb(conv_state_last, "conv_state_last", il);
+
+                        ggml_tensor * conv_state_update = ggml_view_2d(ctx0, conv_states_all,
+                                row_count, n_seqs, conv_states_all->nb[1],
+                                (s_slot * mem_size + kv_head) * row_size);
+                        cb(conv_state_update, "conv_state_update", il);
+
+                        ggml_build_forward_expand(gf, ggml_cpy(ctx0, conv_state_last, conv_state_update));
+                    }
+                }
+            }
+        }
+
+        state = gdn_cache ? gdn_cache->ssm_state : nullptr;
+        if (state == nullptr) {
+            state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs, ggml_get_rows_keep_type);
+            state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
+            cb(state, "state_predelta", il);
+            if (gdn_cache) {
+                gdn_cache->ssm_state = state;
+            }
+        }
+    }
 
     ggml_tensor * conv_output_proper = build_ssm_conv(conv_input, conv_kernel);
     cb(conv_output_proper, "conv_output_raw", il);
@@ -480,7 +950,102 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     cb(k_conv, "k_conv_predelta", il);
     cb(v_conv, "v_conv_predelta", il);
 
-    ggml_tensor * output = build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);
+    ggml_tensor * output = nullptr;
+    if (write_state && (gdn_cache == nullptr || !cparams.rs_replay)) {
+        // Standard path (or final Euler pass when !rs_replay): build_recurrent_attn reads `state`
+        // (our cached pre-loop state on looped passes) and commits the final state/snapshots.
+        output = build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);
+    } else if (cparams.rs_replay) {
+        const int64_t n_pend   = (int64_t) cparams.n_rs_seq + 1;
+        const int64_t S_k      = k_conv->ne[0];
+        const int64_t H_k      = k_conv->ne[1];
+        const int64_t S_v      = v_conv->ne[0];
+        const int64_t H_v      = v_conv->ne[1];
+        const int64_t g0       = gate->ne[0];
+        const size_t  row_size = ggml_row_size(ssm_states_all->type, hparams.n_embd_s());
+
+        ggml_tensor * spk  = mctx_cur->get_spk_l(il);
+        ggml_tensor * spv  = mctx_cur->get_spv_l(il);
+        ggml_tensor * spgb = mctx_cur->get_spgb_l(il);
+
+        ggml_tensor * ck  = ggml_reshape_4d(ctx0, spk,  S_k, H_k,       n_pend, spk->ne[1]);
+        ggml_tensor * cv  = ggml_reshape_4d(ctx0, spv,  S_v, H_v,       n_pend, spv->ne[1]);
+        ggml_tensor * cgb = ggml_reshape_4d(ctx0, spgb, g0,  H_v, 2 * n_pend,   spgb->ne[1]);
+
+        ggml_tensor * pk  = gdn_cache ? gdn_cache->pk  : nullptr;
+        ggml_tensor * pv  = gdn_cache ? gdn_cache->pv  : nullptr;
+        ggml_tensor * pgb = gdn_cache ? gdn_cache->pgb : nullptr;
+        if (pk == nullptr) {
+            const auto gather = [&](ggml_tensor * rows, ggml_tensor * c) {
+                return ggml_reshape_4d(ctx0, build_rs(inp, rows, (int32_t) rows->ne[0], n_seqs),
+                        c->ne[0], c->ne[1], c->ne[2], n_seqs);
+            };
+            pk  = gather(spk,  ck);
+            pv  = gather(spv,  cv);
+            pgb = gather(spgb, cgb);
+            if (gdn_cache) {
+                gdn_cache->pk  = pk;
+                gdn_cache->pv  = pv;
+                gdn_cache->pgb = pgb;
+            }
+        }
+
+        const bool keep = n_seq_tokens >= 2 && n_seq_tokens <= (int64_t) cparams.n_rs_seq + 1;
+        ggml_tensor * result = ggml_gated_delta_net_ext(
+                ctx0, q_conv, k_conv, v_conv, gate, beta, state, pk, pv, pgb, inp->rep_n, 1, keep);
+
+        output = ggml_view_4d(ctx0, result, S_v, H_v, n_seq_tokens, n_seqs,
+                ggml_row_size(result->type, S_v),
+                ggml_row_size(result->type, S_v * H_v),
+                ggml_row_size(result->type, S_v * H_v * n_seq_tokens), 0);
+        cb(output, "attn_output", il);
+
+        if (write_state) {
+            const auto kv_head = mctx_cur->get_head();
+            ggml_tensor * state_dst = ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs,
+                    ssm_states_all->nb[1], kv_head * row_size);
+            ggml_tensor * new_state = ggml_view_2d(ctx0, result, hparams.n_embd_s(), n_seqs,
+                    ggml_row_size(result->type, hparams.n_embd_s()),
+                    ggml_row_size(result->type, S_v * H_v * n_seq_tokens * n_seqs));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state, state_dst));
+
+            const int64_t n_st = std::min(n_seq_tokens, n_pend);
+            const auto store = [&](ggml_tensor * x, ggml_tensor * c, int64_t t0) {
+                ggml_tensor * x_st = ggml_view_4d(ctx0, x, x->ne[0], x->ne[1], n_st, n_seqs, x->nb[1], x->nb[2], x->nb[3], 0);
+                ggml_tensor * dst  = ggml_view_4d(ctx0, c, x->ne[0], x->ne[1], n_st, n_seqs, c->nb[1], c->nb[2], c->nb[3],
+                        kv_head * c->nb[3] + t0 * c->nb[2]);
+                ggml_build_forward_expand(gf, ggml_cpy(ctx0, x_st, dst));
+            };
+            store(k_conv, ck,  0);
+            store(v_conv, cv,  0);
+            store(gate,   cgb, 0);
+            store(beta,   cgb, n_pend);
+        }
+
+        if (output->type != GGML_TYPE_F32) {
+            output = ggml_cast(ctx0, output, GGML_TYPE_F32);
+        }
+    } else {
+        // Intermediate Euler sub-step (!write_state): run GDN read-only from pre-loop `state`
+        // without emitting any writeback to ssm_states_all.
+        if (ubatch.parent) {
+            ggml_tensor * gdn_out = ggml_gated_delta_net_tree(
+                    ctx0, q_conv, k_conv, v_conv, gate, beta, state, build_inp_tree(hparams.ssm_d_conv)->parent);
+            output = ggml_view_4d(ctx0, gdn_out,
+                    head_v_dim, num_v_heads, n_seq_tokens, n_seqs,
+                    ggml_row_size(gdn_out->type, head_v_dim),
+                    ggml_row_size(gdn_out->type, head_v_dim * num_v_heads),
+                    ggml_row_size(gdn_out->type, head_v_dim * num_v_heads * n_seq_tokens), 0);
+        } else {
+            auto attn_out = build_delta_net(q_conv, k_conv, v_conv, gate, beta, state, il);
+            output = attn_out.first;
+        }
+        cb(output, "attn_output", il);
+
+        if (output->type != GGML_TYPE_F32) {
+            output = ggml_cast(ctx0, output, GGML_TYPE_F32);
+        }
+    }
 
     // z: [head_dim, n_heads, n_tokens, n_seqs] -> [n_heads * n_tokens * n_seqs, head_dim]
     ggml_tensor * z_2d = ggml_reshape_4d(ctx0, z, head_v_dim, num_v_heads, n_seq_tokens, n_seqs);
