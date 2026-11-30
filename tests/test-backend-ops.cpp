@@ -13569,6 +13569,54 @@ static void add_near_f16_max_mul_mat_cases(std::vector<std::unique_ptr<test_case
     }
 }
 
+// C24-HIP-BUGFIX-HYGIENE-1 (#32566): zero-block & subnormal (1e-40f) activations must produce finite zeros, never NaN/Inf.
+static void init_zero_subnormal_activations(ggml_context * ctx, float val) {
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+        if (strcmp(t->name, "b") == 0) {
+            std::vector<float> buf(ggml_nelements(t), val);
+            // Mix exact zero blocks and subnormal blocks so both branches execute in the same launch.
+            for (size_t i = 0; i < buf.size(); ++i) {
+                buf[i] = ((i / 32) % 2 == 0) ? 0.0f : val;
+            }
+            ggml_backend_tensor_set(t, buf.data(), 0, ggml_nbytes(t));
+        }
+    }
+}
+
+struct test_mul_mat_zero_subnormal : public test_mul_mat {
+    float act_val;
+    test_mul_mat_zero_subnormal(ggml_type type_a, int64_t m, int64_t n, int64_t k, float val)
+        : test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}), act_val(val) {}
+    std::string vars() override { return test_mul_mat::vars() + (act_val == 0.0f ? ",act=zero" : ",act=subnormal"); }
+    void initialize_tensors(ggml_context * ctx) override {
+        test_mul_mat::initialize_tensors(ctx);
+        init_zero_subnormal_activations(ctx, act_val);
+    }
+};
+
+struct test_mul_mat_id_zero_subnormal : public test_mul_mat_id {
+    float act_val;
+    test_mul_mat_id_zero_subnormal(ggml_type type_a, int n_mats, int n_used, int64_t m, int64_t n, int64_t k, float val)
+        : test_mul_mat_id(type_a, GGML_TYPE_F32, n_mats, n_used, false, m, n, k), act_val(val) {}
+    std::string vars() override { return test_mul_mat_id::vars() + (act_val == 0.0f ? ",act=zero" : ",act=subnormal"); }
+    void initialize_tensors(ggml_context * ctx) override {
+        test_mul_mat_id::initialize_tensors(ctx);
+        init_zero_subnormal_activations(ctx, act_val);
+    }
+};
+
+static void add_zero_subnormal_mul_mat_cases(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    // Covers D4 (Q8_0/Q4_0), DS4 (Q4_K/Q2_K/IQ1_S), and D2S6 across MMVQ (n=1) and MMQ (n=16).
+    for (ggml_type type_a : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q2_K, GGML_TYPE_IQ1_S }) {
+        for (float val : { 0.0f, 1.0e-40f }) {
+            for (int64_t n : { 1, 16 }) {
+                test_cases.emplace_back(new test_mul_mat_zero_subnormal(type_a, 256, n, 512, val));
+            }
+            test_cases.emplace_back(new test_mul_mat_id_zero_subnormal(type_a, 8, 4, 256, 16, 512, val));
+        }
+    }
+}
+
 // AK-GAP2 op label (gap census 2), selected with -o.
 // MUL_MAT_SHARED_Q81: two quantized MUL_MATs reading the same f32 src1 batch (ne11 2..8), the GGML_HIP_Q8_1_REUSE_BATCH
 // capture-scoped q8_1 reuse (only active under HIP graph capture; the case pins the output either way).
@@ -13642,6 +13690,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     akqkvc_add_eval_cases(test_cases);          // AK-BW-27B-ATTN-KV-CONCAT
     autokernel_add_served_shape_lowbit_cases(test_cases);  // AK-SERVED-SHAPE-CALL
     add_near_f16_max_mul_mat_cases(test_cases);           // AKX-ALL-31.EDGE-HIP-NONFINITE
+    add_zero_subnormal_mul_mat_cases(test_cases);         // C24-HIP-BUGFIX-HYGIENE-1 (#32566)
     std::default_random_engine rng(0);
 
     if (akx_guard_selftest()) {

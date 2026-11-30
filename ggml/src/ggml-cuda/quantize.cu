@@ -96,7 +96,7 @@ static __global__ void quantize_q8_1(
     __builtin_amdgcn_wave_barrier();
     if constexpr (ds_mode == 2) {
         const float d_q = amax / 127.0f;
-        float qs_sum = amax == 0.0f ? 0.0f : float(int8_t(roundf(xi / d_q)));
+        float qs_sum = !(d_q > 0.0f) ? 0.0f : float(int8_t(roundf(xi / d_q)));
         qs_sum += quantize_q8_1_shuffle_xor_gfx90a<16>(qs_sum);
         qs_sum += quantize_q8_1_shuffle_xor_gfx90a<8>(qs_sum);
         qs_sum += quantize_q8_1_shuffle_xor_gfx90a<4>(qs_sum);
@@ -120,7 +120,7 @@ static __global__ void quantize_q8_1(
 #endif // defined(__gfx90a__)
 
     const float  d = amax / 127.0f;
-    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+    const int8_t q = !(d > 0.0f) ? 0 : roundf(xi / d);
 
     y[ib].qs[iqs] = q;
 
@@ -209,7 +209,7 @@ static __global__ void quantize_q8_1_1d(
         // Quantized-sum reduction before the out-of-range exit, with the same swizzle/DPP pattern as above
         // (float adds of int8 values are exact). Replaces the float sum, which this layout does not store.
         const float d_q = amax / 127.0f;
-        float qs_sum = amax == 0.0f ? 0.0f : float(int8_t(roundf(xi / d_q)));
+        float qs_sum = !(d_q > 0.0f) ? 0.0f : float(int8_t(roundf(xi / d_q)));
         qs_sum += quantize_q8_1_shuffle_xor_gfx90a<16>(qs_sum);
         qs_sum += quantize_q8_1_shuffle_xor_gfx90a<8>(qs_sum);
         qs_sum += quantize_q8_1_shuffle_xor_gfx90a<4>(qs_sum);
@@ -233,7 +233,7 @@ static __global__ void quantize_q8_1_1d(
 #endif // defined(__gfx90a__)
 
     const float  d = amax / 127.0f;
-    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+    const int8_t q = !(d > 0.0f) ? 0 : roundf(xi / d);
 
     y[ib].qs[iqs] = q;
 
