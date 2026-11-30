@@ -5222,6 +5222,12 @@ static int ggml_cpu_moe_wsum_match(const struct ggml_cgraph * cgraph, int node_n
         }
         prev = a;
     }
+    // Buffer-lifetime safety guard: in the unfused graph ggml-gallocr frees X and w after M,
+    // so the final ADD `prev` (`out`) can be allocated overlapping X or w! Writing `out` while
+    // reading X/w across threads corrupts unread expert/token slices. Refuse overlapping cases.
+    if (ggml_cpu_mm_ranges_overlap(prev, X) || ggml_cpu_mm_ranges_overlap(prev, w)) {
+        return -1;
+    }
     return j - 1;
 }
 
