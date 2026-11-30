@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1463,6 +1464,21 @@ struct ggml_backend_cuda_context {
     // incremented at every graph compute; scopes ggml_cuda_fattn_asm_mask_cache (graph inputs, such as the KQ
     // mask, only change between graph computes)
     uint64_t graph_compute_epoch = 0;
+
+    // C25-TAILFUSE3 (GGML_CUDA_AK_TF3_NORM_Q8MF=1): fuse ADD+RMS_NORM+MUL (or RMS_NORM+MUL) -> q8mf_pre_i8
+    // using #31898 add_scratch act buffer + cooperative dst0/dst1 zeroing for I8PC / V5I sibling MUL_MATs.
+    struct ak_tf3_norm_plan {
+        ggml_tensor *              act_scratch = nullptr;
+        const ggml_tensor *        mul_out     = nullptr;
+        int                        prod_end    = -1;
+        bool                       has_add     = false;
+        std::vector<ggml_tensor *> consumers;
+        std::vector<int>           consumer_idx;
+    };
+    std::unordered_map<const ggml_tensor *, ak_tf3_norm_plan> ak_tf3_producers;
+    std::unordered_map<const ggml_tensor *, ggml_tensor *>    ak_tf3_consumer_act;
+    std::unordered_set<const ggml_tensor *>                   ak_tf3_act_ready;
+    std::unordered_set<const ggml_tensor *>                   ak_tf3_dst_zeroed;
 
     // C8-5-H20: persistent f16 copy of the last cuBLAS src1 (activation) so consecutive GEMMs that
     // share one input (gate/up, q/k/v, GDN in-projections) convert it once. GGML_HIP_H20_REUSE=0 disables.

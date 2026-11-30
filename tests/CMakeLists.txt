@@ -603,6 +603,7 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
 
     # AK-ASM-H13b hc seam fusion planner (host-only header from ggml-cuda; runs on the CPU backend)
     llama_build_and_test(test-hc-fuse-plan.cpp)
+    llama_build_and_test(test-tf3-norm-q8mf.cpp)
 endif()
 
 llama_build(test-export-graph-ops.cpp)

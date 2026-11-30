@@ -3829,11 +3829,69 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     // AK-RF-27B-TAIL-FUSE G1: residual add + rms_norm + mul(weight) in one launch (GGML_CUDA_AK_ADD_RMS_NORM=1, default off).
-    // The add result stays an output (it is the next residual), the rms_norm node is elided.
+    // C25-TAILFUSE3 (GGML_CUDA_AK_TF3_NORM_Q8MF=1): when planned in graph_optimize with a #31898 add_scratch act buffer,
+    // also quantize mul_out into the stage-major q8mf act layout and cooperatively zero up to 2 non-overlapping I8PC/V5I dsts.
     if (node->op == GGML_OP_ADD && ggml_cuda_ak_add_rms_norm_enabled() && i + 2 < cgraph->n_nodes &&
         ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL }, { i, i + 2 }) &&
         ggml_cuda_ak_add_rms_norm_supported(node, cgraph->nodes[i + 1], cgraph->nodes[i + 2])) {
-        ggml_cuda_op_ak_add_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
+        ggml_tensor * rms_n = cgraph->nodes[i + 1];
+        ggml_tensor * mul_n = cgraph->nodes[i + 2];
+        bool ran_tf3 = false;
+        if (ggml_cuda_ak_tf3_norm_q8mf_enabled() && !cuda_ctx->ak_tf3_producers.empty()) {
+            auto it = cuda_ctx->ak_tf3_producers.find(node);
+            if (it != cuda_ctx->ak_tf3_producers.end() && it->second.has_add &&
+                it->second.mul_out == mul_n && it->second.prod_end == i + 2 &&
+                it->second.act_scratch != nullptr && it->second.act_scratch->data != nullptr) {
+                const auto & plan = it->second;
+                const ggml_tensor * w = mul_n->src[0] == rms_n ? mul_n->src[1] : mul_n->src[0];
+                const ggml_tensor * prod_tensors[6] = { node->src[0], node->src[1], node, w, mul_n, plan.act_scratch };
+                float * z_ptr[2] = { nullptr, nullptr };
+                int64_t z_s1[2]  = { 0, 0 };
+                int     z_N[2]   = { 0, 0 };
+                const ggml_tensor * z_ten[2] = { nullptr, nullptr };
+                int n_zero = 0;
+                for (size_t ci = 0; ci < plan.consumers.size() && n_zero < 2; ++ci) {
+                    ggml_tensor * dst_c = plan.consumers[ci];
+                    const int     idx_c = plan.consumer_idx[ci];
+                    if (dst_c == nullptr || dst_c->data == nullptr || idx_c <= i + 2 || idx_c >= cgraph->n_nodes ||
+                        cgraph->nodes[idx_c] != dst_c || !ggml_cuda_q8ip_mf_handles(dst_c->src[0], mul_n, dst_c)) {
+                        continue;
+                    }
+                    bool safe = true;
+                    for (const ggml_tensor * pt : prod_tensors) {
+                        if (ggml_cuda_tensors_overlap(dst_c, pt)) { safe = false; break; }
+                    }
+                    for (int zk = 0; safe && zk < n_zero; ++zk) {
+                        if (ggml_cuda_tensors_overlap(dst_c, z_ten[zk])) { safe = false; break; }
+                    }
+                    for (int m = i + 3; safe && m < idx_c; ++m) {
+                        const ggml_tensor * mid = cgraph->nodes[m];
+                        if (ggml_cuda_tensors_overlap(dst_c, mid)) { safe = false; break; }
+                        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                            if (mid->src[s] != nullptr && ggml_cuda_tensors_overlap(dst_c, mid->src[s])) {
+                                safe = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (safe) {
+                        z_ten[n_zero] = dst_c;
+                        z_ptr[n_zero] = (float *) dst_c->data;
+                        z_s1[n_zero]  = dst_c->nb[1] / sizeof(float);
+                        z_N[n_zero]   = (int) dst_c->ne[0];
+                        cuda_ctx->ak_tf3_dst_zeroed.insert(dst_c);
+                        n_zero++;
+                    }
+                }
+                ggml_cuda_op_ak_tf3_norm_q8mf_fused(*cuda_ctx, node, rms_n, mul_n, (char *) plan.act_scratch->data,
+                    z_ptr[0], z_s1[0], z_N[0], z_ptr[1], z_s1[1], z_N[1]);
+                cuda_ctx->ak_tf3_act_ready.insert(plan.act_scratch);
+                ran_tf3 = true;
+            }
+        }
+        if (!ran_tf3) {
+            ggml_cuda_op_ak_add_rms_norm_fused(*cuda_ctx, node, rms_n, mul_n);
+        }
         return 2;
     }
 
@@ -4653,7 +4711,68 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
-        ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        ggml_tensor * mul_n = cgraph->nodes[i + 1];
+        bool ran_tf3 = false;
+        if (ggml_cuda_ak_tf3_norm_q8mf_enabled() && !cuda_ctx->ak_tf3_producers.empty()) {
+            auto it = cuda_ctx->ak_tf3_producers.find(node);
+            if (it != cuda_ctx->ak_tf3_producers.end() && !it->second.has_add &&
+                it->second.mul_out == mul_n && it->second.prod_end == i + 1 &&
+                it->second.act_scratch != nullptr && it->second.act_scratch->data != nullptr) {
+                const ggml_tensor * a = node->src[0];
+                const ggml_tensor * w = mul_n->src[0] == node ? mul_n->src[1] : mul_n->src[0];
+                const bool alias_ok = !ggml_cuda_tensors_overlap(mul_n, w) &&
+                    (!ggml_cuda_tensors_overlap(mul_n, a) || (mul_n->data == a->data && ggml_nbytes(mul_n) == ggml_nbytes(a)));
+                if (alias_ok) {
+                    const auto & plan = it->second;
+                    const ggml_tensor * prod_tensors[4] = { a, w, mul_n, plan.act_scratch };
+                    float * z_ptr[2] = { nullptr, nullptr };
+                    int64_t z_s1[2]  = { 0, 0 };
+                    int     z_N[2]   = { 0, 0 };
+                    const ggml_tensor * z_ten[2] = { nullptr, nullptr };
+                    int n_zero = 0;
+                    for (size_t ci = 0; ci < plan.consumers.size() && n_zero < 2; ++ci) {
+                        ggml_tensor * dst_c = plan.consumers[ci];
+                        const int     idx_c = plan.consumer_idx[ci];
+                        if (dst_c == nullptr || dst_c->data == nullptr || idx_c <= i + 1 || idx_c >= cgraph->n_nodes ||
+                            cgraph->nodes[idx_c] != dst_c || !ggml_cuda_q8ip_mf_handles(dst_c->src[0], mul_n, dst_c)) {
+                            continue;
+                        }
+                        bool safe = true;
+                        for (const ggml_tensor * pt : prod_tensors) {
+                            if (ggml_cuda_tensors_overlap(dst_c, pt)) { safe = false; break; }
+                        }
+                        for (int zk = 0; safe && zk < n_zero; ++zk) {
+                            if (ggml_cuda_tensors_overlap(dst_c, z_ten[zk])) { safe = false; break; }
+                        }
+                        for (int m = i + 2; safe && m < idx_c; ++m) {
+                            const ggml_tensor * mid = cgraph->nodes[m];
+                            if (ggml_cuda_tensors_overlap(dst_c, mid)) { safe = false; break; }
+                            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                                if (mid->src[s] != nullptr && ggml_cuda_tensors_overlap(dst_c, mid->src[s])) {
+                                    safe = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (safe) {
+                            z_ten[n_zero] = dst_c;
+                            z_ptr[n_zero] = (float *) dst_c->data;
+                            z_s1[n_zero]  = dst_c->nb[1] / sizeof(float);
+                            z_N[n_zero]   = (int) dst_c->ne[0];
+                            cuda_ctx->ak_tf3_dst_zeroed.insert(dst_c);
+                            n_zero++;
+                        }
+                    }
+                    ggml_cuda_op_ak_tf3_norm_q8mf_fused(*cuda_ctx, nullptr, node, mul_n, (char *) plan.act_scratch->data,
+                        z_ptr[0], z_s1[0], z_N[0], z_ptr[1], z_s1[1], z_N[1]);
+                    cuda_ctx->ak_tf3_act_ready.insert(plan.act_scratch);
+                    ran_tf3 = true;
+                }
+            }
+        }
+        if (!ran_tf3) {
+            ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, mul_n);
+        }
         return 1;
     }
 
@@ -4954,6 +5073,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_set_device(cuda_ctx->device);
 
     cuda_ctx->graph_compute_epoch++; // scopes the FA asm mask classification cache (fattn-asm-gfx90a.cu)
+    cuda_ctx->ak_tf3_act_ready.clear();
+    cuda_ctx->ak_tf3_dst_zeroed.clear();
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
@@ -5061,8 +5182,102 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
 }
 
 static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
-    GGML_UNUSED(params);
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+
+    // C25-TAILFUSE3 (GGML_CUDA_AK_TF3_NORM_Q8MF=1): plan [ADD+]RMS_NORM+MUL -> q8mf_pre_i8 scratch reservations
+    // before gallocr allocates buffers (runs whether or not HIP graphs / GGML_CUDA_GRAPH_OPT are active).
+    cuda_ctx->ak_tf3_producers.clear();
+    cuda_ctx->ak_tf3_consumer_act.clear();
+    cuda_ctx->ak_tf3_act_ready.clear();
+    cuda_ctx->ak_tf3_dst_zeroed.clear();
+
+    if (params != nullptr && params->add_scratch != nullptr &&
+        ggml_cuda_ak_tf3_norm_q8mf_enabled() && ggml_cuda_q8ip_any()) {
+        constexpr size_t Q8MF_A1_L = 8 * 512 + 8 * 64; // 4608 B per 256-k stage
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            ggml_tensor * node    = cgraph->nodes[i];
+            ggml_tensor * rms_n   = nullptr;
+            ggml_tensor * mul_n   = nullptr;
+            bool          has_add = false;
+            int           end_idx = -1;
+
+            if (node->op == GGML_OP_ADD && ggml_cuda_ak_add_rms_norm_enabled() && i + 2 < cgraph->n_nodes &&
+                ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL }, { i, i + 2 })) {
+                rms_n   = cgraph->nodes[i + 1];
+                mul_n   = cgraph->nodes[i + 2];
+                has_add = true;
+                end_idx = i + 2;
+            } else if (node->op == GGML_OP_RMS_NORM && i + 1 < cgraph->n_nodes &&
+                       ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
+                rms_n   = node;
+                mul_n   = cgraph->nodes[i + 1];
+                has_add = false;
+                end_idx = i + 1;
+            } else {
+                continue;
+            }
+
+            if (rms_n->src[0] != (has_add ? node : rms_n->src[0])) {
+                continue;
+            }
+            const ggml_tensor * w = mul_n->src[0] == rms_n ? mul_n->src[1] : (mul_n->src[1] == rms_n ? mul_n->src[0] : nullptr);
+            if (w == nullptr || w == rms_n) {
+                continue;
+            }
+            const ggml_tensor * a = has_add ? node->src[0] : rms_n->src[0];
+            const ggml_tensor * b = has_add ? node->src[1] : nullptr;
+            if (a->type != GGML_TYPE_F32 || !ggml_is_contiguous(a) ||
+                (has_add && (b->type != GGML_TYPE_F32 || !ggml_is_contiguous(b) || !ggml_are_same_shape(a, b) ||
+                             node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node) || !ggml_are_same_shape(a, node))) ||
+                rms_n->type != GGML_TYPE_F32 || !ggml_is_contiguous(rms_n) || !ggml_are_same_shape(a, rms_n) ||
+                mul_n->type != GGML_TYPE_F32 || !ggml_is_contiguous(mul_n) || !ggml_are_same_shape(a, mul_n) ||
+                w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) || w->ne[0] != mul_n->ne[0] || ggml_nrows(w) != 1) {
+                continue;
+            }
+            const int64_t ncols = mul_n->ne[0];
+            const int64_t nrows = ggml_nrows(mul_n);
+            if (ncols < 1024 || ncols == 1536 || ncols % 256 != 0 || ncols > INT32_MAX ||
+                nrows < 1 || nrows > 16 || mul_n->ne[2] != 1 || mul_n->ne[3] != 1) {
+                continue;
+            }
+            float eps = 0.0f;
+            memcpy(&eps, rms_n->op_params, sizeof(float));
+            if (!(eps >= 0.0f)) {
+                continue;
+            }
+
+            std::vector<ggml_tensor *> consumers;
+            std::vector<int>           consumer_idx;
+            const int scan_end = std::min(cgraph->n_nodes, end_idx + 24);
+            for (int j = end_idx + 1; j < scan_end; ++j) {
+                ggml_tensor * n = cgraph->nodes[j];
+                if (n->op == GGML_OP_MUL_MAT && n->src[1] == mul_n && n->type == GGML_TYPE_F32 &&
+                    n->src[0] != nullptr && n->src[0]->type == GGML_TYPE_Q8_0 &&
+                    n->src[0]->ne[0] == ncols && n->src[0]->ne[1] % 64 == 0 &&
+                    n->nb[0] == sizeof(float) && n->nb[1] % sizeof(float) == 0 &&
+                    (ggml_cuda_q8ip_is_stage(n->src[0]) || ggml_nbytes(n->src[0]) > (6ULL << 20))) {
+                    consumers.push_back(n);
+                    consumer_idx.push_back(j);
+                }
+            }
+            if (!consumers.empty()) {
+                const size_t abytes = (size_t) (ncols / 256) * Q8MF_A1_L;
+                ggml_tensor * act_scratch = params->add_scratch(params->user_data, abytes, node, consumers.back());
+                ggml_backend_cuda_context::ak_tf3_norm_plan plan;
+                plan.act_scratch  = act_scratch;
+                plan.mul_out      = mul_n;
+                plan.prod_end     = end_idx;
+                plan.has_add      = has_add;
+                plan.consumers    = consumers;
+                plan.consumer_idx = consumer_idx;
+                cuda_ctx->ak_tf3_producers[node] = std::move(plan);
+                for (ggml_tensor * c : consumers) {
+                    cuda_ctx->ak_tf3_consumer_act[c] = act_scratch;
+                }
+                i = end_idx; // skip interior fused nodes
+            }
+        }
+    }
 
 #ifdef USE_CUDA_GRAPH
     const void * graph_key = ggml_cuda_graph_get_key(cgraph);

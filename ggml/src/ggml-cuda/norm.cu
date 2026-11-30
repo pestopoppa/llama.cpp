@@ -857,6 +857,194 @@ void ggml_cuda_op_ak_add_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_te
     CUDA_CHECK(cudaGetLastError());
 }
 
+// C25-TAILFUSE3 (GGML_CUDA_AK_TF3_NORM_Q8MF=1, default off): fuse [ADD +] RMS_NORM + MUL(weight) -> q8mf_pre_i8
+// directly into a #31898 add_scratch stage-major act buffer (same layout as mmq-q8-mf.cu: Q8MF_KS=8, Q8MF_A1=4608,
+// Q8MF_MAXM=16) and cooperatively zero up to 2 non-overlapping consumer dst buffers across all 16*1024 threads.
+bool ggml_cuda_ak_tf3_norm_q8mf_enabled() {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_AK_TF3_NORM_Q8MF");
+        return e != nullptr && atoi(e) == 1;
+    }();
+    return enabled;
+}
+
+#if defined(__gfx90a__)
+template <int offset>
+static __device__ __forceinline__ float tf3_ds_swizzle_xor_f32(float x) {
+    union {
+        float   f;
+        int32_t i;
+    } u = { x };
+    u.i = __builtin_amdgcn_ds_swizzle(u.i, (offset << 10) | 0x1f);
+    return u.f;
+}
+#endif
+
+static __device__ __forceinline__ float tf3_reduce_max_32(float v) {
+#if defined(__gfx90a__)
+    v = fmaxf(v, tf3_ds_swizzle_xor_f32<16>(v));
+    v = fmaxf(v, tf3_ds_swizzle_xor_f32<8>(v));
+    v = fmaxf(v, tf3_ds_swizzle_xor_f32<4>(v));
+    asm volatile(
+        "s_nop 1\n\t"
+        "v_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+        "s_nop 1\n\t"
+        "v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0"
+        : "+v"(v));
+    __builtin_amdgcn_wave_barrier();
+    return v;
+#else
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        v = fmaxf(v, __shfl_xor(v, o, 32));
+    }
+    return v;
+#endif
+}
+
+template <bool has_add>
+static __global__ void ak_norm_mul_q8mf_f32(const float * __restrict__ a, const float * __restrict__ b,
+                                            float * sum, float * dst, const float * __restrict__ w,
+                                            const int ncols, const int nrows, const float eps,
+                                            char * __restrict__ act,
+                                            float * __restrict__ z0, const int64_t z0_s1, const int z0_N,
+                                            float * __restrict__ z1, const int64_t z1_s1, const int z1_N) {
+    constexpr int block_size = 1024;
+    constexpr int Q8MF_KS_L  = 8;
+    constexpr int Q8MF_A1_L  = Q8MF_KS_L * 512 + Q8MF_KS_L * 64; // 4608 B
+
+    const int c      = blockIdx.x; // 0..15 (gridDim.x == 16 == Q8MF_MAXM)
+    const int tid    = threadIdx.x;
+    const int lane32 = tid & 31;
+
+    // 1. Cooperative zeroing of up to 2 non-overlapping consumer dst tensors across all gridDim.x*1024 threads.
+    // Fast float4 vectorized path when contiguous & 16B-aligned (0 divisions; ~20x faster than int64 div/mod on gfx90a).
+    const int gtid    = c * block_size + tid;
+    const int gstride = gridDim.x * block_size;
+    if (z0 != nullptr) {
+        if (z0_s1 == z0_N && (z0_N & 3) == 0 && (((uintptr_t) z0) & 15) == 0) {
+            float4 * z0_4  = (float4 *) z0;
+            const int64_t n4 = ((int64_t) nrows * z0_N) >> 2;
+            const float4 zero4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (int64_t idx = gtid; idx < n4; idx += gstride) {
+                z0_4[idx] = zero4;
+            }
+        } else {
+            const int64_t total = (int64_t) nrows * z0_N;
+            for (int64_t idx = gtid; idx < total; idx += gstride) {
+                z0[(idx / z0_N) * z0_s1 + (idx % z0_N)] = 0.0f;
+            }
+        }
+    }
+    if (z1 != nullptr) {
+        if (z1_s1 == z1_N && (z1_N & 3) == 0 && (((uintptr_t) z1) & 15) == 0) {
+            float4 * z1_4  = (float4 *) z1;
+            const int64_t n4 = ((int64_t) nrows * z1_N) >> 2;
+            const float4 zero4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (int64_t idx = gtid; idx < n4; idx += gstride) {
+                z1_4[idx] = zero4;
+            }
+        } else {
+            const int64_t total = (int64_t) nrows * z1_N;
+            for (int64_t idx = gtid; idx < total; idx += gstride) {
+                z1[(idx / z1_N) * z1_s1 + (idx % z1_N)] = 0.0f;
+            }
+        }
+    }
+
+    if (c < nrows) {
+        const int64_t row = (int64_t) c * ncols;
+        const float * ar  = a + row;
+        const float * br  = has_add ? (b + row) : nullptr;
+        float *       sr  = has_add ? (sum + row) : nullptr;
+        float *       dr  = dst + row;
+
+        float tmp = 0.0f;
+        for (int col = tid; col < ncols; col += block_size) {
+            const float xi = has_add ? (ar[col] + br[col]) : ar[col];
+            if constexpr (has_add) {
+                sr[col] = xi;
+            }
+            tmp += xi * xi;
+        }
+
+        extern __shared__ float s_sum[];
+        tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+
+        const float mean  = tmp / ncols;
+        const float scale = rsqrtf(mean + eps);
+
+        // ncols % 256 == 0 guarantees every wave64 is 100% uniform on col < ncols.
+        for (int col = tid; col < ncols; col += block_size) {
+            const float base = has_add ? sr[col] : ar[col];
+            const float val  = scale * base * w[col];
+            dr[col] = val;
+
+            const float amax = tf3_reduce_max_32(fabsf(val));
+            const float d    = amax / 127.0f;
+            const int   q    = !(d > 0.0f) ? 0 : (int) roundf(val / d);
+
+            const int blk   = col >> 5;
+            char *    st    = act + (int64_t) (blk / Q8MF_KS_L) * Q8MF_A1_L;
+            const int b_idx = blk & (Q8MF_KS_L - 1);
+            st[b_idx * 512 + ((lane32 >> 3) * 16 + c) * 8 + (lane32 & 7)] = (char) q;
+            if (lane32 == 0) {
+                ((float *) (st + Q8MF_KS_L * 512))[b_idx * 16 + c] = d;
+            }
+        }
+    } else {
+        // Padding columns c in [nrows..15]: zero stage-major act column so 16B loads read clean zeros.
+        for (int col = tid; col < ncols; col += block_size) {
+            const int blk   = col >> 5;
+            char *    st    = act + (int64_t) (blk / Q8MF_KS_L) * Q8MF_A1_L;
+            const int b_idx = blk & (Q8MF_KS_L - 1);
+            st[b_idx * 512 + ((lane32 >> 3) * 16 + c) * 8 + (lane32 & 7)] = 0;
+            if (lane32 == 0) {
+                ((float *) (st + Q8MF_KS_L * 512))[b_idx * 16 + c] = 0.0f;
+            }
+        }
+    }
+}
+
+void ggml_cuda_op_ak_tf3_norm_q8mf_fused(ggml_backend_cuda_context & ctx, ggml_tensor * add, ggml_tensor * rms_norm,
+                                         ggml_tensor * mul, char * act,
+                                         float * z0, int64_t z0_s1, int z0_N,
+                                         float * z1, int64_t z1_s1, int z1_N) {
+    const ggml_tensor * w = mul->src[0] == rms_norm ? mul->src[1] : mul->src[0];
+    float eps;
+    memcpy(&eps, rms_norm->op_params, sizeof(float));
+
+    const bool  has_add = add != nullptr;
+    const int   ncols   = (int) mul->ne[0];
+    const int   nrows   = (int) ggml_nrows(mul);
+    const float * a_d   = (const float *) (has_add ? add->src[0]->data : rms_norm->src[0]->data);
+    const float * b_d   = has_add ? (const float *) add->src[1]->data : nullptr;
+    float *     sum_d   = has_add ? (float *) add->data : nullptr;
+    float *     dst_d   = (float *) mul->data;
+    const float * w_d   = (const float *) w->data;
+    cudaStream_t stream = ctx.stream();
+
+    GGML_ASSERT(ncols >= 1024 && ncols % 256 == 0 && nrows >= 1 && nrows <= 16);
+
+    const int n_blocks = (nrows + 3) & ~3; // q8pc/q8mf6 only load columns < GGML_PAD(M, 4)
+    static std::atomic<uint64_t> n_calls{0};
+    if (n_calls.fetch_add(1) == 0) {
+        fprintf(stderr, "ggml_cuda_op_ak_tf3_norm_q8mf_fused: C25-TAILFUSE3 fused norm+q8mf ran (call 1, has_add=%d, ncols=%d, nrows=%d, grid=%d, zeroed=%d)\n",
+                (int) has_add, ncols, nrows, n_blocks, (z0 != nullptr) + (z1 != nullptr));
+        GGML_LOG_INFO("%s: C25-TAILFUSE3 fused norm+q8mf ran (call 1, has_add=%d, ncols=%d, nrows=%d, grid=%d, zeroed=%d)\n",
+                      __func__, (int) has_add, ncols, nrows, n_blocks, (z0 != nullptr) + (z1 != nullptr));
+    }
+
+    if (has_add) {
+        ak_norm_mul_q8mf_f32<true><<<n_blocks, 1024, 32 * sizeof(float), stream>>>(
+            a_d, b_d, sum_d, dst_d, w_d, ncols, nrows, eps, act, z0, z0_s1, z0_N, z1, z1_s1, z1_N);
+    } else {
+        ak_norm_mul_q8mf_f32<false><<<n_blocks, 1024, 32 * sizeof(float), stream>>>(
+            a_d, nullptr, nullptr, dst_d, w_d, ncols, nrows, eps, act, z0, z0_s1, z0_N, z1, z1_s1, z1_N);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void ggml_cuda_op_rms_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * grad  = dst->src[0]; // gradients
     const ggml_tensor * src0f = dst->src[1]; // src0 from forward pass

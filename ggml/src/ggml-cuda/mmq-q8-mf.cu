@@ -224,8 +224,18 @@ static __global__ void q8mf_pre_i8(const float * __restrict__ y, const int64_t s
     q8mf_zero_counters(cnt, ncnt);
     if (z != nullptr) {   // V5: zero dst [M][zN] (row stride zs1) for the atomic partial-tile adds
         const int nthr = gridDim.x * gridDim.y * blockDim.x;
-        for (int i = (blockIdx.y * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x; i < M * zN; i += nthr) {
-            z[(int64_t) (i / zN) * zs1 + i % zN] = 0.0f;
+        const int gtid = (blockIdx.y * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
+        if (zs1 == zN && (zN & 3) == 0 && (((uintptr_t) z) & 15) == 0) {
+            float4 * z4 = (float4 *) z;
+            const int n4 = (M * zN) >> 2;
+            const float4 zero4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (int i = gtid; i < n4; i += nthr) {
+                z4[i] = zero4;
+            }
+        } else {
+            for (int i = gtid; i < M * zN; i += nthr) {
+                z[(int64_t) (i / zN) * zs1 + i % zN] = 0.0f;
+            }
         }
     }
     const int c   = blockIdx.y;
@@ -240,12 +250,28 @@ static __global__ void q8mf_pre_i8(const float * __restrict__ y, const int64_t s
         x = yg == nullptr ? yv : (yv / (1.0f + expf(-yv))) * yg[c * gs1 + (int64_t) blk * 32 + i];
     }
     float amax = fabsf(x);
+#if defined(__gfx90a__)
+    {
+        union { float f; int32_t i; } u;
+        u.f = amax; u.i = __builtin_amdgcn_ds_swizzle(u.i, (16 << 10) | 0x1f); amax = fmaxf(amax, u.f);
+        u.f = amax; u.i = __builtin_amdgcn_ds_swizzle(u.i, ( 8 << 10) | 0x1f); amax = fmaxf(amax, u.f);
+        u.f = amax; u.i = __builtin_amdgcn_ds_swizzle(u.i, ( 4 << 10) | 0x1f); amax = fmaxf(amax, u.f);
+        asm volatile(
+            "s_nop 1\n\t"
+            "v_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "s_nop 1\n\t"
+            "v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0"
+            : "+v"(amax));
+        __builtin_amdgcn_wave_barrier();
+    }
+#else
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
         amax = fmaxf(amax, __shfl_xor(amax, o, 32));
     }
+#endif
     const float d = amax / 127.0f;
-    const int   q = amax == 0.0f ? 0 : (int) roundf(x / d);
+    const int   q = !(d > 0.0f) ? 0 : (int) roundf(x / d);
     char * st = act + (int64_t) (blk / Q8MF_KS) * Q8MF_A1;
     const int b = blk % Q8MF_KS;
     st[b * 512 + ((i / 8) * 16 + c) * 8 + (i % 8)] = (char) q;
@@ -2107,20 +2133,43 @@ static void ggml_cuda_mul_mat_q8_mf6(ggml_backend_cuda_context & ctx, const ggml
     GGML_ASSERT(M >= 1 && M <= Q8MF_MAXM && nblk % Q8MF_KS == 0 && N % Q8MF_RT == 0);
     const int G = std::max(1, std::min(cfg.wg > 0 ? cfg.wg : 4 * ncu, U));
     const size_t abytes = (size_t) S * Q8MF_A1;
-    ggml_cuda_pool_alloc<char> act(ctx.pool(), abytes);
     float * d = (float *) dst->data;
-    {
+    char * pre_act = nullptr;
+    bool   dst_zeroed = false;
+    if (src1_gate == nullptr && !ctx.ak_tf3_act_ready.empty()) {
+        auto it = ctx.ak_tf3_consumer_act.find(dst);
+        if (it != ctx.ak_tf3_consumer_act.end() && ctx.ak_tf3_act_ready.count(it->second) && it->second->data != nullptr) {
+            pre_act    = (char *) it->second->data;
+            dst_zeroed = ctx.ak_tf3_dst_zeroed.count(dst) > 0;
+        }
+    }
+    ggml_cuda_pool_alloc<char> act;
+    char * act_ptr = pre_act;
+    if (act_ptr != nullptr) {
+        if (!dst_zeroed) {
+            CUDA_CHECK(cudaMemsetAsync(d, 0, (size_t) M * dst_s1 * sizeof(float), stream));
+        }
+        static std::atomic<uint64_t> n_tf3_hits{0};
+        if (n_tf3_hits.fetch_add(1) == 0) {
+            fprintf(stderr, "ggml_cuda_q8mf_tf3: C25-TAILFUSE3 consumer reused pre-quantized act (path=V5I, dst_zeroed=%d, M=%d, K=%d, N=%d)\n",
+                    (int) dst_zeroed, M, (int) src0->ne[0], N);
+            GGML_LOG_INFO("ggml_cuda_q8mf_tf3: C25-TAILFUSE3 consumer reused pre-quantized act (path=V5I, dst_zeroed=%d, M=%d, K=%d, N=%d)\n",
+                          (int) dst_zeroed, M, (int) src0->ne[0], N);
+        }
+    } else {
+        act.alloc(ctx.pool(), abytes);
+        act_ptr = act.get();
         const dim3 grid((nblk + 7) / 8, Q8MF_MAXM, 1);
         if (src1_gate == nullptr) {
-            q8mf_pre_i8<<<grid, 256, 0, stream>>>((const float *) src1->data, s1, nblk, M, act.get(), nullptr, 0, d, dst_s1, N);
+            q8mf_pre_i8<<<grid, 256, 0, stream>>>((const float *) src1->data, s1, nblk, M, act_ptr, nullptr, 0, d, dst_s1, N);
         } else {
-            q8mf_pre_i8<<<grid, 256, 0, stream>>>((const float *) src1->data, s1, nblk, M, act.get(), nullptr, 0, d, dst_s1, N,
+            q8mf_pre_i8<<<grid, 256, 0, stream>>>((const float *) src1->data, s1, nblk, M, act_ptr, nullptr, 0, d, dst_s1, N,
                 (const float *) src1_gate->data, src1_gate->nb[1] / sizeof(float));
         }
     }
     const char *   W      = (const char *) src0->data;
     const uint32_t wbytes = (uint32_t) ggml_nbytes(src0);
-#define Q8MF6_L(PP, AA) q8mf6_mul_mat<PP, AA><<<G, Q8MF_NT, 0, stream>>>(W, wbytes, act.get(), (uint32_t) abytes, S, U, G, M, d, dst_s1)
+#define Q8MF6_L(PP, AA) q8mf6_mul_mat<PP, AA><<<G, Q8MF_NT, 0, stream>>>(W, wbytes, act_ptr, (uint32_t) abytes, S, U, G, M, d, dst_s1)
     if (cfg.slc) {
         Q8MF6_L(2, 2);
     } else {
@@ -2306,14 +2355,37 @@ static void ggml_cuda_mul_mat_q8_pc(ggml_backend_cuda_context & ctx, const ggml_
     GGML_ASSERT(M >= 1 && M <= Q8MF_MAXM && nblk % Q8MF_KS == 0 && N % Q8MF_RT == 0);
     const int G = std::max(1, std::min(cfg.wg > 0 ? cfg.wg : 4 * ncu, U));
     const size_t abytes = (size_t) S * Q8MF_A1;
-    ggml_cuda_pool_alloc<char> act(ctx.pool(), abytes);
     float * d = (float *) dst->data;
-    {
+    char * pre_act = nullptr;
+    bool   dst_zeroed = false;
+    if (src1_gate == nullptr && !ctx.ak_tf3_act_ready.empty()) {
+        auto it = ctx.ak_tf3_consumer_act.find(dst);
+        if (it != ctx.ak_tf3_consumer_act.end() && ctx.ak_tf3_act_ready.count(it->second) && it->second->data != nullptr) {
+            pre_act    = (char *) it->second->data;
+            dst_zeroed = ctx.ak_tf3_dst_zeroed.count(dst) > 0;
+        }
+    }
+    ggml_cuda_pool_alloc<char> act;
+    char * act_ptr = pre_act;
+    if (act_ptr != nullptr) {
+        if (!dst_zeroed) {
+            CUDA_CHECK(cudaMemsetAsync(d, 0, (size_t) M * dst_s1 * sizeof(float), stream));
+        }
+        static std::atomic<uint64_t> n_tf3_pc_hits{0};
+        if (n_tf3_pc_hits.fetch_add(1) == 0) {
+            fprintf(stderr, "ggml_cuda_q8mf_tf3: C25-TAILFUSE3 consumer reused pre-quantized act (path=I8PC, dst_zeroed=%d, M=%d, K=%d, N=%d)\n",
+                    (int) dst_zeroed, M, (int) src0->ne[0], N);
+            GGML_LOG_INFO("ggml_cuda_q8mf_tf3: C25-TAILFUSE3 consumer reused pre-quantized act (path=I8PC, dst_zeroed=%d, M=%d, K=%d, N=%d)\n",
+                          (int) dst_zeroed, M, (int) src0->ne[0], N);
+        }
+    } else {
+        act.alloc(ctx.pool(), abytes);
+        act_ptr = act.get();
         const dim3 grid((nblk + 7) / 8, Q8MF_MAXM, 1);
         if (src1_gate == nullptr) {
-            q8mf_pre_i8<<<grid, 256, 0, stream>>>((const float *) src1->data, s1, nblk, M, act.get(), nullptr, 0, d, dst_s1, N);
+            q8mf_pre_i8<<<grid, 256, 0, stream>>>((const float *) src1->data, s1, nblk, M, act_ptr, nullptr, 0, d, dst_s1, N);
         } else {
-            q8mf_pre_i8<<<grid, 256, 0, stream>>>((const float *) src1->data, s1, nblk, M, act.get(), nullptr, 0, d, dst_s1, N,
+            q8mf_pre_i8<<<grid, 256, 0, stream>>>((const float *) src1->data, s1, nblk, M, act_ptr, nullptr, 0, d, dst_s1, N,
                 (const float *) src1_gate->data, src1_gate->nb[1] / sizeof(float));
         }
     }
@@ -2321,9 +2393,9 @@ static void ggml_cuda_mul_mat_q8_pc(ggml_backend_cuda_context & ctx, const ggml_
     const uint32_t wbytes = (uint32_t) ((int64_t) N * src0->ne[0]);   // int8 region only; the scale table follows it
     const float *  wsc    = (const float *) (W + (int64_t) N * src0->ne[0]);
     if (cfg.slc) {
-        q8pc_mul_mat<2, 2><<<G, Q8MF_NT, 0, stream>>>(W, wbytes, wsc, act.get(), (uint32_t) abytes, S, U, G, M, d, dst_s1);
+        q8pc_mul_mat<2, 2><<<G, Q8MF_NT, 0, stream>>>(W, wbytes, wsc, act_ptr, (uint32_t) abytes, S, U, G, M, d, dst_s1);
     } else {
-        q8pc_mul_mat<2, 0><<<G, Q8MF_NT, 0, stream>>>(W, wbytes, wsc, act.get(), (uint32_t) abytes, S, U, G, M, d, dst_s1);
+        q8pc_mul_mat<2, 0><<<G, Q8MF_NT, 0, stream>>>(W, wbytes, wsc, act_ptr, (uint32_t) abytes, S, U, G, M, d, dst_s1);
     }
     CUDA_CHECK(cudaGetLastError());
 }
