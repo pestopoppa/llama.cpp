@@ -31,6 +31,7 @@ add_library(llama
             llama-kv-host-mirror.cpp
             llama-kv-host-mirror-bind.cpp
             llama-memory.cpp
+            llama-moe-cache.cpp
             llama-memory-hybrid.cpp
             llama-memory-hybrid-iswa.cpp
             llama-memory-hybrid-idx.cpp

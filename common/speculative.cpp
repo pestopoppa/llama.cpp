@@ -3299,6 +3299,9 @@ common_params common_base_params_to_speculative(const common_params & params) {
         result.n_outputs_max = std::max(result.n_outputs_max, (int32_t) SPEC_TREE_MAX_SEQS);
     }
 
+    // the MoE cache is only used by the target context
+    result.moe_cache_size = 0;
+
     const bool has_block_draft = std::any_of(
             params.speculative.types.begin(), params.speculative.types.end(),
             [](common_speculative_type type) {
@@ -3336,6 +3339,9 @@ common_speculative_init_result::common_speculative_init_result(
     GGML_ASSERT(has_draft || spec_mtp);
 
     auto cparams = common_context_params_to_llama(params);
+
+    // the MoE cache is only used by the target context
+    cparams.moe_cache_size = 0;
 
     if (spec_mtp) {
         cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
