@@ -11304,20 +11304,86 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const bool use_split_kv_path = split_kv_rows_ok && !use_ref && neq3 == 1 && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
 
     if (use_split_kv_path) {
-        const int64_t chunk_size = (nek1 + nth - 1) / nth;
+        // C26-CPU-FA-SPLITKV-MAXN: balance KV splits over the active (non -inf) mask window [kv_start, kv_end)
+        // so SWA/causal/padded KV caches distribute active cells evenly across all 48T/96T threads.
+        int64_t kv_start = 0;
+        int64_t kv_end   = nek1;
+        const ggml_tensor * mask = dst->src[3];
+        if (mask != nullptr && mask->type == GGML_TYPE_F16 &&
+                mask->nb[0] == sizeof(ggml_fp16_t) && mask->ne[0] >= nek1 &&
+                mask->ne[2] == 1 && mask->ne[3] == 1 && neq1 <= mask->ne[1]) {
+            auto col_all_neginf = [&](int64_t ic) -> bool {
+                for (int64_t r = 0; r < neq1; ++r) {
+                    const uint16_t * mp = (const uint16_t *) ((const char *) mask->data + r * mask->nb[1]);
+                    if (mp[ic] != 0xFC00u) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            // Coarse-to-fine scan (64-cell stride) for trailing/leading -inf spans (<2 us on 64k KV)
+            constexpr int64_t STEP = 64;
+            int64_t hi = nek1;
+            while (hi > 0) {
+                const int64_t blk_start = std::max<int64_t>(0, hi - STEP);
+                bool any_live = false;
+                for (int64_t r = 0; r < neq1 && !any_live; ++r) {
+                    const uint16_t * mp = (const uint16_t *) ((const char *) mask->data + r * mask->nb[1]);
+                    for (int64_t ic = hi - 1; ic >= blk_start; --ic) {
+                        if (mp[ic] != 0xFC00u) {
+                            any_live = true;
+                            break;
+                        }
+                    }
+                }
+                if (any_live) {
+                    while (hi > blk_start && col_all_neginf(hi - 1)) {
+                        --hi;
+                    }
+                    break;
+                }
+                hi = blk_start;
+            }
+            int64_t lo = 0;
+            while (lo < hi) {
+                const int64_t blk_end = std::min<int64_t>(hi, lo + STEP);
+                bool any_live = false;
+                for (int64_t r = 0; r < neq1 && !any_live; ++r) {
+                    const uint16_t * mp = (const uint16_t *) ((const char *) mask->data + r * mask->nb[1]);
+                    for (int64_t ic = lo; ic < blk_end; ++ic) {
+                        if (mp[ic] != 0xFC00u) {
+                            any_live = true;
+                            break;
+                        }
+                    }
+                }
+                if (any_live) {
+                    while (lo < blk_end && col_all_neginf(lo)) {
+                        ++lo;
+                    }
+                    break;
+                }
+                lo = blk_end;
+            }
+            kv_start = lo;
+            kv_end   = hi;
+        }
+
+        const int64_t kv_active  = kv_end - kv_start;
+        const int64_t chunk_size = kv_active > 0 ? (kv_active + nth - 1) / nth : 0;
 
         // Partials buffer layout: [q_row][kv_chunk][M, S, VKQ], q_row = iq2*neq1 + iq1
         const int64_t n_q_rows      = neq2 * neq1;
         const int64_t partial_size  = 2 + DV;
         float *       partials_base = (float *) params->wdata + nth * (DK + 2*DV + CACHE_LINE_SIZE_F32);
 
-        const int64_t ic_start = ith * chunk_size;
-        const int64_t ic_end   = std::min(ic_start + chunk_size, nek1);
+        const int64_t ic_start = kv_start + ith * chunk_size;
+        const int64_t ic_end   = std::min(ic_start + chunk_size, kv_end);
 
         const int64_t partial_stride = nth * partial_size;
         float *       chunk_partials = partials_base + ith * partial_size;
 
-        if (ic_start < nek1) {
+        if (chunk_size > 0 && ic_start < kv_end) {
             for (int64_t q_row = 0; q_row < n_q_rows; q_row++) {
                 ggml_compute_forward_flash_attn_ext_f16_one_chunk(
                     params, dst, q_row, q_row + 1, ic_start, ic_end,
@@ -11868,13 +11934,13 @@ static void ggml_compute_forward_ssm_conv_f32(
         GGML_ASSERT(src2->type == GGML_TYPE_I32);
         GGML_ASSERT(nc <= 16);
         int widx[16];
-        std::vector<float> win((size_t) nc * (ir > 0 ? ir : 0));
         for (int i3 = 0; i3 < n_s; ++i3) {
             const int32_t * par = (const int32_t *) ((const char *) src2->data + i3*src2->nb[1]);
             for (int i2 = 0; i2 < n_t; ++i2) {
                 // sx column index of each window tap, oldest first
                 int pos = i2 + nc - 1;
                 widx[nc - 1] = pos;
+                bool contiguous = true;
                 for (int w = nc - 2; w >= 0; --w) {
                     if (pos >= nc - 1) {
                         const int p = par[pos - (nc - 1)];
@@ -11884,16 +11950,26 @@ static void ggml_compute_forward_ssm_conv_f32(
                         pos = pos - 1;
                     }
                     widx[w] = pos;
+                    if (pos + 1 != widx[w + 1]) {
+                        contiguous = false;
+                    }
                 }
                 const float * s = (const float *) ((const char *) src0->data + ir0*(src0->nb[1]) + i3*(src0->nb[2]));
                 const float * c = (const float *) ((const char *) src1->data + ir0*(src1->nb[1]));
                 float * x = (float *) ((char *) dst->data + ir0*(dst->nb[0]) + i2*(dst->nb[1]) + i3*(dst->nb[2]));
-                for (int i1 = 0; i1 < ir; ++i1) {
-                    for (int i0 = 0; i0 < nc; ++i0) {
-                        win[i0 + i1*nc] = s[widx[i0] + i1*ncs];
+                if (contiguous) {
+                    ggml_ssm_conv_rows_f32(s + widx[0], ncs, c, nc, x, ir);
+                } else {
+                    for (int i1 = 0; i1 < ir; ++i1) {
+                        const float * si = s + i1*ncs;
+                        const float * ci = c + i1*nc;
+                        float sum = 0.0f;
+                        for (int i0 = 0; i0 < nc; ++i0) {
+                            sum += si[widx[i0]] * ci[i0];
+                        }
+                        x[i1] = sum;
                     }
                 }
-                ggml_ssm_conv_rows_f32(win.data(), nc, c, nc, x, ir);
             }
         }
         return;

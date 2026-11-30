@@ -8,8 +8,9 @@
 
 #define GGML_FA_TILE_Q  64
 #define GGML_FA_TILE_KV 64
-// AKX-ALL-24: largest query-row count the GGML_CPU_FA_SPLIT_KV=1 split-across-KV path takes (verify batches)
-#define GGML_CPU_FA_SPLIT_KV_MAX_N 8
+// AKX-ALL-24 / C26-CPU-FA-SPLITKV-MAXN: largest query-row count the GGML_CPU_FA_SPLIT_KV=1 split-across-KV path takes
+// Raised 8 -> 32 so np4/np8 verify batches, block-16 DFlash2, and AK-DTREE-2 trees keep full 48T/96T KV parallelism.
+#define GGML_CPU_FA_SPLIT_KV_MAX_N 32
 
 #ifdef __cplusplus
 
