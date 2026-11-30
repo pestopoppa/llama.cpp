@@ -57,7 +57,7 @@ typedef void (* fattn_kernel_t)(
                             const int32_t nb11, const int32_t nb12, const int64_t nb13,
                             const int32_t nb21, const int32_t nb22, const int64_t nb23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
-                            const int32_t nb31, const int32_t nb32, const int64_t nb33);
+                            const int32_t nb31, const int64_t nb32, const int64_t nb33);
 
 typedef float (*vec_dot_KQ_t)(
     const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8 , const void * __restrict__ Q_ds);
@@ -1493,7 +1493,7 @@ void launch_fattn(
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths.
     // Not needed with KV_live: the dead tail blocks are skipped like any other dead block.
-    if (!KV_live.ptr && mask && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1)) {
+    if (!KV_live.ptr && mask && mask->ne[2] == 1 && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1)) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
         const int64_t s33 = mask->nb[3] / sizeof(half2);
 
@@ -1630,10 +1630,10 @@ void launch_fattn(
     const float m1 = powf(2.0f, -(max_bias / 2.0f) / n_head_log2);
 
     // FA-INT64-OFFSET: the kernels take these strides as int32; a truncated stride is a silently wrong
-    // address, so refuse instead. nb32 is only read when the mask has more than one plane in dim 2.
+    // address, so refuse instead. nb32 is int64_t so 4D masks with nb[2] > INT32_MAX are supported.
     GGML_ASSERT(Q->nb[1] <= INT32_MAX && Q->nb[2] <= INT32_MAX && Q->nb[3] <= INT32_MAX);
     GGML_ASSERT(nb11 <= INT32_MAX && nb12 <= INT32_MAX && nb21 <= INT32_MAX && nb22 <= INT32_MAX);
-    GGML_ASSERT(!mask || (mask->nb[1] <= INT32_MAX && (mask->ne[2] == 1 || mask->nb[2] <= INT32_MAX)));
+    GGML_ASSERT(!mask || mask->nb[1] <= INT32_MAX);
 
     // TODO other tensor dimensions after removal of WMMA kernel:
     const uint3 ne01 = init_fastdiv_values(Q->ne[1]);

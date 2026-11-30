@@ -242,6 +242,20 @@ public:
 
     uint32_t get_n_kv(const slot_info & sinfo) const;
 
+    // active cell count when position p lives in physical cell p; 0 for any non-contiguous layout
+    uint32_t get_n_kv_pos_contiguous(const slot_info & sinfo, const llama_ubatch & ubatch) const;
+
+    // row count (padded) of the cells of the ubatch's sequence gathered in position order when
+    // physical cell != position (a wrapped SWA ring, interleaved unified sequences); 0 if the ubatch
+    // is not the monotonic tail of a single sequence or a position of its attention window is missing
+    uint32_t get_n_kv_pos_gather(const slot_info & sinfo, const llama_ubatch & ubatch) const;
+
+    // whether the cells can stop being position-contiguous at runtime: SWA pruning reuses cells, unified sequences interleave
+    bool can_pos_gather() const;
+
+    // the cells of positions [p_lo, ubatch tail] of the ubatch's sequence, in position order; false if any is missing
+    bool get_pos_gather_cells(const llama_ubatch & ubatch, std::vector<int32_t> & res) const;
+
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
@@ -291,6 +305,22 @@ public:
         draft_window = window; draft_sink = sink; draft_min_pos = min_pos;
     }
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+    void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
+
+    // idx: I32 [n_kv_g] cell of each gathered row; mask: F16 [n_kv_g, n_tokens]; leading rows are masked padding
+    // optional rel_pos: I32 [n_kv_g, n_tokens] relative distances for the gathered rows
+    void set_input_pos_gather(
+            ggml_tensor * idx,
+            ggml_tensor * mask,
+            const llama_ubatch * ubatch,
+            ggml_tensor * rel_pos = nullptr,
+            uint32_t extent = 0) const;
+    void set_input_k_idxs_pos_gather(
+            ggml_tensor * idx,
+            ggml_tensor * mask,
+            const llama_ubatch * ubatch,
+            ggml_tensor * rel_pos = nullptr,
+            uint32_t extent = 0) const;
 
     // UP-FAROWS-HIP: per-sequence K/V row lists for FLASH_ATTN_EXT (ggml_flash_attn_ext_set_rows_key) over the first
     // n_kv cells of a unified cache. The ubatch is split into n_slices equal runs of single-sequence tokens when it is
@@ -485,6 +515,8 @@ public:
     //
 
     uint32_t get_n_kv() const;
+    uint32_t get_n_kv_pos_contiguous() const;
+    uint32_t get_n_kv_pos_gather() const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;
@@ -517,6 +549,22 @@ public:
     void set_input_k_shift   (ggml_tensor * dst) const;
     void set_input_kq_mask   (ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+    void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
+
+    // idx: I32 [n_kv_g] cell of each gathered row; mask: F16 [n_kv_g, n_tokens]; leading rows are masked padding
+    // optional rel_pos: I32 [n_kv_g, n_tokens] relative distances for the gathered rows
+    void set_input_pos_gather(
+            ggml_tensor * idx,
+            ggml_tensor * mask,
+            const llama_ubatch * ubatch,
+            ggml_tensor * rel_pos = nullptr,
+            uint32_t extent = 0) const;
+    void set_input_k_idxs_pos_gather(
+            ggml_tensor * idx,
+            ggml_tensor * mask,
+            const llama_ubatch * ubatch,
+            ggml_tensor * rel_pos = nullptr,
+            uint32_t extent = 0) const;
     void set_input_dca_sel   (ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t chunk_len) const;
 
     // UP-FAROWS-HIP: see llama_kv_cache::get_kv_rows
@@ -541,8 +589,8 @@ public:
 private:
     llama_memory_status status;
 
-    llama_kv_cache * kv;
-    llama_context * lctx;
+    llama_kv_cache * kv   = nullptr;
+    llama_context  * lctx = nullptr;
 
     //
     // update context
@@ -569,5 +617,5 @@ private:
 
     // a heuristic, to avoid attending the full cache if it is not yet utilized
     // as the cache gets filled, the benefit from this heuristic disappears
-    int32_t n_kv;
+    int32_t n_kv = 0;
 };

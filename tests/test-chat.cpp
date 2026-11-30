@@ -6130,6 +6130,277 @@ static void test_func_args_not_string_invalid_json_history() {
     }
 }
 
+static void test_jinja_tojson_sort_keys() {
+    LOG_DBG("%s\n", __func__);
+
+    auto render = [](const std::string & tmpl_src, const json & vars) -> std::string {
+        jinja::lexer lexer;
+        auto lexer_res = lexer.tokenize(tmpl_src);
+        auto prog = jinja::parse_from_tokens(lexer_res);
+        jinja::context ctx(lexer_res.source);
+        jinja::global_from_json(ctx, vars, false);
+        jinja::runtime runtime(ctx);
+        auto results = runtime.execute(prog);
+        return jinja::runtime::gather_string_parts(results)->as_string().str();
+    };
+
+    // Flat object: deterministic alphabetical key order when sort_keys=true, insertion order otherwise
+    {
+        json data = json::object();
+        data["z"] = 1;
+        data["a"] = 2;
+        data["m"] = 3;
+        json vars = json::object();
+        vars["data"] = data;
+        assert_equals(std::string("{\"a\": 2, \"m\": 3, \"z\": 1}"),
+                      render("{{ data|tojson(sort_keys=true) }}", vars));
+        assert_equals(std::string("{\"z\": 1, \"a\": 2, \"m\": 3}"),
+                      render("{{ data|tojson(sort_keys=false) }}", vars));
+        assert_equals(std::string("{\"z\": 1, \"a\": 2, \"m\": 3}"),
+                      render("{{ data|tojson }}", vars));
+    }
+
+    // Nested objects and objects inside arrays: sort_keys=true recurses through nested values
+    {
+        json inner_b = json::object();
+        inner_b["d"] = 1;
+        inner_b["c"] = 2;
+        json elem0 = json::object();
+        elem0["y"] = "second";
+        elem0["x"] = "first";
+        json data = json::object();
+        data["b"] = inner_b;
+        data["a"] = json::array({ elem0, 42 });
+        json vars = json::object();
+        vars["data"] = data;
+
+        assert_equals(std::string("{\"a\": [{\"x\": \"first\", \"y\": \"second\"}, 42], \"b\": {\"c\": 2, \"d\": 1}}"),
+                      render("{{ data|tojson(sort_keys=true) }}", vars));
+        assert_equals(std::string("{\"a\":[{\"x\":\"first\",\"y\":\"second\"},42],\"b\":{\"c\":2,\"d\":1}}"),
+                      render("{{ data|tojson(separators=(',', ':'), sort_keys=true) }}", vars));
+    }
+
+    // Two objects with opposite insertion orders yield identical output under sort_keys=true
+    {
+        json inner1 = json::object();
+        inner1["k2"] = 2;
+        inner1["k1"] = 1;
+        json obj1 = json::object();
+        obj1["beta"] = inner1;
+        obj1["alpha"] = true;
+
+        json inner2 = json::object();
+        inner2["k1"] = 1;
+        inner2["k2"] = 2;
+        json obj2 = json::object();
+        obj2["alpha"] = true;
+        obj2["beta"] = inner2;
+
+        json vars1 = json::object();
+        vars1["data"] = obj1;
+        json vars2 = json::object();
+        vars2["data"] = obj2;
+
+        const std::string out1 = render("{{ data|tojson(sort_keys=true) }}", vars1);
+        const std::string out2 = render("{{ data|tojson(sort_keys=true) }}", vars2);
+        assert_equals(out1, out2);
+        assert_equals(std::string("{\"alpha\": true, \"beta\": {\"k1\": 1, \"k2\": 2}}"), out1);
+    }
+
+    // Empty object and indent=2 with sort_keys=true
+    {
+        json data = json::object();
+        data["b"] = json::object();
+        data["a"] = 1;
+        json vars = json::object();
+        vars["data"] = data;
+        assert_equals(std::string("{\n  \"a\": 1,\n  \"b\": {}\n}"),
+                      render("{{ data|tojson(indent=2, sort_keys=true) }}", vars));
+    }
+}
+
+static void test_inkling_peg_parser(bool detailed_debug) {
+    LOG_DBG("%s\n", __func__);
+
+    const std::string inkling_v1_template =
+        "{%- if tools is defined and tools -%}\n"
+        "  {{- '<|message_system|>tool_declare<|content_xml|>' + (tools | tojson(sort_keys=true)) + '<|end_message|>' -}}\n"
+        "{%- endif -%}\n"
+        "{%- for message in messages -%}\n"
+        "  {%- set content = message.get('content', '') -%}\n"
+        "  {%- if message.role == 'system' and content is string -%}\n"
+        "    {{- '<|message_system|><|content_text|>' + content + '<|end_message|>' -}}\n"
+        "  {%- elif message.role == 'user' and content is string -%}\n"
+        "    {{- '<|message_user|><|content_text|>' + content + '<|end_message|>' -}}\n"
+        "  {%- elif message.role == 'tool' and content is string -%}\n"
+        "    {{- '<|message_tool|><|content_text|>' + content + '<|end_message|>' -}}\n"
+        "  {%- elif message.role == 'assistant' -%}\n"
+        "    {%- if message.get('reasoning_content') is string and message.get('reasoning_content') -%}\n"
+        "      {{- '<|message_model|><|content_thinking|>' + message.get('reasoning_content') + '<|end_message|>' -}}\n"
+        "    {%- endif -%}\n"
+        "    {%- if content is string and content -%}\n"
+        "      {{- '<|message_model|><|content_text|>' + content + '<|end_message|>' -}}\n"
+        "    {%- endif -%}\n"
+        "    {%- for tc in message.get('tool_calls') or [] -%}\n"
+        "      {{- '<|message_model|>' + tc.function.name + '<|content_invoke_tool_json|>{\"name\":' + "
+        "          (tc.function.name | tojson) + ',\"args\":' + (tc.function.arguments | tojson(sort_keys=true)) + '}<|end_message|>' -}}\n"
+        "    {%- endfor -%}\n"
+        "    {{- '<|content_model_end_sampling|>' -}}\n"
+        "  {%- endif -%}\n"
+        "{%- endfor -%}\n"
+        "{%- if add_generation_prompt is defined and add_generation_prompt -%}\n"
+        "  {{- '<|message_model|>' -}}\n"
+        "{%- endif -%}";
+
+    auto tmpls_v1 = common_chat_templates_ptr(common_chat_templates_init(/* model= */ nullptr, inkling_v1_template));
+
+    // Verify Inkling auto-detection, format, thinking metadata, preserved tokens, and delimiters
+    {
+        common_chat_templates_inputs inputs;
+        inputs.messages              = { message_user };
+        inputs.tools                 = { special_function_tool };
+        inputs.add_generation_prompt = true;
+        auto params = common_chat_templates_apply(tmpls_v1.get(), inputs);
+        assert_equals(COMMON_CHAT_FORMAT_PEG_NATIVE, params.format);
+        assert_equals(true, params.supports_thinking);
+        assert_equals(std::string("<|content_thinking|>"), params.thinking_start_tag);
+        assert_equals(std::string("<|end_message|>"), params.thinking_end_tag);
+        assert_equals(std::string("<|message_model|>"), params.generation_prompt);
+        assert_equals(size_t(9), params.preserved_tokens.size());
+        assert_equals(size_t(4), params.message_delimiters.delimiters.size());
+    }
+
+    auto run_v1 = [&](const std::function<void(peg_test_case &)> & init) {
+        test_peg_parser(tmpls_v1.get(), [&](peg_test_case & tc) {
+            tc.params.add_generation_prompt = true;
+            init(tc);
+        }, detailed_debug);
+    };
+
+    // Thinking + text (extracted)
+    run_v1([](peg_test_case & tc) {
+        tc.input = "<|content_thinking|>I'm\nthinking<|end_message|>"
+                   "<|message_model|><|content_text|>Hello, world!\nWhat's up?<|end_message|>"
+                   "<|content_model_end_sampling|>";
+        tc.params.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+        tc.expect = message_assist_thoughts;
+    });
+
+    // Text only
+    run_v1([](peg_test_case & tc) {
+        tc.input = "<|content_text|>Hello, world!\nWhat's up?<|end_message|>"
+                   "<|content_model_end_sampling|>";
+        tc.params.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+        tc.expect = message_assist;
+    });
+
+    // Empty thinking + text
+    run_v1([](peg_test_case & tc) {
+        tc.input = "<|content_thinking|><|end_message|>"
+                   "<|message_model|><|content_text|>Hello, world!\nWhat's up?<|end_message|>"
+                   "<|content_model_end_sampling|>";
+        tc.params.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+        tc.expect = message_assist;
+    });
+
+    // Reasoning format NONE preserves thinking tags inline in content
+    run_v1([](peg_test_case & tc) {
+        tc.input = "<|content_thinking|>I'm\nthinking<|end_message|>"
+                   "<|message_model|><|content_text|>Hello, world!\nWhat's up?<|end_message|>"
+                   "<|content_model_end_sampling|>";
+        tc.params.reasoning_format = COMMON_REASONING_FORMAT_NONE;
+        tc.expect = simple_assist_msg("<|content_thinking|>I'm\nthinking<|end_message|>Hello, world!\nWhat's up?");
+    });
+
+    // Thinking + single tool call
+    run_v1([](peg_test_case & tc) {
+        tc.input = "<|content_thinking|>I'm\nthinking<|end_message|>"
+                   "<|message_model|>special_function<|content_invoke_tool_json|>"
+                   "{\"name\":\"special_function\",\"args\":{\"arg1\":1}}<|end_message|>"
+                   "<|content_model_end_sampling|>";
+        tc.params.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+        tc.params.tools = { special_function_tool };
+        tc.expect = message_with_reasoning_and_tool_call("I'm\nthinking", "special_function", "{\"arg1\": 1}");
+    });
+
+    // Direct tool call without thinking
+    run_v1([](peg_test_case & tc) {
+        tc.input = "<|message_model|>special_function<|content_invoke_tool_json|>"
+                   "{\"name\":\"special_function\",\"args\":{\"arg1\":1}}<|end_message|>"
+                   "<|content_model_end_sampling|>";
+        tc.params.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+        tc.params.tools = { special_function_tool };
+        tc.expect = message_assist_call;
+    });
+
+    // Tools available, model responds with thinking + text (no tool call)
+    run_v1([](peg_test_case & tc) {
+        tc.input = "<|content_thinking|>I'm\nthinking<|end_message|>"
+                   "<|message_model|><|content_text|>Hello, world!\nWhat's up?<|end_message|>"
+                   "<|content_model_end_sampling|>";
+        tc.params.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+        tc.params.tools = { special_function_tool };
+        tc.expect = message_assist_thoughts;
+    });
+
+    // Tools available, model responds with text only
+    run_v1([](peg_test_case & tc) {
+        tc.input = "<|content_text|>Hello, world!\nWhat's up?<|end_message|>"
+                   "<|content_model_end_sampling|>";
+        tc.params.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+        tc.params.tools = { special_function_tool };
+        tc.expect = message_assist;
+    });
+
+    // Parallel tool calls
+    run_v1([](peg_test_case & tc) {
+        tc.input = "<|message_model|>special_function<|content_invoke_tool_json|>"
+                   "{\"name\":\"special_function\",\"args\":{\"arg1\":1}}<|end_message|>"
+                   "<|message_model|>python<|content_invoke_tool_json|>"
+                   "{\"name\":\"python\",\"args\":{\"code\":\"print('hey')\"}}<|end_message|>"
+                   "<|content_model_end_sampling|>";
+        tc.params.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+        tc.params.parallel_tool_calls = true;
+        tc.params.tools = { special_function_tool, python_tool };
+        tc.expect.tool_calls = {
+            { "special_function", R"({"arg1": 1})", "" },
+            { "python", "{\"code\": \"print('hey')\"}", "" },
+        };
+    });
+
+    // Inkling2 (no generation prompt prefix: model emits leading <|message_model|>)
+    {
+        const std::string inkling_v2_template =
+            "{%- for message in messages -%}\n"
+            "  {%- set content = message.get('content', '') -%}\n"
+            "  {%- if message.role == 'user' and content is string -%}\n"
+            "    {{- '<|message_user|><|content_text|>' + content + '<|end_message|>' -}}\n"
+            "  {%- elif message.role == 'assistant' -%}\n"
+            "    {%- if content is string and content -%}\n"
+            "      {{- '<|message_model|><|content_text|>' + content + '<|end_message|>' -}}\n"
+            "    {%- endif -%}\n"
+            "    {%- for tc in message.get('tool_calls') or [] -%}\n"
+            "      {{- '<|message_model|>' + tc.function.name + '<|content_invoke_tool_json|>{\"name\":' + "
+            "          (tc.function.name | tojson) + ',\"args\":' + (tc.function.arguments | tojson(sort_keys=true)) + '}<|end_message|>' -}}\n"
+            "    {%- endfor -%}\n"
+            "  {%- endif -%}\n"
+            "{%- endfor -%}";
+
+        auto tmpls_v2 = common_chat_templates_ptr(common_chat_templates_init(/* model= */ nullptr, inkling_v2_template));
+        test_peg_parser(tmpls_v2.get(), [](peg_test_case & tc) {
+            tc.params.add_generation_prompt = true;
+            tc.params.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+            tc.params.tools = { special_function_tool };
+            tc.params.tool_choice = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+            tc.input = "<|message_model|><|content_thinking|>I'm\nthinking<|end_message|>"
+                       "<|message_model|>special_function<|content_invoke_tool_json|>"
+                       "{\"name\":\"special_function\",\"args\":{\"arg1\":1}}<|end_message|>"
+                       "<|content_model_end_sampling|>";
+            tc.expect = message_with_reasoning_and_tool_call("I'm\nthinking", "special_function", "{\"arg1\": 1}");
+        }, detailed_debug);
+    }
+}
+
 int main(int argc, char ** argv) {
     bool detailed_debug    = false;
     bool only_run_filtered = false;
@@ -6209,6 +6480,8 @@ int main(int argc, char ** argv) {
         test_convert_responses_to_chatcmpl();
         test_developer_role_to_system_workaround();
         test_func_args_not_string_invalid_json_history();
+        test_jinja_tojson_sort_keys();
+        test_inkling_peg_parser(detailed_debug);
         test_template_generation_prompt();
         test_reasoning_budget_tokens_per_request();
         test_reasoning_budget_message_per_request();

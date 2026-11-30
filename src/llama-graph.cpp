@@ -2514,7 +2514,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     if (probs_in == nullptr) {
         logits = build_lora_mm(gate_inp, cur); // [n_expert, n_tokens]
-        if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS) {
+        if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS || hparams.expert_router_f32) {
             ggml_mul_mat_set_prec(logits, GGML_PREC_F32);
         }
         cb(logits, "ffn_moe_logits", il);
@@ -2666,6 +2666,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         all_backends_are_cpu &&
         gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX &&
         norm_w &&
+        hparams.expert_weights_norm_eps == 0.0f &&
         selection_probs == probs &&
         arch != LLM_ARCH_GROVEMOE;
 
@@ -2707,8 +2708,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights); // [1, n_tokens]
             cb(weights_sum, "ffn_moe_weights_sum", il);
 
-            // Avoid division by zero, clamp to smallest number representable by F16
-            weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5, INFINITY);
+            if (hparams.expert_weights_norm_eps > 0.0f) {
+                weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, hparams.expert_weights_norm_eps);
+            } else {
+                // Avoid division by zero, clamp to smallest number representable by F16
+                weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5, INFINITY);
+            }
             cb(weights_sum, "ffn_moe_weights_sum_clamped", il);
 
             weights = ggml_div(ctx0, weights, weights_sum); // [n_expert_used, n_tokens]
@@ -2799,6 +2804,27 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         const bool has_gate = gate_exps || gate_up_exps;
 
         switch (type_op) {
+            case LLM_FFN_SITU:
+                {
+                    // situ(gate, up) = beta*tanh(gate/beta)*sigmoid(gate) * lb*tanh(up/lb)
+                    GGML_ASSERT(has_gate);
+                    const float beta = hparams.situ_beta;
+                    const float lb   = hparams.situ_linear_beta;
+
+                    if (!ggml_is_contiguous(cur)) {
+                        cur = ggml_cont(ctx0, cur);
+                    }
+                    ggml_tensor * act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/beta)), beta);
+                    act = ggml_mul(ctx0, act, ggml_sigmoid(ctx0, cur));
+                    if (lb > 0.0f) {
+                        if (!ggml_is_contiguous(up)) {
+                            up = ggml_cont(ctx0, up);
+                        }
+                        up = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, up, 1.0f/lb)), lb);
+                    }
+                    cur = ggml_mul(ctx0, act, up);
+                    cb(cur, "ffn_moe_situ", il);
+                } break;
             case LLM_FFN_SILU:
                 if (gate_exps) {
                     if (il >= 0) {
@@ -3210,7 +3236,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
     ggml_tensor * cur;
 
-    const bool use_flash_attn = cparams.flash_attn && kq_b == nullptr;
+    const bool use_flash_attn = cparams.flash_attn && kq_b == nullptr && (!sinks || ggml_is_vector(sinks));
     if (use_flash_attn) {
         GGML_ASSERT(kq_b == nullptr && "Flash attention does not support KQ bias yet");
 
@@ -3246,7 +3272,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
         // UP-FAROWS-HIP C13: per-sequence K/V row lists by side channel (op_params key + shape, no graph source);
         // only set by build_attn over a unified KV cache
-        if (fa_rows_key != 0 && !llama_fa_rows_no_attach() && n_stream == 1 && kq_mask && kq_mask->ne[3] == 1 && q->ne[1] % fa_rows_n_slices == 0) {
+        if (fa_rows_key != 0 && !llama_fa_rows_no_attach() && n_stream == 1 && kq_mask && kq_mask->ne[2] == 1 && kq_mask->ne[3] == 1 && q->ne[1] % fa_rows_n_slices == 0) {
             ggml_flash_attn_ext_set_rows_key(cur, fa_rows_key, fa_rows_n_rows, fa_rows_n_slices);
             if (fa_rows_used) {
                 *fa_rows_used = true;
@@ -3310,8 +3336,19 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             cb(kq, "kq_plus_kq_b", il);
         }
 
-        kq = ggml_soft_max_ext(ctx0, kq, kq_mask, kq_scale, hparams.f_max_alibi_bias);
-        ggml_soft_max_add_sinks(kq, sinks);
+        if (sinks && !ggml_is_vector(sinks)) {
+            // Per-query sinks are extra logits with zero values.
+            const int64_t n_kv = kq->ne[0];
+            kq = ggml_scale(ctx0, kq, kq_scale);
+            if (kq_mask) {
+                kq = ggml_add(ctx0, kq, kq_mask->type == GGML_TYPE_F32 ? kq_mask : ggml_cast(ctx0, kq_mask, GGML_TYPE_F32));
+            }
+            kq = ggml_soft_max(ctx0, ggml_concat(ctx0, kq, sinks, 0));
+            kq = ggml_cont(ctx0, ggml_view_4d(ctx0, kq, n_kv, kq->ne[1], kq->ne[2], kq->ne[3], kq->nb[1], kq->nb[2], kq->nb[3], 0));
+        } else {
+            kq = ggml_soft_max_ext(ctx0, kq, kq_mask, kq_scale, hparams.f_max_alibi_bias);
+            ggml_soft_max_add_sinks(kq, sinks);
+        }
         cb(kq, "kq_soft_max", il);
 
         if (!v_trans) {
@@ -3898,7 +3935,8 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * sinks,
         ggml_tensor * v_mla,
             float     kq_scale,
-            int       il) const {
+            int       il,
+        ggml_tensor * kq_mask) const {
     const bool is_swa = hparams.is_swa(il);
 
     auto * k_rot = is_swa ? inp->self_k_rot_swa : inp->self_k_rot;
@@ -3945,7 +3983,9 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
     }
 
-    const auto & kq_mask = is_swa ? inp->get_kq_mask_swa() : inp->get_kq_mask();
+    if (!kq_mask) {
+        kq_mask = is_swa ? inp->get_kq_mask_swa() : inp->get_kq_mask();
+    }
 
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
@@ -4340,6 +4380,58 @@ ggml_tensor * llm_graph_context::build_rs(
     return build_rs(s, inp->s_copy_main, inp->s_copy_extra, state_size, n_seqs,
                     kv_state->get_n_rs(), kv_state->get_head(), kv_state->get_size(), kv_state->get_rs_z(),
                     get_state_rows);
+}
+
+void llm_graph_context::build_conv_state_store(
+        llm_graph_input_rs * inp,
+        ggml_tensor * s,
+        ggml_tensor * conv_x,
+            int64_t   n_cols,
+             size_t   offs) const {
+    const auto * mctx_cur = inp->mctx;
+
+    const int64_t n        = conv_x->ne[0] - n_cols; // n_seq_tokens
+    const int64_t channels = conv_x->ne[1];
+    const int64_t n_seqs   = conv_x->ne[2];
+    const auto    mem_size = mctx_cur->get_size();
+    const auto    kv_head  = mctx_cur->get_head();
+
+    const size_t row_size  = s->nb[1];
+
+    const size_t col_stride = ggml_row_size(s->type, n_cols);
+
+    if (cparams.n_rs_seq == 0) {
+        ggml_tensor * last = ggml_view_3d(ctx0, conv_x,
+                n_cols, channels, n_seqs,
+                conv_x->nb[1], conv_x->nb[2],
+                ggml_row_size(conv_x->type, n));
+
+        ggml_tensor * cell = ggml_view_3d(ctx0, s,
+                n_cols, channels, n_seqs,
+                col_stride, row_size, kv_head*row_size + offs);
+
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, last, cell));
+        return;
+    }
+
+    // [TAG_RECURRENT_ROLLBACK_SPLITS]
+    // Preserve the trailing K = n_rs_seq + 1 conv-state windows into rollback slots K-1..0.
+    const int64_t K = (int64_t) cparams.n_rs_seq + 1;
+    for (int64_t t = 1; t <= K; ++t) {
+        const int64_t s_idx  = std::max<int64_t>(0, n - K + t);
+        const int64_t s_slot = K - t;
+
+        ggml_tensor * last = ggml_view_3d(ctx0, conv_x,
+                n_cols, channels, n_seqs,
+                conv_x->nb[1], conv_x->nb[2],
+                ggml_row_size(conv_x->type, s_idx));
+
+        ggml_tensor * cell = ggml_view_3d(ctx0, s,
+                n_cols, channels, n_seqs,
+                col_stride, row_size, (s_slot*mem_size + kv_head)*row_size + offs);
+
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, last, cell));
+    }
 }
 
 ggml_tensor * llm_graph_context::build_rwkv_token_shift_load(

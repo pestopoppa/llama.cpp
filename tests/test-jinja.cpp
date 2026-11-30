@@ -756,6 +756,12 @@ static void test_filters(testing & t) {
         "{\"a\": 1, \"b\": 2}"
     );
 
+    test_template(t, "tojson sort_keys=true nested literal order",
+        "{% set d = {'z': 1, 'a': {'d': 4, 'c': 3}, 'm': [{'y': 2, 'x': 1}]} %}{{ d|tojson(sort_keys=true) }}",
+        json::object(),
+        "{\"a\": {\"c\": 3, \"d\": 4}, \"m\": [{\"x\": 1, \"y\": 2}], \"z\": 1}"
+    );
+
     test_template(t, "tojson",
         "{{ data|tojson }}",
         {{"data", {{"a", 1}, {"b", json::array({1, 2})}}}},
