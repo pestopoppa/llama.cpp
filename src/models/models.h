@@ -1333,6 +1333,7 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
         // model.py:1166-1180 SharedAttentionRuntime: a source layer publishes, the layers after
         // it reuse. Layers run in graph order, so one slot each is enough.
         mutable ggml_tensor * shared_topk       = nullptr; // last index source's selection
+        mutable int32_t       shared_topk_il    = -1;      // layer id that produced shared_topk
         mutable ggml_tensor * shared_candidates = nullptr; // candidate_source_layer's block mask
 
         // DS41F #35g-d64k (LLAMA_DSV41_CAND_COMPACT=0 disables): candidate row IDs from

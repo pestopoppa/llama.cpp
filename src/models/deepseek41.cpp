@@ -1178,7 +1178,8 @@ ggml_tensor * llama_model_deepseek41::graph::build_compressed_attention(
     // 2. Index sources publish a selection; the layers after them reuse it (SPEC.md 5.4).
     // =========================================================================================
     if (hparams.dsv41_is_index_source[il]) {
-        shared_topk = build_v41_lid_top_k(model, inp_idx, idx_ctx, qr, cur, inp_pos, idx_src_il, il);
+        shared_topk    = build_v41_lid_top_k(model, inp_idx, idx_ctx, qr, cur, inp_pos, idx_src_il, il);
+        shared_topk_il = il;
     }
 
     ggml_tensor * top_k = shared_topk;
@@ -1224,10 +1225,10 @@ ggml_tensor * llama_model_deepseek41::graph::build_compressed_attention(
 
     ggml_tensor * out = nullptr;
     if (gather) {
-        // DS41F #35c: sort top-k row ids once per index source so FA sums gathered rows
-        // deterministically, then gather only the k_sel selected compressed K rows once per
-        // (src_il, idx_src_il) pair instead of scanning all n_comp rows with a dense mask.
-        ggml_tensor *& sel = gather_sel_of[idx_src_il];
+        // DS41F #35c: sort top-k row ids once per index-selection owner (shared_topk_il: 2,8,14,20,24,28,32,36)
+        // so FA sums gathered rows deterministically; note layers 24/28/32/36 share idx_src_il=20's indexer keys
+        // but compute distinct top-k selections, so gather maps MUST be keyed by shared_topk_il, not idx_src_il.
+        ggml_tensor *& sel = gather_sel_of[shared_topk_il];
         if (!sel) {
             GGML_ASSERT(n_comp <= (INT64_C(1) << 24)); // row ids are exact in F32
             ggml_tensor * ids = ggml_reshape_2d(ctx0, top_k, k_sel, nt);
@@ -1236,7 +1237,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_compressed_attention(
             cb(sel, "v41_comp_top_k_sorted", il);
         }
 
-        ggml_tensor *& comp_k = gather_k_of[{src_il, idx_src_il}];
+        ggml_tensor *& comp_k = gather_k_of[{src_il, shared_topk_il}];
         if (!comp_k) {
             if (n_stream == 1) {
                 ggml_tensor * src_rows = ggml_view_3d(ctx0, comp_k_full, n_embd_head, n_comp, 1,
@@ -1275,7 +1276,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_compressed_attention(
         ggml_tensor * k_all = ggml_concat(ctx0, raw_k_rep, comp_k, 2);
         cb(k_all, "v41_k_all_sel", il);
 
-        ggml_tensor *& kq_mask = gather_mask_of[idx_src_il];
+        ggml_tensor *& kq_mask = gather_mask_of[shared_topk_il];
         if (!kq_mask) {
             ggml_tensor * sel_mask = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, inp_comp.kq_mask, 1, n_comp, nt), sel);
             sel_mask = ggml_cast(ctx0, ggml_reshape_4d(ctx0, sel_mask, k_sel, 1, 1, nt), GGML_TYPE_F16);

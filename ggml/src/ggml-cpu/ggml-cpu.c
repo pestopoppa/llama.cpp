@@ -5669,7 +5669,7 @@ static int ggml_cpu_try_fuse_ops(
                  up->src[0]->type == GGML_TYPE_IQ4_NL ||
                  up->src[0]->type == GGML_TYPE_IQ3_S  ||
                  up->src[0]->type == GGML_TYPE_IQ4_XS) &&
-                !ggml_cpu_mm_ranges_overlap(glu, up->src[2])) {
+                !ggml_cpu_mm_ranges_overlap(glu, up->src[2]->view_src ? up->src[2]->view_src : up->src[2])) {
             const bool aliases_src1 = ggml_cpu_mm_ranges_overlap(glu, up->src[1]);
             if (ggml_iqk_try_moe_up_gate_slab(params, up, gate, glu, limit, aliases_src1)) {
                 return skip;

@@ -1166,7 +1166,7 @@ extern "C" bool ggml_iqk_try_moe_up_gate_slab(
             gate->src[1] != src1 || gate->src[2] != ids ||
             Wu->type != Wg->type ||
             !ggml_is_contiguous(Wu) || !ggml_is_contiguous(Wg) ||
-            !ggml_is_contiguous(src1) || !ggml_is_contiguous(ids) || !ggml_is_contiguous(glu) ||
+            !ggml_is_contiguous(src1) || !ggml_is_contiguous_rows(ids) || !ggml_is_contiguous(glu) ||
             src1->nb[0] != sizeof(float) || ids->nb[0] != sizeof(int32_t) || glu->nb[0] != sizeof(float) ||
             Wu->ne[0] != src1->ne[0] || Wu->ne[3] != 1 || src1->ne[3] != 1 ||
             ids->ne[2] != 1 || ids->ne[3] != 1 || ids->ne[1] != src1->ne[2] ||
