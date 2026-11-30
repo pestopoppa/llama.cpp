@@ -283,7 +283,7 @@ inline bool iqk_iq4_nl_enabled() {
     }();
     return e;
 }
-// DS41F-C26 #35a: GGML_IQK_MXFP4=1 routes MXFP4 weights through iqk MXFP4_Unpacker x Q8_2_X4_H
+// DS41F-C26 #35a: GGML_IQK_MXFP4=1 routes MXFP4 weights through iqk kernels
 // (avoiding CPU_REPACK's ~276 GiB anon repack and enabling fused IQK AVX-512 MoE slabs).
 inline bool iqk_mxfp4_enabled() {
     static const bool e = []() {
@@ -294,13 +294,26 @@ inline bool iqk_mxfp4_enabled() {
     }();
     return e;
 }
+// DS41F-C26 #35e: AVX-512BW + AVX-512VNNI 512-bit ZMM 4-row + multi-token reuse MXFP4 kernel.
+// Default ON under HAVE_FANCY_SIMD; set GGML_IQK_MXFP4_ZMM=0 to fall back to YMM MXFP4_Unpacker.
+extern "C" IQK_API bool iqk_mxfp4_zmm_enabled(void) {
+#ifdef HAVE_FANCY_SIMD
+    static const bool enabled = []() {
+        const char * s = getenv("GGML_IQK_MXFP4_ZMM");
+        const bool on = (s == nullptr || s[0] == '\0') ? true : (atoi(s) != 0);
+        fprintf(stderr, "[iqk] INFO: GGML_IQK_MXFP4_ZMM=%d (DS41F #35e: AVX-512 ZMM 4-row/multi-token MXFP4 kernel)\n", on ? 1 : 0);
+        return on;
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
 inline bool iqk_slab_weighted_all_enabled() {
     static const bool e = []() {
         const char * s = getenv("GGML_IQK_SLAB_WEIGHTED_ALL");
-        const bool on = s && atoi(s) != 0;
-        if (on) {
-            fprintf(stderr, "[iqk] INFO: GGML_IQK_SLAB_WEIGHTED_ALL=1 (weighted MoE slabs enabled for all IQK types when n_tok>1)\n");
-        }
+        const bool on = (s == nullptr || *s == '\0') ? true : (atoi(s) != 0);
+        fprintf(stderr, "[iqk] INFO: GGML_IQK_SLAB_WEIGHTED_ALL=%d (weighted MoE slabs for all IQK types when n_tok>1)\n", on ? 1 : 0);
         return on;
     }();
     return e;
@@ -661,9 +674,9 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
     // by matrix_row_counts[n_as] and matrix_rows[n_as*n_ids*ids->ne[1]].
     const size_t act_row = iqk_activation_row_size(activation_type, ne10);
     const size_t nbw1 = act_row, nbw2 = nbw1 * ne11;
-    const size_t qact_bytes = std::max<size_t>(
-        ggml_row_size(GGML_TYPE_Q8_K, ggml_nelements(src1)),
-        (size_t) ne12 * nbw2);
+    const size_t q8k_act = (size_t) ggml_type_size(GGML_TYPE_Q8_K) * (size_t) ggml_nelements(src1) /
+                           (size_t) ggml_blck_size(GGML_TYPE_Q8_K);
+    const size_t qact_bytes = std::max<size_t>(q8k_act, (size_t) ne12 * nbw2);
     char * base = (char *) params->wdata;
     char * qact = base;
     char * wc   = base + GGML_PAD(qact_bytes, sizeof(int64_t));
@@ -751,7 +764,9 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
             grp_start[n_groups++] = i;
             i = j;
         }
-        const int64_t slab_gran = slab_ok ? iqk_mul_mat_moe_row_granularity(tA) : 1;
+        const int64_t base_gran_b1 = slab_ok ? iqk_mul_mat_moe_row_granularity(tA) : 1;
+        const int64_t slab_gran = (slab_ok && tA == GGML_TYPE_MXFP4 && iqk_mxfp4_zmm_enabled() && ne01 % 4 == 0)
+            ? 4 : base_gran_b1;
         if (slab_ok && (slab_gran <= 0 || ne01 % slab_gran != 0 || iqk_dequant_type(tA, 1) != tA)) {
             slab_ok = false;
         }
@@ -859,7 +874,10 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
     bool slab_ok = iqk_mmid_slab_enabled() && ids->ne[1] >= 2 && ids->ne[1] <= 8;
     const int64_t base_gran = slab_ok ? iqk_mul_mat_moe_row_granularity(tA) : 1;
     const int64_t slab_gran = (slab_ok && tA == GGML_TYPE_Q8_0 && iqk_q8_0_zmm_enabled() && ne01 % 16 == 0)
-        ? 16 : base_gran;
+        ? 16
+        : (slab_ok && tA == GGML_TYPE_MXFP4 && iqk_mxfp4_zmm_enabled() && ne01 % 4 == 0)
+            ? 4
+            : base_gran;
     slab_ok = slab_ok && slab_gran > 0 && ne01 > 0 && ne01 % slab_gran == 0;
     int64_t n_active = 0;
     int64_t max_cne1 = 0;
@@ -1120,6 +1138,10 @@ extern "C" IQK_API bool iqk_q8_0_zmm_enabled(void) {
 
 extern "C" IQK_API int iqk_q8_0_zmm_repack_min_ny(void) {
     return 9;
+}
+
+extern "C" IQK_API bool iqk_mxfp4_zmm_enabled(void) {
+    return false;
 }
 
 extern "C" int64_t ggml_iqk_q8_0_route_min_rows(void) {

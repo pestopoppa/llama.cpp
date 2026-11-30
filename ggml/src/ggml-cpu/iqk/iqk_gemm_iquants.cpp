@@ -1055,7 +1055,7 @@ static void mul_mat_iq2_xxs_q8_2_IQ_N(int n, const void * vx, size_t bx, const D
 // Each 16-qs grid gather, the sign bits and the block scales are computed ONCE per weight block and reused for
 // every activation row; only the per-row q8 load, sign application and dot run nrc_y times. Per row the integer
 // lanes and the float accumulation order are exactly those of mul_mat_qX_K_q8_K_IQ_1<DequantizerIQ3S>, so every
-// row equals the single-row (decode) result bit-for-bit. Enabled by GGML_IQK_IQ3S_REUSE=1 (default off).
+// row equals the single-row (decode) result bit-for-bit. Default on (GGML_IQK_IQ3S_REUSE=0 disables).
 template <int nrc_y>
 static void mul_mat_iq3s_q8_K_reuse(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
     const int nb = n / QK_K;
@@ -1112,7 +1112,7 @@ static void mul_mat_iq3s_q8_K_reuse(int n, const void * vx, size_t bx, const Dat
 static bool iqk_iq3s_reuse_enabled() {
     static const bool e = []() {
         const char * s = getenv("GGML_IQK_IQ3S_REUSE");
-        const bool on = s && atoi(s) != 0;
+        const bool on = (s == nullptr || *s == '\0') ? true : (atoi(s) != 0);
         fprintf(stderr, "[iqk] INFO: GGML_IQK_IQ3S_REUSE=%d (Q38FN-GEMV2: IQ3_S multi-row kernel reuses each dequantized block)\n", on ? 1 : 0);
         return on;
     }();

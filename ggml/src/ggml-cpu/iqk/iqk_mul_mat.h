@@ -52,6 +52,7 @@ IQK_API int iqk_dequant_type(int type, int Ny);
 
 IQK_API bool iqk_q8_0_zmm_enabled(void);
 IQK_API int  iqk_q8_0_zmm_repack_min_ny(void);
+IQK_API bool iqk_mxfp4_zmm_enabled(void);
 
 struct ggml_tensor;
 

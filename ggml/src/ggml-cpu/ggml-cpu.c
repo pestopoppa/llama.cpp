@@ -3933,6 +3933,18 @@ struct ggml_cplan ggml_graph_plan(
                                 cur = MAX(cur, iqk_act);
                             }
                         }
+                        if (node->src[0]->type == GGML_TYPE_IQ4_NL && node->src[1]->type == GGML_TYPE_F32 &&
+                                node->src[1]->ne[0] % 32 == 0) {
+                            const char * e = getenv("GGML_IQK_IQ4_NL");
+                            if (e && atoi(e) != 0) {
+                                size_t iqk_act = (size_t) (node->src[1]->ne[0]/32) * 36 *
+                                    (size_t) (node->src[1]->ne[1]*node->src[1]->ne[2]*node->src[1]->ne[3]);
+                                if (node->src[1]->ne[1]*node->src[1]->ne[2]*node->src[1]->ne[3] == 1) {
+                                    iqk_act *= n_tasks;
+                                }
+                                cur = MAX(cur, iqk_act);
+                            }
+                        }
 #endif
                     } break;
                 case GGML_OP_MUL_MAT_ID:
