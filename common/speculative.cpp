@@ -1460,10 +1460,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 : llama_vocab_mask(llama_model_get_vocab(model_dft));
         }
 
-        if (is_dspark && mask_token_id == LLAMA_TOKEN_NULL) {
+        if ((is_dspark || is_dflash2) && mask_token_id == LLAMA_TOKEN_NULL) {
             throw std::runtime_error(
-                    "DSpark draft model declares no noise_token_id and its vocabulary has no MASK "
-                    "token -- the draft block cannot be filled");
+                    std::string(is_dspark ? "DSpark" : "DFlash2") +
+                    " draft model declares no noise/MASK token -- the draft block cannot be filled");
         }
 
         // The DSpark block layout is [id_last, NOISE x (B-1)] (model.py:1131-1132), so the
@@ -1837,6 +1837,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 if (dp.temperature > 0.0f) {
                     GGML_ABORT("LLAMA_DFLASH_DEV_SELECT=1 supports greedy drafting only (temperature %.3f)", dp.temperature);
                 }
+                if (params.p_min > 0.0f) {
+                    GGML_ABORT("LLAMA_DFLASH_DEV_SELECT=1 does not support --draft-p-min > 0 (%.3f); unset LLAMA_DFLASH_DEV_SELECT", params.p_min);
+                }
                 GGML_ASSERT(batch.n_tokens <= (int32_t) llama_n_ubatch(ctx_dft) && "DEV_SELECT needs one ubatch");
                 const float * ids = llama_get_embeddings_nextn(ctx_dft);
                 GGML_ASSERT(ids && "DFlash2 dev-select produced no ids");
@@ -1891,12 +1894,25 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         }
                         std::discrete_distribution<int32_t> sample(dist.probs.begin(), dist.probs.end());
                         predecessor = sample(selector_rng[seq_id]);
+                        if (params.p_min > 0.0f && dist.probs[predecessor] < params.p_min) {
+                            break;
+                        }
                         main_idx.push_back(predecessor);
                         result.push_back(dist.ids[predecessor]);
                         dp.dists->push_back(std::move(dist));
                     } else {
-                        predecessor = (int32_t) std::distance(scores,
-                                std::max_element(scores, scores + selector_top_k));
+                        const float * max_it = std::max_element(scores, scores + selector_top_k);
+                        predecessor = (int32_t) std::distance(scores, max_it);
+                        if (params.p_min > 0.0f) {
+                            const float max_score = *max_it;
+                            float sum = 0.0f;
+                            for (int32_t k = 0; k < selector_top_k; ++k) {
+                                sum += std::exp(scores[k] - max_score);
+                            }
+                            if (1.0f / sum < params.p_min) {
+                                break;
+                            }
+                        }
                         result.push_back((llama_token) row[predecessor]);
                     }
                 }
