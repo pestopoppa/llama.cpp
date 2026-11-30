@@ -543,9 +543,16 @@ void ggml_barrier(struct ggml_threadpool * tp);
 // straight from the cache; CONV_FWD marks that CONCAT.
 #define GGML_CPU_TFLAG_CONV_SKIP (1 << 25)
 #define GGML_CPU_TFLAG_CONV_FWD  (1 << 26)
+#define GGML_CPU_TFLAG_HC_SKIP   (1 << 27)
+#define GGML_CPU_TFLAG_HC_ANCHOR (1 << 28)
 // returns true and sets R (the skipped GET_ROWS) when concat reads its src0 rows from the cache
 bool ggml_cpu_conv_fwd_lookup(const struct ggml_compute_params * params, const struct ggml_tensor * concat,
                               const struct ggml_tensor ** R);
+// [C25-CPU-HC-FUSE] hyper-connection seam fusion hooks (implemented in hc-fuse-cpu.cpp)
+void ggml_cpu_hc_fuse_setup(void ** plan_slot, struct ggml_cgraph * g);
+void ggml_cpu_hc_fuse_teardown(void * plan_ptr);
+void ggml_cpu_hc_fuse_free(void * plan_ptr);
+void ggml_cpu_hc_fuse_run(const struct ggml_compute_params * params, struct ggml_tensor * dst, const void * plan_ptr);
 
 #if defined(GGML_USE_IQK_MULMAT)
 // iqk port: dense quantized-GEMM fast path (ik_llama kernels); returns true if it

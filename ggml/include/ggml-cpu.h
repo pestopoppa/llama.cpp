@@ -48,6 +48,9 @@ extern "C" {
     GGML_BACKEND_API long long ggml_cpu_moe_wsum_fold_count(void);
     // AK-CPU-ROUTER-BF16: MUL_MATs served from an exact BF16 shadow so far (GGML_ROUTER_BF16=1)
     GGML_BACKEND_API long long ggml_cpu_router_bf16_count(void);
+    // C25-CPU-HC-FUSE: fused hyper-connection anchors executed so far (GGML_CPU_HC_FUSE=1)
+    GGML_BACKEND_API long long ggml_cpu_hc_fuse_count(void);
+    GGML_BACKEND_API void      ggml_cpu_set_hc_fuse(int on);
 
     GGML_BACKEND_API struct ggml_tensor * ggml_new_i32(struct ggml_context * ctx, int32_t value);
     GGML_BACKEND_API struct ggml_tensor * ggml_new_f32(struct ggml_context * ctx, float value);

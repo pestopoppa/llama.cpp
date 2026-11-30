@@ -638,6 +638,8 @@ struct ggml_threadpool {
     // AK-CPU-CONV-STATE-FWD: forwarded (CONCAT, GET_ROWS) pairs for the graph being computed
     int n_conv_fwd;
     struct { const struct ggml_tensor * concat, * R; } conv_fwd[GGML_CONV_FWD_MAX];
+    // C25-CPU-HC-FUSE: opaque ggml_cuda_hc_plan* reused across graph evaluations
+    void * hc_plan;
 };
 
 // Per-thread state
@@ -2430,6 +2432,11 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
         return;
     }
 
+    if ((tensor->flags & GGML_CPU_TFLAG_HC_ANCHOR) != 0) {
+        ggml_cpu_hc_fuse_run(params, tensor, params->threadpool ? params->threadpool->hc_plan : NULL);
+        return;
+    }
+
     // extra_buffer op?
     if (ggml_cpu_extra_compute_forward(params, tensor)) {
         return;
@@ -3101,7 +3108,7 @@ static bool ggml_cpu_conv_state_fwd = false;       // set once in ggml_cpu_init(
 static atomic_llong ggml_cpu_conv_fwd_total = 0;   // forwarded CONCAT nodes, process lifetime
 
 static inline bool ggml_cpu_node_conv_skipped(const struct ggml_tensor * t) {
-    return (t->flags & GGML_CPU_TFLAG_CONV_SKIP) != 0;
+    return (t->flags & (GGML_CPU_TFLAG_CONV_SKIP | GGML_CPU_TFLAG_HC_SKIP)) != 0;
 }
 
 static int ggml_cpu_graph_find_back(const struct ggml_cgraph * g, int from, const struct ggml_tensor * t, int window) {
@@ -3234,6 +3241,10 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         // no need to multi-thread a no-op
         n_tasks = 1;
         return n_tasks;
+    }
+
+    if ((node->flags & GGML_CPU_TFLAG_HC_ANCHOR) != 0) {
+        return MIN(n_threads, MAX(1, (int) (ggml_nelements(node) / 256)));
     }
 
     switch (node->op) {
@@ -3763,6 +3774,9 @@ void ggml_threadpool_free(struct ggml_threadpool* threadpool) {
     ggml_mutex_destroy(&threadpool->mutex);
     ggml_cond_destroy(&threadpool->cond);
 #endif // GGML_USE_OPENMP
+
+    ggml_cpu_hc_fuse_free(threadpool->hc_plan);
+    threadpool->hc_plan = NULL;
 
     const size_t workers_size = sizeof(struct ggml_compute_state) * n_threads;
     ggml_aligned_free(threadpool->workers, workers_size);
@@ -5268,6 +5282,10 @@ static int ggml_cpu_try_fuse_ops(
 
     struct ggml_tensor * node = cgraph->nodes[node_n];
 
+    if ((node->flags & (GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR)) != 0) {
+        return 0;
+    }
+
     // AK-CPU-MOE-WSUM-FOLD: MUL(experts, weights) + the expert-sum ADD chain -> one pass, one barrier
     if (ggml_cpu_moe_wsum_fold && node->op == GGML_OP_MUL) {
         const int last = ggml_cpu_moe_wsum_match(cgraph, node_n);
@@ -5956,6 +5974,8 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         threadpool->poll             = tpp->poll;
         threadpool->prio             = tpp->prio;
         threadpool->ec               = GGML_STATUS_SUCCESS;
+        threadpool->n_conv_fwd       = 0;
+        threadpool->hc_plan          = NULL;
     }
 
     // Allocate and init workers state
@@ -6044,6 +6064,8 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 
     // AK-CPU-CONV-STATE-FWD: single-threaded plan-time forwarding analysis (no-op with the knob off)
     ggml_cpu_conv_fwd_setup(threadpool, cgraph);
+    // C25-CPU-HC-FUSE: single-threaded hyper-connection seam fusion plan (no-op with the knob off)
+    ggml_cpu_hc_fuse_setup(&threadpool->hc_plan, cgraph);
 
 #ifdef GGML_USE_OPENMP
     if (n_threads > 1) {
@@ -6085,6 +6107,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     // don't leave affinity set on the main thread
     clear_numa_thread_affinity();
 
+    ggml_cpu_hc_fuse_teardown(threadpool->hc_plan);
     ggml_cpu_conv_fwd_teardown(threadpool);
 
     enum ggml_status ret = threadpool->ec;

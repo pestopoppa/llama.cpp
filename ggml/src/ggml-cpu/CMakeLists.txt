@@ -54,6 +54,7 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         ggml-cpu/vec.cpp
         ggml-cpu/ops.h
         ggml-cpu/ops.cpp
+        ggml-cpu/hc-fuse-cpu.cpp
         # iqk port (Stage 1): ik_llama quantized-GEMM kernels (Q4_K + Q8_0), flag-gated
         ggml-cpu/iqk/iqk_mul_mat.cpp
         ggml-cpu/iqk/iqk_gemm_kquants.cpp
