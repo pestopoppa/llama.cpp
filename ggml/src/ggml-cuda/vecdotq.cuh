@@ -304,15 +304,15 @@ static __device__ __forceinline__ float vec_dot_mxfp4_q8_1(
 
     int sumi = 0;
 #if defined(GGML_USE_HIP)
-    // VDR_MXFP4_Q8_1_MMVQ == 2 (used for ncols_dst >= 2 to preserve VGPR occupancy): load 8 weight
-    // bytes in one unaligned 64-bit global_load_dwordx2 instead of 8x global_load_ubyte (block_mxfp4 is 17 B).
-    static_assert(VDR_MXFP4_Q8_1_MMVQ == 2, "VDR_MXFP4_Q8_1_MMVQ must equal 2 for 8B load");
-    using mxfp4_u32x2_t = __attribute__((ext_vector_type(2))) uint32_t;
-    mxfp4_u32x2_t aux_q4;
-    __builtin_memcpy(&aux_q4, bq4->qs + 4 * iqs, sizeof(aux_q4));
+    // VDR_MXFP4_Q8_1_MMVQ == 2 (used for ncols_dst >= 2 to preserve VGPR occupancy): use 2x
+    // independent unaligned 32-bit global_load_dword instead of 1x 64-bit ext_vector_type(2)
+    // (avoids even-VGPR-pair constraint and 8B cross-cacheline splits on 17B block_mxfp4).
+    static_assert(VDR_MXFP4_Q8_1_MMVQ == 2, "VDR_MXFP4_Q8_1_MMVQ must equal 2 for 2x4B load");
 #pragma unroll
     for (int l = 0; l < VDR_MXFP4_Q8_1_MMVQ; ++l) {
-        const int2 v = get_int_from_table_16(static_cast<int>(aux_q4[l]), kvalues_mxfp4);
+        uint32_t aux_q4;
+        __builtin_memcpy(&aux_q4, bq4->qs + 4 * (iqs + l), sizeof(aux_q4));
+        const int2 v = get_int_from_table_16(static_cast<int>(aux_q4), kvalues_mxfp4);
 
         sumi = ggml_cuda_dp4a(v.x, q8[l + 0], sumi);
         sumi = ggml_cuda_dp4a(v.y, q8[l + 4], sumi);
@@ -1418,6 +1418,17 @@ static __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(
     const int * q8 = (const int *) bq8_1->qs + iqs;
 
     int sumi = 0;
+#if defined(GGML_USE_HIP)
+#pragma unroll
+    for (int l = 0; l < VDR_Q4_0_Q8_1_MMVQ; ++l) {
+        uint32_t aux_q4;
+        __builtin_memcpy(&aux_q4, bq4->qs + 4 * (iqs + l), sizeof(aux_q4));
+        const int2 v = get_int_from_table_16(static_cast<int>(aux_q4), kvalues_iq4nl);
+
+        sumi = ggml_cuda_dp4a(v.x, q8[l + 0], sumi);
+        sumi = ggml_cuda_dp4a(v.y, q8[l + 4], sumi);
+    }
+#else
 #pragma unroll
     for (int l = 0; l < VDR_Q4_0_Q8_1_MMVQ; ++l) {
         const int aux_q4 = get_int_b2(bq4->qs, iqs + l);
@@ -1426,10 +1437,40 @@ static __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(
         sumi = ggml_cuda_dp4a(v.x, q8[l + 0], sumi);
         sumi = ggml_cuda_dp4a(v.y, q8[l + 4], sumi);
     }
+#endif
 
     const float d = __half2float(bq4->d) * __low2float(bq8_1->ds);
     return d * sumi;
 }
+
+#if defined(GGML_USE_HIP)
+// Full-block VDR=4 IQ4_NL dot product for CDNA2 warp-per-row low-quant MMVQ (Occ=8 on gfx90a):
+// loads all 16 weight bytes in one unaligned 128-bit global_load_dwordx4 + 1x f16 scale,
+// eliminating duplicate d/ds reads and replacing 8x global_load_ushort per block.
+static __device__ __forceinline__ float vec_dot_iq4_nl_q8_1_vdr4(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx) {
+
+    const block_iq4_nl * bq4 = (const block_iq4_nl *) vbq + kbx;
+    const int * q8 = (const int *) bq8_1->qs;
+
+    static_assert(QI4_NL == 4, "QI4_NL must equal 4 for 16B load");
+    using iq4nl_u32x4_t = __attribute__((ext_vector_type(4))) uint32_t;
+    iq4nl_u32x4_t aux_q4;
+    __builtin_memcpy(&aux_q4, bq4->qs, sizeof(aux_q4));
+
+    int sumi = 0;
+#pragma unroll
+    for (int l = 0; l < QI4_NL; ++l) {
+        const int2 v = get_int_from_table_16(static_cast<int>(aux_q4[l]), kvalues_iq4nl);
+
+        sumi = ggml_cuda_dp4a(v.x, q8[l + 0], sumi);
+        sumi = ggml_cuda_dp4a(v.y, q8[l + 4], sumi);
+    }
+
+    const float d = __half2float(bq4->d) * __low2float(bq8_1->ds);
+    return d * sumi;
+}
+#endif // defined(GGML_USE_HIP)
 
 #define VDR_IQ4_XS_Q8_1_MMVQ 4
 #define VDR_IQ4_XS_Q8_1_MMQ  4
