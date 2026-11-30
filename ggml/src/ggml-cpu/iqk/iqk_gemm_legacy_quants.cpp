@@ -2268,6 +2268,11 @@ static IQK_Q8_ZMM_NOINLINE void mul_mat_mxfp4_q8_2H_zmm_ny1(
             const __m512i ay01_neg = _mm512_sub_epi8(z_zero, ay01);
             const __m512i ay23_neg = _mm512_sub_epi8(z_zero, ay23);
             const int b0 = 4 * i4;
+            if (b0 + 12 < nb) {
+                for (int r = 0; r < 4; ++r) {
+                    _mm_prefetch((const char *) (x[r] + b0 + 12), _MM_HINT_T0);
+                }
+            }
             for (int r = 0; r < 4; ++r) {
                 __m512i   mag01;
                 __mmask64 neg01;
@@ -2313,6 +2318,9 @@ static IQK_Q8_ZMM_NOINLINE void mul_mat_mxfp4_q8_2H_zmm_ny1(
             const __m512i ay01  = _mm512_loadu_si512((const __m512i *) (y4[i4].qs +  0));
             const __m512i ay23  = _mm512_loadu_si512((const __m512i *) (y4[i4].qs + 64));
             const int b0 = 4 * i4;
+            if (b0 + 12 < nb) {
+                _mm_prefetch((const char *) (x + b0 + 12), _MM_HINT_T0);
+            }
 
             __m512i   mag01;
             __mmask64 neg01;
@@ -2383,6 +2391,11 @@ static IQK_Q8_ZMM_NOINLINE void mul_mat_mxfp4_q8_2H_zmm_nyN(
         }
         for (int i4 = 0; i4 < nb4; ++i4) {
             const int b0 = 4 * i4;
+            if (b0 + 12 < nb) {
+                for (int r = 0; r < R_ROWS; ++r) {
+                    _mm_prefetch((const char *) (x[r] + b0 + 12), _MM_HINT_T0);
+                }
+            }
             float da_f[nrc_y][4];
             for (int iy = 0; iy < nrc_y; ++iy) {
                 _mm_storeu_ps(da_f[iy], _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *) q8.y[iy][i4].d)));
@@ -2475,6 +2488,9 @@ static IQK_Q8_ZMM_NOINLINE void mul_mat_mxfp4_q8_2H_zmm_nyN(
         }
         for (int i4 = 0; i4 < nb4; ++i4) {
             const int b0 = 4 * i4;
+            if (b0 + 12 < nb) {
+                _mm_prefetch((const char *) (x + b0 + 12), _MM_HINT_T0);
+            }
             float da_f[nrc_y][4];
             for (int iy = 0; iy < nrc_y; ++iy) {
                 _mm_storeu_ps(da_f[iy], _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *) q8.y[iy][i4].d)));
@@ -2512,6 +2528,513 @@ static IQK_Q8_ZMM_NOINLINE void mul_mat_mxfp4_q8_2H_zmm_nyN(
         }
         for (int iy = 0; iy < nrc_y; ++iy) {
             info.store(ix, iy, _mm512_reduce_add_ps(acc[iy]) + tail_sum[iy]);
+        }
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// DS41F-C26 #35g: Fused lockstep W_gate + W_up + clamp + SwiGLU AVX-512 ZMM MXFP4 kernels (ny=1..8).
+// Streams W_gate and W_up rows in lockstep over i4 so Q8_2_X4_H activation loads, FP16 scale
+// conversions, and sign-mask negations are shared across both matrices, then applies DS41F clamp
+// (gate <= limit BEFORE silu, up in [-limit, limit]) + SwiGLU in AVX-512 registers and stores
+// directly to glu->data with zero intermediate buffers.
+// -------------------------------------------------------------------------------------------------
+static inline __m128 iqk_mxfp4_clamp_swiglu_4(const float g[4], const float u[4], float limit) {
+    __m512 vg = _mm512_maskz_mov_ps((__mmask16) 0x000Fu, _mm512_castps128_ps512(_mm_loadu_ps(g)));
+    __m512 vu = _mm512_maskz_mov_ps((__mmask16) 0x000Fu, _mm512_castps128_ps512(_mm_loadu_ps(u)));
+    if (limit > 1e-6f) {
+        const __m512 vlim  = _mm512_set1_ps(limit);
+        const __m512 vnlim = _mm512_set1_ps(-limit);
+        vg = _mm512_min_ps(vg, vlim);
+        vu = _mm512_max_ps(vnlim, _mm512_min_ps(vu, vlim));
+    }
+    const __m512 vout = _mm512_mul_ps(v_silu(vg), vu);
+    return _mm512_castps512_ps128(vout);
+}
+
+static inline float iqk_mxfp4_clamp_swiglu_1(float g, float u, float limit) {
+    if (limit > 1e-6f) {
+        if (g > limit) g = limit;
+        if (u > limit) u = limit;
+        else if (u < -limit) u = -limit;
+    }
+    return (g / (1.0f + expf(-g))) * u;
+}
+
+static IQK_Q8_ZMM_NOINLINE void mul_mat_mxfp4_q8_2H_zmm_up_gate_ny1(
+        int n, const void * vx_up, const void * vx_gate, size_t bx,
+        const DataInfo& info, int nrc_x, float limit) {
+    static_assert(QK_MXFP4 == QK8_0, "QK_MXFP4 must match QK8_0");
+    if (nrc_x <= 0) return;
+    const int nb  = n / QK_MXFP4;
+    const int nb4 = nb / 4;
+    const block_q8_2_x4 * y4 = (const block_q8_2_x4 *) info.src1_row(0);
+    const block_q8_2    * qy = (const block_q8_2    *) y4;
+    const __m512i z_m0f       = _mm512_set1_epi8(0x0f);
+    const __m512i z_mag_lut   = load_mxfp4_mag_values_512();
+    const __m512i z_sign8     = _mm512_set1_epi8(0x08);
+    const __m512i z_zero      = _mm512_setzero_si512();
+    const __m256i m0f_256     = _mm512_castsi512_si256(z_m0f);
+    const __m256i mag_lut_256 = _mm512_castsi512_si256(z_mag_lut);
+    const __m256i sign8_256   = _mm512_castsi512_si256(z_sign8);
+    const __m256i zero_256    = _mm256_setzero_si256();
+
+    int ix = 0;
+    for (; ix + 3 < nrc_x; ix += 4) {
+        const block_mxfp4 * xg[4];
+        const block_mxfp4 * xu[4];
+        for (int r = 0; r < 4; ++r) {
+            xg[r] = (const block_mxfp4 *) ((const char *) vx_gate + (size_t)(ix + r) * bx);
+            xu[r] = (const block_mxfp4 *) ((const char *) vx_up   + (size_t)(ix + r) * bx);
+        }
+        __m512 acc_g[4] = {
+            _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps()
+        };
+        __m512 acc_u[4] = {
+            _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps()
+        };
+        for (int i4 = 0; i4 < nb4; ++i4) {
+            const __m128  da128    = _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *) y4[i4].d));
+            const __m512  vda01    = iqk_mxfp4_vda01(da128);
+            const __m512  vda23    = iqk_mxfp4_vda23(da128);
+            const __m512i ay01     = _mm512_loadu_si512((const __m512i *) (y4[i4].qs +  0));
+            const __m512i ay23     = _mm512_loadu_si512((const __m512i *) (y4[i4].qs + 64));
+            const __m512i ay01_neg = _mm512_sub_epi8(z_zero, ay01);
+            const __m512i ay23_neg = _mm512_sub_epi8(z_zero, ay23);
+            const int b0 = 4 * i4;
+            if (b0 + 12 < nb) {
+                for (int r = 0; r < 4; ++r) {
+                    _mm_prefetch((const char *) (xg[r] + b0 + 12), _MM_HINT_T0);
+                    _mm_prefetch((const char *) (xu[r] + b0 + 12), _MM_HINT_T0);
+                }
+            }
+            for (int r = 0; r < 4; ++r) {
+                __m512i   mag01, mag23;
+                __mmask64 neg01, neg23;
+
+                iqk_mxfp4_unpack2_sign(xg[r] + b0 + 0, z_m0f, z_mag_lut, z_sign8, mag01, neg01);
+                const __m512i ag01_s = _mm512_mask_blend_epi8(neg01, ay01, ay01_neg);
+                const __m512i dg01   = _mm512_dpbusd_epi32(z_zero, mag01, ag01_s);
+                const __m512  vwg01  = iqk_mxfp4_wscale2(xg[r][b0 + 0].e, xg[r][b0 + 1].e);
+                acc_g[r] = _mm512_fmadd_ps(_mm512_mul_ps(vwg01, vda01), _mm512_cvtepi32_ps(dg01), acc_g[r]);
+
+                iqk_mxfp4_unpack2_sign(xg[r] + b0 + 2, z_m0f, z_mag_lut, z_sign8, mag23, neg23);
+                const __m512i ag23_s = _mm512_mask_blend_epi8(neg23, ay23, ay23_neg);
+                const __m512i dg23   = _mm512_dpbusd_epi32(z_zero, mag23, ag23_s);
+                const __m512  vwg23  = iqk_mxfp4_wscale2(xg[r][b0 + 2].e, xg[r][b0 + 3].e);
+                acc_g[r] = _mm512_fmadd_ps(_mm512_mul_ps(vwg23, vda23), _mm512_cvtepi32_ps(dg23), acc_g[r]);
+
+                iqk_mxfp4_unpack2_sign(xu[r] + b0 + 0, z_m0f, z_mag_lut, z_sign8, mag01, neg01);
+                const __m512i au01_s = _mm512_mask_blend_epi8(neg01, ay01, ay01_neg);
+                const __m512i du01   = _mm512_dpbusd_epi32(z_zero, mag01, au01_s);
+                const __m512  vwu01  = iqk_mxfp4_wscale2(xu[r][b0 + 0].e, xu[r][b0 + 1].e);
+                acc_u[r] = _mm512_fmadd_ps(_mm512_mul_ps(vwu01, vda01), _mm512_cvtepi32_ps(du01), acc_u[r]);
+
+                iqk_mxfp4_unpack2_sign(xu[r] + b0 + 2, z_m0f, z_mag_lut, z_sign8, mag23, neg23);
+                const __m512i au23_s = _mm512_mask_blend_epi8(neg23, ay23, ay23_neg);
+                const __m512i du23   = _mm512_dpbusd_epi32(z_zero, mag23, au23_s);
+                const __m512  vwu23  = iqk_mxfp4_wscale2(xu[r][b0 + 2].e, xu[r][b0 + 3].e);
+                acc_u[r] = _mm512_fmadd_ps(_mm512_mul_ps(vwu23, vda23), _mm512_cvtepi32_ps(du23), acc_u[r]);
+            }
+        }
+        float g4[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        float u4[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        for (int ib = 4 * nb4; ib < nb; ++ib) {
+            const float   da = GGML_FP16_TO_FP32(qy[ib].d);
+            const __m256i ay = _mm256_loadu_si256((const __m256i *) qy[ib].qs);
+            for (int r = 0; r < 4; ++r) {
+                __m256i   mag;
+                __mmask32 neg;
+                iqk_mxfp4_unpack1_sign(xg[r] + ib, m0f_256, mag_lut_256, sign8_256, mag, neg);
+                const __m256i ag_s = _mm256_mask_sub_epi8(ay, neg, zero_256, ay);
+                const __m256i dg   = _mm256_dpbusd_epi32(zero_256, mag, ag_s);
+                g4[r] += k_e8m0_half_lut[xg[r][ib].e] * da * (float) hsum_i32_8(dg);
+
+                iqk_mxfp4_unpack1_sign(xu[r] + ib, m0f_256, mag_lut_256, sign8_256, mag, neg);
+                const __m256i au_s = _mm256_mask_sub_epi8(ay, neg, zero_256, ay);
+                const __m256i du   = _mm256_dpbusd_epi32(zero_256, mag, au_s);
+                u4[r] += k_e8m0_half_lut[xu[r][ib].e] * da * (float) hsum_i32_8(du);
+            }
+        }
+        for (int r = 0; r < 4; ++r) {
+            g4[r] += _mm512_reduce_add_ps(acc_g[r]);
+            u4[r] += _mm512_reduce_add_ps(acc_u[r]);
+        }
+        info.store(ix, 0, iqk_mxfp4_clamp_swiglu_4(g4, u4, limit));
+    }
+    for (; ix < nrc_x; ++ix) {
+        const block_mxfp4 * xg = (const block_mxfp4 *) ((const char *) vx_gate + (size_t) ix * bx);
+        const block_mxfp4 * xu = (const block_mxfp4 *) ((const char *) vx_up   + (size_t) ix * bx);
+        __m512 acc_g = _mm512_setzero_ps();
+        __m512 acc_u = _mm512_setzero_ps();
+        for (int i4 = 0; i4 < nb4; ++i4) {
+            const __m128  da128 = _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *) y4[i4].d));
+            const __m512  vda01 = iqk_mxfp4_vda01(da128);
+            const __m512  vda23 = iqk_mxfp4_vda23(da128);
+            const __m512i ay01  = _mm512_loadu_si512((const __m512i *) (y4[i4].qs +  0));
+            const __m512i ay23  = _mm512_loadu_si512((const __m512i *) (y4[i4].qs + 64));
+            const int b0 = 4 * i4;
+            if (b0 + 12 < nb) {
+                _mm_prefetch((const char *) (xg + b0 + 12), _MM_HINT_T0);
+                _mm_prefetch((const char *) (xu + b0 + 12), _MM_HINT_T0);
+            }
+
+            __m512i   mag01, mag23;
+            __mmask64 neg01, neg23;
+
+            iqk_mxfp4_unpack2_sign(xg + b0 + 0, z_m0f, z_mag_lut, z_sign8, mag01, neg01);
+            const __m512i ag01_s = _mm512_mask_sub_epi8(ay01, neg01, z_zero, ay01);
+            const __m512i dg01   = _mm512_dpbusd_epi32(z_zero, mag01, ag01_s);
+            const __m512  vwg01  = iqk_mxfp4_wscale2(xg[b0 + 0].e, xg[b0 + 1].e);
+            acc_g = _mm512_fmadd_ps(_mm512_mul_ps(vwg01, vda01), _mm512_cvtepi32_ps(dg01), acc_g);
+
+            iqk_mxfp4_unpack2_sign(xg + b0 + 2, z_m0f, z_mag_lut, z_sign8, mag23, neg23);
+            const __m512i ag23_s = _mm512_mask_sub_epi8(ay23, neg23, z_zero, ay23);
+            const __m512i dg23   = _mm512_dpbusd_epi32(z_zero, mag23, ag23_s);
+            const __m512  vwg23  = iqk_mxfp4_wscale2(xg[b0 + 2].e, xg[b0 + 3].e);
+            acc_g = _mm512_fmadd_ps(_mm512_mul_ps(vwg23, vda23), _mm512_cvtepi32_ps(dg23), acc_g);
+
+            iqk_mxfp4_unpack2_sign(xu + b0 + 0, z_m0f, z_mag_lut, z_sign8, mag01, neg01);
+            const __m512i au01_s = _mm512_mask_sub_epi8(ay01, neg01, z_zero, ay01);
+            const __m512i du01   = _mm512_dpbusd_epi32(z_zero, mag01, au01_s);
+            const __m512  vwu01  = iqk_mxfp4_wscale2(xu[b0 + 0].e, xu[b0 + 1].e);
+            acc_u = _mm512_fmadd_ps(_mm512_mul_ps(vwu01, vda01), _mm512_cvtepi32_ps(du01), acc_u);
+
+            iqk_mxfp4_unpack2_sign(xu + b0 + 2, z_m0f, z_mag_lut, z_sign8, mag23, neg23);
+            const __m512i au23_s = _mm512_mask_sub_epi8(ay23, neg23, z_zero, ay23);
+            const __m512i du23   = _mm512_dpbusd_epi32(z_zero, mag23, au23_s);
+            const __m512  vwu23  = iqk_mxfp4_wscale2(xu[b0 + 2].e, xu[b0 + 3].e);
+            acc_u = _mm512_fmadd_ps(_mm512_mul_ps(vwu23, vda23), _mm512_cvtepi32_ps(du23), acc_u);
+        }
+        float tail_g = 0.0f, tail_u = 0.0f;
+        for (int ib = 4 * nb4; ib < nb; ++ib) {
+            const float   da = GGML_FP16_TO_FP32(qy[ib].d);
+            const __m256i ay = _mm256_loadu_si256((const __m256i *) qy[ib].qs);
+            __m256i   mag;
+            __mmask32 neg;
+            iqk_mxfp4_unpack1_sign(xg + ib, m0f_256, mag_lut_256, sign8_256, mag, neg);
+            const __m256i ag_s = _mm256_mask_sub_epi8(ay, neg, zero_256, ay);
+            const __m256i dg   = _mm256_dpbusd_epi32(zero_256, mag, ag_s);
+            tail_g += k_e8m0_half_lut[xg[ib].e] * da * (float) hsum_i32_8(dg);
+
+            iqk_mxfp4_unpack1_sign(xu + ib, m0f_256, mag_lut_256, sign8_256, mag, neg);
+            const __m256i au_s = _mm256_mask_sub_epi8(ay, neg, zero_256, ay);
+            const __m256i du   = _mm256_dpbusd_epi32(zero_256, mag, au_s);
+            tail_u += k_e8m0_half_lut[xu[ib].e] * da * (float) hsum_i32_8(du);
+        }
+        info.store(ix, 0, iqk_mxfp4_clamp_swiglu_1(
+                _mm512_reduce_add_ps(acc_g) + tail_g,
+                _mm512_reduce_add_ps(acc_u) + tail_u, limit));
+    }
+}
+
+template <int nrc_y>
+static IQK_Q8_ZMM_NOINLINE void mul_mat_mxfp4_q8_2H_zmm_up_gate_nyN(
+        int n, const void * vx_up, const void * vx_gate, size_t bx,
+        const DataInfo& info, int nrc_x, float limit) {
+    static_assert(nrc_y >= 2 && nrc_y <= 8, "mul_mat_mxfp4_q8_2H_zmm_up_gate_nyN expects nrc_y in 2..8");
+    if (nrc_x <= 0) return;
+    // Register budget (<= 29 ZMMs across all nrc_y=2..8 -> 0 acc spills, R_ROWS divides slab_gran=4):
+    //   nrc_y=2:   R_ROWS=4 -> 16 acc + 4 const + 2 vda + 2 ay + 4 temp = 28 ZMMs
+    //   nrc_y=3:   R_ROWS=2 -> 12 acc + 4 const + 3 vda + 6 ay/neg + 4 temp = 29 ZMMs
+    //   nrc_y=4:   R_ROWS=2 -> 16 acc + 4 const + 4 vda + 4 temp = 28 ZMMs (stream ay L1)
+    //   nrc_y=5:   R_ROWS=2 -> 20 acc + 4 const + 4 temp = 28 ZMMs (stream vda + ay L1)
+    //   nrc_y=6,7: R_ROWS=1 -> 12-14 acc + 4 const + 6-7 vda + 4 temp <= 29 ZMMs (stream ay L1)
+    //   nrc_y=8:   R_ROWS=1 -> 16 acc + 4 const + 4 temp = 24 ZMMs (stream vda + ay L1)
+    constexpr int R_ROWS = (nrc_y == 2) ? 4 : ((nrc_y <= 5) ? 2 : 1);
+    static_assert(R_ROWS * nrc_y <= 16, "R_ROWS * nrc_y must fit in one ZMM for vectorized SwiGLU");
+
+    Q8<nrc_y, block_q8_2_x4> q8(info);
+    const int nb  = n / QK_MXFP4;
+    const int nb4 = nb / 4;
+    const __m512i z_m0f       = _mm512_set1_epi8(0x0f);
+    const __m512i z_mag_lut   = load_mxfp4_mag_values_512();
+    const __m512i z_sign8     = _mm512_set1_epi8(0x08);
+    const __m512i z_zero      = _mm512_setzero_si512();
+    const __m256i m0f_256     = _mm512_castsi512_si256(z_m0f);
+    const __m256i mag_lut_256 = _mm512_castsi512_si256(z_mag_lut);
+    const __m256i sign8_256   = _mm512_castsi512_si256(z_sign8);
+    const __m256i zero_256    = _mm256_setzero_si256();
+
+    int ix = 0;
+    for (; ix + (R_ROWS - 1) < nrc_x; ix += R_ROWS) {
+        const block_mxfp4 * xg[R_ROWS];
+        const block_mxfp4 * xu[R_ROWS];
+        for (int r = 0; r < R_ROWS; ++r) {
+            xg[r] = (const block_mxfp4 *) ((const char *) vx_gate + (size_t)(ix + r) * bx);
+            xu[r] = (const block_mxfp4 *) ((const char *) vx_up   + (size_t)(ix + r) * bx);
+        }
+        __m512 acc_g[R_ROWS][nrc_y];
+        __m512 acc_u[R_ROWS][nrc_y];
+        for (int r = 0; r < R_ROWS; ++r) {
+            for (int iy = 0; iy < nrc_y; ++iy) {
+                acc_g[r][iy] = _mm512_setzero_ps();
+                acc_u[r][iy] = _mm512_setzero_ps();
+            }
+        }
+        for (int i4 = 0; i4 < nb4; ++i4) {
+            const int b0 = 4 * i4;
+            if (b0 + 12 < nb) {
+                for (int r = 0; r < R_ROWS; ++r) {
+                    _mm_prefetch((const char *) (xg[r] + b0 + 12), _MM_HINT_T0);
+                    _mm_prefetch((const char *) (xu[r] + b0 + 12), _MM_HINT_T0);
+                }
+            }
+            float da_f[nrc_y][4];
+            for (int iy = 0; iy < nrc_y; ++iy) {
+                _mm_storeu_ps(da_f[iy], _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *) q8.y[iy][i4].d)));
+            }
+            for (int h = 0; h < 2; ++h) {
+                const int blk_off = 2 * h;
+                const int qs_off  = 64 * h;
+                if constexpr (nrc_y == 2) {
+                    __m512  vda[nrc_y];
+                    __m512i ay[nrc_y];
+                    for (int iy = 0; iy < nrc_y; ++iy) {
+                        vda[iy] = iqk_mxfp4_vda_pair(da_f[iy] + blk_off);
+                        ay[iy]  = _mm512_loadu_si512((const __m512i *) (q8.y[iy][i4].qs + qs_off));
+                    }
+                    for (int r = 0; r < R_ROWS; ++r) {
+                        __m512i   mag;
+                        __mmask64 neg;
+                        iqk_mxfp4_unpack2_sign(xg[r] + b0 + blk_off, z_m0f, z_mag_lut, z_sign8, mag, neg);
+                        const __m512 vwg = iqk_mxfp4_wscale2(xg[r][b0 + blk_off + 0].e, xg[r][b0 + blk_off + 1].e);
+                        for (int iy = 0; iy < nrc_y; ++iy) {
+                            const __m512i ay_s = _mm512_mask_sub_epi8(ay[iy], neg, z_zero, ay[iy]);
+                            const __m512i d    = _mm512_dpbusd_epi32(z_zero, mag, ay_s);
+                            acc_g[r][iy] = _mm512_fmadd_ps(_mm512_mul_ps(vwg, vda[iy]), _mm512_cvtepi32_ps(d), acc_g[r][iy]);
+                        }
+                        iqk_mxfp4_unpack2_sign(xu[r] + b0 + blk_off, z_m0f, z_mag_lut, z_sign8, mag, neg);
+                        const __m512 vwu = iqk_mxfp4_wscale2(xu[r][b0 + blk_off + 0].e, xu[r][b0 + blk_off + 1].e);
+                        for (int iy = 0; iy < nrc_y; ++iy) {
+                            const __m512i ay_s = _mm512_mask_sub_epi8(ay[iy], neg, z_zero, ay[iy]);
+                            const __m512i d    = _mm512_dpbusd_epi32(z_zero, mag, ay_s);
+                            acc_u[r][iy] = _mm512_fmadd_ps(_mm512_mul_ps(vwu, vda[iy]), _mm512_cvtepi32_ps(d), acc_u[r][iy]);
+                        }
+                    }
+                } else if constexpr (nrc_y == 3) {
+                    __m512  vda[nrc_y];
+                    __m512i ay[nrc_y];
+                    __m512i ay_neg[nrc_y];
+                    for (int iy = 0; iy < nrc_y; ++iy) {
+                        vda[iy]    = iqk_mxfp4_vda_pair(da_f[iy] + blk_off);
+                        ay[iy]     = _mm512_loadu_si512((const __m512i *) (q8.y[iy][i4].qs + qs_off));
+                        ay_neg[iy] = _mm512_sub_epi8(z_zero, ay[iy]);
+                    }
+                    for (int r = 0; r < R_ROWS; ++r) {
+                        __m512i   mag;
+                        __mmask64 neg;
+                        iqk_mxfp4_unpack2_sign(xg[r] + b0 + blk_off, z_m0f, z_mag_lut, z_sign8, mag, neg);
+                        const __m512 vwg = iqk_mxfp4_wscale2(xg[r][b0 + blk_off + 0].e, xg[r][b0 + blk_off + 1].e);
+                        for (int iy = 0; iy < nrc_y; ++iy) {
+                            const __m512i ay_s = _mm512_mask_blend_epi8(neg, ay[iy], ay_neg[iy]);
+                            const __m512i d    = _mm512_dpbusd_epi32(z_zero, mag, ay_s);
+                            acc_g[r][iy] = _mm512_fmadd_ps(_mm512_mul_ps(vwg, vda[iy]), _mm512_cvtepi32_ps(d), acc_g[r][iy]);
+                        }
+                        iqk_mxfp4_unpack2_sign(xu[r] + b0 + blk_off, z_m0f, z_mag_lut, z_sign8, mag, neg);
+                        const __m512 vwu = iqk_mxfp4_wscale2(xu[r][b0 + blk_off + 0].e, xu[r][b0 + blk_off + 1].e);
+                        for (int iy = 0; iy < nrc_y; ++iy) {
+                            const __m512i ay_s = _mm512_mask_blend_epi8(neg, ay[iy], ay_neg[iy]);
+                            const __m512i d    = _mm512_dpbusd_epi32(z_zero, mag, ay_s);
+                            acc_u[r][iy] = _mm512_fmadd_ps(_mm512_mul_ps(vwu, vda[iy]), _mm512_cvtepi32_ps(d), acc_u[r][iy]);
+                        }
+                    }
+                } else if constexpr (nrc_y == 4 || nrc_y == 6 || nrc_y == 7) {
+                    __m512 vda[nrc_y];
+                    for (int iy = 0; iy < nrc_y; ++iy) {
+                        vda[iy] = iqk_mxfp4_vda_pair(da_f[iy] + blk_off);
+                    }
+                    for (int r = 0; r < R_ROWS; ++r) {
+                        __m512i   mag;
+                        __mmask64 neg;
+                        iqk_mxfp4_unpack2_sign(xg[r] + b0 + blk_off, z_m0f, z_mag_lut, z_sign8, mag, neg);
+                        const __m512 vwg = iqk_mxfp4_wscale2(xg[r][b0 + blk_off + 0].e, xg[r][b0 + blk_off + 1].e);
+                        for (int iy = 0; iy < nrc_y; ++iy) {
+                            const __m512i ay   = _mm512_loadu_si512((const __m512i *) (q8.y[iy][i4].qs + qs_off));
+                            const __m512i ay_s = _mm512_mask_sub_epi8(ay, neg, z_zero, ay);
+                            const __m512i d    = _mm512_dpbusd_epi32(z_zero, mag, ay_s);
+                            acc_g[r][iy] = _mm512_fmadd_ps(_mm512_mul_ps(vwg, vda[iy]), _mm512_cvtepi32_ps(d), acc_g[r][iy]);
+                        }
+                        iqk_mxfp4_unpack2_sign(xu[r] + b0 + blk_off, z_m0f, z_mag_lut, z_sign8, mag, neg);
+                        const __m512 vwu = iqk_mxfp4_wscale2(xu[r][b0 + blk_off + 0].e, xu[r][b0 + blk_off + 1].e);
+                        for (int iy = 0; iy < nrc_y; ++iy) {
+                            const __m512i ay   = _mm512_loadu_si512((const __m512i *) (q8.y[iy][i4].qs + qs_off));
+                            const __m512i ay_s = _mm512_mask_sub_epi8(ay, neg, z_zero, ay);
+                            const __m512i d    = _mm512_dpbusd_epi32(z_zero, mag, ay_s);
+                            acc_u[r][iy] = _mm512_fmadd_ps(_mm512_mul_ps(vwu, vda[iy]), _mm512_cvtepi32_ps(d), acc_u[r][iy]);
+                        }
+                    }
+                } else {
+                    // nrc_y == 5 (R_ROWS=2) or nrc_y == 8 (R_ROWS=1): stream vda + ay from L1 -> <= 28 ZMMs
+                    for (int r = 0; r < R_ROWS; ++r) {
+                        __m512i   mag;
+                        __mmask64 neg;
+                        iqk_mxfp4_unpack2_sign(xg[r] + b0 + blk_off, z_m0f, z_mag_lut, z_sign8, mag, neg);
+                        const __m512 vwg = iqk_mxfp4_wscale2(xg[r][b0 + blk_off + 0].e, xg[r][b0 + blk_off + 1].e);
+                        for (int iy = 0; iy < nrc_y; ++iy) {
+                            const __m512  vda  = iqk_mxfp4_vda_pair(da_f[iy] + blk_off);
+                            const __m512i ay   = _mm512_loadu_si512((const __m512i *) (q8.y[iy][i4].qs + qs_off));
+                            const __m512i ay_s = _mm512_mask_sub_epi8(ay, neg, z_zero, ay);
+                            const __m512i d    = _mm512_dpbusd_epi32(z_zero, mag, ay_s);
+                            acc_g[r][iy] = _mm512_fmadd_ps(_mm512_mul_ps(vwg, vda), _mm512_cvtepi32_ps(d), acc_g[r][iy]);
+                        }
+                        iqk_mxfp4_unpack2_sign(xu[r] + b0 + blk_off, z_m0f, z_mag_lut, z_sign8, mag, neg);
+                        const __m512 vwu = iqk_mxfp4_wscale2(xu[r][b0 + blk_off + 0].e, xu[r][b0 + blk_off + 1].e);
+                        for (int iy = 0; iy < nrc_y; ++iy) {
+                            const __m512  vda  = iqk_mxfp4_vda_pair(da_f[iy] + blk_off);
+                            const __m512i ay   = _mm512_loadu_si512((const __m512i *) (q8.y[iy][i4].qs + qs_off));
+                            const __m512i ay_s = _mm512_mask_sub_epi8(ay, neg, z_zero, ay);
+                            const __m512i d    = _mm512_dpbusd_epi32(z_zero, mag, ay_s);
+                            acc_u[r][iy] = _mm512_fmadd_ps(_mm512_mul_ps(vwu, vda), _mm512_cvtepi32_ps(d), acc_u[r][iy]);
+                        }
+                    }
+                }
+            }
+        }
+        float tail_g[R_ROWS][nrc_y] = {};
+        float tail_u[R_ROWS][nrc_y] = {};
+        for (int ib = 4 * nb4; ib < nb; ++ib) {
+            for (int r = 0; r < R_ROWS; ++r) {
+                __m256i   mag;
+                __mmask32 neg;
+                iqk_mxfp4_unpack1_sign(xg[r] + ib, m0f_256, mag_lut_256, sign8_256, mag, neg);
+                const float wg = k_e8m0_half_lut[xg[r][ib].e];
+                for (int iy = 0; iy < nrc_y; ++iy) {
+                    const block_q8_2 * qy   = (const block_q8_2 *) q8.y[iy];
+                    const float        da   = GGML_FP16_TO_FP32(qy[ib].d);
+                    const __m256i      ay   = _mm256_loadu_si256((const __m256i *) qy[ib].qs);
+                    const __m256i      ay_s = _mm256_mask_sub_epi8(ay, neg, zero_256, ay);
+                    const __m256i      di   = _mm256_dpbusd_epi32(zero_256, mag, ay_s);
+                    tail_g[r][iy] += wg * da * (float) hsum_i32_8(di);
+                }
+                iqk_mxfp4_unpack1_sign(xu[r] + ib, m0f_256, mag_lut_256, sign8_256, mag, neg);
+                const float wu = k_e8m0_half_lut[xu[r][ib].e];
+                for (int iy = 0; iy < nrc_y; ++iy) {
+                    const block_q8_2 * qy   = (const block_q8_2 *) q8.y[iy];
+                    const float        da   = GGML_FP16_TO_FP32(qy[ib].d);
+                    const __m256i      ay   = _mm256_loadu_si256((const __m256i *) qy[ib].qs);
+                    const __m256i      ay_s = _mm256_mask_sub_epi8(ay, neg, zero_256, ay);
+                    const __m256i      di   = _mm256_dpbusd_epi32(zero_256, mag, ay_s);
+                    tail_u[r][iy] += wu * da * (float) hsum_i32_8(di);
+                }
+            }
+        }
+        alignas(64) float g_buf[16] = {};
+        alignas(64) float u_buf[16] = {};
+        for (int iy = 0; iy < nrc_y; ++iy) {
+            for (int r = 0; r < R_ROWS; ++r) {
+                g_buf[iy * R_ROWS + r] = _mm512_reduce_add_ps(acc_g[r][iy]) + tail_g[r][iy];
+                u_buf[iy * R_ROWS + r] = _mm512_reduce_add_ps(acc_u[r][iy]) + tail_u[r][iy];
+            }
+        }
+        __m512 vg = _mm512_load_ps(g_buf);
+        __m512 vu = _mm512_load_ps(u_buf);
+        if (limit > 1e-6f) {
+            const __m512 vlim  = _mm512_set1_ps(limit);
+            const __m512 vnlim = _mm512_set1_ps(-limit);
+            vg = _mm512_min_ps(vg, vlim);
+            vu = _mm512_max_ps(vnlim, _mm512_min_ps(vu, vlim));
+        }
+        alignas(64) float out_buf[16];
+        _mm512_store_ps(out_buf, _mm512_mul_ps(v_silu(vg), vu));
+        for (int iy = 0; iy < nrc_y; ++iy) {
+            if constexpr (R_ROWS == 4) {
+                info.store(ix, iy, _mm_loadu_ps(out_buf + iy * 4));
+            } else {
+                for (int r = 0; r < R_ROWS; ++r) {
+                    info.store(ix + r, iy, out_buf[iy * R_ROWS + r]);
+                }
+            }
+        }
+    }
+    for (; ix < nrc_x; ++ix) {
+        const block_mxfp4 * xg = (const block_mxfp4 *) ((const char *) vx_gate + (size_t) ix * bx);
+        const block_mxfp4 * xu = (const block_mxfp4 *) ((const char *) vx_up   + (size_t) ix * bx);
+        __m512 acc_g[nrc_y];
+        __m512 acc_u[nrc_y];
+        for (int iy = 0; iy < nrc_y; ++iy) {
+            acc_g[iy] = _mm512_setzero_ps();
+            acc_u[iy] = _mm512_setzero_ps();
+        }
+        for (int i4 = 0; i4 < nb4; ++i4) {
+            const int b0 = 4 * i4;
+            if (b0 + 12 < nb) {
+                _mm_prefetch((const char *) (xg + b0 + 12), _MM_HINT_T0);
+                _mm_prefetch((const char *) (xu + b0 + 12), _MM_HINT_T0);
+            }
+            float da_f[nrc_y][4];
+            for (int iy = 0; iy < nrc_y; ++iy) {
+                _mm_storeu_ps(da_f[iy], _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *) q8.y[iy][i4].d)));
+            }
+            for (int h = 0; h < 2; ++h) {
+                const int blk_off = 2 * h;
+                const int qs_off  = 64 * h;
+                __m512i   mag;
+                __mmask64 neg;
+                iqk_mxfp4_unpack2_sign(xg + b0 + blk_off, z_m0f, z_mag_lut, z_sign8, mag, neg);
+                const __m512 vwg = iqk_mxfp4_wscale2(xg[b0 + blk_off + 0].e, xg[b0 + blk_off + 1].e);
+                for (int iy = 0; iy < nrc_y; ++iy) {
+                    const __m512  vda  = iqk_mxfp4_vda_pair(da_f[iy] + blk_off);
+                    const __m512i ay   = _mm512_loadu_si512((const __m512i *) (q8.y[iy][i4].qs + qs_off));
+                    const __m512i ay_s = _mm512_mask_sub_epi8(ay, neg, z_zero, ay);
+                    const __m512i d    = _mm512_dpbusd_epi32(z_zero, mag, ay_s);
+                    acc_g[iy] = _mm512_fmadd_ps(_mm512_mul_ps(vwg, vda), _mm512_cvtepi32_ps(d), acc_g[iy]);
+                }
+                iqk_mxfp4_unpack2_sign(xu + b0 + blk_off, z_m0f, z_mag_lut, z_sign8, mag, neg);
+                const __m512 vwu = iqk_mxfp4_wscale2(xu[b0 + blk_off + 0].e, xu[b0 + blk_off + 1].e);
+                for (int iy = 0; iy < nrc_y; ++iy) {
+                    const __m512  vda  = iqk_mxfp4_vda_pair(da_f[iy] + blk_off);
+                    const __m512i ay   = _mm512_loadu_si512((const __m512i *) (q8.y[iy][i4].qs + qs_off));
+                    const __m512i ay_s = _mm512_mask_sub_epi8(ay, neg, z_zero, ay);
+                    const __m512i d    = _mm512_dpbusd_epi32(z_zero, mag, ay_s);
+                    acc_u[iy] = _mm512_fmadd_ps(_mm512_mul_ps(vwu, vda), _mm512_cvtepi32_ps(d), acc_u[iy]);
+                }
+            }
+        }
+        float tail_g[nrc_y] = {};
+        float tail_u[nrc_y] = {};
+        for (int ib = 4 * nb4; ib < nb; ++ib) {
+            __m256i   mag;
+            __mmask32 neg;
+            iqk_mxfp4_unpack1_sign(xg + ib, m0f_256, mag_lut_256, sign8_256, mag, neg);
+            const float wg = k_e8m0_half_lut[xg[ib].e];
+            for (int iy = 0; iy < nrc_y; ++iy) {
+                const block_q8_2 * qy   = (const block_q8_2 *) q8.y[iy];
+                const float        da   = GGML_FP16_TO_FP32(qy[ib].d);
+                const __m256i      ay   = _mm256_loadu_si256((const __m256i *) qy[ib].qs);
+                const __m256i      ay_s = _mm256_mask_sub_epi8(ay, neg, zero_256, ay);
+                const __m256i      di   = _mm256_dpbusd_epi32(zero_256, mag, ay_s);
+                tail_g[iy] += wg * da * (float) hsum_i32_8(di);
+            }
+            iqk_mxfp4_unpack1_sign(xu + ib, m0f_256, mag_lut_256, sign8_256, mag, neg);
+            const float wu = k_e8m0_half_lut[xu[ib].e];
+            for (int iy = 0; iy < nrc_y; ++iy) {
+                const block_q8_2 * qy   = (const block_q8_2 *) q8.y[iy];
+                const float        da   = GGML_FP16_TO_FP32(qy[ib].d);
+                const __m256i      ay   = _mm256_loadu_si256((const __m256i *) qy[ib].qs);
+                const __m256i      ay_s = _mm256_mask_sub_epi8(ay, neg, zero_256, ay);
+                const __m256i      di   = _mm256_dpbusd_epi32(zero_256, mag, ay_s);
+                tail_u[iy] += wu * da * (float) hsum_i32_8(di);
+            }
+        }
+        alignas(64) float g_buf[16] = {};
+        alignas(64) float u_buf[16] = {};
+        for (int iy = 0; iy < nrc_y; ++iy) {
+            g_buf[iy] = _mm512_reduce_add_ps(acc_g[iy]) + tail_g[iy];
+            u_buf[iy] = _mm512_reduce_add_ps(acc_u[iy]) + tail_u[iy];
+        }
+        __m512 vg = _mm512_load_ps(g_buf);
+        __m512 vu = _mm512_load_ps(u_buf);
+        if (limit > 1e-6f) {
+            const __m512 vlim  = _mm512_set1_ps(limit);
+            const __m512 vnlim = _mm512_set1_ps(-limit);
+            vg = _mm512_min_ps(vg, vlim);
+            vu = _mm512_max_ps(vnlim, _mm512_min_ps(vu, vlim));
+        }
+        alignas(64) float out_buf[16];
+        _mm512_store_ps(out_buf, _mm512_mul_ps(v_silu(vg), vu));
+        for (int iy = 0; iy < nrc_y; ++iy) {
+            info.store(ix, iy, out_buf[iy]);
         }
     }
 }
@@ -3088,6 +3611,48 @@ bool iqk_set_kernels_legacy_quants(int ne00, int typeA, int typeB, std::array<mu
     }
 
     return ggml_type(typeB) == expected_typeB;
+}
+
+extern "C" IQK_API bool iqk_mxfp4_zmm_up_gate_rows(
+        long Nx, long Ny, long ne00, int ne11,
+        const void * Aup, const void * Agate, long strideA,
+        const void * B, long strideB,
+        float * C, long nb1, long nb2,
+        const void * vrow_mapping, float limit,
+        long first_x, long nrc_x) {
+#ifdef HAVE_FANCY_SIMD
+    if (!iqk_mxfp4_zmm_enabled() || Ny < 1 || Ny > 8 || ne00 <= 0 || ne00 % QK_MXFP4 != 0) {
+        return false;
+    }
+    if (first_x < 0 || nrc_x < 0 || first_x + nrc_x > Nx) {
+        return false;
+    }
+    if (nrc_x == 0) {
+        return true;
+    }
+    DataInfo info{C + first_x, (const char *) B, (size_t) nb1 / sizeof(float), (size_t) strideB,
+            0, ne11, (const mmid_row_mapping *) vrow_mapping, (size_t) nb2 / sizeof(float)};
+    const char * pu = (const char *) Aup   + (size_t) first_x * (size_t) strideA;
+    const char * pg = (const char *) Agate + (size_t) first_x * (size_t) strideA;
+    switch (Ny) {
+        case 1: mul_mat_mxfp4_q8_2H_zmm_up_gate_ny1   ((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+        case 2: mul_mat_mxfp4_q8_2H_zmm_up_gate_nyN<2>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+        case 3: mul_mat_mxfp4_q8_2H_zmm_up_gate_nyN<3>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+        case 4: mul_mat_mxfp4_q8_2H_zmm_up_gate_nyN<4>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+        case 5: mul_mat_mxfp4_q8_2H_zmm_up_gate_nyN<5>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+        case 6: mul_mat_mxfp4_q8_2H_zmm_up_gate_nyN<6>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+        case 7: mul_mat_mxfp4_q8_2H_zmm_up_gate_nyN<7>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+        case 8: mul_mat_mxfp4_q8_2H_zmm_up_gate_nyN<8>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+        default: return false;
+    }
+#else
+    GGML_UNUSED(Nx); GGML_UNUSED(Ny); GGML_UNUSED(ne00); GGML_UNUSED(ne11);
+    GGML_UNUSED(Aup); GGML_UNUSED(Agate); GGML_UNUSED(strideA);
+    GGML_UNUSED(B); GGML_UNUSED(strideB); GGML_UNUSED(C);
+    GGML_UNUSED(nb1); GGML_UNUSED(nb2); GGML_UNUSED(vrow_mapping);
+    GGML_UNUSED(limit); GGML_UNUSED(first_x); GGML_UNUSED(nrc_x);
+    return false;
+#endif
 }
 
 #else
@@ -4316,6 +4881,21 @@ bool iqk_set_kernels_legacy_quants(int ne00, int typeA, int typeB, std::array<mu
     return true;
 }
 
+extern "C" IQK_API bool iqk_mxfp4_zmm_up_gate_rows(
+        long Nx, long Ny, long ne00, int ne11,
+        const void * Aup, const void * Agate, long strideA,
+        const void * B, long strideB,
+        float * C, long nb1, long nb2,
+        const void * vrow_mapping, float limit,
+        long first_x, long nrc_x) {
+    GGML_UNUSED(Nx); GGML_UNUSED(Ny); GGML_UNUSED(ne00); GGML_UNUSED(ne11);
+    GGML_UNUSED(Aup); GGML_UNUSED(Agate); GGML_UNUSED(strideA);
+    GGML_UNUSED(B); GGML_UNUSED(strideB); GGML_UNUSED(C);
+    GGML_UNUSED(nb1); GGML_UNUSED(nb2); GGML_UNUSED(vrow_mapping);
+    GGML_UNUSED(limit); GGML_UNUSED(first_x); GGML_UNUSED(nrc_x);
+    return false;
+}
+
 #endif
 
 namespace {
@@ -4461,6 +5041,18 @@ void iqk_gemm_legacy_fa(int D, int nq, int type_k, const char * k, size_t stride
         GGML_ASSERT(nrc_q1 == nq - iq);
         mul_mat1(D, k, stride_k, info, k_step);
     }
+}
+
+#else
+
+extern "C" IQK_API bool iqk_mxfp4_zmm_up_gate_rows(
+        long, long, long, int,
+        const void *, const void *, long,
+        const void *, long,
+        float *, long, long,
+        const void *, float,
+        long, long) {
+    return false;
 }
 
 #endif

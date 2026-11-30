@@ -309,6 +309,17 @@ extern "C" IQK_API bool iqk_mxfp4_zmm_enabled(void) {
     return false;
 #endif
 }
+// DS41F-C26 #35g: Fused flat-slab MoE up+gate+clamp+SwiGLU (lockstep AVX-512 ZMM for MXFP4,
+// plus direct IQK flat-slab fusion for IQ4_NL/IQ3_S/IQ4_XS). Default ON; set =0 to opt out.
+inline bool iqk_mxfp4_fuse_upgate_enabled() {
+    static const bool e = []() {
+        const char * s = getenv("GGML_IQK_MXFP4_FUSE_UPGATE");
+        const bool on = (s == nullptr || *s == '\0') ? true : (atoi(s) != 0);
+        fprintf(stderr, "[iqk] INFO: GGML_IQK_MXFP4_FUSE_UPGATE=%d (DS41F #35g: fused flat-slab MoE up+gate+clamp+SwiGLU)\n", on ? 1 : 0);
+        return on;
+    }();
+    return e;
+}
 inline bool iqk_slab_weighted_all_enabled() {
     static const bool e = []() {
         const char * s = getenv("GGML_IQK_SLAB_WEIGHTED_ALL");
@@ -705,15 +716,6 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
     if (mmid_batch1) {
         char * const qact_priv = base + (size_t) ith * b1_region;
 
-        for (int64_t i12 = 0; i12 < ne12; ++i12) {
-            for (int64_t i11 = 0; i11 < ne11; ++i11) {
-                iqk_quantize_activation(
-                        activation_type,
-                        (const float *)((const char *) src1->data + i12*src1->nb[2] + i11*src1->nb[1]),
-                        qact_priv + i12*nbw2 + i11*nbw1, ne10);
-            }
-        }
-
         int32_t    b1_expert[IQK_MMID_B1_MAX_IDS];
         iqk_mmid   b1_row   [IQK_MMID_B1_MAX_IDS];
         int        b1_n = 0;
@@ -771,6 +773,11 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
             slab_ok = false;
         }
 
+        // DS41F-C26 #35g: lazy per-slab activation quantization — when src1->ne[1] > 1 (e.g. down
+        // projection with 6 experts), only quantize the 1-2 expert activation rows touched by this
+        // thread's slab [u0, u1) instead of all nth threads quantizing all ne11 experts. Bit-identical.
+        bool quantized[IQK_MMID_B1_MAX_IDS] = {};
+
         if (slab_ok) {
             const int64_t units_per_group = ne01 / slab_gran;
             const int64_t units_total     = units_per_group * n_groups;
@@ -784,6 +791,16 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
                 const int     g  = (int) (u / units_per_group);
                 const int64_t g0 = (int64_t) g * units_per_group;
                 const int64_t ue = u1 < g0 + units_per_group ? u1 : g0 + units_per_group;
+                if (ue > u) {
+                    const int64_t i11 = b1_row[grp_start[g]].i1 % ne11;
+                    if (!quantized[i11]) {
+                        quantized[i11] = true;
+                        iqk_quantize_activation(
+                                activation_type,
+                                (const float *)((const char *) src1->data + i11*src1->nb[1]),
+                                qact_priv + i11*nbw1, ne10);
+                    }
+                }
                 const char *  A  = (const char *) src0->data + (size_t) b1_expert[grp_start[g]] * src0->nb[2];
                 if (!iqk_mul_mat_moe_rows(ne01, /*Ny =*/ 1, ne10, (int) ne11,
                         tA, A, src0->nb[1],
@@ -796,6 +813,16 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
             } while (u < u1);
             engaged_b1 = true;
         } else {
+            for (int k = 0; k < b1_n; ++k) {
+                const int64_t i11 = b1_row[k].i1 % ne11;
+                if (!quantized[i11]) {
+                    quantized[i11] = true;
+                    iqk_quantize_activation(
+                            activation_type,
+                            (const float *)((const char *) src1->data + i11*src1->nb[1]),
+                            qact_priv + i11*nbw1, ne10);
+                }
+            }
             for (int i = 0; i < b1_n; ) {
                 int j = i;
                 while (j < b1_n && b1_expert[j] == b1_expert[i]) ++j;
@@ -1099,6 +1126,375 @@ extern "C" bool ggml_iqk_try_moe_up_gate(const struct ggml_compute_params * para
     return true;
 }
 
+extern "C" IQK_API bool iqk_moe_fused_up_gate_rows(
+        long Nx, long Ny, long ne00, int ne11, int unary_op,
+        int typeA, const void * Aup, const void * Agate, long strideA,
+        int typeB, const void * B, long strideB,
+        float * C, long nb1, long nb2, const void * vrow_mapping, float limit,
+        long first_x, long nrc_x);
+
+// ---------------------------------------------------------------------------
+// DS41F-C26 #35g: Fused flat-slab MoE up + gate + optional DS41F clamp + SwiGLU.
+// Supports MXFP4 (lockstep AVX-512 ZMM up+gate kernel, slab_gran=4) and IQ4_NL /
+// IQ3_S / IQ4_XS (direct IQK flat-slab). Handles both single-token decode (stack-local
+// Q8_2_X4_H / Q8_K activation, zero barrier when dst does not alias src1/ids) and
+// multi-token spec-verify batches (ids->ne[1] in 2..8, weighted flat slabs).
+// Gated by GGML_IQK_MXFP4_FUSE_UPGATE (default ON, opt-out =0).
+// ---------------------------------------------------------------------------
+extern "C" bool ggml_iqk_try_moe_up_gate_slab(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * up,
+        struct ggml_tensor * gate,
+        struct ggml_tensor * glu,
+        float limit,
+        bool dst_aliases_inputs) {
+    if (!iqk_enabled() || params->use_ref || !iqk_mxfp4_fuse_upgate_enabled() || !iqk_mmid_slab_enabled()) {
+        return false;
+    }
+    if (!up || !gate || !glu || up->op != GGML_OP_MUL_MAT_ID || gate->op != GGML_OP_MUL_MAT_ID ||
+            glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU ||
+            ggml_get_op_params_i32(glu, 1) != 0) {
+        return false;
+    }
+    const struct ggml_tensor * Wu   = up->src[0];
+    const struct ggml_tensor * Wg   = gate->src[0];
+    const struct ggml_tensor * src1 = up->src[1];
+    const struct ggml_tensor * ids  = up->src[2];
+    if (!Wu || !Wg || !src1 || !ids ||
+            ids->type != GGML_TYPE_I32 || src1->type != GGML_TYPE_F32 ||
+            up->type != GGML_TYPE_F32 || gate->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32 ||
+            gate->src[1] != src1 || gate->src[2] != ids ||
+            Wu->type != Wg->type ||
+            !ggml_is_contiguous(Wu) || !ggml_is_contiguous(Wg) ||
+            !ggml_is_contiguous(src1) || !ggml_is_contiguous(ids) || !ggml_is_contiguous(glu) ||
+            src1->nb[0] != sizeof(float) || ids->nb[0] != sizeof(int32_t) || glu->nb[0] != sizeof(float) ||
+            Wu->ne[0] != src1->ne[0] || Wu->ne[3] != 1 || src1->ne[3] != 1 ||
+            ids->ne[2] != 1 || ids->ne[3] != 1 || ids->ne[1] != src1->ne[2] ||
+            src1->ne[1] <= 0 || ids->ne[0] <= 0 || ids->ne[0] % src1->ne[1] != 0 ||
+            glu->ne[0] != Wu->ne[1] || glu->ne[1] != ids->ne[0] || glu->ne[2] != ids->ne[1]) {
+        return false;
+    }
+    for (int d = 0; d < 4; ++d) {
+        if (Wu->ne[d] != Wg->ne[d] || Wu->nb[d] != Wg->nb[d]) {
+            return false;
+        }
+    }
+
+    const int tA = (int) Wu->type;
+    if (tA != GGML_TYPE_MXFP4 && tA != GGML_TYPE_IQ4_NL &&
+            tA != GGML_TYPE_IQ3_S && tA != GGML_TYPE_IQ4_XS) {
+        return false;
+    }
+    if (!iqk_typeA_supported_rt(tA) || !iqk_shape_supported(tA, Wu->ne[1]) ||
+            !iqk_mmid_shape_supported(tA, ids->ne[1])) {
+        return false;
+    }
+
+    const int64_t ne01  = Wu->ne[1];
+    const int     n_as  = (int) Wu->ne[2];
+    const int64_t ne10  = src1->ne[0];
+    const int64_t ne11  = src1->ne[1];
+    const int64_t ne12  = src1->ne[2];
+    const int64_t n_ids = ids->ne[0];
+    const int64_t n_tok = ids->ne[1];
+    const int     ith   = params->ith;
+    const int     nth   = params->nth;
+
+    const int activation_type = iqk_activation_type(tA);
+    if (activation_type == GGML_TYPE_Q8_K ? ne10 % QK_K != 0 : ne10 % 32 != 0) {
+        return false;
+    }
+    const int64_t base_gran = iqk_mul_mat_moe_row_granularity(tA);
+    const int64_t slab_gran = (tA == GGML_TYPE_MXFP4 && iqk_mxfp4_zmm_enabled() && ne01 % 4 == 0)
+        ? 4 : base_gran;
+    if (slab_gran <= 0 || ne01 <= 0 || ne01 % slab_gran != 0) {
+        return false;
+    }
+
+    const size_t act_row = iqk_activation_row_size(activation_type, ne10);
+    const size_t nbw1 = act_row, nbw2 = nbw1 * ne11;
+
+    constexpr int MAX_IDS = 64;
+
+    // -----------------------------------------------------------------------
+    // Single-token decode fast path: stack-local Q8_2_X4_H / Q8_K activation,
+    // zero barrier (unless glu aliases src1/ids), flat (expert, row) slab.
+    // -----------------------------------------------------------------------
+    if (n_tok == 1 && n_ids <= MAX_IDS && iqk_dequant_type(tA, 1) == tA) {
+        int32_t  b1_expert[MAX_IDS];
+        iqk_mmid b1_row   [MAX_IDS];
+        int32_t  inactive [MAX_IDS];
+        int      b1_n = 0;
+        int      n_inactive = 0;
+        bool     distinct = true;
+
+        for (int64_t id = 0; id < n_ids; ++id) {
+            const int32_t i02 = *(const int32_t *)((const char *) ids->data + id * ids->nb[0]);
+            if (i02 < 0 || i02 >= n_as) {
+                inactive[n_inactive++] = (int32_t) id;
+                continue;
+            }
+            int pos = b1_n;
+            while (pos > 0 && b1_expert[pos - 1] > i02) {
+                b1_expert[pos] = b1_expert[pos - 1];
+                b1_row   [pos] = b1_row   [pos - 1];
+                --pos;
+            }
+            if (pos > 0 && b1_expert[pos - 1] == i02) {
+                distinct = false;
+            }
+            b1_expert[pos] = i02;
+            b1_row   [pos] = iqk_mmid{ (int32_t) id, 0 };
+            ++b1_n;
+        }
+        if (!distinct) {
+            return false;
+        }
+
+        if (b1_n == 0) {
+            if (dst_aliases_inputs) {
+                ggml_barrier(params->threadpool);
+            }
+            if (ith == 0) {
+                for (int k = 0; k < n_inactive; ++k) {
+                    memset((char *) glu->data + (size_t) inactive[k] * glu->nb[1], 0,
+                            (size_t) glu->ne[0] * sizeof(float));
+                }
+            }
+            return true;
+        }
+
+        alignas(64) char stack_qact[32768];
+        const size_t b1_region = nbw2 * (size_t) ne12;
+        char * qact_priv = nullptr;
+        if (b1_region <= sizeof(stack_qact)) {
+            qact_priv = stack_qact;
+        } else if (params->wdata && params->wsize >= (size_t) nth * b1_region) {
+            qact_priv = (char *) params->wdata + (size_t) ith * b1_region;
+        } else {
+            return false;
+        }
+
+        // Preflight kernel availability before any writes (identical verdict on all threads).
+        if (!iqk_moe_fused_up_gate_rows(ne01, 1, ne10, (int) ne11, (int) GGML_UNARY_OP_SILU,
+                tA, Wu->data, Wg->data, Wu->nb[1],
+                activation_type, qact_priv, act_row,
+                (float *) glu->data, glu->nb[1], glu->nb[2],
+                b1_row, limit, 0, 0)) {
+            return false;
+        }
+
+        const int64_t units_per_group = ne01 / slab_gran;
+        const int64_t units_total     = units_per_group * b1_n;
+        const int64_t u0 = (units_total * ith) / nth;
+        const int64_t u1 = (units_total * (ith + 1)) / nth;
+
+        // Quantize src1 ONCE per thread (or lazy per touched i11 if ne11 > 1).
+        bool quantized[MAX_IDS] = {};
+        if (u0 < u1) {
+            for (int64_t u = u0; u < u1; ) {
+                const int     g  = (int) (u / units_per_group);
+                const int64_t g0 = (int64_t) g * units_per_group;
+                const int64_t ue = u1 < g0 + units_per_group ? u1 : g0 + units_per_group;
+                const int64_t i11 = b1_row[g].i1 % ne11;
+                if (!quantized[i11]) {
+                    quantized[i11] = true;
+                    iqk_quantize_activation(
+                            activation_type,
+                            (const float *)((const char *) src1->data + i11 * src1->nb[1]),
+                            qact_priv + i11 * nbw1, ne10);
+                }
+                u = ue;
+            }
+        }
+
+        if (dst_aliases_inputs) {
+            ggml_barrier(params->threadpool);
+        }
+
+        if (ith == 0 && n_inactive > 0) {
+            for (int k = 0; k < n_inactive; ++k) {
+                memset((char *) glu->data + (size_t) inactive[k] * glu->nb[1], 0,
+                        (size_t) glu->ne[0] * sizeof(float));
+            }
+        }
+
+        for (int64_t u = u0; u < u1; ) {
+            const int     g  = (int) (u / units_per_group);
+            const int64_t g0 = (int64_t) g * units_per_group;
+            const int64_t ue = u1 < g0 + units_per_group ? u1 : g0 + units_per_group;
+            const char * Au = (const char *) Wu->data + (size_t) b1_expert[g] * Wu->nb[2];
+            const char * Ag = (const char *) Wg->data + (size_t) b1_expert[g] * Wg->nb[2];
+            if (!iqk_moe_fused_up_gate_rows(ne01, 1, ne10, (int) ne11, (int) GGML_UNARY_OP_SILU,
+                    tA, Au, Ag, Wu->nb[1],
+                    activation_type, qact_priv, act_row,
+                    (float *) glu->data, glu->nb[1], glu->nb[2],
+                    b1_row + g, limit,
+                    (u - g0) * slab_gran, (ue - u) * slab_gran)) {
+                GGML_ABORT("IQK fused up-gate slab preflight mismatch");
+            }
+            u = ue;
+        }
+
+        if (ith == 0) {
+            static std::atomic<uint64_t> logged_slab{0};
+            if (iqk_first_engagement(logged_slab, tA)) {
+                fprintf(stderr, "[iqk] ACTIVE: fused flat-slab MoE up+gate+clamp+SwiGLU (type=%d limit=%.4g n_tok=1)\n",
+                        tA, (double) limit);
+            }
+        }
+        return true;
+    }
+
+    // -----------------------------------------------------------------------
+    // Multi-token spec-verify path (n_tok in 2..8): parallel src1 quantization,
+    // 1 barrier, weighted flat-slab fused up+gate+clamp+SwiGLU.
+    // -----------------------------------------------------------------------
+    if (n_tok < 2 || n_tok > 8) {
+        return false;
+    }
+
+    const size_t q8k_act = (size_t) ggml_type_size(GGML_TYPE_Q8_K) * (size_t) ggml_nelements(src1) /
+                           (size_t) ggml_blck_size(GGML_TYPE_Q8_K);
+    const size_t qact_bytes = std::max<size_t>(q8k_act, (size_t) ne12 * nbw2);
+    char * base = (char *) params->wdata;
+    if (!base) {
+        return false;
+    }
+    char * qact = base;
+    char * wc   = base + GGML_PAD(qact_bytes, sizeof(int64_t));
+    int64_t * matrix_row_counts = (int64_t *) wc;
+    wc += GGML_PAD((size_t) n_as * sizeof(int64_t), sizeof(int64_t));
+    iqk_mmid * matrix_rows = (iqk_mmid *) wc;
+    wc += (size_t) n_as * (size_t) n_ids * (size_t) n_tok * sizeof(iqk_mmid);
+    if (params->wsize < (size_t)(wc - base)) {
+        return false;
+    }
+
+    const int64_t grain = activation_type == GGML_TYPE_Q8_K ? 256 : 128;
+    const int64_t ngrain_row = (ne10 + grain - 1) / grain;
+    const int64_t units = ne11 * ne12 * ngrain_row;
+    const int64_t quant_u0 = (int64_t) ith * units / nth;
+    const int64_t quant_u1 = (int64_t) (ith + 1) * units / nth;
+    for (int64_t u = quant_u0; u < quant_u1; ) {
+        const int64_t r  = u / ngrain_row;
+        const int64_t gs = u - r * ngrain_row;
+        int64_t ge = quant_u1 - r * ngrain_row;
+        if (ge > ngrain_row) ge = ngrain_row;
+        const int64_t e0 = gs * grain;
+        const int64_t e1 = (ge * grain < ne10) ? ge * grain : ne10;
+        const int64_t i12 = r / ne11;
+        const int64_t i11 = r - i12 * ne11;
+        iqk_quantize_activation(
+                activation_type,
+                (const float *)((const char *) src1->data + i12 * src1->nb[2] + i11 * src1->nb[1]) + e0,
+                qact + i12 * nbw2 + i11 * nbw1 + iqk_activation_row_size(activation_type, e0), e1 - e0);
+        u = r * ngrain_row + ge;
+    }
+
+    if (ith == 0) {
+        memset(matrix_row_counts, 0, (size_t) n_as * sizeof(int64_t));
+        for (int64_t iid1 = 0; iid1 < n_tok; ++iid1) {
+            for (int64_t id = 0; id < n_ids; ++id) {
+                const int32_t i02 = *(const int32_t *)((const char *) ids->data + iid1 * ids->nb[1] + id * ids->nb[0]);
+                if (i02 < 0 || i02 >= n_as) {
+                    continue;
+                }
+                matrix_rows[(size_t) i02 * n_ids * n_tok + matrix_row_counts[i02]] =
+                    iqk_mmid{ (int32_t) id, (int32_t) iid1 };
+                matrix_row_counts[i02] += 1;
+            }
+        }
+    }
+    // Publishes qact + matrix_row_counts + matrix_rows AND guarantees all reads of src1/ids
+    // finished before any thread writes glu (safe even when dst_aliases_inputs is true).
+    ggml_barrier(params->threadpool);
+
+    bool slab_ok = true;
+    unsigned checked_counts = 0;
+    for (int cur_a = 0; slab_ok && cur_a < n_as; ++cur_a) {
+        const int64_t cne1 = matrix_row_counts[cur_a];
+        if (cne1 == 0) continue;
+        if (cne1 > 8 || iqk_dequant_type(tA, (int) cne1) != tA) {
+            slab_ok = false;
+            break;
+        }
+        const unsigned count_bit = 1u << cne1;
+        if (checked_counts & count_bit) continue;
+        checked_counts |= count_bit;
+        const char * Au = (const char *) Wu->data + (size_t) cur_a * Wu->nb[2];
+        const char * Ag = (const char *) Wg->data + (size_t) cur_a * Wg->nb[2];
+        const iqk_mmid * rmap = matrix_rows + (size_t) cur_a * n_ids * n_tok;
+        if (!iqk_moe_fused_up_gate_rows(ne01, cne1, ne10, (int) ne11, (int) GGML_UNARY_OP_SILU,
+                tA, Au, Ag, Wu->nb[1],
+                activation_type, qact, act_row,
+                (float *) glu->data, glu->nb[1], glu->nb[2],
+                rmap, limit, 0, 0)) {
+            slab_ok = false;
+        }
+    }
+    if (!slab_ok) {
+        // Synchronize before returning false so unfused MUL_MAT_ID doesn't race wdata.
+        ggml_barrier(params->threadpool);
+        return false;
+    }
+
+    // Zero any inactive SER rows (ids is guaranteed disjoint from glu by caller).
+    for (int64_t iid1 = ith; iid1 < n_tok; iid1 += nth) {
+        for (int64_t id = 0; id < n_ids; ++id) {
+            const int32_t i02 = *(const int32_t *)((const char *) ids->data + iid1 * ids->nb[1] + id * ids->nb[0]);
+            if (i02 < 0 || i02 >= n_as) {
+                memset((char *) glu->data + id * glu->nb[1] + iid1 * glu->nb[2], 0,
+                        (size_t) glu->ne[0] * sizeof(float));
+            }
+        }
+    }
+
+    const int64_t units_per_expert = ne01 / slab_gran;
+    int64_t work_total = 0;
+    for (int cur_a = 0; cur_a < n_as; ++cur_a) {
+        work_total += matrix_row_counts[cur_a] * units_per_expert;
+    }
+    const int64_t work0 = work_total * ith / nth;
+    const int64_t work1 = work_total * (ith + 1) / nth;
+    int64_t work_prefix = 0;
+
+    for (int cur_a = 0; cur_a < n_as; ++cur_a) {
+        const int64_t cne1 = matrix_row_counts[cur_a];
+        if (cne1 == 0) continue;
+        const int64_t expert_work = cne1 * units_per_expert;
+        const int64_t local0 = work0 <= work_prefix ? 0 :
+            (work0 < work_prefix + expert_work ? work0 - work_prefix : expert_work);
+        const int64_t local1 = work1 <= work_prefix ? 0 :
+            (work1 < work_prefix + expert_work ? work1 - work_prefix : expert_work);
+        const int64_t unit0 = (local0 + cne1 - 1) / cne1;
+        const int64_t unit1 = (local1 + cne1 - 1) / cne1;
+        work_prefix += expert_work;
+        if (unit0 < unit1) {
+            const char * Au = (const char *) Wu->data + (size_t) cur_a * Wu->nb[2];
+            const char * Ag = (const char *) Wg->data + (size_t) cur_a * Wg->nb[2];
+            const iqk_mmid * rmap = matrix_rows + (size_t) cur_a * n_ids * n_tok;
+            if (!iqk_moe_fused_up_gate_rows(ne01, cne1, ne10, (int) ne11, (int) GGML_UNARY_OP_SILU,
+                    tA, Au, Ag, Wu->nb[1],
+                    activation_type, qact, act_row,
+                    (float *) glu->data, glu->nb[1], glu->nb[2],
+                    rmap, limit,
+                    unit0 * slab_gran, (unit1 - unit0) * slab_gran)) {
+                GGML_ABORT("IQK fused up-gate multi-tok preflight mismatch");
+            }
+        }
+    }
+
+    if (ith == 0) {
+        static std::atomic<uint64_t> logged_slab_mt{0};
+        if (iqk_first_engagement(logged_slab_mt, tA)) {
+            fprintf(stderr, "[iqk] ACTIVE: fused flat-slab MoE up+gate+clamp+SwiGLU (type=%d limit=%.4g n_tok=%lld)\n",
+                    tA, (double) limit, (long long) n_tok);
+        }
+    }
+    return true;
+}
+
 // Option R test witnesses (CPU backend get_proc_address). No behaviour depends on them.
 extern "C" uint64_t ggml_cpu_iqk_q8_0_n_calls(void) {
     return iqk_q8_0_n_calls.load(std::memory_order_relaxed);
@@ -1173,6 +1569,13 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
 extern "C" bool ggml_iqk_try_moe_up_gate(const struct ggml_compute_params * params,
         struct ggml_tensor * up, struct ggml_tensor * gate, struct ggml_tensor * glu) {
     (void) params; (void) up; (void) gate; (void) glu;
+    return false;
+}
+
+extern "C" bool ggml_iqk_try_moe_up_gate_slab(const struct ggml_compute_params * params,
+        struct ggml_tensor * up, struct ggml_tensor * gate, struct ggml_tensor * glu,
+        float limit, bool dst_aliases_inputs) {
+    (void) params; (void) up; (void) gate; (void) glu; (void) limit; (void) dst_aliases_inputs;
     return false;
 }
 

@@ -4934,6 +4934,108 @@ static bool ggml_cpu_can_fuse_moe_up_gate(
     *gate_out = gate;
     return true;
 }
+
+extern bool ggml_iqk_try_moe_up_gate_slab(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * up,
+        struct ggml_tensor * gate,
+        struct ggml_tensor * glu,
+        float limit,
+        bool dst_aliases_inputs);
+
+// DS41F-C26 #35g: match either:
+//  - 5-node clamped DS41F pattern (any valid topological order of {up, gate, clamp(up,-L,L), clamp(gate,-inf,L)} + SWIGLU): returns 4
+//  - 3-node unclamped pattern ({up, gate} + SWIGLU): returns 2
+//  - otherwise: returns 0.
+static int ggml_cpu_match_moe_up_gate_clamp(
+        const struct ggml_cgraph * cgraph,
+        const int node_n,
+        struct ggml_tensor ** up_out,
+        struct ggml_tensor ** gate_out,
+        struct ggml_tensor ** glu_out,
+        float * limit_out) {
+    if (node_n + 4 < cgraph->n_nodes && cgraph->nodes[node_n + 4]->op == GGML_OP_GLU) {
+        static const enum ggml_op ops_interleaved[5] = {
+            GGML_OP_MUL_MAT_ID, GGML_OP_CLAMP, GGML_OP_MUL_MAT_ID, GGML_OP_CLAMP, GGML_OP_GLU
+        };
+        static const enum ggml_op ops_grouped[5] = {
+            GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_CLAMP, GGML_OP_CLAMP, GGML_OP_GLU
+        };
+        const int outputs5[1] = { node_n + 4 };
+        if (ggml_can_fuse_subgraph(cgraph, node_n, 5, ops_interleaved, outputs5, 1) ||
+                ggml_can_fuse_subgraph(cgraph, node_n, 5, ops_grouped, outputs5, 1)) {
+            bool hc_blocked = false;
+            for (int k = 0; k < 5; ++k) {
+                if ((cgraph->nodes[node_n + k]->flags & (GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR)) != 0) {
+                    hc_blocked = true;
+                    break;
+                }
+            }
+            struct ggml_tensor * glu = cgraph->nodes[node_n + 4];
+            if (!hc_blocked &&
+                    ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU &&
+                    ggml_get_op_params_i32(glu, 1) == 0) {
+                struct ggml_tensor * gate_c = glu->src[0];
+                struct ggml_tensor * up_c   = glu->src[1];
+                if (gate_c && up_c && gate_c != up_c &&
+                        gate_c->op == GGML_OP_CLAMP && up_c->op == GGML_OP_CLAMP) {
+                    struct ggml_tensor * gate = gate_c->src[0];
+                    struct ggml_tensor * up   = up_c->src[0];
+                    if (gate && up && gate != up &&
+                            gate->op == GGML_OP_MUL_MAT_ID && up->op == GGML_OP_MUL_MAT_ID &&
+                            gate->view_src == NULL && up->view_src == NULL &&
+                            up->src[1] == gate->src[1] && up->src[2] == gate->src[2] &&
+                            ggml_are_same_shape(up, gate) &&
+                            ggml_are_same_shape(up, up_c) &&
+                            ggml_are_same_shape(up, gate_c) &&
+                            ggml_are_same_shape(up, glu)) {
+                        unsigned seen = 0;
+                        for (int k = 0; k < 4; ++k) {
+                            const struct ggml_tensor * t = cgraph->nodes[node_n + k];
+                            if      (t == up)     seen |= 1u;
+                            else if (t == gate)   seen |= 2u;
+                            else if (t == up_c)   seen |= 4u;
+                            else if (t == gate_c) seen |= 8u;
+                        }
+                        const float up_min   = ggml_get_op_params_f32(up_c,   0);
+                        const float up_max   = ggml_get_op_params_f32(up_c,   1);
+                        const float gate_min = ggml_get_op_params_f32(gate_c, 0);
+                        const float gate_max = ggml_get_op_params_f32(gate_c, 1);
+                        if (seen == 0xFu &&
+                                up_max > 1e-6f && isfinite(up_max) && up_min == -up_max &&
+                                gate_max == up_max && isinf(gate_min) && gate_min < 0.0f) {
+                            *up_out    = up;
+                            *gate_out  = gate;
+                            *glu_out   = glu;
+                            *limit_out = up_max;
+                            return 4;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    struct ggml_tensor * up = NULL;
+    struct ggml_tensor * gate = NULL;
+    if (ggml_cpu_can_fuse_moe_up_gate(cgraph, node_n, &up, &gate)) {
+        bool hc_blocked = false;
+        for (int k = 0; k < 3; ++k) {
+            if ((cgraph->nodes[node_n + k]->flags & (GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR)) != 0) {
+                hc_blocked = true;
+                break;
+            }
+        }
+        if (!hc_blocked) {
+            *up_out    = up;
+            *gate_out  = gate;
+            *glu_out   = cgraph->nodes[node_n + 2];
+            *limit_out = 0.0f;
+            return 2;
+        }
+    }
+    return 0;
+}
 #endif
 
 // CH-19 Q8_0 only: reserve the 36-byte Q8_2_X4 activation rows used by the optional
@@ -5551,6 +5653,27 @@ static int ggml_cpu_try_fuse_ops(
                 up->src[0] && up->src[0]->type == GGML_TYPE_Q8_0 &&
                 ggml_iqk_try_moe_up_gate(params, up, gate, cgraph->nodes[node_n + 2])) {
             return 2;
+        }
+    }
+    // DS41F-C26 #35g: Fused flat-slab MoE up + gate + optional DS41F clamp + SwiGLU for
+    // MXFP4 (lockstep AVX-512 ZMM) and IQ4_NL / IQ3_S / IQ4_XS (direct IQK flat-slab).
+    if (node->op == GGML_OP_MUL_MAT_ID && node_n + 2 < cgraph->n_nodes) {
+        struct ggml_tensor * up = NULL;
+        struct ggml_tensor * gate = NULL;
+        struct ggml_tensor * glu = NULL;
+        float limit = 0.0f;
+        const int skip = ggml_cpu_match_moe_up_gate_clamp(cgraph, node_n, &up, &gate, &glu, &limit);
+        if (skip > 0 && up->src[0] && up->src[1] && up->src[2] &&
+                glu->data != NULL && up->src[1]->data != NULL && up->src[2]->data != NULL &&
+                (up->src[0]->type == GGML_TYPE_MXFP4  ||
+                 up->src[0]->type == GGML_TYPE_IQ4_NL ||
+                 up->src[0]->type == GGML_TYPE_IQ3_S  ||
+                 up->src[0]->type == GGML_TYPE_IQ4_XS) &&
+                !ggml_cpu_mm_ranges_overlap(glu, up->src[2])) {
+            const bool aliases_src1 = ggml_cpu_mm_ranges_overlap(glu, up->src[1]);
+            if (ggml_iqk_try_moe_up_gate_slab(params, up, gate, glu, limit, aliases_src1)) {
+                return skip;
+            }
         }
     }
 #endif
@@ -6636,10 +6759,15 @@ void ggml_cpu_init(void) {
         }
 
         {
-            // AK-CPU-MOE-WSUM-FOLD: default OFF; =1 folds the MoE weighting MUL + expert-sum ADDs into one pass
+            // AK-CPU-MOE-WSUM-FOLD: default ON (bit-identical, fp-contract=off, overlap-guarded);
+            // set GGML_MOE_WSUM_FOLD=0 or GGML_CPU_MOE_WSUM_FOLD=0 to disable.
             const char * env = getenv("GGML_MOE_WSUM_FOLD");
-            ggml_cpu_moe_wsum_fold = (env != NULL && atoi(env) != 0);
-            if (ggml_cpu_moe_wsum_fold && getenv("GGML_MOE_WSUM_FOLD_QUIET") == NULL) {
+            if (env == NULL || *env == '\0') {
+                env = getenv("GGML_CPU_MOE_WSUM_FOLD");
+            }
+            ggml_cpu_moe_wsum_fold = (env == NULL || *env == '\0') ? true : (atoi(env) != 0);
+            if (ggml_cpu_moe_wsum_fold && getenv("GGML_MOE_WSUM_FOLD_QUIET") == NULL &&
+                getenv("GGML_CPU_MOE_WSUM_FOLD_QUIET") == NULL) {
                 fprintf(stderr, "[moe-wsum-fold] MOE_WSUM_FOLD enabled\n");
             }
         }

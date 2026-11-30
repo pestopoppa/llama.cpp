@@ -187,10 +187,11 @@ struct MulMat {
                     auto x = this_info.dst_row(ky);
                     for (int j = 0; j < this_nrc_x; ++j) x[j] += b[j];
                 }
-                activate(op, this_nrc_x, this_info.dst_row(ky), tmp + ky*xstep);
                 if (limit > 1e-6f) {
-                    for (int j = 0; j < this_nrc_x; ++j) tmp[ky*xstep + j] = std::min(tmp[ky*xstep + j], limit);
+                    auto x = this_info.dst_row(ky);
+                    for (int j = 0; j < this_nrc_x; ++j) x[j] = std::min(x[j], limit);
                 }
+                activate(op, this_nrc_x, this_info.dst_row(ky), tmp + ky*xstep);
             }
             func(n, (const void *)((const char *)vx_up + ix*bx), bx, this_info, this_nrc_x);
             for (int ky = 0; ky < ny; ++ky) {
@@ -1054,6 +1055,67 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int n
     auto gate_b = gate_b_c ? (const float *)gate_b_c + first_x : nullptr;
     mm.mul_mat_up_gate_NxM(ne00, (const char *)Aup + row_size_qx*first_x, (const char *)Agate + row_size_qx*first_x, row_size_qx,
             up_b, gate_b, info, nrc_x, Ny, unary_op, limit);
+    return true;
+}
+
+extern "C" IQK_API bool iqk_mxfp4_zmm_up_gate_rows(
+        long Nx, long Ny, long ne00, int ne11,
+        const void * Aup, const void * Agate, long strideA,
+        const void * B, long strideB,
+        float * C, long nb1, long nb2,
+        const void * vrow_mapping, float limit,
+        long first_x, long nrc_x);
+
+// DS41F-C26 #35g: flat-slab row-range fused MoE up+gate+clamp+SwiGLU for ONE expert's
+// contiguous rows [first_x, first_x + nrc_x), no internal thread split. Uses the lockstep
+// AVX-512 ZMM MXFP4 kernel when available, otherwise falls back to direct IQK kernels.
+extern "C" IQK_API bool iqk_moe_fused_up_gate_rows(
+        long Nx, long Ny, long ne00, int ne11, int unary_op,
+        int typeA, const void * Aup, const void * Agate, long strideA,
+        int typeB, const void * B, long strideB,
+        float * C, long nb1, long nb2, const void * vrow_mapping, float limit,
+        long first_x, long nrc_x) {
+    const mmid_row_mapping * row_mapping = (const mmid_row_mapping *)vrow_mapping;
+    assert(row_mapping != nullptr);
+
+    if (typeA == GGML_TYPE_MXFP4 && typeB == GGML_TYPE_Q8_2_X4_H &&
+            unary_op == GGML_UNARY_OP_SILU && Ny >= 1 && Ny <= 8 &&
+            iqk_mxfp4_zmm_enabled()) {
+        if (iqk_mxfp4_zmm_up_gate_rows(Nx, Ny, ne00, ne11, Aup, Agate, strideA,
+                B, strideB, C, nb1, nb2, vrow_mapping, limit, first_x, nrc_x)) {
+            return true;
+        }
+    }
+
+    auto etypeA = ggml_type(typeA);
+    if (MulMat::is_dequant_better(etypeA, Ny) != etypeA) {
+        return false;
+    }
+
+    MulMat mm;
+    if (!MulMat::prepare(typeA, typeB, ne00, mm, Ny)) {
+        return false;
+    }
+
+    const auto num_rows = MulMat::num_rows(etypeA);
+    if (num_rows <= 0 || Nx % num_rows != 0 || first_x % num_rows != 0 || nrc_x % num_rows != 0) {
+        return false;
+    }
+    if (first_x < 0 || nrc_x < 0 || first_x + nrc_x > Nx) {
+        return false;
+    }
+    if (nrc_x == 0) {
+        return true;
+    }
+
+    const size_t row_size_qx = strideA;
+    const size_t row_size_qy = strideB;
+    DataInfo info{C + first_x, (const char *)B, nb1/sizeof(float),
+        row_size_qy, 0, ne11, row_mapping, nb2/sizeof(float)};
+    mm.mul_mat_up_gate_NxM(ne00,
+            (const char *)Aup + row_size_qx*first_x,
+            (const char *)Agate + row_size_qx*first_x,
+            row_size_qx, nullptr, nullptr, info, (int) nrc_x, (int) Ny, unary_op, limit);
     return true;
 }
 
@@ -1985,6 +2047,14 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate(long /*Nx*/, long /*Ny*/, long /*n
         int /*typeB*/, const void * /*B*/, long /*strideB*/,
         float * /*C*/, long /*nb1*/, long /*nb2*/, const void * /*vrow_mapping*/, float, int /*ith*/, int /*nth*/) {
     GGML_ABORT("Unsupported CPU. You may need to manually set compilation flags\n");
+    return false;
+}
+
+extern "C" IQK_API bool iqk_moe_fused_up_gate_rows(long /*Nx*/, long /*Ny*/, long /*ne00*/, int /*ne11*/, int /*unary_op*/,
+        int /*typeA*/, const void * /*Aup*/, const void * /*Agate*/, long /*strideA*/,
+        int /*typeB*/, const void * /*B*/, long /*strideB*/,
+        float * /*C*/, long /*nb1*/, long /*nb2*/, const void * /*vrow_mapping*/, float /*limit*/,
+        long /*first_x*/, long /*nrc_x*/) {
     return false;
 }
 
