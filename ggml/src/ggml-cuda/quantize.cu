@@ -58,10 +58,12 @@ static __global__ void quantize_q8_1(
     ggml_cuda_pdl_sync();
     const float xi = i0 < ne00 ? x[i03*s03 + i02*s02 + i01*s01 + i00] : 0.0f;
     float amax = fabsf(xi);
-    float sum = xi;
+    float sum = 0.0f;
 
     amax = warp_reduce_max<QK8_1>(amax);
-    sum  = warp_reduce_sum<QK8_1>(sum);
+    if constexpr (!q4k_isum) {
+        sum = warp_reduce_sum<QK8_1>(xi);
+    }
 
     const float  d = amax / 127.0f;
     const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
@@ -112,25 +114,38 @@ static __global__ void quantize_q8_1_1d(
     ggml_cuda_pdl_sync();
     const float xi = i0 < ne0 && i0 < ne00 ? x[i0] : 0.0f;
     float amax = fabsf(xi);
-    float sum = xi;
+    float sum = 0.0f;
 
 #if defined(__gfx90a__)
-    amax = fmaxf(amax, quantize_q8_1_shuffle_xor_gfx90a<16>(amax));
-    sum += quantize_q8_1_shuffle_xor_gfx90a<16>(sum);
-    amax = fmaxf(amax, quantize_q8_1_shuffle_xor_gfx90a<8>(amax));
-    sum += quantize_q8_1_shuffle_xor_gfx90a<8>(sum);
-    amax = fmaxf(amax, quantize_q8_1_shuffle_xor_gfx90a<4>(amax));
-    sum += quantize_q8_1_shuffle_xor_gfx90a<4>(sum);
-    // DPP reads need two wait states after a VGPR write on gfx90a.
-    asm volatile(
-        "s_nop 1\n\t"
-        "v_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
-        "s_nop 0\n\t"
-        "v_add_f32_dpp %1, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
-        "v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
-        "s_nop 0\n\t"
-        "v_add_f32_dpp %1, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0"
-        : "+v"(amax), "+v"(sum));
+    if constexpr (!q4k_isum) {
+        sum = xi;
+        amax = fmaxf(amax, quantize_q8_1_shuffle_xor_gfx90a<16>(amax));
+        sum += quantize_q8_1_shuffle_xor_gfx90a<16>(sum);
+        amax = fmaxf(amax, quantize_q8_1_shuffle_xor_gfx90a<8>(amax));
+        sum += quantize_q8_1_shuffle_xor_gfx90a<8>(sum);
+        amax = fmaxf(amax, quantize_q8_1_shuffle_xor_gfx90a<4>(amax));
+        sum += quantize_q8_1_shuffle_xor_gfx90a<4>(sum);
+        // DPP reads need two wait states after a VGPR write on gfx90a.
+        asm volatile(
+            "s_nop 1\n\t"
+            "v_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "s_nop 0\n\t"
+            "v_add_f32_dpp %1, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "s_nop 0\n\t"
+            "v_add_f32_dpp %1, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0"
+            : "+v"(amax), "+v"(sum));
+    } else {
+        amax = fmaxf(amax, quantize_q8_1_shuffle_xor_gfx90a<16>(amax));
+        amax = fmaxf(amax, quantize_q8_1_shuffle_xor_gfx90a<8>(amax));
+        amax = fmaxf(amax, quantize_q8_1_shuffle_xor_gfx90a<4>(amax));
+        asm volatile(
+            "s_nop 1\n\t"
+            "v_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "s_nop 1\n\t"
+            "v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0"
+            : "+v"(amax));
+    }
     __builtin_amdgcn_wave_barrier();
     if constexpr (q4k_isum) {
         // Quantized-sum reduction before the out-of-range exit, with the same swizzle/DPP pattern as above
@@ -154,7 +169,9 @@ static __global__ void quantize_q8_1_1d(
     }
 #else
     amax = warp_reduce_max<QK8_1>(amax);
-    sum  = warp_reduce_sum<QK8_1>(sum);
+    if constexpr (!q4k_isum) {
+        sum = warp_reduce_sum<QK8_1>(xi);
+    }
 #endif // defined(__gfx90a__)
 
     const float  d = amax / 127.0f;
@@ -497,13 +514,14 @@ static __global__ void quantize_mmq_q8_1(
         }
     }
 
-    const float d_inv = 127.0f / amax;
+    const float d_inv_raw = amax > 0.0f ? 127.0f / amax : 0.0f;
+    const float d_inv     = isfinite(d_inv_raw) ? d_inv_raw : 0.0f;
     char4 q;
     q.x = roundf(xi.x*d_inv);
     q.y = roundf(xi.y*d_inv);
     q.z = roundf(xi.z*d_inv);
     q.w = roundf(xi.w*d_inv);
-    const float d = 1.0f / d_inv;
+    const float d = d_inv > 0.0f ? 1.0f / d_inv : 0.0f;
 
     // AKX-ALL-31 v2: DS4 ds.y carries the exact integer sum of the block's 32 quantized values as raw int16 bits
     // (|sum| <= 32*127, the C6-Q4-MMVQ-FIX isum encoding) instead of the f16 float sum, which overflows to +-inf
