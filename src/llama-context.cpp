@@ -10,6 +10,7 @@ bool llama_gdn_snap_inplace_enabled(); // [Q38FN-GDN-SNAP] src/models/delta-net-
 #include "llama-io.h"
 #include "llama-kv-host-mirror-bind.h"
 #include "llama-kv-cache.h"
+#include "llama-kvq-dump.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -238,6 +239,16 @@ llama_context::llama_context(
         }
         mmap_eviction_enabled = true;
         LLAMA_LOG_WARN("%s: experimental process-local mmap page eviction enabled at graph last-use boundaries\n", __func__);
+    }
+
+    // KVQ-KMEAN-DUMP-HOOK-1: strictly opt-in via LLAMA_DUMP_POST_ROPE_KQ_DIR (null & zero cb_eval overhead when unset).
+    if (auto dump = llama_kvq_dump::create_from_env(hparams, cparams.cb_eval, cparams.cb_eval_user_data)) {
+        if (mmap_eviction_enabled) {
+            throw std::runtime_error("LLAMA_DUMP_POST_ROPE_KQ_DIR cannot be combined with LLAMA_MMAP_EVICT_LAST_USE=1");
+        }
+        kvq_dump                  = std::move(dump);
+        cparams.cb_eval           = llama_kvq_dump::eval_callback;
+        cparams.cb_eval_user_data = kvq_dump.get();
     }
 
     // Initialize backend samplers here so they are part of the sampling graph
@@ -1597,7 +1608,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // EXL3 weights need the matrix executor's aux sources; the fused path calls vec_dot directly
     // it also needs a previous graph with a logits row to write into, which a
     // zero-output ubatch does not leave behind; that case takes the graph path
-    if (llama_fused_decode_env_enabled() && !cparams.rs_replay /* [RS-REPLAY] fused decode bypasses the replay graph */ && !moe_cache && model.supports_fused_decode() && model.exl3_aux.empty() &&
+    if (kvq_dump) {
+        kvq_dump->on_ubatch_begin();
+    }
+
+    if (llama_fused_decode_env_enabled() && !kvq_dump && !cparams.rs_replay /* [RS-REPLAY] fused decode bypasses the replay graph */ && !moe_cache && model.supports_fused_decode() && model.exl3_aux.empty() &&
             gtype == LLM_GRAPH_TYPE_DEFAULT && !cparams.embeddings_nextn &&
             ubatch.n_tokens == 1 && ubatch.n_seqs == 1 && ubatch.token != nullptr &&
             llama_fused_decode_prev_logits_ok(res->get_logits(), model.vocab.n_tokens())) {
@@ -2027,6 +2042,7 @@ int llama_context::encode(const llama_batch & batch_inp) {
     cparams.causal_attn = false;
 
     ggml_status status;
+    llama_kvq_dump_decode_scope kvq_scope(kvq_dump.get(), cparams.warmup);
     const auto * res = process_ubatch(ubatch, LLM_GRAPH_TYPE_ENCODER, nullptr, status);
 
     cparams.causal_attn = causal_attn_org;
@@ -2289,6 +2305,8 @@ int llama_context::decode(const llama_batch & batch_inp) {
     if (kv_mirror) {
         kv_mirror->on_decode_begin();
     }
+
+    llama_kvq_dump_decode_scope kvq_scope(kvq_dump.get(), cparams.warmup);
 
     const auto & vocab   = model.vocab;
     const auto & hparams = model.hparams;

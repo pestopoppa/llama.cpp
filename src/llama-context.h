@@ -25,6 +25,9 @@ class llama_moe_cache;
 // HSF-5.P host KV mirror (experimental), see llama-kv-host-mirror-bind.h
 struct llama_kv_mirror;
 
+// KVQ-KMEAN-DUMP-HOOK-1 opt-in post-RoPE K/Q dump hook (default OFF, zero overhead when unset)
+class llama_kvq_dump;
+
 class llama_io_read_i;
 class llama_io_write_i;
 
@@ -478,4 +481,7 @@ private:
     // HSF-5.P host KV mirror: null unless llama_kv_mirror_enable() was called. Declared last so it is destroyed
     // first, while the memory and backends it observes still exist.
     std::unique_ptr<llama_kv_mirror> kv_mirror;
+
+    // KVQ-KMEAN-DUMP-HOOK-1: null unless LLAMA_DUMP_POST_ROPE_KQ_DIR is set and non-empty.
+    std::unique_ptr<llama_kvq_dump> kvq_dump;
 };

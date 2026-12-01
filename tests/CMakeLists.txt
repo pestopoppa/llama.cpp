@@ -660,6 +660,9 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     target_include_directories(test-ink2-mmid-compact-fusion PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
     # CPU-35G-FUSED-UPGATE-SWIGLU-QUANTS: Zen 5 #35g fused up+gate+SwiGLU parity & 8T microbench (IQ4_XS/Q4_K/Q8_0)
     llama_build_and_test(test-cpu-35g-fused-quants.cpp)
+    # KVQ-KMEAN-DUMP-HOOK-1: Opt-in zero-overhead post-RoPE K/Q full-attention .npy dump hook
+    llama_build_and_test(test-kvq-kmean-dump-hook.cpp)
+    target_include_directories(test-kvq-kmean-dump-hook PRIVATE ${PROJECT_SOURCE_DIR}/src)
 endif()
 
 llama_build(test-export-graph-ops.cpp)

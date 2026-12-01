@@ -30,6 +30,7 @@ add_library(llama
             llama-kv-cache-dsv4.cpp
             llama-kv-host-mirror.cpp
             llama-kv-host-mirror-bind.cpp
+            llama-kvq-dump.cpp
             llama-memory.cpp
             llama-moe-cache.cpp
             llama-memory-hybrid.cpp
