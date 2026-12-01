@@ -1317,6 +1317,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     int32_t n_embd_enc = 0;  // target_layer_ids_n * target_hidden_size
     int32_t n_embd_tgt = 0;  // target model hidden size
     int32_t n_layer_tgt = 0; // target model transformer block count
+    bool    use_nextn_for_last_layer = true; // false on multi-stream HC targets (n_embd_out != n_embd), which export 1-stream HC mean at t_layer_inp[n_layer]
+
+    bool use_nextn_for_target_layer(int32_t target_layer_id) const {
+        return target_layer_id == n_layer_tgt && use_nextn_for_last_layer;
+    }
 
     int32_t     block_size    = 0;
     llama_token mask_token_id = 0;
@@ -1529,6 +1534,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         // GGUF stores HF hidden-state indices: an index below n_layer is the
         // input to that block, while n_layer is the final block output.
+        // Multi-stream HC targets (deepseek4, deepseek41, qwen4exp) export full
+        // hc*n_embd streams in t_h_nextn (n_embd_out != n_embd) and write the
+        // 1-stream HC mean [n_embd, nt] to t_layer_inp[n_layer] (C26-ABI-BUG-3).
+        use_nextn_for_last_layer = (llama_model_n_embd_out(model_tgt) == n_embd_tgt);
         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
             const int32_t target_layer_id = target_layer_ids[k];
             if (target_layer_id <= 0 || target_layer_id > n_layer_tgt) {
@@ -1536,7 +1545,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         "DFlash target layer " + std::to_string(target_layer_id) +
                         " is outside [1, " + std::to_string(n_layer_tgt) + "]");
             }
-            if (target_layer_id == n_layer_tgt) {
+            if (use_nextn_for_target_layer(target_layer_id)) {
                 llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ false);
             } else {
                 llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_id, true);
@@ -1657,7 +1666,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 features_buf.resize((size_t) n_chunk * n_embd_enc);
                 for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
                     const int32_t target_layer_id = target_layer_ids[k];
-                    const float * layer = target_layer_id == n_layer_tgt
+                    const float * layer = use_nextn_for_target_layer(target_layer_id)
                         ? llama_get_embeddings_nextn(ctx_tgt)
                         : llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_id);
                     if (!layer) {
@@ -1763,7 +1772,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 features_buf.resize((size_t) n_chunk * n_embd_enc);
                 for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
                     const int32_t target_layer_id = target_layer_ids[k];
-                    const float * layer = target_layer_id == n_layer_tgt
+                    const float * layer = use_nextn_for_target_layer(target_layer_id)
                         ? llama_get_embeddings_nextn(ctx_tgt)
                         : llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_id);
                     if (!layer) {

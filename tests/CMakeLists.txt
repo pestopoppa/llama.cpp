@@ -291,6 +291,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-qwen35-euler-layer-inp PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build_and_test(test-hybrid-iswa-rs-split.cpp)
     target_include_directories(test-hybrid-iswa-rs-split PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    llama_build_and_test(test-dflash-hc-last-layer.cpp)
+    target_include_directories(test-dflash-hc-last-layer PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_test(test-llama-archs NAME test-yarn-kshift LABEL main ARGS --yarn-kshift -s 1234)
 
     set(MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models/")
