@@ -9,10 +9,15 @@ void ggml_cuda_launch_mm_ids_helper(
 // INK2-V3 CDNA2 Expert-Grouped Packed-Tail Compact WPR MUL_MAT_ID (GGML_HIP_MMID_COMPACT_WPR)
 struct ggml_backend_cuda_context;
 struct ggml_cgraph;
+struct ggml_cuda_mm_fusion_args_host;
 
 int  ggml_cuda_mmid_compact_wpr_mode();
 bool ggml_cuda_mmid_compact_wpr_enabled();
 bool ggml_cuda_mmid_compact_wpr_applies(ggml_type type, int64_t ne00, int64_t n_experts, int64_t n_tokens, int cc);
+bool ggml_cuda_mmid_compact_fuse_enabled();
+bool ggml_cuda_mmid_compact_wpr_fusion_applies(
+        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst,
+        const ggml_cuda_mm_fusion_args_host * fusion, int cc, int warp_size);
 void ggml_cuda_mmid_compact_prepare(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph);
 
 void ggml_cuda_launch_mmid_compact_pairs(

@@ -13,6 +13,7 @@
 
 #include "ggml.h"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -112,6 +113,15 @@ inline int parse_compact_wpr_mode_env(const char * e) {
     return v <= 0 ? 0 : (v >= 2 ? 2 : 1);
 }
 
+// INK2-MMID-COMPACT-FUSION-1: runtime toggle GGML_HIP_MMID_COMPACT_FUSE.
+// Default ON (1) when unset/empty; =0 disables compact WPR fusion and restores exact 243a429a9 behavior.
+inline bool parse_compact_fuse_env(const char * e) {
+    if (e == nullptr || e[0] == '\0') {
+        return true;
+    }
+    return std::atoi(e) != 0;
+}
+
 inline int compact_wpr_min_batch_for_mode(int mode) {
     return mode >= 2 ? MMID_COMPACT_WIDE_MIN_BATCH : MMID_COMPACT_DEFAULT_MIN_BATCH;
 }
@@ -137,6 +147,91 @@ inline bool compact_wpr_plan_applies(
         return false;
     }
     return true;
+}
+
+inline bool compact_wpr_glu_op_supported(const enum ggml_glu_op glu_op) {
+    return glu_op == GGML_GLU_OP_SWIGLU ||
+           glu_op == GGML_GLU_OP_GEGLU  ||
+           glu_op == GGML_GLU_OP_SWIGLU_OAI;
+}
+
+// Shared host/unit-test eligibility predicate for fused compact WPR MUL_MAT_ID:
+// covers gate+up+{SwiGLU,GeGLU,SwiGLU_OAI} (+ optional per-expert ADD_ID biases) and bias-only MUL_MAT_ID+ADD_ID.
+inline bool compact_wpr_fusion_plan_applies(
+        const enum ggml_type   type,
+        const int64_t          ne00,
+        const int64_t          n_experts,
+        const int64_t          n_tokens,
+        const int64_t          n_expert_used,
+        const int64_t          ne03,
+        const int64_t          ne13,
+        const int64_t          ne3,
+        const int              wpr_mode,
+        const bool             fuse_enabled,
+        const bool             has_gate,
+        const bool             has_x_bias,
+        const bool             has_gate_bias,
+        const bool             has_x_scale,
+        const bool             has_gate_scale,
+        const enum ggml_glu_op glu_op) {
+    if (!fuse_enabled || ne03 != 1 || ne13 != 1 || ne3 != 1) {
+        return false;
+    }
+    if (has_x_scale || has_gate_scale) {
+        return false; // scale fusion is NVFP4-only (not a compact WPR type)
+    }
+    if (!has_gate && !has_x_bias) {
+        return false;
+    }
+    if (has_gate_bias && !has_gate) {
+        return false;
+    }
+    if (has_gate && !compact_wpr_glu_op_supported(glu_op)) {
+        return false;
+    }
+    if (n_expert_used <= 0) {
+        return false;
+    }
+    if (!compact_wpr_plan_applies(type, ne00, n_experts, n_tokens, wpr_mode)) {
+        return false;
+    }
+    const int max_pairs = mmid_compact_max_pairs(
+        static_cast<int>(n_experts), static_cast<int>(n_tokens), static_cast<int>(n_expert_used));
+    return max_pairs > 0 && max_pairs <= MMID_COMPACT_HARD_MAX_PAIRS;
+}
+
+// Scalar reference epilogue matching ggml_cuda_op_{silu,gelu,swiglu_oai}_single in unary.cuh.
+inline float compact_wpr_fusion_epilogue_ref(
+        const float            up_val,
+        const float            gate_val,
+        const bool             has_gate,
+        const float            x_bias_val,
+        const float            gate_bias_val,
+        const enum ggml_glu_op glu_op) {
+    const float u = up_val + x_bias_val;
+    if (!has_gate) {
+        return u;
+    }
+    const float g = gate_val + gate_bias_val;
+    switch (glu_op) {
+        case GGML_GLU_OP_SWIGLU:
+            return u * (g / (1.0f + std::exp(-g)));
+        case GGML_GLU_OP_GEGLU: {
+            constexpr float GELU_COEF_A    = 0.044715f;
+            constexpr float SQRT_2_OVER_PI = 0.79788456080286535587989211986876f;
+            const float gelu_g = 0.5f * g * (1.0f + std::tanh(SQRT_2_OVER_PI * g * (1.0f + GELU_COEF_A * g * g)));
+            return u * gelu_g;
+        }
+        case GGML_GLU_OP_SWIGLU_OAI: {
+            constexpr float alpha = 1.702f;
+            constexpr float limit = 7.0f;
+            const float gc = g < limit ? g : limit;
+            const float uc = u < -limit ? -limit : (u > limit ? limit : u);
+            return (gc / (1.0f + std::exp(-gc * alpha))) * (1.0f + uc);
+        }
+        default:
+            return u * g;
+    }
 }
 
 } // namespace ggml_mmid_compact_detail

@@ -655,6 +655,9 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     # GV-MINMAX-PERSEQ-SPLIT: CPU-only per-sequence min-max KV split planner & online-softmax equivalence suite
     llama_build_and_test(test-gv-minmax-perseq-split.cpp)
     target_include_directories(test-gv-minmax-perseq-split PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+    # INK2-MMID-COMPACT-FUSION-1: CPU-only compact WPR fusion eligibility, env toggle & scalar parity suite
+    llama_build_and_test(test-ink2-mmid-compact-fusion.cpp)
+    target_include_directories(test-ink2-mmid-compact-fusion PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
 endif()
 
 llama_build(test-export-graph-ops.cpp)

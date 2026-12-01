@@ -284,6 +284,60 @@ bool ggml_cuda_mmid_compact_wpr_applies(
 #endif
 }
 
+bool ggml_cuda_mmid_compact_fuse_enabled() {
+#if defined(GGML_USE_HIP)
+    static const bool enabled = [] {
+        return ggml_mmid_compact_detail::parse_compact_fuse_env(std::getenv("GGML_HIP_MMID_COMPACT_FUSE"));
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool ggml_cuda_mmid_compact_wpr_fusion_applies(
+        const ggml_tensor * src0,
+        const ggml_tensor * src1,
+        const ggml_tensor * dst,
+        const ggml_cuda_mm_fusion_args_host * fusion,
+        const int cc,
+        const int warp_size) {
+#if defined(GGML_USE_HIP)
+    if (cc != GGML_CUDA_CC_CDNA2 || warp_size != 64 ||
+        src0 == nullptr || src1 == nullptr || dst == nullptr || fusion == nullptr) {
+        return false;
+    }
+    if (fusion->gate != nullptr &&
+        (fusion->gate->type != src0->type || !ggml_are_same_stride(fusion->gate, src0))) {
+        return false;
+    }
+    if (fusion->x_bias != nullptr &&
+        (fusion->x_bias->type != GGML_TYPE_F32 ||
+         fusion->x_bias->ne[0] != dst->ne[0] || fusion->x_bias->ne[1] != src0->ne[2])) {
+        return false;
+    }
+    if (fusion->gate_bias != nullptr &&
+        (fusion->gate_bias->type != GGML_TYPE_F32 ||
+         fusion->gate_bias->ne[0] != dst->ne[0] || fusion->gate_bias->ne[1] != src0->ne[2])) {
+        return false;
+    }
+    return ggml_mmid_compact_detail::compact_wpr_fusion_plan_applies(
+        src0->type, src0->ne[0], src0->ne[2], dst->ne[2], dst->ne[1],
+        src0->ne[3], src1->ne[3], dst->ne[3],
+        ggml_cuda_mmid_compact_wpr_mode(),
+        ggml_cuda_mmid_compact_fuse_enabled(),
+        fusion->gate       != nullptr,
+        fusion->x_bias     != nullptr,
+        fusion->gate_bias  != nullptr,
+        fusion->x_scale    != nullptr,
+        fusion->gate_scale != nullptr,
+        fusion->glu_op);
+#else
+    GGML_UNUSED_VARS(src0, src1, dst, fusion, cc, warp_size);
+    return false;
+#endif
+}
+
 void ggml_cuda_mmid_compact_prepare(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
 #if defined(GGML_USE_HIP)
     if (ctx.mmid_compact_buf != nullptr || cgraph == nullptr || !ggml_cuda_mmid_compact_wpr_enabled()) {
