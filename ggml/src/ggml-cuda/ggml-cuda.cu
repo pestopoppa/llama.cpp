@@ -5585,14 +5585,24 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             }
         }
 
-        // EVL-02 INK2-FUSE + #27301 add_alloc_dep: keep all fused Inkling-2 anchor inputs & gate_bufs live
-        // until the fused anchor finishes so gallocr never overlays them prematurely.
+        // EVL-02 INK2-FUSE + #27301 add_alloc_dep: keep all gallocr-managed fused Inkling-2 anchor inputs
+        // (including GGML_OP_NONE split-input copies like ROCm0#s_copy_main#0, distances, kq_mask, k_idxs),
+        // gate_bufs, and non-view extra_writes live until the fused anchor finishes so gallocr never overlays them.
         if (ggml_cuda_ink2_fuse_enabled()) {
             ggml_cuda_ink2_plan opt_ink2_plan;
             ggml_cuda_ink2_fuse_plan(cgraph, opt_ink2_plan, /*check_addresses=*/false);
             for (const auto & kv : opt_ink2_plan.anchors) {
                 for (ggml_tensor * root : kv.second.keep_live) {
-                    params->add_alloc_dep(params->user_data, root, kv.second.dst);
+                    if (root != nullptr && root->buffer == nullptr && root->data == nullptr &&
+                        (root->flags & (GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_OUTPUT)) == 0) {
+                        params->add_alloc_dep(params->user_data, root, kv.second.dst);
+                    }
+                }
+                for (const ggml_tensor * ew : kv.second.extra_writes) {
+                    if (ew != nullptr && ew->view_src == nullptr && ew->buffer == nullptr && ew->data == nullptr &&
+                        (ew->flags & (GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_OUTPUT)) == 0) {
+                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(ew), kv.second.dst);
+                    }
                 }
             }
         }

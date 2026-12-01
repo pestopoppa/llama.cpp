@@ -8,6 +8,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 
+#include "../ggml/src/ggml-backend-impl.h"
 #include "../ggml/src/ggml-cuda/inkling2-fuse-plan.h"
 
 #include <algorithm>
@@ -1581,6 +1582,465 @@ static bool test_dspark_taps_materialization(int64_t n_tokens, int64_t n_rs_seq,
     return ok;
 }
 
+// ====================================================================================================
+// Test 4: Exact Inkling-2-Mini (E=2304, 48 visits) split-input copy lifetime & Pass 6 C7R guard test!
+// Models ggml_backend_sched_split_graph host->GPU split-input copies (GGML_OP_NONE, flags == 0,
+// 128-byte HIP alignment, allocated at split start & freed by ggml_gallocr after last original consumer).
+// Verifies BOTH:
+//   (a) Normal path (add_alloc_dep enabled): 0 clobbers, 0 self-aliases, 48/48 direct RS elisions survive;
+//   (b) Negative fail-closed path (omit_rs_alloc_dep=true): gallocr overwrites ROCm0#s_copy_main#0 in visit 47
+//       and Pass 6 MUST catch it, fall back to conv_past (rs_elided == 47), and still yield 0 clobbers!
+// ====================================================================================================
+static bool test_split_input_copy_lifetime_and_pass6_guard(
+        int64_t n_tokens, int64_t n_kv, int64_t n_rs_seq, ggml_type kv_type, bool omit_rs_alloc_dep) {
+    printf("[test_split_input] n_tokens=%lld n_kv=%lld n_rs_seq=%lld kv_type=%s omit_rs_dep=%d ...\n",
+           (long long) n_tokens, (long long) n_kv, (long long) n_rs_seq,
+           ggml_type_name(kv_type), (int) omit_rs_alloc_dep);
+
+    const size_t ctx_size = 256ull * 1024 * 1024;
+    std::vector<uint8_t> mem(ctx_size);
+    ggml_init_params ip = { ctx_size, mem.data(), /*no_alloc=*/true };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_init_params ip_w = { 32ull * 1024 * 1024, nullptr, /*no_alloc=*/true };
+    ggml_context * ctx_w = ggml_init(ip_w);
+    if (!ctx || !ctx_w) return false;
+
+    ink2_graph_builder b;
+    b.ctx        = ctx;
+    b.gf         = ggml_new_graph_custom(ctx, 65536, false);
+    b.E          = 2304;
+    b.nh         = 24;
+    b.nk         = 8;
+    b.hd         = 128;
+    b.nr         = 16;
+    b.extent     = 1024;
+    b.n_kv       = n_kv;
+    b.gate_rank  = 64;
+    b.n_expert   = 128;
+    b.n_exp_used = 8;
+    b.n_ff_exp   = 1152;
+    b.n_tokens   = n_tokens;
+    b.n_rs_seq   = n_rs_seq;
+    b.kv_type    = kv_type;
+
+    const int64_t E = b.E, nh = b.nh, nk = b.nk, hd = b.hd, kv = nk * hd, nr = b.nr;
+    const int64_t sconv_ch = 2 * kv + 2 * E;
+    const int64_t rs_rows  = std::max<int64_t>(1, n_rs_seq + 1);
+    const bool use_chunked_full = (n_tokens > 32);
+
+    // Pre-allocated weights & persistent caches (non-null data, NOT managed by gallocr)
+    auto * w_norm    = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, E);
+    auto * w_q       = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, E, nh * hd);
+    auto * w_k       = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, E, kv);
+    auto * w_v       = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, E, kv);
+    auto * w_o       = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, nh * hd, E);
+    auto * w_gate    = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, E, nh * hd);
+    auto * w_rel     = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, E, nh * nr);
+    auto * w_rel_b   = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, nr, b.extent);
+    auto * w_q_clip  = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, hd, nh);
+    auto * w_r_clip  = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, nr, nh);
+    auto * w_sink    = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, E, nh);
+    auto * w_k_conv  = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, b.kernel, kv);
+    auto * w_v_conv  = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, b.kernel, kv);
+    auto * w_kc_proj = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, E, b.kernel * nk);
+    auto * w_vc_proj = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, E, b.kernel * nk);
+    auto * w_ap_conv = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, b.kernel, E);
+    auto * w_fp_conv = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, b.kernel, E);
+    auto * w_ar_q1   = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, E, 1);
+    auto * w_ar_q3   = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, E, 3);
+    auto * w_fr_q    = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, E);
+    auto * w_router  = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, E, b.n_expert);
+    auto * w_exp_b   = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, b.n_expert);
+    auto * w_gu      = ggml_new_tensor_3d(ctx_w, GGML_TYPE_F32, E, 2 * b.n_ff_exp, b.n_expert);
+    auto * w_down    = ggml_new_tensor_3d(ctx_w, GGML_TYPE_F32, b.n_ff_exp, E, b.n_expert);
+    auto * w_msg_q   = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, E, 4);
+    auto * w_cd      = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, 2 * E, b.gate_rank);
+    auto * w_cg      = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, b.gate_rank, E);
+    auto * w_cf      = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, b.gate_rank, E);
+    auto * w_out     = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, E, 201024);
+    auto * w_embd    = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, E, 201024);
+
+    std::vector<ggml_tensor *> rs_states(48), k_caches(48), v_caches(48);
+    for (int il = 0; il < 48; ++il) {
+        rs_states[il] = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, (b.kernel - 1) * sconv_ch, rs_rows);
+        k_caches[il]  = ggml_new_tensor_2d(ctx_w, kv_type, kv, b.n_kv);
+        v_caches[il]  = ggml_new_tensor_2d(ctx_w, kv_type, kv, b.n_kv);
+    }
+    uintptr_t w_addr = 0x700000000000ull;
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx_w); t != nullptr; t = ggml_get_next_tensor(ctx_w, t)) {
+        t->data = (void *) w_addr;
+        w_addr += (ggml_nbytes(t) + 4095) & ~size_t(4095);
+    }
+
+    // Split-input copies in exact Inkling-2-Mini first-use order (GGML_OP_NONE, flags == 0, buffer == NULL!)
+    auto make_split_copy = [&](ggml_type type, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, const char * name) {
+        ggml_tensor * t = ggml_new_tensor_4d(ctx, type, ne0, ne1, ne2, ne3);
+        ggml_set_name(t, name);
+        return t;
+    };
+    auto * inp_tokens   = make_split_copy(GGML_TYPE_I32, n_tokens, 1, 1, 1, "ROCm0#inp_tokens#0");
+    auto * inp_pos      = make_split_copy(GGML_TYPE_I32, n_tokens, 1, 1, 1, "ROCm0#inp_pos#0");
+    auto * rs_main      = make_split_copy(GGML_TYPE_I32, 1, 1, 1, 1, "ROCm0#s_copy_main#0");
+    auto * dist_swa     = make_split_copy(GGML_TYPE_I32, n_kv, n_tokens, 1, 1, "ROCm0#dist_swa#0");
+    auto * kq_mask_swa  = make_split_copy(GGML_TYPE_F16, n_kv, n_tokens, 1, 1, "ROCm0#kq_mask_swa#0");
+    auto * k_idxs_swa   = make_split_copy(GGML_TYPE_I64, n_tokens, 1, 1, 1, "ROCm0#k_idxs_swa#0");
+    auto * dist_full    = make_split_copy(GGML_TYPE_I32, n_kv, n_tokens, 1, 1, "ROCm0#dist_full#0");
+    auto * kq_mask_full = make_split_copy(GGML_TYPE_F16, n_kv, n_tokens, 1, 1, "ROCm0#kq_mask_full#0");
+    auto * k_idxs_full  = make_split_copy(GGML_TYPE_I64, n_tokens, 1, 1, 1, "ROCm0#k_idxs_full#0");
+    auto * out_ids      = make_split_copy(GGML_TYPE_I32, 1, 1, 1, 1, "ROCm0#inp_out_ids#0");
+    auto * self_rows    = make_split_copy(GGML_TYPE_I32, n_tokens, 1, 1, 1, "ROCm0#attn_inp_rows#0");
+    std::vector<ggml_tensor *> split_copies = {
+        inp_tokens, inp_pos, rs_main, dist_swa, kq_mask_swa, k_idxs_swa,
+        dist_full, kq_mask_full, k_idxs_full, out_ids
+    };
+    if (use_chunked_full) split_copies.push_back(self_rows);
+
+    ggml_tensor * cur = b.build_norm(ggml_get_rows(ctx, w_embd, inp_tokens), w_norm);
+    ggml_tensor * tau = ggml_scale_bias(ctx, ggml_cast(ctx, inp_pos, GGML_TYPE_F32), 1.0f, 1.0f);
+    tau = ggml_log(ctx, ggml_clamp(ctx, ggml_scale(ctx, tau, 1.0f / 8192.0f), 1.0f, INFINITY));
+    tau = ggml_reshape_3d(ctx, ggml_scale_bias(ctx, tau, 0.1f, 1.0f), 1, 1, n_tokens);
+    ggml_build_forward_expand(b.gf, tau);
+
+    ggml_tensor * last_gr = nullptr;
+    auto build_visit = [&](int il, int ip_idx, ggml_tensor * c_in, std::vector<ggml_tensor *> & blocks, ggml_tensor * messages) -> ggml_tensor * {
+        const bool swa = ((ip_idx % 6) != 5);
+        auto message = [&](int c) {
+            auto * v = ggml_view_2d(ctx, messages, E, n_tokens, messages->nb[2], c * messages->nb[1]);
+            return ggml_is_contiguous(v) ? v : ggml_cont(ctx, v);
+        };
+        auto * state  = rs_states[il];
+        auto * states = ggml_reshape_2d(ctx, state, (b.kernel - 1) * sconv_ch, state->ne[1]);
+        auto * state_zero = ggml_view_1d(ctx, states, (b.kernel - 1) * sconv_ch, 0);
+        ggml_build_forward_expand(b.gf, ggml_scale_inplace(ctx, state_zero, 0));
+        auto * gr = ggml_get_rows(ctx, states, rs_main);
+        ggml_build_forward_expand(b.gf, gr);
+        last_gr = gr;
+        auto * history = ggml_reshape_3d(ctx, gr, b.kernel - 1, sconv_ch, 1);
+
+        auto * residual = c_in;
+        ggml_tensor * inputs[3] = { c_in, c_in, c_in };
+        if (ip_idx > 0) {
+            auto * mixed = b.mix(blocks, c_in, swa ? w_ar_q1 : w_ar_q3);
+            if (swa) {
+                auto * v = ggml_view_2d(ctx, mixed, E, n_tokens, mixed->nb[2], 0);
+                inputs[0] = inputs[1] = inputs[2] = ggml_is_contiguous(v) ? v : ggml_cont(ctx, v);
+            } else {
+                for (int j = 0; j < 3; ++j) {
+                    auto * v = ggml_view_2d(ctx, mixed, E, n_tokens, mixed->nb[2], j * mixed->nb[1]);
+                    inputs[j] = ggml_is_contiguous(v) ? v : ggml_cont(ctx, v);
+                }
+            }
+        }
+        if (messages) {
+            for (int j = 0; j < 3; ++j) {
+                inputs[j] = b.control(inputs[j], message(j), w_cd, w_cg, w_cf);
+                ggml_build_forward_expand(b.gf, inputs[j]);
+            }
+        }
+        if (swa && messages) {
+            for (int j = 0; j < 3; ++j) {
+                inputs[j] = b.build_norm(inputs[j], w_norm);
+                ggml_build_forward_expand(b.gf, inputs[j]);
+            }
+        } else if (swa) {
+            inputs[0] = b.build_norm(inputs[0], w_norm);
+            inputs[1] = inputs[2] = inputs[0];
+        } else {
+            for (int j = 0; j < 3; ++j) {
+                inputs[j] = b.build_norm(inputs[j], w_norm);
+                ggml_build_forward_expand(b.gf, inputs[j]);
+            }
+        }
+
+        auto * q = ggml_mul_mat(ctx, w_q, inputs[0]);
+        auto * k = b.convolve(ggml_mul_mat(ctx, w_k, inputs[1]), w_k_conv,
+                              swa ? nullptr : ggml_mul_mat(ctx, w_kc_proj, inputs[1]), state, history, 0, 1);
+        auto * v = b.convolve(ggml_mul_mat(ctx, w_v, inputs[2]), w_v_conv,
+                              swa ? nullptr : ggml_mul_mat(ctx, w_vc_proj, inputs[2]), state, history, kv, 1);
+        auto * r = ggml_mul_mat(ctx, w_rel, inputs[0]);
+
+        q = b.clip(ggml_reshape_3d(ctx, q, hd, nh, n_tokens), w_q_clip, b.qk_clip);
+        k = b.clip(ggml_reshape_3d(ctx, k, hd, nk, n_tokens), nullptr, b.qk_clip);
+        v = ggml_rms_norm(ctx, ggml_reshape_3d(ctx, v, hd, nk, n_tokens), b.rms_eps);
+        r = b.clip(ggml_reshape_3d(ctx, r, nr, nh, n_tokens), w_r_clip, b.rel_clip);
+        if (!swa) {
+            q = ggml_mul(ctx, q, tau);
+            r = ggml_mul(ctx, r, tau);
+        }
+
+        auto * sinks = ggml_mul_mat(ctx, w_sink, inputs[0]);
+        auto * table = ggml_mul_mat(ctx, ggml_pad(ctx, w_rel_b, 0, 1, 0, 0), r);
+        table = ggml_sub(ctx, table, ggml_reshape_3d(ctx, sinks, 1, nh, n_tokens));
+        table = ggml_cont(ctx, ggml_permute(ctx, table, 1, 0, 2, 3));
+
+        ggml_tensor * mask = swa ? kq_mask_swa : kq_mask_full;
+        ggml_tensor * dist = swa ? dist_swa : dist_full;
+        ggml_tensor * fa_mask = nullptr;
+        if (!use_chunked_full || swa) {
+            auto * bias = ggml_get_rows(ctx, table, dist);
+            bias = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_4d(ctx, bias, nh, b.n_kv, n_tokens, 1), 2, 0, 1, 3));
+            fa_mask = ggml_cast(ctx, ggml_add(ctx, bias, ggml_cast(ctx, mask, GGML_TYPE_F32)), GGML_TYPE_F16);
+        } else {
+            const int64_t n_rows = std::max<int64_t>(32, (n_tokens + 31) / 32);
+            ggml_tensor * rel_pos = ggml_cont(ctx, dist);
+            fa_mask = ggml_repeat_4d(ctx, mask, b.n_kv, n_tokens, nh, 1);
+            for (int64_t i0 = 0; i0 < n_tokens; i0 += n_rows) {
+                const int64_t n = std::min(n_rows, n_tokens - i0);
+                auto * bc = ggml_view_4d(ctx, table, nh, table->ne[1], n, 1, table->nb[1], table->nb[2], n_tokens * table->nb[2], i0 * table->nb[2]);
+                auto * pc = ggml_view_3d(ctx, rel_pos, b.n_kv, n, 1, rel_pos->nb[1], n_tokens * rel_pos->nb[1], i0 * rel_pos->nb[1]);
+                auto * mc = ggml_view_4d(ctx, mask, b.n_kv, n, 1, 1, mask->nb[1], mask->nb[2], mask->nb[3], i0 * mask->nb[1]);
+                auto * cb = ggml_add(ctx, ggml_cont(ctx, ggml_permute(ctx, ggml_get_rows(ctx, bc, pc), 2, 0, 1, 3)), ggml_cast(ctx, mc, GGML_TYPE_F32));
+                fa_mask = ggml_set_rows(ctx, fa_mask, cb, ggml_view_1d(ctx, self_rows, n, i0 * ggml_element_size(self_rows)));
+                ggml_build_forward_expand(b.gf, fa_mask);
+            }
+        }
+        if (!b.zero_sinks) b.zero_sinks = ggml_fill(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nh), 0.0f);
+
+        auto * k_sr = ggml_set_rows(ctx, k_caches[il], ggml_view_2d(ctx, k, kv, n_tokens, k->nb[2], 0), swa ? k_idxs_swa : k_idxs_full);
+        auto * v_sr = ggml_set_rows(ctx, v_caches[il], ggml_view_2d(ctx, v, kv, n_tokens, v->nb[2], 0), swa ? k_idxs_swa : k_idxs_full);
+        ggml_build_forward_expand(b.gf, k_sr);
+        ggml_build_forward_expand(b.gf, v_sr);
+
+        auto * fa = ggml_flash_attn_ext(ctx,
+            ggml_permute(ctx, q, 0, 2, 1, 3),
+            ggml_permute(ctx, ggml_reshape_3d(ctx, k_caches[il], hd, nk, b.n_kv), 0, 2, 1, 3),
+            ggml_permute(ctx, ggml_reshape_3d(ctx, v_caches[il], hd, nk, b.n_kv), 0, 2, 1, 3),
+            fa_mask, 1.0f / sqrtf((float) hd), 0.0f, 0.0f);
+        ggml_flash_attn_ext_add_sinks(fa, b.zero_sinks);
+        auto * co = ggml_reshape_2d(ctx, fa, nh * hd, n_tokens);
+        co = ggml_mul(ctx, co, ggml_sigmoid(ctx, ggml_mul_mat(ctx, w_gate, inputs[0])));
+        co = b.convolve(ggml_mul_mat(ctx, w_o, co), w_ap_conv, nullptr, state, history, 2 * kv, 1);
+        if ((uint32_t) ip_idx % b.block_size == 0) {
+            blocks.push_back(residual);
+        } else {
+            co = ggml_add(ctx, residual, co);
+        }
+
+        residual = co;
+        co = ggml_reshape_2d(ctx, b.mix(blocks, co, w_fr_q), E, n_tokens);
+        if (messages) co = b.control(co, message(3), w_cd, w_cg, w_cf);
+        co = b.build_norm(co, w_norm);
+        co = b.build_moe_situ(co, w_router, w_exp_b, w_gu, w_down);
+        co = b.convolve(co, w_fp_conv, nullptr, state, history, 2 * kv + E, 1);
+        co = ggml_add(ctx, residual, co);
+        return co;
+    };
+
+    std::vector<ggml_tensor *> blocks;
+    for (int il = 0; il < 6; ++il) cur = build_visit(il, il, cur, blocks, nullptr);
+    ggml_tensor * prelude = cur;
+    const auto prelude_blocks = blocks;
+    for (int pass = 0; pass < 3; ++pass) {
+        std::vector<ggml_tensor *> bank;
+        ggml_tensor * bank_out = nullptr;
+        if (pass > 0) {
+            bank.assign(blocks.begin() + prelude_blocks.size() + 1, blocks.end());
+            bank_out = cur;
+            cur      = prelude;
+            blocks   = prelude_blocks;
+        }
+        for (int ip_idx = 6; ip_idx < 18; ++ip_idx) {
+            const int il = (pass == 0) ? ip_idx : (24 + (pass - 1) * 12 + (ip_idx - 6));
+            cur = (pass == 0) ? build_visit(il, ip_idx, cur, blocks, nullptr)
+                              : build_visit(il, ip_idx, cur, blocks, b.mix(bank, bank_out, w_msg_q));
+        }
+    }
+    for (int il = 18; il < 24; ++il) cur = build_visit(il, il, cur, blocks, nullptr);
+    cur = b.build_norm(ggml_reshape_2d(ctx, b.mix(blocks, cur, w_fr_q), E, n_tokens), w_norm);
+    cur = ggml_get_rows(ctx, cur, out_ids);
+    cur = ggml_mul_mat(ctx, w_out, cur);
+    cur = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, cur, 1.0f / 30.0f)), 30.0f);
+    ggml_set_output(cur);
+    ggml_build_forward_expand(b.gf, cur);
+
+    // Phase A: graph_optimize (check_addresses=false)
+    ggml_cuda_ink2_plan plan_opt;
+    ggml_ink2_fuse_plan_build(b.gf, plan_opt, /*check_addresses=*/false);
+
+    // Verify split-input copy rs_main IS present in keep_live of fused convolves!
+    bool ok = true;
+    int rs_kl_count = 0;
+    for (const auto & kvp : plan_opt.anchors) {
+        if (kvp.second.kind == INK2_FUSE_CONVOLVE) {
+            for (ggml_tensor * kl : kvp.second.keep_live) {
+                if (kl == rs_main) rs_kl_count++;
+            }
+        }
+    }
+    if (rs_kl_count != 192) {
+        fprintf(stderr, "FAIL: expected rs_main in keep_live of all 192 CONVOLVEs, got %d\n", rs_kl_count);
+        ok = false;
+    }
+
+    // Build allocation graph mirroring ggml_backend_sched_alloc_graph + ggml_backend_cuda_graph_optimize
+    std::unordered_map<const ggml_tensor *, std::vector<ggml_tensor *>> alloc_deps;
+    for (const auto & kvp : plan_opt.anchors) {
+        auto & vec = alloc_deps[kvp.second.dst];
+        for (ggml_tensor * kl : kvp.second.keep_live) {
+            if (omit_rs_alloc_dep && kl == rs_main) continue;
+            if (kl != nullptr && kl->buffer == nullptr && kl->data == nullptr &&
+                (kl->flags & (GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_OUTPUT)) == 0 &&
+                std::find(vec.begin(), vec.end(), kl) == vec.end()) {
+                vec.push_back(kl);
+            }
+        }
+        for (const ggml_tensor * ew : kvp.second.extra_writes) {
+            if (ew != nullptr && ew->view_src == nullptr && ew->buffer == nullptr && ew->data == nullptr &&
+                (ew->flags & (GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_OUTPUT)) == 0) {
+                ggml_tensor * ewm = const_cast<ggml_tensor *>(ew);
+                if (std::find(vec.begin(), vec.end(), ewm) == vec.end()) vec.push_back(ewm);
+            }
+        }
+    }
+    ggml_cgraph * gf_alloc = ggml_new_graph_custom(ctx, b.gf->n_nodes + 32768, false);
+    for (ggml_tensor * sc : split_copies) {
+        gf_alloc->nodes[gf_alloc->n_nodes++] = sc;
+    }
+    for (int i = 0; i < b.gf->n_nodes; ++i) {
+        ggml_tensor * node = b.gf->nodes[i];
+        gf_alloc->nodes[gf_alloc->n_nodes++] = node;
+        auto dit = alloc_deps.find(node);
+        if (dit != alloc_deps.end()) {
+            const auto & keep = dit->second;
+            for (size_t k = 0; k < keep.size(); k += GGML_MAX_SRC) {
+                ggml_tensor * dep = ggml_view_tensor(ctx, keep[k]);
+                for (size_t s = 0; s < GGML_MAX_SRC && k + s < keep.size(); ++s) dep->src[s] = keep[k + s];
+                gf_alloc->nodes[gf_alloc->n_nodes++] = dep;
+            }
+        }
+    }
+
+    // Use exact HIP 128-byte alignment (ggml_backend_cuda_buffer_type_get_alignment == 128)
+    static ggml_backend_buffer_type hip_align_buft;
+    static ggml_backend_buffer_type_i hip_align_iface;
+    hip_align_buft = *ggml_backend_cpu_buffer_type();
+    hip_align_iface = hip_align_buft.iface;
+    hip_align_iface.get_alignment = [](ggml_backend_buffer_type_t) -> size_t { return 128; };
+    hip_align_buft.iface = hip_align_iface;
+
+    ggml_gallocr_t allocr = ggml_gallocr_new(&hip_align_buft);
+    if (!ggml_gallocr_alloc_graph(allocr, gf_alloc)) {
+        fprintf(stderr, "FAIL: ggml_gallocr_alloc_graph failed\n");
+        ok = false;
+    }
+
+    // Phase B: graph_compute (check_addresses=true)
+    ggml_cuda_ink2_plan plan_run;
+    ggml_ink2_fuse_plan_build(b.gf, plan_run, /*check_addresses=*/true);
+
+    // Exhaustive ground-truth memory hazard audit across every executed node & fused anchor!
+    std::unordered_map<const ggml_tensor *, int> actual_prod_pos;
+    for (int i = 0; i < b.gf->n_nodes; ++i) {
+        const ggml_tensor * n = b.gf->nodes[i];
+        if (!n) continue;
+        auto ait = plan_run.anchors.find(n);
+        if (ait != plan_run.anchors.end()) {
+            actual_prod_pos[ait->second.dst] = i;
+            for (const ggml_tensor * ew : ait->second.extra_writes) actual_prod_pos[ew] = i;
+        } else if (!plan_run.skip.count(n) && !is_noop(n)) {
+            actual_prod_pos[n] = i;
+        }
+    }
+
+    struct write_ev { int pos; const ggml_tensor * t; };
+    std::vector<write_ev> writes;
+    int n_clobbers = 0;
+    int n_self_alias = 0;
+    for (int i = 0; i < b.gf->n_nodes; ++i) {
+        const ggml_tensor * n = b.gf->nodes[i];
+        if (!n || is_noop(n) || ggml_nelements(n) == 0 || plan_run.skip.count(n)) continue;
+        auto ait = plan_run.anchors.find(n);
+        if (ait != plan_run.anchors.end()) {
+            const auto & an = ait->second;
+            std::vector<const ggml_tensor *> reads;
+            auto add_r = [&](const ggml_tensor * t) { if (t) reads.push_back(t); };
+            switch (an.kind) {
+                case INK2_FUSE_SITU: add_r(an.situ_gate); add_r(an.situ_up); break;
+                case INK2_FUSE_CLIP: add_r(an.clip_in); add_r(an.clip_scale); add_r(an.clip_tau); break;
+                case INK2_FUSE_REL_BIAS_FA_MASK:
+                    add_r(an.rb_rel_bias); add_r(an.rb_r); add_r(an.rb_sinks);
+                    add_r(an.rb_distances); add_r(an.rb_mask);
+                    add_r(an.rb_r_scale); add_r(an.rb_r_tau); break;
+                case INK2_FUSE_CONVOLVE:
+                    add_r(an.conv_cur);
+                    if (an.conv_rs_get_rows) { add_r(an.conv_state_buf); add_r(an.conv_rs_idxs); }
+                    else { add_r(an.conv_past); }
+                    add_r(an.conv_weight); add_r(an.conv_dynamic);
+                    add_r(an.conv_res); add_r(an.conv_kv_idxs); break;
+                case INK2_FUSE_MIX:
+                    for (int m = 0; m < an.mix_M; ++m) add_r(an.mix_states[m]);
+                    add_r(an.mix_query);
+                    if (an.mix_has_norm) for (int j = 0; j < an.mix_n_norm_outs; ++j) add_r(an.mix_norm_gamma[j]);
+                    break;
+                case INK2_FUSE_CONTROL:
+                case INK2_FUSE_CONTROL_3X:
+                    for (int c = 0; c < an.ctrl_count; ++c) {
+                        add_r(an.ctrl[c].cur); add_r(an.ctrl[c].msg);
+                        add_r(an.ctrl[c].w_down); add_r(an.ctrl[c].w_gain); add_r(an.ctrl[c].w_forget);
+                    } break;
+                case INK2_FUSE_RMS_NORM_3X:
+                    for (int j = 0; j < 3; ++j) { add_r(an.rn3_x[j]); add_r(an.rn3_gamma[j]); }
+                    break;
+                default: break;
+            }
+            for (const ggml_tensor * t : reads) {
+                const ggml_tensor * root = t;
+                while (root->view_src) root = root->view_src;
+                const int ppos = actual_prod_pos.count(root) ? actual_prod_pos[root] : -1;
+                for (const auto & we : writes) {
+                    if (we.pos <= ppos) continue;
+                    if (ggml_ink2_plan_detail::ranges_overlap(we.t, t)) {
+                        if (an.kind == INK2_FUSE_CONVOLVE && t == an.conv_state_buf) continue;
+                        fprintf(stderr, "FAIL: CLOBBER at anchor pos=%d kind=%d input=%s overwritten by pos=%d!\n",
+                                i, (int) an.kind, t->name, we.pos);
+                        n_clobbers++;
+                        break;
+                    }
+                }
+                if (ggml_ink2_plan_detail::ranges_overlap(an.dst, t)) {
+                    if (!(an.kind == INK2_FUSE_CLIP && t == an.clip_in && an.dst->data == t->data)) {
+                        fprintf(stderr, "FAIL: SELF-ALIAS at anchor pos=%d kind=%d input=%s!\n", i, (int) an.kind, t->name);
+                        n_self_alias++;
+                    }
+                }
+            }
+            writes.push_back({ i, an.dst });
+            for (const ggml_tensor * ew : an.extra_writes) writes.push_back({ i, ew });
+        } else {
+            const ggml_tensor * w = (n->op == GGML_OP_CPY && n->src[1] && n->src[1] != n) ? n->src[1] : n;
+            writes.push_back({ i, w });
+        }
+    }
+
+    if (n_clobbers != 0 || n_self_alias != 0) {
+        ok = false;
+    }
+    if (!omit_rs_alloc_dep) {
+        if (plan_run.n_unsafe != 0 || plan_run.n_conv_rs_elided != 48 ||
+            plan_run.anchors.size() != plan_opt.anchors.size()) {
+            fprintf(stderr, "FAIL: normal split-input path expected unsafe=0 rs_elided=48 anchors=%zu, got unsafe=%d rs_elided=%d anchors=%zu\n",
+                    plan_opt.anchors.size(), plan_run.n_unsafe, plan_run.n_conv_rs_elided, plan_run.anchors.size());
+            ok = false;
+        }
+    } else {
+        // Negative fail-closed test: without add_alloc_dep on rs_main, gallocr overwrites rs_main in visit 47
+        // and Pass 6 MUST catch it, leaving visit 47's last_gr un-elided (rs_elided == 47) with 0 clobbers!
+        if (plan_run.n_conv_rs_elided != 47 || plan_run.skip.count(last_gr) != 0) {
+            fprintf(stderr, "FAIL: fail-closed Pass 6 guard expected rs_elided=47 and last_gr un-elided, got rs_elided=%d last_gr_skipped=%zu\n",
+                    plan_run.n_conv_rs_elided, plan_run.skip.count(last_gr));
+            ok = false;
+        }
+    }
+    printf("  %s anchors=%zu unsafe=%d rs_elided=%d clobbers=%d self_alias=%d\n",
+           ok ? "PASS" : "FAIL", plan_run.anchors.size(), plan_run.n_unsafe,
+           plan_run.n_conv_rs_elided, n_clobbers, n_self_alias);
+
+    ggml_gallocr_free(allocr);
+    ggml_free(ctx_w);
+    ggml_free(ctx);
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -1595,6 +2055,13 @@ int main() {
     ok &= test_dspark_taps_materialization(1, 7, GGML_TYPE_F16);
     ok &= test_dspark_taps_materialization(8, 7, GGML_TYPE_F16);
     ok &= test_dspark_taps_materialization(8, 7, GGML_TYPE_Q8_0);
+    // Split-input copy (ROCm0#s_copy_main#0 / dist / kq_mask / k_idxs) lifetime + Pass 6 C7R fail-closed tests
+    ok &= test_split_input_copy_lifetime_and_pass6_guard(1,   256, 0, GGML_TYPE_Q8_0, /*omit_rs_alloc_dep=*/false);
+    ok &= test_split_input_copy_lifetime_and_pass6_guard(1,   32,  0, GGML_TYPE_F16,  /*omit_rs_alloc_dep=*/false);
+    ok &= test_split_input_copy_lifetime_and_pass6_guard(8,   256, 7, GGML_TYPE_Q8_0, /*omit_rs_alloc_dep=*/false);
+    ok &= test_split_input_copy_lifetime_and_pass6_guard(512, 512, 0, GGML_TYPE_Q8_0, /*omit_rs_alloc_dep=*/false);
+    ok &= test_split_input_copy_lifetime_and_pass6_guard(1,   256, 0, GGML_TYPE_Q8_0, /*omit_rs_alloc_dep=*/true);
+    ok &= test_split_input_copy_lifetime_and_pass6_guard(8,   256, 7, GGML_TYPE_Q8_0, /*omit_rs_alloc_dep=*/true);
 
     if (!ok) {
         fprintf(stderr, "test-inkling2-fuse-plan: FAILED\n");
