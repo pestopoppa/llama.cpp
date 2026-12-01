@@ -1,5 +1,5 @@
 // [TAG_FA_SPLIT_KV_OVERRIDE] per-node override of the CPU split-KV flash-attention decode path
-// (Q38FN-DRAFT-SPLITKV). Checks: setter/getter round trip on op_params[5], default 0, and that a
+// (Q38FN-DRAFT-SPLITKV). Checks: setter/getter round trip on op_params[6], default 0, and that a
 // single-row decode at n_kv >= 512 gives the same result (to f32 reduction-order tolerance) with the
 // override forced on (1), forced off (2) and unset (0): on vs off differ only by the f16-V accumulation order
 // (tolerance 2e-3 abs on O(0.1) outputs); unset must equal one of them exactly.

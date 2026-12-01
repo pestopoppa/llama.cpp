@@ -13,6 +13,7 @@
 // (few query tokens) splits the chunk loop across workgroups and merges partials in a second kernel.
 
 #include "qsa-sparse.cuh"
+#include "qsa-sparse-plan.h"
 
 #include <cmath>
 #include <cstdlib>
@@ -50,41 +51,7 @@ static bool qsa_debug() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// pattern match
-
-static const ggml_tensor * qsa_strip_views(const ggml_tensor * t) {
-    while (t && (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE)) {
-        t = t->src[0];
-    }
-    return t;
-}
-
-static const ggml_tensor * qsa_strip_views_cpy(const ggml_tensor * t) {
-    while (t && (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_CPY || t->op == GGML_OP_CONT)) {
-        t = t->src[0];
-    }
-    return t;
-}
-
-static bool qsa_is_fill(const ggml_tensor * t, float value) {
-    if (!t || t->op != GGML_OP_FILL) {
-        return false;
-    }
-    const float c = ggml_get_op_params_f32(t, 0);
-    if (std::isinf(value)) {
-        return std::isinf(c) && ((c < 0) == (value < 0));
-    }
-    return c == value;
-}
-
-static bool qsa_on_device(const ggml_tensor * t) {
-    return t && t->data && t->buffer && !ggml_backend_buffer_is_host(t->buffer);
-}
-
-struct qsa_match {
-    const ggml_tensor * top_k; // I32 [width, n_tps, n_stream, 1] (view)
-    const ggml_tensor * mask;  // F16 [n_kv, >=n_tps, 1, n_stream or 1]
-};
+// pattern match (shared with CPU fold-guard unit test via qsa-sparse-plan.h)
 
 // why the last FA node was not fused (GGML_CUDA_QSA_SPARSE_DEBUG=1 prints it)
 static void qsa_reject(const ggml_tensor * fa, const char * why) {
@@ -96,40 +63,9 @@ static void qsa_reject(const ggml_tensor * fa, const char * why) {
     }
 }
 
-// FA mask = ADD(VIEW(SET_ROWS(dst=VIEW(FILL(-inf)), values=FILL(0), idx=VIEW(top_k))), kq_mask), possibly behind a cast/cont.
-// ggml_set_rows(a, b, c) stores src[0] = b (values), src[1] = c (indices), src[2] = a (destination).
-static bool qsa_match_mask(const ggml_tensor * fa, qsa_match & m) {
-    const ggml_tensor * mask = fa->src[3];
-    if (!mask) {
-        qsa_reject(fa, "no mask"); return false;
-    }
-    const ggml_tensor * add = qsa_strip_views_cpy(mask);
-    if (!add || add->op != GGML_OP_ADD) {
-        qsa_reject(fa, "mask is not an ADD"); return false;
-    }
-    const char * why = "no SET_ROWS operand";
-    for (int side = 0; side < 2; ++side) {
-        const ggml_tensor * sr   = qsa_strip_views(add->src[side]);
-        const ggml_tensor * base = add->src[1 - side];
-        if (!sr || sr->op != GGML_OP_SET_ROWS || !base) {
-            continue;
-        }
-        if (!qsa_is_fill(qsa_strip_views(sr->src[2]), -INFINITY)) {
-            why = "SET_ROWS destination is not FILL(-inf)"; continue;
-        }
-        if (!qsa_is_fill(qsa_strip_views(sr->src[0]), 0.0f)) {
-            why = "SET_ROWS values are not FILL(0)"; continue;
-        }
-        // rows of size 1: [1, n_kv, n_batch, n_stream]
-        if (sr->ne[0] != 1) {
-            why = "SET_ROWS rows are not of size 1"; continue;
-        }
-        m.top_k = sr->src[1];
-        m.mask  = base;
-        return true;
-    }
-    qsa_reject(fa, why);
-    return false;
+static bool qsa_strict_guard() {
+    static const bool v = qsa_env_int("GGML_CUDA_QSA_SPARSE_STRICT", 1) != 0;
+    return v;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -456,42 +392,36 @@ bool ggml_cuda_qsa_sparse_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         return false;
     }
 
-    const ggml_tensor * q = dst->src[0];
-    const ggml_tensor * k = dst->src[1];
-    const ggml_tensor * v = dst->src[2];
-
-    if (dst->src[4] != nullptr) { // sinks
-        return false;
+    // [FOLD-GUARD-H12] Shared H12 fusion predicate + loud slot-4 clobber / mask-mismatch guard
+    const ggml_qsa_h12_plan_result plan = ggml_qsa_h12_plan(
+            dst, qsa_min_kv_ratio(), qsa_max_tokens(), /*require_device_mem=*/ true);
+    if (plan.status == GGML_QSA_H12_ERROR_SLOT4_CLOBBER) {
+        GGML_ABORT("FOLD-GUARD-H12: %s at %s (op_params[4]=%d, op_params[5]=%d)",
+                   plan.why, dst->name, plan.n_kv_max, plan.n_seq);
     }
-
-    float scale, max_bias, softcap;
-    memcpy(&scale,    (const float *) dst->op_params + 0, sizeof(float));
-    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
-    memcpy(&softcap,  (const float *) dst->op_params + 2, sizeof(float));
-    if (max_bias != 0.0f || softcap != 0.0f) {
-        return false;
-    }
-
-    qsa_match m;
-    if (!qsa_match_mask(dst, m)) {
-        return false;
-    }
-    // the data come from the FA node's own extra sources (set by the model graph): only they are guaranteed
-    // to be alive (allocator) and resident on this backend (scheduler copies) when the FA runs. The mask chain
-    // tensors may already have been overwritten. The chain must name the same tensors (by shape/type/view_src).
-    const ggml_tensor * tk   = dst->src[5];
-    const ggml_tensor * mask = dst->src[6];
-    if (!tk || !mask) {
-        qsa_reject(dst, "FA carries no src[5]/src[6] (top_k, base mask) edge"); return false;
-    }
-    if (!ggml_are_same_shape(tk, m.top_k) || tk->type != m.top_k->type || !ggml_are_same_shape(mask, m.mask) || mask->type != m.mask->type) {
-        qsa_reject(dst, "src[5]/src[6] do not match the mask chain"); return false;
-    }
-    for (int i = 7; i < GGML_MAX_SRC; ++i) {
-        if (dst->src[i]) {
-            qsa_reject(dst, "unexpected extra FA source"); return false;
+    if (plan.status == GGML_QSA_H12_ERROR_MASK_MISMATCH) {
+        if (qsa_strict_guard()) {
+            GGML_ABORT("FOLD-GUARD-H12: %s at %s (op_params[4]=%d, op_params[5]=%d)",
+                       plan.why, dst->name, plan.n_kv_max, plan.n_seq);
         }
+        qsa_reject(dst, plan.why);
+        return false;
     }
+    if (plan.status != GGML_QSA_H12_FUSE) {
+        if (plan.why) {
+            qsa_reject(dst, plan.why);
+        }
+        return false;
+    }
+
+    const ggml_tensor * q    = dst->src[0];
+    const ggml_tensor * k    = dst->src[1];
+    const ggml_tensor * v    = dst->src[2];
+    const ggml_tensor * tk   = plan.top_k;
+    const ggml_tensor * mask = plan.mask;
+
+    float scale = 0.0f;
+    memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
 
     const int64_t D         = q->ne[0];
     const int64_t n_tps     = q->ne[1];
@@ -499,54 +429,7 @@ bool ggml_cuda_qsa_sparse_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const int64_t n_stream  = q->ne[3];
     const int64_t n_kv      = k->ne[1];
     const int64_t n_head_kv = k->ne[2];
-
-    if (q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst)) {
-        qsa_reject(dst, "q/dst type or dst layout"); return false;
-    }
-    if (k->type != v->type || (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_Q8_0)) {
-        qsa_reject(dst, "K/V type"); return false;
-    }
-    if (D != 256 || k->ne[0] != D || v->ne[0] != D || v->ne[1] != n_kv || v->ne[2] != n_head_kv) {
-        qsa_reject(dst, "head size / K-V shape"); return false;
-    }
-    if (k->ne[3] != n_stream || v->ne[3] != n_stream || n_head % n_head_kv != 0) {
-        qsa_reject(dst, "stream / head split"); return false;
-    }
-    if (q->nb[0] != sizeof(float) || k->nb[0] != ggml_type_size(k->type) || v->nb[0] != ggml_type_size(v->type)) {
-        qsa_reject(dst, "row strides"); return false;
-    }
-    if (k->type == GGML_TYPE_F16) {
-        // 16-byte K row loads
-        if (((uintptr_t) k->data % 16) != 0 || k->nb[1] % 16 != 0 || k->nb[2] % 16 != 0 || k->nb[3] % 16 != 0) {
-            qsa_reject(dst, "F16 K alignment"); return false;
-        }
-    }
-    if (tk->type != GGML_TYPE_I32 || tk->nb[0] != sizeof(int32_t) || tk->ne[1] != n_tps || tk->ne[2] != n_stream || tk->ne[3] != 1) {
-        qsa_reject(dst, "top_k shape/type"); return false;
-    }
-    if (mask->type != GGML_TYPE_F16 || mask->nb[0] != sizeof(half) || mask->ne[0] != n_kv || mask->ne[1] < n_tps ||
-            mask->ne[2] != 1 || n_stream % mask->ne[3] != 0) {
-        qsa_reject(dst, "base mask shape/type"); return false;
-    }
-    if (!qsa_on_device(tk) || !qsa_on_device(mask)) {
-        qsa_reject(dst, "top_k or mask not in device memory"); return false;
-    }
-
-    const int64_t width = tk->ne[0];
-    if (width < 1 || width > INT32_MAX/2) {
-        qsa_reject(dst, "width out of range"); return false;
-    }
-    // nothing to skip: every cell is selected, the dense FA is the better kernel
-    if (width >= n_kv) {
-        qsa_reject(dst, "width >= n_kv (dense is better)"); return false;
-    }
-    if ((int64_t) qsa_min_kv_ratio()*width > n_kv) {
-        qsa_reject(dst, "n_kv < GGML_CUDA_QSA_SPARSE_MIN_KV_RATIO * width"); return false;
-    }
-    const int max_tok = qsa_max_tokens();
-    if (max_tok > 0 && n_tps*n_stream > max_tok) {
-        qsa_reject(dst, "GGML_CUDA_QSA_SPARSE_MAX_TOKENS"); return false;
-    }
+    const int64_t width     = tk->ne[0];
 
     qsa_params p = {};
     p.q        = (const char *) q->data;

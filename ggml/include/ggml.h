@@ -2494,11 +2494,36 @@ extern "C" {
     GGML_API enum ggml_prec ggml_flash_attn_ext_get_prec(
             const struct ggml_tensor * a);
 
+    // [FOLD-GUARD-H12] FLASH_ATTN_EXT op_params slot layout:
+    //   0..2  : scale, max_bias, logit_softcap (float)
+    //   3     : prec (int32_t)
+    //   4     : reserved clear for upstream #27970 (8e93a9773) n_kv_max / fused TOP_K_MASK
+    //   5     : n_seq hint (int32_t; moved from slot 4 by FOLD-GUARD-H12)
+    //   6     : split_kv override (int32_t; moved from slot 5 to stay disjoint from n_seq)
+    //   8..10 : rows_key, rows_n_rows, rows_n_slices (int32_t, UP-FAROWS-HIP side channel)
+    #define GGML_FLASH_ATTN_EXT_OP_PARAM_N_KV_MAX 4
+    #define GGML_FLASH_ATTN_EXT_OP_PARAM_N_SEQ    5
+    #define GGML_FLASH_ATTN_EXT_OP_PARAM_SPLIT_KV 6
+
     // Hint: the number of distinct sequences among the query rows of each ne3 slice (0 = unknown, the default).
     // With a KV cache shared by several sequences (llama.cpp --kv-unified) the query rows of one ubatch can belong to
     // different sequences, each seeing only its own cells. Backends may use the hint to give each sequence its own
     // KV iteration (e.g. one query row per block when every row is a different sequence). It never changes what is
     // computed: the mask alone defines which cells a query row attends to.
+    static inline void ggml_flash_attn_ext_set_n_seq_inline(
+            struct ggml_tensor * a,
+            int32_t              n_seq) {
+        GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+        GGML_ASSERT(n_seq >= 0);
+        a->op_params[GGML_FLASH_ATTN_EXT_OP_PARAM_N_SEQ] = n_seq;
+    }
+
+    static inline int32_t ggml_flash_attn_ext_get_n_seq_inline(
+            const struct ggml_tensor * a) {
+        GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+        return a->op_params[GGML_FLASH_ATTN_EXT_OP_PARAM_N_SEQ];
+    }
+
     GGML_API void ggml_flash_attn_ext_set_n_seq(
             struct ggml_tensor * a,
             int32_t              n_seq);
@@ -2530,7 +2555,7 @@ extern "C" {
     // device buffer of `key` on every device of the backend; synchronous (returns once the data is on the device).
     typedef bool (*ggml_backend_fa_rows_set_t)(int32_t key, const int32_t * rows, int64_t n_rows, int64_t n_slices);
 
-    // [TAG_FA_SPLIT_KV_OVERRIDE] per-node override of the CPU split-across-KV decode path (op_params[5]):
+    // [TAG_FA_SPLIT_KV_OVERRIDE] per-node override of the CPU split-across-KV decode path (op_params[6]):
     // 0 = follow GGML_FA_SPLIT_KV (default), 1 = force on, 2 = force off. Lets one graph (e.g. an MTP draft
     // head) choose the path without changing the process-wide env.
     GGML_API void ggml_flash_attn_ext_set_split_kv(

@@ -5686,17 +5686,13 @@ enum ggml_prec ggml_flash_attn_ext_get_prec(
 void ggml_flash_attn_ext_set_n_seq(
         struct ggml_tensor * a,
         int32_t              n_seq) {
-    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
-    GGML_ASSERT(n_seq >= 0);
-
-    ggml_set_op_params_i32(a, 4, n_seq); // scale, max_bias, logit_softcap, prec are on positions 0..3
+    // [FOLD-GUARD-H12] slot 5 (slot 4 reserved clear for upstream #27970 n_kv_max)
+    ggml_flash_attn_ext_set_n_seq_inline(a, n_seq);
 }
 
 int32_t ggml_flash_attn_ext_get_n_seq(
         const struct ggml_tensor * a) {
-    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
-
-    return ggml_get_op_params_i32(a, 4);
+    return ggml_flash_attn_ext_get_n_seq_inline(a);
 }
 
 void ggml_flash_attn_ext_set_rows_key(
@@ -5713,7 +5709,7 @@ void ggml_flash_attn_ext_set_rows_key(
     }
     GGML_ASSERT(n_rows > 0 && n_rows <= INT32_MAX && n_slices > 0 && n_slices <= INT32_MAX);
     GGML_ASSERT(a->src[0]->ne[1] % n_slices == 0);
-    // positions 0..4: scale, max_bias, logit_softcap, prec, n_seq
+    // positions 0..6: scale, max_bias, logit_softcap, prec, (reserved n_kv_max), n_seq, split_kv
     ggml_set_op_params_i32(a, 8, key);
     ggml_set_op_params_i32(a, 9, (int32_t) n_rows);
     ggml_set_op_params_i32(a, 10, (int32_t) n_slices);
@@ -5740,14 +5736,15 @@ void ggml_flash_attn_ext_set_split_kv(
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
     GGML_ASSERT(mode >= 0 && mode <= 2);
 
-    ggml_set_op_params_i32(a, 5, mode); // positions 0..4: scale, max_bias, logit_softcap, prec, n_seq
+    // [FOLD-GUARD-H12] slot 6 (slot 4 = reserved n_kv_max, slot 5 = n_seq)
+    ggml_set_op_params_i32(a, GGML_FLASH_ATTN_EXT_OP_PARAM_SPLIT_KV, mode);
 }
 
 int32_t ggml_flash_attn_ext_get_split_kv(
         const struct ggml_tensor * a) {
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
 
-    return ggml_get_op_params_i32(a, 5);
+    return ggml_get_op_params_i32(a, GGML_FLASH_ATTN_EXT_OP_PARAM_SPLIT_KV);
 }
 
 void ggml_flash_attn_ext_add_sinks(

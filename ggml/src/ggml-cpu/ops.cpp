@@ -11242,7 +11242,8 @@ static bool ggml_iqk_try_flash_attn_ext(const ggml_compute_params * params, ggml
         scale /= softcap; // same convention as the ggml kernel and ik_llama
     }
 
-    // op_params[4] in this tree is the kv-unified n_seq hint, not ik_llama's n_swa: pass n_swa = 0
+    // [FOLD-GUARD-H12] op_params[5] in this tree is the kv-unified n_seq hint (op_params[4] is clear for upstream
+    // n_kv_max), neither is ik_llama's n_swa: pass n_swa = 0
     const bool done = iqk_flash_attn_noalibi(q->type, mask->type, max_bias,
             (int) q->ne[3], (int) q->ne[2], (long) q->nb[3], (long) q->nb[2],
             (int) k->ne[3], (int) k->ne[2], (long) k->nb[3], (long) k->nb[2],
@@ -12051,14 +12052,14 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 
 #ifdef GGML_IQK_FLASH_ATTENTION
     // AKX-ALL-LB4: iqk CPU flash attention (never under use_ref; falls back for anything it does not cover)
-    // [TAG_FA_SPLIT_KV_OVERRIDE] a node forced onto the split-KV path (op_params[5] == 1) skips iqk so the path runs
-    if (ggml_get_op_params_i32(dst, 5) != 1 && ggml_iqk_try_flash_attn_ext(params, dst)) {
+    // [TAG_FA_SPLIT_KV_OVERRIDE] a node forced onto the split-KV path (split_kv == 1) skips iqk so the path runs
+    if (ggml_flash_attn_ext_get_split_kv(dst) != 1 && ggml_iqk_try_flash_attn_ext(params, dst)) {
         return;
     }
 #endif
 
 #if defined(__AVX512F__) && defined(__F16C__)
-    if (ggml_get_op_params_i32(dst, 5) != 1 && ggml_cpu_try_flash_attn_ext_mqa512_f16(params, dst)) {
+    if (ggml_flash_attn_ext_get_split_kv(dst) != 1 && ggml_cpu_try_flash_attn_ext_mqa512_f16(params, dst)) {
         return;
     }
 #endif
@@ -12087,8 +12088,8 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         const char * e = getenv("GGML_CPU_FA_SPLIT_KV");
         return e ? (atoi(e) != 0) : true; // C16: default ON (=0 disables)
     }();
-    // [TAG_FA_SPLIT_KV_OVERRIDE] per-node override (op_params[5]): 1 = force on, 2 = force off, else env
-    const int32_t split_kv_mode = ggml_get_op_params_i32(dst, 5);
+    // [TAG_FA_SPLIT_KV_OVERRIDE] per-node override (op_params[6]): 1 = force on, 2 = force off, else env
+    const int32_t split_kv_mode = ggml_flash_attn_ext_get_split_kv(dst);
     const bool split_kv_rows_ok = split_kv_mode == 1
         ? (neq1 >= 1 && neq1 <= GGML_CPU_FA_SPLIT_KV_MAX_N)
         : (split_kv_mode == 2

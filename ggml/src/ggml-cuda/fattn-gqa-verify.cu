@@ -1752,7 +1752,7 @@ bool ggml_cuda_fattn_gqa_verify_applicable(const int device, const ggml_tensor *
     const int64_t gqa = Q->ne[2] / K->ne[2];
     // C8-1-LCATTN: multi-sequence verify batches (n_q > 16 or gqa*n_q > 192) run as row groups
     const int n_grp_rows = n_q <= gv_multiseq_max_nq() ?
-        gv_group_rows((int) n_q, (int) gqa, ggml_flash_attn_ext_get_n_seq(dst)) : 0;
+        gv_group_rows((int) n_q, (int) gqa, ggml_flash_attn_ext_get_n_seq_inline(dst)) : 0;
     if (n_q < gv_min_nq(K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0) || n_q < 1 || (n_q > GV_MAX_NQ && n_grp_rows == 0)) {
         return gv_reject(dst, "n_q outside [MIN_NQ,16] (multiseq off or > MAX_NQ)");
     }
@@ -1809,7 +1809,7 @@ static void gv_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int
     const int gqa       = (int) (Q->ne[2] / K->ne[2]);
     const int n_seq     = (int) Q->ne[3];
     const int n_kv      = (int) K->ne[1];
-    const int G0        = gv_group_rows(n_q, gqa, ggml_flash_attn_ext_get_n_seq(dst));
+    const int G0        = gv_group_rows(n_q, gqa, ggml_flash_attn_ext_get_n_seq_inline(dst));
     const int G         = G0 > 0 ? G0 : n_q;
     const int n_grp     = (n_q + G - 1) / G;
     const int n_vseq    = n_seq * n_grp;

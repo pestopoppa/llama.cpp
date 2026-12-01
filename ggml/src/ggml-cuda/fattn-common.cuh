@@ -1079,7 +1079,7 @@ static bool ggml_cuda_fattn_rows_are_seqs(const ggml_tensor * dst) {
     const ggml_tensor * K    = dst->src[1];
     const ggml_tensor * mask = dst->src[3];
     return ggml_cuda_fattn_seq_layout_enabled() && Q->ne[3] == 1 && Q->ne[1] > 1 &&
-        ggml_flash_attn_ext_get_n_seq(dst) >= Q->ne[1] && ggml_cuda_fattn_mask_skip_possible(Q, K, mask);
+        ggml_flash_attn_ext_get_n_seq_inline(dst) >= Q->ne[1] && ggml_cuda_fattn_mask_skip_possible(Q, K, mask);
 }
 
 // Launches the scan; returns the number of KV_live rows (n_seq*ntiles_x).

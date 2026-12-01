@@ -1122,7 +1122,7 @@ static void ggml_cuda_fattn_rows_trace(const ggml_tensor * dst, const char * pat
         mask ? (long long) mask->ne[0] : -1LL, mask ? (long long) mask->ne[1] : -1LL,
         mask ? (long long) mask->ne[2] : -1LL, mask ? (long long) mask->ne[3] : -1LL, mask ? ggml_type_name(mask->type) : "none",
         (int) rows_key, (long long) rows_ne0, (long long) rows_ne1,
-        (int) ggml_flash_attn_ext_get_n_seq(dst), dst->src[5] != nullptr, dst->src[6] != nullptr, dst->src[7] != nullptr);
+        (int) ggml_flash_attn_ext_get_n_seq_inline(dst), dst->src[5] != nullptr, dst->src[6] != nullptr, dst->src[7] != nullptr);
     fflush(stderr);
 }
 
@@ -1322,7 +1322,7 @@ static void ggml_cuda_fattn_rows_build_plan(const int device, const ggml_tensor 
     if (S > 1) {
         // each ne[3] slice of the gathered view is ONE sequence: the dst's n_seq hint (distinct sequences over all
         // n_tok query rows) would make GQA-verify split each slice's T rows into n_seq row groups (gv_group_rows)
-        ggml_set_op_params_i32(&p.dst, 4, 1);
+        ggml_flash_attn_ext_set_n_seq_inline(&p.dst, 1);
     }
 
     p.end = ggml_cuda_fattn_rows_extra_end(device, p);
