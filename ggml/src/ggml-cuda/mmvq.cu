@@ -1,4 +1,5 @@
 #include "mmvq.cuh"
+#include "mmq-q8-m1.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
@@ -3023,6 +3024,12 @@ void ggml_cuda_mul_mat_vec_q(
             GGML_ASSERT(!src0->view_src);
             CUDA_CHECK(cudaMemsetAsync((char *) src0->data + size_data, 0, size_alloc - size_data, stream));
         }
+    }
+
+    // Q8-BW-ROOFLINE-M1: fused-quantize full-coalesced M=1 Q8_0 GEMV (+ optional SwiGLU) on CDNA2.
+    // Bypasses quantize_q8_1_1d launch + unaligned MMVQ path; GGML_HIP_Q8_M1_OPT=0 reverts cleanly below.
+    if (ggml_cuda_q8_m1_opt_try(ctx, src0, src1, ids, dst, fusion)) {
+        return;
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);

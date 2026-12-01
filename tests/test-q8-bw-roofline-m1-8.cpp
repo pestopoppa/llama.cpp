@@ -13,6 +13,7 @@
 
 #include "ggml.h"
 #include "../ggml/src/ggml-cuda/q8wv-mfma-smallm-plan.h"
+#include "../ggml/src/ggml-cuda/q8m1-gemv-plan.h"
 
 #include <algorithm>
 #include <array>
@@ -184,6 +185,20 @@ static std::array<uint32_t, 4> raw_buf_load_x4(
             out[d] = tmp;
         }
     }
+    return out;
+}
+
+static uint32_t raw_buf_load_x1(
+        const uint8_t * base, uint32_t num_bytes, uint32_t voff, uint32_t soff) {
+    const uint64_t sum64 = (uint64_t) voff + (uint64_t) soff;
+    CHECK(sum64 <= 0xffffffffull, "V# x1 uint32 offset wrap: voff=0x%08x soff=0x%08x", voff, soff);
+    const uint32_t addr = (uint32_t) sum64;
+    if (addr >= num_bytes) {
+        return 0u;
+    }
+    uint32_t out = 0u;
+    const size_t n = std::min<size_t>(4u, (size_t) (num_bytes - addr));
+    std::memcpy(&out, base + addr, n);
     return out;
 }
 
@@ -737,9 +752,403 @@ static void test_m28_emulator() {
                 total_runs, worst_q_nmse, worst_nmse);
 }
 
+// =================================================================================================
+// PART 3: M=1 Fused-Quantize Coalesced GEMV + SwiGLU Planner, Byte Coverage & 256T Emulator
+// =================================================================================================
+static void test_m1_planner_and_layout() {
+    // 1. LDS budget (<= 8,192 B -> 8 WGs/CU = 32 waves/CU on gfx90a).
+    CHECK(Q8M1_LDS_B == 8064 && Q8M1_LDS_B <= 8192, "unexpected Q8M1_LDS_B=%d", Q8M1_LDS_B);
+
+    // 2. Exact 68-B pair quad-lane byte coverage proof across 32 Q8_0 blocks (1,088 B).
+    int cover[1088] = {};
+    for (int lane = 0; lane < 64; ++lane) {
+        const uint32_t x4 = q8m1_lane_x4_off(lane);
+        const uint32_t x1 = q8m1_lane_x1_off(lane);
+        CHECK((x4 & 3u) == 0u && x4 + 16u <= 1088u, "bad x4_off lane=%d off=%u", lane, x4);
+        for (uint32_t b = 0; b < 16u; ++b) {
+            cover[x4 + b]++;
+        }
+        if ((lane & 3) == 1) {
+            CHECK(x1 == x4 + 16u && (x1 & 3u) == 0u && x1 + 4u <= 1088u,
+                  "bad x1_off lane=%d x1=%u x4=%u", lane, x1, x4);
+            for (uint32_t b = 0; b < 4u; ++b) {
+                cover[x1 + b]++;
+            }
+        } else {
+            CHECK(x1 == Q8M1_OOB, "non-q1 lane must have OOB x1_off");
+        }
+    }
+    for (int b = 0; b < 1088; ++b) {
+        CHECK(cover[b] == 1, "byte %d covered %d times (expected exact 1 = 1.000x zero-overfetch)", b, cover[b]);
+    }
+
+    // 3. Planner checks across Qwen3.8-27B shapes + fallbacks.
+    {
+        const auto p_qkv = q8m1_make_plan(5120, 5120, 5440, 0x100000u, 0u, false, 0x200000u, 104, true, 0);
+        CHECK(p_qkv.eligible && p_qkv.yt == 2 && p_qkv.G == 640 && p_qkv.n_rnd == 1, "bad QKV plan");
+        const auto p_gu  = q8m1_make_plan(5120, 17408, 5440, 0x100000u, 0x300000u, true, 0x200000u, 104, true, 0);
+        CHECK(p_gu.eligible && p_gu.yt == 2 && p_gu.G == 2176 && p_gu.n_rnd == 1, "bad gate+up plan");
+        const auto p_dn  = q8m1_make_plan(17408, 5120, 18496, 0x100000u, 0u, false, 0x200000u, 104, true, 0);
+        CHECK(p_dn.eligible && p_dn.yt == 2 && p_dn.G == 640 && p_dn.n_rnd == 1, "bad down plan");
+        const auto p_lm  = q8m1_make_plan(5120, 248320, 5440, 0x100000u, 0u, false, 0x200000u, 104, true, 0);
+        CHECK(p_lm.eligible && p_lm.yt == 4 && p_lm.G == 624 && p_lm.n_rnd == 25, "bad lm_head plan");
+    }
+    // Fallbacks
+    CHECK(!q8m1_make_plan(5120, 5120, 5440, 0x100000u, 0u, false, 0x200000u, 104, false, 0).eligible, "OPT=0 must disable");
+    CHECK(!q8m1_make_plan(32,   5120, 34,   0x100000u, 0u, false, 0x200000u, 104, true, 0).eligible,  "K=32 must reject");
+    CHECK(!q8m1_make_plan(96,   5120, 102,  0x100000u, 0u, false, 0x200000u, 104, true, 0).eligible,  "K=96 (K%%64!=0) must reject");
+    CHECK(!q8m1_make_plan(5120, 5120, 5440, 0x100002u, 0u, false, 0x200000u, 104, true, 0).eligible,  "unaligned W must reject");
+    CHECK(!q8m1_make_plan(5120, 5120, 5440, 0x100000u, 0x300002u, true, 0x200000u, 104, true, 0).eligible, "unaligned gate must reject");
+    CHECK(!q8m1_make_plan(5120, 5120, 5440, 0x100000u, 0u, false, 0x200004u, 104, true, 0).eligible,  "unaligned y must reject");
+    CHECK(!q8m1_make_plan(5120, 500000, 5440, 0x100000u, 0u, false, 0x200000u, 104, true, 0).eligible, "oversized >2GiB must reject");
+    std::printf("[PASS] Part 3a: M=1 planner, fallbacks & exact 1.000x 68-B quad-pair coverage\n");
+}
+
+static float host_silu(float x) {
+    return x / (1.0f + std::exp(-x));
+}
+
+// Exact 64-lane DPP reduction mirror of q8m1_dpp_reduce2 / q8m1_dpp_reduce4.
+static float dpp_reduce_wave64(const std::array<float, 64> & in) {
+    std::array<float, 64> v = in;
+    std::array<float, 64> next{};
+    // 1) quad_perm:[1,0,3,2]
+    for (int l = 0; l < 64; ++l) { next[l] = v[l] + v[l ^ 1]; }
+    v = next;
+    // 2) quad_perm:[2,3,0,1]
+    for (int l = 0; l < 64; ++l) { next[l] = v[l] + v[l ^ 2]; }
+    v = next;
+    // 3) row_shr:4 (within 16-lane row, lanes 0..3 add 0 via bound_ctrl:0)
+    for (int l = 0; l < 64; ++l) {
+        const int r = l & 15;
+        next[l] = v[l] + (r >= 4 ? v[l - 4] : 0.0f);
+    }
+    v = next;
+    // 4) row_shr:8
+    for (int l = 0; l < 64; ++l) {
+        const int r = l & 15;
+        next[l] = v[l] + (r >= 8 ? v[l - 8] : 0.0f);
+    }
+    v = next;
+    // 5) row_bcast:15 row_mask:0xa (rows 1 and 3 receive lane 15 of rows 0 and 2)
+    next = v;
+    for (int l = 0; l < 64; ++l) {
+        const int row = l >> 4;
+        if (row == 1 || row == 3) {
+            next[l] = v[l] + v[(row - 1) * 16 + 15];
+        }
+    }
+    v = next;
+    // 6) row_bcast:31 row_mask:0xc (rows 2 and 3 receive lane 31)
+    next = v;
+    for (int l = 0; l < 64; ++l) {
+        const int row = l >> 4;
+        if (row == 2 || row == 3) {
+            next[l] = v[l] + v[31];
+        }
+    }
+    return next[63];
+}
+
+static void emulate_q8m1_gemv(
+        const q8_0_buf & W, const q8_0_buf * W_gate, const std::vector<float> & y,
+        int yt, int ncu, const std::vector<int> & wg_order, std::vector<float> & dst) {
+    const bool fused = (W_gate != nullptr);
+    const auto plan = q8m1_make_plan(W.K, W.N, W.nb01, 0x100000u,
+                                     fused ? 0x300000u : 0u, fused, 0x200000u, ncu, true, fused ? 0 : yt);
+    CHECK(plan.eligible, "emulate_q8m1_gemv called on ineligible shape");
+    CHECK((int) wg_order.size() == plan.G, "wg_order size != G");
+    const int YT = plan.yt;
+    const int NROW = fused ? (2 * YT) : YT;
+
+    const size_t pad = 17;
+    dst.assign((size_t) W.N + pad, -7777.0f);
+
+    for (int bidx : wg_order) {
+        std::array<uint32_t, Q8M1_KPAGE * 8> s_yq;
+        std::array<float, Q8M1_KPAGE>        s_yd;
+        // Poison LDS with NaNs before execution!
+        s_yq.fill(0xdeadbeefu);
+        s_yd.fill(std::nanf(""));
+        int cur_page = -1;
+
+        for (int rnd = 0; rnd < plan.n_rnd; ++rnd) {
+            const int wg_tile = rnd * plan.G + bidx;
+            if (wg_tile >= plan.n_wg_tiles) {
+                break;
+            }
+            // Per-thread accumulators [4 waves][64 lanes][NROW]
+            std::array<std::array<std::array<float, 4>, 64>, 4> acc{};
+
+            for (int page_b0 = 0; page_b0 < plan.nblk; page_b0 += Q8M1_KPAGE) {
+                const int page_blks = std::min(Q8M1_KPAGE, plan.nblk - page_b0);
+                const int n_steps   = (page_blks + 31) >> 5;
+
+                if (cur_page != page_b0) {
+                    // Exact q8m1_quantize_page_lds across 256 threads (32 blocks/pass).
+                    for (int b_off = 0; b_off < page_blks; b_off += 32) {
+                        for (int b_tid = 0; b_tid < 32; ++b_tid) {
+                            const int bl = b_off + b_tid;
+                            const int bg = page_b0 + bl;
+                            float v[32] = {};
+                            float amax = 0.0f;
+                            if (bg < plan.nblk) {
+                                for (int i = 0; i < 32; ++i) {
+                                    v[i] = y[(size_t) bg * 32 + i];
+                                    amax = std::fmax(amax, std::fabs(v[i]));
+                                }
+                            }
+                            const float d     = amax * (1.0f / 127.0f);
+                            const float d_inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                            const bool  ok_d  = (d > 0.0f) && std::isfinite(d) && std::isfinite(d_inv);
+                            for (int i4 = 0; i4 < 8; ++i4) {
+                                uint32_t q4 = 0u;
+                                if (ok_d) {
+                                    const uint32_t b0 = (uint32_t) (int8_t) (int) std::rintf(v[i4 * 4 + 0] * d_inv) & 0xffu;
+                                    const uint32_t b1 = (uint32_t) (int8_t) (int) std::rintf(v[i4 * 4 + 1] * d_inv) & 0xffu;
+                                    const uint32_t b2 = (uint32_t) (int8_t) (int) std::rintf(v[i4 * 4 + 2] * d_inv) & 0xffu;
+                                    const uint32_t b3 = (uint32_t) (int8_t) (int) std::rintf(v[i4 * 4 + 3] * d_inv) & 0xffu;
+                                    q4 = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                                }
+                                s_yq[bl * 8 + i4] = q4;
+                            }
+                            s_yd[bl] = ok_d ? d : 0.0f;
+                        }
+                    }
+                    cur_page = page_b0;
+                }
+
+                // Stream steps s = 0 .. n_steps-1 with exact quad-lane 68-B load + DPP quad_perm + alignbyte + dp4a.
+                for (int w = 0; w < 4; ++w) {
+                    const int row0 = (wg_tile * Q8M1_NWAVES + w) * YT;
+                    uint32_t voff_x4[64][4];
+                    for (int lane = 0; lane < 64; ++lane) {
+                        const uint32_t x4_off = q8m1_lane_x4_off(lane);
+                        for (int yi = 0; yi < YT; ++yi) {
+                            const int row = row0 + yi;
+                            voff_x4[lane][yi] = (row < W.N) ? ((uint32_t) row * (uint32_t) W.nb01 + x4_off) : Q8M1_OOB;
+                        }
+                    }
+                    for (int s = 0; s < n_steps; ++s) {
+                        const int k0 = page_b0 + s * 32;
+                        const uint32_t soff = (uint32_t) (k0 * 34);
+                        const uint32_t soff_x1 = soff + 16u;
+
+                        std::array<uint32_t, 4> wv[4][64];
+                        uint32_t w4[4][64];
+                        for (int lane = 0; lane < 64; ++lane) {
+                            const int m = lane >> 2;
+                            const int q = lane & 3;
+                            const bool pair_ok = (k0 + 2 * m) < plan.nblk;
+                            const bool x1_ok   = pair_ok && (q == 1);
+                            for (int yi = 0; yi < YT; ++yi) {
+                                const uint32_t vx4 = pair_ok ? voff_x4[lane][yi] : Q8M1_OOB;
+                                const uint32_t vx1 = x1_ok   ? voff_x4[lane][yi] : Q8M1_OOB;
+                                wv[yi][lane] = raw_buf_load_x4(W.data(), plan.wbytes, vx4, soff);
+                                w4[yi][lane] = raw_buf_load_x1(W.data(), plan.wbytes, vx1, soff_x1);
+                                if (fused) {
+                                    wv[YT + yi][lane] = raw_buf_load_x4(W_gate->data(), plan.wbytes, vx4, soff);
+                                    w4[YT + yi][lane] = raw_buf_load_x1(W_gate->data(), plan.wbytes, vx1, soff_x1);
+                                }
+                            }
+                        }
+
+                        // Exact q8m1_dot_row per lane & row.
+                        for (int r = 0; r < NROW; ++r) {
+                            // Precompute quad_perm:[1,1,1,1] (0x55) and quad_perm:[0,0,1,1] (0x50) per quad.
+                            for (int lane = 0; lane < 64; ++lane) {
+                                const int base = lane & ~3;
+                                const int q    = lane & 3;
+                                const int hb   = lane & 1;
+                                const int bl   = s * 32 + (lane >> 1);
+                                const uint32_t sh = (q & 2) ? 0u : 2u;
+
+                                const uint32_t w0 = wv[r][lane][0];
+                                const uint32_t w1 = wv[r][lane][1];
+                                const uint32_t w2 = wv[r][lane][2];
+                                const uint32_t w3 = wv[r][lane][3];
+                                const uint32_t b4 = w4[r][lane];
+
+                                const uint32_t q1_w0 = wv[r][base + 1][0];
+                                const uint32_t tail  = (q == 0) ? q1_w0 : b4;
+
+                                // src_d on lane 0 is w0, on lane 1 is b4; quad_perm:[0,0,1,1] gives q=0,1 -> lane 0, q=2,3 -> lane 1.
+                                const uint32_t d_w  = (q < 2) ? wv[r][base + 0][0] : w4[r][base + 1];
+                                const uint16_t dw16 = (uint16_t) ((q & 2) ? (d_w >> 16) : (d_w & 0xffffu));
+                                const float dw = ggml_fp16_to_fp32((ggml_fp16_t) dw16);
+                                const float da = s_yd[bl];
+                                CHECK(std::isfinite(dw) && std::isfinite(da), "non-finite scale in q8m1");
+
+                                const uint32_t qw0 = alignbyte_u32(w1,   w0, sh);
+                                const uint32_t qw1 = alignbyte_u32(w2,   w1, sh);
+                                const uint32_t qw2 = alignbyte_u32(w3,   w2, sh);
+                                const uint32_t qw3 = alignbyte_u32(tail, w3, sh);
+
+                                int32_t dp = dp4a_i8(qw0, s_yq[bl * 8 + hb * 4 + 0], 0);
+                                dp         = dp4a_i8(qw1, s_yq[bl * 8 + hb * 4 + 1], dp);
+                                dp         = dp4a_i8(qw2, s_yq[bl * 8 + hb * 4 + 2], dp);
+                                dp         = dp4a_i8(qw3, s_yq[bl * 8 + hb * 4 + 3], dp);
+                                acc[w][lane][r] += (float) dp * (dw * da);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Interleaved 64-lane DPP reduction & writeback.
+            for (int w = 0; w < 4; ++w) {
+                const int row0 = (wg_tile * Q8M1_NWAVES + w) * YT;
+                float tot[4] = {};
+                for (int r = 0; r < NROW; ++r) {
+                    std::array<float, 64> lanes{};
+                    for (int l = 0; l < 64; ++l) {
+                        lanes[l] = acc[w][l][r];
+                    }
+                    tot[r] = dpp_reduce_wave64(lanes);
+                }
+                for (int yi = 0; yi < YT; ++yi) {
+                    const int row = row0 + yi;
+                    if (row < W.N) {
+                        dst[row] = fused ? (tot[yi] * host_silu(tot[YT + yi])) : tot[yi];
+                    }
+                }
+            }
+        }
+    }
+
+    W.check_canaries("q8m1_W");
+    if (W_gate) {
+        W_gate->check_canaries("q8m1_W_gate");
+    }
+    for (size_t r = (size_t) W.N; r < dst.size(); ++r) {
+        CHECK(dst[r] == -7777.0f, "OOB write past N in q8m1 dst[%zu]", r);
+    }
+}
+
+static void test_m1_emulator() {
+    struct case_t {
+        int N, K, yt, ncu;
+        bool fused, special;
+    };
+    const case_t cases[] = {
+        {1,   64,    2, 104, false, false}, // minimum K=64 (2 blocks), N=1 boundary
+        {17,  64,    2, 104, false, false}, // minimum K=64 (2 blocks), N=17 statistical NMSE
+        {3,   192,   2, 104, false, false}, // K%256!=0, N=3
+        {17,  1088,  2, 104, false, false}, // 2 steps with partial 2nd step (34 blocks)
+        {31,  5120,  2, 104, false, false}, // 1 full Qwen hidden size, N%32!=0
+        {63,  5120,  4, 104, false, false}, // YT=4 explicit
+        {65,  7168,  2, 1,   false, false}, // exact 1 full LDS page + multi-round persistent (ncu=1 -> G=8, n_rnd=2)
+        {37,  7232,  2, 1,   false, true},  // 2 LDS pages (224 + 2 blocks) + multi-round + zeros/subnormals!
+        {19,  14400, 2, 104, false, false}, // 3 LDS pages (224 + 224 + 2 blocks)
+        {33,  192,   2, 104, true,  false}, // fused SwiGLU K%256!=0, N=33
+        {75,  5120,  2, 1,   true,  false}, // fused SwiGLU persistent multi-round (ncu=1 -> G=6, n_rnd=2)
+        {29,  7232,  2, 1,   true,  true},  // fused SwiGLU 2 LDS pages + multi-round + subnormals/zeros!
+    };
+
+    double worst_nmse = 0.0;
+    double worst_q_nmse = 0.0;
+    int total_runs = 0;
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+        const auto & c = cases[ci];
+        const q8_0_buf W = make_q8_0_weights(c.N, c.K, 0x3000ull + ci * 101ull, c.special);
+        q8_0_buf Wg;
+        if (c.fused) {
+            Wg = make_q8_0_weights(c.N, c.K, 0x4000ull + ci * 103ull, c.special);
+        }
+        std::vector<float> y(c.K);
+        rng64 r(0x5000ull + ci * 107ull);
+        for (int k = 0; k < c.K; ++k) {
+            float val = r.next_f32(-1.2f, 1.2f);
+            if (c.special) {
+                if ((k / 32) == 0) { val = 0.0f; }
+                else if ((k / 32) == 1) { val = (k & 1) ? 1e-40f : -1e-39f; }
+            }
+            y[k] = val;
+        }
+
+        // Exact F64 reference over unquantized y AND exact F64 reference over Q8-quantized y (proves 0 lane/DPP/align errors).
+        std::vector<double> y_q(c.K, 0.0);
+        for (int b = 0; b < c.K / 32; ++b) {
+            float amax = 0.0f;
+            for (int i = 0; i < 32; ++i) {
+                amax = std::fmax(amax, std::fabs(y[b * 32 + i]));
+            }
+            const float d     = amax * (1.0f / 127.0f);
+            const float d_inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            const bool  ok_d  = (d > 0.0f) && std::isfinite(d) && std::isfinite(d_inv);
+            for (int i = 0; i < 32; ++i) {
+                const int8_t q = ok_d ? (int8_t) (int) std::rintf(y[b * 32 + i] * d_inv) : (int8_t) 0;
+                y_q[b * 32 + i] = ok_d ? ((double) d * (double) q) : 0.0;
+            }
+        }
+        std::vector<double> ref(c.N, 0.0);
+        std::vector<double> q_ref(c.N, 0.0);
+        for (int row = 0; row < c.N; ++row) {
+            double su = 0.0, sg = 0.0, qsu = 0.0, qsg = 0.0;
+            for (int k = 0; k < c.K; ++k) {
+                const double wu = (double) W.deq[(size_t) row * c.K + k];
+                su  += wu * (double) y[k];
+                qsu += wu * y_q[k];
+                if (c.fused) {
+                    const double wg = (double) Wg.deq[(size_t) row * c.K + k];
+                    sg  += wg * (double) y[k];
+                    qsg += wg * y_q[k];
+                }
+            }
+            ref[row]   = c.fused ? (su * (sg / (1.0 + std::exp(-sg)))) : su;
+            q_ref[row] = c.fused ? (qsu * (qsg / (1.0 + std::exp(-qsg)))) : qsu;
+        }
+
+        const auto plan = q8m1_make_plan(c.K, c.N, W.nb01, 0x100000u,
+                                         c.fused ? 0x300000u : 0u, c.fused, 0x200000u, c.ncu, true, c.fused ? 0 : c.yt);
+        std::vector<int> order(plan.G);
+        std::iota(order.begin(), order.end(), 0);
+
+        std::vector<float> dst_ref;
+        emulate_q8m1_gemv(W, c.fused ? &Wg : nullptr, y, c.yt, c.ncu, order, dst_ref);
+
+        std::vector<float> compact(dst_ref.begin(), dst_ref.begin() + c.N);
+        const double q_nmse = compute_nmse(q_ref, compact);
+        worst_q_nmse = std::max(worst_q_nmse, q_nmse);
+        CHECK(q_nmse < 1e-11, "M=1 case %zu quantized-F64 parity failed: q_nmse=%g >= 1e-11", ci, q_nmse);
+
+        const double nmse = compute_nmse(ref, compact);
+        if (c.N > 1) {
+            worst_nmse = std::max(worst_nmse, nmse);
+            CHECK(nmse < 1e-4, "M=1 case %zu (N=%d K=%d yt=%d fused=%d) NMSE=%g >= 1e-4",
+                  ci, c.N, c.K, c.yt, c.fused ? 1 : 0, nmse);
+        } else {
+            CHECK(nmse < 1e-3, "M=1 single-scalar N=1 case %zu NMSE=%g >= 1e-3", ci, nmse);
+        }
+
+        // Bit-exact determinism across 12 randomized WG orders.
+        rng64 sr(0x7000ull + ci * 29ull);
+        for (int trial = 0; trial < 12; ++trial) {
+            std::vector<int> shuf = order;
+            if (trial == 0) {
+                std::reverse(shuf.begin(), shuf.end());
+            } else {
+                for (int i = plan.G - 1; i > 0; --i) {
+                    const int j = (int) (sr.next_u64() % (uint64_t) (i + 1));
+                    std::swap(shuf[i], shuf[j]);
+                }
+            }
+            std::vector<float> dst_shuf;
+            emulate_q8m1_gemv(W, c.fused ? &Wg : nullptr, y, c.yt, c.ncu, shuf, dst_shuf);
+            CHECK(std::memcmp(dst_ref.data(), dst_shuf.data(), dst_ref.size() * sizeof(float)) == 0,
+                  "M=1 non-deterministic across WG order! case=%zu trial=%d", ci, trial);
+            ++total_runs;
+        }
+    }
+    std::printf("[PASS] Part 3b: M=1 fused-quantize GEMV+SwiGLU 256T emulator (%d shuffled WG runs, worst q_NMSE=%.3e < 1e-11, worst NMSE=%.3e < 1e-4)\n",
+                total_runs, worst_q_nmse, worst_nmse);
+}
+
 int main() {
     test_m28_planner_and_partitions();
     test_m28_emulator();
-    std::printf("ALL Q8-BW-ROOFLINE-SMALLM28 CPU TESTS PASSED!\n");
+    test_m1_planner_and_layout();
+    test_m1_emulator();
+    std::printf("ALL Q8-BW-ROOFLINE-M1-8 CPU TESTS PASSED!\n");
     return 0;
 }
