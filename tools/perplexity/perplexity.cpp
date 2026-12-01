@@ -4,6 +4,7 @@
 #include "log.h"
 #include "llama.h"
 #include "kld-ear.h"
+#include "kld-mask.h"
 
 #include <algorithm>
 #include <array>
@@ -173,140 +174,13 @@ static void process_logits(std::ostream& out, int n_vocab, const float * logits,
     out.write((const char *)log_probs.data(), size_t(n_token)*nv*sizeof(uint16_t));
 }
 
-struct kl_divergence_result {
-    double sum_nll          = 0.0;
-    double sum_nll2         = 0.0;
-    double sum_nll_base     = 0.0;
-    double sum_nll_base2    = 0.0;
-    double sum_nll_nll_base = 0.0;
-    double sum_kld          = 0.0;
-    double sum_kld2         = 0.0;
-    double sum_p_diff       = 0.0;
-    double sum_p_diff2      = 0.0;
-    double sum_p_diff4      = 0.0;
-    float  max_p_diff       = 0.0f;
-    size_t n_same_top       = 0.0;
-    size_t count            = 0.0;
-    // EAR = sum_v min(p_base, q) (kld-ear.h): full vocabulary, and SLQ's top-10 renormalized variant
-    double sum_ear_full     = 0.0;
-    double sum_ear_full2    = 0.0;
-    double sum_ear_topk     = 0.0;
-    double sum_ear_topk2    = 0.0;
-};
-
-static std::pair<double, float> log_softmax(int n_vocab, const float * logits, const uint16_t * base_log_prob, int tok, kl_divergence_result & kld) {
-    float max_logit = logits[0];
-    int imax = 0;
-    for (int i = 1; i < n_vocab; ++i) {
-        if (logits[i] > max_logit) {
-            max_logit = logits[i];
-            imax = i;
-        }
-    }
-    double sum_exp = 0.0;
-    for (int i = 0; i < n_vocab; ++i) {
-        sum_exp += expf(logits[i] - max_logit);
-    }
-    const float log_sum_exp = log(sum_exp);
-    const float * d = (const float *)base_log_prob;
-    const float scale = d[0];
-    const float min_log_prob = d[1];
-    base_log_prob += 4;
-
-    const float nll = max_logit + log_sum_exp - logits[tok];
-    kld.sum_nll  += nll;
-    kld.sum_nll2 += nll*nll;
-
-    const float nll_base = -(scale*base_log_prob[tok] + min_log_prob);
-    kld.sum_nll_base  += nll_base;
-    kld.sum_nll_base2 += nll_base*nll_base;
-
-    kld.sum_nll_nll_base += nll*nll_base;
-
-    max_logit += log_sum_exp;
-    double sum = 0;
-    int imax_base = -1;
-    float p_log_base_max = 0;
-    for (int i = 0; i < n_vocab; ++i) {
-        const float p_log_base = scale*base_log_prob[i] + min_log_prob;
-        if (i == 0 || p_log_base > p_log_base_max) {
-            p_log_base_max = p_log_base;
-            imax_base = i;
-        }
-        if (p_log_base > -16.f) {
-            const float p_base = expf(p_log_base);
-            sum += p_base * (p_log_base - logits[i] + max_logit);
-        }
-    }
-    kld.sum_kld  += sum;
-    kld.sum_kld2 += sum*sum;
-    ++kld.count;
-
-    const kld_ear_values ear = kld_ear_compute(n_vocab, logits, max_logit, base_log_prob, scale, min_log_prob);
-    kld.sum_ear_full  += ear.full;
-    kld.sum_ear_full2 += ear.full*ear.full;
-    kld.sum_ear_topk  += ear.topk;
-    kld.sum_ear_topk2 += ear.topk*ear.topk;
-    if (imax == imax_base) {
-        ++kld.n_same_top;
-    }
-
-    const float p_base = expf(-nll_base);
-    const float p = expf(-nll);
-    const float p_diff = p - p_base;
-    kld.sum_p_diff  += p_diff;
-    const double p_diff2 = p_diff*p_diff;
-    kld.sum_p_diff2 += p_diff2;
-    kld.sum_p_diff4 += p_diff2*p_diff2;
-    kld.max_p_diff = std::max(kld.max_p_diff, std::fabs(p_diff));
-
-    return std::make_pair(sum, p_diff);
-}
-
 static void process_logits(int n_vocab, const float * logits, const int * tokens, int n_token,
         std::vector<std::thread> & workers, const std::vector<uint16_t> & base_log_probs, kl_divergence_result & kld,
-        float * kld_values, float * p_diff_values) {
-    std::mutex mutex;
-    const int nv = 2*((n_vocab + 1)/2) + 4;
-    int counter = 0;
-    auto compute = [&mutex, &counter, &base_log_probs, &kld, n_vocab, logits, tokens, n_token, nv, kld_values, p_diff_values] () {
-        kl_divergence_result local_kld;
-        while (true) {
-            std::unique_lock<std::mutex> lock(mutex);
-            int i = counter++;
-            if (i >= n_token) {
-                kld.sum_nll          += local_kld.sum_nll;
-                kld.sum_nll2         += local_kld.sum_nll2;
-                kld.sum_nll_base     += local_kld.sum_nll_base;
-                kld.sum_nll_base2    += local_kld.sum_nll_base2;
-                kld.sum_nll_nll_base += local_kld.sum_nll_nll_base;
-                kld.sum_kld          += local_kld.sum_kld;
-                kld.sum_kld2         += local_kld.sum_kld2;
-                kld.sum_p_diff       += local_kld.sum_p_diff;
-                kld.sum_p_diff2      += local_kld.sum_p_diff2;
-                kld.sum_p_diff4      += local_kld.sum_p_diff4;
-                kld.n_same_top       += local_kld.n_same_top;
-                kld.max_p_diff        = std::max(kld.max_p_diff, local_kld.max_p_diff);
-                kld.count            += local_kld.count;
-                kld.sum_ear_full     += local_kld.sum_ear_full;
-                kld.sum_ear_full2    += local_kld.sum_ear_full2;
-                kld.sum_ear_topk     += local_kld.sum_ear_topk;
-                kld.sum_ear_topk2    += local_kld.sum_ear_topk2;
-                break;
-            }
-            lock.unlock();
-            std::pair<double, float> v = log_softmax(n_vocab, logits + size_t(i)*n_vocab, base_log_probs.data() + size_t(i)*nv, tokens[i+1], local_kld);
-            kld_values[i]    = (float)v.first;
-            p_diff_values[i] = v.second;
-        }
-    };
-    for (auto & w : workers) {
-        w = std::thread(compute);
-    }
-    compute();
-    for (auto & w : workers) {
-        w.join();
-    }
+        float * kld_values, float * p_diff_values,
+        const uint8_t * token_mask = nullptr, kl_divergence_result * kld_masked = nullptr) {
+    kld_accumulate_chunk(
+            n_vocab, logits, tokens, n_token, workers, base_log_probs.data(),
+            kld, kld_values, p_diff_values, token_mask, kld_masked);
 }
 
 static results_perplexity perplexity_v2(llama_context * ctx, const common_params & params) {
@@ -1774,6 +1648,35 @@ static bool kl_divergence(llama_context * ctx, const common_params & params) {
         return false;
     }
 
+    const bool use_mask = !params.kld_mask_file.empty();
+    std::vector<uint8_t> kld_mask;
+    if (use_mask) {
+        std::string mask_err;
+        std::string mask_fmt;
+        if (!kld_load_mask_file(params.kld_mask_file, kld_mask, mask_err, &mask_fmt)) {
+            LOG_ERR("%s: failed loading --kld-mask '%s': %s\n", __func__, params.kld_mask_file.c_str(), mask_err.c_str());
+            return false;
+        }
+        const size_t n_tokens_eval = size_t(n_ctx) * size_t(n_chunk);
+        if (kld_mask.size() < n_tokens_eval) {
+            LOG_ERR("%s: --kld-mask '%s' has %zu entries, fewer than evaluated token count %zu (%d chunks x %u n_ctx)\n",
+                    __func__, params.kld_mask_file.c_str(), kld_mask.size(), n_tokens_eval, n_chunk, n_ctx);
+            return false;
+        }
+        size_t n_masked_scored = 0;
+        const size_t first_pos = n_ctx / 2;
+        const size_t n_scored_per_chunk = n_ctx - 1 - first_pos;
+        for (int c = 0; c < n_chunk; ++c) {
+            const size_t base = size_t(c) * n_ctx + first_pos;
+            for (size_t t = 0; t < n_scored_per_chunk; ++t) {
+                n_masked_scored += kld_mask[base + t + 1] != 0 ? 1 : 0;
+            }
+        }
+        LOG_INF("%s: loaded %s --kld-mask from %s (%zu entries; %zu/%zu scored target positions masked)\n",
+                __func__, mask_fmt.c_str(), params.kld_mask_file.c_str(),
+                kld_mask.size(), n_masked_scored, size_t(n_chunk) * n_scored_per_chunk);
+    }
+
     const int n_batch = params.n_batch;
     const int num_batches = (static_cast<int>(n_ctx) + n_batch - 1) / n_batch;
     // Calculate n_seq based on the logits file's n_ctx, but cap it at what the context supports
@@ -1821,6 +1724,11 @@ static bool kl_divergence(llama_context * ctx, const common_params & params) {
     };
 
     kl_divergence_result kld;
+    kl_divergence_result kld_masked;
+    std::vector<float>   masked_kld_values;
+    if (use_mask) {
+        masked_kld_values.reserve(kld_values.size());
+    }
     auto    kld_ptr =    kld_values.data();
     auto p_diff_ptr = p_diff_values.data();
 
@@ -1903,10 +1811,20 @@ static bool kl_divergence(llama_context * ctx, const common_params & params) {
 
             const float * all_logits = num_batches > 1 ? logits.data() : llama_get_logits_ith(ctx, seq*n_ctx + first);
 
-            process_logits(n_vocab, all_logits, tokens.data() + start + seq*n_ctx + first, n_ctx - 1 - first,
-                    workers, log_probs_uint16, kld, kld_ptr, p_diff_ptr);
-            p_diff_ptr += n_ctx - 1 - first;
-            kld_ptr    += n_ctx - 1 - first;
+            const int n_tok_chunk = n_ctx - 1 - first;
+            const uint8_t * chunk_mask = use_mask ? (kld_mask.data() + size_t(i + seq)*n_ctx + first) : nullptr;
+            process_logits(n_vocab, all_logits, tokens.data() + start + seq*n_ctx + first, n_tok_chunk,
+                    workers, log_probs_uint16, kld, kld_ptr, p_diff_ptr,
+                    chunk_mask, use_mask ? &kld_masked : nullptr);
+            if (use_mask) {
+                for (int t = 0; t < n_tok_chunk; ++t) {
+                    if (chunk_mask[t + 1] != 0) {
+                        masked_kld_values.push_back(kld_ptr[t]);
+                    }
+                }
+            }
+            p_diff_ptr += n_tok_chunk;
+            kld_ptr    += n_tok_chunk;
 
             LOG("%4d", i + seq + 1);
 
@@ -1942,7 +1860,12 @@ static bool kl_divergence(llama_context * ctx, const common_params & params) {
     llama_batch_free(batch);
     LOG("\n");
 
-    if (kld.count < 100) return true; // we do not wish to do statistics on so few values
+    if (kld.count < 100) {
+        if (use_mask) {
+            LOG("%s", kld_format_masked_summary(kld_masked, kld, masked_kld_values).c_str());
+        }
+        return true; // we do not wish to do statistics on so few values
+    }
 
     std::sort(kld_values.begin(), kld_values.end());
     std::sort(p_diff_values.begin(), p_diff_values.end());
@@ -2051,6 +1974,11 @@ static bool kl_divergence(llama_context * ctx, const common_params & params) {
     // tolerance = one uint16 log-prob step of the base file (16 nats / 65535), the base reconstruction error bound
     const double ear_tol = KLD_EAR_BASE_QUANT_TOL;
     LOG("EAR Pinsker check: %s\n", ear_full.first + ear_tol >= ear_pinsker_floor && ear_full.first <= 1.0 + ear_tol ? "pass" : "FAIL");
+    if (use_mask) {
+        // Masked summary is appended after every pre-existing line so existing parsers see unchanged output.
+        LOG("\n");
+        LOG("%s", kld_format_masked_summary(kld_masked, kld, masked_kld_values).c_str());
+    }
     return true;
 }
 
@@ -2123,6 +2051,10 @@ int llama_perplexity(int argc, char ** argv) {
     {
         LOG_INF("\n");
         LOG_INF("%s\n", common_params_get_system_info(params).c_str());
+    }
+
+    if (!params.kld_mask_file.empty() && !params.kl_divergence) {
+        LOG_WRN("%s: --kld-mask is only used with --kl-divergence; ignoring %s\n", __func__, params.kld_mask_file.c_str());
     }
 
     struct results_perplexity results;

@@ -2516,6 +2516,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_PERPLEXITY}));
     add_opt(common_arg(
+        {"--kld-mask", "--kl-divergence-mask"}, "FNAME",
+        "optional per-token 0/1 mask file (text, JSON, or raw uint8 bytes) aligned to prompt tokens for --kl-divergence",
+        [](common_params & params, const std::string & value) {
+            params.kld_mask_file = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_PERPLEXITY}));
+    add_opt(common_arg(
         {"--ppl-stride"}, "N",
         string_format("stride for perplexity calculation (default: %d)", params.ppl_stride),
         [](common_params & params, int value) {
