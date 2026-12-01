@@ -53,6 +53,35 @@ IQK_API int iqk_dequant_type(int type, int Ny);
 IQK_API bool iqk_q8_0_zmm_enabled(void);
 IQK_API int  iqk_q8_0_zmm_repack_min_ny(void);
 IQK_API bool iqk_mxfp4_zmm_enabled(void);
+IQK_API bool iqk_cpu_fused_upgate_quants_enabled(void);
+
+IQK_API bool iqk_mxfp4_zmm_up_gate_rows(long Nx, long Ny, long ne00, int ne11,
+        const void * Aup, const void * Agate, long strideA,
+        const void * B, long strideB,
+        float * C, long nb1, long nb2,
+        const void * vrow_mapping, float limit,
+        long first_x, long nrc_x);
+
+IQK_API bool iqk_q8_0_zmm_up_gate_rows(long Nx, long Ny, long ne00, int ne11,
+        const void * Aup, const void * Agate, long strideA,
+        const void * B, long strideB,
+        float * C, long nb1, long nb2,
+        const void * vrow_mapping, float limit,
+        long first_x, long nrc_x);
+
+IQK_API bool iqk_iq4_xs_zmm_up_gate_rows(long Nx, long Ny, long ne00, int ne11,
+        const void * Aup, const void * Agate, long strideA,
+        const void * B, long strideB,
+        float * C, long nb1, long nb2,
+        const void * vrow_mapping, float limit,
+        long first_x, long nrc_x);
+
+IQK_API bool iqk_q4_k_zmm_up_gate_rows(long Nx, long Ny, long ne00, int ne11,
+        const void * Aup, const void * Agate, long strideA,
+        const void * B, long strideB,
+        float * C, long nb1, long nb2,
+        const void * vrow_mapping, float limit,
+        long first_x, long nrc_x);
 
 struct ggml_tensor;
 

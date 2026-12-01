@@ -4,6 +4,8 @@
 #ifdef IQK_IMPLEMENT
 
 #include "ggml-impl.h"
+#include "iqk_utils.h"
+#include "iqk_mul_mat.h"
 
 #define GGML_COMMON_IMPL_C
 #include "ggml-common.h"
@@ -2959,6 +2961,435 @@ void iqk_convert_iq4_xs_q8_k_r8(int n, const void * vx, size_t bx, void * vy, in
 }
 
 
+#ifdef HAVE_FANCY_SIMD
+// -------------------------------------------------------------------------------------------------
+// CPU-35G-FUSED-UPGATE-SWIGLU-QUANTS: Zen 5 AVX-512 lockstep W_gate + W_up + clamp + SwiGLU
+// kernels for IQ4_XS (Q8_K activations) and Q4_K (Q8_2_X4 activations), ny=1..8.
+// Shares activation loads, bsums, and scale unpacks across both W_gate and W_up in L1d/ZMM,
+// applies optional DS41F clamp + vectorized v_silu(gate)*up in AVX-512 registers with zero
+// intermediate buffers and zero heap allocations.
+// -------------------------------------------------------------------------------------------------
+static inline void iqk_kquants_clamp_swiglu_store(
+        const float * g_buf, const float * u_buf, int nrows_cur, int nrc_y,
+        const DataInfo & info, int ix, float limit) {
+    alignas(64) float g16[16] = {};
+    alignas(64) float u16[16] = {};
+    const int n_tot = nrows_cur * nrc_y;
+    for (int k = 0; k < n_tot; ++k) {
+        g16[k] = g_buf[k];
+        u16[k] = u_buf[k];
+    }
+    __m512 vg = _mm512_load_ps(g16);
+    __m512 vu = _mm512_load_ps(u16);
+    if (limit > 1e-6f) {
+        const __m512 vlim  = _mm512_set1_ps(limit);
+        const __m512 vnlim = _mm512_set1_ps(-limit);
+        vg = _mm512_min_ps(vg, vlim);
+        vu = _mm512_max_ps(vnlim, _mm512_min_ps(vu, vlim));
+    }
+    alignas(64) float out16[16];
+    _mm512_store_ps(out16, _mm512_mul_ps(v_silu(vg), vu));
+    int k = 0;
+    for (int r = 0; r < nrows_cur; ++r) {
+        for (int iy = 0; iy < nrc_y; ++iy) {
+            info.store(ix + r, iy, out16[k++]);
+        }
+    }
+}
+
+static void mul_mat_iq4_xs_q8_K_zmm_up_gate_ny1(
+        int n, const void * vx_up, const void * vx_gate, size_t bx,
+        const DataInfo & info, int nrc_x, float limit) {
+    assert(n % QK_K == 0);
+    if (nrc_x <= 0) return;
+    const int nb = n / QK_K;
+
+    Q8<1> q8(info);
+    // Single DequantizerIQ4XS shares all 7 constant ZMMs across gate and up (zero register spills).
+    DequantizerIQ4XS deq(vx_gate, bx);
+    __m512i scales[4];
+
+    float g_batch[4], u_batch[4];
+    int b_cnt = 0;
+    int b_ix0 = 0;
+    auto flush_batch = [&]() {
+        if (b_cnt > 0) {
+            iqk_kquants_clamp_swiglu_store(g_batch, u_batch, b_cnt, 1, info, b_ix0, limit);
+            b_cnt = 0;
+        }
+    };
+
+    for (int ix = 0; ix < nrc_x; ++ix) {
+        if (b_cnt == 0) b_ix0 = ix;
+        const block_iq4_xs * xg = (const block_iq4_xs *)((const char *) vx_gate + (size_t) ix * bx);
+        const block_iq4_xs * xu = (const block_iq4_xs *)((const char *) vx_up   + (size_t) ix * bx);
+        __m512 accd_g = _mm512_setzero_ps();
+        __m256 accm_g = _mm256_setzero_ps();
+        __m512 accd_u = _mm512_setzero_ps();
+        __m256 accm_u = _mm256_setzero_ps();
+
+        for (int i = 0; i < nb; ++i) {
+            const __m512i qy0 = q8.load_quants64(0, i, 0);
+            const __m512i qy1 = q8.load_quants64(0, i, 1);
+            const __m512i qy2 = q8.load_quants64(0, i, 2);
+            const __m512i qy3 = q8.load_quants64(0, i, 3);
+            const float   dy  = q8.scale(0, i);
+
+            deq.x = xg;
+            deq.new_block(i, q8, &accm_g, scales);
+            {
+                const __m512i p1 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), deq.bits.values[0], qy0);
+                const __m512i p2 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), deq.bits.values[1], qy1);
+                const __m512i p3 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), deq.bits.values[2], qy2);
+                const __m512i p4 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), deq.bits.values[3], qy3);
+                const __m512i sumi = _mm512_add_epi32(
+                    _mm512_add_epi32(
+                        _mm512_mullo_epi32(p1, _mm512_srai_epi32(scales[0], 16)),
+                        _mm512_mullo_epi32(p2, _mm512_srai_epi32(scales[1], 16))),
+                    _mm512_add_epi32(
+                        _mm512_mullo_epi32(p3, _mm512_srai_epi32(scales[2], 16)),
+                        _mm512_mullo_epi32(p4, _mm512_srai_epi32(scales[3], 16))));
+                accd_g = _mm512_fmadd_ps(_mm512_set1_ps(deq.d * dy), _mm512_cvtepi32_ps(sumi), accd_g);
+            }
+
+            deq.x = xu;
+            deq.new_block(i, q8, &accm_u, scales);
+            {
+                const __m512i p1 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), deq.bits.values[0], qy0);
+                const __m512i p2 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), deq.bits.values[1], qy1);
+                const __m512i p3 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), deq.bits.values[2], qy2);
+                const __m512i p4 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), deq.bits.values[3], qy3);
+                const __m512i sumi = _mm512_add_epi32(
+                    _mm512_add_epi32(
+                        _mm512_mullo_epi32(p1, _mm512_srai_epi32(scales[0], 16)),
+                        _mm512_mullo_epi32(p2, _mm512_srai_epi32(scales[1], 16))),
+                    _mm512_add_epi32(
+                        _mm512_mullo_epi32(p3, _mm512_srai_epi32(scales[2], 16)),
+                        _mm512_mullo_epi32(p4, _mm512_srai_epi32(scales[3], 16))));
+                accd_u = _mm512_fmadd_ps(_mm512_set1_ps(deq.d * dy), _mm512_cvtepi32_ps(sumi), accd_u);
+            }
+        }
+        const __m256 sg256 = _mm256_add_ps(_mm512_castps512_ps256(accd_g), _mm512_extractf32x8_ps(accd_g, 1));
+        const __m256 su256 = _mm256_add_ps(_mm512_castps512_ps256(accd_u), _mm512_extractf32x8_ps(accd_u, 1));
+        g_batch[b_cnt] = hsum_float_8(_mm256_add_ps(accm_g, sg256));
+        u_batch[b_cnt] = hsum_float_8(_mm256_add_ps(accm_u, su256));
+        if (++b_cnt == 4) {
+            flush_batch();
+        }
+    }
+    flush_batch();
+}
+
+template <int nrc_y>
+static void mul_mat_iq4_xs_q8_K_zmm_up_gate_nyN(
+        int n, const void * vx_up, const void * vx_gate, size_t bx,
+        const DataInfo & info, int nrc_x, float limit) {
+    static_assert(nrc_y >= 2 && nrc_y <= 8, "mul_mat_iq4_xs_q8_K_zmm_up_gate_nyN expects nrc_y in 2..8");
+    assert(n % QK_K == 0);
+    if (nrc_x <= 0) return;
+    const int nb = n / QK_K;
+
+    Q8<nrc_y> q8(info);
+    // Single DequantizerIQ4XS shares all 7 constant ZMMs across gate and up.
+    DequantizerIQ4XS deq(vx_gate, bx);
+
+    // Per-row 2-pass L1d-tile loop: keeps only 1 weight stream and half the accumulators live
+    // in ZMMs while q8 stays hot in Zen 5's 48 KB L1d across gate -> up -> fused SwiGLU.
+    auto eval_row = [&](const block_iq4_xs * x_row, float * out_vals) {
+        __m512  accd[nrc_y];
+        __m256  accm[nrc_y];
+        __m512i scales[4];
+        for (int iy = 0; iy < nrc_y; ++iy) {
+            accd[iy] = _mm512_setzero_ps();
+            accm[iy] = _mm256_setzero_ps();
+        }
+        deq.x = x_row;
+        for (int i = 0; i < nb; ++i) {
+            deq.new_block(i, q8, accm, scales);
+            for (int iy = 0; iy < nrc_y; ++iy) {
+                const __m512i p1 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), deq.bits.values[0], q8.load_quants64(iy, i, 0));
+                const __m512i p2 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), deq.bits.values[1], q8.load_quants64(iy, i, 1));
+                const __m512i p3 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), deq.bits.values[2], q8.load_quants64(iy, i, 2));
+                const __m512i p4 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), deq.bits.values[3], q8.load_quants64(iy, i, 3));
+                const __m512i sumi = _mm512_add_epi32(
+                    _mm512_add_epi32(
+                        _mm512_mullo_epi32(p1, _mm512_srai_epi32(scales[0], 16)),
+                        _mm512_mullo_epi32(p2, _mm512_srai_epi32(scales[1], 16))),
+                    _mm512_add_epi32(
+                        _mm512_mullo_epi32(p3, _mm512_srai_epi32(scales[2], 16)),
+                        _mm512_mullo_epi32(p4, _mm512_srai_epi32(scales[3], 16))));
+                accd[iy] = _mm512_fmadd_ps(_mm512_set1_ps(deq.d * q8.scale(iy, i)), _mm512_cvtepi32_ps(sumi), accd[iy]);
+            }
+        }
+        for (int iy = 0; iy < nrc_y; ++iy) {
+            auto s256 = _mm256_add_ps(_mm512_castps512_ps256(accd[iy]), _mm512_extractf32x8_ps(accd[iy], 1));
+            out_vals[iy] = hsum_float_8(_mm256_add_ps(accm[iy], s256));
+        }
+    };
+
+    for (int ix = 0; ix < nrc_x; ++ix) {
+        const block_iq4_xs * xg = (const block_iq4_xs *)((const char *) vx_gate + (size_t) ix * bx);
+        const block_iq4_xs * xu = (const block_iq4_xs *)((const char *) vx_up   + (size_t) ix * bx);
+        float g_vals[nrc_y], u_vals[nrc_y];
+        eval_row(xg, g_vals);
+        eval_row(xu, u_vals);
+        iqk_kquants_clamp_swiglu_store(g_vals, u_vals, 1, nrc_y, info, ix, limit);
+    }
+}
+
+// Fast intra-lane 256-bit VNNI Q4_K block dot matching mul_mat_qX_K_q8_2_X4_T (zero cross-lane permutes).
+static inline void iqk_q4_k_block_dot_256(
+        const block_q4_K & blk,
+        const block_q8_2_x4 & y0, const block_q8_2_x4 & y1,
+        const __m256 & dy_l2, const __m256 & dy_h2, const __m256 & my,
+        const __m256i & ml,
+        __m256 & accd) {
+    const float   d  = GGML_FP16_TO_FP32(blk.d);
+    const __m256  vm = _mm256_cvtph_ps(_mm_set1_epi16(blk.dmin));
+    const __m128i mins_and_scales = unpack_q4_scales(blk.scales);
+    const __m256  mins = _mm256_mul_ps(_mm256_set1_ps(-1.f),
+            _mm256_mul_ps(vm, _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(mins_and_scales, 8)))));
+    accd = _mm256_fmadd_ps(my, mins, accd);
+
+    const __m256 all_scales = _mm256_mul_ps(_mm256_set1_ps(d),
+            _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(mins_and_scales)));
+    const __m128 sc_l = _mm256_castps256_ps128(all_scales);
+    const __m128 sc_h = _mm256_extractf128_ps(all_scales, 1);
+    const __m256 scales0 = _mm256_mul_ps(_mm256_set_m128(sc_l, sc_l), dy_l2);
+    const __m256 scales1 = _mm256_mul_ps(_mm256_set_m128(sc_h, sc_h), dy_h2);
+
+    // Half 0 (qs[0..63])
+    {
+        const __m256i q4_0 = _mm256_loadu_si256((const __m256i *) blk.qs + 0);
+        const __m256i q4_1 = _mm256_loadu_si256((const __m256i *) blk.qs + 1);
+        __m256i sumi1 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_and_si256(q4_0, ml),                       _mm256_loadu_si256((const __m256i *) y0.qs + 0));
+        __m256i sumi2 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_and_si256(_mm256_srli_epi16(q4_0, 4), ml), _mm256_loadu_si256((const __m256i *) y0.qs + 1));
+        __m256i sumi3 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_and_si256(q4_1, ml),                       _mm256_loadu_si256((const __m256i *) y0.qs + 2));
+        __m256i sumi4 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_and_si256(_mm256_srli_epi16(q4_1, 4), ml), _mm256_loadu_si256((const __m256i *) y0.qs + 3));
+        sumi1 = _mm256_add_epi32(_mm256_unpacklo_epi32(sumi1, sumi2), _mm256_unpackhi_epi32(sumi1, sumi2));
+        sumi3 = _mm256_add_epi32(_mm256_unpacklo_epi32(sumi3, sumi4), _mm256_unpackhi_epi32(sumi3, sumi4));
+        const __m256i sum0 = _mm256_add_epi32(_mm256_unpacklo_epi64(sumi1, sumi3), _mm256_unpackhi_epi64(sumi1, sumi3));
+        accd = _mm256_fmadd_ps(scales0, _mm256_cvtepi32_ps(sum0), accd);
+    }
+    // Half 1 (qs[64..127])
+    {
+        const __m256i q4_2 = _mm256_loadu_si256((const __m256i *) blk.qs + 2);
+        const __m256i q4_3 = _mm256_loadu_si256((const __m256i *) blk.qs + 3);
+        __m256i sumi1 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_and_si256(q4_2, ml),                       _mm256_loadu_si256((const __m256i *) y1.qs + 0));
+        __m256i sumi2 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_and_si256(_mm256_srli_epi16(q4_2, 4), ml), _mm256_loadu_si256((const __m256i *) y1.qs + 1));
+        __m256i sumi3 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_and_si256(q4_3, ml),                       _mm256_loadu_si256((const __m256i *) y1.qs + 2));
+        __m256i sumi4 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_and_si256(_mm256_srli_epi16(q4_3, 4), ml), _mm256_loadu_si256((const __m256i *) y1.qs + 3));
+        sumi1 = _mm256_add_epi32(_mm256_unpacklo_epi32(sumi1, sumi2), _mm256_unpackhi_epi32(sumi1, sumi2));
+        sumi3 = _mm256_add_epi32(_mm256_unpacklo_epi32(sumi3, sumi4), _mm256_unpackhi_epi32(sumi3, sumi4));
+        const __m256i sum1 = _mm256_add_epi32(_mm256_unpacklo_epi64(sumi1, sumi3), _mm256_unpackhi_epi64(sumi1, sumi3));
+        accd = _mm256_fmadd_ps(scales1, _mm256_cvtepi32_ps(sum1), accd);
+    }
+}
+
+static void mul_mat_q4_K_q8_2_X4_zmm_up_gate_ny1(
+        int n, const void * vx_up, const void * vx_gate, size_t bx,
+        const DataInfo & info, int nrc_x, float limit) {
+    assert(n % QK_K == 0);
+    if (nrc_x <= 0) return;
+    const int nb = n / QK_K;
+
+    Q8<1, block_q8_2_x4> q8(info);
+    const __m256i ml = _mm256_set1_epi8(0x0f);
+
+    // Hoist activation scale/min metadata once on stack for nb <= 128 (K <= 32768).
+    struct Q4KActMeta {
+        float dy_l2[8];
+        float dy_h2[8];
+        float my[8];
+    };
+    constexpr int kMaxStackNb = 128;
+    Q4KActMeta stack_meta[kMaxStackNb];
+    const bool use_stack_meta = (nb <= kMaxStackNb);
+    if (use_stack_meta) {
+        for (int i = 0; i < nb; ++i) {
+            const block_q8_2_x4 & y0 = q8.y[0][2 * i + 0];
+            const block_q8_2_x4 & y1 = q8.y[0][2 * i + 1];
+            const __m128i d4_1 = _mm_cvtepu16_epi32(_mm_loadl_epi64((const __m128i *)(y0.d)));
+            const __m128i d4_2 = _mm_cvtepu16_epi32(_mm_loadl_epi64((const __m128i *)(y1.d)));
+            const __m256  dy   = _mm256_castsi256_ps(_mm256_slli_epi32(MM256_SET_M128I(d4_2, d4_1), 16));
+            const __m128i m4_1 = _mm_cvtepi16_epi32(_mm_loadl_epi64((const __m128i *)(y0.d + 4)));
+            const __m128i m4_2 = _mm_cvtepi16_epi32(_mm_loadl_epi64((const __m128i *)(y1.d + 4)));
+            const __m256  my   = _mm256_mul_ps(dy, _mm256_cvtepi32_ps(MM256_SET_M128I(m4_2, m4_1)));
+            const __m128  dy_l = _mm256_castps256_ps128(dy);
+            const __m128  dy_h = _mm256_extractf128_ps(dy, 1);
+            _mm256_storeu_ps(stack_meta[i].dy_l2, _mm256_set_m128(dy_l, dy_l));
+            _mm256_storeu_ps(stack_meta[i].dy_h2, _mm256_set_m128(dy_h, dy_h));
+            _mm256_storeu_ps(stack_meta[i].my,    my);
+        }
+    }
+
+    float g_batch[4], u_batch[4];
+    int b_cnt = 0;
+    int b_ix0 = 0;
+    auto flush_batch = [&]() {
+        if (b_cnt > 0) {
+            iqk_kquants_clamp_swiglu_store(g_batch, u_batch, b_cnt, 1, info, b_ix0, limit);
+            b_cnt = 0;
+        }
+    };
+
+    for (int ix = 0; ix < nrc_x; ++ix) {
+        if (b_cnt == 0) b_ix0 = ix;
+        const block_q4_K * xg = (const block_q4_K *)((const char *) vx_gate + (size_t) ix * bx);
+        const block_q4_K * xu = (const block_q4_K *)((const char *) vx_up   + (size_t) ix * bx);
+        __m256 acc_g = _mm256_setzero_ps();
+        __m256 acc_u = _mm256_setzero_ps();
+        for (int i = 0; i < nb; ++i) {
+            const block_q8_2_x4 & y0 = q8.y[0][2 * i + 0];
+            const block_q8_2_x4 & y1 = q8.y[0][2 * i + 1];
+            __m256 dy_l2, dy_h2, my;
+            if (use_stack_meta) {
+                dy_l2 = _mm256_loadu_ps(stack_meta[i].dy_l2);
+                dy_h2 = _mm256_loadu_ps(stack_meta[i].dy_h2);
+                my    = _mm256_loadu_ps(stack_meta[i].my);
+            } else {
+                const __m128i d4_1 = _mm_cvtepu16_epi32(_mm_loadl_epi64((const __m128i *)(y0.d)));
+                const __m128i d4_2 = _mm_cvtepu16_epi32(_mm_loadl_epi64((const __m128i *)(y1.d)));
+                const __m256  dy   = _mm256_castsi256_ps(_mm256_slli_epi32(MM256_SET_M128I(d4_2, d4_1), 16));
+                const __m128i m4_1 = _mm_cvtepi16_epi32(_mm_loadl_epi64((const __m128i *)(y0.d + 4)));
+                const __m128i m4_2 = _mm_cvtepi16_epi32(_mm_loadl_epi64((const __m128i *)(y1.d + 4)));
+                my    = _mm256_mul_ps(dy, _mm256_cvtepi32_ps(MM256_SET_M128I(m4_2, m4_1)));
+                const __m128 dy_l = _mm256_castps256_ps128(dy);
+                const __m128 dy_h = _mm256_extractf128_ps(dy, 1);
+                dy_l2 = _mm256_set_m128(dy_l, dy_l);
+                dy_h2 = _mm256_set_m128(dy_h, dy_h);
+            }
+            iqk_q4_k_block_dot_256(xg[i], y0, y1, dy_l2, dy_h2, my, ml, acc_g);
+            iqk_q4_k_block_dot_256(xu[i], y0, y1, dy_l2, dy_h2, my, ml, acc_u);
+        }
+        g_batch[b_cnt] = hsum_float_8(acc_g);
+        u_batch[b_cnt] = hsum_float_8(acc_u);
+        if (++b_cnt == 4) {
+            flush_batch();
+        }
+    }
+    flush_batch();
+}
+
+template <int nrc_y>
+static void mul_mat_q4_K_q8_2_X4_zmm_up_gate_nyN(
+        int n, const void * vx_up, const void * vx_gate, size_t bx,
+        const DataInfo & info, int nrc_x, float limit) {
+    static_assert(nrc_y >= 2 && nrc_y <= 8, "mul_mat_q4_K_q8_2_X4_zmm_up_gate_nyN expects nrc_y in 2..8");
+    assert(n % QK_K == 0);
+    if (nrc_x <= 0) return;
+    const int nb = n / QK_K;
+
+    Q8<nrc_y, block_q8_2_x4> q8(info);
+    const __m256i ml = _mm256_set1_epi8(0x0f);
+
+    // Precompute activation metadata once on stack for nb <= 64 (K <= 16384), eliminating per-row recomputation.
+    struct Q4KActMeta {
+        float dy[8];
+        float my[8];
+    };
+    constexpr int kMaxStackEntries = 64 * 8;
+    Q4KActMeta stack_meta[kMaxStackEntries];
+    const bool use_stack_meta = (nb * nrc_y <= kMaxStackEntries);
+    if (use_stack_meta) {
+        for (int i = 0; i < nb; ++i) {
+            for (int iy = 0; iy < nrc_y; ++iy) {
+                Q4KActMeta & meta = stack_meta[(size_t) i * nrc_y + iy];
+                const block_q8_2_x4 & y0 = q8.y[iy][2 * i + 0];
+                const block_q8_2_x4 & y1 = q8.y[iy][2 * i + 1];
+                const __m128i d4_1 = _mm_cvtepu16_epi32(_mm_loadl_epi64((const __m128i *)(y0.d)));
+                const __m128i d4_2 = _mm_cvtepu16_epi32(_mm_loadl_epi64((const __m128i *)(y1.d)));
+                const __m256  dy   = _mm256_castsi256_ps(_mm256_slli_epi32(MM256_SET_M128I(d4_2, d4_1), 16));
+                const __m128i m4_1 = _mm_cvtepi16_epi32(_mm_loadl_epi64((const __m128i *)(y0.d + 4)));
+                const __m128i m4_2 = _mm_cvtepi16_epi32(_mm_loadl_epi64((const __m128i *)(y1.d + 4)));
+                const __m256  my   = _mm256_mul_ps(dy, _mm256_cvtepi32_ps(MM256_SET_M128I(m4_2, m4_1)));
+                _mm256_storeu_ps(meta.dy, dy);
+                _mm256_storeu_ps(meta.my, my);
+            }
+        }
+    }
+
+    // Per-row 2-pass L1d-tile loop: 1 stream + half the accumulators while q8 + stack_meta stay in L1d.
+    auto eval_row = [&](const block_q4_K * x_row, float * out_vals) {
+        __m256 acc[nrc_y];
+        for (int iy = 0; iy < nrc_y; ++iy) {
+            acc[iy] = _mm256_setzero_ps();
+        }
+        for (int i = 0; i < nb; ++i) {
+            const block_q4_K & blk = x_row[i];
+            const float   d  = GGML_FP16_TO_FP32(blk.d);
+            const __m256  vm = _mm256_cvtph_ps(_mm_set1_epi16(blk.dmin));
+            const __m128i mins_and_scales = unpack_q4_scales(blk.scales);
+            const __m256  mins = _mm256_mul_ps(_mm256_set1_ps(-1.f),
+                    _mm256_mul_ps(vm, _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(mins_and_scales, 8)))));
+            const __m256 all_scales = _mm256_mul_ps(_mm256_set1_ps(d),
+                    _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(mins_and_scales)));
+            const __m128 sc_l = _mm256_castps256_ps128(all_scales);
+            const __m128 sc_h = _mm256_extractf128_ps(all_scales, 1);
+            const __m256 sc_half[2] = { _mm256_set_m128(sc_l, sc_l), _mm256_set_m128(sc_h, sc_h) };
+
+            for (int iy = 0; iy < nrc_y; ++iy) {
+                __m256 my;
+                if (use_stack_meta) {
+                    my = _mm256_loadu_ps(stack_meta[(size_t) i * nrc_y + iy].my);
+                } else {
+                    const block_q8_2_x4 & y0 = q8.y[iy][2 * i + 0];
+                    const block_q8_2_x4 & y1 = q8.y[iy][2 * i + 1];
+                    const __m128i d4_1 = _mm_cvtepu16_epi32(_mm_loadl_epi64((const __m128i *)(y0.d)));
+                    const __m128i d4_2 = _mm_cvtepu16_epi32(_mm_loadl_epi64((const __m128i *)(y1.d)));
+                    const __m256  dy   = _mm256_castsi256_ps(_mm256_slli_epi32(MM256_SET_M128I(d4_2, d4_1), 16));
+                    const __m128i m4_1 = _mm_cvtepi16_epi32(_mm_loadl_epi64((const __m128i *)(y0.d + 4)));
+                    const __m128i m4_2 = _mm_cvtepi16_epi32(_mm_loadl_epi64((const __m128i *)(y1.d + 4)));
+                    my = _mm256_mul_ps(dy, _mm256_cvtepi32_ps(MM256_SET_M128I(m4_2, m4_1)));
+                }
+                acc[iy] = _mm256_fmadd_ps(my, mins, acc[iy]);
+            }
+
+            for (int j = 0; j < 2; ++j) {
+                const __m256i q4_0 = _mm256_loadu_si256((const __m256i *) blk.qs + 2 * j + 0);
+                const __m256i q4_1 = _mm256_loadu_si256((const __m256i *) blk.qs + 2 * j + 1);
+                const __m256i v0 = _mm256_and_si256(q4_0, ml);
+                const __m256i v1 = _mm256_and_si256(_mm256_srli_epi16(q4_0, 4), ml);
+                const __m256i v2 = _mm256_and_si256(q4_1, ml);
+                const __m256i v3 = _mm256_and_si256(_mm256_srli_epi16(q4_1, 4), ml);
+                for (int iy = 0; iy < nrc_y; ++iy) {
+                    const block_q8_2_x4 & y = q8.y[iy][2 * i + j];
+                    __m256i sumi1 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), v0, _mm256_loadu_si256((const __m256i *) y.qs + 0));
+                    __m256i sumi2 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), v1, _mm256_loadu_si256((const __m256i *) y.qs + 1));
+                    __m256i sumi3 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), v2, _mm256_loadu_si256((const __m256i *) y.qs + 2));
+                    __m256i sumi4 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), v3, _mm256_loadu_si256((const __m256i *) y.qs + 3));
+                    sumi1 = _mm256_add_epi32(_mm256_unpacklo_epi32(sumi1, sumi2), _mm256_unpackhi_epi32(sumi1, sumi2));
+                    sumi3 = _mm256_add_epi32(_mm256_unpacklo_epi32(sumi3, sumi4), _mm256_unpackhi_epi32(sumi3, sumi4));
+                    const __m256i sumi = _mm256_add_epi32(_mm256_unpacklo_epi64(sumi1, sumi3), _mm256_unpackhi_epi64(sumi1, sumi3));
+                    __m256 dy_half;
+                    if (use_stack_meta) {
+                        const __m128 d128 = _mm_loadu_ps(stack_meta[(size_t) i * nrc_y + iy].dy + 4 * j);
+                        dy_half = _mm256_set_m128(d128, d128);
+                    } else {
+                        const __m128i d4 = _mm_cvtepu16_epi32(_mm_loadl_epi64((const __m128i *)(y.d)));
+                        const __m128 d128 = _mm_castsi128_ps(_mm_slli_epi32(d4, 16));
+                        dy_half = _mm256_set_m128(d128, d128);
+                    }
+                    acc[iy] = _mm256_fmadd_ps(_mm256_mul_ps(sc_half[j], dy_half), _mm256_cvtepi32_ps(sumi), acc[iy]);
+                }
+            }
+        }
+        for (int iy = 0; iy < nrc_y; ++iy) {
+            out_vals[iy] = hsum_float_8(acc[iy]);
+        }
+    };
+
+    for (int ix = 0; ix < nrc_x; ++ix) {
+        const block_q4_K * xg = (const block_q4_K *)((const char *) vx_gate + (size_t) ix * bx);
+        const block_q4_K * xu = (const block_q4_K *)((const char *) vx_up   + (size_t) ix * bx);
+        float g_vals[nrc_y], u_vals[nrc_y];
+        eval_row(xg, g_vals);
+        eval_row(xu, u_vals);
+        iqk_kquants_clamp_swiglu_store(g_vals, u_vals, 1, nrc_y, info, ix, limit);
+    }
+}
+#endif // HAVE_FANCY_SIMD
+
 } // namespace
 
 bool iqk_set_kernels_kquants(int ne00, int typeA, int typeB, std::array<mul_mat_t, IQK_MAX_NY>& kernels, mul_mat_t& func16) {
@@ -3059,6 +3490,90 @@ bool iqk_convert_kquants_q8X_r8(int type, int n, const void * vx, size_t bx, voi
         default: return false;
     }
     return true;
+}
+
+extern "C" IQK_API bool iqk_iq4_xs_zmm_up_gate_rows(
+        long Nx, long Ny, long ne00, int ne11,
+        const void * Aup, const void * Agate, long strideA,
+        const void * B, long strideB,
+        float * C, long nb1, long nb2,
+        const void * vrow_mapping, float limit,
+        long first_x, long nrc_x) {
+#ifdef HAVE_FANCY_SIMD
+    if (!iqk_cpu_fused_upgate_quants_enabled() || Ny < 1 || Ny > 8 || ne00 <= 0 || ne00 % QK_K != 0) {
+        return false;
+    }
+    if (first_x < 0 || nrc_x < 0 || first_x + nrc_x > Nx) {
+        return false;
+    }
+    if (nrc_x == 0) {
+        return true;
+    }
+    DataInfo info{C + first_x, (const char *) B, (size_t) nb1 / sizeof(float), (size_t) strideB,
+            0, ne11, (const mmid_row_mapping *) vrow_mapping, (size_t) nb2 / sizeof(float)};
+    const char * pu = (const char *) Aup   + (size_t) first_x * (size_t) strideA;
+    const char * pg = (const char *) Agate + (size_t) first_x * (size_t) strideA;
+    switch (Ny) {
+        case 1: mul_mat_iq4_xs_q8_K_zmm_up_gate_ny1   ((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+        case 2: mul_mat_iq4_xs_q8_K_zmm_up_gate_nyN<2>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+        case 3: mul_mat_iq4_xs_q8_K_zmm_up_gate_nyN<3>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+        case 4: mul_mat_iq4_xs_q8_K_zmm_up_gate_nyN<4>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+        case 5: mul_mat_iq4_xs_q8_K_zmm_up_gate_nyN<5>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+        case 6: mul_mat_iq4_xs_q8_K_zmm_up_gate_nyN<6>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+        case 7: mul_mat_iq4_xs_q8_K_zmm_up_gate_nyN<7>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+        case 8: mul_mat_iq4_xs_q8_K_zmm_up_gate_nyN<8>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+        default: return false;
+    }
+#else
+    GGML_UNUSED(Nx); GGML_UNUSED(Ny); GGML_UNUSED(ne00); GGML_UNUSED(ne11);
+    GGML_UNUSED(Aup); GGML_UNUSED(Agate); GGML_UNUSED(strideA);
+    GGML_UNUSED(B); GGML_UNUSED(strideB); GGML_UNUSED(C);
+    GGML_UNUSED(nb1); GGML_UNUSED(nb2); GGML_UNUSED(vrow_mapping);
+    GGML_UNUSED(limit); GGML_UNUSED(first_x); GGML_UNUSED(nrc_x);
+    return false;
+#endif
+}
+
+extern "C" IQK_API bool iqk_q4_k_zmm_up_gate_rows(
+        long Nx, long Ny, long ne00, int ne11,
+        const void * Aup, const void * Agate, long strideA,
+        const void * B, long strideB,
+        float * C, long nb1, long nb2,
+        const void * vrow_mapping, float limit,
+        long first_x, long nrc_x) {
+#ifdef HAVE_FANCY_SIMD
+    if (!iqk_cpu_fused_upgate_quants_enabled() || Ny < 1 || Ny > 8 || ne00 <= 0 || ne00 % QK_K != 0) {
+        return false;
+    }
+    if (first_x < 0 || nrc_x < 0 || first_x + nrc_x > Nx) {
+        return false;
+    }
+    if (nrc_x == 0) {
+        return true;
+    }
+    DataInfo info{C + first_x, (const char *) B, (size_t) nb1 / sizeof(float), (size_t) strideB,
+            0, ne11, (const mmid_row_mapping *) vrow_mapping, (size_t) nb2 / sizeof(float)};
+    const char * pu = (const char *) Aup   + (size_t) first_x * (size_t) strideA;
+    const char * pg = (const char *) Agate + (size_t) first_x * (size_t) strideA;
+    switch (Ny) {
+        case 1: mul_mat_q4_K_q8_2_X4_zmm_up_gate_ny1   ((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+        case 2: mul_mat_q4_K_q8_2_X4_zmm_up_gate_nyN<2>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+        case 3: mul_mat_q4_K_q8_2_X4_zmm_up_gate_nyN<3>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+        case 4: mul_mat_q4_K_q8_2_X4_zmm_up_gate_nyN<4>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+        case 5: mul_mat_q4_K_q8_2_X4_zmm_up_gate_nyN<5>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+        case 6: mul_mat_q4_K_q8_2_X4_zmm_up_gate_nyN<6>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+        case 7: mul_mat_q4_K_q8_2_X4_zmm_up_gate_nyN<7>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+        case 8: mul_mat_q4_K_q8_2_X4_zmm_up_gate_nyN<8>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+        default: return false;
+    }
+#else
+    GGML_UNUSED(Nx); GGML_UNUSED(Ny); GGML_UNUSED(ne00); GGML_UNUSED(ne11);
+    GGML_UNUSED(Aup); GGML_UNUSED(Agate); GGML_UNUSED(strideA);
+    GGML_UNUSED(B); GGML_UNUSED(strideB); GGML_UNUSED(C);
+    GGML_UNUSED(nb1); GGML_UNUSED(nb2); GGML_UNUSED(vrow_mapping);
+    GGML_UNUSED(limit); GGML_UNUSED(first_x); GGML_UNUSED(nrc_x);
+    return false;
+#endif
 }
 
 #else
@@ -4846,6 +5361,26 @@ bool iqk_set_kernels_kquants(int ne00, int typeA, int typeB, std::array<mul_mat_
 
 }
 
+extern "C" IQK_API bool iqk_iq4_xs_zmm_up_gate_rows(
+        long, long, long, int,
+        const void *, const void *, long,
+        const void *, long,
+        float *, long, long,
+        const void *, float,
+        long, long) {
+    return false;
+}
+
+extern "C" IQK_API bool iqk_q4_k_zmm_up_gate_rows(
+        long, long, long, int,
+        const void *, const void *, long,
+        const void *, long,
+        float *, long, long,
+        const void *, float,
+        long, long) {
+    return false;
+}
+
 #endif
 
 namespace {
@@ -5114,6 +5649,28 @@ void iqk_gemm_q8kv_fa(int D, int nq, int type_k, const char * k, size_t stride_k
         GGML_ASSERT(nrc_q1 == nq - iq);
         mul_mat1(D, k, stride_k, info, k_step);
     }
+}
+
+#else
+
+extern "C" IQK_API bool iqk_iq4_xs_zmm_up_gate_rows(
+        long, long, long, int,
+        const void *, const void *, long,
+        const void *, long,
+        float *, long, long,
+        const void *, float,
+        long, long) {
+    return false;
+}
+
+extern "C" IQK_API bool iqk_q4_k_zmm_up_gate_rows(
+        long, long, long, int,
+        const void *, const void *, long,
+        const void *, long,
+        float *, long, long,
+        const void *, float,
+        long, long) {
+    return false;
 }
 
 #endif

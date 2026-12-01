@@ -658,6 +658,8 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     # INK2-MMID-COMPACT-FUSION-1: CPU-only compact WPR fusion eligibility, env toggle & scalar parity suite
     llama_build_and_test(test-ink2-mmid-compact-fusion.cpp)
     target_include_directories(test-ink2-mmid-compact-fusion PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+    # CPU-35G-FUSED-UPGATE-SWIGLU-QUANTS: Zen 5 #35g fused up+gate+SwiGLU parity & 8T microbench (IQ4_XS/Q4_K/Q8_0)
+    llama_build_and_test(test-cpu-35g-fused-quants.cpp)
 endif()
 
 llama_build(test-export-graph-ops.cpp)

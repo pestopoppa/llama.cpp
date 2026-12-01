@@ -1070,9 +1070,34 @@ extern "C" IQK_API bool iqk_mxfp4_zmm_up_gate_rows(
         const void * vrow_mapping, float limit,
         long first_x, long nrc_x);
 
-// DS41F-C26 #35g: flat-slab row-range fused MoE up+gate+clamp+SwiGLU for ONE expert's
-// contiguous rows [first_x, first_x + nrc_x), no internal thread split. Uses the lockstep
-// AVX-512 ZMM MXFP4 kernel when available, otherwise falls back to direct IQK kernels.
+extern "C" IQK_API bool iqk_q8_0_zmm_up_gate_rows(
+        long Nx, long Ny, long ne00, int ne11,
+        const void * Aup, const void * Agate, long strideA,
+        const void * B, long strideB,
+        float * C, long nb1, long nb2,
+        const void * vrow_mapping, float limit,
+        long first_x, long nrc_x);
+
+extern "C" IQK_API bool iqk_iq4_xs_zmm_up_gate_rows(
+        long Nx, long Ny, long ne00, int ne11,
+        const void * Aup, const void * Agate, long strideA,
+        const void * B, long strideB,
+        float * C, long nb1, long nb2,
+        const void * vrow_mapping, float limit,
+        long first_x, long nrc_x);
+
+extern "C" IQK_API bool iqk_q4_k_zmm_up_gate_rows(
+        long Nx, long Ny, long ne00, int ne11,
+        const void * Aup, const void * Agate, long strideA,
+        const void * B, long strideB,
+        float * C, long nb1, long nb2,
+        const void * vrow_mapping, float limit,
+        long first_x, long nrc_x);
+
+// DS41F-C26 #35g + CPU-35G-FUSED-UPGATE-SWIGLU-QUANTS: flat-slab row-range fused MoE/dense
+// up+gate+clamp+SwiGLU for contiguous rows [first_x, first_x + nrc_x), no internal thread split.
+// Uses lockstep AVX-512 ZMM kernels for MXFP4 / Q8_0 / IQ4_XS / Q4_K when available (vrow_mapping
+// may be nullptr for dense MUL_MAT FFN), otherwise falls back to direct IQK kernels.
 extern "C" IQK_API bool iqk_moe_fused_up_gate_rows(
         long Nx, long Ny, long ne00, int ne11, int unary_op,
         int typeA, const void * Aup, const void * Agate, long strideA,
@@ -1080,14 +1105,31 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate_rows(
         float * C, long nb1, long nb2, const void * vrow_mapping, float limit,
         long first_x, long nrc_x) {
     const mmid_row_mapping * row_mapping = (const mmid_row_mapping *)vrow_mapping;
-    assert(row_mapping != nullptr);
 
-    if (typeA == GGML_TYPE_MXFP4 && typeB == GGML_TYPE_Q8_2_X4_H &&
-            unary_op == GGML_UNARY_OP_SILU && Ny >= 1 && Ny <= 8 &&
-            iqk_mxfp4_zmm_enabled()) {
-        if (iqk_mxfp4_zmm_up_gate_rows(Nx, Ny, ne00, ne11, Aup, Agate, strideA,
-                B, strideB, C, nb1, nb2, vrow_mapping, limit, first_x, nrc_x)) {
-            return true;
+    if (unary_op == GGML_UNARY_OP_SILU && Ny >= 1 && Ny <= 8) {
+        if (typeA == GGML_TYPE_MXFP4 && typeB == GGML_TYPE_Q8_2_X4_H && iqk_mxfp4_zmm_enabled()) {
+            if (iqk_mxfp4_zmm_up_gate_rows(Nx, Ny, ne00, ne11, Aup, Agate, strideA,
+                    B, strideB, C, nb1, nb2, vrow_mapping, limit, first_x, nrc_x)) {
+                return true;
+            }
+        } else if (typeA == GGML_TYPE_Q8_0 && typeB == GGML_TYPE_Q8_2_X4_H &&
+                iqk_cpu_fused_upgate_quants_enabled() && iqk_q8_0_zmm_enabled()) {
+            if (iqk_q8_0_zmm_up_gate_rows(Nx, Ny, ne00, ne11, Aup, Agate, strideA,
+                    B, strideB, C, nb1, nb2, vrow_mapping, limit, first_x, nrc_x)) {
+                return true;
+            }
+        } else if (typeA == GGML_TYPE_IQ4_XS && typeB == GGML_TYPE_Q8_K &&
+                iqk_cpu_fused_upgate_quants_enabled()) {
+            if (iqk_iq4_xs_zmm_up_gate_rows(Nx, Ny, ne00, ne11, Aup, Agate, strideA,
+                    B, strideB, C, nb1, nb2, vrow_mapping, limit, first_x, nrc_x)) {
+                return true;
+            }
+        } else if (typeA == GGML_TYPE_Q4_K && typeB == GGML_TYPE_Q8_2_X4 &&
+                iqk_cpu_fused_upgate_quants_enabled()) {
+            if (iqk_q4_k_zmm_up_gate_rows(Nx, Ny, ne00, ne11, Aup, Agate, strideA,
+                    B, strideB, C, nb1, nb2, vrow_mapping, limit, first_x, nrc_x)) {
+                return true;
+            }
         }
     }
 
