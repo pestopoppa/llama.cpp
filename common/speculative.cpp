@@ -3700,6 +3700,17 @@ common_speculative_init_result::common_speculative_init_result(
 
         pimpl->model.reset(model_dft);
 
+        // Inkling-2 DSpark multi-sequence drafting sets batch_ink.logits[idx] = 1 for all block_size (8)
+        // positions per sequence (see draft_inkling2_dspark), which exceeds n_seq * (n_max + 1) when
+        // n_seq > 1 and n_max + 1 < block_size. Reserve n_seq_max * block_size outputs/batch before init.
+        const int32_t dspark_bs = llama_model_dspark_block_size(model_dft);
+        if (dspark_bs > 0) {
+            const uint32_t need = (uint32_t) dspark_bs * std::max<uint32_t>(1, cparams.n_seq_max);
+            cparams.n_outputs_max = std::max(cparams.n_outputs_max, need);
+            cparams.n_batch       = std::max(cparams.n_batch,       need);
+            cparams.n_ubatch      = std::max(cparams.n_ubatch,      need);
+        }
+
         llama_context * ctx_dft = llama_init_from_model(model_dft, cparams);
         if (ctx_dft == nullptr) {
             LOG_ERR("%s: failed to create MTP context\n", __func__);
