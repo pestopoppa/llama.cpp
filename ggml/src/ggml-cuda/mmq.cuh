@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "mmid-tile-dispatch.h"
 
 #include <climits>
 #include <cstdint>
@@ -1365,7 +1366,12 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     const int ntiles_dst = ntx * nty * ntzw;
     const int tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
     const int tiles_efficiency_percent = 100 * ntiles_dst / (nsm*tiles_nwaves);
-    const dim3 block_nums_stream_k(GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= 90 ? ntiles_dst : nsm, 1, 1);
+    const bool cdna_mmid_tiled = ggml_mmid_tile_dispatch_detail::mmid_cdna2_should_use_tiled_stream_k(
+        GGML_CUDA_CC_IS_CDNA(cc), args.ids_dst != nullptr, ggml_cuda_mmq_use_iq3s_lds(type, cc),
+        ntx, nty, ntzw, nsm, args.ncols_dst, config.J,
+        ggml_mmid_tile_dispatch_detail::mmid_cdna2_tiled_sk_enabled());
+    const dim3 block_nums_stream_k(
+        ((GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= 90) || cdna_mmid_tiled) ? ntiles_dst : nsm, 1, 1);
 
     GGML_ASSERT(ntiles_dst * blocks_per_ne00_fd.z < (1 << 30)); // Assert that variable kbc will not overflow.
 

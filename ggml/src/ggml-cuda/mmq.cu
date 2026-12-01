@@ -2,10 +2,14 @@
 #include "mmq.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
+#include "mmid-tile-dispatch.h"
 #include "mmq-q8-mf.cuh"
 
 #include <atomic>
 #include <cstdint>
+
+static const char mmid_ub_ceil_2_fix_build_marker[] __attribute__((used)) =
+    "ggml-cuda: MMID-UB-CEIL-2-FIX CDNA2 tiled-Stream-K + MoE expert MMQ dispatch (GGML_HIP_MMID_TILED_SK, GGML_HIP_MMID_EXPERT_MMQ)";
 
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     switch (args.type_x) {
@@ -342,6 +346,7 @@ void ggml_cuda_mul_mat_q(
 
     const size_t nbytes_src1_q8_1 = ne12*n_expert_used*ne10_padded * y_block_size/y_values_per_block + src1_q8_1_padding;
 
+    ggml_cuda_pool_alloc<int32_t> ids_src1_pool;
     ggml_cuda_pool_alloc<int32_t> ids_dst_pool;
     ggml_cuda_pool_alloc<int32_t> expert_bounds_pool;
     ggml_cuda_pool_alloc<char>    src1_q8_1_pool;
@@ -366,6 +371,9 @@ void ggml_cuda_mul_mat_q(
             }
         }
     } else {
+        // Preserve C21 pool allocation order & lifetime (ids_src1 -> ids_dst -> expert_bounds -> src1_q8_1)
+        // when no sibling scratch plan is active so pool slots never ping-pong between ids_src1 and ids_dst.
+        ids_src1_pool.alloc(ctx.pool(), ne_get_rows);
         ids_dst_pool.alloc(ctx.pool(), ne_get_rows + J_best - 1);
         expert_bounds_pool.alloc(ctx.pool(), ne02 + 1);
         src1_q8_1_pool.alloc(ctx.pool(), nbytes_src1_q8_1);
@@ -375,7 +383,10 @@ void ggml_cuda_mul_mat_q(
     }
 
     if (need_prep) {
-        ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), ne_get_rows);
+        if (ids_src1_pool.get() == nullptr) {
+            ids_src1_pool.alloc(ctx.pool(), ne_get_rows);
+        }
+        int32_t * ids_src1_ptr = ids_src1_pool.get();
         // gate/up activations are broadcast across experts (ne11 == 1): quantize each token once and
         // scatter to its slots. ids_src1 then holds the inverse map (token slot -> compact row).
         const bool dedup_bcast = ne11 == 1 && n_expert_used > 1;
@@ -385,7 +396,7 @@ void ggml_cuda_mul_mat_q(
             const int si1  = ids->nb[1] / ggml_element_size(ids);
             const int sis1 = nb12 / nb11;
 
-            ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst_ptr, expert_bounds_ptr,
+            ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1_ptr, ids_dst_ptr, expert_bounds_ptr,
                 ne02, ne12, n_expert_used, ne11, si1, sis1, /*write_inverse =*/ dedup_bcast, stream);
             CUDA_CHECK(cudaGetLastError());
         }
@@ -402,20 +413,20 @@ void ggml_cuda_mul_mat_q(
             if (dedup_bcast) {
                 // quantize each token once, scatter its block to all n_expert_used slots
                 if (use_native_fp4) {
-                    quantize_scatter_mmq_fp4_cuda(src1_d, ids_src1.get(), src1_q8_1_ptr, src0->type, ne10,
+                    quantize_scatter_mmq_fp4_cuda(src1_d, ids_src1_ptr, src1_q8_1_ptr, src0->type, ne10,
                                             /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, stream);
                 } else {
-                    quantize_scatter_mmq_q8_1_cuda(src1_d, ids_src1.get(), src1_q8_1_ptr, src0->type, ne10,
+                    quantize_scatter_mmq_q8_1_cuda(src1_d, ids_src1_ptr, src1_q8_1_ptr, src0->type, ne10,
                                             /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, stream);
                 }
             } else if (use_native_fp4) {
-                quantize_mmq_fp4_cuda(src1_d, ids_src1.get(), src1_q8_1_ptr, src0->type, ne10, s11, s12, s13,
+                quantize_mmq_fp4_cuda(src1_d, ids_src1_ptr, src1_q8_1_ptr, src0->type, ne10, s11, s12, s13,
                                         ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
             } else if (fuse_glu) {
-                quantize_glu_mmq_q8_1_cuda(src1, ids_src1.get(), src1_q8_1_ptr, src0->type, ne10_padded,
+                quantize_glu_mmq_q8_1_cuda(src1, ids_src1_ptr, src1_q8_1_ptr, src0->type, ne10_padded,
                                            ne11_flat, ne12_flat, ne13_flat, stream);
             } else {
-                quantize_mmq_q8_1_cuda(src1_d, ids_src1.get(), src1_q8_1_ptr, src0->type, ne10, s11, s12, s13,
+                quantize_mmq_q8_1_cuda(src1_d, ids_src1_ptr, src1_q8_1_ptr, src0->type, ne10, s11, s12, s13,
                                        ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
             }
             CUDA_CHECK(cudaGetLastError());
@@ -506,6 +517,10 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
             return true;
         }
         if (n_experts > 64 || ne11 <= 128) {
+            return true;
+        }
+        if (ggml_mmid_tile_dispatch_detail::mmid_cdna2_should_use_mmq_for_experts(
+                ne11, n_experts, ggml_mmid_tile_dispatch_detail::mmid_cdna2_expert_mmq_enabled())) {
             return true;
         }
         if (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q5_1) {

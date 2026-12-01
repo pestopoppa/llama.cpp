@@ -1918,6 +1918,23 @@ inline void ggml_ink2_fuse_plan_build(const ggml_cgraph * cgraph, ggml_cuda_ink2
         return;
     }
 
+    // Zero-allocation fast-skip when no Inkling-2 anchor op exists in the graph
+    // (avoids per-graph hash-map heap churn on pure MUL_MAT_ID / non-Ink2 graphs).
+    bool has_candidate = false;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * n = cgraph->nodes[i];
+        if (!n) continue;
+        const ggml_op op = n->op;
+        if (op == GGML_OP_SCALE || op == GGML_OP_CPY || op == GGML_OP_MUL ||
+            op == GGML_OP_MUL_MAT || op == GGML_OP_ADD) {
+            has_candidate = true;
+            break;
+        }
+    }
+    if (!has_candidate) {
+        return;
+    }
+
     plan_ctx ctx;
     ctx.graph = cgraph;
     ctx.pos.reserve(cgraph->n_nodes * 2);

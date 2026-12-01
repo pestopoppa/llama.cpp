@@ -909,6 +909,19 @@ inline void ggml_gdn_sublayer_plan_build(const ggml_cgraph * cgraph, ggml_cuda_g
         return;
     }
 
+    // Zero-allocation fast-skip when no GDN node exists in the graph.
+    bool has_gdn = false;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * n = cgraph->nodes[i];
+        if (n && n->op == GGML_OP_GATED_DELTA_NET) {
+            has_gdn = true;
+            break;
+        }
+    }
+    if (!has_gdn) {
+        return;
+    }
+
     plan_ctx ctx;
     ctx.graph = cgraph;
     ctx.pos.reserve((size_t) cgraph->n_nodes * 2);
