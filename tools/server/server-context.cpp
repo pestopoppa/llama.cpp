@@ -4583,6 +4583,12 @@ private:
             return false;
         }
 
+        // Inkling-2 DSpark verifies in batches using 48-visit short-conv + KV rollback
+        // (n_rs_seq snapshots); LLAMA_SPEC_EXACT=serial above still forces serial if requested.
+        if (ctx_dft && llama_model_dspark_is_inkling2(llama_get_model(ctx_dft))) {
+            return false;
+        }
+
         return std::find(
                 params_base.speculative.types.begin(),
                 params_base.speculative.types.end(),

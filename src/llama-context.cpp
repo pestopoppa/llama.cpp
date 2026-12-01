@@ -2275,7 +2275,9 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
     const int64_t n_vocab = vocab.n_tokens();
     const bool    mtp_embd = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && batch_inp.embd;
-    const int64_t n_embd  = mtp_embd ? hparams.n_embd_out() : hparams.n_embd_inp();
+    const bool    inkling2_dspark_inject = hparams.inkling2_dspark && batch_inp.embd && !batch_inp.token;
+    const int64_t n_embd  = mtp_embd ? hparams.n_embd_out()
+                          : (inkling2_dspark_inject ? hparams.n_embd_inp_enc() : hparams.n_embd_inp());
 
     // when computing embeddings, all tokens are output
     const bool output_all   = cparams.embeddings;
@@ -2962,8 +2964,10 @@ void llama_context::output_reorder() {
 uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
     uint32_t res = 0;
     if (model.arch == LLM_ARCH_INKLING2_LOOP) {
-        // 48 logical visits share 24 physical blocks (704 tensors); scale with both tensor count and expanded visits
-        res = std::max<uint32_t>(n_tokens * 40, std::max<uint32_t>(32u * model.n_tensors(), 512u * model.hparams.n_layer_all));
+        // 48 logical visits share 24 physical blocks (704 tensors); scale with tensor count, expanded visits,
+        // and short-conv rollback snapshot slots (4 convs/layer x (n_rs_seq + 1) snapshot writes).
+        res = std::max<uint32_t>(n_tokens * 40, std::max<uint32_t>(32u * model.n_tensors(), 512u * model.hparams.n_layer_all))
+            + 16u * cparams.n_rs_seq * model.hparams.n_layer_all;
     } else if (model.arch == LLM_ARCH_QWEN3NEXT ||
         model.arch == LLM_ARCH_KIMI_LINEAR ||
         model.arch == LLM_ARCH_QWEN35 ||
@@ -2984,6 +2988,9 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
             const uint32_t selector_tokens = std::min<uint32_t>(
                     n_tokens, model.hparams.dflash_block_size * cparams.n_seq_max);
             res += 32*selector_tokens;
+        }
+        if (model.arch == LLM_ARCH_DFLASH && model.hparams.inkling2_dspark) {
+            res = std::max<uint32_t>(res, 2048u + 32u * model.n_tensors());
         }
     }
 

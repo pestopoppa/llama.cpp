@@ -645,6 +645,13 @@ struct llama_layer {
     struct ggml_tensor * ffn_post_conv    = nullptr;
     struct ggml_tensor * ffn_res_query    = nullptr;
 
+    // inkling2 dspark
+    struct ggml_tensor * attn_k_ctx      = nullptr;
+    struct ggml_tensor * attn_v_ctx      = nullptr;
+    struct ggml_tensor * attn_k_ctx_norm = nullptr;
+    struct ggml_tensor * dflash_ctx_mix  = nullptr;
+    struct ggml_tensor * dflare_norm     = nullptr;
+
     struct llama_layer_posnet posnet;
 
     struct llama_layer_convnext convnext;
@@ -752,10 +759,18 @@ struct llama_model {
     struct ggml_tensor * d2t = nullptr;  // draft to target vocabulary mapping
 
     // dspark
-    struct ggml_tensor * dspark_markov_w1   = nullptr;
-    struct ggml_tensor * dspark_markov_w2   = nullptr;
-    struct ggml_tensor * dspark_conf_proj   = nullptr;
-    struct ggml_tensor * dspark_conf_proj_b = nullptr;
+    struct ggml_tensor * dspark_markov_w1    = nullptr;
+    struct ggml_tensor * dspark_markov_w2    = nullptr;
+    struct ggml_tensor * dspark_markov_w2_b  = nullptr;
+    struct ggml_tensor * dspark_conf_proj    = nullptr;
+    struct ggml_tensor * dspark_conf_proj_b  = nullptr;
+    struct ggml_tensor * dspark_joint_proj   = nullptr;
+    struct ggml_tensor * dspark_joint_proj_b = nullptr;
+    struct ggml_tensor * dspark_mask_embd    = nullptr;
+    struct ggml_tensor * dspark_fuse         = nullptr;
+    struct ggml_tensor * dspark_norm         = nullptr;
+    struct ggml_tensor * dspark_hidden_out   = nullptr;
+    struct ggml_tensor * dspark_hidden_out_b = nullptr;
 
     // DeepSeek-V4.1-Flash DSpark (arch "deepseek41-dspark", INF-77 DS41-B13): main_proj/main_norm
     // are stage-0 tensors, not a separate encoder (model.py:1113-1114, :1130).

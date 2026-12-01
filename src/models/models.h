@@ -1454,6 +1454,8 @@ struct llama_model_dflash : public llama_model_base {
     llama_model_dflash(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
+    void load_hparams_inkling2(llama_model_loader & ml);
+    void load_tensors_inkling2(llama_model_loader & ml);
 
     // Laguna drafters carry target-architecture-specific decoder weights.
     bool decoder_laguna = false;
@@ -1501,6 +1503,13 @@ struct llama_model_dflash : public llama_model_base {
         // The bidirectional block half of the mask: [n_block, n_block] of zeros, appended to the
         // window half along dim 0. Built once and reused by every stage.
         ggml_tensor * build_dspark_block_mask(int64_t n_block, ggml_type type) const;
+    };
+
+    // Inkling-2 DSpark drafter (PR #32218 / AtomicChat dspark-Inkling-2-Mini), src/models/dflash-inkling2.cpp.
+    struct graph_inkling2 : public llm_graph_context {
+        const llama_model & model;
+
+        graph_inkling2(const llama_model & model, const llm_graph_params & params);
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

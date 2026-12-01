@@ -546,8 +546,19 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(
 void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks) {
     cur = ggml_reshape_2d(ctx0, mix(blocks, cur, model.output_res_query), n_embd, n_tokens);
     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+    res->t_layer_inp[n_layer] = cur;
+    if (cparams.embeddings_layer_inp[n_layer]) {
+        ggml_build_forward_expand(gf, cur);
+    }
+    if (cparams.embeddings_nextn && !cparams.embeddings_nextn_masked) {
+        res->t_h_nextn = cur;
+        ggml_build_forward_expand(gf, cur);
+    }
     if (out_ids) {
         cur = ggml_get_rows(ctx0, cur, out_ids);
+    }
+    if (cparams.embeddings_nextn && cparams.embeddings_nextn_masked) {
+        res->t_h_nextn = cur;
     }
     res->t_embd = cur;
 
@@ -570,6 +581,10 @@ llama_model_inkling2::graph::graph(const llama_model & model, const llm_graph_pa
 
     std::vector<ggml_tensor *> blocks;
     for (int il = 0; il < n_layer; ++il) {
+        res->t_layer_inp[il] = cur;
+        if (cparams.embeddings_layer_inp[il]) {
+            ggml_build_forward_expand(gf, cur);
+        }
         cur = build_layer(il, il, cur, blocks);
     }
 

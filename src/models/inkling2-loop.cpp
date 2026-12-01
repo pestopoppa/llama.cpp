@@ -85,7 +85,13 @@ llama_model_inkling2_loop::graph::graph(const llama_model & model, const llm_gra
 
     auto * cur = build_inputs();
     std::vector<ggml_tensor *> blocks;
+    int visit = 0;
     for (int il = 0; il < start; ++il) {
+        res->t_layer_inp[visit] = cur;
+        if (cparams.embeddings_layer_inp[visit]) {
+            ggml_build_forward_expand(gf, cur);
+        }
+        ++visit;
         cur = build_layer(il, il, cur, blocks);
     }
 
@@ -104,6 +110,13 @@ llama_model_inkling2_loop::graph::graph(const llama_model & model, const llm_gra
         }
         for (int ip = start; ip < end; ++ip) {
             const int il = pass == 0 ? ip : m.n_phys + (int) (pass - 1) * (end - start) + (ip - start);
+            // Draft features are indexed in execution visit order (0..47 for 24 phys / 3 passes),
+            // independent of physical layer IDs or expanded KV slots.
+            res->t_layer_inp[visit] = cur;
+            if (cparams.embeddings_layer_inp[visit]) {
+                ggml_build_forward_expand(gf, cur);
+            }
+            ++visit;
             if (pass == 0) {
                 cur = build_layer(il, ip, cur, blocks);
                 continue;
@@ -114,7 +127,13 @@ llama_model_inkling2_loop::graph::graph(const llama_model & model, const llm_gra
     }
 
     for (int il = end; il < m.n_phys; ++il) {
+        res->t_layer_inp[visit] = cur;
+        if (cparams.embeddings_layer_inp[visit]) {
+            ggml_build_forward_expand(gf, cur);
+        }
+        ++visit;
         cur = build_layer(il, il, cur, blocks);
     }
+    GGML_ASSERT(visit == n_layer);
     build_output(cur, blocks);
 }

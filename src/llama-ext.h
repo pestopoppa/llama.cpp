@@ -217,3 +217,12 @@ LLAMA_API bool llama_model_dspark_is_v41(const struct llama_model * model);
 // The TARGET hidden size a DSpark drafter's own main_proj implies, or 0 when this is not a DSpark
 // v41 drafter. Use it in preference to assuming the draft and target hidden sizes are equal.
 LLAMA_API int32_t llama_model_dspark_target_hidden_size(const struct llama_model * model);
+
+// true for an Inkling-2 DSpark drafter (PR #32218 / AtomicChat dspark-Inkling-2-Mini)
+LLAMA_API bool llama_model_dspark_is_inkling2(const struct llama_model * model);
+
+// true when the DSpark drafter predicts from position 0 (anchor); false for Inkling-2 DSpark (slots 1..block_size-1)
+LLAMA_API bool llama_model_dspark_sample_from_anchor(const struct llama_model * model);
+
+// true when the DSpark drafter ships a confidence projection head
+LLAMA_API bool llama_model_dspark_has_confidence_head(const struct llama_model * model);

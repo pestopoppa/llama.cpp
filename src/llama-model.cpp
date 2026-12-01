@@ -3046,14 +3046,9 @@ bool llama_model_has_encoder(const llama_model * model) {
         case LLM_ARCH_T5:
         case LLM_ARCH_T5ENCODER:
         case LLM_ARCH_EAGLE3:
-        case LLM_ARCH_DFLASH:
-        // INF-77 DS41-B13: deepseek41-dspark projects the target's concatenated hidden states
-        // through main_proj/main_norm in an ENCODER graph, exactly like DFlash's fc/output_norm_enc.
-        // This is not cosmetic: llama_context's ctor reads it to set cparams.n_outputs_max
-        // (llama-context.cpp:267), and llama_context::encode is the ONLY path that sizes the batch
-        // allocator at n_embd_inp_enc() rather than n_embd_inp() (:1709 vs :2020).
         case LLM_ARCH_DEEPSEEK41_DSPARK:
                                  return true;
+        case LLM_ARCH_DFLASH:    return !model->hparams.inkling2_dspark;
         default:                 return false;
     }
 }
@@ -3173,4 +3168,16 @@ int32_t llama_model_dspark_target_hidden_size(const struct llama_model * model) 
     // main_proj->ne[0] / len(target_layer_ids): what the drafter's own weights say the target's
     // hidden size must be. Independent of this model's n_embd.
     return (int32_t) (model->hparams.n_embd_inp_enc()/n_layers);
+}
+
+bool llama_model_dspark_is_inkling2(const struct llama_model * model) {
+    return model && model->hparams.inkling2_dspark;
+}
+
+bool llama_model_dspark_sample_from_anchor(const struct llama_model * model) {
+    return model ? model->hparams.dspark_sample_from_anchor : true;
+}
+
+bool llama_model_dspark_has_confidence_head(const struct llama_model * model) {
+    return model ? model->hparams.dspark_has_confidence_head : true;
 }

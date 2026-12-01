@@ -421,6 +421,9 @@ enum llm_kv {
     LLM_KV_LILICORR_MLP_HIDDEN_SIZE,
     LLM_KV_DFLASH_NOISE_TOKEN_ID,
     LLM_KV_DFLASH_DSPARK_VARIANT,
+    LLM_KV_DFLASH_SAMPLE_FROM_ANCHOR,
+    LLM_KV_DFLASH_HAS_CONFIDENCE_HEAD,
+    LLM_KV_DFLASH_HAS_MARKOV_CONTEXT,
     LLM_KV_DSPARK_BLOCK_SIZE,
     LLM_KV_DSPARK_MARKOV_RANK,
     LLM_KV_DSPARK_NOISE_TOKEN_ID,
@@ -748,6 +751,19 @@ enum llm_tensor {
     LLM_TENSOR_DSPARK_MARKOV_W1,
     LLM_TENSOR_DSPARK_MARKOV_W2,
     LLM_TENSOR_DSPARK_CONF_PROJ,
+    LLM_TENSOR_DSPARK_JOINT_PROJ,       // inkling2 dspark rnn markov head
+    LLM_TENSOR_DSPARK_MASK_EMBD,        // inkling2 dspark per-slot mask embeddings
+    LLM_TENSOR_DSPARK_MARKOV_CTX_MIX,   // inkling2 dspark projected format
+    LLM_TENSOR_DSPARK_MARKOV_CTX_NORM,  // inkling2 dspark projected format
+    LLM_TENSOR_DSPARK_FUSE,             // inkling2 dspark legacy fuse format
+    LLM_TENSOR_DSPARK_NORM,             // inkling2 dspark legacy fuse format
+    LLM_TENSOR_DSPARK_HIDDEN_OUT,       // inkling2 dspark legacy hidden_out format
+    LLM_TENSOR_DFLASH_CTX_MIX,          // inkling2 dspark per-layer ctx mix
+    LLM_TENSOR_DFLASH_CTX_NORM,         // inkling2 dspark per-layer ctx norm
+    LLM_TENSOR_DFLARE_NORM,             // inkling2 dspark legacy per-layer norm
+    LLM_TENSOR_ATTN_K_CTX,              // inkling2 dspark per-layer ctx K proj
+    LLM_TENSOR_ATTN_V_CTX,              // inkling2 dspark per-layer ctx V proj
+    LLM_TENSOR_ATTN_K_CTX_NORM,         // inkling2 dspark per-layer ctx K norm
     LLM_TENSOR_DSPARK_MAIN_PROJ,        // deepseek41-dspark
     LLM_TENSOR_DSPARK_MAIN_NORM,        // deepseek41-dspark
     LLM_TENSOR_DSPARK_MARKOV_EMBD,      // deepseek41-dspark

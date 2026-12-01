@@ -236,7 +236,11 @@ struct llama_hparams {
     // the runtime falls back to the vocabulary's MASK.
     int32_t  dflash_noise_token_id   = -1;
     // "" (V4 DSpark, the legacy graph) or "v41" (DeepSeek-V4.1-Flash DSpark, model.py:1100-1156)
-    bool     dspark_v41              = false;
+    bool     dspark_v41                 = false;
+    // Inkling-2 DSpark drafter (PR #32218 / AtomicChat dspark-Inkling-2-Mini)
+    bool     inkling2_dspark            = false;
+    bool     dspark_sample_from_anchor  = true;
+    bool     dspark_has_confidence_head = true;
 
     // llama4 smallthinker
     uint32_t n_moe_layer_step        = 0;

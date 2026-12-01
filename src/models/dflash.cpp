@@ -166,6 +166,28 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
         throw std::runtime_error("DFlash model requires at least one target layer");
     }
 
+    const bool has_markov = ml.get_tensor_meta("markov_w1.weight") != nullptr;
+    hparams.inkling2_dspark = has_markov && (
+            ml.get_tensor_meta("dspark_hidden_out.weight") != nullptr ||
+            (ml.get_tensor_meta("markov_ctx_mix.weight") != nullptr &&
+             ml.get_tensor_meta("blk.0.ctx_mix.weight") != nullptr &&
+             ml.get_tensor_meta("markov_w2.bias") != nullptr &&
+             ml.get_tensor_meta("token_embd_norm.weight") != nullptr));
+    if (hparams.inkling2_dspark) {
+        load_hparams_inkling2(ml);
+        hparams.n_embd_inp_enc_impl = (uint32_t) target_layer_ids.size() * hparams.n_embd;
+        LLAMA_LOG_INFO("%s: Inkling2 DSpark extract_layers = [", __func__);
+        for (size_t i = 0; i < target_layer_ids.size(); ++i) {
+            LLAMA_LOG_INFO("%d%s", target_layer_ids[i], i + 1 < target_layer_ids.size() ? ", " : "");
+        }
+        LLAMA_LOG_INFO("] (block_size = %u, n_swa = %u, sample_from_anchor = %s, has_conf = %s)\n",
+                hparams.dflash_block_size, hparams.n_swa,
+                hparams.dspark_sample_from_anchor ? "true" : "false",
+                hparams.dspark_has_confidence_head ? "true" : "false");
+        type = LLM_TYPE_UNKNOWN;
+        return;
+    }
+
     uint32_t n_embd_tgt = hparams.n_embd;
     const bool has_target_hidden_size = ml.get_key(LLM_KV_TARGET_HIDDEN_SIZE, n_embd_tgt, false);
     if (n_embd_tgt == 0) {
@@ -289,6 +311,11 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
 
 void llama_model_dflash::load_arch_tensors(llama_model_loader & ml) {
     LLAMA_LOAD_LOCALS;
+
+    if (hparams.inkling2_dspark) {
+        load_tensors_inkling2(ml);
+        return;
+    }
 
     // INF-77 DS41-B13: the DeepSeek-V4.1-Flash DSpark drafter, 83 tensors. The per-block set is
     // byte-identical to the deepseek41 backbone's names, so the creation below is the DSV4 branch
@@ -607,6 +634,9 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader & ml) {
 std::unique_ptr<llm_graph_context> llama_model_dflash::build_arch_graph(const llm_graph_params & params) const {
     switch (params.gtype) {
         case LLM_GRAPH_TYPE_ENCODER:
+            if (hparams.inkling2_dspark) {
+                GGML_ABORT("Inkling2 DSpark injects raw target features via llama_decode and has no encoder graph");
+            }
             // deepseek41-dspark's projection is blk.0.dspark_main_proj / blk.0.dspark_main_norm
             // rather than fc / output_norm_enc, so it builds its own encoder graph -- but it IS an
             // encoder graph, because llama_context::encode is the only path whose batch allocator
@@ -617,6 +647,9 @@ std::unique_ptr<llm_graph_context> llama_model_dflash::build_arch_graph(const ll
             return std::make_unique<graph<true>>(*this, params);
         case LLM_GRAPH_TYPE_DEFAULT:
         case LLM_GRAPH_TYPE_DECODER:
+            if (hparams.inkling2_dspark) {
+                return std::make_unique<graph_inkling2>(*this, params);
+            }
             if (hparams.dsv4_hc_mult > 0) {
                 if (hparams.dspark_v41) {
                     return std::make_unique<graph_dsv41>(*this, params);

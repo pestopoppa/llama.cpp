@@ -535,6 +535,9 @@ public:
     ggml_tensor * self_k_rot_swa = nullptr;
     ggml_tensor * self_v_rot_swa = nullptr;
 
+    // share the first token's SWA mask row across every token of a sequence (Inkling2 DSpark draft blocks)
+    bool block_uniform_swa = false;
+
     const llama_hparams hparams;
     const llama_cparams cparams;
 
@@ -573,6 +576,8 @@ public:
 
     ggml_tensor * self_k_rot = nullptr;
     ggml_tensor * self_k_rot_swa = nullptr;
+
+    bool block_uniform_swa = false;
 
     const llama_hparams hparams;
     const llama_cparams cparams;
