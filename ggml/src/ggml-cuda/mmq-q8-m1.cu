@@ -15,6 +15,7 @@
 // Runtime A/B toggle:
 //   GGML_HIP_Q8_M1_OPT=1 (default ON)  -> enables this kernel.
 //   GGML_HIP_Q8_M1_OPT=0               -> reverts cleanly to incumbent quantize_q8_1_1d + mul_mat_vec_q.
+//   GGML_HIP_Q8_M1_BIAS=1 (default ON) -> fuses 1D contiguous F32 x_bias (MUL_MAT+ADD residual/bias); =0 reverts.
 //   GGML_HIP_Q8_M1_SLC=0|1             -> 0 (default L2-cached boundary lines), 1 (slc nontemporal).
 //   GGML_HIP_Q8_M1_YT=0|2|4            -> 0 (auto: 2 for N<=8192, 4 for N>8192), 2 or 4 explicit.
 
@@ -25,9 +26,11 @@
 #include <atomic>
 #include <cstdlib>
 
-// Distinct content-freshness build marker for strings(1) verification (Q8-BW-ROOFLINE-M1).
+// Distinct content-freshness build markers for strings(1) verification (Q8-BW-ROOFLINE-M1 + V2-BIAS).
 static const char q8m1_roofline_build_marker[] __attribute__((used)) =
     "Q8-BW-ROOFLINE-M1: gfx90a 8-WG/CU fused-quantize coalesced M=1 Q8_0 GEMV+SwiGLU (GGML_HIP_Q8_M1_OPT)";
+static const char q8m1_v2_bias_build_marker[] __attribute__((used)) =
+    "Q8-BW-ROOFLINE-M1-V2-BIAS: M=1 Q8_0 fused MUL_MAT+ADD x_bias epilogue (GGML_HIP_Q8_M1_BIAS)";
 
 static int q8m1_env_int(const char * name, int def) {
     const char * v = getenv(name);
@@ -36,6 +39,7 @@ static int q8m1_env_int(const char * name, int def) {
 
 struct q8m1_cfg {
     bool enabled;
+    bool bias_enabled;
     int  slc;
     int  yt;
 };
@@ -43,10 +47,11 @@ struct q8m1_cfg {
 static const q8m1_cfg & q8m1_get_cfg() {
     static const q8m1_cfg cfg = [] {
         q8m1_cfg c;
-        c.enabled = q8m1_env_int("GGML_HIP_Q8_M1_OPT", 1) != 0;
-        c.slc     = q8m1_env_int("GGML_HIP_Q8_M1_SLC", 0) != 0 ? 1 : 0;
+        c.enabled      = q8m1_env_int("GGML_HIP_Q8_M1_OPT", 1) != 0;
+        c.bias_enabled = q8m1_env_int("GGML_HIP_Q8_M1_BIAS", 1) != 0;
+        c.slc          = q8m1_env_int("GGML_HIP_Q8_M1_SLC", 0) != 0 ? 1 : 0;
         const int raw_yt = q8m1_env_int("GGML_HIP_Q8_M1_YT", 0);
-        c.yt      = (raw_yt == 2 || raw_yt == 4) ? raw_yt : 0;
+        c.yt           = (raw_yt == 2 || raw_yt == 4) ? raw_yt : 0;
         return c;
     }();
     return cfg;
@@ -205,7 +210,7 @@ static __global__ void __launch_bounds__(Q8M1_NT, (FUSED_SWIGLU || YT == 4) ? 6 
 q8m1_gemv(const char * __restrict__ W, const char * __restrict__ W_gate,
           const int nb01, const int nblk, const int N, const uint32_t wbytes,
           const float * __restrict__ y, const int n_wg_tiles, const int n_rnd,
-          float * __restrict__ dst) {
+          const float * x_bias, float * dst) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
     static_assert(YT == 2 || (YT == 4 && !FUSED_SWIGLU), "q8m1_gemv supports YT=2|4 (YT=2 for fused SwiGLU)");
     constexpr int NROW = FUSED_SWIGLU ? (2 * YT) : YT;
@@ -338,6 +343,11 @@ q8m1_gemv(const char * __restrict__ W, const char * __restrict__ W_gate,
         }
 
         if (lane == 63) {
+            const float * bias_ptr = x_bias;
+            if constexpr (!FUSED_SWIGLU) {
+                // Keep x_bias strictly in SGPRs until epilogue so LLVM never hoists bias loads into the K-loop.
+                asm volatile("" : "+s"(bias_ptr));
+            }
 #pragma unroll
             for (int yi = 0; yi < YT; ++yi) {
                 const int row = row0 + yi;
@@ -345,7 +355,11 @@ q8m1_gemv(const char * __restrict__ W, const char * __restrict__ W_gate,
                     if constexpr (FUSED_SWIGLU) {
                         dst[row] = acc[yi] * ggml_cuda_op_silu_single(acc[YT + yi]);
                     } else {
-                        dst[row] = acc[yi];
+                        float val = acc[yi];
+                        if (bias_ptr != nullptr) {
+                            val += bias_ptr[row];
+                        }
+                        dst[row] = val;
                     }
                 }
             }
@@ -353,7 +367,8 @@ q8m1_gemv(const char * __restrict__ W, const char * __restrict__ W_gate,
     }
 #else
     GGML_UNUSED(W); GGML_UNUSED(W_gate); GGML_UNUSED(nb01); GGML_UNUSED(nblk); GGML_UNUSED(N);
-    GGML_UNUSED(wbytes); GGML_UNUSED(y); GGML_UNUSED(n_wg_tiles); GGML_UNUSED(n_rnd); GGML_UNUSED(dst);
+    GGML_UNUSED(wbytes); GGML_UNUSED(y); GGML_UNUSED(n_wg_tiles); GGML_UNUSED(n_rnd);
+    GGML_UNUSED(x_bias); GGML_UNUSED(dst);
     NO_DEVICE_CODE;
 #endif // defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
 }
@@ -388,12 +403,28 @@ bool ggml_cuda_q8_m1_opt_try(
         return false;
     }
 
-    const ggml_tensor * gate = nullptr;
+    const ggml_tensor * gate   = nullptr;
+    const ggml_tensor * x_bias = nullptr;
     if (fusion != nullptr) {
-        const bool any_other = fusion->x_bias != nullptr || fusion->gate_bias != nullptr ||
+        const bool any_other = fusion->gate_bias != nullptr ||
                                fusion->x_scale != nullptr || fusion->gate_scale != nullptr;
-        if (any_other) {
+        const bool has_x_bias = fusion->x_bias != nullptr;
+        const bool bias_shape_ok = has_x_bias &&
+            fusion->x_bias->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous(fusion->x_bias) &&
+            ggml_are_same_shape(fusion->x_bias, dst) &&
+            fusion->x_bias->nb[0] == sizeof(float);
+        if (!q8m1_bias_fusion_eligible(
+                cfg.bias_enabled,
+                fusion->gate != nullptr,
+                has_x_bias,
+                bias_shape_ok,
+                has_x_bias ? (uintptr_t) fusion->x_bias->data : 0u,
+                any_other)) {
             return false;
+        }
+        if (has_x_bias) {
+            x_bias = fusion->x_bias;
         }
         if (fusion->gate != nullptr) {
             if (fusion->glu_op != GGML_GLU_OP_SWIGLU ||
@@ -419,8 +450,16 @@ bool ggml_cuda_q8_m1_opt_try(
     {
         static std::atomic<int64_t> n_calls{0};
         if (n_calls.fetch_add(1) == 0) {
-            GGML_LOG_INFO("ggml_cuda_q8_m1: fused-quantize M=1 Q8_0 GEMV ran (call 1, yt=%d, fused=%d, slc=%d, %s)\n",
-                plan.yt, gate != nullptr ? 1 : 0, cfg.slc, q8m1_roofline_build_marker);
+            GGML_LOG_INFO("ggml_cuda_q8_m1: fused-quantize M=1 Q8_0 GEMV ran (call 1, yt=%d, fused=%d, bias=%d, slc=%d, %s | %s)\n",
+                plan.yt, gate != nullptr ? 1 : 0, x_bias != nullptr ? 1 : 0, cfg.slc,
+                q8m1_roofline_build_marker, q8m1_v2_bias_build_marker);
+        }
+    }
+    if (x_bias != nullptr) {
+        static std::atomic<int64_t> n_bias_calls{0};
+        if (n_bias_calls.fetch_add(1) == 0) {
+            GGML_LOG_INFO("ggml_cuda_q8_m1: fused MUL_MAT+ADD x_bias path ran (call 1, N=%lld, K=%lld, yt=%d, %s)\n",
+                (long long) src0->ne[1], (long long) src0->ne[0], plan.yt, q8m1_v2_bias_build_marker);
         }
     }
 
@@ -428,6 +467,7 @@ bool ggml_cuda_q8_m1_opt_try(
     const char * W      = (const char *) src0->data;
     const char * Wg     = gate ? (const char *) gate->data : W;
     const float * y     = (const float *) src1->data;
+    const float * xb    = x_bias ? (const float *) x_bias->data : nullptr;
     float * d           = (float *) dst->data;
     const int nb01      = (int) src0->nb[1];
     const int N         = (int) src0->ne[1];
@@ -435,26 +475,26 @@ bool ggml_cuda_q8_m1_opt_try(
     if (gate != nullptr) {
         if (cfg.slc != 0) {
             q8m1_gemv<2, true, 2><<<plan.G, Q8M1_NT, 0, stream>>>(
-                W, Wg, nb01, plan.nblk, N, plan.wbytes, y, plan.n_wg_tiles, plan.n_rnd, d);
+                W, Wg, nb01, plan.nblk, N, plan.wbytes, y, plan.n_wg_tiles, plan.n_rnd, nullptr, d);
         } else {
             q8m1_gemv<2, true, 0><<<plan.G, Q8M1_NT, 0, stream>>>(
-                W, Wg, nb01, plan.nblk, N, plan.wbytes, y, plan.n_wg_tiles, plan.n_rnd, d);
+                W, Wg, nb01, plan.nblk, N, plan.wbytes, y, plan.n_wg_tiles, plan.n_rnd, nullptr, d);
         }
     } else if (plan.yt == 4) {
         if (cfg.slc != 0) {
             q8m1_gemv<4, false, 2><<<plan.G, Q8M1_NT, 0, stream>>>(
-                W, Wg, nb01, plan.nblk, N, plan.wbytes, y, plan.n_wg_tiles, plan.n_rnd, d);
+                W, Wg, nb01, plan.nblk, N, plan.wbytes, y, plan.n_wg_tiles, plan.n_rnd, xb, d);
         } else {
             q8m1_gemv<4, false, 0><<<plan.G, Q8M1_NT, 0, stream>>>(
-                W, Wg, nb01, plan.nblk, N, plan.wbytes, y, plan.n_wg_tiles, plan.n_rnd, d);
+                W, Wg, nb01, plan.nblk, N, plan.wbytes, y, plan.n_wg_tiles, plan.n_rnd, xb, d);
         }
     } else {
         if (cfg.slc != 0) {
             q8m1_gemv<2, false, 2><<<plan.G, Q8M1_NT, 0, stream>>>(
-                W, Wg, nb01, plan.nblk, N, plan.wbytes, y, plan.n_wg_tiles, plan.n_rnd, d);
+                W, Wg, nb01, plan.nblk, N, plan.wbytes, y, plan.n_wg_tiles, plan.n_rnd, xb, d);
         } else {
             q8m1_gemv<2, false, 0><<<plan.G, Q8M1_NT, 0, stream>>>(
-                W, Wg, nb01, plan.nblk, N, plan.wbytes, y, plan.n_wg_tiles, plan.n_rnd, d);
+                W, Wg, nb01, plan.nblk, N, plan.wbytes, y, plan.n_wg_tiles, plan.n_rnd, xb, d);
         }
     }
     CUDA_CHECK(cudaGetLastError());

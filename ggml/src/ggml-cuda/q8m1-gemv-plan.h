@@ -108,3 +108,21 @@ static inline q8m1_launch_plan q8m1_make_plan(
     p.wbytes     = (uint32_t) wbytes;
     return p;
 }
+
+// Q8-BW-ROOFLINE-M1-V2-BIAS: eligibility guard for fusing 1D contiguous F32 MUL_MAT+ADD residual/bias
+// (eliminating the 18.88% tg32 fallthrough on 27B ffn_down + attn_out residual adds).
+static inline bool q8m1_bias_fusion_eligible(
+        const bool      bias_enabled,
+        const bool      has_gate,
+        const bool      has_x_bias,
+        const bool      x_bias_f32_cont_same_shape,
+        const uintptr_t x_bias_addr,
+        const bool      any_other_fusion) {
+    if (any_other_fusion) {
+        return false;
+    }
+    if (!has_x_bias) {
+        return true;
+    }
+    return bias_enabled && !has_gate && x_bias_f32_cont_same_shape && ((x_bias_addr & 3u) == 0u);
+}

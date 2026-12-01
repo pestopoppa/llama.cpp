@@ -852,7 +852,8 @@ static float dpp_reduce_wave64(const std::array<float, 64> & in) {
 
 static void emulate_q8m1_gemv(
         const q8_0_buf & W, const q8_0_buf * W_gate, const std::vector<float> & y,
-        int yt, int ncu, const std::vector<int> & wg_order, std::vector<float> & dst) {
+        int yt, int ncu, const std::vector<int> & wg_order, std::vector<float> & dst,
+        const std::vector<float> * x_bias = nullptr, bool inplace_bias = false) {
     const bool fused = (W_gate != nullptr);
     const auto plan = q8m1_make_plan(W.K, W.N, W.nb01, 0x100000u,
                                      fused ? 0x300000u : 0u, fused, 0x200000u, ncu, true, fused ? 0 : yt);
@@ -863,6 +864,11 @@ static void emulate_q8m1_gemv(
 
     const size_t pad = 17;
     dst.assign((size_t) W.N + pad, -7777.0f);
+    if (x_bias != nullptr && inplace_bias) {
+        CHECK((int) x_bias->size() == W.N, "x_bias size != N");
+        std::copy(x_bias->begin(), x_bias->end(), dst.begin());
+    }
+    const float * bias_ptr = (x_bias == nullptr) ? nullptr : (inplace_bias ? dst.data() : x_bias->data());
 
     for (int bidx : wg_order) {
         std::array<uint32_t, Q8M1_KPAGE * 8> s_yq;
@@ -1009,7 +1015,15 @@ static void emulate_q8m1_gemv(
                 for (int yi = 0; yi < YT; ++yi) {
                     const int row = row0 + yi;
                     if (row < W.N) {
-                        dst[row] = fused ? (tot[yi] * host_silu(tot[YT + yi])) : tot[yi];
+                        if (fused) {
+                            dst[row] = tot[yi] * host_silu(tot[YT + yi]);
+                        } else {
+                            float val = tot[yi];
+                            if (bias_ptr != nullptr) {
+                                val += bias_ptr[row];
+                            }
+                            dst[row] = val;
+                        }
                     }
                 }
             }
@@ -1144,11 +1158,106 @@ static void test_m1_emulator() {
                 total_runs, worst_q_nmse, worst_nmse);
 }
 
+static void test_m1_v2_bias_fusion() {
+    // Eligibility guard truth table (Q8-BW-ROOFLINE-M1-V2-BIAS)
+    CHECK( q8m1_bias_fusion_eligible(true,  false, false, false, 0u,      false), "no bias + no other must be eligible");
+    CHECK( q8m1_bias_fusion_eligible(false, false, false, false, 0u,      false), "bias=0 must still allow plain GEMV");
+    CHECK( q8m1_bias_fusion_eligible(false, true,  false, false, 0u,      false), "bias=0 must still allow SwiGLU");
+    CHECK( q8m1_bias_fusion_eligible(true,  false, true,  true,  0x4000u, false), "bias=1 + valid 1D F32 bias must be eligible");
+    CHECK(!q8m1_bias_fusion_eligible(false, false, true,  true,  0x4000u, false), "GGML_HIP_Q8_M1_BIAS=0 kill-switch must reject bias");
+    CHECK(!q8m1_bias_fusion_eligible(true,  true,  true,  true,  0x4000u, false), "gate + x_bias must fall back cleanly");
+    CHECK(!q8m1_bias_fusion_eligible(true,  false, true,  false, 0x4000u, false), "wrong bias type/shape/cont must fall back");
+    CHECK(!q8m1_bias_fusion_eligible(true,  false, true,  true,  0x4002u, false), "unaligned x_bias must fall back");
+    CHECK(!q8m1_bias_fusion_eligible(true,  false, true,  true,  0x4000u, true),  "scale/gate_bias fusion must fall back");
+    CHECK(!q8m1_bias_fusion_eligible(true,  false, false, false, 0u,      true),  "any_other without x_bias must fall back");
+
+    // 27B-representative residual-add shapes (ffn_down 17408->N 3-page & attn_out 6144->N 1-page, YT=2 & YT=4)
+    struct bcase_t { int N, K, yt, ncu; bool special; };
+    const bcase_t cases[] = {
+        {31,  5120,  2, 104, false},
+        {63,  6144,  2, 104, false}, // 27B attn_out K=6144
+        {37,  17408, 2, 104, false}, // 27B ffn_down K=17408 (3 LDS pages!)
+        {65,  7232,  4, 1,   true},  // YT=4 persistent multi-round + 2 LDS pages + subnormals
+    };
+
+    double worst_q_nmse = 0.0;
+    double worst_nmse   = 0.0;
+    int total_runs      = 0;
+
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+        const auto & c = cases[ci];
+        const q8_0_buf W = make_q8_0_weights(c.N, c.K, 0x9100ull + ci * 131ull, c.special);
+        std::vector<float> y(c.K);
+        std::vector<float> bias(c.N);
+        rng64 r(0x9500ull + ci * 137ull);
+        for (int k = 0; k < c.K; ++k) {
+            float val = r.next_f32(-1.2f, 1.2f);
+            if (c.special && (k / 32) == 0) { val = 0.0f; }
+            y[k] = val;
+        }
+        for (int row = 0; row < c.N; ++row) {
+            bias[row] = r.next_f32(-4.0f, 4.0f);
+        }
+
+        std::vector<double> y_q(c.K, 0.0);
+        for (int b = 0; b < c.K / 32; ++b) {
+            float amax = 0.0f;
+            for (int i = 0; i < 32; ++i) { amax = std::fmax(amax, std::fabs(y[b * 32 + i])); }
+            const float d     = amax * (1.0f / 127.0f);
+            const float d_inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            const bool  ok_d  = (d > 0.0f) && std::isfinite(d) && std::isfinite(d_inv);
+            for (int i = 0; i < 32; ++i) {
+                const int8_t q = ok_d ? (int8_t) (int) std::rintf(y[b * 32 + i] * d_inv) : (int8_t) 0;
+                y_q[b * 32 + i] = ok_d ? ((double) d * (double) q) : 0.0;
+            }
+        }
+        std::vector<double> ref(c.N, 0.0), q_ref(c.N, 0.0);
+        for (int row = 0; row < c.N; ++row) {
+            double s = 0.0, qs = 0.0;
+            for (int k = 0; k < c.K; ++k) {
+                const double wu = (double) W.deq[(size_t) row * c.K + k];
+                s  += wu * (double) y[k];
+                qs += wu * y_q[k];
+            }
+            ref[row]   = s  + (double) bias[row];
+            q_ref[row] = qs + (double) bias[row];
+        }
+
+        const auto plan = q8m1_make_plan(c.K, c.N, W.nb01, 0x100000u, 0u, false, 0x200000u, c.ncu, true, c.yt);
+        std::vector<int> order(plan.G);
+        std::iota(order.begin(), order.end(), 0);
+
+        std::vector<float> dst_oop, dst_inp;
+        emulate_q8m1_gemv(W, nullptr, y, c.yt, c.ncu, order, dst_oop, &bias, false);
+        emulate_q8m1_gemv(W, nullptr, y, c.yt, c.ncu, order, dst_inp, &bias, true);
+        CHECK(std::memcmp(dst_oop.data(), dst_inp.data(), dst_oop.size() * sizeof(float)) == 0,
+              "M=1 V2 bias in-place aliasing mismatch on case %zu", ci);
+
+        std::vector<float> compact(dst_oop.begin(), dst_oop.begin() + c.N);
+        const double q_nmse = compute_nmse(q_ref, compact);
+        const double nmse   = compute_nmse(ref, compact);
+        worst_q_nmse = std::max(worst_q_nmse, q_nmse);
+        worst_nmse   = std::max(worst_nmse, nmse);
+        CHECK(q_nmse < 1e-11, "M=1 V2 bias case %zu q_nmse=%g >= 1e-11", ci, q_nmse);
+        CHECK(nmse   < 1e-4,  "M=1 V2 bias case %zu nmse=%g >= 1e-4",   ci, nmse);
+
+        std::vector<int> rev(order.rbegin(), order.rend());
+        std::vector<float> dst_rev;
+        emulate_q8m1_gemv(W, nullptr, y, c.yt, c.ncu, rev, dst_rev, &bias, false);
+        CHECK(std::memcmp(dst_oop.data(), dst_rev.data(), dst_oop.size() * sizeof(float)) == 0,
+              "M=1 V2 bias non-deterministic on reversed WG order case %zu", ci);
+        total_runs += 3;
+    }
+    std::printf("[PASS] Part 3c: M=1 V2 MUL_MAT+ADD x_bias fusion (%d runs incl. in-place alias & K=17408, worst q_NMSE=%.3e, worst NMSE=%.3e)\n",
+                total_runs, worst_q_nmse, worst_nmse);
+}
+
 int main() {
     test_m28_planner_and_partitions();
     test_m28_emulator();
     test_m1_planner_and_layout();
     test_m1_emulator();
+    test_m1_v2_bias_fusion();
     std::printf("ALL Q8-BW-ROOFLINE-M1-8 CPU TESTS PASSED!\n");
     return 0;
 }
