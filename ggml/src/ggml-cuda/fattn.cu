@@ -3,6 +3,7 @@
 #include "fattn-mma-f16.cuh"
 #include "fattn-tile.cuh"
 #include "fattn-asm-gfx90a.cuh"
+#include "fattn-vec-kvrows-plan.h"
 
 #include <atomic>
 #include <cstdio>
@@ -490,6 +491,46 @@ static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_t
 #endif // GGML_CUDA_FA_ALL_QUANTS
 
     GGML_ABORT("fatal error");
+}
+
+static const char ggml_hip_fa_vec_kvrows_marker[] __attribute__((used)) =
+    "GGML_HIP_FA_VEC_KVROWS_V1";
+
+static bool ggml_cuda_fattn_vec_kvrows_enabled() {
+    static const bool enabled = ggml_hip_fa_vec_kvrows_env_enabled();
+    return enabled;
+}
+
+#define FATTN_VEC_KVROWS_CASE(D, type_KV)                                                              \
+    if (Q->ne[0] == (D) && K->type == (type_KV) && V->type == (type_KV)) {                             \
+        ggml_cuda_flash_attn_ext_vec_kvrows_case<D, type_KV, type_KV>(ctx, dst, kv_rows, kv_rows_s1);  \
+        return;                                                                                        \
+    }
+
+#define FATTN_VEC_KVROWS_CASES_ALL_D(type_KV) \
+    FATTN_VEC_KVROWS_CASE( 64, type_KV)       \
+    FATTN_VEC_KVROWS_CASE(128, type_KV)       \
+    FATTN_VEC_KVROWS_CASE(256, type_KV)
+
+static void ggml_cuda_flash_attn_ext_vec_kvrows(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int32_t * kv_rows, const int64_t kv_rows_s1) {
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+
+    FATTN_VEC_KVROWS_CASES_ALL_D(GGML_TYPE_Q8_0)
+    FATTN_VEC_KVROWS_CASES_ALL_D(GGML_TYPE_Q4_0)
+#ifdef GGML_CUDA_FA_ALL_QUANTS
+    FATTN_VEC_KVROWS_CASES_ALL_D(GGML_TYPE_Q4_1)
+    FATTN_VEC_KVROWS_CASES_ALL_D(GGML_TYPE_Q5_0)
+    FATTN_VEC_KVROWS_CASES_ALL_D(GGML_TYPE_Q5_1)
+#endif
+#ifndef GGML_USE_HIP
+    FATTN_VEC_KVROWS_CASES_ALL_D(GGML_TYPE_BF16)
+#endif
+
+    GGML_ABORT("ggml_cuda_flash_attn_ext_vec_kvrows: unsupported D=%lld K=%s V=%s",
+        (long long) Q->ne[0], ggml_type_name(K->type), ggml_type_name(V->type));
 }
 
 // Best FlashAttention kernel for a specific GPU:
@@ -1640,10 +1681,109 @@ static bool ggml_cuda_fattn_rows_gather_run(ggml_backend_cuda_context & ctx, ggm
     }
 
     const char * stub_why = nullptr;
-    const best_fattn_kernel kernel = ggml_cuda_fattn_rows_kernel(device, &p.dst, &stub_why);
+    const best_fattn_kernel kernel       = ggml_cuda_fattn_rows_kernel(device, &p.dst, &stub_why);
+    const best_fattn_kernel dense_kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
+
+    // FA-MMA-DEQ-D512-1 (P1 / PR #32520): in-place indexed kv_rows reads in flash_attn_ext_vec for
+    // same-type compiled non-F16 quantized KV pairs on unified KV caches (nrows==1 per slice, no bias).
+    // Runs before the r7 gathered-vs-dense parity rejection so np>=2 Q8_0/Q4_0 unified decode (where
+    // dense_kernel == VEC while single-row p.dst selects GQA_VERIFY) executes in-place without
+    // falling back to a full unified-KV dense scan or copying K/V/mask scratch buffers.
+    if (!ggml_cuda_fattn_rows_inplace_suppressed && !ggml_cuda_fattn_rows_canary() &&
+        (dense_kernel == BEST_FATTN_KERNEL_VEC || kernel == BEST_FATTN_KERNEL_VEC)) {
+        const ggml_tensor * Q    = dst->src[0];
+        const ggml_tensor * K    = dst->src[1];
+        const ggml_tensor * V    = dst->src[2];
+        const ggml_tensor * mask = dst->src[3];
+        int64_t R_list = 0;
+        int64_t S_list = 0;
+        const int32_t rkey = ggml_flash_attn_ext_get_rows_key(dst, &R_list, &S_list);
+
+        float max_bias      = 0.0f;
+        float logit_softcap = 0.0f;
+        memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+        memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+
+        const int cc = ggml_cuda_info().devices[device].cc;
+        ggml_hip_fa_vec_kvrows_plan_input vpin;
+        vpin.enabled                 = ggml_cuda_fattn_vec_kvrows_enabled();
+        vpin.is_amd                  = GGML_CUDA_CC_IS_AMD(cc);
+#ifdef GGML_CUDA_FA_ALL_QUANTS
+        vpin.fa_all_quants           = true;
+#else
+        vpin.fa_all_quants           = false;
+#endif
+        vpin.has_rows_key            = (rkey != 0);
+        vpin.has_qsa_sparse          = (dst->src[5] != nullptr || dst->src[6] != nullptr);
+        vpin.keep_gqa_verify_inplace = (dense_kernel == BEST_FATTN_KERNEL_GQA_VERIFY &&
+                                        kernel == BEST_FATTN_KERNEL_GQA_VERIFY &&
+                                        ggml_cuda_fattn_rows_inplace_applies(kernel, dst));
+        vpin.n_rows                  = R_list;
+        vpin.n_slices                = S_list;
+        vpin.D_k                     = K->ne[0];
+        vpin.D_v                     = V->ne[0];
+        vpin.n_q_total               = Q->ne[1];
+        vpin.n_kv                    = K->ne[1];
+        vpin.q_ne2                   = Q->ne[2];
+        vpin.k_ne2                   = K->ne[2];
+        vpin.v_ne2                   = V->ne[2];
+        vpin.q_ne3                   = Q->ne[3];
+        vpin.k_ne3                   = K->ne[3];
+        vpin.v_ne3                   = V->ne[3];
+        vpin.type_k                  = K->type;
+        vpin.type_v                  = V->type;
+        vpin.has_mask                = (mask != nullptr);
+        vpin.mask_type               = mask ? mask->type : GGML_TYPE_COUNT;
+        vpin.mask_ne0                = mask ? mask->ne[0] : 0;
+        vpin.mask_ne1                = mask ? mask->ne[1] : 0;
+        vpin.mask_ne2                = mask ? mask->ne[2] : 0;
+        vpin.mask_ne3                = mask ? mask->ne[3] : 0;
+        vpin.mask_nb0                = mask ? mask->nb[0] : 0;
+        vpin.mask_nb1                = mask ? mask->nb[1] : 0;
+        vpin.max_bias                = max_bias;
+        vpin.logit_softcap           = logit_softcap;
+        vpin.q_nb0                   = Q->nb[0];
+        vpin.q_nb1                   = Q->nb[1];
+        vpin.q_nb2                   = Q->nb[2];
+        vpin.k_nb0                   = K->nb[0];
+        vpin.k_nb1                   = K->nb[1];
+        vpin.k_nb2                   = K->nb[2];
+        vpin.k_data_addr             = (uintptr_t) K->data;
+        vpin.v_nb0                   = V->nb[0];
+        vpin.v_nb1                   = V->nb[1];
+        vpin.v_nb2                   = V->nb[2];
+        vpin.v_data_addr             = (uintptr_t) V->data;
+
+        const ggml_hip_fa_vec_kvrows_plan_result vplan = ggml_hip_fa_vec_kvrows_plan(vpin);
+        if (vplan.route == GGML_HIP_FA_VEC_KVROWS_INPLACE) {
+            ggml_tensor Ki = p.K;
+            ggml_tensor Vi = p.V;
+            ggml_tensor Mi = *mask;
+            Ki.data = K->data; Ki.nb[1] = K->nb[1]; Ki.nb[2] = K->nb[2]; Ki.nb[3] = 0;
+            Vi.data = V->data; Vi.nb[1] = V->nb[1]; Vi.nb[2] = V->nb[2]; Vi.nb[3] = 0;
+            Mi.ne[1] = 1;
+            Mi.ne[3] = S_list;
+            Mi.nb[3] = mask->nb[1];
+            p.dst.src[1] = &Ki;
+            p.dst.src[2] = &Vi;
+            p.dst.src[3] = &Mi;
+
+            static bool logged_vec_kvrows = false;
+            if (!logged_vec_kvrows) {
+                logged_vec_kvrows = true;
+                GGML_LOG_WARN("%s: %s engaged: D=%lld type=%s n_kv=%lld -> n_rows=%lld x n_slices=%lld (zero-copy K/V/mask indexed vec FA)\n",
+                    __func__, ggml_hip_fa_vec_kvrows_marker, (long long) K->ne[0], ggml_type_name(K->type),
+                    (long long) K->ne[1], (long long) R_list, (long long) S_list);
+            }
+            ggml_cuda_fattn_rows_trace(dst, "inplace", "vec_kvrows", (int) BEST_FATTN_KERNEL_VEC);
+            ggml_cuda_flash_attn_ext_vec_kvrows(ctx, &p.dst, rows_d, R_list);
+            return true;
+        }
+    }
+
     if (kernel == BEST_FATTN_KERNEL_NONE) {
         ggml_cuda_fattn_rows_trace(dst, "dense", stub_why ? stub_why : "gathered shape has no kernel",
-            (int) ggml_cuda_get_best_fattn_kernel(device, dst));
+            (int) dense_kernel);
         return false;
     }
     // r7 kernel-parity rule: run the gather only when the gathered call uses the SAME kernel the dense call would.
@@ -1658,7 +1798,6 @@ static bool ggml_cuda_fattn_rows_gather_run(ggml_backend_cuda_context & ctx, ggm
             const char * env = getenv("GGML_CUDA_FA_ROWS_ANY_KERNEL");
             return env != nullptr && atoi(env) != 0;
         }();
-        const best_fattn_kernel dense_kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
         if (!any_kernel && kernel != dense_kernel) {
             ggml_cuda_fattn_rows_trace(dst, "dense", "gathered kernel != dense kernel (r7 parity rule)", (int) dense_kernel);
             return false;
