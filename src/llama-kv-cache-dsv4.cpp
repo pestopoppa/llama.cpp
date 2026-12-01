@@ -1759,39 +1759,48 @@ void llama_kv_cache_dsv4::state_read(llama_io_read_i & io, llama_seq_id seq_id, 
         throw std::runtime_error("DSV4 state flags mismatch");
     }
 
-    kv_raw->state_read(io, seq_id, flags);
+    try {
+        kv_raw->state_read(io, seq_id, flags);
 
-    if (!partial_only) {
-        kv_csa->clear(true);
-        kv_hca->clear(true);
-        kv_lid->clear(true);
-        if (kv_lid_b) {
-            kv_lid_b->clear(true);
+        if (!partial_only) {
+            kv_csa->clear(true);
+            kv_hca->clear(true);
+            kv_lid->clear(true);
+            if (kv_lid_b) {
+                kv_lid_b->clear(true);
+            }
+
+            dsv4_state_read_k_cache(io, kv_csa.get(), seq_id, flags);
+            dsv4_state_read_k_cache(io, kv_hca.get(), seq_id, flags);
+            dsv4_state_read_k_cache(io, kv_lid.get(), seq_id, flags);
+            if (kv_lid_b) {
+                dsv4_state_read_k_cache(io, kv_lid_b.get(), seq_id, flags);
+            }
         }
 
-        dsv4_state_read_k_cache(io, kv_csa.get(), seq_id, flags);
-        dsv4_state_read_k_cache(io, kv_hca.get(), seq_id, flags);
-        dsv4_state_read_k_cache(io, kv_lid.get(), seq_id, flags);
-        if (kv_lid_b) {
-            dsv4_state_read_k_cache(io, kv_lid_b.get(), seq_id, flags);
+        csa_state->state_read(io, seq_id, flags);
+        hca_state->state_read(io, seq_id, flags);
+        lid_state->state_read(io, seq_id, flags);
+
+        {
+            uint8_t has_engram = 0;
+            io.read(&has_engram, sizeof(has_engram));
+
+            if (!!has_engram != !!engram_state) {
+                throw std::runtime_error("DSV4 state engram presence mismatch");
+            }
+
+            if (engram_state) {
+                engram_state->state_read(io, seq_id);
+            }
         }
-    }
-
-    csa_state->state_read(io, seq_id, flags);
-    hca_state->state_read(io, seq_id, flags);
-    lid_state->state_read(io, seq_id, flags);
-
-    {
-        uint8_t has_engram = 0;
-        io.read(&has_engram, sizeof(has_engram));
-
-        if (!!has_engram != !!engram_state) {
-            throw std::runtime_error("DSV4 state engram presence mismatch");
+    } catch (...) {
+        if (seq_id == -1) {
+            clear(true);
+        } else {
+            seq_rm(seq_id, -1, -1);
         }
-
-        if (engram_state) {
-            engram_state->state_read(io, seq_id);
-        }
+        throw;
     }
 
     if (seq_id >= 0) {

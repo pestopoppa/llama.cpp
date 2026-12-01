@@ -166,8 +166,18 @@ void llama_kv_cache_dsa::state_write(llama_io_write_i & io, llama_seq_id seq_id,
 }
 
 void llama_kv_cache_dsa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    kv_mla->state_read(io, seq_id, flags);
-    kv_lid->state_read(io, seq_id, flags);
+    try {
+        kv_mla->state_read(io, seq_id, flags);
+        kv_lid->state_read(io, seq_id, flags);
+    } catch (...) {
+        if (seq_id == -1) {
+            clear(true);
+        } else {
+            kv_mla->seq_rm(seq_id, -1, -1);
+            kv_lid->seq_rm(seq_id, -1, -1);
+        }
+        throw;
+    }
 }
 
 llama_kv_cache * llama_kv_cache_dsa::get_mla() const {

@@ -980,13 +980,13 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
 void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     GGML_UNUSED(flags);
 
-    uint32_t cell_count;
-    io.read(&cell_count, sizeof(cell_count));
-
     bool res = true;
 
-    res = res && state_read_meta(io, cell_count, seq_id);
     try {
+        uint32_t cell_count;
+        io.read(&cell_count, sizeof(cell_count));
+
+        res = res && state_read_meta(io, cell_count, seq_id);
         res = res && state_read_data(io, cell_count);
     } catch (...) {
         res = false;
@@ -1147,6 +1147,11 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
 
         if (cell_count == 0) {
             return true;
+        }
+
+        if (cell_count > size) {
+            LLAMA_LOG_ERROR("%s: not enough cells in recurrent cache (%u > %u)\n", __func__, cell_count, size);
+            return false;
         }
 
         llama_batch_allocr balloc(hparams.n_pos_per_embd());

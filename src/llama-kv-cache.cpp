@@ -3179,45 +3179,48 @@ const slot_info_vec_t *   sinfos_in) {
     // clear() resets all streams at once, so doing it per stream below would keep only the last one
     if (seq_id == -1) {
         clear(true);
+    } else {
+        seq_rm(seq_id, -1, -1);
     }
 
-    for (uint32_t s = 0; s < n_stream; ++s) {
-        uint32_t cell_count;
-        io.read(&cell_count, sizeof(cell_count));
+    const bool cont = (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) != 0;
 
-        if (cell_count == 0) {
-            // a mirrored cache must be empty here as well, or the two no longer agree cell for cell
-            if (sinfos_in && !(*sinfos_in)[s].empty()) {
-                throw std::runtime_error("failed to restore kv cache: mirrored cache holds cells this one does not");
+    try {
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            uint32_t cell_count;
+            io.read(&cell_count, sizeof(cell_count));
+
+            if (cell_count == 0) {
+                // a mirrored cache must be empty here as well, or the two no longer agree cell for cell
+                if (sinfos_in && !(*sinfos_in)[s].empty()) {
+                    throw std::runtime_error("failed to restore kv cache: mirrored cache holds cells this one does not");
+                }
+                continue;
             }
-            continue;
-        }
 
-        const uint32_t strm = seq_id == -1 ? s : seq_to_stream[seq_id];
+            const uint32_t strm = seq_id == -1 ? s : seq_to_stream[seq_id];
 
-        slot_info sinfo;
+            slot_info sinfo;
 
-        bool res = true;
-        res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr);
-
-        try {
+            bool res = true;
+            res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr, cont);
             res = res && state_read_data(io, strm, cell_count, sinfo);
-        } catch (...) {
-            res = false;
-        }
 
-        if (!res) {
-            if (seq_id == -1) {
-                clear(true);
-            } else {
-                seq_rm(seq_id, -1, -1);
+            if (!res) {
+                throw std::runtime_error("failed to restore kv cache");
             }
-            throw std::runtime_error("failed to restore kv cache");
-        }
 
-        if (sinfos_out) {
-            (*sinfos_out)[s] = sinfo;
+            if (sinfos_out) {
+                (*sinfos_out)[s] = sinfo;
+            }
         }
+    } catch (...) {
+        if (seq_id == -1) {
+            clear(true);
+        } else {
+            seq_rm(seq_id, -1, -1);
+        }
+        throw;
     }
 }
 
@@ -3366,13 +3369,18 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
     }
 }
 
-bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, slot_info & sinfo, llama_seq_id dest_seq_id, const slot_info * sinfo_in) {
+bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, slot_info & sinfo, llama_seq_id dest_seq_id, const slot_info * sinfo_in, bool cont) {
     auto & cells = v_cells[strm];
     auto & head  = v_heads[strm];
 
     if (dest_seq_id != -1) {
         // single sequence
         seq_rm(dest_seq_id, -1, -1);
+
+        if (cell_count > cells.size()) {
+            LLAMA_LOG_ERROR("%s: not enough cells in kv cache (%u > %u)\n", __func__, cell_count, cells.size());
+            return false;
+        }
 
         llama_batch_allocr balloc(hparams.n_pos_per_embd());
 
@@ -3442,7 +3450,12 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
                 }
             }
         } else {
-            sinfo = find_slot(ubatch, false);
+            if (cont) {
+                sinfo = find_slot(ubatch, true);
+            }
+            if (sinfo.empty()) {
+                sinfo = find_slot(ubatch, false);
+            }
             if (sinfo.empty()) {
                 LLAMA_LOG_ERROR("%s: failed to find %d available cells in kv cache\n", __func__,  cell_count);
                 return false;

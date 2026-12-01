@@ -17,6 +17,12 @@ public:
     // bytes written so far
     virtual size_t n_bytes() = 0;
 
+    // explicitly commit any deferred writes (validating before writing)
+    virtual void commit() {}
+
+    // discard any deferred writes so destruction does not flush partial state
+    virtual void discard() {}
+
     void write_string(const std::string & str);
 };
 
@@ -30,6 +36,12 @@ public:
 
     // bytes read so far
     virtual size_t n_bytes() = 0;
+
+    // explicitly validate and commit any deferred tensor writes inside a recoverable try/catch
+    virtual void commit() {}
+
+    // discard any deferred tensor writes so destruction does not flush partial state
+    virtual void discard() {}
 
     void read_string(std::string & str);
 };
