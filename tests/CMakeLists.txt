@@ -676,6 +676,9 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     # MMID-UB-CEIL-2-FIX: CDNA2 MUL_MAT_ID expert MMQ + tiled-Stream-K dispatch & fast-skip planner suite
     llama_build_and_test(test-mmid-tile-dispatch.cpp)
     target_include_directories(test-mmid-tile-dispatch PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+    # Q8-SERVED-IDLE-1-Q4K-GET-ROWS: exact Q4_K/Q5_K/Q6_K GET_ROWS dequantize parity & env toggle suite
+    llama_build_and_test(test-q4k-get-rows-parity.cpp)
+    target_include_directories(test-q4k-get-rows-parity PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
 endif()
 
 llama_build(test-export-graph-ops.cpp)

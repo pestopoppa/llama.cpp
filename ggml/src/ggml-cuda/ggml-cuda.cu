@@ -29,6 +29,7 @@
 #include "ggml-cuda/fattn-asm-gfx90a.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
+#include "ggml-cuda/getrows-kquant.h"
 #include "ggml-cuda/kv-host-mirror.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/mmf.cuh"
@@ -6418,6 +6419,17 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
         case GGML_OP_GET_ROWS:
             {
+                static const char k_q4k_get_rows_marker[] __attribute__((used)) =
+                    "ggml-cuda: Q8-SERVED-IDLE-1-Q4K-GET-ROWS GPU GET_ROWS for Q4_K/Q5_K/Q6_K (GGML_HIP_GET_ROWS_Q4K, default 1)";
+                static const bool get_rows_q4k_on = []() {
+                    const char * e = std::getenv("GGML_HIP_GET_ROWS_Q4K");
+                    const bool on = ggml_get_rows_kquant_detail::parse_hip_get_rows_q4k_env(e);
+                    if (!on) {
+                        GGML_LOG_INFO("%s: GGML_HIP_GET_ROWS_Q4K=0 -> GPU Q4_K/Q5_K/Q6_K GET_ROWS disabled (%s)\n",
+                            __func__, k_q4k_get_rows_marker);
+                    }
+                    return on;
+                }();
                 switch (op->src[0]->type) {
                     case GGML_TYPE_F16:
                     case GGML_TYPE_F32:
@@ -6430,6 +6442,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_Q5_1:
                     case GGML_TYPE_Q8_0:
                         return true;
+                    case GGML_TYPE_Q4_K:
+                    case GGML_TYPE_Q5_K:
+                    case GGML_TYPE_Q6_K:
+                        return get_rows_q4k_on && (op->src[0]->ne[0] % QK_K == 0);
                     default:
                         return false;
                 }
