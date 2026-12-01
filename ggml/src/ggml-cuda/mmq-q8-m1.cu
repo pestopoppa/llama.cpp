@@ -51,9 +51,9 @@ struct q8m1_cfg {
 static const q8m1_cfg & q8m1_get_cfg() {
     static const q8m1_cfg cfg = [] {
         q8m1_cfg c;
-        c.enabled      = q8m1_env_int("GGML_HIP_Q8_M1_OPT", 1) != 0;
+        c.enabled      = ggml_c27r6_default_hip_q8_m1_opt(getenv("GGML_HIP_Q8_M1_OPT"));
         c.bias_enabled = q8m1_env_int("GGML_HIP_Q8_M1_BIAS", 1) != 0;
-        c.before_mf    = c.enabled && (q8m1_env_int("GGML_HIP_Q8_M1_BEFORE_MF", 1) != 0);
+        c.before_mf    = ggml_c27r6_default_hip_q8_m1_before_mf(getenv("GGML_HIP_Q8_M1_BEFORE_MF"), c.enabled);
         c.slc          = q8m1_env_int("GGML_HIP_Q8_M1_SLC", 0) != 0 ? 1 : 0;
         const int raw_yt = q8m1_env_int("GGML_HIP_Q8_M1_YT", 0);
         c.yt           = (raw_yt == 2 || raw_yt == 4) ? raw_yt : 0;

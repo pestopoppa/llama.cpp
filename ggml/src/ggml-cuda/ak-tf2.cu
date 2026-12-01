@@ -18,8 +18,7 @@ bool ggml_cuda_ak_tf2_enabled(int group) {
             nullptr, nullptr, "GGML_CUDA_AK_TF2_G2", "GGML_CUDA_AK_TF2_G3", nullptr, "GGML_CUDA_AK_TF2_G5",
             "GGML_CUDA_AK_TF2_G6", nullptr, nullptr };
         for (int g = 0; g < AK_TF2_NG; ++g) {
-            const char * e = names[g] ? getenv(names[g]) : nullptr;
-            if (e != nullptr && atoi(e) == 1) {
+            if (names[g] != nullptr && ggml_c27r6_default_cuda_ak_tf2_group(g, getenv(names[g]))) {
                 m |= 1 << g;
             }
         }

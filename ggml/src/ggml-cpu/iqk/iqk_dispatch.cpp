@@ -8,6 +8,7 @@
 #include "iqk_config.h"
 
 #include "ggml.h"
+#include "ggml-c27r6-defaults.h"
 #include "ggml-impl.h"
 #include "ggml-cpu-impl.h"
 #include "quants.h"
@@ -108,8 +109,7 @@ inline int64_t iqk_q8_0_zmm_min_rows() {
 extern "C" IQK_API bool iqk_q8_0_zmm_enabled(void) {
 #ifdef HAVE_FANCY_SIMD
     static const bool enabled = []() {
-        const char * s = getenv("GGML_IQK_Q8_0_ZMM");
-        return s == nullptr || s[0] == '\0' || strcmp(s, "0") != 0;
+        return ggml_c27r6_default_iqk_q8_0_zmm(getenv("GGML_IQK_Q8_0_ZMM"));
     }();
     return enabled;
 #else
@@ -372,8 +372,7 @@ extern "C" IQK_API bool iqk_cpu_fused_upgate_quants_enabled(void) {
 }
 inline bool iqk_slab_weighted_all_enabled() {
     static const bool e = []() {
-        const char * s = getenv("GGML_IQK_SLAB_WEIGHTED_ALL");
-        const bool on = (s == nullptr || *s == '\0') ? true : (atoi(s) != 0);
+        const bool on = ggml_c27r6_default_iqk_slab_weighted_all(getenv("GGML_IQK_SLAB_WEIGHTED_ALL"));
         fprintf(stderr, "[iqk] INFO: GGML_IQK_SLAB_WEIGHTED_ALL=%d (weighted MoE slabs for all IQK types when n_tok>1)\n", on ? 1 : 0);
         return on;
     }();

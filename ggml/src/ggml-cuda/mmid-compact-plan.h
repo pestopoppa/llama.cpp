@@ -12,6 +12,7 @@
 //   0:              OFF (reverts cleanly to V2 WPR for B<=16 and graphed MMQ_MMID for B>16).
 
 #include "ggml.h"
+#include "ggml-c27r6-defaults.h"
 
 #include <cmath>
 #include <cstddef>
@@ -114,11 +115,7 @@ MMID_COMPACT_HD bool mmid_compact_wpr_type_supported(const enum ggml_type type) 
 namespace ggml_mmid_compact_detail {
 
 inline int parse_compact_wpr_mode_env(const char * e) {
-    if (e == nullptr || e[0] == '\0') {
-        return 1; // default ON for B in [9, 32]
-    }
-    const int v = std::atoi(e);
-    return v <= 0 ? 0 : (v >= 2 ? 2 : 1);
+    return ggml_c27r6_default_hip_mmid_compact_wpr(e); // default ON (1) for B in [9, 32]
 }
 
 // INK2-MMID-COMPACT-FUSION-1 + WAVE5-DEFAULT-GATING-TUNE: runtime toggle GGML_HIP_MMID_COMPACT_FUSE.

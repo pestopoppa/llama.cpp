@@ -185,8 +185,7 @@ uint64_t ggml_cuda_ak_concat_flat_n_calls() {
 
 static bool ak_concat_flat_enabled() {
     static const bool on = [] {
-        const char * e = getenv("GGML_CUDA_AK_CONCAT_FLAT");
-        return e != nullptr && atoi(e) == 1;
+        return ggml_c27r6_default_cuda_ak_concat_flat(getenv("GGML_CUDA_AK_CONCAT_FLAT"));
     }();
     return on;
 }

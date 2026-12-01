@@ -11,6 +11,7 @@
 //     recurrent conv rollback / checkpoint restore in 1 single kernel launch).
 
 #include "ggml.h"
+#include "ggml-c27r6-defaults.h"
 #include "../ggml-impl.h"
 
 #include <cstdlib>
@@ -23,8 +24,8 @@
 namespace ggml_ak_cpy_batch_detail {
 
 inline bool parse_enabled_env(const char * e) {
-    // INK2-V3: default ON (=0 cleanly reverts to unbatched cpy_scalar)
-    return e == nullptr || std::atoi(e) != 0;
+    // INK2-V3 / C27R6-CHAMPION-DEFAULTS-ON: default ON (=0 cleanly reverts to unbatched cpy_scalar)
+    return ggml_c27r6_default_cuda_ak_cpy_batch(e);
 }
 
 inline bool same_layout(const ggml_tensor * a, const ggml_tensor * b) {

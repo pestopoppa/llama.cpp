@@ -15,8 +15,7 @@ static const char ink2_fuse_build_marker[] __attribute__((used)) =
     "ggml-cuda: Inkling-2 fused micro-kernels + SITU + conv/mix-v2-vec4/ctrl-tbatch/rel_bias + v3-ns-slice + ctrl-par (GGML_CUDA_INK2_FUSE)";
 
 bool ggml_cuda_ink2_fuse_enabled() {
-    const char * e = getenv("GGML_CUDA_INK2_FUSE");
-    return e == nullptr || atoi(e) != 0; // default ON; =0 gives exact unfused A/B rollback
+    return ggml_c27r6_default_cuda_ink2_fuse(getenv("GGML_CUDA_INK2_FUSE")); // default ON; =0 gives exact unfused A/B rollback
 }
 
 static std::atomic<uint64_t> g_ink2_fuse_n_calls{0};

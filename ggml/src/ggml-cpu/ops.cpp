@@ -1,6 +1,7 @@
 #include "ops.h"
 
 #include "ggml-cpu.h"
+#include "ggml-c27r6-defaults.h"
 #include "ggml-impl.h"
 #include "binary-ops.h"
 #include "simd-gemm.h"
@@ -11128,20 +11129,24 @@ static void ggml_iqk_fa_barrier(void * tp) {
     ggml_barrier((struct ggml_threadpool *) tp);
 }
 
-// AKX-ALL-LB4.5 runtime switch (ONE-champion rule: behaviour is chosen on the command line, never by
-// an inherited environment variable). Process-wide, default on when compiled in; set from argv by
-// common (--cpu-iqk-fa), llama-bench (--cpu-iqk-fa) and test-fa-rowexact (--iqk-fa) through the CPU
-// backend's get_proc_address. It must not change while a graph runs: every thread of one op reads it
-// and the iqk kernel has internal barriers.
-static std::atomic<bool>     g_iqk_fa_enabled{true};
+// AKX-ALL-LB4.5 + C27R6-CHAMPION-DEFAULTS-ON:
+// Process-wide switch, default ON when compiled with -DGGML_IQK_FLASH_ATTENTION=ON.
+// Explicit argv (--cpu-iqk-fa on|off -> ggml_cpu_iqk_fa_set_enabled) takes precedence;
+// otherwise GGML_IQK_FA=0 cleanly acts as an env kill-switch (unset/empty/!=0 -> ON).
+static std::atomic<int>      g_iqk_fa_override{-1};
 static std::atomic<uint64_t> g_iqk_fa_n_calls{0};
 
 void ggml_cpu_iqk_fa_set_enabled(bool enabled) {
-    g_iqk_fa_enabled.store(enabled, std::memory_order_relaxed);
+    g_iqk_fa_override.store(enabled ? 1 : 0, std::memory_order_relaxed);
 }
 
 bool ggml_cpu_iqk_fa_get_enabled(void) {
-    return g_iqk_fa_enabled.load(std::memory_order_relaxed);
+    const int ov = g_iqk_fa_override.load(std::memory_order_relaxed);
+    if (ov >= 0) {
+        return ov != 0;
+    }
+    static const bool env_default = ggml_c27r6_default_iqk_fa(getenv("GGML_IQK_FA"));
+    return env_default;
 }
 
 uint64_t ggml_cpu_iqk_fa_n_calls(void) {
@@ -11149,15 +11154,7 @@ uint64_t ggml_cpu_iqk_fa_n_calls(void) {
 }
 
 static bool ggml_iqk_fa_enabled() {
-    // the old GGML_IQK_FA environment kill switch is gone: say so once instead of silently ignoring it
-    static const bool warned = []() {
-        if (getenv("GGML_IQK_FA") != nullptr) {
-            GGML_LOG_WARN("%s: GGML_IQK_FA is ignored; select the iqk CPU flash attention with --cpu-iqk-fa on|off\n", __func__);
-        }
-        return true;
-    }();
-    GGML_UNUSED(warned);
-    return g_iqk_fa_enabled.load(std::memory_order_relaxed);
+    return ggml_cpu_iqk_fa_get_enabled();
 }
 
 static bool ggml_iqk_fa_kv_types_ok(ggml_type tk, ggml_type tv) {

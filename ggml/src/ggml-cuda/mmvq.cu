@@ -1887,8 +1887,7 @@ static const char lowquant_rpb4_build_marker[] __attribute__((used)) =
 
 static bool ggml_cuda_lowquant_rpb4_enabled() {
     static const bool on = [] {
-        const char * e = getenv("GGML_HIP_LOWQUANT_RPB4");
-        return e == nullptr || atoi(e) != 0; // default ON (=0 disables)
+        return ggml_c27r6_default_hip_lowquant_rpb4(getenv("GGML_HIP_LOWQUANT_RPB4")); // default ON (=0 disables)
     }();
     return on;
 }

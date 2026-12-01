@@ -127,13 +127,14 @@ struct q8mf_cfg {
 static const q8mf_cfg & q8mf_get_cfg() {
     static const q8mf_cfg cfg = [] {
         q8mf_cfg c;
-        c.variant = q8mf_env_int("GGML_HIP_Q8_MF", 0);
-        if (c.variant < 1 || c.variant > 6) {
-            c.variant = 0;
-        }
+#if defined(GGML_USE_HIP)
+        c.variant = ggml_c27r6_default_hip_q8_mf(getenv("GGML_HIP_Q8_MF"), true);
+#else
+        c.variant = ggml_c27r6_default_hip_q8_mf(getenv("GGML_HIP_Q8_MF"), false);
+#endif
         // C26-SPLITK-DETERMINISTIC-PLAN-1 (#37b): default-ON agent-scope deterministic ticket barrier
         // for q8mf2/q8mf3/q8mf6/q8pc split-K reductions (GGML_HIP_Q8_MF_DET=0 restores legacy atomic fallback).
-        c.det     = q8mf_env_int("GGML_HIP_Q8_MF_DET", 1) != 0;
+        c.det     = ggml_c27r6_default_hip_q8_mf_det(getenv("GGML_HIP_Q8_MF_DET"));
         c.poison  = q8mf_env_int("GGML_HIP_Q8_MF_POISON", 0) != 0;
         c.tamper  = q8mf_env_int("GGML_HIP_Q8_MF_TAMPER", 0) != 0;
         c.slc     = q8mf_env_int("GGML_HIP_Q8_MF_SLC", 0) != 0 ? 1 : 0;
@@ -1160,14 +1161,18 @@ static const char q8ip_build_marker[] __attribute__((used)) =
 
 static int q8ip_mode() {
     static const int m = [] {
-        const int v = q8mf_env_int("GGML_HIP_Q8_MF_INPLACE", 0);
         const int variant = q8mf_get_cfg().variant;
-        if (v <= 0 || (variant != 3 && variant != 4 && variant != 6)) {
+#if defined(GGML_USE_HIP)
+        const int v = ggml_c27r6_default_hip_q8_mf_inplace(getenv("GGML_HIP_Q8_MF_INPLACE"), variant, true);
+#else
+        const int v = ggml_c27r6_default_hip_q8_mf_inplace(getenv("GGML_HIP_Q8_MF_INPLACE"), variant, false);
+#endif
+        if (v <= 0) {
             return 0;
         }
         GGML_LOG_INFO("ggml_cuda_q8ip: in-place Q8_0 stage-contiguous repack enabled (GGML_HIP_Q8_MF_INPLACE=%d, MF=%d)\n",
             v, variant);
-        return std::min(v, 2);
+        return v;
     }();
     return m;
 }
@@ -1225,12 +1230,11 @@ static const ggml_tensor * q8ip_packed_base(const ggml_tensor * t) {
 
 // AK-BW-27B-DRAFT-Q8IP-PERMUTE: GET_ROWS-only weights (DFlash2 selector_predecessor/successor, rank x n_vocab) cannot read the
 // packed layout, so packing them makes every draft graph unpack the whole tensor into a transient copy
-// (ggml_cuda_q8ip_substitute; 4.4 x 96 us per draft segment on C18). GGML_HIP_Q8IP_NOPACK_GETROWS=1 leaves them
-// natural. Default off (C18 behaviour). Bit-identical: GET_ROWS reads the same natural bytes either way.
+// (ggml_cuda_q8ip_substitute; 4.4 x 96 us per draft segment on C18). GGML_HIP_Q8IP_NOPACK_GETROWS=1 (default ON; =0 disables)
+// leaves them natural. Bit-identical: GET_ROWS reads the same natural bytes either way.
 static bool q8ip_nopack_getrows() {
     static const bool on = [] {
-        const char * v = getenv("GGML_HIP_Q8IP_NOPACK_GETROWS");
-        return v != nullptr && atoi(v) != 0;
+        return ggml_c27r6_default_hip_q8ip_nopack_getrows(getenv("GGML_HIP_Q8IP_NOPACK_GETROWS"));
     }();
     return on;
 }
@@ -1259,6 +1263,16 @@ static bool q8ip_want_wp(const ggml_tensor * t, bool weights_buffer) {
 }
 
 bool ggml_cuda_q8ip_want(const ggml_tensor * t, bool weights_buffer) {
+#if defined(GGML_USE_HIP)
+    const int dev = ggml_cuda_get_device();
+    if (dev < 0 || dev >= ggml_cuda_info().device_count ||
+        !GGML_CUDA_CC_IS_CDNA2(ggml_cuda_info().devices[dev].cc)) {
+        return false;
+    }
+#else
+    GGML_UNUSED(t); GGML_UNUSED(weights_buffer);
+    return false;
+#endif
     if (q8ip_want_wp(t, weights_buffer)) {
         return true;
     }
@@ -1340,7 +1354,7 @@ static const char q8pc_build_marker[] __attribute__((used)) =
 
 static bool q8pc_on() {
     static const bool on = [] {
-        if (q8mf_env_int("GGML_HIP_I8PC", 0) == 0) {
+        if (!ggml_c27r6_default_hip_i8pc(getenv("GGML_HIP_I8PC"))) {
             return false;
         }
         if (q8mf_get_cfg().variant != 6) {

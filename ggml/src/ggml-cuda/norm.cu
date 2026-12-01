@@ -771,8 +771,7 @@ uint64_t ggml_cuda_ak_add_rms_norm_n_calls() {
 
 bool ggml_cuda_ak_add_rms_norm_enabled() {
     static const bool enabled = [] {
-        const char * e = getenv("GGML_CUDA_AK_ADD_RMS_NORM");
-        return e != nullptr && atoi(e) == 1;
+        return ggml_c27r6_default_cuda_ak_add_rms_norm(getenv("GGML_CUDA_AK_ADD_RMS_NORM"));
     }();
     return enabled;
 }

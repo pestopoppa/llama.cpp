@@ -4,6 +4,7 @@
 
 #include "common.h"
 #include "ggml.h"
+#include "ggml-c27r6-defaults.h"
 #include "llama.h"
 #include "log.h"
 #include "ngram-cache.h"
@@ -1311,12 +1312,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 //   1 (opt-in):      experimental batched multi-slot process() + unified KV on ctx_dft when n_seq_max > 1
 //   2 (opt-in):      experimental batched multi-slot process() keeping inherited ctx_dft kv_unified (peel-batching)
 static int ink2_dspark_batch_slots_mode() {
-    const char * e = getenv("LLAMA_DSPARK_BATCH_SLOTS");
-    if (e == nullptr || e[0] == '\0') {
-        return 0;
-    }
-    const int v = std::atoi(e);
-    return v <= 0 ? 0 : (v == 2 ? 2 : 1);
+    return ggml_c27r6_default_llama_dspark_batch_slots(getenv("LLAMA_DSPARK_BATCH_SLOTS"));
 }
 
 static bool ink2_dspark_dev_argmax_enabled() {

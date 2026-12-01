@@ -16,7 +16,11 @@
 #include "vec.h"
 #include "ops.h"
 #include "ggml.h"
+#include "ggml-c27r6-defaults.h"
 #include "common.h"
+
+static const char k_c27r6_wave8_cpu_defaults_marker[] __attribute__((used)) =
+    GGML_C27R6_WAVE8_CHAMPION_DEFAULTS_MARKER;
 #include "exl3.h"
 
 int ggml_cpu_topk_select_enabled(void); // [Q38FN-TOPK-SELECT] defined in ops.cpp
@@ -6940,11 +6944,8 @@ void ggml_cpu_init(void) {
         {
             // AK-CPU-MOE-WSUM-FOLD: default ON (bit-identical, fp-contract=off, overlap-guarded);
             // set GGML_MOE_WSUM_FOLD=0 or GGML_CPU_MOE_WSUM_FOLD=0 to disable.
-            const char * env = getenv("GGML_MOE_WSUM_FOLD");
-            if (env == NULL || *env == '\0') {
-                env = getenv("GGML_CPU_MOE_WSUM_FOLD");
-            }
-            ggml_cpu_moe_wsum_fold = (env == NULL || *env == '\0') ? true : (atoi(env) != 0);
+            ggml_cpu_moe_wsum_fold = ggml_c27r6_default_moe_wsum_fold(
+                getenv("GGML_MOE_WSUM_FOLD"), getenv("GGML_CPU_MOE_WSUM_FOLD"));
             if (ggml_cpu_moe_wsum_fold && getenv("GGML_MOE_WSUM_FOLD_QUIET") == NULL &&
                 getenv("GGML_CPU_MOE_WSUM_FOLD_QUIET") == NULL) {
                 fprintf(stderr, "[moe-wsum-fold] MOE_WSUM_FOLD enabled\n");

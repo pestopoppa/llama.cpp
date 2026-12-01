@@ -892,8 +892,7 @@ static const char mmvf_tiny_k_build_marker[] __attribute__((used)) =
 
 static bool ggml_cuda_mmvf_tiny_k_enabled() {
     static const bool on = [] {
-        const char * e = getenv("GGML_HIP_MMVF_TINY_K");
-        return e == nullptr || atoi(e) != 0;
+        return ggml_c27r6_default_hip_mmvf_tiny_k(getenv("GGML_HIP_MMVF_TINY_K"));
     }();
     return on;
 }

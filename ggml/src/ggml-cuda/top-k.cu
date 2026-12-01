@@ -297,8 +297,7 @@ static const char topk_cand_build_marker[] __attribute__((used)) =
 
 bool ggml_cuda_top_k_cand_enabled() {
     static const bool v = [] {
-        const char * s = getenv("GGML_HIP_TOPK_CAND");
-        return s == nullptr || atoi(s) != 0;   // default ON (=0 disables)
+        return ggml_c27r6_default_hip_topk_cand(getenv("GGML_HIP_TOPK_CAND")); // default ON (=0 disables)
     }();
     return v;
 }

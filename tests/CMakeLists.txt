@@ -682,6 +682,9 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     # Q8-SERVED-IDLE-1-DFLASH-DEV-SELECT-AND-INJECT: DFlash2 dev_select/dev_inject env-default, multi-slot bounds & parity suite
     llama_build_and_test(test-dflash-dev-select-inject.cpp)
     target_include_directories(test-dflash-dev-select-inject PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    # C27R6-CHAMPION-DEFAULTS-ON: verify all promoted MI210/E22 default-ON knobs, =0 kill-switches & default-OFF guards
+    llama_build_and_test(test-c27r6-champion-defaults.cpp)
+    target_include_directories(test-c27r6-champion-defaults PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
 endif()
 
 llama_build(test-export-graph-ops.cpp)

@@ -101,7 +101,7 @@ static int gv_prefetch_depth() {
 // (__launch_bounds__(256, 2)); the 52-split x 4-head grid (208 WGs) then runs in one round on 104 CUs instead of two.
 // One extra barrier per chunk; arithmetic and order unchanged, so output is bitwise identical. Applies when nwaves == 4.
 static bool gv_lds_alias() {
-    static const bool v = gv_env_int("GGML_HIP_GV_LDS_ALIAS", 0) != 0;
+    static const bool v = ggml_c27r6_default_hip_gv_lds_alias(getenv("GGML_HIP_GV_LDS_ALIAS"));
     return v;
 }
 
@@ -133,12 +133,16 @@ static int gv_group_rows(const int n_q, const int gqa, const int n_su) {
     return g >= 1 ? g : 0;
 }
 
-// GGML_HIP_VATTN_RF=7 (C22 VATTN-ROOFLINE-5, default OFF): wave-independent split-K streaming kernel (gv7_kernel below).
+// GGML_HIP_VATTN_RF=7 (C22 VATTN-ROOFLINE-5, default 7 on HIP; =0 disables): wave-independent split-K streaming kernel (gv7_kernel below).
 // Selected only for the single-sequence q8_0 shapes (n_vseq 1, no row list, R = gqa*n_q <= 64, aligned views); every
 // other call keeps the C21 path. RF=7 does not enable RF1.
 static bool gv_vattn_rf7() {
-    static const bool v = gv_env_int("GGML_HIP_VATTN_RF", 0) == 7;
+#if defined(GGML_USE_HIP)
+    static const bool v = ggml_c27r6_default_hip_vattn_rf(getenv("GGML_HIP_VATTN_RF"), true) == 7;
     return v;
+#else
+    return false;
+#endif
 }
 
 static bool gv_vattn_rf7_mt() {

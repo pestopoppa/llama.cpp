@@ -18,6 +18,7 @@
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml-c27r6-defaults.h"
 #include "ggml-cpu.h"
 #include "ggml-cpp.h"
 
@@ -4507,8 +4508,7 @@ struct test_ak_cpy_batch : public test_case {
         if (n_calls == nullptr) {
             return;
         }
-        const char * e = getenv("GGML_CUDA_AK_CPY_BATCH");
-        expect = e != nullptr && atoi(e) == 1 && n_slots >= 2;
+        expect = ggml_c27r6_default_cuda_ak_cpy_batch(getenv("GGML_CUDA_AK_CPY_BATCH")) && n_slots >= 2;
         before = n_calls();
         armed  = true;
     }
@@ -4585,8 +4585,7 @@ struct test_ak_concat_flat : public test_case {
         if (n_calls == nullptr) {
             return;
         }
-        const char * e = getenv("GGML_CUDA_AK_CONCAT_FLAT");
-        expect = e != nullptr && atoi(e) == 1 && dst_ne0 < 128;
+        expect = ggml_c27r6_default_cuda_ak_concat_flat(getenv("GGML_CUDA_AK_CONCAT_FLAT")) && dst_ne0 < 128;
         before = n_calls();
         armed  = true;
     }
@@ -4745,8 +4744,7 @@ struct test_ak_add_rms_norm : public test_case {
         if (n_calls == nullptr) {
             return;
         }
-        const char * e = getenv("GGML_CUDA_AK_ADD_RMS_NORM");
-        const bool on = e != nullptr && atoi(e) == 1;
+        const bool on = ggml_c27r6_default_cuda_ak_add_rms_norm(getenv("GGML_CUDA_AK_ADD_RMS_NORM"));
         expect = on && ncols != 1536 && w_rows == 1;
         before = n_calls();
         armed  = true;
@@ -4779,6 +4777,7 @@ struct test_ak_tf2_base : public test_case {
     n_calls_t   n_calls = nullptr;
     bool        armed   = false;
     bool        expect  = false;
+    bool        is_hip  = false;
     uint64_t    before  = 0;
 
     virtual int  tf2_group() const = 0;
@@ -4795,10 +4794,11 @@ struct test_ak_tf2_base : public test_case {
         if (n_calls == nullptr) {
             return;
         }
+        const char * rname = ggml_backend_reg_name(reg);
+        is_hip = rname != nullptr && strcmp(rname, "ROCm") == 0;
         char name[32];
         snprintf(name, sizeof(name), "GGML_CUDA_AK_TF2_G%d", tf2_group());
-        const char * e = getenv(name);
-        expect = e != nullptr && atoi(e) == 1 && tf2_eligible();
+        expect = ggml_c27r6_default_cuda_ak_tf2_group(tf2_group(), getenv(name)) && tf2_eligible();
         before = n_calls(tf2_group());
         armed  = true;
     }
@@ -4905,8 +4905,9 @@ struct test_ak_tf2_g2 : public test_ak_tf2_base {
     double max_nmse_err() override { return 5e-4; }
     int  tf2_group() const override { return 2; }
     bool tf2_eligible() const override {
-        auto env_is = [](const char * name, int v) { const char * e = getenv(name); return e != nullptr && atoi(e) == v; };
-        return env_is("GGML_HIP_Q8_MF", 6) && env_is("GGML_HIP_Q8_MF_INPLACE", 2) && k % 256 == 0 && m % 64 == 0 &&
+        const int mf = ggml_c27r6_default_hip_q8_mf(getenv("GGML_HIP_Q8_MF"), is_hip);
+        const int ip = ggml_c27r6_default_hip_q8_mf_inplace(getenv("GGML_HIP_Q8_MF_INPLACE"), mf, is_hip);
+        return mf == 6 && ip == 2 && k % 256 == 0 && m % 64 == 0 &&
                n >= 1 && n <= 16;
     }
 

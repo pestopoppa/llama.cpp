@@ -55,7 +55,7 @@ static const q8sk_cfg & q8sk_get_cfg() {
     static const q8sk_cfg cfg = [] {
         q8sk_cfg c;
         c.enabled = q8sk_env_int("GGML_HIP_Q8_SKINNY", 1) != 0;
-        c.det     = q8sk_env_int("GGML_HIP_Q8_SKINNY_DET", 1) != 0;
+        c.det     = ggml_c27r6_default_hip_q8_skinny_det(getenv("GGML_HIP_Q8_SKINNY_DET"));
         c.poison  = q8sk_env_int("GGML_HIP_Q8_SKINNY_POISON", 0) != 0;
         c.tamper  = q8sk_env_int("GGML_HIP_Q8_SKINNY_TAMPER", 0) != 0;
         c.mmin    = std::max(2, q8sk_env_int("GGML_HIP_Q8_SKINNY_MIN", 5));

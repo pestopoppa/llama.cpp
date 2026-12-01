@@ -3,6 +3,7 @@
 #include "ggml.h"
 #include "ggml-impl.h"
 #include "ggml-cuda.h"
+#include "ggml-c27r6-defaults.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -1291,8 +1292,11 @@ struct ggml_cuda_graph {
     }
 
     bool is_enabled() const {
-        static const bool disable_cuda_graphs_due_to_env = (getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr);
-        return !(disable_due_to_gpu_arch || disable_cuda_graphs_due_to_env);
+        static const bool graphs_enabled_by_env = ggml_c27r6_default_hip_graphs_enabled(
+            getenv("GGML_CUDA_DISABLE_GRAPHS"),
+            getenv("GGML_HIP_GRAPHS"),
+            getenv("GGML_CUDA_GRAPHS"));
+        return !disable_due_to_gpu_arch && graphs_enabled_by_env;
     }
 #endif
 };

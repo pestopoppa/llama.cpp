@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-ext.h"
 #include "llama-dflash-select.h"
+#include "ggml-c27r6-defaults.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
 
@@ -836,14 +837,13 @@ static ggml_tensor * build_dflash2_conv(
     const int64_t block_size = n_tokens / n_blocks;
     ggml_context * ctx0 = g.ctx0;
 
-    // AK-C22-SMALLOP-FUSE-2 C2B (LLAMA_AK_DF2_CONV=1, default off): the same arithmetic in ~2K + 3 launches instead of
+    // AK-C22-SMALLOP-FUSE-2 C2B (LLAMA_AK_DF2_CONV=1, default ON; =0 disables): the same arithmetic in ~2K + 3 launches instead of
     // ~8K - 1. All K tap weights in one cont + repeat + add ([hidden, K, n_tokens]), the causal shift as views of ONE
     // front-padded copy of the blocks (no per-tap fill + concat), no cont of an already-contiguous input, and no
     // repeat of the base row (broadcast add). Per tap the order of operations is unchanged -- weight = coeff + base,
     // term = weight * values, result = result + term -- so the output is bit-identical to the path below.
     static const bool ak_fast = [] {
-        const char * e = getenv("LLAMA_AK_DF2_CONV");
-        return e != nullptr && atoi(e) == 1;
+        return ggml_c27r6_default_llama_ak_df2_conv(getenv("LLAMA_AK_DF2_CONV"));
     }();
     if (ak_fast) {
         static std::atomic<int> n_built{0};

@@ -3791,10 +3791,12 @@ static bool ggml_cuda_match_moe_weighted_reduction(
     return true;
 }
 
+static const char k_c27r6_wave8_hip_defaults_marker[] __attribute__((used)) =
+    GGML_C27R6_WAVE8_CHAMPION_DEFAULTS_MARKER;
+
 static bool ggml_cuda_topk_moe_stage_enabled() {
     static const bool enabled = [] {
-        const char * e = getenv("GGML_HIP_TOPK_MOE_STAGE");
-        return e != nullptr && atoi(e) != 0;
+        return ggml_c27r6_default_hip_topk_moe_stage(getenv("GGML_HIP_TOPK_MOE_STAGE"));
     }();
     return enabled;
 }
@@ -6899,7 +6901,7 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
         features.push_back({ "NO_PEER_COPY", "1" });
     #endif
 
-    #ifdef GGML_CUDA_USE_GRAPHS
+    #if defined(GGML_CUDA_USE_GRAPHS) || defined(GGML_HIP_GRAPHS)
         features.push_back({ "USE_GRAPHS", "1" });
     #endif
 

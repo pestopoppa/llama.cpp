@@ -6,6 +6,7 @@
 
 #include "ggml-impl.h"
 #include "ggml-cpu.h"
+#include "ggml-c27r6-defaults.h"
 #include "ggml-cpu-impl.h"
 #include "simd-mappings.h"
 #include "traits.h"
@@ -4894,8 +4895,7 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
 static std::atomic<int> g_iq4nl_zmm_mode{-1};
 
 static int ggml_cpu_iq4nl_zmm_read_env(void) {
-    const char * e = std::getenv("GGML_CPU_IQ4NL_ZMM");
-    return (e == nullptr || std::atoi(e) != 0) ? 1 : 0;
+    return ggml_c27r6_default_cpu_iq4nl_zmm(std::getenv("GGML_CPU_IQ4NL_ZMM"));
 }
 
 void ggml_cpu_set_iq4nl_zmm(int mode) {
