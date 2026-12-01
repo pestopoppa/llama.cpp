@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <unordered_map>
 #include <unordered_set>
@@ -312,6 +313,65 @@ inline void add_unique_keep_live(std::vector<ggml_tensor *> & kl, const ggml_ten
     }
 }
 
+inline bool ns_slice_c7r_enabled() {
+    const char * e = std::getenv("GGML_CUDA_INK2_FUSE_NS_SLICE");
+    return e == nullptr || std::atoi(e) != 0; // INK2-V3: default ON (=0 reverts to bounding-box C7R)
+}
+
+inline const ggml_tensor * view_root_tensor(const ggml_tensor * t) {
+    if (!t) {
+        return nullptr;
+    }
+    while (t->view_src && t->view_src != t) {
+        t = t->view_src;
+    }
+    return t;
+}
+
+// True when `a` and `b` are 3D strided F32 conv-state slices [3, C, ns] into the SAME
+// recurrent state tensor (`row_size = nb[2]`) covering strictly disjoint channel ranges
+// within every row (e.g. k_conv at [0, kv) vs v_conv at [kv, 2*kv) at ns >= 2).
+// Without this check, contiguous ggml_nbytes() bounding boxes span (ns-1)*row_size + 3*C*4
+// and falsely overlap at ns >= 2, causing C7R to unfuse all 96 k/v convs on np >= 2!
+inline bool conv_cells_disjoint_slices(const ggml_tensor * a, const ggml_tensor * b) {
+    if (!a || !b || a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!a->view_src || !b->view_src) {
+        return false;
+    }
+    const ggml_tensor * ra = view_root_tensor(a);
+    const ggml_tensor * rb = view_root_tensor(b);
+    if (!ra || ra != rb || !a->data || !b->data || !ra->data) {
+        return false;
+    }
+    if (a->ne[0] != 3 || b->ne[0] != 3 || a->ne[3] != 1 || b->ne[3] != 1) {
+        return false;
+    }
+    if (a->nb[0] != sizeof(float) || b->nb[0] != sizeof(float) ||
+        a->nb[1] != 3 * sizeof(float) || b->nb[1] != 3 * sizeof(float)) {
+        return false;
+    }
+    const size_t row_size = a->nb[2];
+    if (row_size == 0 || b->nb[2] != row_size) {
+        return false;
+    }
+    const uintptr_t base = (uintptr_t) ra->data;
+    const uintptr_t pa   = (uintptr_t) a->data;
+    const uintptr_t pb   = (uintptr_t) b->data;
+    if (pa < base || pb < base) {
+        return false;
+    }
+    const size_t a_span = (size_t) a->ne[1] * a->nb[1];
+    const size_t b_span = (size_t) b->ne[1] * b->nb[1];
+    const size_t a_off  = (size_t) (pa - base) % row_size;
+    const size_t b_off  = (size_t) (pb - base) % row_size;
+    if (a_span == 0 || b_span == 0 || a_off + a_span > row_size || b_off + b_span > row_size) {
+        return false;
+    }
+    return (a_off + a_span <= b_off) || (b_off + b_span <= a_off);
+}
+
 inline bool ranges_overlap(const ggml_tensor * a, const ggml_tensor * b) {
     if (!a || !b || !a->data || !b->data) {
         return false;
@@ -323,6 +383,16 @@ inline bool ranges_overlap(const ggml_tensor * a, const ggml_tensor * b) {
     const uintptr_t a1 = a0 + sa;
     const uintptr_t b1 = b0 + sb;
     return (b0 <= a0 && a0 < b1) || (a0 <= b0 && b0 < a1);
+}
+
+inline bool ranges_overlap_conv_aware(const ggml_tensor * a, const ggml_tensor * b, bool allow_ns_slice) {
+    if (!ranges_overlap(a, b)) {
+        return false;
+    }
+    if (allow_ns_slice && conv_cells_disjoint_slices(a, b)) {
+        return false;
+    }
+    return true;
 }
 
 inline bool is_noop_node(const ggml_tensor * n) {
@@ -1688,6 +1758,8 @@ inline bool anchor_is_address_safe(
         }
     }
 
+    const bool allow_ns_slice = ns_slice_c7r_enabled();
+
     // Rule A: No computed node strictly between [min_pos, anchor_pos) may overwrite an already-produced input
     // (i.e. at p > inp.prod_pos) or collide with an already-live extra_write output buffer (at p > ew.alloc_pos).
     for (int p = std::max(0, an.min_pos); p < an.anchor_pos; ++p) {
@@ -1701,7 +1773,7 @@ inline bool anchor_is_address_safe(
                 if (p <= inp.prod_pos) {
                     continue; // at or before inp's own producer -> overwritten when inp is produced
                 }
-                if (ranges_overlap(w, inp.t)) {
+                if (ranges_overlap_conv_aware(w, inp.t, allow_ns_slice)) {
                     // Exception: for CONVOLVE direct-state read (ns==1), another CONVOLVE in the same layer
                     // writes a disjoint channel slice of `state_buf`.
                     if (is_disjoint_conv_cell && an.kind == INK2_FUSE_CONVOLVE && inp.t == an.conv_state_buf) {
@@ -1714,7 +1786,7 @@ inline bool anchor_is_address_safe(
                 if (p <= ew.alloc_pos) {
                     continue; // ew was not allocated yet at p; any prior buffer at this address was freed <= ew.alloc_pos < anchor_pos
                 }
-                if (ranges_overlap(w, ew.t)) {
+                if (ranges_overlap_conv_aware(w, ew.t, allow_ns_slice)) {
                     return false;
                 }
             }
@@ -1742,7 +1814,7 @@ inline bool anchor_is_address_safe(
                     if (p <= ew.alloc_pos) {
                         continue;
                     }
-                    if (ranges_overlap(ms, ew.t)) return false;
+                    if (ranges_overlap_conv_aware(ms, ew.t, allow_ns_slice)) return false;
                 }
                 return true;
             };
@@ -1761,7 +1833,7 @@ inline bool anchor_is_address_safe(
     // Rule B: Anchor's outputs must not overlap its inputs (except safe same-index / register-loaded cases)
     for (const ggml_tensor * outp : outputs) {
         for (const in_rec & inp : inputs) {
-            if (!ranges_overlap(outp, inp.t)) {
+            if (!ranges_overlap_conv_aware(outp, inp.t, allow_ns_slice)) {
                 continue;
             }
             // Safe exceptions:
