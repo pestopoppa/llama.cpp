@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "ggml.h"
+#include "shortrow-plan.h"
 #include "softmax.cuh"
 
 #ifdef GGML_USE_HIP
@@ -9,6 +10,7 @@
 #include <cooperative_groups/reduce.h>
 #endif // GGML_USE_HIP
 
+#include <atomic>
 #include <cstdint>
 #include <utility>
 
@@ -316,6 +318,174 @@ __launch_bounds__(8*WARP_SIZE, 1) static __global__ void soft_max_f32_paralleliz
     }
 }
 
+static const char ggml_hip_shortrow_softmax_marker[] __attribute__((used)) =
+    "GGML_HIP_SHORTROW_OPT_SOFTMAX_WAVE64_V1";
+
+static bool ggml_hip_shortrow_softmax_enabled() {
+    static const bool enabled = ggml_hip_shortrow_env_enabled();
+    return enabled;
+}
+
+static int ggml_hip_shortrow_softmax_max_cols() {
+    static const int max_cols = ggml_hip_shortrow_env_max_cols();
+    return max_cols;
+}
+
+// One-thread-per-row short-row softmax (PR #33187 / SHORTROW-HIP-WAVE64-1):
+// Zero LDS, zero scratch (compile-time constant vals[c] indexing), 64-bit row offsets.
+__launch_bounds__(256, 4)
+static __global__ void soft_max_f32_short_nomask_c4(
+        const float * __restrict__ x,
+        float       * __restrict__ dst,
+        const int64_t              nrows,
+        const float                scale) {
+    const int64_t row = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (row >= nrows) {
+        return;
+    }
+
+    ggml_cuda_pdl_sync();
+
+    const float * __restrict__ xr = x   + row * int64_t(4);
+    float       * __restrict__ dr = dst + row * int64_t(4);
+
+    const float v0 = xr[0] * scale;
+    const float v1 = xr[1] * scale;
+    const float v2 = xr[2] * scale;
+    const float v3 = xr[3] * scale;
+
+    const float max_val = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
+
+    const float e0 = expf(v0 - max_val);
+    const float e1 = expf(v1 - max_val);
+    const float e2 = expf(v2 - max_val);
+    const float e3 = expf(v3 - max_val);
+
+    const float inv_sum = 1.0f / ((e0 + e1) + (e2 + e3));
+
+    dr[0] = e0 * inv_sum;
+    dr[1] = e1 * inv_sum;
+    dr[2] = e2 * inv_sum;
+    dr[3] = e3 * inv_sum;
+}
+
+template <int MAX_COLS>
+__launch_bounds__(256, 4)
+static __global__ void soft_max_f32_short_nomask(
+        const float * __restrict__ x,
+        float       * __restrict__ dst,
+        const int                  ncols,
+        const int64_t              nrows,
+        const float                scale) {
+    const int64_t row = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (row >= nrows) {
+        return;
+    }
+
+    ggml_cuda_pdl_sync();
+
+    const float * __restrict__ xr = x   + row * int64_t(ncols);
+    float       * __restrict__ dr = dst + row * int64_t(ncols);
+
+    float vals[MAX_COLS];
+    float max_val = -INFINITY;
+
+#pragma unroll
+    for (int c = 0; c < MAX_COLS; ++c) {
+        if (c < ncols) {
+            const float v = xr[c] * scale;
+            vals[c] = v;
+            max_val = fmaxf(max_val, v);
+        }
+    }
+
+    float sum = 0.0f;
+#pragma unroll
+    for (int c = 0; c < MAX_COLS; ++c) {
+        if (c < ncols) {
+            const float e = expf(vals[c] - max_val);
+            vals[c] = e;
+            sum += e;
+        }
+    }
+
+    const float inv_sum = 1.0f / sum;
+#pragma unroll
+    for (int c = 0; c < MAX_COLS; ++c) {
+        if (c < ncols) {
+            dr[c] = vals[c] * inv_sum;
+        }
+    }
+}
+
+template <int MAX_COLS, typename T>
+__launch_bounds__(256, 4)
+static __global__ void soft_max_f32_short_masked(
+        const float * __restrict__ x,
+        const T     * __restrict__ mask,
+        float       * __restrict__ dst,
+        const int                  ncols,
+        const uint32_t             nrows,
+        const float                scale,
+        const uint3                fd_ne01,
+        const uint3                fd_ne02,
+        const uint3                fd_ne12,
+        const uint3                fd_ne13,
+        const int64_t              nb11,
+        const int64_t              nb12,
+        const int64_t              nb13) {
+    const int64_t row64 = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (row64 >= int64_t(nrows)) {
+        return;
+    }
+    const uint32_t row = (uint32_t) row64;
+
+    ggml_cuda_pdl_sync();
+
+    const uint2    dm0 = fast_div_modulo(row,   fd_ne01);
+    const uint32_t i01 = dm0.y;
+    const uint2    dm1 = fast_div_modulo(dm0.x, fd_ne02);
+    const uint32_t i02 = dm1.y;
+    const uint32_t i03 = dm1.x;
+    const uint32_t i12 = fastmodulo(i02, fd_ne12);
+    const uint32_t i13 = fastmodulo(i03, fd_ne13);
+
+    const float * __restrict__ xr = x   + row64 * int64_t(ncols);
+    float       * __restrict__ dr = dst + row64 * int64_t(ncols);
+    const T     * __restrict__ mr = (const T *) (
+        (const char *) mask + int64_t(i01) * nb11 + int64_t(i12) * nb12 + int64_t(i13) * nb13);
+
+    float vals[MAX_COLS];
+    float max_val = -INFINITY;
+
+#pragma unroll
+    for (int c = 0; c < MAX_COLS; ++c) {
+        if (c < ncols) {
+            const float v = xr[c] * scale + t2f32(mr[c]);
+            vals[c] = v;
+            max_val = fmaxf(max_val, v);
+        }
+    }
+
+    float sum = 0.0f;
+#pragma unroll
+    for (int c = 0; c < MAX_COLS; ++c) {
+        if (c < ncols) {
+            const float e = expf(vals[c] - max_val);
+            vals[c] = e;
+            sum += e;
+        }
+    }
+
+    const float inv_sum = 1.0f / sum;
+#pragma unroll
+    for (int c = 0; c < MAX_COLS; ++c) {
+        if (c < ncols) {
+            dr[c] = vals[c] * inv_sum;
+        }
+    }
+}
+
 template <typename T>
 static void soft_max_f32_cuda(const float *                                x,
                               const T *                                    mask,
@@ -323,7 +493,65 @@ static void soft_max_f32_cuda(const float *                                x,
                               float *                                      dst,
                               const soft_max_params &                      params,
                               cudaStream_t                                 stream,
-                              [[maybe_unused]] ggml_backend_cuda_context & ctx) {
+                              [[maybe_unused]] ggml_backend_cuda_context & ctx,
+                              const size_t                                 mask_nb0 = sizeof(T)) {
+    // SHORTROW-HIP-WAVE64-1: one-thread-per-row fast path for short rows (default ncols <= 8).
+    {
+        ggml_hip_shortrow_softmax_plan_input pin;
+        pin.enabled       = ggml_hip_shortrow_softmax_enabled();
+        pin.max_cols      = ggml_hip_shortrow_softmax_max_cols();
+        pin.ncols         = params.ncols;
+        pin.ne01          = params.ne01;
+        pin.ne02          = params.ne02;
+        pin.ne03          = params.ne03;
+        pin.has_mask      = (mask != nullptr);
+        pin.mask_type     = std::is_same_v<T, half> ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        pin.mask_nb0      = mask_nb0;
+        pin.ne12          = params.ne12;
+        pin.ne13          = params.ne13;
+        pin.max_bias      = params.max_bias;
+        pin.logit_softcap = 0.0f;
+        pin.has_sinks     = (sinks != nullptr);
+
+        const ggml_hip_shortrow_softmax_plan_result plan = ggml_hip_shortrow_softmax_plan(pin);
+        if (plan.route != GGML_HIP_SHORTROW_SOFTMAX_FALLBACK_WAVE) {
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true)) {
+                GGML_LOG_DEBUG("soft_max_f32_cuda: %s engaged (route=%d ncols=%lld nrows=%lld max_cols=%d)\n",
+                    ggml_hip_shortrow_softmax_marker, (int) plan.route,
+                    (long long) params.ncols, (long long) plan.nrows, pin.max_cols);
+            }
+            const dim3 s_blocks((unsigned int) plan.nblocks, 1, 1);
+            const dim3 s_threads((unsigned int) plan.block_dim, 1, 1);
+            const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(s_blocks, s_threads, 0, stream);
+
+            if (plan.route == GGML_HIP_SHORTROW_SOFTMAX_NOMASK) {
+                if (params.ncols == 4) {
+                    ggml_cuda_kernel_launch(soft_max_f32_short_nomask_c4, lp, x, dst, plan.nrows, params.scale);
+                } else if (params.ncols <= 8) {
+                    ggml_cuda_kernel_launch(soft_max_f32_short_nomask<8>, lp, x, dst, (int) params.ncols, plan.nrows, params.scale);
+                } else {
+                    ggml_cuda_kernel_launch(soft_max_f32_short_nomask<16>, lp, x, dst, (int) params.ncols, plan.nrows, params.scale);
+                }
+            } else {
+                const uint3 fd_ne01 = init_fastdiv_values((uint64_t) params.ne01);
+                const uint3 fd_ne02 = init_fastdiv_values((uint64_t) params.ne02);
+                const uint3 fd_ne12 = init_fastdiv_values((uint64_t) params.ne12);
+                const uint3 fd_ne13 = init_fastdiv_values((uint64_t) params.ne13);
+                if (params.ncols <= 8) {
+                    ggml_cuda_kernel_launch(soft_max_f32_short_masked<8, T>, lp,
+                        x, mask, dst, (int) params.ncols, (uint32_t) plan.nrows, params.scale,
+                        fd_ne01, fd_ne02, fd_ne12, fd_ne13, params.nb11, params.nb12, params.nb13);
+                } else {
+                    ggml_cuda_kernel_launch(soft_max_f32_short_masked<16, T>, lp,
+                        x, mask, dst, (int) params.ncols, (uint32_t) plan.nrows, params.scale,
+                        fd_ne01, fd_ne02, fd_ne12, fd_ne13, params.nb11, params.nb12, params.nb13);
+                }
+            }
+            return;
+        }
+    }
+
     int nth = WARP_SIZE;
     const int64_t ncols_x = params.ncols;
 
@@ -436,10 +664,11 @@ void ggml_cuda_op_soft_max(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     params.m0 = m0;
     params.m1 = m1;
 
+    const size_t mask_nb0 = src1 ? src1->nb[0] : 0;
     if (use_f16) {
-        soft_max_f32_cuda(src0_d, (const half *) src1_d, (const float *) src2_d, dst_d, params, stream, ctx);
+        soft_max_f32_cuda(src0_d, (const half *) src1_d, (const float *) src2_d, dst_d, params, stream, ctx, mask_nb0);
     } else {
-        soft_max_f32_cuda(src0_d, (const float *) src1_d, (const float *) src2_d, dst_d, params, stream, ctx);
+        soft_max_f32_cuda(src0_d, (const float *) src1_d, (const float *) src2_d, dst_d, params, stream, ctx, mask_nb0);
     }
 }
 

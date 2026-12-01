@@ -5,8 +5,9 @@ template <bool norm>
 static __global__ void reduce_rows_f32(const float * x_ptr, float * dst_ptr, const int ncols) {
     const float * GGML_CUDA_RESTRICT x   = x_ptr;
     float       * GGML_CUDA_RESTRICT dst = dst_ptr;
-    const int row = blockIdx.x;
+    const int64_t row = blockIdx.x;
     const int col = threadIdx.x;
+    const float * GGML_CUDA_RESTRICT x_row = x + row * int64_t(ncols);
 
     float     sum        = 0.0f;
     const int num_unroll = 8;
@@ -17,7 +18,7 @@ static __global__ void reduce_rows_f32(const float * x_ptr, float * dst_ptr, con
     for (int i = col; i < ncols;) {
         for (int j = 0; j < num_unroll; ++j) {
             if (i < ncols) {
-                temp[j] = x[row * ncols + i];
+                temp[j] = x_row[i];
             } else {
                 temp[j] = 0;
             }
