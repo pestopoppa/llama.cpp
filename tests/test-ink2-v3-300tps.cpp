@@ -761,8 +761,11 @@ static llama_model_ptr load_cpu_model_ptr(FILE * f) {
 }
 
 struct dspark_cb_stats {
-    int n_f_rnn_evals = 0;
-    int n_draft_evals = 0;
+    int     n_f_rnn_evals   = 0;
+    int     n_result_output = 0;
+    int     n_result_argmax = 0;
+    int64_t lm_head_rows    = -1;
+    int64_t argmax_len      = -1;
 };
 
 static bool dspark_cb_eval(ggml_tensor * t, bool ask, void * ud) {
@@ -773,7 +776,12 @@ static bool dspark_cb_eval(ggml_tensor * t, bool ask, void * ud) {
             if (std::strcmp(name, "dspark_f_rnn") == 0) {
                 st->n_f_rnn_evals++;
             } else if (std::strcmp(name, "result_output") == 0) {
-                st->n_draft_evals++;
+                st->n_result_output++;
+            } else if (std::strcmp(name, "result_argmax") == 0) {
+                st->n_result_argmax++;
+                st->argmax_len = t->ne[0];
+            } else if (std::strcmp(name, "dspark_lm_head_inp") == 0) {
+                st->lm_head_rows = t->ne[1];
             }
         }
     }
@@ -991,6 +999,165 @@ static void test_dspark_batched_multislot_parity(llama_model * m_tgt, llama_mode
     }
 }
 
+static void test_dspark_targeted_lm_head_and_dev_argmax(llama_model * m_tgt, llama_model * m_dft) {
+    printf("[test_dspark_targeted_lm_head_and_dev_argmax]\n");
+
+    struct draft_probe {
+        std::vector<llama_tokens> drafts;
+        int     n_result_output = 0;
+        int     n_result_argmax = 0;
+        int64_t lm_head_rows    = -1;
+        int64_t argmax_len      = -1;
+    };
+
+    auto run_case = [&](uint32_t np, const std::vector<int32_t> & per_slot_nmax, int dev_argmax_flag) -> draft_probe {
+        draft_probe out;
+        out.drafts.resize(np);
+
+        setenv("LLAMA_DSPARK_DEV_ARGMAX", dev_argmax_flag ? "1" : "0", 1);
+        setenv("LLAMA_DSPARK_BATCH_SLOTS", "1", 1);
+
+        dspark_cb_stats cb_st;
+
+        llama_context_params cp_tgt = llama_context_default_params();
+        cp_tgt.n_ctx           = 512;
+        cp_tgt.n_batch         = 256;
+        cp_tgt.n_ubatch        = 256;
+        cp_tgt.n_seq_max       = np;
+        cp_tgt.n_outputs_max   = 256;
+        cp_tgt.n_rs_seq        = 7;
+        cp_tgt.n_threads       = 2;
+        cp_tgt.n_threads_batch = 2;
+        cp_tgt.kv_unified      = true;
+        llama_context_ptr ctx_tgt(llama_init_from_model(m_tgt, cp_tgt));
+        if (!ctx_tgt) {
+            CHECK(false && "ctx_tgt init failed");
+            return out;
+        }
+
+        llama_context_params cp_dft = llama_context_default_params();
+        cp_dft.n_ctx             = 512;
+        cp_dft.n_batch           = 256;
+        cp_dft.n_ubatch          = 256;
+        cp_dft.n_seq_max         = np;
+        cp_dft.n_outputs_max     = 256;
+        cp_dft.n_rs_seq          = 0;
+        cp_dft.n_threads         = 2;
+        cp_dft.n_threads_batch   = 2;
+        cp_dft.kv_unified        = true;
+        cp_dft.ctx_other         = ctx_tgt.get();
+        cp_dft.cb_eval           = dspark_cb_eval;
+        cp_dft.cb_eval_user_data = &cb_st;
+        llama_context_ptr ctx_dft(llama_init_from_model(m_dft, cp_dft));
+        if (!ctx_dft) {
+            CHECK(false && "ctx_dft init failed");
+            return out;
+        }
+
+        common_params_speculative sparams;
+        sparams.types         = { COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK };
+        sparams.draft.ctx_tgt = ctx_tgt.get();
+        sparams.draft.ctx_dft = ctx_dft.get();
+        sparams.draft.n_max   = 7;
+        sparams.draft.n_min   = 1;
+        sparams.draft.p_min   = 0.0f;
+
+        common_speculative * spec = common_speculative_init(sparams, np);
+        if (!spec) {
+            CHECK(false && "common_speculative_init failed");
+            return out;
+        }
+
+        const std::vector<llama_tokens> prompts = {
+            { 4, 15, 29, 44, 11 },
+            { 6, 21, 37, 9 },
+            { 12, 33, 51, 18, 2, 40 },
+            { 7, 19, 25, 58, 31 },
+        };
+        std::vector<llama_pos>   n_past(np, 0);
+        std::vector<llama_token> last_tok(np, 1);
+
+        {
+            llama_batch b = llama_batch_init(64, 0, 1);
+            for (uint32_t s = 0; s < np; ++s) {
+                for (size_t i = 0; i < prompts[s].size(); ++i) {
+                    common_batch_add(b, prompts[s][i], (llama_pos) i, { (llama_seq_id) s }, i + 1 == prompts[s].size());
+                }
+                n_past[s]   = (llama_pos) prompts[s].size();
+                last_tok[s] = prompts[s].back();
+            }
+            CHECK(llama_decode(ctx_tgt.get(), b) == 0);
+            CHECK(common_speculative_process(spec, b));
+            llama_batch_free(b);
+        }
+
+        // Reset probe right before draft_inkling2_dspark()
+        cb_st = dspark_cb_stats{};
+        for (uint32_t s = 0; s < np; ++s) {
+            auto & dp   = common_speculative_get_draft_params(spec, (llama_seq_id) s);
+            dp.drafting = true;
+            dp.id_last  = last_tok[s];
+            dp.n_past   = n_past[s];
+            dp.n_max    = per_slot_nmax[s];
+            dp.result   = &out.drafts[s];
+        }
+        common_speculative_draft(spec);
+
+        out.n_result_output = cb_st.n_result_output;
+        out.n_result_argmax = cb_st.n_result_argmax;
+        out.lm_head_rows    = cb_st.lm_head_rows;
+        out.argmax_len      = cb_st.argmax_len;
+
+        common_speculative_free(spec);
+        unsetenv("LLAMA_DSPARK_DEV_ARGMAX");
+        unsetenv("LLAMA_DSPARK_BATCH_SLOTS");
+        return out;
+    };
+
+    // A) np=1 sweep over nmax = 1, 2, 3, 5, 7
+    const int32_t np1_cases[] = { 1, 2, 3, 5, 7 };
+    for (int32_t k : np1_cases) {
+        const draft_probe p0 = run_case(1, { k }, 0);
+        const draft_probe p1 = run_case(1, { k }, 1);
+        printf("  np=1 nmax=%d: V2 lm_rows=%lld out=%d | V3 lm_rows=%lld out=%d am=%d(len=%lld)\n",
+               k, (long long) p0.lm_head_rows, p0.n_result_output,
+               (long long) p1.lm_head_rows, p1.n_result_output, p1.n_result_argmax, (long long) p1.argmax_len);
+        CHECK(p0.lm_head_rows == 8);
+        CHECK(p0.n_result_output == 1);
+        CHECK(p1.lm_head_rows == k);
+        CHECK(p1.n_result_output == 0);
+        CHECK(p1.n_result_argmax == 1);
+        CHECK(p1.argmax_len == k);
+        CHECK(p1.drafts[0] == p0.drafts[0]);
+        CHECK((int32_t) p1.drafts[0].size() == k);
+    }
+
+    // B) np=4 uniform (nmax=3, nmax=5) and mixed ({2, 5, 1, 3} -> max_draft=5)
+    const std::vector<std::vector<int32_t>> np4_cases = {
+        { 3, 3, 3, 3 },
+        { 5, 5, 5, 5 },
+        { 2, 5, 1, 3 },
+    };
+    for (const auto & nm : np4_cases) {
+        const int32_t max_k = *std::max_element(nm.begin(), nm.end());
+        const draft_probe p0 = run_case(4, nm, 0);
+        const draft_probe p1 = run_case(4, nm, 1);
+        printf("  np=4 max_k=%d: V2 lm_rows=%lld out=%d | V3 lm_rows=%lld out=%d am=%d(len=%lld)\n",
+               max_k, (long long) p0.lm_head_rows, p0.n_result_output,
+               (long long) p1.lm_head_rows, p1.n_result_output, p1.n_result_argmax, (long long) p1.argmax_len);
+        CHECK(p0.lm_head_rows == 32);
+        CHECK(p0.n_result_output == 1);
+        CHECK(p1.lm_head_rows == (int64_t) max_k * 4);
+        CHECK(p1.n_result_output == 0);
+        CHECK(p1.n_result_argmax == 1);
+        CHECK(p1.argmax_len == (int64_t) max_k * 4);
+        for (uint32_t s = 0; s < 4; ++s) {
+            CHECK(p1.drafts[s] == p0.drafts[s]);
+            CHECK((int32_t) p1.drafts[s].size() == nm[s]);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1018,6 +1185,7 @@ int main() {
     }
 
     test_dspark_batched_multislot_parity(m_tgt.get(), m_dft.get());
+    test_dspark_targeted_lm_head_and_dev_argmax(m_tgt.get(), m_dft.get());
 
     llama_backend_free();
 

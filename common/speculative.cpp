@@ -1317,8 +1317,13 @@ static int ink2_dspark_batch_slots_mode() {
     return v <= 0 ? 0 : (v == 2 ? 2 : 1);
 }
 
+static bool ink2_dspark_dev_argmax_enabled() {
+    const char * e = getenv("LLAMA_DSPARK_DEV_ARGMAX");
+    return e == nullptr || e[0] == '\0' || std::atoi(e) != 0;
+}
+
 static const char * k_ink2_dspark_v3_batch_marker =
-    "common-speculative: INK2-DSPARK-V3 batched multi-slot process (LLAMA_DSPARK_BATCH_SLOTS)";
+    "common-speculative: INK2-DSPARK-V3 batched multi-slot process + dev-argmax draft (LLAMA_DSPARK_BATCH_SLOTS, LLAMA_DSPARK_DEV_ARGMAX)";
 
 // DFlash: block-diffusion drafting with a draft-side KV cache injection
 struct common_speculative_impl_draft_dflash : public common_speculative_impl {
@@ -2515,6 +2520,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         std::vector<int32_t> n_draft_seq(n_seq,  0);
         const uint64_t n_ctx_seq = llama_n_ctx_seq(ctx_dft);
 
+        const bool use_dev_argmax = ink2_dspark_dev_argmax_enabled();
+        int32_t max_draft = 0;
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
@@ -2544,9 +2552,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
             i_block_beg[seq_id] = batch_ink.n_tokens;
             n_draft_seq[seq_id] = n_draft;
+            max_draft = std::max(max_draft, n_draft);
 
-            // All block_size (8) positions participate in non-causal attention; for single-sequence
-            // requests only rows 0..n_draft request logits so the RNN head stops after n_draft steps.
+            // All block_size (8) positions participate in non-causal attention.
             for (int32_t i = 0; i < block_size; ++i) {
                 const int32_t idx = batch_ink.n_tokens;
                 batch_ink.token   [idx]    = i == 0 ? dp.id_last : mask_token_id;
@@ -2561,6 +2569,21 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         if (batch_ink.n_tokens == 0) {
             return;
+        }
+
+        // INK2-V3 Pattern A: request ONLY draft slots [1..max_draft] across every active block
+        // (anchor slot 0 and tail slots max_draft+1..block_size-1 are excluded), so dflash-inkling2
+        // slices target->output LM-head to max_draft*nb rows and emits in-graph device argmax directly.
+        if (use_dev_argmax && max_draft > 0 && max_draft < block_size) {
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                const int32_t beg = i_block_beg[seq_id];
+                if (beg < 0) {
+                    continue;
+                }
+                for (int32_t i = 0; i < block_size; ++i) {
+                    batch_ink.logits[beg + i] = (i >= 1 && i <= max_draft) ? 1 : 0;
+                }
+            }
         }
 
         const int ret = llama_decode(ctx_dft, batch_ink);
@@ -2591,8 +2614,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
             // Position 0 is the anchor token; slots 1..n_draft are the drafted tokens.
             for (int32_t i = 1; i <= n_draft; ++i) {
-                const llama_token id = common_sampler_sample(smpl, ctx_dft, beg + i, true);
-                common_sampler_accept(smpl, id, true);
+                llama_token id = LLAMA_TOKEN_NULL;
+                if (use_dev_argmax) {
+                    id = llama_get_argmax_ith(ctx_dft, beg + i);
+                }
+                if (id == LLAMA_TOKEN_NULL) {
+                    id = common_sampler_sample(smpl, ctx_dft, beg + i, true);
+                    common_sampler_accept(smpl, id, true);
+                }
                 result.push_back(id);
             }
 

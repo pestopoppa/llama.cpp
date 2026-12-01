@@ -4667,8 +4667,8 @@ static bool llama_device_argmax_enabled() {
 }
 
 void llm_graph_context::build_sampling() const {
-    if (res->t_logits && llama_device_argmax_enabled() && res->t_logits->type == GGML_TYPE_F32 &&
-            ggml_n_dims(res->t_logits) <= 2) {
+    if (res->t_logits && res->t_argmax == nullptr && llama_device_argmax_enabled() &&
+            res->t_logits->type == GGML_TYPE_F32 && ggml_n_dims(res->t_logits) <= 2) {
         ggml_tensor * am = ggml_argmax(ctx0, res->t_logits);
         ggml_set_name(am, "result_argmax");
         ggml_set_output(am);
