@@ -12,7 +12,7 @@
 #include <cstdlib>
 
 static const char ink2_fuse_build_marker[] __attribute__((used)) =
-    "ggml-cuda: Inkling-2 fused micro-kernels + SITU + conv/mix/ctrl/rel_bias (GGML_CUDA_INK2_FUSE)";
+    "ggml-cuda: Inkling-2 fused micro-kernels + SITU + conv/mix-v2-vec4/ctrl-tbatch/rel_bias (GGML_CUDA_INK2_FUSE)";
 
 bool ggml_cuda_ink2_fuse_enabled() {
     const char * e = getenv("GGML_CUDA_INK2_FUSE");
@@ -419,80 +419,111 @@ static __device__ __forceinline__ const float * ink2_mix_get_state(const ink2_mi
 }
 
 template <bool has_norm, int Q_FIXED>
-__launch_bounds__(256, 2)
+__launch_bounds__(512, 2)
 static __global__ void k_ink2_mix(
         const ink2_mix_desc desc,
         const float * __restrict__ query,
         float * __restrict__ dst,
         const int E, const int M, const int Q,
         const float rms_eps, const float sm_scale, const float norm_eps) {
-    constexpr int BLOCK  = 256;
-    constexpr int WAVE   = ggml_cuda_get_physical_warp_size();
-    constexpr int NWARPS = BLOCK / WAVE;
-    __shared__ float s_red[NWARPS * (1 + Q_FIXED)];
-    __shared__ float s_r[INK2_FUSE_MAX_MIX_STATES];
-    __shared__ float s_w[Q_FIXED][INK2_FUSE_MAX_MIX_STATES];
+    constexpr int  BLOCK   = 512;
+    constexpr int  WAVE    = ggml_cuda_get_physical_warp_size();
+    constexpr int  NWARPS  = BLOCK / WAVE;
+    constexpr bool EXACT_Q = (Q_FIXED != 8);
+
+    __shared__ float s_red_sq [INK2_FUSE_MAX_MIX_STATES][NWARPS];
+    __shared__ float s_red_dot[INK2_FUSE_MAX_MIX_STATES][Q_FIXED][NWARPS];
+    __shared__ float s_r      [INK2_FUSE_MAX_MIX_STATES];
+    __shared__ float s_w      [Q_FIXED][INK2_FUSE_MAX_MIX_STATES];
+    __shared__ float s_norm   [has_norm ? Q_FIXED : 1][NWARPS];
+    __shared__ const float * s_x[INK2_FUSE_MAX_MIX_STATES];
 
     const int tid  = (int) threadIdx.x;
     const int warp = tid / WAVE;
     const int lane = tid % WAVE;
     const int t    = (int) blockIdx.x;
+    const int64_t t_off = (int64_t) t * E;
+    const bool vec4 = ((E & 3) == 0);
+    const int E4 = E >> 2;
 
-    for (int m = 0; m < M; ++m) {
-        const float * xm = ink2_mix_get_state(desc, m) + (int64_t) t * E;
+    // Phase 1: Wave-parallel across M states (1 barrier total instead of 2*M barriers).
+    // Each wave handles one uniform state m_self (zero switch inside the inner loop) with float4 loads.
+    const int wpm    = (M <= 1) ? NWARPS : ((M <= 2) ? (NWARPS / 2) : ((M <= 4) ? (NWARPS / 4) : (NWARPS / 8)));
+    const int m_self = warp / wpm;
+    const int sub_w  = warp % wpm;
+
+    if (m_self < M) {
+        const float * xm = ink2_mix_get_state(desc, m_self) + t_off;
         float sq = 0.0f;
         float dots[Q_FIXED];
 #pragma unroll
         for (int q = 0; q < Q_FIXED; ++q) {
             dots[q] = 0.0f;
         }
-        for (int e = tid; e < E; e += BLOCK) {
-            const float xv = xm[e];
-            sq = fmaf(xv, xv, sq);
+        if (vec4) {
+            const float4 * xm4 = (const float4 *) xm;
+            const int stride4  = wpm * WAVE;
+            const int start4   = sub_w * WAVE + lane;
+            for (int e4 = start4; e4 < E4; e4 += stride4) {
+                const float4 xv = xm4[e4];
+                sq = fmaf(xv.x, xv.x, fmaf(xv.y, xv.y, fmaf(xv.z, xv.z, fmaf(xv.w, xv.w, sq))));
 #pragma unroll
-            for (int q = 0; q < Q_FIXED; ++q) {
-                if (q < Q) {
-                    dots[q] = fmaf(xv, query[(int64_t) q * E + e], dots[q]);
+                for (int q = 0; q < Q_FIXED; ++q) {
+                    if (EXACT_Q || q < Q) {
+                        const float4 qv = ((const float4 *) (query + (int64_t) q * E))[e4];
+                        dots[q] = fmaf(xv.x, qv.x, fmaf(xv.y, qv.y, fmaf(xv.z, qv.z, fmaf(xv.w, qv.w, dots[q]))));
+                    }
+                }
+            }
+        } else {
+            const int stride = wpm * WAVE;
+            const int start  = sub_w * WAVE + lane;
+            for (int e = start; e < E; e += stride) {
+                const float xv = xm[e];
+                sq = fmaf(xv, xv, sq);
+#pragma unroll
+                for (int q = 0; q < Q_FIXED; ++q) {
+                    if (EXACT_Q || q < Q) {
+                        dots[q] = fmaf(xv, query[(int64_t) q * E + e], dots[q]);
+                    }
                 }
             }
         }
         sq = warp_reduce_sum<WAVE, true>(sq);
         if (lane == 0) {
-            s_red[warp * (1 + Q_FIXED) + 0] = sq;
+            s_red_sq[m_self][sub_w] = sq;
         }
 #pragma unroll
         for (int q = 0; q < Q_FIXED; ++q) {
-            if (q < Q) {
-                float dq = warp_reduce_sum<WAVE, true>(dots[q]);
+            if (EXACT_Q || q < Q) {
+                const float dq = warp_reduce_sum<WAVE, true>(dots[q]);
                 if (lane == 0) {
-                    s_red[warp * (1 + Q_FIXED) + 1 + q] = dq;
+                    s_red_dot[m_self][q][sub_w] = dq;
                 }
             }
         }
-        __syncthreads();
-        if (tid == 0) {
-            float tot_sq = 0.0f;
-            for (int w = 0; w < NWARPS; ++w) {
-                tot_sq += s_red[w * (1 + Q_FIXED) + 0];
-            }
-            const float rm = rsqrtf(tot_sq / (float) E + rms_eps);
-            s_r[m] = rm;
-#pragma unroll
-            for (int q = 0; q < Q_FIXED; ++q) {
-                if (q < Q) {
-                    float tot_d = 0.0f;
-                    for (int w = 0; w < NWARPS; ++w) {
-                        tot_d += s_red[w * (1 + Q_FIXED) + 1 + q];
-                    }
-                    s_w[q][m] = rm * tot_d * sm_scale;
-                }
-            }
-        }
-        __syncthreads();
     }
+    __syncthreads();
+
+    if (tid < M) {
+        float tot_sq = 0.0f;
+        for (int w = 0; w < wpm; ++w) {
+            tot_sq += s_red_sq[tid][w];
+        }
+        s_r[tid] = rsqrtf(tot_sq / (float) E + rms_eps);
+        s_x[tid] = ink2_mix_get_state(desc, tid) + t_off;
+    }
+    __syncthreads();
 
     if (tid < Q) {
         const int q = tid;
+        for (int m = 0; m < M; ++m) {
+            float tot_d = 0.0f;
+            for (int w = 0; w < wpm; ++w) {
+                tot_d += s_red_dot[m][q][w];
+            }
+            s_w[q][m] = s_r[m] * tot_d * sm_scale;
+        }
         float mx = s_w[q][0];
         for (int m = 1; m < M; ++m) {
             mx = fmaxf(mx, s_w[q][m]);
@@ -510,57 +541,273 @@ static __global__ void k_ink2_mix(
     }
     __syncthreads();
 
+    // Phase 2: Read state pointers from LDS s_x[m] (zero switch in inner loop, <= 56 VGPR / 8 w/s!),
+    // read each state ONCE across all Q outputs via float4, and fuse RMSNorm in registers when E <= 4096.
+#define INK2_MIX_ACC4_ALL(E4I, ACC, QBASE, QCNT) \
+    do { \
+        _Pragma("unroll 2") \
+        for (int m = 0; m < M; ++m) { \
+            const float4 vv = ((const float4 *) s_x[m])[(E4I)]; \
+            _Pragma("unroll") \
+            for (int qq = 0; qq < (QCNT); ++qq) { \
+                const int q_abs = (QBASE) + qq; \
+                if (EXACT_Q || q_abs < Q) { \
+                    const float ww = s_w[q_abs][m]; \
+                    (ACC)[qq].x = fmaf(vv.x, ww, (ACC)[qq].x); \
+                    (ACC)[qq].y = fmaf(vv.y, ww, (ACC)[qq].y); \
+                    (ACC)[qq].z = fmaf(vv.z, ww, (ACC)[qq].z); \
+                    (ACC)[qq].w = fmaf(vv.w, ww, (ACC)[qq].w); \
+                } \
+            } \
+        } \
+    } while (0)
+
+#define INK2_MIX_ACC1_ALL(EI, ACC, QBASE, QCNT) \
+    do { \
+        _Pragma("unroll 2") \
+        for (int m = 0; m < M; ++m) { \
+            const float vv = s_x[m][(EI)]; \
+            _Pragma("unroll") \
+            for (int qq = 0; qq < (QCNT); ++qq) { \
+                const int q_abs = (QBASE) + qq; \
+                if (EXACT_Q || q_abs < Q) { \
+                    (ACC)[qq] = fmaf(vv, s_w[q_abs][m], (ACC)[qq]); \
+                } \
+            } \
+        } \
+    } while (0)
+
     if constexpr (!has_norm) {
+        if constexpr (Q_FIXED <= 4) {
+            if (vec4) {
+                for (int e4 = tid; e4 < E4; e4 += BLOCK) {
+                    float4 acc[Q_FIXED];
 #pragma unroll
-        for (int q = 0; q < Q_FIXED; ++q) {
-            if (q < Q) {
-                float * out_q = dst + ((int64_t) t * Q + q) * E;
-                for (int e = tid; e < E; e += BLOCK) {
-                    float acc = 0.0f;
-                    for (int m = 0; m < M; ++m) {
-                        acc = fmaf(ink2_mix_get_state(desc, m)[(int64_t) t * E + e], s_w[q][m], acc);
+                    for (int q = 0; q < Q_FIXED; ++q) {
+                        acc[q] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                     }
-                    out_q[e] = acc;
+                    INK2_MIX_ACC4_ALL(e4, acc, 0, Q_FIXED);
+#pragma unroll
+                    for (int q = 0; q < Q_FIXED; ++q) {
+                        float4 * out4 = (float4 *) (dst + ((int64_t) t * Q + q) * E);
+                        out4[e4] = acc[q];
+                    }
+                }
+            } else {
+                for (int e = tid; e < E; e += BLOCK) {
+                    float acc[Q_FIXED];
+#pragma unroll
+                    for (int q = 0; q < Q_FIXED; ++q) {
+                        acc[q] = 0.0f;
+                    }
+                    INK2_MIX_ACC1_ALL(e, acc, 0, Q_FIXED);
+#pragma unroll
+                    for (int q = 0; q < Q_FIXED; ++q) {
+                        dst[((int64_t) t * Q + q) * E + e] = acc[q];
+                    }
+                }
+            }
+        } else {
+            // Q_FIXED == 8 fallback: chunk in groups of 4 queries to stay low-VGPR & low-SGPR.
+            for (int qb = 0; qb < Q; qb += 4) {
+                if (vec4) {
+                    for (int e4 = tid; e4 < E4; e4 += BLOCK) {
+                        float4 acc[4];
+#pragma unroll
+                        for (int qq = 0; qq < 4; ++qq) {
+                            acc[qq] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                        }
+                        INK2_MIX_ACC4_ALL(e4, acc, qb, 4);
+#pragma unroll
+                        for (int qq = 0; qq < 4; ++qq) {
+                            const int q_abs = qb + qq;
+                            if (q_abs < Q) {
+                                float4 * out4 = (float4 *) (dst + ((int64_t) t * Q + q_abs) * E);
+                                out4[e4] = acc[qq];
+                            }
+                        }
+                    }
+                } else {
+                    for (int e = tid; e < E; e += BLOCK) {
+                        float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                        INK2_MIX_ACC1_ALL(e, acc, qb, 4);
+#pragma unroll
+                        for (int qq = 0; qq < 4; ++qq) {
+                            const int q_abs = qb + qq;
+                            if (q_abs < Q) {
+                                dst[((int64_t) t * Q + q_abs) * E + e] = acc[qq];
+                            }
+                        }
+                    }
                 }
             }
         }
     } else {
-        // has_norm is only instantiated for Q_FIXED == 1 or Q_FIXED == 3
+        // has_norm is only instantiated for Q_FIXED == 1 or Q_FIXED == 3.
+        if (vec4 && E4 <= 2 * BLOCK) {
+            // Register-resident fused mix + RMSNorm: zero global read-back, 1 barrier for all Q outputs!
+            const int  e4_0 = tid;
+            const int  e4_1 = tid + BLOCK;
+            const bool has0 = (e4_0 < E4);
+            const bool has1 = (e4_1 < E4);
+
+            float4 acc0[Q_FIXED];
+            float4 acc1[Q_FIXED];
+            float  nsq [Q_FIXED];
 #pragma unroll
-        for (int q = 0; q < Q_FIXED; ++q) {
-            float * out_q       = ((q == 0) ? desc.d0 : ((q == 1) ? desc.d1 : desc.d2)) + (int64_t) t * E;
-            const float * gamma =  (q == 0) ? desc.g0 : ((q == 1) ? desc.g1 : desc.g2);
-            float nsq = 0.0f;
-            for (int e = tid; e < E; e += BLOCK) {
-                float acc = 0.0f;
-                for (int m = 0; m < M; ++m) {
-                    acc = fmaf(ink2_mix_get_state(desc, m)[(int64_t) t * E + e], s_w[q][m], acc);
+            for (int q = 0; q < Q_FIXED; ++q) {
+                acc0[q] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                acc1[q] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                nsq [q] = 0.0f;
+            }
+            if (has0) {
+                INK2_MIX_ACC4_ALL(e4_0, acc0, 0, Q_FIXED);
+#pragma unroll
+                for (int q = 0; q < Q_FIXED; ++q) {
+                    nsq[q] = fmaf(acc0[q].x, acc0[q].x,
+                             fmaf(acc0[q].y, acc0[q].y,
+                             fmaf(acc0[q].z, acc0[q].z,
+                             fmaf(acc0[q].w, acc0[q].w, nsq[q]))));
                 }
-                out_q[e] = acc;
-                nsq = fmaf(acc, acc, nsq);
             }
-            nsq = warp_reduce_sum<WAVE, true>(nsq);
-            if (lane == 0) {
-                s_red[warp] = nsq;
+            if (has1) {
+                INK2_MIX_ACC4_ALL(e4_1, acc1, 0, Q_FIXED);
+#pragma unroll
+                for (int q = 0; q < Q_FIXED; ++q) {
+                    nsq[q] = fmaf(acc1[q].x, acc1[q].x,
+                             fmaf(acc1[q].y, acc1[q].y,
+                             fmaf(acc1[q].z, acc1[q].z,
+                             fmaf(acc1[q].w, acc1[q].w, nsq[q]))));
+                }
+            }
+#pragma unroll
+            for (int q = 0; q < Q_FIXED; ++q) {
+                const float r = warp_reduce_sum<WAVE, true>(nsq[q]);
+                if (lane == 0) {
+                    s_norm[q][warp] = r;
+                }
             }
             __syncthreads();
-            if (tid == 0) {
+            if (tid < Q_FIXED) {
                 float tot = 0.0f;
-                for (int w = 0; w < NWARPS; ++w) tot += s_red[w];
-                s_red[0] = rsqrtf(tot / (float) E + norm_eps);
+                for (int w = 0; w < NWARPS; ++w) {
+                    tot += s_norm[tid][w];
+                }
+                s_norm[tid][0] = rsqrtf(tot / (float) E + norm_eps);
             }
             __syncthreads();
-            const float inv_rms = s_red[0];
-            for (int e = tid; e < E; e += BLOCK) {
-                out_q[e] = out_q[e] * inv_rms * gamma[e];
+#pragma unroll
+            for (int q = 0; q < Q_FIXED; ++q) {
+                const float inv_rms = s_norm[q][0];
+                float4       * out4 = (float4 *)       (((q == 0) ? desc.d0 : ((q == 1) ? desc.d1 : desc.d2)) + t_off);
+                const float4 * g4   = (const float4 *) ((q == 0) ? desc.g0 : ((q == 1) ? desc.g1 : desc.g2));
+                if (has0) {
+                    const float4 gv = g4[e4_0];
+                    out4[e4_0] = make_float4(
+                        acc0[q].x * inv_rms * gv.x,
+                        acc0[q].y * inv_rms * gv.y,
+                        acc0[q].z * inv_rms * gv.z,
+                        acc0[q].w * inv_rms * gv.w);
+                }
+                if (has1) {
+                    const float4 gv = g4[e4_1];
+                    out4[e4_1] = make_float4(
+                        acc1[q].x * inv_rms * gv.x,
+                        acc1[q].y * inv_rms * gv.y,
+                        acc1[q].z * inv_rms * gv.z,
+                        acc1[q].w * inv_rms * gv.w);
+                }
+            }
+        } else {
+            // General fallback for E > 4096 or E % 4 != 0 (single-pass state loads + 1 norm barrier).
+            float nsq[Q_FIXED];
+#pragma unroll
+            for (int q = 0; q < Q_FIXED; ++q) {
+                nsq[q] = 0.0f;
+            }
+            if (vec4) {
+                for (int e4 = tid; e4 < E4; e4 += BLOCK) {
+                    float4 acc[Q_FIXED];
+#pragma unroll
+                    for (int q = 0; q < Q_FIXED; ++q) {
+                        acc[q] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    }
+                    INK2_MIX_ACC4_ALL(e4, acc, 0, Q_FIXED);
+#pragma unroll
+                    for (int q = 0; q < Q_FIXED; ++q) {
+                        float4 * out4 = (float4 *) (((q == 0) ? desc.d0 : ((q == 1) ? desc.d1 : desc.d2)) + t_off);
+                        out4[e4] = acc[q];
+                        nsq[q] = fmaf(acc[q].x, acc[q].x,
+                                 fmaf(acc[q].y, acc[q].y,
+                                 fmaf(acc[q].z, acc[q].z,
+                                 fmaf(acc[q].w, acc[q].w, nsq[q]))));
+                    }
+                }
+            } else {
+                for (int e = tid; e < E; e += BLOCK) {
+                    float acc[Q_FIXED];
+#pragma unroll
+                    for (int q = 0; q < Q_FIXED; ++q) {
+                        acc[q] = 0.0f;
+                    }
+                    INK2_MIX_ACC1_ALL(e, acc, 0, Q_FIXED);
+#pragma unroll
+                    for (int q = 0; q < Q_FIXED; ++q) {
+                        float * out_q = ((q == 0) ? desc.d0 : ((q == 1) ? desc.d1 : desc.d2)) + t_off;
+                        out_q[e] = acc[q];
+                        nsq[q] = fmaf(acc[q], acc[q], nsq[q]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int q = 0; q < Q_FIXED; ++q) {
+                const float r = warp_reduce_sum<WAVE, true>(nsq[q]);
+                if (lane == 0) {
+                    s_norm[q][warp] = r;
+                }
             }
             __syncthreads();
+            if (tid < Q_FIXED) {
+                float tot = 0.0f;
+                for (int w = 0; w < NWARPS; ++w) {
+                    tot += s_norm[tid][w];
+                }
+                s_norm[tid][0] = rsqrtf(tot / (float) E + norm_eps);
+            }
+            __syncthreads();
+#pragma unroll
+            for (int q = 0; q < Q_FIXED; ++q) {
+                const float inv_rms = s_norm[q][0];
+                float       * out_q = ((q == 0) ? desc.d0 : ((q == 1) ? desc.d1 : desc.d2)) + t_off;
+                const float * gamma =  (q == 0) ? desc.g0 : ((q == 1) ? desc.g1 : desc.g2);
+                if (vec4) {
+                    float4       * out4 = (float4 *) out_q;
+                    const float4 * g4   = (const float4 *) gamma;
+                    for (int e4 = tid; e4 < E4; e4 += BLOCK) {
+                        const float4 ov = out4[e4];
+                        const float4 gv = g4[e4];
+                        out4[e4] = make_float4(
+                            ov.x * inv_rms * gv.x,
+                            ov.y * inv_rms * gv.y,
+                            ov.z * inv_rms * gv.z,
+                            ov.w * inv_rms * gv.w);
+                    }
+                } else {
+                    for (int e = tid; e < E; e += BLOCK) {
+                        out_q[e] = out_q[e] * inv_rms * gamma[e];
+                    }
+                }
+            }
         }
     }
+
+#undef INK2_MIX_ACC1_ALL
+#undef INK2_MIX_ACC4_ALL
 }
 
 // ====================================================================================================
 // 6. Fused control() & control_3x() — scalar fields (zero array scratch!), 2 fast multi-CU kernels
+//    Single-token path uses float4 + overlapped RPW=4 loads; batched path tiles T to share wd/wg/wf!
 // ====================================================================================================
 struct ink2_ctrl_batch_desc {
     const float * cur0, * cur1, * cur2;
@@ -602,13 +849,31 @@ static __global__ void k_ink2_ctrl_down(
     const float * wd_r1 = wd_r0 + E;
 
     float sq_c = 0.0f, sq_m = 0.0f, dot_c = 0.0f, dot_m = 0.0f;
-    for (int e = tid; e < E; e += BLOCK) {
-        const float cv = cur_t[e];
-        const float mv = msg_t[e];
-        sq_c  = fmaf(cv, cv, sq_c);
-        sq_m  = fmaf(mv, mv, sq_m);
-        dot_c = fmaf(wd_r0[e], cv, dot_c);
-        dot_m = fmaf(wd_r1[e], mv, dot_m);
+    if (((E | (int) cs | (int) ms) & 3) == 0) {
+        const int E4 = E >> 2;
+        const float4 * cur4 = (const float4 *) cur_t;
+        const float4 * msg4 = (const float4 *) msg_t;
+        const float4 * w0_4 = (const float4 *) wd_r0;
+        const float4 * w1_4 = (const float4 *) wd_r1;
+        for (int e4 = tid; e4 < E4; e4 += BLOCK) {
+            const float4 cv = cur4[e4];
+            const float4 mv = msg4[e4];
+            const float4 w0 = w0_4[e4];
+            const float4 w1 = w1_4[e4];
+            sq_c  = fmaf(cv.x, cv.x, fmaf(cv.y, cv.y, fmaf(cv.z, cv.z, fmaf(cv.w, cv.w, sq_c))));
+            sq_m  = fmaf(mv.x, mv.x, fmaf(mv.y, mv.y, fmaf(mv.z, mv.z, fmaf(mv.w, mv.w, sq_m))));
+            dot_c = fmaf(w0.x, cv.x, fmaf(w0.y, cv.y, fmaf(w0.z, cv.z, fmaf(w0.w, cv.w, dot_c))));
+            dot_m = fmaf(w1.x, mv.x, fmaf(w1.y, mv.y, fmaf(w1.z, mv.z, fmaf(w1.w, mv.w, dot_m))));
+        }
+    } else {
+        for (int e = tid; e < E; e += BLOCK) {
+            const float cv = cur_t[e];
+            const float mv = msg_t[e];
+            sq_c  = fmaf(cv, cv, sq_c);
+            sq_m  = fmaf(mv, mv, sq_m);
+            dot_c = fmaf(wd_r0[e], cv, dot_c);
+            dot_m = fmaf(wd_r1[e], mv, dot_m);
+        }
     }
 
     sq_c  = warp_reduce_sum<WAVE, true>(sq_c);
@@ -633,6 +898,107 @@ static __global__ void k_ink2_ctrl_down(
         const float rc = rsqrtf(sc / (float) E + eps);
         const float rm = rsqrtf(sm / (float) E + eps);
         g_b[(int64_t) t * R + r] = fmaf(rc, dc, rm * dm);
+    }
+}
+
+__launch_bounds__(256, 2)
+static __global__ void k_ink2_ctrl_down_batched(
+        const ink2_ctrl_batch_desc d, const int E, const int R, const int T, const float eps) {
+    constexpr int BLOCK  = 256;
+    constexpr int WAVE   = ggml_cuda_get_physical_warp_size();
+    constexpr int NWARPS = BLOCK / WAVE;
+    constexpr int T_TILE = 4;
+    __shared__ float s_red[NWARPS][T_TILE * 4];
+
+    const int r    = (int) blockIdx.x;
+    const int c    = (int) blockIdx.y;
+    const int t0   = (int) blockIdx.z * T_TILE;
+    const int nt   = (T - t0 < T_TILE) ? (T - t0) : T_TILE;
+    const int tid  = (int) threadIdx.x;
+    const int warp = tid / WAVE;
+    const int lane = tid % WAVE;
+
+    const float * cur_b = (c == 0) ? d.cur0 : ((c == 1) ? d.cur1 : d.cur2);
+    const float * msg_b = (c == 0) ? d.msg0 : ((c == 1) ? d.msg1 : d.msg2);
+    const float * wd_b  = (c == 0) ? d.wd0  : ((c == 1) ? d.wd1  : d.wd2);
+    float       * g_b   = (c == 0) ? d.g0   : ((c == 1) ? d.g1   : d.g2);
+    const int64_t cs    = (c == 0) ? d.cs0  : ((c == 1) ? d.cs1  : d.cs2);
+    const int64_t ms    = (c == 0) ? d.ms0  : ((c == 1) ? d.ms1  : d.ms2);
+
+    const float * wd_r0 = wd_b + (int64_t) r * (2 * E);
+    const float * wd_r1 = wd_r0 + E;
+
+    float sq_c[T_TILE]  = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float sq_m[T_TILE]  = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float dot_c[T_TILE] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float dot_m[T_TILE] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+    if (((E | (int) cs | (int) ms) & 3) == 0) {
+        const int E4 = E >> 2;
+        const float4 * w0_4 = (const float4 *) wd_r0;
+        const float4 * w1_4 = (const float4 *) wd_r1;
+        for (int e4 = tid; e4 < E4; e4 += BLOCK) {
+            // Read wd_r0 and wd_r1 ONCE from HBM across all nt <= 4 tokens in the tile!
+            const float4 w0 = w0_4[e4];
+            const float4 w1 = w1_4[e4];
+#pragma unroll
+            for (int dt = 0; dt < T_TILE; ++dt) {
+                if (dt < nt) {
+                    const float4 cv = ((const float4 *) (cur_b + (int64_t) (t0 + dt) * cs))[e4];
+                    const float4 mv = ((const float4 *) (msg_b + (int64_t) (t0 + dt) * ms))[e4];
+                    sq_c [dt] = fmaf(cv.x, cv.x, fmaf(cv.y, cv.y, fmaf(cv.z, cv.z, fmaf(cv.w, cv.w, sq_c [dt]))));
+                    sq_m [dt] = fmaf(mv.x, mv.x, fmaf(mv.y, mv.y, fmaf(mv.z, mv.z, fmaf(mv.w, mv.w, sq_m [dt]))));
+                    dot_c[dt] = fmaf(w0.x, cv.x, fmaf(w0.y, cv.y, fmaf(w0.z, cv.z, fmaf(w0.w, cv.w, dot_c[dt]))));
+                    dot_m[dt] = fmaf(w1.x, mv.x, fmaf(w1.y, mv.y, fmaf(w1.z, mv.z, fmaf(w1.w, mv.w, dot_m[dt]))));
+                }
+            }
+        }
+    } else {
+        for (int e = tid; e < E; e += BLOCK) {
+            const float w0 = wd_r0[e];
+            const float w1 = wd_r1[e];
+#pragma unroll
+            for (int dt = 0; dt < T_TILE; ++dt) {
+                if (dt < nt) {
+                    const float cv = cur_b[(int64_t) (t0 + dt) * cs + e];
+                    const float mv = msg_b[(int64_t) (t0 + dt) * ms + e];
+                    sq_c [dt] = fmaf(cv, cv, sq_c [dt]);
+                    sq_m [dt] = fmaf(mv, mv, sq_m [dt]);
+                    dot_c[dt] = fmaf(w0, cv, dot_c[dt]);
+                    dot_m[dt] = fmaf(w1, mv, dot_m[dt]);
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int dt = 0; dt < T_TILE; ++dt) {
+        if (dt < nt) {
+            const float sc = warp_reduce_sum<WAVE, true>(sq_c[dt]);
+            const float sm = warp_reduce_sum<WAVE, true>(sq_m[dt]);
+            const float dc = warp_reduce_sum<WAVE, true>(dot_c[dt]);
+            const float dm = warp_reduce_sum<WAVE, true>(dot_m[dt]);
+            if (lane == 0) {
+                s_red[warp][dt * 4 + 0] = sc;
+                s_red[warp][dt * 4 + 1] = sm;
+                s_red[warp][dt * 4 + 2] = dc;
+                s_red[warp][dt * 4 + 3] = dm;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < nt) {
+        const int dt = tid;
+        float sc = 0.0f, sm = 0.0f, dc = 0.0f, dm = 0.0f;
+        for (int w = 0; w < NWARPS; ++w) {
+            sc += s_red[w][dt * 4 + 0];
+            sm += s_red[w][dt * 4 + 1];
+            dc += s_red[w][dt * 4 + 2];
+            dm += s_red[w][dt * 4 + 3];
+        }
+        const float rc = rsqrtf(sc / (float) E + eps);
+        const float rm = rsqrtf(sm / (float) E + eps);
+        g_b[(int64_t) (t0 + dt) * R + r] = fmaf(rc, dc, rm * dm);
     }
 }
 
@@ -666,18 +1032,43 @@ static __global__ void k_ink2_ctrl_apply(
 
     if (R == WAVE) {
         const float gl = gate_t[lane];
+        if (row0 + RPW <= E) {
+            // Overlap all 8 weight loads in flight before running DPP reductions!
+            float wgl[RPW];
+            float wfl[RPW];
 #pragma unroll
-        for (int i = 0; i < RPW; ++i) {
-            const int e = row0 + i;
-            if (e >= E) break;
-            const float g_sum = warp_reduce_sum<WAVE, true>(wg[(int64_t) e * R + lane] * gl);
-            const float f_sum = warp_reduce_sum<WAVE, true>(wf[(int64_t) e * R + lane] * gl);
-            if (lane == 0) {
-                const float gain   = tanhf(g_sum);
-                const float forget = tanhf(f_sum);
-                const float cv     = cur_t[e];
-                const float mv     = msg_t[e];
-                dst_t[e] = (cv - forget * cv) + gain * mv;
+            for (int i = 0; i < RPW; ++i) {
+                const int64_t off = (int64_t) (row0 + i) * R + lane;
+                wgl[i] = wg[off];
+                wfl[i] = wf[off];
+            }
+#pragma unroll
+            for (int i = 0; i < RPW; ++i) {
+                const int e = row0 + i;
+                const float g_sum = warp_reduce_sum<WAVE, true>(wgl[i] * gl);
+                const float f_sum = warp_reduce_sum<WAVE, true>(wfl[i] * gl);
+                if (lane == 0) {
+                    const float gain   = tanhf(g_sum);
+                    const float forget = tanhf(f_sum);
+                    const float cv     = cur_t[e];
+                    const float mv     = msg_t[e];
+                    dst_t[e] = (cv - forget * cv) + gain * mv;
+                }
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < RPW; ++i) {
+                const int e = row0 + i;
+                if (e >= E) break;
+                const float g_sum = warp_reduce_sum<WAVE, true>(wg[(int64_t) e * R + lane] * gl);
+                const float f_sum = warp_reduce_sum<WAVE, true>(wf[(int64_t) e * R + lane] * gl);
+                if (lane == 0) {
+                    const float gain   = tanhf(g_sum);
+                    const float forget = tanhf(f_sum);
+                    const float cv     = cur_t[e];
+                    const float mv     = msg_t[e];
+                    dst_t[e] = (cv - forget * cv) + gain * mv;
+                }
             }
         }
         return;
@@ -700,6 +1091,94 @@ static __global__ void k_ink2_ctrl_apply(
             const float cv     = cur_t[e];
             const float mv     = msg_t[e];
             dst_t[e] = (cv - forget * cv) + gain * mv;
+        }
+    }
+}
+
+__launch_bounds__(4 * ggml_cuda_get_physical_warp_size(), 2)
+static __global__ void k_ink2_ctrl_apply_batched(
+        const ink2_ctrl_batch_desc d, const int E, const int R, const int T) {
+    constexpr int WAVE   = ggml_cuda_get_physical_warp_size();
+    constexpr int NWARPS = 4;
+    constexpr int RPW    = 4;
+    constexpr int T_TILE = 8;
+    __shared__ float s_gate[T_TILE * WAVE];
+
+    const int row0 = ((int) blockIdx.x * NWARPS + (int) threadIdx.y) * RPW;
+    const int c    = (int) blockIdx.y;
+    const int t0   = (int) blockIdx.z * T_TILE;
+    const int nt   = (T - t0 < T_TILE) ? (T - t0) : T_TILE;
+    const int lane = (int) threadIdx.x;
+    const int tid  = (int) threadIdx.y * WAVE + lane;
+
+    const float * cur_b = (c == 0) ? d.cur0 : ((c == 1) ? d.cur1 : d.cur2);
+    const float * msg_b = (c == 0) ? d.msg0 : ((c == 1) ? d.msg1 : d.msg2);
+    const float * wg    = (c == 0) ? d.wg0  : ((c == 1) ? d.wg1  : d.wg2);
+    const float * wf    = (c == 0) ? d.wf0  : ((c == 1) ? d.wf1  : d.wf2);
+    const float * g_b   = (c == 0) ? d.g0   : ((c == 1) ? d.g1   : d.g2);
+    float       * d_b   = (c == 0) ? d.d0   : ((c == 1) ? d.d1   : d.d2);
+    const int64_t cs    = (c == 0) ? d.cs0  : ((c == 1) ? d.cs1  : d.cs2);
+    const int64_t ms    = (c == 0) ? d.ms0  : ((c == 1) ? d.ms1  : d.ms2);
+
+    if (R == WAVE) {
+        const int total_g = nt * WAVE;
+        for (int idx = tid; idx < total_g; idx += NWARPS * WAVE) {
+            const int dt = idx / WAVE;
+            const int k  = idx % WAVE;
+            s_gate[idx] = g_b[(int64_t) (t0 + dt) * R + k];
+        }
+        __syncthreads();
+
+        if (row0 >= E) {
+            return;
+        }
+        // Load wg[e, lane] and wf[e, lane] ONCE from HBM across all nt <= 8 tokens (8x HBM traffic cut!).
+        for (int i = 0; i < RPW; ++i) {
+            const int e = row0 + i;
+            if (e >= E) break;
+            const float wgl = wg[(int64_t) e * R + lane];
+            const float wfl = wf[(int64_t) e * R + lane];
+            for (int dt = 0; dt < nt; ++dt) {
+                const float gl    = s_gate[dt * WAVE + lane];
+                const float g_sum = warp_reduce_sum<WAVE, true>(wgl * gl);
+                const float f_sum = warp_reduce_sum<WAVE, true>(wfl * gl);
+                if (lane == 0) {
+                    const int t_abs    = t0 + dt;
+                    const float gain   = tanhf(g_sum);
+                    const float forget = tanhf(f_sum);
+                    const float cv     = cur_b[(int64_t) t_abs * cs + e];
+                    const float mv     = msg_b[(int64_t) t_abs * ms + e];
+                    d_b[(int64_t) t_abs * E + e] = (cv - forget * cv) + gain * mv;
+                }
+            }
+        }
+        return;
+    }
+
+    if (row0 >= E) {
+        return;
+    }
+    for (int i = 0; i < RPW; ++i) {
+        const int e = row0 + i;
+        if (e >= E) break;
+        for (int dt = 0; dt < nt; ++dt) {
+            const int t_abs = t0 + dt;
+            const float * gate_t = g_b + (int64_t) t_abs * R;
+            float g_acc = 0.0f, f_acc = 0.0f;
+            for (int k = lane; k < R; k += WAVE) {
+                const float gk = gate_t[k];
+                g_acc = fmaf(wg[(int64_t) e * R + k], gk, g_acc);
+                f_acc = fmaf(wf[(int64_t) e * R + k], gk, f_acc);
+            }
+            const float g_sum = warp_reduce_sum<WAVE, true>(g_acc);
+            const float f_sum = warp_reduce_sum<WAVE, true>(f_acc);
+            if (lane == 0) {
+                const float gain   = tanhf(g_sum);
+                const float forget = tanhf(f_sum);
+                const float cv     = cur_b[(int64_t) t_abs * cs + e];
+                const float mv     = msg_b[(int64_t) t_abs * ms + e];
+                d_b[(int64_t) t_abs * E + e] = (cv - forget * cv) + gain * mv;
+            }
         }
     }
 }
@@ -996,29 +1475,29 @@ void ggml_cuda_ink2_fuse_run(ggml_backend_cuda_context & ctx, const ggml_cuda_in
                 desc.d1 = an.mix_n_norm_outs > 1 ? (float *) an.mix_norm_dst[1]->data : nullptr;
                 desc.d2 = an.mix_n_norm_outs > 2 ? (float *) an.mix_norm_dst[2]->data : nullptr;
                 if (an.mix_n_norm_outs == 1) {
-                    k_ink2_mix<true, 1><<<(unsigned) T, 256, 0, stream>>>(
+                    k_ink2_mix<true, 1><<<(unsigned) T, 512, 0, stream>>>(
                         desc, (const float *) an.mix_query->data, (float *) an.dst->data,
                         E, M, 1, an.mix_rms_eps, an.mix_sm_scale, an.mix_norm_eps);
                 } else {
-                    k_ink2_mix<true, 3><<<(unsigned) T, 256, 0, stream>>>(
+                    k_ink2_mix<true, 3><<<(unsigned) T, 512, 0, stream>>>(
                         desc, (const float *) an.mix_query->data, (float *) an.dst->data,
                         E, M, 3, an.mix_rms_eps, an.mix_sm_scale, an.mix_norm_eps);
                 }
             } else {
                 if (Q == 1) {
-                    k_ink2_mix<false, 1><<<(unsigned) T, 256, 0, stream>>>(
+                    k_ink2_mix<false, 1><<<(unsigned) T, 512, 0, stream>>>(
                         desc, (const float *) an.mix_query->data, (float *) an.dst->data,
                         E, M, 1, an.mix_rms_eps, an.mix_sm_scale, 0.0f);
                 } else if (Q == 3) {
-                    k_ink2_mix<false, 3><<<(unsigned) T, 256, 0, stream>>>(
+                    k_ink2_mix<false, 3><<<(unsigned) T, 512, 0, stream>>>(
                         desc, (const float *) an.mix_query->data, (float *) an.dst->data,
                         E, M, 3, an.mix_rms_eps, an.mix_sm_scale, 0.0f);
                 } else if (Q == 4) {
-                    k_ink2_mix<false, 4><<<(unsigned) T, 256, 0, stream>>>(
+                    k_ink2_mix<false, 4><<<(unsigned) T, 512, 0, stream>>>(
                         desc, (const float *) an.mix_query->data, (float *) an.dst->data,
                         E, M, 4, an.mix_rms_eps, an.mix_sm_scale, 0.0f);
                 } else {
-                    k_ink2_mix<false, 8><<<(unsigned) T, 256, 0, stream>>>(
+                    k_ink2_mix<false, 8><<<(unsigned) T, 512, 0, stream>>>(
                         desc, (const float *) an.mix_query->data, (float *) an.dst->data,
                         E, M, Q, an.mix_rms_eps, an.mix_sm_scale, 0.0f);
                 }
@@ -1061,14 +1540,22 @@ void ggml_cuda_ink2_fuse_run(ggml_backend_cuda_context & ctx, const ggml_cuda_in
                 desc.cs2  = (int64_t) (an.ctrl[2].cur->nb[1] / sizeof(float));
                 desc.ms2  = (int64_t) (an.ctrl[2].msg->nb[1] / sizeof(float));
             }
-            const dim3 grid_down((unsigned) R, (unsigned) cnt, (unsigned) T);
-            k_ink2_ctrl_down<<<grid_down, 256, 0, stream>>>(desc, E, R, an.ctrl[0].rms_eps);
-
             constexpr int NWARPS = 4;
             constexpr int RPW    = 4;
-            const dim3 grid_apply((unsigned) ((E + NWARPS * RPW - 1) / (NWARPS * RPW)), (unsigned) cnt, (unsigned) T);
             const dim3 block_apply((unsigned) wsize, NWARPS, 1);
-            k_ink2_ctrl_apply<<<grid_apply, block_apply, 0, stream>>>(desc, E, R);
+            if (T == 1) {
+                const dim3 grid_down((unsigned) R, (unsigned) cnt, 1);
+                k_ink2_ctrl_down<<<grid_down, 256, 0, stream>>>(desc, E, R, an.ctrl[0].rms_eps);
+
+                const dim3 grid_apply((unsigned) ((E + NWARPS * RPW - 1) / (NWARPS * RPW)), (unsigned) cnt, 1);
+                k_ink2_ctrl_apply<<<grid_apply, block_apply, 0, stream>>>(desc, E, R);
+            } else {
+                const dim3 grid_down((unsigned) R, (unsigned) cnt, (unsigned) ((T + 3) / 4));
+                k_ink2_ctrl_down_batched<<<grid_down, 256, 0, stream>>>(desc, E, R, T, an.ctrl[0].rms_eps);
+
+                const dim3 grid_apply((unsigned) ((E + NWARPS * RPW - 1) / (NWARPS * RPW)), (unsigned) cnt, (unsigned) ((T + 7) / 8));
+                k_ink2_ctrl_apply_batched<<<grid_apply, block_apply, 0, stream>>>(desc, E, R, T);
+            }
         } break;
 
         case INK2_FUSE_RMS_NORM_3X: {
