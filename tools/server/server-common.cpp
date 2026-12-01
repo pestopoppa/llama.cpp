@@ -802,6 +802,31 @@ std::vector<server_tokens> tokenize_input_prompts(const llama_vocab * vocab, mtm
 // chat prompt tokenization with input spans (special-token injection guard)
 //
 
+std::vector<std::pair<size_t, size_t>> coalesce_input_spans(
+        const std::vector<std::pair<size_t, size_t>> & input_spans,
+        size_t max_end) {
+    std::vector<std::pair<size_t, size_t>> clipped;
+    clipped.reserve(input_spans.size());
+    for (const auto & [b, e] : input_spans) {
+        const size_t nb = std::min(b, max_end);
+        const size_t ne = std::min(e, max_end);
+        if (ne > nb) {
+            clipped.emplace_back(nb, ne);
+        }
+    }
+    std::sort(clipped.begin(), clipped.end());
+    std::vector<std::pair<size_t, size_t>> merged;
+    merged.reserve(clipped.size());
+    for (const auto & [b, e] : clipped) {
+        if (!merged.empty() && b <= merged.back().second) {
+            merged.back().second = std::max(merged.back().second, e);
+        } else {
+            merged.emplace_back(b, e);
+        }
+    }
+    return merged;
+}
+
 std::vector<std::pair<size_t, size_t>> chat_input_spans_from_json(const json & data) {
     std::vector<std::pair<size_t, size_t>> spans;
     const auto it = data.find("chat_input_spans");
@@ -809,7 +834,12 @@ std::vector<std::pair<size_t, size_t>> chat_input_spans_from_json(const json & d
         return spans;
     }
     for (const auto & s : *it) {
-        if (s.is_array() && s.size() == 2 && s[0].is_number_unsigned() && s[1].is_number_unsigned()) {
+        if (s.is_array() && s.size() == 2 && s[0].is_number_integer() && s[1].is_number_integer()) {
+            const bool b_ok = s[0].is_number_unsigned() || s[0].get<int64_t>() >= 0;
+            const bool e_ok = s[1].is_number_unsigned() || s[1].get<int64_t>() >= 0;
+            if (!b_ok || !e_ok) {
+                continue;
+            }
             const size_t b = s[0].get<size_t>();
             const size_t e = s[1].get<size_t>();
             if (e > b) {
@@ -817,17 +847,51 @@ std::vector<std::pair<size_t, size_t>> chat_input_spans_from_json(const json & d
             }
         }
     }
-    std::sort(spans.begin(), spans.end());
-    return spans;
+    return coalesce_input_spans(spans, std::numeric_limits<size_t>::max());
 }
 
 namespace {
 // texts of control and unknown tokens (those parse_special = false does not match), bucketed by first byte,
-// longest first; built once per vocab
+// longest first; built once per vocab and verified against pointer-reuse across unload/reload
+struct control_token_probe {
+    llama_token      id   = LLAMA_TOKEN_NULL;
+    llama_token_attr attr = LLAMA_TOKEN_ATTR_UNDEFINED;
+    std::string      text;
+};
+
 struct control_token_index {
-    int32_t n_tokens = 0;
+    int32_t                                   n_tokens   = 0;
+    enum llama_vocab_type                     vocab_type = LLAMA_VOCAB_TYPE_NONE;
+    llama_token                               bos        = LLAMA_TOKEN_NULL;
+    llama_token                               eos        = LLAMA_TOKEN_NULL;
+    llama_token                               eot        = LLAMA_TOKEN_NULL;
+    llama_token                               pad        = LLAMA_TOKEN_NULL;
+    llama_token                               sep        = LLAMA_TOKEN_NULL;
+    std::vector<control_token_probe>          probes;
     std::array<std::vector<std::string>, 256> by_first_byte;
 };
+
+static bool control_token_index_matches(const control_token_index & entry, const llama_vocab * vocab) {
+    if (entry.n_tokens   != llama_vocab_n_tokens(vocab) ||
+        entry.vocab_type != llama_vocab_type(vocab)     ||
+        entry.bos        != llama_vocab_bos(vocab)      ||
+        entry.eos        != llama_vocab_eos(vocab)      ||
+        entry.eot        != llama_vocab_eot(vocab)      ||
+        entry.pad        != llama_vocab_pad(vocab)      ||
+        entry.sep        != llama_vocab_sep(vocab)) {
+        return false;
+    }
+    for (const auto & p : entry.probes) {
+        if (llama_vocab_get_attr(vocab, p.id) != p.attr) {
+            return false;
+        }
+        const char * text = llama_vocab_get_text(vocab, p.id);
+        if (text == nullptr || p.text != text) {
+            return false;
+        }
+    }
+    return true;
+}
 }
 
 static const control_token_index & get_control_token_index(const llama_vocab * vocab) {
@@ -836,12 +900,21 @@ static const control_token_index & get_control_token_index(const llama_vocab * v
 
     std::lock_guard<std::mutex> lock(mutex);
     auto & entry = cache[vocab];
-    const int32_t n_tokens = llama_vocab_n_tokens(vocab);
-    if (!entry || entry->n_tokens != n_tokens) {
+    if (!entry || !control_token_index_matches(*entry, vocab)) {
         entry = std::make_unique<control_token_index>();
-        entry->n_tokens = n_tokens;
+        const int32_t n_tokens = llama_vocab_n_tokens(vocab);
+        entry->n_tokens   = n_tokens;
+        entry->vocab_type = llama_vocab_type(vocab);
+        entry->bos        = llama_vocab_bos(vocab);
+        entry->eos        = llama_vocab_eos(vocab);
+        entry->eot        = llama_vocab_eot(vocab);
+        entry->pad        = llama_vocab_pad(vocab);
+        entry->sep        = llama_vocab_sep(vocab);
+
+        std::vector<control_token_probe> all_ctrl;
         for (llama_token id = 0; id < n_tokens; ++id) {
-            if (!(llama_vocab_get_attr(vocab, id) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN))) {
+            const llama_token_attr attr = llama_vocab_get_attr(vocab, id);
+            if (!(attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN))) {
                 continue;
             }
             const char * text = llama_vocab_get_text(vocab, id);
@@ -849,6 +922,17 @@ static const control_token_index & get_control_token_index(const llama_vocab * v
                 continue;
             }
             entry->by_first_byte[(uint8_t) text[0]].emplace_back(text);
+            all_ctrl.push_back({ id, attr, text });
+        }
+        if (all_ctrl.size() <= 8) {
+            entry->probes = std::move(all_ctrl);
+        } else {
+            for (size_t i = 0; i < 4; ++i) {
+                entry->probes.push_back(all_ctrl[i]);
+            }
+            for (size_t i = all_ctrl.size() - 4; i < all_ctrl.size(); ++i) {
+                entry->probes.push_back(all_ctrl[i]);
+            }
         }
         for (auto & bucket : entry->by_first_byte) {
             std::sort(bucket.begin(), bucket.end(), [](const std::string & a, const std::string & b) {
@@ -864,14 +948,13 @@ std::vector<std::pair<size_t, size_t>> find_control_spellings_in_spans(
         const std::string & prompt,
         const std::vector<std::pair<size_t, size_t>> & input_spans) {
     std::vector<std::pair<size_t, size_t>> found;
-    if (input_spans.empty()) {
+    if (input_spans.empty() || prompt.empty()) {
         return found;
     }
+    const auto merged = coalesce_input_spans(input_spans, prompt.size());
     const auto & index = get_control_token_index(vocab);
-    size_t prev_end = 0;
-    for (const auto & [span_begin, span_end_raw] : input_spans) {
-        const size_t span_end = std::min(span_end_raw, prompt.size());
-        size_t pos = std::max(span_begin, prev_end);
+    for (const auto & [span_begin, span_end] : merged) {
+        size_t pos = span_begin;
         while (pos < span_end) {
             size_t len = 0;
             for (const auto & text : index.by_first_byte[(uint8_t) prompt[pos]]) {
@@ -887,7 +970,6 @@ std::vector<std::pair<size_t, size_t>> find_control_spellings_in_spans(
                 pos++;
             }
         }
-        prev_end = std::max(prev_end, span_end);
     }
     return found;
 }
@@ -932,7 +1014,7 @@ server_tokens tokenize_chat_prompt(
     const std::string marker = get_media_marker();
 
     server_tokens result(llama_tokens(), mctx != nullptr);
-    if (llama_vocab_get_add_bos(vocab)) {
+    if (llama_vocab_get_add_bos(vocab) && llama_vocab_bos(vocab) != LLAMA_TOKEN_NULL) {
         result.push_back(llama_vocab_bos(vocab));
     }
 
@@ -981,7 +1063,7 @@ server_tokens tokenize_chat_prompt(
     if (mctx != nullptr && i_bm != bitmaps_c_ptr.size()) {
         throw std::runtime_error("number of media markers in prompt does not match number of media files");
     }
-    if (llama_vocab_get_add_eos(vocab)) {
+    if (llama_vocab_get_add_eos(vocab) && llama_vocab_eos(vocab) != LLAMA_TOKEN_NULL) {
         result.push_back(llama_vocab_eos(vocab));
     }
     return result;

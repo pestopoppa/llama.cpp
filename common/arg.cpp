@@ -126,10 +126,12 @@ bool common_arg::get_value_from_env(std::string & output) const {
         // for compatibility, we need to check LLAMA_ARG_NO_ env as well
         std::string neg_env = env;
         string_replace_all(neg_env, "LLAMA_ARG_", "LLAMA_ARG_NO_");
-        char * neg_value = std::getenv(neg_env.c_str());
-        if (neg_value) {
-            output = "0"; // falsey
-            return true;
+        if (neg_env != env) {
+            char * neg_value = std::getenv(neg_env.c_str());
+            if (neg_value) {
+                output = "0"; // falsey
+                return true;
+            }
         }
     }
     char * value = std::getenv(env);
@@ -145,7 +147,7 @@ bool common_arg::has_value_from_env() const {
         // for compatibility, we need to check LLAMA_ARG_NO_ env as well
         std::string neg_env = env;
         string_replace_all(neg_env, "LLAMA_ARG_", "LLAMA_ARG_NO_");
-        if (std::getenv(neg_env.c_str())) {
+        if (neg_env != env && std::getenv(neg_env.c_str())) {
             return true;
         }
     }
@@ -237,7 +239,9 @@ std::vector<std::string> common_arg::get_env() const {
         // for compatibility, we need to add LLAMA_ARG_NO_ variant
         std::string neg_env = env;
         string_replace_all(neg_env, "LLAMA_ARG_", "LLAMA_ARG_NO_");
-        result.push_back(neg_env);
+        if (neg_env != env) {
+            result.push_back(neg_env);
+        }
     }
     return result;
 }
@@ -3669,13 +3673,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_MTMD}).set_env("LLAMA_ARG_JINJA"));
     add_opt(common_arg(
         {"--chat-input-parse-special"},
-        "parse control-token spellings (e.g. <|im_end|>) inside chat message content, roles and tool data as\n"
-        "control tokens, as before input marking was honoured (default: tokenized as plain text; the template's\n"
-        "own markers and the raw /completion prompt always parse special tokens)",
-        [](common_params & params) {
-            params.chat_input_parse_special = true;
+        {"--no-chat-input-parse-special"},
+        string_format(
+            "parse control-token spellings (e.g. <|im_end|>) inside chat message content, roles and tool data as\n"
+            "control tokens, as before input marking was honoured (default: %s; when disabled, request data\n"
+            "tokenizes with parse_special=false while template markers and raw /completion keep parse_special=true)",
+            params.chat_input_parse_special ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.chat_input_parse_special = value;
         }
-    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_CHAT_INPUT_PARSE_SPECIAL"));
     add_opt(common_arg(
         {"--reasoning-format"}, "FORMAT",
         "controls whether thought tags are allowed and/or extracted from the response, and in which format they're returned; one of:\n"

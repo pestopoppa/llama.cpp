@@ -294,6 +294,11 @@ std::vector<server_tokens> tokenize_input_prompts(
 // The raw /completion prompt path does not use this.
 std::vector<std::pair<size_t, size_t>> chat_input_spans_from_json(const json & data);
 
+// sort, clip to [0, max_end), and merge overlapping or adjacent input spans
+std::vector<std::pair<size_t, size_t>> coalesce_input_spans(
+        const std::vector<std::pair<size_t, size_t>> & input_spans,
+        size_t max_end);
+
 // byte ranges of control-token spellings (the tokens parse_special = false refuses to match) that lie
 // entirely inside one of input_spans, longest match first
 std::vector<std::pair<size_t, size_t>> find_control_spellings_in_spans(

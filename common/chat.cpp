@@ -881,6 +881,34 @@ static void foreach_parameter(const json &                                      
     }
 }
 
+// sort, clip to [0, size), and merge overlapping or adjacent spans so a control-token spelling split
+// across two contiguous is_input parts cannot evade span containment
+static void common_chat_coalesce_input_spans(std::vector<std::pair<size_t, size_t>> & spans, size_t size) {
+    if (spans.empty()) {
+        return;
+    }
+    std::vector<std::pair<size_t, size_t>> clipped;
+    clipped.reserve(spans.size());
+    for (const auto & [b, e] : spans) {
+        const size_t nb = std::min(b, size);
+        const size_t ne = std::min(e, size);
+        if (ne > nb) {
+            clipped.emplace_back(nb, ne);
+        }
+    }
+    std::sort(clipped.begin(), clipped.end());
+    std::vector<std::pair<size_t, size_t>> merged;
+    merged.reserve(clipped.size());
+    for (const auto & [b, e] : clipped) {
+        if (!merged.empty() && b <= merged.back().second) {
+            merged.back().second = std::max(merged.back().second, e);
+        } else {
+            merged.emplace_back(b, e);
+        }
+    }
+    spans = std::move(merged);
+}
+
 // drop the first `skip` bytes from span coordinates and clip them to [0, size)
 static void common_chat_shift_input_spans(std::vector<std::pair<size_t, size_t>> & spans, size_t skip, size_t size) {
     std::vector<std::pair<size_t, size_t>> out;
@@ -891,6 +919,7 @@ static void common_chat_shift_input_spans(std::vector<std::pair<size_t, size_t>>
             out.emplace_back(nb, ne);
         }
     }
+    common_chat_coalesce_input_spans(out, size);
     spans = std::move(out);
 }
 
@@ -946,7 +975,13 @@ static std::string common_chat_template_direct_apply_impl(
     std::vector<std::pair<size_t, size_t>> input_spans;
     for (const auto & part : parts->val_str.parts) {
         if (part.is_input && !part.val.empty()) {
-            input_spans.emplace_back(result.size(), result.size() + part.val.size());
+            const size_t b = result.size();
+            const size_t e = b + part.val.size();
+            if (!input_spans.empty() && b <= input_spans.back().second) {
+                input_spans.back().second = std::max(input_spans.back().second, e);
+            } else {
+                input_spans.emplace_back(b, e);
+            }
         }
         result += part.val;
     }
@@ -2988,6 +3023,7 @@ static void common_chat_attach_input_spans(
         std::sort(tail_spans.begin(), tail_spans.end());
         data.input_spans.insert(data.input_spans.end(), tail_spans.begin(), tail_spans.end());
     }
+    common_chat_coalesce_input_spans(data.input_spans, prompt.size());
 }
 
 static common_chat_params common_chat_templates_apply_jinja(const struct common_chat_templates *        tmpls,
