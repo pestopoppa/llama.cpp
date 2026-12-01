@@ -1,6 +1,7 @@
 #include "llama-kv-cache.h"
 #include "llama-kv-rot-plan.h"
 #include "llama-kv-prev-tokens.h"
+#include "llama-kvq-kmean.h"
 
 #include "llama-impl.h"
 #include "llama-io.h"
@@ -119,7 +120,7 @@ llama_kv_cache::llama_kv_cache(
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
             ggml_init_params params = {
-                /*.mem_size   =*/ size_t(2u*(1 + n_stream)*n_layer*ggml_tensor_overhead()),
+                /*.mem_size   =*/ size_t((2u*(1 + n_stream) + 2u)*n_layer*ggml_tensor_overhead()),
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -166,6 +167,53 @@ llama_kv_cache::llama_kv_cache(
     }
 
     const bool is_mla = hparams.is_mla();
+
+    // KVQ-KMEAN-STATIC-SUB-1: strictly opt-in static per-channel post-RoPE K-mean subtraction (LLAMA_KVQ_KMEAN_FILE).
+    // When unset/empty, zero I/O, zero allocations, zero graph changes.
+    llama_kvq_kmean_table kmean_tbl;
+    bool                  kmean_active = false;
+    const float           kmean_eff_softcap = hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f;
+    uint32_t              kmean_full_attn_total = 0;
+    uint32_t              kmean_layers_applied  = 0;
+    uint32_t              kmean_layers_sinks    = 0;
+    if (const char * kmean_path = llama_kvq_kmean_env_path(getenv("LLAMA_KVQ_KMEAN_FILE"))) {
+        if (is_mla) {
+            LLAMA_LOG_WARN("llama_kvq_kmean: disabled for MLA cache (path='%s')\n", kmean_path);
+        } else if (kmean_eff_softcap != 0.0f) {
+            LLAMA_LOG_WARN("llama_kvq_kmean: disabled for model with logit_softcap=%.4f (softmax shift-invariance requires softcap=0, path='%s')\n",
+                    kmean_eff_softcap, kmean_path);
+        } else {
+            std::string kmean_err;
+            if (!llama_kvq_kmean_load_file(kmean_path, kmean_tbl, kmean_err)) {
+                LLAMA_LOG_ERROR("llama_kvq_kmean: failed to load '%s': %s (disabled)\n", kmean_path, kmean_err.c_str());
+            } else {
+                std::vector<uint32_t> fa_layers;
+                std::vector<uint32_t> fa_n_head_kv;
+                std::vector<uint32_t> fa_head_dim;
+                for (uint32_t il = 0; il < n_layer; ++il) {
+                    if (!hparams.has_kv(il) || hparams.is_recr(il) || hparams.is_swa(il)) {
+                        continue;
+                    }
+                    if (filter && !filter(il)) {
+                        continue;
+                    }
+                    fa_layers.push_back(il);
+                    fa_n_head_kv.push_back(hparams.n_head_kv(il));
+                    fa_head_dim.push_back(hparams.n_embd_head_k(il));
+                }
+                if (fa_layers.empty()) {
+                    LLAMA_LOG_DEBUG("llama_kvq_kmean: cache has 0 full-attention layers, skipping '%s'\n", kmean_path);
+                } else if (!llama_kvq_kmean_validate_model(
+                        kmean_tbl, hparams.n_layer(), hparams.n_layer_all,
+                        fa_layers, fa_n_head_kv, fa_head_dim, kmean_err)) {
+                    LLAMA_LOG_ERROR("llama_kvq_kmean: dimension mismatch for '%s': %s (disabled)\n",
+                            kmean_path, kmean_err.c_str());
+                } else {
+                    kmean_active = true;
+                }
+            }
+        }
+    }
 
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
@@ -249,9 +297,27 @@ llama_kv_cache::llama_kv_cache(
             v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
         }
 
+        ggml_tensor * k_mean = nullptr;
+        if (kmean_active && has_k) {
+            const bool is_full_attn = !hparams.is_recr(il) && !hparams.is_swa(il) && hparams.has_kv(il);
+            if (is_full_attn && il < kmean_tbl.n_layer) {
+                ++kmean_full_attn_total;
+                const bool has_sinks = il < model.layers.size() && model.layers[il].attn_sinks != nullptr;
+                if (has_sinks) {
+                    ++kmean_layers_sinks;
+                }
+                const bool nonzero = kmean_tbl.layer_has_nonzero(il);
+                if (llama_kvq_kmean_layer_eligible(is_full_attn, is_mla, kmean_eff_softcap, has_sinks, nonzero)) {
+                    k_mean = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kmean_tbl.head_dim, kmean_tbl.n_head_kv);
+                    ggml_format_name(k_mean, "cache_%sk_mean_l%d", name_tag, il);
+                    ++kmean_layers_applied;
+                }
+            }
+        }
+
         map_layer_ids[il] = layers.size();
 
-        layers.push_back({ il, k, v, k_stream, v_stream, });
+        layers.push_back({ il, k, v, k_stream, v_stream, k_mean });
 
         if (const auto * lsa_map = llama_lsa_cpu::get_map()) {
             if (n_stream == 1 && has_k &&
@@ -308,6 +374,24 @@ llama_kv_cache::llama_kv_cache(
 
         ggml_backend_buffer_clear(buf, 0);
         ctxs_bufs.emplace_back(std::move(ctx), buf);
+    }
+
+    if (kmean_active && kmean_layers_applied > 0) {
+        if (!hparams.no_alloc) {
+            for (const auto & layer : layers) {
+                if (layer.k_mean != nullptr && layer.il < kmean_tbl.n_layer) {
+                    const float * src = kmean_tbl.layer_data(layer.il);
+                    if (src != nullptr) {
+                        ggml_backend_tensor_set(layer.k_mean, src, 0, ggml_nbytes(layer.k_mean));
+                    }
+                }
+            }
+        }
+        LLAMA_LOG_INFO("llama_kvq_kmean: enabled from %s (applied to %u/%u full-attn layers, zero-cost softmax shift-invariance verified: softcap=0 sinks=%s)\n",
+                kmean_tbl.source_path.c_str(),
+                kmean_layers_applied,
+                kmean_full_attn_total,
+                kmean_layers_sinks == 0 ? "none" : "skipped-per-layer");
     }
 
     for (auto it = lsa_states.begin(); it != lsa_states.end(); ) {
@@ -3917,6 +4001,18 @@ llama_lsa_cpu::layer_state * llama_kv_cache::get_lsa(int32_t il) const {
 
 llama_lsa_cpu::layer_state * llama_kv_cache_context::get_lsa(int32_t il) const {
     return kv->get_lsa(il);
+}
+
+ggml_tensor * llama_kv_cache::get_k_mean(int32_t il) const {
+    auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return nullptr;
+    }
+    return layers[it->second].k_mean;
+}
+
+ggml_tensor * llama_kv_cache_context::get_k_mean(int32_t il) const {
+    return kv->get_k_mean(il);
 }
 
 ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il) const {

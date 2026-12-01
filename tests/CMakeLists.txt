@@ -685,6 +685,9 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     # C27R6-CHAMPION-DEFAULTS-ON: verify all promoted MI210/E22 default-ON knobs, =0 kill-switches & default-OFF guards
     llama_build_and_test(test-c27r6-champion-defaults.cpp)
     target_include_directories(test-c27r6-champion-defaults PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+    # KVQ-KMEAN-STATIC-SUB-1: static post-RoPE K-mean centering shift-invariance, Q4_0 KL proof, live CPU graph & fail-closed guards
+    llama_build_and_test(test-kvq-kmean-static-sub.cpp)
+    target_include_directories(test-kvq-kmean-static-sub PRIVATE ${PROJECT_SOURCE_DIR}/src)
 endif()
 
 llama_build(test-export-graph-ops.cpp)

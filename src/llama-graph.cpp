@@ -3546,6 +3546,18 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * lsa_q = q_cur;
     ggml_tensor * lsa_k = k_cur;
 
+    // KVQ-KMEAN-STATIC-SUB-1: static per-channel post-RoPE K-mean subtraction before KV quantization.
+    // Zero-cost softmax shift invariance holds exactly when logit_softcap == 0 and sinks == nullptr.
+    if (sinks == nullptr && (!hparams.attn_soft_cap || hparams.f_attn_logit_softcapping == 0.0f)) {
+        if (ggml_tensor * k_mean = mctx_cur->get_k_mean(il)) {
+            if (k_cur && k_cur->type == GGML_TYPE_F32 &&
+                    k_cur->ne[0] == k_mean->ne[0] && k_cur->ne[1] == k_mean->ne[1]) {
+                k_cur = ggml_sub(ctx0, k_cur, k_mean);
+                cb(k_cur, "Kcur_kmean_sub", il);
+            }
+        }
+    }
+
     if (inp->self_k_rot) {
         q_cur = llama_mul_mat_hadamard(ctx0, q_cur, inp->self_k_rot);
         k_cur = llama_mul_mat_hadamard(ctx0, k_cur, inp->self_k_rot);
@@ -3958,6 +3970,21 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * kq_mask) const {
     const bool is_swa = hparams.is_swa(il);
 
+    const auto * mctx_iswa = inp->mctx;
+    const auto * mctx_cur = is_swa ? mctx_iswa->get_swa() : mctx_iswa->get_base();
+
+    // KVQ-KMEAN-STATIC-SUB-1: static per-channel post-RoPE K-mean subtraction before KV quantization
+    // on non-SWA full-attention layers when logit_softcap == 0 and sinks == nullptr.
+    if (!is_swa && k_cur && sinks == nullptr && (!hparams.attn_soft_cap || hparams.f_attn_logit_softcapping == 0.0f)) {
+        if (ggml_tensor * k_mean = mctx_cur->get_k_mean(il)) {
+            if (k_cur->type == GGML_TYPE_F32 &&
+                    k_cur->ne[0] == k_mean->ne[0] && k_cur->ne[1] == k_mean->ne[1]) {
+                k_cur = ggml_sub(ctx0, k_cur, k_mean);
+                cb(k_cur, "Kcur_kmean_sub", il);
+            }
+        }
+    }
+
     auto * k_rot = is_swa ? inp->self_k_rot_swa : inp->self_k_rot;
     auto * v_rot = is_swa ? inp->self_v_rot_swa : inp->self_v_rot;
 
@@ -3984,10 +4011,6 @@ ggml_tensor * llm_graph_context::build_attn(
     if (v_cur) {
         ggml_build_forward_expand(gf, v_cur);
     }
-
-    const auto * mctx_iswa = inp->mctx;
-
-    const auto * mctx_cur = is_swa ? mctx_iswa->get_swa() : mctx_iswa->get_base();
 
     // optionally store to KV cache
     if (k_cur) {

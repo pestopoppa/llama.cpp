@@ -139,6 +139,9 @@ public:
     // LSA-CPU-SPARSE state of model layer il, nullptr when not active
     llama_lsa_cpu::layer_state * get_lsa(int32_t il) const;
 
+    // KVQ-KMEAN-STATIC-SUB-1: static per-channel post-RoPE K mean [head_dim, n_head_kv] F32 (nullptr when OFF)
+    ggml_tensor * get_k_mean(int32_t il) const;
+
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
@@ -378,6 +381,9 @@ private:
 
         std::vector<ggml_tensor *> k_stream;
         std::vector<ggml_tensor *> v_stream;
+
+        // KVQ-KMEAN-STATIC-SUB-1: static per-channel post-RoPE K mean [head_dim, n_head_kv] F32 (nullptr unless LLAMA_KVQ_KMEAN_FILE enabled)
+        ggml_tensor * k_mean = nullptr;
     };
 
     bool v_trans = true;  // the value tensor is transposed
@@ -533,6 +539,9 @@ public:
     ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
 
     llama_lsa_cpu::layer_state * get_lsa(int32_t il) const;
+
+    // KVQ-KMEAN-STATIC-SUB-1: static per-channel post-RoPE K mean [head_dim, n_head_kv] F32 (nullptr when OFF)
+    ggml_tensor * get_k_mean(int32_t il) const;
 
     // store k_cur and v_cur in the cache based on the provided head location
     // note: the heads in k_cur and v_cur should be laid out contiguously in memory
