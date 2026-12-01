@@ -34,6 +34,7 @@
 #include "../ggml/src/ggml-backend-impl.h"
 #include "../ggml/src/ggml-cuda/cpy-batch-plan.h"
 #include "../ggml/src/ggml-cuda/inkling2-fuse-plan.h"
+#include "../ggml/src/ggml-cuda/mmid-compact-plan.h"
 #include "../ggml/src/ggml-cuda/mmid-graph-cap.h"
 
 #include <algorithm>
@@ -1437,6 +1438,237 @@ static void test_ctrl_apply_par_and_iq2s_bit_exact() {
     }
 }
 
+static void test_mmid_compact_wpr_v3() {
+    printf("[test_mmid_compact_wpr_v3]\n");
+    using namespace ggml_mmid_compact_detail;
+
+    // 1) Env parsing & contract invariants
+    CHECK(MMID_COMPACT_LDS_BYTES == 2048);
+    CHECK(sizeof(mmid_compact_pair) == 32);
+    CHECK(MMID_COMPACT_HARD_MAX_PAIRS == 4096);
+    CHECK(parse_compact_wpr_mode_env(nullptr) == 1);
+    CHECK(parse_compact_wpr_mode_env("")      == 1);
+    CHECK(parse_compact_wpr_mode_env("1")     == 1);
+    CHECK(parse_compact_wpr_mode_env("2")     == 2);
+    CHECK(parse_compact_wpr_mode_env("9")     == 2);
+    CHECK(parse_compact_wpr_mode_env("0")     == 0);
+    CHECK(parse_compact_wpr_mode_env("-1")    == 0);
+
+    // 2) Eligibility across all 12 supported types, mode=1/2/0, batch bounds, alignment & expert limits
+    const ggml_type supported[] = {
+        GGML_TYPE_IQ4_NL, GGML_TYPE_Q4_0,    GGML_TYPE_MXFP4,
+        GGML_TYPE_IQ3_S,  GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_XXS,
+        GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,   GGML_TYPE_IQ1_S,
+        GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K,    GGML_TYPE_Q5_K,
+    };
+    for (ggml_type t : supported) {
+        const int64_t qk = ggml_blck_size(t);
+        const int64_t ne00 = (qk == 32) ? 1152 : 2304; // Inkling-2-Mini exact K shapes
+        CHECK(mmid_compact_wpr_type_supported(t) == true);
+        CHECK(compact_wpr_plan_applies(t, ne00, 64,  8, 1) == false);
+        CHECK(compact_wpr_plan_applies(t, ne00, 64,  9, 1) == true);
+        CHECK(compact_wpr_plan_applies(t, ne00, 64, 24, 1) == true);
+        CHECK(compact_wpr_plan_applies(t, ne00, 64, 32, 1) == true);
+        CHECK(compact_wpr_plan_applies(t, ne00, 64, 33, 1) == false);
+        CHECK(compact_wpr_plan_applies(t, ne00, 64,  3, 2) == false);
+        CHECK(compact_wpr_plan_applies(t, ne00, 64,  4, 2) == true);
+        CHECK(compact_wpr_plan_applies(t, ne00, 64,  8, 2) == true);
+        CHECK(compact_wpr_plan_applies(t, ne00, 64, 24, 0) == false);
+        CHECK(compact_wpr_plan_applies(t, ne00 + 1, 64, 24, 1) == false); // unaligned K
+        CHECK(compact_wpr_plan_applies(t, ne00, 512, 32, 1) == true);
+        CHECK(compact_wpr_plan_applies(t, ne00, 513, 32, 1) == false);    // >512 experts
+    }
+    for (ggml_type bad : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_IQ1_M }) {
+        CHECK(mmid_compact_wpr_type_supported(bad) == false);
+        CHECK(compact_wpr_plan_applies(bad, 2304, 64, 24, 1) == false);
+    }
+
+    // 3) Exhaustive bijection + ordering + bound + reuse audit of mmid_compact_pairs_host_ref
+    struct compact_case {
+        int n_experts;
+        int n_tokens;
+        int n_used;
+        int ids_stride;
+        int pattern; // 0=random distinct, 1=all-shared hot-spot, 2=skewed power-law
+    };
+    const compact_case cases[] = {
+        {  64,  4,  8,  8, 0 },
+        {  64,  8,  8,  8, 0 },
+        {  64,  9,  8, 64, 0 }, // strided view of 64-col argsort
+        {  64, 16,  8,  8, 2 },
+        {  64, 24,  8, 64, 0 }, // Inkling-2-Mini np=4 nmax=5 (B=24)
+        {  64, 32,  8,  8, 0 }, // Inkling-2-Mini np=4 nmax=7 (B=32)
+        {  64, 32,  8,  8, 1 }, // worst-case full overlap (all 32 tokens pick same 8 experts)
+        { 128, 24,  8, 16, 2 },
+        { 512, 32, 10, 16, 0 }, // max-capacity 512 experts
+        { 512, 32,  8, 16, 1 },
+    };
+
+    uint64_t rng = 0x5EED1234CAFEBEEFull;
+    auto next_u32 = [&]() -> uint32_t {
+        rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+        return static_cast<uint32_t>(rng >> 32);
+    };
+
+    for (const auto & tc : cases) {
+        std::vector<int32_t> ids((size_t) tc.n_tokens * tc.ids_stride, -1);
+        std::vector<int32_t> perm(tc.n_experts);
+        for (int e = 0; e < tc.n_experts; ++e) perm[e] = e;
+
+        for (int t = 0; t < tc.n_tokens; ++t) {
+            if (tc.pattern == 1) {
+                for (int s = 0; s < tc.n_used; ++s) {
+                    ids[(size_t) t * tc.ids_stride + s] = (s * 7) % tc.n_experts;
+                }
+            } else {
+                const int pool = (tc.pattern == 2) ? std::min(tc.n_experts, tc.n_used * 3) : tc.n_experts;
+                for (int s = 0; s < tc.n_used; ++s) {
+                    const int j = s + (int) (next_u32() % (uint32_t) (pool - s));
+                    std::swap(perm[s], perm[j]);
+                    ids[(size_t) t * tc.ids_stride + s] = perm[s];
+                }
+            }
+        }
+
+        const int max_pairs = mmid_compact_max_pairs(tc.n_experts, tc.n_tokens, tc.n_used);
+        CHECK(max_pairs > 0 && max_pairs <= MMID_COMPACT_HARD_MAX_PAIRS);
+        std::vector<mmid_compact_pair> pairs(max_pairs);
+        const uint32_t active = mmid_compact_pairs_host_ref(
+            ids.data(), pairs.data(), tc.n_experts, tc.n_tokens, tc.n_used, tc.ids_stride, max_pairs);
+        CHECK(active > 0u && active <= static_cast<uint32_t>(max_pairs));
+
+        std::vector<int> seen((size_t) tc.n_tokens * tc.n_used, 0);
+        int prev_expert = -1;
+        int prev_tok    = -1;
+        for (uint32_t p = 0; p < active; ++p) {
+            const auto & pr = pairs[p];
+            CHECK(pr.expert_id >= 0 && pr.expert_id < tc.n_experts);
+            CHECK(pr.count >= 1u && pr.count <= static_cast<uint32_t>(MMID_COMPACT_GROUP_MAX));
+            CHECK(mmid_compact_host_popcnt32(pr.token_mask) == pr.count);
+            CHECK(pr.expert_id >= prev_expert);
+            if (pr.expert_id > prev_expert) {
+                prev_tok = -1;
+            }
+            for (uint32_t k = 0; k < pr.count; ++k) {
+                const uint32_t tok  = mmid_compact_entry_token(pr.entries[k]);
+                const uint32_t slot = mmid_compact_entry_slot(pr.entries[k]);
+                CHECK(tok < static_cast<uint32_t>(tc.n_tokens));
+                CHECK(slot < static_cast<uint32_t>(tc.n_used));
+                CHECK((int) tok > prev_tok);
+                prev_tok = (int) tok;
+                CHECK((pr.token_mask & (1u << tok)) != 0u);
+                CHECK(ids[(size_t) tok * tc.ids_stride + slot] == pr.expert_id);
+                seen[(size_t) tok * tc.n_used + slot] += 1;
+            }
+            prev_expert = pr.expert_id;
+        }
+        for (uint32_t p = active; p < static_cast<uint32_t>(max_pairs); ++p) {
+            CHECK(pairs[p].expert_id == -1 && pairs[p].count == 0u && pairs[p].token_mask == 0u);
+        }
+        for (int v : seen) {
+            CHECK(v == 1);
+        }
+        if (tc.n_experts == 64 && tc.n_tokens == 24 && tc.pattern == 0) {
+            printf("  Ink2 B=24 top-8 E=64: raw_evals=%d -> compacted_pairs=%u (max_pairs=%d, %.2fx weight reuse)\n",
+                   tc.n_tokens * tc.n_used, active, max_pairs,
+                   (double) (tc.n_tokens * tc.n_used) / (double) active);
+            CHECK(active < static_cast<uint32_t>(tc.n_tokens * tc.n_used));
+        }
+    }
+
+    // 4) Exact FP32 packed-tail compact WPR host model parity (both vdr4 rem=4 [36 blks] & qk256 rem=1 [9 blks],
+    //    both nchannels_y=1 [gate_up] and nchannels_y=n_used [down], plus odd nrows_x=19 tail bounds!)
+    for (int mode = 0; mode < 2; ++mode) {
+        const int n_blocks    = (mode == 0) ? 36 : 9;  // vdr4 K=1152 (32+4) vs qk256 K=2304 (8+1)
+        const int tail_rem    = (mode == 0) ? 4  : 1;
+        const int kbx_full    = n_blocks - tail_rem;
+        const int n_experts   = 16;
+        const int n_tokens    = 24;
+        const int n_used      = 4;
+        const int nchannels_y = (mode == 0) ? n_used : 1; // down vs gate_up
+        const int nrows_x     = 19; // intentionally not a multiple of 8 or 16!
+
+        std::vector<int32_t> ids((size_t) n_tokens * n_used);
+        std::vector<int32_t> perm(n_experts);
+        for (int e = 0; e < n_experts; ++e) perm[e] = e;
+        for (int t = 0; t < n_tokens; ++t) {
+            for (int s = 0; s < n_used; ++s) {
+                const int j = s + (int) (next_u32() % (uint32_t) (n_experts - s));
+                std::swap(perm[s], perm[j]);
+                ids[(size_t) t * n_used + s] = perm[s];
+            }
+        }
+
+        // Per-block dot contributions: w[e, r, b] * x[tok, cy, b]
+        std::vector<float> w((size_t) n_experts * nrows_x * n_blocks);
+        std::vector<float> x((size_t) n_tokens * nchannels_y * n_blocks);
+        for (size_t i = 0; i < w.size(); ++i) w[i] = 0.05f * std::sin(0.13f * (float) (i + 1));
+        for (size_t i = 0; i < x.size(); ++i) x[i] = 0.07f * std::cos(0.17f * (float) (i + 3));
+
+        std::vector<float> dst_ref((size_t) n_tokens * n_used * nrows_x, -999.0f);
+        std::vector<float> dst_cmp((size_t) n_tokens * n_used * nrows_x, -999.0f);
+
+        for (int t = 0; t < n_tokens; ++t) {
+            for (int s = 0; s < n_used; ++s) {
+                const int e  = ids[(size_t) t * n_used + s];
+                const int cy = s % nchannels_y;
+                for (int r = 0; r < nrows_x; ++r) {
+                    float acc = 0.0f;
+                    for (int b = 0; b < n_blocks; ++b) {
+                        acc += w[((size_t) e * nrows_x + r) * n_blocks + b] *
+                               x[((size_t) t * nchannels_y + cy) * n_blocks + b];
+                    }
+                    dst_ref[((size_t) t * n_used + s) * nrows_x + r] = acc;
+                }
+            }
+        }
+
+        const int max_pairs = mmid_compact_max_pairs(n_experts, n_tokens, n_used);
+        std::vector<mmid_compact_pair> pairs(max_pairs);
+        const uint32_t active = mmid_compact_pairs_host_ref(
+            ids.data(), pairs.data(), n_experts, n_tokens, n_used, n_used, max_pairs);
+
+        for (uint32_t p = 0; p < active; ++p) {
+            const auto & pr = pairs[p];
+            for (int r = 0; r < nrows_x; ++r) {
+                float main_acc[MMID_COMPACT_GROUP_MAX] = {};
+                float tail_acc[MMID_COMPACT_GROUP_MAX] = {};
+                for (int b = 0; b < kbx_full; ++b) {
+                    const float wb = w[((size_t) pr.expert_id * nrows_x + r) * n_blocks + b];
+                    for (uint32_t g = 0; g < pr.count; ++g) {
+                        const uint32_t tok  = mmid_compact_entry_token(pr.entries[g]);
+                        const uint32_t slot = mmid_compact_entry_slot(pr.entries[g]);
+                        const uint32_t cy   = slot % static_cast<uint32_t>(nchannels_y);
+                        main_acc[g] += wb * x[((size_t) tok * nchannels_y + cy) * n_blocks + b];
+                    }
+                }
+                for (int b = kbx_full; b < n_blocks; ++b) {
+                    const float wb = w[((size_t) pr.expert_id * nrows_x + r) * n_blocks + b];
+                    for (uint32_t g = 0; g < pr.count; ++g) {
+                        const uint32_t tok  = mmid_compact_entry_token(pr.entries[g]);
+                        const uint32_t slot = mmid_compact_entry_slot(pr.entries[g]);
+                        const uint32_t cy   = slot % static_cast<uint32_t>(nchannels_y);
+                        tail_acc[g] += wb * x[((size_t) tok * nchannels_y + cy) * n_blocks + b];
+                    }
+                }
+                for (uint32_t g = 0; g < pr.count; ++g) {
+                    const uint32_t tok  = mmid_compact_entry_token(pr.entries[g]);
+                    const uint32_t slot = mmid_compact_entry_slot(pr.entries[g]);
+                    dst_cmp[((size_t) tok * n_used + slot) * nrows_x + r] = main_acc[g] + tail_acc[g];
+                }
+            }
+        }
+
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < dst_ref.size(); ++i) {
+            max_diff = std::max(max_diff, std::fabs(dst_ref[i] - dst_cmp[i]));
+        }
+        printf("  packed-tail compact model (%s, nrows=%d, cy=%d): max_abs_diff=%.2e\n",
+               mode == 0 ? "vdr4 rem=4" : "qk256 rem=1", nrows_x, nchannels_y, max_diff);
+        CHECK(max_diff < 1e-6f);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1447,6 +1679,7 @@ int main() {
     test_ink2_fuse_multiseq_ns4_c7r();
     test_mmid_hip_graph_cap_v3();
     test_ctrl_apply_par_and_iq2s_bit_exact();
+    test_mmid_compact_wpr_v3();
 
     synth_ink2_cfg   tcfg;
     synth_dspark_cfg dcfg;

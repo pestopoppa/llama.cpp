@@ -73,6 +73,7 @@
 #include "ggml-cuda/gdn-sublayer.cuh"
 #include "ggml-cuda/inkling2-fuse.cuh"
 #include "ggml-cuda/mmid-graph-cap.h"
+#include "ggml-cuda/mmid.cuh"
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
@@ -789,6 +790,12 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         CUDA_CHECK(cudaDeviceSynchronize());
         CUDA_CHECK(cudaFree(h20_src1_buf));
         h20_src1_buf = nullptr;
+    }
+    if (mmid_compact_buf != nullptr) {
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaFree(mmid_compact_buf));
+        mmid_compact_buf = nullptr;
     }
     if (gdn_sublayer_conv_counts != nullptr || gdn_sublayer_rms_counts != nullptr || gdn_sublayer_rms_ss != nullptr) {
         ggml_cuda_set_device(device);
@@ -2284,6 +2291,16 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
     if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
         static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
+#if defined(GGML_USE_HIP)
+        // INK2-V3 CDNA2 Expert-Grouped Packed-Tail Compact WPR MUL_MAT_ID (GGML_HIP_MMID_COMPACT_WPR):
+        // Default ON for B in [9, 32] (=2 enables [4, 32], =0 reverts cleanly to V2).
+        if (ne03 == 1 && ne13 == 1 && ne3 == 1 &&
+            ggml_cuda_mmid_compact_wpr_applies(src0->type, ne00, ne02, ne2, cc)) {
+            ggml_cuda_log_mul_mat_route("MMVQ_MMID_COMPACT_WPR", src0, src1, dst, cc, ne2);
+            ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst);
+            return;
+        }
+#endif
         // AK-MMID-SPLIT16: only for ne2 in 9..16 with GGML_CUDA_MMVQ_MOE_SPLIT16=1; ne2 <= 8 dispatch below is the original.
         if (ne2 > MMVQ_MAX_BATCH_SIZE && ne2 <= MMVQ_MOE_SPLIT16_MAX_BATCH && ggml_is_quantized(src0->type) &&
                 ggml_cuda_mmvq_moe_split16_enabled() && ggml_cuda_mmvq_mmid_effective_max_batch(src0->type, cc) >= ne2) {
@@ -3122,8 +3139,16 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
             const int mmvq_mmid_max = node->ne[2] > MMVQ_MAX_BATCH_SIZE ?
                 ggml_cuda_mmvq_mmid_effective_max_batch(src0->type, cc) : get_mmvq_mmid_max_batch(src0->type, cc);
             const int hip_graph_max = ggml_cuda_mmid_graph_detail::hip_graph_mmid_max_ne2();
+#if defined(GGML_USE_HIP)
+            const bool compact_wpr_ok = src0->ne[3] == 1 && src1->ne[3] == 1 && node->ne[3] == 1 &&
+                src1->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
+                node->ne[2] <= hip_graph_max &&
+                ggml_cuda_mmid_compact_wpr_applies(src0->type, src0->ne[0], src0->ne[2], node->ne[2], cc);
+#else
+            const bool compact_wpr_ok = false;
+#endif
             const bool mmq_ok = ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/ src0->ne[2]);
-            if (!ggml_cuda_mmid_graph_detail::mmid_is_graph_compatible(
+            if (!compact_wpr_ok && !ggml_cuda_mmid_graph_detail::mmid_is_graph_compatible(
                     src0->type, src1->type, node->type, node->ne[2], mmvq_mmid_max, mmq_ok, hip_graph_max)) {
                 // CUBLAS_MMID or unsupported type/batch would synchronize the stream, so disable CUDA/HIP graphs.
                 use_cuda_graph = false;
@@ -5417,6 +5442,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     if (!use_cuda_graph || cuda_graph_update_required) {
         ggml_cuda_gdn_sublayer_prepare(*cuda_ctx, cgraph);
+        ggml_cuda_mmid_compact_prepare(*cuda_ctx, cgraph);
     }
 
     if (use_cuda_graph && cuda_graph_update_required) {

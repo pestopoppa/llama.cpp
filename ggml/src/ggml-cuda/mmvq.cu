@@ -1,4 +1,5 @@
 #include "mmvq.cuh"
+#include "mmid.cuh"
 #include "mmq-q8-m1.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
@@ -2465,6 +2466,861 @@ static __global__ void mul_mat_vec_q_lowquant_wpr_moe_qk256(
     NO_DEVICE_CODE;
 #endif // defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
 }
+
+// ====================================================================================================
+// INK2-MMVQ-CDNA2-MOE-COMPACT-WPR-V3:
+// CDNA2 (gfx90a) Expert-Grouped (G=4) Packed-Tail Compact WPR MoE kernels (GGML_HIP_MMID_COMPACT_WPR).
+// Consumes the on-device compacted [mmid_compact_pair[], n_pairs] emitted by mmid_compact_pairs_kernel
+// (zero host sync, 100% HIP-graph capturable, per-layer ids cache shared across gate_up + down_exps).
+// Reuses every expert weight block across up to G=4 tokens simultaneously (single weight load & single
+// dequant for IQ3_S/IQ4_XS/IQ4_NL/Q4_0/MXFP4; vL1d weight reuse for all other qk256 types), while
+// keeping packed-tail 100% lane efficiency for K=1152 (rem=4) & K=2304 (rem=1), <= 64 VGPR, 0 spills.
+// ====================================================================================================
+
+static const char mmid_compact_wpr_build_marker[] __attribute__((used)) =
+    "ggml-cuda: CDNA2 expert-grouped packed-tail compact WPR MoE INK2-MMVQ-CDNA2-MOE-COMPACT-WPR-V3 (GGML_HIP_MMID_COMPACT_WPR)";
+
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+
+static __device__ __forceinline__ void vec_dot_iq4_nl_q8_1_vdr4_g4(
+        const void * __restrict__ vbq,
+        const block_q8_1 * __restrict__ y0, const block_q8_1 * __restrict__ y1,
+        const block_q8_1 * __restrict__ y2, const block_q8_1 * __restrict__ y3,
+        const uint32_t count, const int kbx,
+        float & acc0, float & acc1, float & acc2, float & acc3) {
+    const block_iq4_nl * bq4 = (const block_iq4_nl *) vbq + kbx;
+    using iq4nl_u32x4_t = __attribute__((ext_vector_type(4))) uint32_t;
+    iq4nl_u32x4_t aux_q4;
+    __builtin_memcpy(&aux_q4, bq4->qs, sizeof(aux_q4));
+
+    const int * q8_0 = (const int *) y0->qs;
+    const int * q8_1 = (const int *) y1->qs;
+    const int * q8_2 = (const int *) y2->qs;
+    const int * q8_3 = (const int *) y3->qs;
+
+    int sumi0 = 0, sumi1 = 0, sumi2 = 0, sumi3 = 0;
+#pragma unroll
+    for (int l = 0; l < QI4_NL; ++l) {
+        const int2 v = get_int_from_table_16(static_cast<int>(aux_q4[l]), kvalues_iq4nl);
+        sumi0 = ggml_cuda_dp4a(v.x, q8_0[l + 0], sumi0);
+        sumi0 = ggml_cuda_dp4a(v.y, q8_0[l + 4], sumi0);
+        if (count > 1u) {
+            sumi1 = ggml_cuda_dp4a(v.x, q8_1[l + 0], sumi1);
+            sumi1 = ggml_cuda_dp4a(v.y, q8_1[l + 4], sumi1);
+        }
+        if (count > 2u) {
+            sumi2 = ggml_cuda_dp4a(v.x, q8_2[l + 0], sumi2);
+            sumi2 = ggml_cuda_dp4a(v.y, q8_2[l + 4], sumi2);
+        }
+        if (count > 3u) {
+            sumi3 = ggml_cuda_dp4a(v.x, q8_3[l + 0], sumi3);
+            sumi3 = ggml_cuda_dp4a(v.y, q8_3[l + 4], sumi3);
+        }
+    }
+    const float d_x = __half2float(bq4->d);
+    acc0 += (d_x * __low2float(y0->ds)) * float(sumi0);
+    if (count > 1u) { acc1 += (d_x * __low2float(y1->ds)) * float(sumi1); }
+    if (count > 2u) { acc2 += (d_x * __low2float(y2->ds)) * float(sumi2); }
+    if (count > 3u) { acc3 += (d_x * __low2float(y3->ds)) * float(sumi3); }
+}
+
+static __device__ __forceinline__ void vec_dot_mxfp4_q8_1_vdr4_g4(
+        const void * __restrict__ vbq,
+        const block_q8_1 * __restrict__ y0, const block_q8_1 * __restrict__ y1,
+        const block_q8_1 * __restrict__ y2, const block_q8_1 * __restrict__ y3,
+        const uint32_t count, const int kbx,
+        float & acc0, float & acc1, float & acc2, float & acc3) {
+    const block_mxfp4 * bq4 = (const block_mxfp4 *) vbq + kbx;
+    using mxfp4_u32x4_t = __attribute__((ext_vector_type(4))) uint32_t;
+    mxfp4_u32x4_t aux_q4;
+    __builtin_memcpy(&aux_q4, bq4->qs, sizeof(aux_q4));
+
+    const int * q8_0 = (const int *) y0->qs;
+    const int * q8_1 = (const int *) y1->qs;
+    const int * q8_2 = (const int *) y2->qs;
+    const int * q8_3 = (const int *) y3->qs;
+
+    int sumi0 = 0, sumi1 = 0, sumi2 = 0, sumi3 = 0;
+#pragma unroll
+    for (int l = 0; l < QI_MXFP4; ++l) {
+        const int2 v = get_int_from_table_16(static_cast<int>(aux_q4[l]), kvalues_mxfp4);
+        sumi0 = ggml_cuda_dp4a(v.x, q8_0[l + 0], sumi0);
+        sumi0 = ggml_cuda_dp4a(v.y, q8_0[l + 4], sumi0);
+        if (count > 1u) {
+            sumi1 = ggml_cuda_dp4a(v.x, q8_1[l + 0], sumi1);
+            sumi1 = ggml_cuda_dp4a(v.y, q8_1[l + 4], sumi1);
+        }
+        if (count > 2u) {
+            sumi2 = ggml_cuda_dp4a(v.x, q8_2[l + 0], sumi2);
+            sumi2 = ggml_cuda_dp4a(v.y, q8_2[l + 4], sumi2);
+        }
+        if (count > 3u) {
+            sumi3 = ggml_cuda_dp4a(v.x, q8_3[l + 0], sumi3);
+            sumi3 = ggml_cuda_dp4a(v.y, q8_3[l + 4], sumi3);
+        }
+    }
+    const float d_x = ggml_cuda_e8m0_to_fp32(bq4->e) * 0.5f;
+    acc0 += (d_x * __low2float(y0->ds)) * float(sumi0);
+    if (count > 1u) { acc1 += (d_x * __low2float(y1->ds)) * float(sumi1); }
+    if (count > 2u) { acc2 += (d_x * __low2float(y2->ds)) * float(sumi2); }
+    if (count > 3u) { acc3 += (d_x * __low2float(y3->ds)) * float(sumi3); }
+}
+
+static __device__ __forceinline__ void vec_dot_q4_0_q8_1_vdr4_g4(
+        const void * __restrict__ vbq,
+        const block_q8_1 * __restrict__ y0, const block_q8_1 * __restrict__ y1,
+        const block_q8_1 * __restrict__ y2, const block_q8_1 * __restrict__ y3,
+        const uint32_t count, const int kbx,
+        float & acc0, float & acc1, float & acc2, float & acc3) {
+    const block_q4_0 * bq4_0 = (const block_q4_0 *) vbq + kbx;
+    using q4_0_u32x2_t = __attribute__((ext_vector_type(2))) uint32_t;
+
+    const int * q8_0 = (const int *) y0->qs;
+    const int * q8_1 = (const int *) y1->qs;
+    const int * q8_2 = (const int *) y2->qs;
+    const int * q8_3 = (const int *) y3->qs;
+
+    int sumi0 = 0, sumi1 = 0, sumi2 = 0, sumi3 = 0;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        q4_0_u32x2_t vh;
+        __builtin_memcpy(&vh, bq4_0->qs + 8 * h, sizeof(vh));
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int i = 2 * h + j;
+            const uint32_t vi = (j == 0) ? vh[0] : vh[1];
+            uint32_t w0 = vi & 0x0f0f0f0fU;
+            w0 = (w0 & 0x07070707U) | (((~w0) & 0x08080808U) * 31U);
+            uint32_t w1 = (vi >> 4) & 0x0f0f0f0fU;
+            w1 = (w1 & 0x07070707U) | (((~w1) & 0x08080808U) * 31U);
+
+            sumi0 = ggml_cuda_dp4a(static_cast<int>(w0), q8_0[i + 0], sumi0);
+            sumi0 = ggml_cuda_dp4a(static_cast<int>(w1), q8_0[i + 4], sumi0);
+            if (count > 1u) {
+                sumi1 = ggml_cuda_dp4a(static_cast<int>(w0), q8_1[i + 0], sumi1);
+                sumi1 = ggml_cuda_dp4a(static_cast<int>(w1), q8_1[i + 4], sumi1);
+            }
+            if (count > 2u) {
+                sumi2 = ggml_cuda_dp4a(static_cast<int>(w0), q8_2[i + 0], sumi2);
+                sumi2 = ggml_cuda_dp4a(static_cast<int>(w1), q8_2[i + 4], sumi2);
+            }
+            if (count > 3u) {
+                sumi3 = ggml_cuda_dp4a(static_cast<int>(w0), q8_3[i + 0], sumi3);
+                sumi3 = ggml_cuda_dp4a(static_cast<int>(w1), q8_3[i + 4], sumi3);
+            }
+        }
+    }
+    const float d_x = __half2float(bq4_0->d);
+    acc0 += (d_x * __low2float(y0->ds)) * float(sumi0);
+    if (count > 1u) { acc1 += (d_x * __low2float(y1->ds)) * float(sumi1); }
+    if (count > 2u) { acc2 += (d_x * __low2float(y2->ds)) * float(sumi2); }
+    if (count > 3u) { acc3 += (d_x * __low2float(y3->ds)) * float(sumi3); }
+}
+
+template <ggml_type type>
+static __device__ __forceinline__ void mmvq_call_vdr4_cdna2_g4(
+        const void * __restrict__ vx,
+        const block_q8_1 * __restrict__ y0, const block_q8_1 * __restrict__ y1,
+        const block_q8_1 * __restrict__ y2, const block_q8_1 * __restrict__ y3,
+        const uint32_t count, const int kbx_row,
+        float & acc0, float & acc1, float & acc2, float & acc3) {
+    if constexpr (type == GGML_TYPE_IQ4_NL) {
+        vec_dot_iq4_nl_q8_1_vdr4_g4(vx, y0, y1, y2, y3, count, kbx_row, acc0, acc1, acc2, acc3);
+    } else if constexpr (type == GGML_TYPE_Q4_0) {
+        vec_dot_q4_0_q8_1_vdr4_g4(vx, y0, y1, y2, y3, count, kbx_row, acc0, acc1, acc2, acc3);
+    } else {
+        vec_dot_mxfp4_q8_1_vdr4_g4(vx, y0, y1, y2, y3, count, kbx_row, acc0, acc1, acc2, acc3);
+    }
+}
+
+static __device__ __forceinline__ void vec_dot_iq3_s_q8_1_grid_g4(
+        const void * __restrict__ vbq,
+        const block_q8_1 * __restrict__ y0, const block_q8_1 * __restrict__ y1,
+        const block_q8_1 * __restrict__ y2, const block_q8_1 * __restrict__ y3,
+        const uint32_t count, const int kbx, const int iqs,
+        const uint32_t * __restrict__ grid,
+        float & acc0, float & acc1, float & acc2, float & acc3) {
+    const block_iq3_s * bq3 = (const block_iq3_s *) vbq + kbx;
+
+    using iq3s_u32x2_t = __attribute__((ext_vector_type(2))) uint32_t;
+    iq3s_u32x2_t qs_packed;
+    __builtin_memcpy(&qs_packed, bq3->qs + 4 * iqs, sizeof(qs_packed));
+    const uint8_t * qs = (const uint8_t *) &qs_packed;
+
+    const int qh = bq3->qh[iqs / 2];
+
+    uint32_t signs_packed_32;
+    __builtin_memcpy(&signs_packed_32, bq3->signs + 4 * (iqs / 2), sizeof(signs_packed_32));
+
+    const int q8_off = iqs / 2;
+    int sumi0 = 0, sumi1 = 0, sumi2 = 0, sumi3 = 0;
+#pragma unroll
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+        const uint32_t g0 = grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)];
+        const uint32_t g1 = grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)];
+
+        const uint32_t s0 = (signs_packed_32 >> (4 * l0 + 0)) & 0x0Fu;
+        const uint32_t s1 = (signs_packed_32 >> (4 * l0 + 4)) & 0x0Fu;
+        const int grid_l  = iq3s_apply_signs_hip(g0, s0);
+        const int grid_h  = iq3s_apply_signs_hip(g1, s1);
+
+        sumi0 = ggml_cuda_dp4a(grid_l, get_int_b4(y0[q8_off].qs, l0 + 0), sumi0);
+        sumi0 = ggml_cuda_dp4a(grid_h, get_int_b4(y0[q8_off].qs, l0 + 1), sumi0);
+        if (count > 1u) {
+            sumi1 = ggml_cuda_dp4a(grid_l, get_int_b4(y1[q8_off].qs, l0 + 0), sumi1);
+            sumi1 = ggml_cuda_dp4a(grid_h, get_int_b4(y1[q8_off].qs, l0 + 1), sumi1);
+        }
+        if (count > 2u) {
+            sumi2 = ggml_cuda_dp4a(grid_l, get_int_b4(y2[q8_off].qs, l0 + 0), sumi2);
+            sumi2 = ggml_cuda_dp4a(grid_h, get_int_b4(y2[q8_off].qs, l0 + 1), sumi2);
+        }
+        if (count > 3u) {
+            sumi3 = ggml_cuda_dp4a(grid_l, get_int_b4(y3[q8_off].qs, l0 + 0), sumi3);
+            sumi3 = ggml_cuda_dp4a(grid_h, get_int_b4(y3[q8_off].qs, l0 + 1), sumi3);
+        }
+    }
+
+    const int   sc  = 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
+    const float d_x = __half2float(bq3->d);
+    acc0 += (d_x * __low2float(y0[q8_off].ds)) * float(sumi0 * sc);
+    if (count > 1u) { acc1 += (d_x * __low2float(y1[q8_off].ds)) * float(sumi1 * sc); }
+    if (count > 2u) { acc2 += (d_x * __low2float(y2[q8_off].ds)) * float(sumi2 * sc); }
+    if (count > 3u) { acc3 += (d_x * __low2float(y3[q8_off].ds)) * float(sumi3 * sc); }
+}
+
+static __device__ __forceinline__ void vec_dot_iq4_xs_q8_1_g4(
+        const void * __restrict__ vbq,
+        const block_q8_1 * __restrict__ y0, const block_q8_1 * __restrict__ y1,
+        const block_q8_1 * __restrict__ y2, const block_q8_1 * __restrict__ y3,
+        const uint32_t count, const int kbx, const int iqs,
+        float & acc0, float & acc1, float & acc2, float & acc3) {
+    const block_iq4_xs * bq4 = (const block_iq4_xs *) vbq + kbx;
+
+    const int q8_off = iqs / 4;
+    int sumi0 = 0, sumi1 = 0, sumi2 = 0, sumi3 = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int  aux_q4 = get_int_b4(bq4->qs, iqs + j);
+        const int2 v      = get_int_from_table_16(aux_q4, kvalues_iq4nl);
+
+        sumi0 = ggml_cuda_dp4a(v.x, get_int_b4(y0[q8_off].qs, j + 0), sumi0);
+        sumi0 = ggml_cuda_dp4a(v.y, get_int_b4(y0[q8_off].qs, j + 4), sumi0);
+        if (count > 1u) {
+            sumi1 = ggml_cuda_dp4a(v.x, get_int_b4(y1[q8_off].qs, j + 0), sumi1);
+            sumi1 = ggml_cuda_dp4a(v.y, get_int_b4(y1[q8_off].qs, j + 4), sumi1);
+        }
+        if (count > 2u) {
+            sumi2 = ggml_cuda_dp4a(v.x, get_int_b4(y2[q8_off].qs, j + 0), sumi2);
+            sumi2 = ggml_cuda_dp4a(v.y, get_int_b4(y2[q8_off].qs, j + 4), sumi2);
+        }
+        if (count > 3u) {
+            sumi3 = ggml_cuda_dp4a(v.x, get_int_b4(y3[q8_off].qs, j + 0), sumi3);
+            sumi3 = ggml_cuda_dp4a(v.y, get_int_b4(y3[q8_off].qs, j + 4), sumi3);
+        }
+    }
+
+    const int   ls  = ((bq4->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0F) | (((bq4->scales_h >> (iqs / 2)) & 0x03) << 4);
+    const int   sc  = ls - 32;
+    const float d_x = __half2float(bq4->d);
+    acc0 += (d_x * __low2float(y0[q8_off].ds)) * float(sumi0 * sc);
+    if (count > 1u) { acc1 += (d_x * __low2float(y1[q8_off].ds)) * float(sumi1 * sc); }
+    if (count > 2u) { acc2 += (d_x * __low2float(y2[q8_off].ds)) * float(sumi2 * sc); }
+    if (count > 3u) { acc3 += (d_x * __low2float(y3[q8_off].ds)) * float(sumi3 * sc); }
+}
+
+template <ggml_type type>
+static __device__ __forceinline__ void mmvq_call_qk256_cdna2_g4(
+        const void * __restrict__ vx,
+        const block_q8_1 * __restrict__ y0, const block_q8_1 * __restrict__ y1,
+        const block_q8_1 * __restrict__ y2, const block_q8_1 * __restrict__ y3,
+        const uint32_t count, const int kbx_row, const int kqs,
+        const uint32_t * __restrict__ s_iq3s_grid,
+        const uint32_t * __restrict__ s_iq3xxs_grid,
+        const uint2    * __restrict__ s_iq2xxs_grid,
+        const uint2    * __restrict__ s_iq2xs_grid,
+        const uint2    * __restrict__ s_iq2s_grid,
+        const uint32_t * __restrict__ s_iq1s_grid,
+        float & acc0, float & acc1, float & acc2, float & acc3) {
+    if constexpr (type == GGML_TYPE_IQ3_S) {
+        vec_dot_iq3_s_q8_1_grid_g4(vx, y0, y1, y2, y3, count, kbx_row, kqs, s_iq3s_grid, acc0, acc1, acc2, acc3);
+    } else if constexpr (type == GGML_TYPE_IQ4_XS) {
+        vec_dot_iq4_xs_q8_1_g4(vx, y0, y1, y2, y3, count, kbx_row, kqs, acc0, acc1, acc2, acc3);
+    } else {
+        // Non-unrolled branchless accumulation: avoids LLVM SwitchToLookupTable stack alloca (0 ScrB!),
+        // keeps <= 64 VGPR (8 w/s on gfx90a), and 100% vL1d weight-block reuse across all `count` tokens.
+#pragma unroll 1
+        for (uint32_t g = 0u; g < count; ++g) {
+            const block_q8_1 * yg = (g == 0u) ? y0 : (g == 1u) ? y1 : (g == 2u) ? y2 : y3;
+            const float val = mmvq_call_qk256_cdna2<type>(
+                vx, yg, kbx_row, kqs,
+                s_iq3s_grid, s_iq3xxs_grid, s_iq2xxs_grid, s_iq2xs_grid, s_iq2s_grid, s_iq1s_grid);
+            acc0 += (g == 0u) ? val : 0.0f;
+            acc1 += (g == 1u) ? val : 0.0f;
+            acc2 += (g == 2u) ? val : 0.0f;
+            acc3 += (g == 3u) ? val : 0.0f;
+        }
+    }
+}
+
+#endif // defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+
+template <ggml_type type, int c_tail_rem>
+__launch_bounds__(8 * 64, 1)
+static __global__ void mul_mat_vec_q_lowquant_wpr_moe_vdr4_compact(
+        const void * vx_ptr, const void * vy_ptr,
+        const mmid_compact_pair * pairs_ptr, const uint32_t * n_pairs_ptr, float * dst_ptr,
+        const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
+        const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
+        const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst) {
+    static_assert(type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q4_0 || type == GGML_TYPE_MXFP4,
+        "mul_mat_vec_q_lowquant_wpr_moe_vdr4_compact only supports IQ4_NL, Q4_0, MXFP4");
+    static_assert(c_tail_rem == 0 || c_tail_rem == 4, "c_tail_rem must be 0 or 4");
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+    constexpr int c_nwarps = 8;
+    constexpr int c_rpw    = 2;                // 1 row per half-wave -> 2 rows/warp
+    constexpr int c_rpb    = c_nwarps * c_rpw; // 16 rows/CTA
+
+    const uint32_t pair_idx = blockIdx.y;
+    ggml_cuda_pdl_sync();
+    if (pair_idx >= *n_pairs_ptr) {
+        ggml_cuda_pdl_lc();
+        return;
+    }
+
+    const mmid_compact_pair pair = pairs_ptr[pair_idx];
+    const uint32_t count = pair.count;
+    if (count == 0u || pair.expert_id < 0) {
+        ggml_cuda_pdl_lc();
+        return;
+    }
+
+    const void       * GGML_CUDA_RESTRICT vx     = vx_ptr;
+    const block_q8_1 * GGML_CUDA_RESTRICT y_base = (const block_q8_1 *) vy_ptr;
+    float            * GGML_CUDA_RESTRICT dst    = dst_ptr;
+
+    __shared__ float s_tail_lds[c_tail_rem > 0 ? c_rpb : 1][c_tail_rem > 0 ? MMID_COMPACT_GROUP_MAX : 1];
+
+    const uint32_t e0 = pair.entries[0];
+    const uint32_t t0 = mmid_compact_entry_token(e0);
+    const uint32_t s0 = mmid_compact_entry_slot(e0);
+    const block_q8_1 * y0 = y_base + fastmodulo(s0, nchannels_y) * stride_channel_y + t0 * stride_col_y;
+
+    const block_q8_1 * y1 = y0;
+    const block_q8_1 * y2 = y0;
+    const block_q8_1 * y3 = y0;
+    if (count > 1u) {
+        const uint32_t e1 = pair.entries[1];
+        y1 = y_base + fastmodulo(mmid_compact_entry_slot(e1), nchannels_y) * stride_channel_y
+                    + mmid_compact_entry_token(e1) * stride_col_y;
+    }
+    if (count > 2u) {
+        const uint32_t e2 = pair.entries[2];
+        y2 = y_base + fastmodulo(mmid_compact_entry_slot(e2), nchannels_y) * stride_channel_y
+                    + mmid_compact_entry_token(e2) * stride_col_y;
+    }
+    if (count > 3u) {
+        const uint32_t e3 = pair.entries[3];
+        y3 = y_base + fastmodulo(mmid_compact_entry_slot(e3), nchannels_y) * stride_channel_y
+                    + mmid_compact_entry_token(e3) * stride_col_y;
+    }
+
+    const int      lane    = static_cast<int>(threadIdx.x);
+    const int      warp    = static_cast<int>(threadIdx.y);
+    const int      half    = lane >> 5;
+    const int      sub32   = lane & 31;
+    const uint32_t row_cta = c_rpb * blockIdx.x;
+
+    const int kbx_base_cta     = static_cast<int>(static_cast<uint32_t>(pair.expert_id) * stride_channel_x + row_cta * stride_row_x);
+    const int blocks_per_row_x = static_cast<int>(ncols_x / 32u);
+    const int kbx_full         = blocks_per_row_x - c_tail_rem;
+
+    if constexpr (c_tail_rem == 4) {
+        if (warp == 0) {
+            const int r_tail = lane >> 2;
+            const int sub4   = lane & 3;
+            const int kbx_t  = kbx_full + sub4;
+            float tv0 = 0.0f, tv1 = 0.0f, tv2 = 0.0f, tv3 = 0.0f;
+            if (row_cta + static_cast<uint32_t>(r_tail) < nrows_x) {
+                mmvq_call_vdr4_cdna2_g4<type>(
+                    vx, y0 + kbx_t, y1 + kbx_t, y2 + kbx_t, y3 + kbx_t,
+                    count, kbx_base_cta + r_tail * static_cast<int>(stride_row_x) + kbx_t,
+                    tv0, tv1, tv2, tv3);
+            }
+            tv0 = warp_reduce_sum<4>(tv0);
+            if (count > 1u) { tv1 = warp_reduce_sum<4>(tv1); }
+            if (count > 2u) { tv2 = warp_reduce_sum<4>(tv2); }
+            if (count > 3u) { tv3 = warp_reduce_sum<4>(tv3); }
+            if (sub4 == 0) {
+                s_tail_lds[r_tail][0] = tv0;
+                if (count > 1u) { s_tail_lds[r_tail][1] = tv1; }
+                if (count > 2u) { s_tail_lds[r_tail][2] = tv2; }
+                if (count > 3u) { s_tail_lds[r_tail][3] = tv3; }
+            }
+        }
+    }
+
+    const int      row_local = 2 * warp + half;
+    const uint32_t row       = row_cta + static_cast<uint32_t>(row_local);
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    if (row < nrows_x) {
+        const int off_row = kbx_base_cta + row_local * static_cast<int>(stride_row_x);
+        for (int kbx = sub32; kbx < kbx_full; kbx += 32) {
+            mmvq_call_vdr4_cdna2_g4<type>(
+                vx, y0 + kbx, y1 + kbx, y2 + kbx, y3 + kbx,
+                count, off_row + kbx, acc0, acc1, acc2, acc3);
+        }
+    }
+
+    ggml_cuda_pdl_lc();
+
+    acc0 = warp_reduce_sum<32>(acc0);
+    if (count > 1u) { acc1 = warp_reduce_sum<32>(acc1); }
+    if (count > 2u) { acc2 = warp_reduce_sum<32>(acc2); }
+    if (count > 3u) { acc3 = warp_reduce_sum<32>(acc3); }
+
+    if constexpr (c_tail_rem == 4) {
+        __syncthreads();
+    }
+
+    if (sub32 == 0 && row < nrows_x) {
+        const uint32_t d0 = s0 * stride_channel_dst + t0 * stride_col_dst;
+        dst[d0 + row] = acc0 + ((c_tail_rem == 4) ? s_tail_lds[row_local][0] : 0.0f);
+        if (count > 1u) {
+            const uint32_t ep1 = pair.entries[1];
+            const uint32_t d1  = mmid_compact_entry_slot(ep1) * stride_channel_dst + mmid_compact_entry_token(ep1) * stride_col_dst;
+            dst[d1 + row] = acc1 + ((c_tail_rem == 4) ? s_tail_lds[row_local][1] : 0.0f);
+        }
+        if (count > 2u) {
+            const uint32_t ep2 = pair.entries[2];
+            const uint32_t d2  = mmid_compact_entry_slot(ep2) * stride_channel_dst + mmid_compact_entry_token(ep2) * stride_col_dst;
+            dst[d2 + row] = acc2 + ((c_tail_rem == 4) ? s_tail_lds[row_local][2] : 0.0f);
+        }
+        if (count > 3u) {
+            const uint32_t ep3 = pair.entries[3];
+            const uint32_t d3  = mmid_compact_entry_slot(ep3) * stride_channel_dst + mmid_compact_entry_token(ep3) * stride_col_dst;
+            dst[d3 + row] = acc3 + ((c_tail_rem == 4) ? s_tail_lds[row_local][3] : 0.0f);
+        }
+    }
+#else
+    GGML_UNUSED_VARS(vx_ptr, vy_ptr, pairs_ptr, n_pairs_ptr, dst_ptr, ncols_x, nchannels_y, nrows_x,
+        stride_row_x, stride_col_y, stride_col_dst, stride_channel_x, stride_channel_y, stride_channel_dst);
+    NO_DEVICE_CODE;
+#endif // defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+}
+
+template <ggml_type type, int c_nwarps, int c_tail_rem>
+__launch_bounds__(c_nwarps * 64, 1)
+static __global__ void mul_mat_vec_q_lowquant_wpr_moe_qk256_compact(
+        const void * vx_ptr, const void * vy_ptr,
+        const mmid_compact_pair * pairs_ptr, const uint32_t * n_pairs_ptr, float * dst_ptr,
+        const uint32_t ncols_x, const uint32_t nrows_x, const uint3 nchannels_y,
+        const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
+        const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst) {
+    static_assert(ggml_cuda_type_traits<type>::qk == 256, "qk must be 256");
+    constexpr int lpb = ggml_cuda_type_traits<type>::qi / get_vdr_mmvq(type);
+    static_assert(lpb == 8 || lpb == 16, "qi/vdr must be 8 (8 blocks/wave) or 16 (4 blocks/wave)");
+    static_assert(c_nwarps == 8, "c_nwarps must be 8 for compact qk256 WPR");
+    static_assert(c_tail_rem == 0 || c_tail_rem == 1, "c_tail_rem must be 0 or 1");
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+    constexpr int warp_size = 64;
+    constexpr int c_rpb     = c_nwarps; // 1 row/warp -> 8 rows/CTA
+    constexpr int vdr       = get_vdr_mmvq(type);
+    constexpr int bpi       = warp_size / lpb; // 8 for IQ1/IQ2/IQ3/IQ4_XS, 4 for Q4_K/Q5_K
+    constexpr int nthreads  = c_nwarps * warp_size;
+
+    const uint32_t pair_idx = blockIdx.y;
+    ggml_cuda_pdl_sync();
+    if (pair_idx >= *n_pairs_ptr) {
+        ggml_cuda_pdl_lc();
+        return;
+    }
+
+    const mmid_compact_pair pair = pairs_ptr[pair_idx];
+    const uint32_t count = pair.count;
+    if (count == 0u || pair.expert_id < 0) {
+        ggml_cuda_pdl_lc();
+        return;
+    }
+
+    const void       * GGML_CUDA_RESTRICT vx     = vx_ptr;
+    const block_q8_1 * GGML_CUDA_RESTRICT y_base = (const block_q8_1 *) vy_ptr;
+    float            * GGML_CUDA_RESTRICT dst    = dst_ptr;
+
+    const int lane = static_cast<int>(threadIdx.x);
+    const int warp = static_cast<int>(threadIdx.y);
+    const int tid  = warp * warp_size + lane;
+
+    [[maybe_unused]] uint32_t * s_iq3s_grid   = nullptr;
+    [[maybe_unused]] uint32_t * s_iq3xxs_grid = nullptr;
+    [[maybe_unused]] uint2    * s_iq2xxs_grid = nullptr;
+    [[maybe_unused]] uint2    * s_iq2xs_grid  = nullptr;
+    [[maybe_unused]] uint2    * s_iq2s_grid   = nullptr;
+    [[maybe_unused]] uint32_t * s_iq1s_grid   = nullptr;
+    if constexpr (type == GGML_TYPE_IQ3_S) {
+        __shared__ uint32_t iq3s_grid_lds[512];
+        if (tid < 512) {
+            iq3s_grid_lds[tid] = iq3s_grid[tid];
+        }
+        __syncthreads();
+        s_iq3s_grid = iq3s_grid_lds;
+    } else if constexpr (type == GGML_TYPE_IQ3_XXS) {
+        __shared__ uint32_t iq3xxs_grid_lds[256];
+        if (tid < 256) {
+            iq3xxs_grid_lds[tid] = iq3xxs_grid[tid];
+        }
+        __syncthreads();
+        s_iq3xxs_grid = iq3xxs_grid_lds;
+    } else if constexpr (type == GGML_TYPE_IQ2_XXS) {
+        __shared__ uint2 iq2xxs_grid_lds[256];
+        const uint2 * src_grid = (const uint2 *) iq2xxs_grid;
+        if (tid < 256) {
+            iq2xxs_grid_lds[tid] = src_grid[tid];
+        }
+        __syncthreads();
+        s_iq2xxs_grid = iq2xxs_grid_lds;
+    } else if constexpr (type == GGML_TYPE_IQ2_XS) {
+        __shared__ uint2 iq2xs_grid_lds[512];
+        const uint2 * src_grid = (const uint2 *) iq2xs_grid;
+        if (tid < 512) {
+            iq2xs_grid_lds[tid] = src_grid[tid];
+        }
+        __syncthreads();
+        s_iq2xs_grid = iq2xs_grid_lds;
+    } else if constexpr (type == GGML_TYPE_IQ2_S) {
+        __shared__ uint2 iq2s_grid_lds[1024];
+        const uint2 * src_grid = (const uint2 *) iq2s_grid;
+        for (int g = tid; g < 1024; g += nthreads) {
+            iq2s_grid_lds[g] = src_grid[g];
+        }
+        __syncthreads();
+        s_iq2s_grid = iq2s_grid_lds;
+    } else if constexpr (type == GGML_TYPE_IQ1_S) {
+        __shared__ uint32_t iq1s_grid_lds[2048];
+        for (int g = tid; g < 2048; g += nthreads) {
+            iq1s_grid_lds[g] = iq1s_grid_gpu[g];
+        }
+        __syncthreads();
+        s_iq1s_grid = iq1s_grid_lds;
+    }
+
+    __shared__ float s_tail_lds[c_tail_rem > 0 ? c_rpb : 1][c_tail_rem > 0 ? MMID_COMPACT_GROUP_MAX : 1];
+
+    const uint32_t e0 = pair.entries[0];
+    const block_q8_1 * y0 = y_base + fastmodulo(mmid_compact_entry_slot(e0), nchannels_y) * stride_channel_y
+                                   + mmid_compact_entry_token(e0) * stride_col_y;
+    const block_q8_1 * y1 = y0;
+    const block_q8_1 * y2 = y0;
+    const block_q8_1 * y3 = y0;
+    if (count > 1u) {
+        const uint32_t e1 = pair.entries[1];
+        y1 = y_base + fastmodulo(mmid_compact_entry_slot(e1), nchannels_y) * stride_channel_y
+                    + mmid_compact_entry_token(e1) * stride_col_y;
+    }
+    if (count > 2u) {
+        const uint32_t e2 = pair.entries[2];
+        y2 = y_base + fastmodulo(mmid_compact_entry_slot(e2), nchannels_y) * stride_channel_y
+                    + mmid_compact_entry_token(e2) * stride_col_y;
+    }
+    if (count > 3u) {
+        const uint32_t e3 = pair.entries[3];
+        y3 = y_base + fastmodulo(mmid_compact_entry_slot(e3), nchannels_y) * stride_channel_y
+                    + mmid_compact_entry_token(e3) * stride_col_y;
+    }
+
+    const uint32_t row_cta      = c_rpb * blockIdx.x;
+    const uint32_t row          = row_cta + static_cast<uint32_t>(warp);
+    const int      kbx_base_cta = static_cast<int>(static_cast<uint32_t>(pair.expert_id) * stride_channel_x + row_cta * stride_row_x);
+    const int      blocks_per_row_x = static_cast<int>(ncols_x / 256u);
+    const int      kbx_full         = blocks_per_row_x - c_tail_rem;
+
+    if constexpr (c_tail_rem == 1) {
+        constexpr int tail_warps = c_rpb / bpi; // 1 for lpb==8 (IQ1/2/3/4_XS), 2 for lpb==16 (Q4_K/Q5_K)
+        if (warp < tail_warps) {
+            const int r_tail = warp * bpi + (lane / lpb);
+            const int kqs_t  = vdr * (lane & (lpb - 1));
+            const int kby_t  = kbx_full * 8;
+            float tv0 = 0.0f, tv1 = 0.0f, tv2 = 0.0f, tv3 = 0.0f;
+            if (row_cta + static_cast<uint32_t>(r_tail) < nrows_x) {
+                mmvq_call_qk256_cdna2_g4<type>(
+                    vx, y0 + kby_t, y1 + kby_t, y2 + kby_t, y3 + kby_t,
+                    count, kbx_base_cta + r_tail * static_cast<int>(stride_row_x) + kbx_full, kqs_t,
+                    s_iq3s_grid, s_iq3xxs_grid, s_iq2xxs_grid, s_iq2xs_grid, s_iq2s_grid, s_iq1s_grid,
+                    tv0, tv1, tv2, tv3);
+            }
+            tv0 = warp_reduce_sum<lpb>(tv0);
+            if (count > 1u) { tv1 = warp_reduce_sum<lpb>(tv1); }
+            if (count > 2u) { tv2 = warp_reduce_sum<lpb>(tv2); }
+            if (count > 3u) { tv3 = warp_reduce_sum<lpb>(tv3); }
+            if ((lane & (lpb - 1)) == 0) {
+                s_tail_lds[r_tail][0] = tv0;
+                if (count > 1u) { s_tail_lds[r_tail][1] = tv1; }
+                if (count > 2u) { s_tail_lds[r_tail][2] = tv2; }
+                if (count > 3u) { s_tail_lds[r_tail][3] = tv3; }
+            }
+        }
+    }
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    if (row < nrows_x) {
+        const int kbx0    = lane / lpb;
+        const int kqs     = vdr * (lane & (lpb - 1));
+        const int off_row = kbx_base_cta + warp * static_cast<int>(stride_row_x);
+        for (int kbx = kbx0; kbx < kbx_full; kbx += bpi) {
+            const int kby = kbx * 8;
+            mmvq_call_qk256_cdna2_g4<type>(
+                vx, y0 + kby, y1 + kby, y2 + kby, y3 + kby,
+                count, off_row + kbx, kqs,
+                s_iq3s_grid, s_iq3xxs_grid, s_iq2xxs_grid, s_iq2xs_grid, s_iq2s_grid, s_iq1s_grid,
+                acc0, acc1, acc2, acc3);
+        }
+    }
+
+    ggml_cuda_pdl_lc();
+
+    acc0 = warp_reduce_sum<warp_size, true>(acc0);
+    if (count > 1u) { acc1 = warp_reduce_sum<warp_size, true>(acc1); }
+    if (count > 2u) { acc2 = warp_reduce_sum<warp_size, true>(acc2); }
+    if (count > 3u) { acc3 = warp_reduce_sum<warp_size, true>(acc3); }
+
+    if constexpr (c_tail_rem == 1) {
+        __syncthreads();
+    }
+
+    const uint32_t row_ep = c_rpb * blockIdx.x + static_cast<uint32_t>(warp);
+    if (lane == 0 && row_ep < nrows_x) {
+        const uint32_t ep0 = pair.entries[0];
+        const uint32_t d0  = mmid_compact_entry_slot(ep0) * stride_channel_dst + mmid_compact_entry_token(ep0) * stride_col_dst;
+        dst[d0 + row_ep] = acc0 + ((c_tail_rem == 1) ? s_tail_lds[warp][0] : 0.0f);
+        if (count > 1u) {
+            const uint32_t ep1 = pair.entries[1];
+            const uint32_t d1  = mmid_compact_entry_slot(ep1) * stride_channel_dst + mmid_compact_entry_token(ep1) * stride_col_dst;
+            dst[d1 + row_ep] = acc1 + ((c_tail_rem == 1) ? s_tail_lds[warp][1] : 0.0f);
+        }
+        if (count > 2u) {
+            const uint32_t ep2 = pair.entries[2];
+            const uint32_t d2  = mmid_compact_entry_slot(ep2) * stride_channel_dst + mmid_compact_entry_token(ep2) * stride_col_dst;
+            dst[d2 + row_ep] = acc2 + ((c_tail_rem == 1) ? s_tail_lds[warp][2] : 0.0f);
+        }
+        if (count > 3u) {
+            const uint32_t ep3 = pair.entries[3];
+            const uint32_t d3  = mmid_compact_entry_slot(ep3) * stride_channel_dst + mmid_compact_entry_token(ep3) * stride_col_dst;
+            dst[d3 + row_ep] = acc3 + ((c_tail_rem == 1) ? s_tail_lds[warp][3] : 0.0f);
+        }
+    }
+#else
+    GGML_UNUSED_VARS(vx_ptr, vy_ptr, pairs_ptr, n_pairs_ptr, dst_ptr, ncols_x, nrows_x, nchannels_y,
+        stride_row_x, stride_col_y, stride_col_dst, stride_channel_x, stride_channel_y, stride_channel_dst);
+    NO_DEVICE_CODE;
+#endif // defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+}
+
+template <ggml_type type>
+static void launch_moe_vdr4_compact(
+        const void * vx, const void * vy,
+        const mmid_compact_pair * pairs, const uint32_t * n_pairs, float * dst,
+        const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
+        const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
+        const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
+        const int max_pairs, cudaStream_t stream) {
+    const uint32_t nblocks_x = ncols_x / 32u;
+    const bool use_tail4 = (nblocks_x >= 36u && (nblocks_x % 32u) == 4u);
+    const dim3 block_nums((nrows_x + 15u) / 16u, static_cast<uint32_t>(max_pairs), 1u);
+    const dim3 block_dims(64u, 8u, 1u);
+    const ggml_cuda_kernel_launch_params lp(block_nums, block_dims, 0, stream);
+    if (use_tail4) {
+        ggml_cuda_kernel_launch(mul_mat_vec_q_lowquant_wpr_moe_vdr4_compact<type, 4>, lp,
+            vx, vy, pairs, n_pairs, dst, ncols_x, nchannels_y, nrows_x,
+            stride_row_x, stride_col_y, stride_col_dst, stride_channel_x, stride_channel_y, stride_channel_dst);
+    } else {
+        ggml_cuda_kernel_launch(mul_mat_vec_q_lowquant_wpr_moe_vdr4_compact<type, 0>, lp,
+            vx, vy, pairs, n_pairs, dst, ncols_x, nchannels_y, nrows_x,
+            stride_row_x, stride_col_y, stride_col_dst, stride_channel_x, stride_channel_y, stride_channel_dst);
+    }
+}
+
+template <ggml_type type>
+static void launch_moe_qk256_compact(
+        const void * vx, const void * vy,
+        const mmid_compact_pair * pairs, const uint32_t * n_pairs, float * dst,
+        const uint32_t ncols_x, const uint32_t nrows_x, const uint3 nchannels_y,
+        const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
+        const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
+        const int max_pairs, cudaStream_t stream) {
+    constexpr uint32_t bpi = 64u / (ggml_cuda_type_traits<type>::qi / get_vdr_mmvq(type));
+    const uint32_t nblocks_x = ncols_x / 256u;
+    const bool use_tail1 = (nblocks_x >= bpi + 1u && (nblocks_x % bpi) == 1u);
+    const dim3 block_nums((nrows_x + 7u) / 8u, static_cast<uint32_t>(max_pairs), 1u);
+    const dim3 block_dims(64u, 8u, 1u);
+    const ggml_cuda_kernel_launch_params lp(block_nums, block_dims, 0, stream);
+    if (use_tail1) {
+        ggml_cuda_kernel_launch(mul_mat_vec_q_lowquant_wpr_moe_qk256_compact<type, 8, 1>, lp,
+            vx, vy, pairs, n_pairs, dst, ncols_x, nrows_x, nchannels_y,
+            stride_row_x, stride_col_y, stride_col_dst, stride_channel_x, stride_channel_y, stride_channel_dst);
+    } else {
+        ggml_cuda_kernel_launch(mul_mat_vec_q_lowquant_wpr_moe_qk256_compact<type, 8, 0>, lp,
+            vx, vy, pairs, n_pairs, dst, ncols_x, nrows_x, nchannels_y,
+            stride_row_x, stride_col_y, stride_col_dst, stride_channel_x, stride_channel_y, stride_channel_dst);
+    }
+}
+
+static bool ggml_cuda_try_mul_mat_vec_q_moe_compact_wpr(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0, const void * src1_q8_1, const ggml_tensor * ids, float * dst_d,
+        const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
+        const int64_t ncols_dst, const int64_t nchannels_y, const int64_t nchannels_dst,
+        const int64_t s01, const int64_t stride_col_y, const int64_t stride_col_dst,
+        const int64_t s02, const int64_t stride_channel_y, const int64_t stride_channel_dst,
+        const int64_t ids_stride, const int64_t ne13, const int64_t ne3, cudaStream_t stream) {
+    const int device    = ggml_cuda_get_device();
+    const int cc        = ggml_cuda_info().devices[device].cc;
+    const int warp_size = ggml_cuda_info().devices[device].warp_size;
+    if (warp_size != 64 || ne03 != 1 || ne13 != 1 || ne3 != 1 ||
+        !ggml_cuda_mmid_compact_wpr_applies(src0->type, ne00, ne02, ncols_dst, cc)) {
+        return false;
+    }
+
+    const int n_experts     = static_cast<int>(ne02);
+    const int n_tokens      = static_cast<int>(ncols_dst);
+    const int n_expert_used = static_cast<int>(nchannels_dst);
+    const int max_pairs     = mmid_compact_max_pairs(n_experts, n_tokens, n_expert_used);
+    if (max_pairs <= 0 || max_pairs > MMID_COMPACT_HARD_MAX_PAIRS) {
+        return false;
+    }
+
+    ggml_cuda_pool_alloc<char> fallback_alloc(ctx.pool());
+    void * buf = ctx.mmid_compact_buf;
+    bool using_persistent = (buf != nullptr);
+    if (!using_persistent) {
+        bool capturing = false;
+#ifdef USE_CUDA_GRAPH
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(stream, &cap));
+        capturing = cap != cudaStreamCaptureStatusNone;
+#endif
+        if (!capturing) {
+            if (cudaMalloc(&ctx.mmid_compact_buf, MMID_COMPACT_PERSISTENT_BYTES) == cudaSuccess) {
+                buf = ctx.mmid_compact_buf;
+                using_persistent = true;
+            } else {
+                (void) cudaGetLastError();
+                ctx.mmid_compact_buf = nullptr;
+            }
+        }
+        if (buf == nullptr) {
+            buf = fallback_alloc.alloc(MMID_COMPACT_PERSISTENT_BYTES);
+        }
+    }
+
+    mmid_compact_pair * pairs_ptr   = reinterpret_cast<mmid_compact_pair *>(buf);
+    uint32_t          * n_pairs_ptr = reinterpret_cast<uint32_t *>(
+        reinterpret_cast<char *>(buf) + static_cast<size_t>(MMID_COMPACT_HARD_MAX_PAIRS) * sizeof(mmid_compact_pair));
+
+    const bool cache_hit = using_persistent &&
+        ctx.mmid_compact_key        == ids &&
+        ctx.mmid_compact_data       == ids->data &&
+        ctx.mmid_compact_strm       == stream &&
+        ctx.mmid_compact_epoch      == ctx.graph_compute_epoch &&
+        ctx.mmid_compact_n_experts  == n_experts &&
+        ctx.mmid_compact_n_tokens   == n_tokens &&
+        ctx.mmid_compact_n_used     == n_expert_used &&
+        ctx.mmid_compact_ids_stride == static_cast<int>(ids_stride) &&
+        ctx.mmid_compact_max_pairs  == max_pairs;
+
+    if (!cache_hit) {
+        ggml_cuda_launch_mmid_compact_pairs(
+            (const int32_t *) ids->data, pairs_ptr, n_pairs_ptr,
+            n_experts, n_tokens, n_expert_used, static_cast<int>(ids_stride), max_pairs, stream);
+        if (using_persistent) {
+            ctx.mmid_compact_key        = ids;
+            ctx.mmid_compact_data       = ids->data;
+            ctx.mmid_compact_strm       = stream;
+            ctx.mmid_compact_epoch      = ctx.graph_compute_epoch;
+            ctx.mmid_compact_n_experts  = n_experts;
+            ctx.mmid_compact_n_tokens   = n_tokens;
+            ctx.mmid_compact_n_used     = n_expert_used;
+            ctx.mmid_compact_ids_stride = static_cast<int>(ids_stride);
+            ctx.mmid_compact_max_pairs  = max_pairs;
+        }
+    }
+
+    const uint3 nchannels_y_fd = init_fastdiv_values(static_cast<uint32_t>(nchannels_y));
+    switch (src0->type) {
+        case GGML_TYPE_IQ4_NL:
+            launch_moe_vdr4_compact<GGML_TYPE_IQ4_NL>(
+                src0->data, src1_q8_1, pairs_ptr, n_pairs_ptr, dst_d,
+                ne00, nchannels_y_fd, ne01, s01, stride_col_y, stride_col_dst,
+                s02, stride_channel_y, stride_channel_dst, max_pairs, stream);
+            return true;
+        case GGML_TYPE_Q4_0:
+            launch_moe_vdr4_compact<GGML_TYPE_Q4_0>(
+                src0->data, src1_q8_1, pairs_ptr, n_pairs_ptr, dst_d,
+                ne00, nchannels_y_fd, ne01, s01, stride_col_y, stride_col_dst,
+                s02, stride_channel_y, stride_channel_dst, max_pairs, stream);
+            return true;
+        case GGML_TYPE_MXFP4:
+            launch_moe_vdr4_compact<GGML_TYPE_MXFP4>(
+                src0->data, src1_q8_1, pairs_ptr, n_pairs_ptr, dst_d,
+                ne00, nchannels_y_fd, ne01, s01, stride_col_y, stride_col_dst,
+                s02, stride_channel_y, stride_channel_dst, max_pairs, stream);
+            return true;
+        case GGML_TYPE_IQ3_S:
+            launch_moe_qk256_compact<GGML_TYPE_IQ3_S>(
+                src0->data, src1_q8_1, pairs_ptr, n_pairs_ptr, dst_d,
+                ne00, ne01, nchannels_y_fd, s01, stride_col_y, stride_col_dst,
+                s02, stride_channel_y, stride_channel_dst, max_pairs, stream);
+            return true;
+        case GGML_TYPE_IQ3_XXS:
+            launch_moe_qk256_compact<GGML_TYPE_IQ3_XXS>(
+                src0->data, src1_q8_1, pairs_ptr, n_pairs_ptr, dst_d,
+                ne00, ne01, nchannels_y_fd, s01, stride_col_y, stride_col_dst,
+                s02, stride_channel_y, stride_channel_dst, max_pairs, stream);
+            return true;
+        case GGML_TYPE_IQ2_XXS:
+            launch_moe_qk256_compact<GGML_TYPE_IQ2_XXS>(
+                src0->data, src1_q8_1, pairs_ptr, n_pairs_ptr, dst_d,
+                ne00, ne01, nchannels_y_fd, s01, stride_col_y, stride_col_dst,
+                s02, stride_channel_y, stride_channel_dst, max_pairs, stream);
+            return true;
+        case GGML_TYPE_IQ2_XS:
+            launch_moe_qk256_compact<GGML_TYPE_IQ2_XS>(
+                src0->data, src1_q8_1, pairs_ptr, n_pairs_ptr, dst_d,
+                ne00, ne01, nchannels_y_fd, s01, stride_col_y, stride_col_dst,
+                s02, stride_channel_y, stride_channel_dst, max_pairs, stream);
+            return true;
+        case GGML_TYPE_IQ2_S:
+            launch_moe_qk256_compact<GGML_TYPE_IQ2_S>(
+                src0->data, src1_q8_1, pairs_ptr, n_pairs_ptr, dst_d,
+                ne00, ne01, nchannels_y_fd, s01, stride_col_y, stride_col_dst,
+                s02, stride_channel_y, stride_channel_dst, max_pairs, stream);
+            return true;
+        case GGML_TYPE_IQ1_S:
+            launch_moe_qk256_compact<GGML_TYPE_IQ1_S>(
+                src0->data, src1_q8_1, pairs_ptr, n_pairs_ptr, dst_d,
+                ne00, ne01, nchannels_y_fd, s01, stride_col_y, stride_col_dst,
+                s02, stride_channel_y, stride_channel_dst, max_pairs, stream);
+            return true;
+        case GGML_TYPE_IQ4_XS:
+            launch_moe_qk256_compact<GGML_TYPE_IQ4_XS>(
+                src0->data, src1_q8_1, pairs_ptr, n_pairs_ptr, dst_d,
+                ne00, ne01, nchannels_y_fd, s01, stride_col_y, stride_col_dst,
+                s02, stride_channel_y, stride_channel_dst, max_pairs, stream);
+            return true;
+        case GGML_TYPE_Q4_K:
+            launch_moe_qk256_compact<GGML_TYPE_Q4_K>(
+                src0->data, src1_q8_1, pairs_ptr, n_pairs_ptr, dst_d,
+                ne00, ne01, nchannels_y_fd, s01, stride_col_y, stride_col_dst,
+                s02, stride_channel_y, stride_channel_dst, max_pairs, stream);
+            return true;
+        case GGML_TYPE_Q5_K:
+            launch_moe_qk256_compact<GGML_TYPE_Q5_K>(
+                src0->data, src1_q8_1, pairs_ptr, n_pairs_ptr, dst_d,
+                ne00, ne01, nchannels_y_fd, s01, stride_col_y, stride_col_dst,
+                s02, stride_channel_y, stride_channel_dst, max_pairs, stream);
+            return true;
+        default:
+            return false;
+    }
+}
 #endif // defined(GGML_USE_HIP)
 
 template<ggml_type type>
@@ -3438,7 +4294,9 @@ void ggml_cuda_mul_mat_vec_q(
     GGML_ASSERT(        nb0        == ts_dst);
     GGML_ASSERT(!ids || ids->nb[0] == ggml_type_size(ids->type));
 
-    GGML_ASSERT(!ids || ne12 <= MMVQ_MAX_BATCH_SIZE || (ggml_cuda_mmvq_moe_split16_enabled() && ne12 <= MMVQ_MOE_SPLIT16_MAX_BATCH));
+    GGML_ASSERT(!ids || ne12 <= MMVQ_MAX_BATCH_SIZE ||
+        (ggml_cuda_mmvq_moe_split16_enabled() && ne12 <= MMVQ_MOE_SPLIT16_MAX_BATCH) ||
+        (ggml_cuda_mmid_compact_wpr_enabled() && ne12 <= MMID_COMPACT_MAX_TOKENS));
 
     const float   * src1_d =       (const float   *) src1->data;
     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
@@ -3509,7 +4367,8 @@ void ggml_cuda_mul_mat_vec_q(
     bool reuse_src1_q8_1 = false;
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GRAPHS)
     const int64_t total_rows = ne11 * ne12;
-    const bool moe_reuse_ok = ids == nullptr || (mmvq_q8_1_reuse_moe_enabled() && total_rows <= MMVQ_MOE_SPLIT16_MAX_BATCH);
+    const int64_t moe_reuse_max = ggml_cuda_mmid_compact_wpr_enabled() ? MMID_COMPACT_MAX_TOKENS : MMVQ_MOE_SPLIT16_MAX_BATCH;
+    const bool moe_reuse_ok = ids == nullptr || (mmvq_q8_1_reuse_moe_enabled() && total_rows <= moe_reuse_max);
     const bool dense_rows_ok = (ids != nullptr) ||
         (ne12 == 1 && (ne11 == 1 || (mmvq_q8_1_reuse_batch_enabled() && ne11 <= MMVQ_MAX_BATCH_SIZE)));
     const bool cache_eligible = ctx.curr_stream_no == 0 && moe_reuse_ok && dense_rows_ok &&
@@ -3624,6 +4483,17 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t stride_channel_y   = ids ? s11  : s12;
 
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
+
+#if defined(GGML_USE_HIP)
+    if (ids != nullptr && fusion == nullptr &&
+        ggml_cuda_try_mul_mat_vec_q_moe_compact_wpr(
+            ctx, src0, src1_q8_1, ids, dst_d,
+            ne00, ne01, ne02, ne03, ncols_dst, nchannels_y, nchannels_dst,
+            s01, stride_col_y, stride_col_dst, s02, stride_channel_y, stride_channel_dst,
+            ids_stride, ne13, ne3, stream)) {
+        return;
+    }
+#endif
 
     mul_mat_vec_q_switch_type(
         src0->data, src0->type, src1_q8_1, ids_d, fusion_local, dst_d, ne00,

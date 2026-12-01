@@ -1,0 +1,266 @@
+#pragma once
+
+// INK2-V3 CDNA2 Expert-Grouped Packed-Tail Compact WPR MUL_MAT_ID (GGML_HIP_MMID_COMPACT_WPR):
+// Shared host/device contract for the 2,052 B LDS bitmask expert-pair compaction kernel
+// (n_experts <= 512, n_tokens <= 32, G = 4 tokens/group, zero host sync, HIP-graph capturable)
+// and packed-tail CDNA2 WPR consumers (mul_mat_vec_q_lowquant_wpr_moe_{vdr4,qk256}_compact).
+//
+// Env toggle GGML_HIP_MMID_COMPACT_WPR:
+//   1 (default ON): active for B in [9, 32] (np=4 verify B=12..32, np=2 verify B=12..16, np=8 B=32)
+//                   where Inkling-2-Mini (64 experts, top-8) achieves 1.5x-4.0x expert weight reuse.
+//   2:              active for B in [4, 32] (allows MI210 A/B testing on pp4/pp8 np=1 verify).
+//   0:              OFF (reverts cleanly to V2 WPR for B<=16 and graphed MMQ_MMID for B>16).
+
+#include "ggml.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#    define MMID_COMPACT_HD __host__ __device__ __forceinline__
+#else
+#    define MMID_COMPACT_HD inline
+#endif
+
+static constexpr int MMID_COMPACT_MAX_EXPERTS       = 512;
+static constexpr int MMID_COMPACT_MAX_TOKENS        = 32;
+static constexpr int MMID_COMPACT_GROUP_MAX         = 4;
+static constexpr int MMID_COMPACT_DEFAULT_MIN_BATCH = 9;
+static constexpr int MMID_COMPACT_WIDE_MIN_BATCH    = 4;
+static constexpr int MMID_COMPACT_DEFAULT_MAX_BATCH = 32;
+static constexpr int MMID_COMPACT_HARD_MAX_PAIRS    = MMID_COMPACT_MAX_EXPERTS * (MMID_COMPACT_MAX_TOKENS / MMID_COMPACT_GROUP_MAX); // 4096
+
+// Exact 2,048 B (2 KiB) static LDS layout (fits 32 WGs/CU = 8 w/s on gfx90a):
+//   - expert_mask[512] : 512 experts x 32-bit token presence bitmask = 2,048 B
+struct mmid_compact_lds_state {
+    uint32_t expert_mask[MMID_COMPACT_MAX_EXPERTS];
+};
+
+static constexpr int MMID_COMPACT_LDS_BYTES = static_cast<int>(sizeof(mmid_compact_lds_state));
+static_assert(MMID_COMPACT_LDS_BYTES == 2048, "mmid_compact_lds_state must be exactly 2,048 bytes (2 KiB)");
+
+// Cacheline-friendly 32-byte compacted expert-group descriptor emitted on-device.
+// Each active group holds up to G = 4 tokens sharing the SAME expert_id in strictly ascending order.
+struct mmid_compact_pair {
+    int32_t  expert_id;                        // [0, n_experts), or -1 if inactive tail
+    uint32_t count;                            // [1, MMID_COMPACT_GROUP_MAX], or 0 if inactive tail
+    uint32_t token_mask;                       // 32-bit bitmask of tokens in this group (popcnt == count)
+    uint32_t _pad;                             // 16-byte alignment padding
+    uint32_t entries[MMID_COMPACT_GROUP_MAX];  // packed (token_idx << 16) | slot_idx for c in [0, count)
+};
+static_assert(sizeof(mmid_compact_pair) == 32, "mmid_compact_pair must be 32 bytes");
+
+static constexpr size_t MMID_COMPACT_PERSISTENT_BYTES =
+    static_cast<size_t>(MMID_COMPACT_HARD_MAX_PAIRS) * sizeof(mmid_compact_pair) + 16u;
+
+MMID_COMPACT_HD uint32_t mmid_compact_pack_entry(const uint32_t token_idx, const uint32_t slot_idx) {
+    return (token_idx << 16) | (slot_idx & 0xFFFFu);
+}
+
+MMID_COMPACT_HD uint32_t mmid_compact_entry_token(const uint32_t packed) {
+    return packed >> 16;
+}
+
+MMID_COMPACT_HD uint32_t mmid_compact_entry_slot(const uint32_t packed) {
+    return packed & 0xFFFFu;
+}
+
+// Exact host-computable upper bound on active compacted groups (zero host sync):
+//   npairs = sum_{e in active} ceil(c_e / G) = k + sum floor((c_e - 1) / G)
+//          <= k_max + floor((n_entries - k_max) / G),  where k_max = min(n_experts, n_entries)
+//   and simultaneously npairs <= n_experts * ceil(n_tokens / G).
+MMID_COMPACT_HD int mmid_compact_max_pairs(const int n_experts, const int n_tokens, const int n_expert_used) {
+    if (n_experts <= 0 || n_tokens <= 0 || n_expert_used <= 0) {
+        return 0;
+    }
+    const int n_entries = n_tokens * n_expert_used;
+    const int k_max     = n_experts < n_entries ? n_experts : n_entries;
+    const int bound_a   = k_max + (n_entries - k_max) / MMID_COMPACT_GROUP_MAX;
+    const int chunks_t  = (n_tokens + MMID_COMPACT_GROUP_MAX - 1) / MMID_COMPACT_GROUP_MAX;
+    const int bound_b   = n_experts * chunks_t;
+    return bound_a < bound_b ? bound_a : bound_b;
+}
+
+MMID_COMPACT_HD bool mmid_compact_wpr_type_supported(const enum ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_MXFP4:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+            return true;
+        default:
+            return false;
+    }
+}
+
+namespace ggml_mmid_compact_detail {
+
+inline int parse_compact_wpr_mode_env(const char * e) {
+    if (e == nullptr || e[0] == '\0') {
+        return 1; // default ON for B in [9, 32]
+    }
+    const int v = std::atoi(e);
+    return v <= 0 ? 0 : (v >= 2 ? 2 : 1);
+}
+
+inline int compact_wpr_min_batch_for_mode(int mode) {
+    return mode >= 2 ? MMID_COMPACT_WIDE_MIN_BATCH : MMID_COMPACT_DEFAULT_MIN_BATCH;
+}
+
+inline bool compact_wpr_plan_applies(
+        const enum ggml_type type,
+        const int64_t        ne00,
+        const int64_t        n_experts,
+        const int64_t        n_tokens,
+        const int            mode) {
+    if (mode <= 0 || !mmid_compact_wpr_type_supported(type)) {
+        return false;
+    }
+    if (n_experts <= 0 || n_experts > MMID_COMPACT_MAX_EXPERTS) {
+        return false;
+    }
+    const int min_b = compact_wpr_min_batch_for_mode(mode);
+    if (n_tokens < min_b || n_tokens > MMID_COMPACT_DEFAULT_MAX_BATCH) {
+        return false;
+    }
+    const int64_t qk = ggml_blck_size(type);
+    if (qk <= 0 || ne00 <= 0 || (ne00 % qk) != 0) {
+        return false;
+    }
+    return true;
+}
+
+} // namespace ggml_mmid_compact_detail
+
+static inline uint32_t mmid_compact_host_popcnt32(uint32_t x) {
+#    if defined(__GNUC__) || defined(__clang__)
+    return static_cast<uint32_t>(__builtin_popcount(x));
+#    else
+    uint32_t c = 0;
+    while (x != 0u) {
+        x &= x - 1u;
+        ++c;
+    }
+    return c;
+#    endif
+}
+
+static inline uint32_t mmid_compact_host_ctz32(uint32_t x) {
+#    if defined(__GNUC__) || defined(__clang__)
+    return static_cast<uint32_t>(__builtin_ctz(x));
+#    else
+    uint32_t r = 0;
+    while ((x & 1u) == 0u) {
+        x >>= 1;
+        ++r;
+    }
+    return r;
+#    endif
+}
+
+// Host-side bit-exact model of mmid_compact_pairs_kernel (using the exact 2,052 B mmid_compact_lds_state).
+static inline uint32_t mmid_compact_pairs_host_ref(
+        const int32_t * ids,
+        mmid_compact_pair * pairs,
+        const int n_experts,
+        const int n_tokens,
+        const int n_expert_used,
+        const int ids_stride,
+        const int max_pairs) {
+    mmid_compact_lds_state lds{};
+    for (int e = 0; e < n_experts; ++e) {
+        lds.expert_mask[e] = 0u;
+    }
+    uint32_t pair_count = 0u;
+
+    const int n_entries = n_tokens * n_expert_used;
+    for (int p = 0; p < n_entries; ++p) {
+        const int tok  = p / n_expert_used;
+        const int slot = p % n_expert_used;
+        const int e    = ids[static_cast<size_t>(tok) * ids_stride + slot];
+        if (static_cast<uint32_t>(e) < static_cast<uint32_t>(n_experts)) {
+            lds.expert_mask[e] |= (1u << static_cast<uint32_t>(tok));
+        }
+    }
+
+    constexpr int sim_warp = 64;
+    for (int e0 = 0; e0 < n_experts; e0 += sim_warp) {
+        uint32_t np_chunk[sim_warp];
+        uint32_t inc_chunk[sim_warp];
+        uint32_t running = 0u;
+        for (int lane = 0; lane < sim_warp; ++lane) {
+            const int      e    = e0 + lane;
+            const uint32_t mask = (e < n_experts) ? lds.expert_mask[e] : 0u;
+            const uint32_t cnt  = mmid_compact_host_popcnt32(mask);
+            const uint32_t np   = (cnt + MMID_COMPACT_GROUP_MAX - 1u) / MMID_COMPACT_GROUP_MAX;
+            np_chunk[lane]  = np;
+            running        += np;
+            inc_chunk[lane] = running;
+        }
+        const uint32_t base = pair_count;
+        pair_count          = base + inc_chunk[sim_warp - 1];
+
+        for (int lane = 0; lane < sim_warp; ++lane) {
+            const int      e    = e0 + lane;
+            const uint32_t mask = (e < n_experts) ? lds.expert_mask[e] : 0u;
+            if (mask == 0u) {
+                continue;
+            }
+            uint32_t pair_idx = base + (inc_chunk[lane] - np_chunk[lane]);
+            uint32_t rem      = mask;
+            while (rem != 0u) {
+                mmid_compact_pair out_pair{};
+                out_pair.expert_id  = e;
+                out_pair.token_mask = 0u;
+                out_pair._pad       = 0u;
+                uint32_t c = 0u;
+                for (int k = 0; k < MMID_COMPACT_GROUP_MAX; ++k) {
+                    if (rem != 0u) {
+                        const uint32_t tok = mmid_compact_host_ctz32(rem);
+                        rem &= rem - 1u;
+                        out_pair.token_mask |= (1u << tok);
+
+                        uint32_t matched_slot = 0u;
+                        const int32_t * row_ids = ids + static_cast<size_t>(tok) * ids_stride;
+                        for (int s = 0; s < n_expert_used; ++s) {
+                            if (row_ids[s] == e) {
+                                matched_slot = static_cast<uint32_t>(s);
+                                break;
+                            }
+                        }
+                        out_pair.entries[k] = mmid_compact_pack_entry(tok, matched_slot);
+                        ++c;
+                    } else {
+                        out_pair.entries[k] = 0u;
+                    }
+                }
+                out_pair.count = c;
+                if (pair_idx < static_cast<uint32_t>(max_pairs)) {
+                    pairs[pair_idx] = out_pair;
+                }
+                ++pair_idx;
+            }
+        }
+    }
+
+    for (uint32_t p = pair_count; p < static_cast<uint32_t>(max_pairs); ++p) {
+        pairs[p].expert_id  = -1;
+        pairs[p].count      = 0u;
+        pairs[p].token_mask = 0u;
+        pairs[p]._pad       = 0u;
+        for (int k = 0; k < MMID_COMPACT_GROUP_MAX; ++k) {
+            pairs[p].entries[k] = 0u;
+        }
+    }
+
+    return pair_count;
+}

@@ -178,3 +178,179 @@ void ggml_cuda_launch_mm_ids_helper(
             break;
     }
 }
+
+// ====================================================================================================
+// INK2-V3 CDNA2 Expert-Grouped Packed-Tail Compact WPR MUL_MAT_ID (GGML_HIP_MMID_COMPACT_WPR)
+// ====================================================================================================
+
+static const char mmid_compact_pairs_build_marker[] __attribute__((used)) =
+    "ggml-cuda: INK2-MMID-COMPACT-PAIRS-V3 2048B LDS G=4 bitmask compaction (GGML_HIP_MMID_COMPACT_WPR)";
+
+int ggml_cuda_mmid_compact_wpr_mode() {
+    static const int mode = [] {
+        return ggml_mmid_compact_detail::parse_compact_wpr_mode_env(std::getenv("GGML_HIP_MMID_COMPACT_WPR"));
+    }();
+    return mode;
+}
+
+bool ggml_cuda_mmid_compact_wpr_enabled() {
+#if defined(GGML_USE_HIP)
+    return ggml_cuda_mmid_compact_wpr_mode() > 0;
+#else
+    return false;
+#endif
+}
+
+bool ggml_cuda_mmid_compact_wpr_applies(
+        const ggml_type type,
+        const int64_t   ne00,
+        const int64_t   n_experts,
+        const int64_t   n_tokens,
+        const int       cc) {
+#if defined(GGML_USE_HIP)
+    if (cc != GGML_CUDA_CC_CDNA2) {
+        return false;
+    }
+    return ggml_mmid_compact_detail::compact_wpr_plan_applies(
+        type, ne00, n_experts, n_tokens, ggml_cuda_mmid_compact_wpr_mode());
+#else
+    GGML_UNUSED_VARS(type, ne00, n_experts, n_tokens, cc);
+    return false;
+#endif
+}
+
+void ggml_cuda_mmid_compact_prepare(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
+#if defined(GGML_USE_HIP)
+    if (ctx.mmid_compact_buf != nullptr || cgraph == nullptr || !ggml_cuda_mmid_compact_wpr_enabled()) {
+        return;
+    }
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (cc != GGML_CUDA_CC_CDNA2) {
+        return;
+    }
+    bool needed = false;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (node->op == GGML_OP_MUL_MAT_ID) {
+            const ggml_tensor * src0 = node->src[0];
+            const ggml_tensor * src1 = node->src[1];
+            if (src0 != nullptr && src1 != nullptr &&
+                src1->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
+                src0->ne[3] == 1 && src1->ne[3] == 1 && node->ne[3] == 1 &&
+                ggml_cuda_mmid_compact_wpr_applies(src0->type, src0->ne[0], src0->ne[2], node->ne[2], cc)) {
+                needed = true;
+                break;
+            }
+        }
+    }
+    if (!needed) {
+        return;
+    }
+    ggml_cuda_set_device(ctx.device);
+    CUDA_CHECK(cudaMalloc(&ctx.mmid_compact_buf, MMID_COMPACT_PERSISTENT_BYTES));
+#else
+    GGML_UNUSED_VARS(ctx, cgraph);
+#endif
+}
+
+__launch_bounds__(64, 1)
+static __global__ void mmid_compact_pairs_kernel(
+        const int32_t * __restrict__ ids,
+        mmid_compact_pair * __restrict__ pairs,
+        uint32_t * __restrict__ n_pairs_out,
+        const int n_experts,
+        const int n_tokens,
+        const int n_expert_used,
+        const int ids_stride,
+        const int max_pairs) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+    constexpr int warp_size = 64;
+    const int lane = static_cast<int>(threadIdx.x);
+    __shared__ mmid_compact_lds_state lds;
+
+    for (int e = lane; e < n_experts; e += warp_size) {
+        lds.expert_mask[e] = 0u;
+    }
+    __syncthreads();
+
+    const int n_entries = n_tokens * n_expert_used;
+    for (int p = lane; p < n_entries; p += warp_size) {
+        const int tok  = p / n_expert_used;
+        const int slot = p % n_expert_used;
+        const int e    = ids[tok * ids_stride + slot];
+        if (static_cast<uint32_t>(e) < static_cast<uint32_t>(n_experts)) {
+            atomicOr(&lds.expert_mask[e], 1u << static_cast<uint32_t>(tok));
+        }
+    }
+    __syncthreads();
+
+    uint32_t pair_base = 0u;
+    for (int e0 = 0; e0 < n_experts; e0 += warp_size) {
+        const int      e           = e0 + lane;
+        const uint32_t mask        = (e < n_experts) ? lds.expert_mask[e] : 0u;
+        const uint32_t cnt         = static_cast<uint32_t>(__popc(mask));
+        const uint32_t np          = (cnt + MMID_COMPACT_GROUP_MAX - 1u) / MMID_COMPACT_GROUP_MAX;
+        const uint32_t inc         = warp_prefix_inclusive_sum<uint32_t, warp_size>(np);
+        const uint32_t total_chunk = __shfl_sync(0xffffffffu, inc, warp_size - 1, warp_size);
+
+        if (mask != 0u) {
+            uint32_t pair_idx = pair_base + (inc - np);
+            uint32_t rem      = mask;
+            while (rem != 0u) {
+                mmid_compact_pair out_pair;
+                out_pair.expert_id  = e;
+                out_pair.token_mask = 0u;
+                out_pair._pad       = 0u;
+                uint32_t c = 0u;
+#pragma unroll
+                for (int k = 0; k < MMID_COMPACT_GROUP_MAX; ++k) {
+                    if (rem != 0u) {
+                        const uint32_t tok = static_cast<uint32_t>(__ffs(static_cast<int>(rem)) - 1);
+                        rem &= rem - 1u;
+                        out_pair.token_mask |= (1u << tok);
+                        uint32_t matched_slot = 0u;
+                        const int32_t * row_ids = ids + tok * ids_stride;
+                        for (int s = 0; s < n_expert_used; ++s) {
+                            if (row_ids[s] == e) {
+                                matched_slot = static_cast<uint32_t>(s);
+                                break;
+                            }
+                        }
+                        out_pair.entries[k] = mmid_compact_pack_entry(tok, matched_slot);
+                        ++c;
+                    } else {
+                        out_pair.entries[k] = 0u;
+                    }
+                }
+                out_pair.count = c;
+                if (pair_idx < static_cast<uint32_t>(max_pairs)) {
+                    pairs[pair_idx] = out_pair;
+                }
+                ++pair_idx;
+            }
+        }
+        pair_base += total_chunk;
+    }
+
+    if (lane == 0) {
+        *n_pairs_out = pair_base;
+    }
+#else
+    GGML_UNUSED_VARS(ids, pairs, n_pairs_out, n_experts, n_tokens, n_expert_used, ids_stride, max_pairs);
+    NO_DEVICE_CODE;
+#endif
+}
+
+void ggml_cuda_launch_mmid_compact_pairs(
+        const int32_t * ids, mmid_compact_pair * pairs, uint32_t * n_pairs,
+        const int n_experts, const int n_tokens, const int n_expert_used, const int ids_stride, const int max_pairs,
+        cudaStream_t stream) {
+    GGML_ASSERT(n_experts > 0 && n_experts <= MMID_COMPACT_MAX_EXPERTS);
+    GGML_ASSERT(n_tokens > 0 && n_tokens <= MMID_COMPACT_MAX_TOKENS);
+    GGML_ASSERT(n_expert_used > 0 && n_expert_used <= 65535);
+    GGML_ASSERT(max_pairs > 0 && max_pairs <= MMID_COMPACT_HARD_MAX_PAIRS);
+    const dim3 grid(1, 1, 1);
+    const dim3 block(64, 1, 1);
+    mmid_compact_pairs_kernel<<<grid, block, 0, stream>>>(
+        ids, pairs, n_pairs, n_experts, n_tokens, n_expert_used, ids_stride, max_pairs);
+}

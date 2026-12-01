@@ -1517,6 +1517,21 @@ struct ggml_backend_cuda_context {
     size_t              h20_src1_nb[4] = {0, 0, 0, 0};
     cudaStream_t        h20_src1_strm  = nullptr;
     uint64_t            h20_src1_epoch = UINT64_MAX;
+
+    // INK2-V3 CDNA2 Expert-Grouped Packed-Tail Compact WPR MUL_MAT_ID (GGML_HIP_MMID_COMPACT_WPR):
+    // Persistent 128 KiB device buffer (allocated outside HIP graph capture, freed in ~ggml_backend_cuda_context)
+    // storing compacted [mmid_compact_pair[max_pairs] | uint32_t n_pairs], plus per-layer ids cache so sibling
+    // ffn_down_exps reuses ffn_gate_up_exps's compacted pairs with zero duplicate compaction launches.
+    void *              mmid_compact_buf        = nullptr;
+    const ggml_tensor * mmid_compact_key        = nullptr;
+    const void *        mmid_compact_data       = nullptr;
+    cudaStream_t        mmid_compact_strm       = nullptr;
+    uint64_t            mmid_compact_epoch      = UINT64_MAX;
+    int                 mmid_compact_n_experts  = 0;
+    int                 mmid_compact_n_tokens   = 0;
+    int                 mmid_compact_n_used     = 0;
+    int                 mmid_compact_ids_stride = 0;
+    int                 mmid_compact_max_pairs  = 0;
     // a few entries: a graph may carry more than one KQ mask (e.g. SWA + full), and in graph mode every mask is
     // classified in the pre-capture pass and must still be cached when its node is captured
     static constexpr int FATTN_ASM_MASK_CACHE_N = 4;
