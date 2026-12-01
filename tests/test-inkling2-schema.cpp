@@ -22,6 +22,7 @@
 #include "llama-kv-cache.h"
 #include "llama-model.h"
 #include "llama-model-saver.h"
+#include "models/models.h"
 
 #include <algorithm>
 #include <cmath>
@@ -130,6 +131,7 @@ struct file_closer {
 using unique_file = std::unique_ptr<FILE, file_closer>;
 
 struct inkling2_synth_cfg {
+    bool     is_loop             = false;
     uint32_t n_layer             = 2;    // layer 0 = SWA, layer 1 = full
     uint32_t n_embd              = 128;
     uint32_t n_head              = 4;
@@ -147,6 +149,12 @@ struct inkling2_synth_cfg {
     uint32_t n_ctx_train         = 512;
     uint32_t log_scale_floor     = 8192;
     float    log_scale_alpha     = 0.1f;
+    uint32_t loop_start          = 2;
+    uint32_t loop_end            = 4;
+    uint32_t loop_count          = 3;
+    uint32_t loop_gate_rank      = 8;
+    bool     loop_varying        = false;
+    bool     add_expert_scales   = false;
     const char * extra_legacy_tensor = nullptr;
 };
 
@@ -157,10 +165,11 @@ static bool write_synthetic_inkling2_gguf(FILE * file, const inkling2_synth_cfg 
     }
 
     const uint32_t hd = cfg.n_embd / cfg.n_head;
+    const llm_arch arch = cfg.is_loop ? LLM_ARCH_INKLING2_LOOP : LLM_ARCH_INKLING2;
 
-    llama_model_saver ms(LLM_ARCH_INKLING2, gctx_meta.get());
-    ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,         llm_arch_name(LLM_ARCH_INKLING2));
-    ms.add_kv(LLM_KV_GENERAL_NAME,                 "synthetic-inkling2-test");
+    llama_model_saver ms(arch, gctx_meta.get());
+    ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,         llm_arch_name(arch));
+    ms.add_kv(LLM_KV_GENERAL_NAME,                 cfg.is_loop ? "synthetic-inkling2-loop-test" : "synthetic-inkling2-test");
     ms.add_kv(LLM_KV_CONTEXT_LENGTH,               cfg.n_ctx_train);
     ms.add_kv(LLM_KV_EMBEDDING_LENGTH,             cfg.n_embd);
     ms.add_kv(LLM_KV_BLOCK_COUNT,                  cfg.n_layer);
@@ -187,6 +196,13 @@ static bool write_synthetic_inkling2_gguf(FILE * file, const inkling2_synth_cfg 
     ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE,         8.0f);
     ms.add_kv(LLM_KV_FINAL_LOGIT_SOFTCAPPING,      30.0f);
     ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,     cfg.n_swa);
+    if (cfg.is_loop) {
+        ms.add_kv(LLM_KV_LOOP_START,     cfg.loop_start);
+        ms.add_kv(LLM_KV_LOOP_END,       cfg.loop_end);
+        ms.add_kv(LLM_KV_LOOP_COUNT,     cfg.loop_count);
+        ms.add_kv(LLM_KV_LOOP_GATE_RANK, cfg.loop_gate_rank);
+        ms.add_kv(LLM_KV_LOOP_VARYING,   cfg.loop_varying);
+    }
 
     std::vector<uint8_t> swa_pattern(cfg.n_layer);
     for (uint32_t il = 0; il < cfg.n_layer; ++il) {
@@ -194,7 +210,7 @@ static bool write_synthetic_inkling2_gguf(FILE * file, const inkling2_synth_cfg 
     }
     gguf_set_arr_data(
         gctx_meta.get(),
-        LLM_KV(LLM_ARCH_INKLING2)(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN).c_str(),
+        LLM_KV(arch)(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN).c_str(),
         GGUF_TYPE_BOOL,
         swa_pattern.data(),
         swa_pattern.size());
@@ -210,7 +226,7 @@ static bool write_synthetic_inkling2_gguf(FILE * file, const inkling2_synth_cfg 
     ms.add_kv(LLM_KV_TOKENIZER_MERGES, std::vector<std::string>{"tok_0 tok_1"});
 
     // Allocate all tensors in a host ggml_context and populate finite values
-    const size_t mem_size = 16u * 1024u * 1024u;
+    const size_t mem_size = 64u * 1024u * 1024u;
     ggml_init_params gparams = {
         /*.mem_size   =*/ mem_size,
         /*.mem_buffer =*/ nullptr,
@@ -237,16 +253,17 @@ static bool write_synthetic_inkling2_gguf(FILE * file, const inkling2_synth_cfg 
         }
         ggml_set_name(t, name.c_str());
 
-        const bool is_norm = name.find("norm") != std::string::npos || name.find("_clip.") != std::string::npos;
+        const bool is_norm  = name.find("norm") != std::string::npos || name.find("_clip.") != std::string::npos;
+        const bool is_scale = name.size() >= 6 && name.compare(name.size() - 6, 6, ".scale") == 0;
         float * data = static_cast<float *>(t->data);
         const int64_t n = ggml_nelements(t);
         for (int64_t i = 0; i < n; ++i) {
-            data[i] = is_norm ? 1.0f : dist(rng);
+            data[i] = is_scale ? 0.5f : (is_norm ? 1.0f : dist(rng));
         }
         gguf_add_tensor(gctx_meta.get(), t);
     };
 
-    const LLM_TN tn(LLM_ARCH_INKLING2);
+    const LLM_TN tn(arch);
     const int64_t n_embd   = cfg.n_embd;
     const int64_t nh       = cfg.n_head;
     const int64_t nk       = cfg.n_head_kv;
@@ -301,6 +318,28 @@ static bool write_synthetic_inkling2_gguf(FILE * file, const inkling2_synth_cfg 
         add_tensor_nd(tn(LLM_TENSOR_FFN_EXP_PROBS_B,  "bias",   il).str(), {n_expert});
         add_tensor_nd(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", il).str(), {n_embd, 2*n_ff_exp, n_expert});
         add_tensor_nd(tn(LLM_TENSOR_FFN_DOWN_EXPS,    "weight", il).str(), {n_ff_exp, n_embd, n_expert});
+
+        if (cfg.add_expert_scales) {
+            add_tensor_nd(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "scale", il).str(), {n_expert});
+            add_tensor_nd(tn(LLM_TENSOR_FFN_DOWN_EXPS,    "scale", il).str(), {n_expert});
+        }
+
+        if (cfg.is_loop && i >= cfg.loop_start && i < cfg.loop_end && cfg.loop_gate_rank > 0) {
+            const int64_t rank = cfg.loop_gate_rank;
+            add_tensor_nd(tn(LLM_TENSOR_LOOP_MSG_QUERY,       "weight", il).str(), {n_embd, 4});
+            add_tensor_nd(tn(LLM_TENSOR_LOOP_Q_CTRL_DOWN,     "weight", il).str(), {2*n_embd, rank});
+            add_tensor_nd(tn(LLM_TENSOR_LOOP_Q_CTRL_GAIN,     "weight", il).str(), {rank, n_embd});
+            add_tensor_nd(tn(LLM_TENSOR_LOOP_Q_CTRL_FORGET,   "weight", il).str(), {rank, n_embd});
+            add_tensor_nd(tn(LLM_TENSOR_LOOP_K_CTRL_DOWN,     "weight", il).str(), {2*n_embd, rank});
+            add_tensor_nd(tn(LLM_TENSOR_LOOP_K_CTRL_GAIN,     "weight", il).str(), {rank, n_embd});
+            add_tensor_nd(tn(LLM_TENSOR_LOOP_K_CTRL_FORGET,   "weight", il).str(), {rank, n_embd});
+            add_tensor_nd(tn(LLM_TENSOR_LOOP_V_CTRL_DOWN,     "weight", il).str(), {2*n_embd, rank});
+            add_tensor_nd(tn(LLM_TENSOR_LOOP_V_CTRL_GAIN,     "weight", il).str(), {rank, n_embd});
+            add_tensor_nd(tn(LLM_TENSOR_LOOP_V_CTRL_FORGET,   "weight", il).str(), {rank, n_embd});
+            add_tensor_nd(tn(LLM_TENSOR_LOOP_FFN_CTRL_DOWN,   "weight", il).str(), {2*n_embd, rank});
+            add_tensor_nd(tn(LLM_TENSOR_LOOP_FFN_CTRL_GAIN,   "weight", il).str(), {rank, n_embd});
+            add_tensor_nd(tn(LLM_TENSOR_LOOP_FFN_CTRL_FORGET, "weight", il).str(), {rank, n_embd});
+        }
     }
 
     if (cfg.extra_legacy_tensor != nullptr) {
@@ -432,19 +471,24 @@ static void test_quant_f32_exclusions() {
     ink_desc.n_embd_head_k = 64;
     ink_desc.n_embd_head_v = 64;
 
+    llama_quant_model_desc ink_loop_desc = ink_desc;
+    ink_loop_desc.architecture = "inkling2_loop";
+
     llama_quant_model_desc llama_desc = ink_desc;
     llama_desc.architecture = "llama";
 
     llama_model_ptr ink_model(llama_quant_model_from_metadata(&ink_desc));
+    llama_model_ptr ink_loop_model(llama_quant_model_from_metadata(&ink_loop_desc));
     llama_model_ptr llama_model_ctrl(llama_quant_model_from_metadata(&llama_desc));
-    REQUIRE(ink_model != nullptr && llama_model_ctrl != nullptr);
+    REQUIRE(ink_model != nullptr && ink_loop_model != nullptr && llama_model_ctrl != nullptr);
 
     llama_model_quantize_params qparams = llama_model_quantize_default_params();
     qparams.ftype = LLAMA_FTYPE_MOSTLY_Q4_K_M;
 
-    quantize_state_impl * qs_ink   = llama_quant_init(ink_model.get(), &qparams);
-    quantize_state_impl * qs_llama = llama_quant_init(llama_model_ctrl.get(), &qparams);
-    REQUIRE(qs_ink != nullptr && qs_llama != nullptr);
+    quantize_state_impl * qs_ink      = llama_quant_init(ink_model.get(), &qparams);
+    quantize_state_impl * qs_ink_loop = llama_quant_init(ink_loop_model.get(), &qparams);
+    quantize_state_impl * qs_llama    = llama_quant_init(llama_model_ctrl.get(), &qparams);
+    REQUIRE(qs_ink != nullptr && qs_ink_loop != nullptr && qs_llama != nullptr);
 
     ggml_init_params gparams = {
         /*.mem_size   =*/ 2u * 1024u * 1024u,
@@ -491,17 +535,41 @@ static void test_quant_f32_exclusions() {
 
     for (const char * name : excluded_names) {
         ggml_tensor * t = make_2d(name);
-        const bool allowed_ink   = llama_quant_tensor_allows_quantization(qs_ink, t);
-        const bool allowed_llama = llama_quant_tensor_allows_quantization(qs_llama, t);
+        const bool allowed_ink      = llama_quant_tensor_allows_quantization(qs_ink, t);
+        const bool allowed_ink_loop = llama_quant_tensor_allows_quantization(qs_ink_loop, t);
+        const bool allowed_llama    = llama_quant_tensor_allows_quantization(qs_llama, t);
         CHECK(!allowed_ink);
-        CHECK(allowed_llama); // proves arch == LLM_ARCH_INKLING2 specifically enforces the F32 exclusion
-        if (allowed_ink || !allowed_llama) {
-            fprintf(stderr, "  quant exclusion check failed for %s: ink=%d llama=%d\n",
-                    name, (int) allowed_ink, (int) allowed_llama);
+        CHECK(!allowed_ink_loop);
+        CHECK(allowed_llama); // proves arch == LLM_ARCH_INKLING2/_LOOP specifically enforces the F32 exclusion
+        if (allowed_ink || allowed_ink_loop || !allowed_llama) {
+            fprintf(stderr, "  quant exclusion check failed for %s: ink=%d ink_loop=%d llama=%d\n",
+                    name, (int) allowed_ink, (int) allowed_ink_loop, (int) allowed_llama);
         }
     }
 
-    // Quantizable Inkling-2 2D and 3D weights must still allow quantization
+    // All 13 inkling2_loop cross-pass loop tensors must stay F32
+    const char * loop_excluded_names[] = {
+        "blk.6.loop_msg_query.weight",
+        "blk.6.loop_q_ctrl_down.weight",
+        "blk.6.loop_q_ctrl_gain.weight",
+        "blk.6.loop_q_ctrl_forget.weight",
+        "blk.6.loop_k_ctrl_down.weight",
+        "blk.6.loop_k_ctrl_gain.weight",
+        "blk.6.loop_k_ctrl_forget.weight",
+        "blk.6.loop_v_ctrl_down.weight",
+        "blk.6.loop_v_ctrl_gain.weight",
+        "blk.6.loop_v_ctrl_forget.weight",
+        "blk.6.loop_ffn_ctrl_down.weight",
+        "blk.6.loop_ffn_ctrl_gain.weight",
+        "blk.6.loop_ffn_ctrl_forget.weight",
+    };
+    for (const char * name : loop_excluded_names) {
+        ggml_tensor * t = make_2d(name);
+        CHECK(!llama_quant_tensor_allows_quantization(qs_ink_loop, t));
+        CHECK(llama_quant_tensor_allows_quantization(qs_llama, t));
+    }
+
+    // Quantizable Inkling-2 / Inkling-2-Loop 2D and 3D weights must still allow quantization
     const char * quantizable_2d[] = {
         "blk.0.attn_q.weight",
         "blk.0.attn_k.weight",
@@ -513,6 +581,7 @@ static void test_quant_f32_exclusions() {
     for (const char * name : quantizable_2d) {
         ggml_tensor * t = make_2d(name);
         CHECK(llama_quant_tensor_allows_quantization(qs_ink, t));
+        CHECK(llama_quant_tensor_allows_quantization(qs_ink_loop, t));
     }
 
     const char * quantizable_3d[] = {
@@ -522,9 +591,11 @@ static void test_quant_f32_exclusions() {
     for (const char * name : quantizable_3d) {
         ggml_tensor * t = make_3d(name);
         CHECK(llama_quant_tensor_allows_quantization(qs_ink, t));
+        CHECK(llama_quant_tensor_allows_quantization(qs_ink_loop, t));
     }
 
     llama_quant_free(qs_ink);
+    llama_quant_free(qs_ink_loop);
     llama_quant_free(qs_llama);
 }
 
@@ -767,6 +838,272 @@ static void test_swa_wrap_pos_gather_sizing() {
     }
 }
 
+// (e) inkling2_loop schema, 48-visit-style slot expansion, PR #32704 scale sharing, and validation guards
+static void test_inkling2_loop_schema_and_scales(log_capture & cap) {
+    printf("[test_inkling2_loop_schema_and_scales]\n");
+
+    CHECK(llm_arch_is_hybrid(LLM_ARCH_INKLING2_LOOP));
+    CHECK(llm_arch_supports_rs_rollback(LLM_ARCH_INKLING2_LOOP));
+    CHECK(!llm_arch_supports_mixed_batch(LLM_ARCH_INKLING2_LOOP));
+    CHECK(!llm_arch_supports_sm_tensor(LLM_ARCH_INKLING2_LOOP));
+    CHECK(!llama_model_saver_supports_arch(LLM_ARCH_INKLING2_LOOP));
+
+    // 6 physical layers, block_size=2, core [2, 4), 3 passes -> 6 + 2*2 = 10 logical cache slots
+    // Physical SWA pattern: 0=SWA, 1=full, 2=SWA, 3=full, 4=SWA, 5=full
+    // Expanded slots: 6=phys 2 (SWA), 7=phys 3 (full), 8=phys 2 (SWA), 9=phys 3 (full)
+    inkling2_synth_cfg cfg;
+    cfg.is_loop             = true;
+    cfg.n_layer             = 6;
+    cfg.attn_res_block_size = 2;
+    cfg.loop_start          = 2;
+    cfg.loop_end            = 4;
+    cfg.loop_count          = 3;
+    cfg.loop_gate_rank      = 8;
+    cfg.loop_varying        = false;
+    cfg.add_expert_scales   = true;
+
+    cap.clear();
+    llama_model_ptr model = load_cpu_model_from_cfg(cfg);
+    REQUIRE(model != nullptr);
+
+    const auto * loop_model = dynamic_cast<const llama_model_inkling2_loop *>(model.get());
+    REQUIRE(loop_model != nullptr);
+    CHECK(model->arch == LLM_ARCH_INKLING2_LOOP);
+    CHECK(llama_model_rope_type(model.get()) == LLAMA_ROPE_TYPE_NONE);
+    CHECK(loop_model->n_layer_phys() == 6);
+    CHECK(model->hparams.n_layer_all == 10u);
+    CHECK(model->hparams.n_layer() == 10u);
+    CHECK(loop_model->loop_layers.size() == 2u);
+
+    // Check slot-to-physical mapping & copied per-slot hparams + shared weights + PR #32704 scales
+    const int expected_phys[10] = { 0, 1, 2, 3, 4, 5, 2, 3, 2, 3 };
+    for (int il = 0; il < 10; ++il) {
+        const int p = expected_phys[il];
+        CHECK(loop_model->layer_phys(il) == p);
+        CHECK(model->hparams.is_swa(il) == (p % 2 == 0));
+        CHECK(model->hparams.n_head(il) == cfg.n_head);
+        CHECK(model->hparams.n_head_kv(il) == cfg.n_head_kv);
+        CHECK(model->hparams.n_ff_exp_il(il) == cfg.n_ff_exp);
+        CHECK(model->hparams.n_expert_used_il(il) == cfg.n_expert_used);
+        CHECK(model->layers[il].wq == model->layers[p].wq);
+        CHECK(model->layers[il].ffn_gate_up_exps == model->layers[p].ffn_gate_up_exps);
+        CHECK(model->layers[il].ffn_down_exps == model->layers[p].ffn_down_exps);
+        // PR #32704: optional per-expert scales attached in generic pass MUST propagate to slots 6..9
+        CHECK(model->layers[il].ffn_up_exps_s != nullptr);
+        CHECK(model->layers[il].ffn_down_exps_s != nullptr);
+        CHECK(model->layers[il].ffn_up_exps_s == model->layers[p].ffn_up_exps_s);
+        CHECK(model->layers[il].ffn_down_exps_s == model->layers[p].ffn_down_exps_s);
+    }
+
+    // Variable-loop with 1 pass must succeed with n_layer == n_phys
+    {
+        inkling2_synth_cfg var1 = cfg;
+        var1.loop_count   = 1;
+        var1.loop_varying = true;
+        cap.clear();
+        llama_model_ptr m1 = load_cpu_model_from_cfg(var1);
+        REQUIRE(m1 != nullptr);
+        CHECK(m1->hparams.n_layer() == 6u);
+    }
+
+    // Invalid loop configs must fail closed
+    auto expect_reject = [&](inkling2_synth_cfg bad) {
+        cap.clear();
+        llama_model_ptr m = load_cpu_model_from_cfg(bad);
+        CHECK(m == nullptr);
+        CHECK(cap.messages.find("inkling2_loop: invalid loop core") != std::string::npos);
+    };
+    {
+        inkling2_synth_cfg bad = cfg;
+        bad.loop_count   = 1;
+        bad.loop_varying = false;
+        expect_reject(bad);
+    }
+    {
+        inkling2_synth_cfg bad = cfg;
+        bad.loop_start = 0;
+        expect_reject(bad);
+    }
+    {
+        inkling2_synth_cfg bad = cfg;
+        bad.loop_start = 1; // not divisible by block_size=2
+        expect_reject(bad);
+    }
+    {
+        inkling2_synth_cfg bad = cfg;
+        bad.loop_end = 7; // > n_phys=6
+        expect_reject(bad);
+    }
+    {
+        inkling2_synth_cfg bad = cfg;
+        bad.loop_gate_rank = 0;
+        expect_reject(bad);
+    }
+}
+
+// (f) End-to-end inkling2_loop CPU decode, PR #32752 chunked full-attn mask parity, and SWA-wrap stability
+static void test_inkling2_loop_decode_and_chunked_mask() {
+    printf("[test_inkling2_loop_decode_and_chunked_mask]\n");
+
+    inkling2_synth_cfg cfg;
+    cfg.is_loop             = true;
+    cfg.n_layer             = 6;
+    cfg.attn_res_block_size = 2;
+    cfg.loop_start          = 2;
+    cfg.loop_end            = 4;
+    cfg.loop_count          = 3;
+    cfg.loop_gate_rank      = 8;
+    cfg.n_swa               = 8;
+    cfg.n_relative_extent   = 16;
+    cfg.n_ctx_train         = 512;
+    cfg.add_expert_scales   = true;
+
+    llama_model_ptr model = load_cpu_model_from_cfg(cfg);
+    REQUIRE(model != nullptr);
+
+    auto run_prefill = [&](uint32_t total_tokens, uint32_t chunk_sz) -> std::vector<float> {
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx           = 320;
+        cparams.n_batch         = std::max<uint32_t>(chunk_sz, 64);
+        cparams.n_ubatch        = std::max<uint32_t>(chunk_sz, 64);
+        cparams.n_seq_max       = 1;
+        cparams.kv_unified      = true;
+        cparams.swa_full        = false;
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cparams.n_threads       = 2;
+        cparams.n_threads_batch = 2;
+
+        llama_context_ptr lctx(llama_init_from_model(model.get(), cparams));
+        if (!lctx) {
+            return {};
+        }
+
+        for (uint32_t off = 0; off < total_tokens; off += chunk_sz) {
+            const uint32_t n = std::min<uint32_t>(chunk_sz, total_tokens - off);
+            std::vector<llama_token> tok_buf(n);
+            std::vector<llama_pos>   pos_buf(n);
+            std::vector<int32_t>     nseq_buf(n, 1);
+            std::vector<llama_seq_id> seq_storage(n, 0);
+            std::vector<llama_seq_id *> seq_ptrs(n);
+            std::vector<int8_t>      logits_buf(n, 0);
+            for (uint32_t i = 0; i < n; ++i) {
+                seq_ptrs[i]   = &seq_storage[i];
+                tok_buf[i]    = (llama_token) ((off + i) % cfg.n_vocab_unpadded);
+                pos_buf[i]    = (llama_pos) (off + i);
+                logits_buf[i] = (off + i == total_tokens - 1) ? 1 : 0;
+            }
+            llama_batch batch = {};
+            batch.n_tokens = (int32_t) n;
+            batch.token    = tok_buf.data();
+            batch.pos      = pos_buf.data();
+            batch.n_seq_id = nseq_buf.data();
+            batch.seq_id   = seq_ptrs.data();
+            batch.logits   = logits_buf.data();
+            if (llama_decode(lctx.get(), batch) != 0) {
+                return {};
+            }
+        }
+
+        const float * logits = llama_get_logits_ith(lctx.get(), -1);
+        if (!logits) {
+            return {};
+        }
+        return std::vector<float>(logits, logits + cfg.n_vocab_unpadded);
+    };
+
+    // 40 tokens in a single ubatch (n_tps=40 > 32 -> triggers PR #32752 chunked fa_mask path)
+    // vs 2 ubatches of 20 tokens (n_tps=20 <= 32 -> one-shot fa_mask path)
+    const std::vector<float> logits_chunked = run_prefill(40, 40);
+    const std::vector<float> logits_oneshot = run_prefill(40, 20);
+    REQUIRE(logits_chunked.size() == cfg.n_vocab_unpadded);
+    REQUIRE(logits_oneshot.size() == cfg.n_vocab_unpadded);
+
+    float max_abs_diff = 0.0f;
+    for (uint32_t v = 0; v < cfg.n_vocab_unpadded; ++v) {
+        CHECK(std::isfinite(logits_chunked[v]));
+        CHECK(std::isfinite(logits_oneshot[v]));
+        max_abs_diff = std::max(max_abs_diff, std::fabs(logits_chunked[v] - logits_oneshot[v]));
+    }
+    CHECK(max_abs_diff < 1e-3f);
+
+    // Decode past 256-cell SWA ring wrap on inkling2_loop and verify compute buffer stays bounded
+    {
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx           = 320;
+        cparams.n_batch         = 32;
+        cparams.n_ubatch        = 32;
+        cparams.n_seq_max       = 1;
+        cparams.kv_unified      = true;
+        cparams.swa_full        = false;
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cparams.n_threads       = 2;
+        cparams.n_threads_batch = 2;
+
+        llama_context_ptr lctx(llama_init_from_model(model.get(), cparams));
+        REQUIRE(lctx != nullptr);
+
+        auto total_compute_bytes = [](const llama_context * ctx) {
+            size_t total = 0;
+            for (const auto & kv_pair : llama_get_memory_breakdown(ctx)) {
+                total += kv_pair.second.compute;
+            }
+            return total;
+        };
+        const size_t compute_startup = total_compute_bytes(lctx.get());
+        CHECK(compute_startup > 0);
+
+        std::vector<llama_token> tok_buf(32);
+        std::vector<llama_pos>   pos_buf(32);
+        std::vector<int32_t>     nseq_buf(32, 1);
+        std::vector<llama_seq_id> seq_storage(32, 0);
+        std::vector<llama_seq_id *> seq_ptrs(32);
+        std::vector<int8_t>      logits_buf(32, 0);
+        for (int i = 0; i < 32; ++i) {
+            seq_ptrs[i] = &seq_storage[i];
+        }
+
+        for (uint32_t chunk = 0; chunk < 8; ++chunk) {
+            for (uint32_t i = 0; i < 32; ++i) {
+                const uint32_t p = chunk * 32u + i;
+                tok_buf[i]    = (llama_token) (p % cfg.n_vocab_unpadded);
+                pos_buf[i]    = (llama_pos) p;
+                logits_buf[i] = (i == 31) ? 1 : 0;
+            }
+            llama_batch batch = {};
+            batch.n_tokens = 32;
+            batch.token    = tok_buf.data();
+            batch.pos      = pos_buf.data();
+            batch.n_seq_id = nseq_buf.data();
+            batch.seq_id   = seq_ptrs.data();
+            batch.logits   = logits_buf.data();
+            REQUIRE(llama_decode(lctx.get(), batch) == 0);
+        }
+
+        for (uint32_t pos = 256; pos < 270; ++pos) {
+            tok_buf[0]    = (llama_token) (pos % cfg.n_vocab_unpadded);
+            pos_buf[0]    = (llama_pos) pos;
+            logits_buf[0] = 1;
+            llama_batch batch = {};
+            batch.n_tokens = 1;
+            batch.token    = tok_buf.data();
+            batch.pos      = pos_buf.data();
+            batch.n_seq_id = nseq_buf.data();
+            batch.seq_id   = seq_ptrs.data();
+            batch.logits   = logits_buf.data();
+            REQUIRE(llama_decode(lctx.get(), batch) == 0);
+        }
+
+        const float * logits = llama_get_logits_ith(lctx.get(), 0);
+        REQUIRE(logits != nullptr);
+        for (uint32_t v = 0; v < cfg.n_vocab_unpadded; ++v) {
+            CHECK(std::isfinite(logits[v]));
+        }
+
+        const size_t compute_after_wrap = total_compute_bytes(lctx.get());
+        CHECK((double) compute_after_wrap <= (double) compute_startup * 1.02);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -780,6 +1117,8 @@ int main() {
     test_log_scale_floor_guard(cap);
     test_quant_f32_exclusions();
     test_swa_wrap_pos_gather_sizing();
+    test_inkling2_loop_schema_and_scales(cap);
+    test_inkling2_loop_decode_and_chunked_mask();
 
     llama_backend_free();
 

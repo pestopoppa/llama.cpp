@@ -2961,7 +2961,10 @@ void llama_context::output_reorder() {
 
 uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
     uint32_t res = 0;
-    if (model.arch == LLM_ARCH_QWEN3NEXT ||
+    if (model.arch == LLM_ARCH_INKLING2_LOOP) {
+        // 48 logical visits share 24 physical blocks (704 tensors); scale with both tensor count and expanded visits
+        res = std::max<uint32_t>(n_tokens * 40, std::max<uint32_t>(32u * model.n_tensors(), 512u * model.hparams.n_layer_all));
+    } else if (model.arch == LLM_ARCH_QWEN3NEXT ||
         model.arch == LLM_ARCH_KIMI_LINEAR ||
         model.arch == LLM_ARCH_QWEN35 ||
         model.arch == LLM_ARCH_QWEN35MOE ||

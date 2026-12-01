@@ -447,6 +447,8 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_MISTRAL4:
         case LLM_ARCH_MELLUM:
         case LLM_ARCH_LAGUNA:
+        case LLM_ARCH_INKLING2:
+        case LLM_ARCH_INKLING2_LOOP:
             return true;
         default:
             return false;
@@ -509,6 +511,11 @@ static bool arch_supported(const llm_arch arch) {
     // load_arch_hparams aborts on the first missing key (expert_feed_forward_length, then expert_weights_scale,
     // ...). Skipped like deepseek4 until a dedicated fixture exists (CH-20.2); real coverage is the DS41 gates.
     if (arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_DEEPSEEK41_DSPARK) {
+        return false;
+    }
+    // inkling2 / inkling2_loop require dedicated relative-attention, vocab_size_unpadded, and loop.* metadata;
+    // covered end-to-end by tests/test-inkling2-schema.cpp.
+    if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
         return false;
     }
 

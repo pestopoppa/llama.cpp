@@ -886,6 +886,9 @@ struct llama_model {
     virtual void load_arch_tensors(llama_model_loader & ml) = 0;
     virtual std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const = 0;
 
+    // optional, runs after the generic scale pass (PR #32704)
+    virtual void post_arch_tensors(llama_model_loader &) {}
+
 protected:
     llama_model_params params;
 
