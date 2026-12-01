@@ -1304,6 +1304,22 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
     }
 };
 
+// INK2-V3: batched multi-slot Inkling-2 DSpark process() control (LLAMA_DSPARK_BATCH_SLOTS):
+//   1 (default ON): batched multi-slot process() + unified KV on ctx_dft when n_seq_max > 1
+//   2:              batched multi-slot process() keeping inherited ctx_dft kv_unified (peel-batching when non-unified)
+//   0:              revert cleanly to V2 serial per-slot process() & inherited ctx_dft kv_unified
+static int ink2_dspark_batch_slots_mode() {
+    const char * e = getenv("LLAMA_DSPARK_BATCH_SLOTS");
+    if (e == nullptr || e[0] == '\0') {
+        return 1;
+    }
+    const int v = std::atoi(e);
+    return v <= 0 ? 0 : (v == 2 ? 2 : 1);
+}
+
+static const char * k_ink2_dspark_v3_batch_marker =
+    "common-speculative: INK2-DSPARK-V3 batched multi-slot process (LLAMA_DSPARK_BATCH_SLOTS)";
+
 // DFlash: block-diffusion drafting with a draft-side KV cache injection
 struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     common_params_speculative_draft params;
@@ -1806,6 +1822,129 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
 
             return true;
+        }
+
+        // INK2-V3: Batched multi-slot Inkling-2 DSpark process() (LLAMA_DSPARK_BATCH_SLOTS=1 default, =0 reverts).
+        // Mode 1 injection in dflash-inkling2.cpp is 100% token-independent (no cross-token attention).
+        // Packing all active slots' rows in seq_id-sorted order into n_ubatch chunks:
+        //   - When ctx_dft has kv_unified=true (auto-enabled in common_speculative_init_result for mode=1),
+        //     split_simple(n_ubatch) runs ALL active slots in ONE single ubatch + 1 decode + 1 synchronize
+        //     even for unequal accepted counts or non-contiguous slot IDs.
+        //   - When ctx_dft has kv_unified=false (mode=2 or custom non-unified ctx_dft), split_seq(n_ubatch)
+        //     consumes each contiguous seq block in exact 0..n_chunk-1 linear order under ONE llama_decode +
+        //     ONE llama_synchronize (avoiding per-slot host/device sync stalls).
+        if (is_inkling2_dspark && n_seq > 1 && ink2_dspark_batch_slots_mode() != 0) {
+            int32_t n_active_seqs = 0;
+            std::vector<llama_pos> pos_min_seq(n_seq, 0);
+            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                if (!seq_rows[s].empty()) {
+                    ++n_active_seqs;
+                    llama_pos pmax = batch_in.pos[seq_rows[s][0]];
+                    for (int32_t r : seq_rows[s]) {
+                        pmax = std::max(pmax, batch_in.pos[r]);
+                    }
+                    pos_min_seq[s] = std::max<llama_pos>(0, pmax - block_size);
+                }
+            }
+
+            if (n_active_seqs >= 2) {
+                std::vector<int32_t> all_rows;
+                all_rows.reserve(n_tokens);
+                for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                    all_rows.insert(all_rows.end(), seq_rows[s].begin(), seq_rows[s].end());
+                }
+
+                const int32_t n_rows = (int32_t) all_rows.size();
+                int32_t n_chunks_run = 0;
+                for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
+                    const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
+
+                    features_buf.resize((size_t) n_chunk * n_embd_enc);
+                    for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
+                        const int32_t target_layer_id = target_layer_ids[k];
+                        const float * layer = use_nextn_for_target_layer(target_layer_id)
+                            ? llama_get_embeddings_nextn(ctx_tgt)
+                            : llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_id);
+                        if (!layer) {
+                            GGML_ABORT("DFlash: target hidden state %d not extracted.", target_layer_id);
+                        }
+                        for (int32_t i = 0; i < n_chunk; ++i) {
+                            float       * dst = features_buf.data() + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
+                            const float * src = layer + (size_t) all_rows[offset + i] * n_embd_tgt;
+                            std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
+                        }
+                    }
+
+                    size_t n_bad = 0;
+                    for (auto & value : features_buf) {
+                        if (!std::isfinite(value)) {
+                            value = value != value ? 0.0f : (value > 0.0f ? 65504.0f : -65504.0f);
+                            ++n_bad;
+                        }
+                    }
+                    if (n_bad > 0) {
+                        static std::atomic<uint64_t> n_bad_total = 0;
+                        const uint64_t total = n_bad_total.fetch_add(n_bad, std::memory_order_relaxed) + n_bad;
+                        const size_t n_bad_limit = std::min<size_t>(16, std::max<size_t>(1, features_buf.size() / 100));
+                        if (n_bad > n_bad_limit) {
+                            LOG_ERR(
+                                    "%s: rejecting batched Inkling2 DSpark injection after %zu/%zu non-finite target features "
+                                    "(limit=%zu, cumulative=%llu)\n",
+                                    __func__, n_bad, features_buf.size(), n_bad_limit,
+                                    (unsigned long long) total);
+                            return false;
+                        }
+                        LOG_WRN(
+                                "%s: sanitized %zu isolated non-finite target features "
+                                "(limit=%zu, cumulative=%llu)\n",
+                                __func__, n_bad, n_bad_limit, (unsigned long long) total);
+                    }
+
+                    batch_inject.n_tokens = n_chunk;
+                    std::memcpy(batch_inject.embd, features_buf.data(), (size_t) n_chunk * n_embd_enc * sizeof(float));
+                    for (int32_t i = 0; i < n_chunk; ++i) {
+                        const int32_t row = all_rows[offset + i];
+                        batch_inject.pos[i]       = batch_in.pos[row];
+                        batch_inject.n_seq_id[i]  = 1;
+                        batch_inject.seq_id[i][0] = batch_in.seq_id[row][0];
+                        batch_inject.logits[i]    = false;
+                    }
+
+                    const int32_t rc = llama_decode(ctx_dft, batch_inject);
+                    if (rc != 0) {
+                        LOG_ERR("%s: batched Inkling2 DSpark inject llama_decode(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
+                                __func__, rc, (int) n_chunk, (int) offset);
+                        return false;
+                    }
+                    llama_synchronize(ctx_dft);
+
+                    const float * f_rnn = llama_get_embeddings_nextn(ctx_dft);
+                    GGML_ASSERT(f_rnn && "Inkling2 DSpark batched injection produced no f_rnn context");
+
+                    for (int32_t i = 0; i < n_chunk; ++i) {
+                        const int32_t      row = all_rows[offset + i];
+                        const llama_seq_id s   = batch_in.seq_id[row][0];
+                        const llama_pos    pos = batch_in.pos[row];
+                        if (pos < pos_min_seq[s]) {
+                            continue;
+                        }
+                        const size_t slot = (size_t) s * ink2_ctx_rows + (size_t) pos % ink2_ctx_rows;
+                        std::memcpy(ink2_ctx_embd.data() + slot * (size_t) n_embd_dec,
+                                f_rnn + (size_t) i * n_embd_dec, (size_t) n_embd_dec * sizeof(float));
+                        ink2_ctx_pos[slot] = pos;
+                    }
+                    ++n_chunks_run;
+                }
+
+                static std::atomic<bool> logged_ink2_batched = false;
+                if (!logged_ink2_batched.exchange(true, std::memory_order_relaxed)) {
+                    LOG_INF("%s: %s (np=%d, active=%d, dft_kv_unified=%d, chunks=%d, n_tokens=%d)\n",
+                            __func__, k_ink2_dspark_v3_batch_marker,
+                            (int) n_seq, (int) n_active_seqs, (int) llama_get_kv_unified(ctx_dft),
+                            (int) n_chunks_run, (int) n_tokens);
+                }
+                return true;
+            }
         }
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
@@ -3709,6 +3848,12 @@ common_speculative_init_result::common_speculative_init_result(
             cparams.n_outputs_max = std::max(cparams.n_outputs_max, need);
             cparams.n_batch       = std::max(cparams.n_batch,       need);
             cparams.n_ubatch      = std::max(cparams.n_ubatch,      need);
+            if (llama_model_dspark_is_inkling2(model_dft) && cparams.n_seq_max > 1 &&
+                    ink2_dspark_batch_slots_mode() == 1 && !cparams.kv_unified) {
+                cparams.kv_unified = true;
+                LOG_INF("%s: %s: enabling unified KV on ctx_dft (n_seq_max=%u)\n",
+                        __func__, k_ink2_dspark_v3_batch_marker, cparams.n_seq_max);
+            }
         }
 
         llama_context * ctx_dft = llama_init_from_model(model_dft, cparams);

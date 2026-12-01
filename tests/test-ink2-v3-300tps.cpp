@@ -10,10 +10,26 @@
 //       proves GGML_CUDA_INK2_FUSE_NS_SLICE=0 reproduces the V2 C7R false-overlap unfusion,
 //       and proves overlapping channel slices fail closed.
 
+//   Commit 2:
+//     - Batched multi-slot Inkling-2 DSpark process() (LLAMA_DSPARK_BATCH_SLOTS=1 unified, =2 peel, =0 serial):
+//       proves 100% bit-exact greedy draft token parity across np=4 with unequal accepted lengths, rollbacks,
+//       and non-contiguous active slots ({0, 2, 3}), plus verifies dspark_f_rnn decode count drops 4 -> 1!
+
+#include "common.h"
+#include "speculative.h"
+
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml-cpp.h"
 #include "ggml-cpu.h"
+#include "gguf.h"
+#include "llama.h"
+#include "llama-cpp.h"
+
+#include "llama-arch.h"
+#include "llama-ext.h"
+#include "llama-model-saver.h"
 
 #include "../ggml/src/ggml-backend-impl.h"
 #include "../ggml/src/ggml-cuda/cpy-batch-plan.h"
@@ -25,6 +41,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <random>
+#include <string>
 #include <vector>
 
 static int g_failures = 0;
@@ -384,11 +403,623 @@ static void test_ink2_fuse_multiseq_ns4_c7r() {
     ggml_free(wctx);
 }
 
+// ============================================================================
+// Synthetic Inkling-2-Loop + Projected Inkling-2 DSpark CPU test harness
+// ============================================================================
+
+struct file_closer {
+    void operator()(FILE * f) const {
+        if (f != nullptr) {
+            std::fclose(f);
+        }
+    }
+};
+using unique_file = std::unique_ptr<FILE, file_closer>;
+
+static void silent_log_cb(enum ggml_log_level level, const char * text, void * /*user_data*/) {
+    if (level == GGML_LOG_LEVEL_ERROR && text != nullptr) {
+        fprintf(stderr, "%s", text);
+    }
+}
+
+struct synth_ink2_cfg {
+    uint32_t n_layer             = 6;    // 2 + 2*2 + 2 = 8 logical visits (fast CPU multi-slot testing!)
+    uint32_t loop_start          = 2;
+    uint32_t loop_end            = 4;
+    uint32_t loop_count          = 2;
+    uint32_t loop_gate_rank      = 8;
+    uint32_t n_embd              = 64;
+    uint32_t n_head              = 4;
+    uint32_t n_head_kv           = 2;
+    uint32_t n_relative          = 4;
+    uint32_t n_relative_extent   = 16;
+    uint32_t n_swa               = 16;
+    uint32_t n_shortconv_l_cache = 4;
+    uint32_t attn_res_block_size = 1;
+    uint32_t n_expert            = 4;
+    uint32_t n_expert_used       = 2;
+    uint32_t n_ff_exp            = 32;
+    uint32_t n_vocab_unpadded    = 64;
+    uint32_t n_vocab_padded      = 66;
+    uint32_t n_ctx_train         = 256;
+};
+
+struct synth_dspark_cfg {
+    uint32_t n_layer            = 3;
+    uint32_t n_embd             = 64;
+    uint32_t n_ff               = 128;
+    uint32_t n_head             = 4;
+    uint32_t n_head_kv          = 2;
+    uint32_t n_vocab            = 64;
+    uint32_t rank               = 16;
+    uint32_t n_swa              = 33;
+    uint32_t block_size         = 8;
+    uint32_t n_ctx_train        = 256;
+    std::vector<int32_t> target_layers = { 1, 3, 5, 8 };
+};
+
+static bool write_synth_ink2(FILE * file, const synth_ink2_cfg & cfg) {
+    gguf_context_ptr gctx_meta(gguf_init_empty());
+    if (!gctx_meta) {
+        return false;
+    }
+    const uint32_t hd = cfg.n_embd / cfg.n_head;
+    const llm_arch arch = LLM_ARCH_INKLING2_LOOP;
+
+    llama_model_saver ms(arch, gctx_meta.get());
+    ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,         llm_arch_name(arch));
+    ms.add_kv(LLM_KV_GENERAL_NAME,                 "synthetic-inkling2-v3-test");
+    ms.add_kv(LLM_KV_CONTEXT_LENGTH,               cfg.n_ctx_train);
+    ms.add_kv(LLM_KV_EMBEDDING_LENGTH,             cfg.n_embd);
+    ms.add_kv(LLM_KV_BLOCK_COUNT,                  cfg.n_layer);
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,         cfg.n_head);
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,      cfg.n_head_kv);
+    ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,         hd);
+    ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,       hd);
+    ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  1e-5f);
+    ms.add_kv(LLM_KV_ATTENTION_RELATIVE_LENGTH,    cfg.n_relative);
+    ms.add_kv(LLM_KV_ATTENTION_RELATIVE_EXTENT,    cfg.n_relative_extent);
+    ms.add_kv(LLM_KV_ATTENTION_QK_CLIP,            1.0f);
+    ms.add_kv(LLM_KV_ATTENTION_RELATIVE_CLIP,      1.0f);
+    ms.add_kv(LLM_KV_ATTENTION_LOG_SCALE_FLOOR,    uint32_t(8192));
+    ms.add_kv(LLM_KV_ATTENTION_LOG_SCALE_ALPHA,    0.1f);
+    ms.add_kv(LLM_KV_ATTN_RES_BLOCK_SIZE,          cfg.attn_res_block_size);
+    ms.add_kv(LLM_KV_SHORTCONV_L_CACHE,            cfg.n_shortconv_l_cache);
+    ms.add_kv(LLM_KV_VOCAB_SIZE,                   cfg.n_vocab_padded);
+    ms.add_kv(LLM_KV_VOCAB_SIZE_UNPADDED,          cfg.n_vocab_unpadded);
+    ms.add_kv(LLM_KV_ACTIVATION_SITU_BETA,         0.2f);
+    ms.add_kv(LLM_KV_ACTIVATION_SITU_LINEAR_BETA,  0.3f);
+    ms.add_kv(LLM_KV_EXPERT_COUNT,                 cfg.n_expert);
+    ms.add_kv(LLM_KV_EXPERT_USED_COUNT,            cfg.n_expert_used);
+    ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,   cfg.n_ff_exp);
+    ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE,         8.0f);
+    ms.add_kv(LLM_KV_FINAL_LOGIT_SOFTCAPPING,      30.0f);
+    ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,     cfg.n_swa);
+    ms.add_kv(LLM_KV_LOOP_START,                   cfg.loop_start);
+    ms.add_kv(LLM_KV_LOOP_END,                     cfg.loop_end);
+    ms.add_kv(LLM_KV_LOOP_COUNT,                   cfg.loop_count);
+    ms.add_kv(LLM_KV_LOOP_GATE_RANK,               cfg.loop_gate_rank);
+    ms.add_kv(LLM_KV_LOOP_VARYING,                 false);
+
+    std::vector<uint8_t> swa_pattern(cfg.n_layer);
+    for (uint32_t il = 0; il < cfg.n_layer; ++il) {
+        swa_pattern[il] = (il % 2 == 0) ? 1 : 0;
+    }
+    gguf_set_arr_data(gctx_meta.get(), LLM_KV(arch)(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN).c_str(),
+            GGUF_TYPE_BOOL, swa_pattern.data(), swa_pattern.size());
+
+    ms.add_kv(LLM_KV_TOKENIZER_MODEL, "gpt2");
+    ms.add_kv(LLM_KV_TOKENIZER_PRE,   "inkling2");
+    std::vector<std::string> tokens(cfg.n_vocab_unpadded);
+    for (uint32_t i = 0; i < cfg.n_vocab_unpadded; ++i) {
+        tokens[i] = "tok_" + std::to_string(i);
+    }
+    ms.add_kv(LLM_KV_TOKENIZER_LIST,   tokens);
+    ms.add_kv(LLM_KV_TOKENIZER_MERGES, std::vector<std::string>{"tok_0 tok_1"});
+
+    ggml_init_params gparams = { 48u * 1024u * 1024u, nullptr, false };
+    ggml_context_ptr gctx(ggml_init(gparams));
+    if (!gctx) {
+        return false;
+    }
+
+    std::mt19937 rng(20261201);
+    std::uniform_real_distribution<float> dist(-0.09f, 0.09f);
+
+    auto add_tensor_nd = [&](const std::string & name, const std::vector<int64_t> & ne) {
+        ggml_tensor * t = nullptr;
+        if (ne.size() == 1)      t = ggml_new_tensor_1d(gctx.get(), GGML_TYPE_F32, ne[0]);
+        else if (ne.size() == 2) t = ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, ne[0], ne[1]);
+        else                     t = ggml_new_tensor_3d(gctx.get(), GGML_TYPE_F32, ne[0], ne[1], ne[2]);
+        ggml_set_name(t, name.c_str());
+
+        const bool is_norm = name.find("norm") != std::string::npos || name.find("_clip.") != std::string::npos;
+        const bool is_conv = name.find("_conv.weight") != std::string::npos;
+        float * data = static_cast<float *>(t->data);
+        const int64_t n = ggml_nelements(t);
+        for (int64_t i = 0; i < n; ++i) {
+            data[i] = is_norm ? 1.0f : (is_conv ? (0.25f + dist(rng)) : dist(rng));
+        }
+        gguf_add_tensor(gctx_meta.get(), t);
+    };
+
+    const LLM_TN tn(arch);
+    const int64_t n_embd   = cfg.n_embd;
+    const int64_t nh       = cfg.n_head;
+    const int64_t nk       = cfg.n_head_kv;
+    const int64_t n_hd     = hd;
+    const int64_t nr       = cfg.n_relative;
+    const int64_t kernel   = cfg.n_shortconv_l_cache;
+    const int64_t n_expert = cfg.n_expert;
+    const int64_t n_ff_exp = cfg.n_ff_exp;
+
+    add_tensor_nd(tn(LLM_TENSOR_TOKEN_EMBD,       "weight").str(),    {n_embd, (int64_t) cfg.n_vocab_padded});
+    add_tensor_nd(tn(LLM_TENSOR_TOKEN_EMBD_NORM,  "weight", 0).str(), {n_embd});
+    add_tensor_nd(tn(LLM_TENSOR_OUTPUT,           "weight").str(),    {n_embd, (int64_t) cfg.n_vocab_padded});
+    add_tensor_nd(tn(LLM_TENSOR_OUTPUT_NORM,      "weight").str(),    {n_embd});
+    add_tensor_nd(tn(LLM_TENSOR_OUTPUT_RES_QUERY, "weight").str(),    {n_embd});
+
+    for (uint32_t i = 0; i < cfg.n_layer; ++i) {
+        const bool swa = swa_pattern[i] != 0;
+        const int64_t extent = swa ? cfg.n_swa : cfg.n_relative_extent;
+        const int il = (int) i;
+
+        add_tensor_nd(tn(LLM_TENSOR_ATTN_Q,         "weight", il).str(), {n_embd, nh*n_hd});
+        add_tensor_nd(tn(LLM_TENSOR_ATTN_K,         "weight", il).str(), {n_embd, nk*n_hd});
+        add_tensor_nd(tn(LLM_TENSOR_ATTN_V,         "weight", il).str(), {n_embd, nk*n_hd});
+        add_tensor_nd(tn(LLM_TENSOR_ATTN_OUT,       "weight", il).str(), {nh*n_hd, n_embd});
+        add_tensor_nd(tn(LLM_TENSOR_ATTN_GATE,      "weight", il).str(), {n_embd, nh*n_hd});
+        add_tensor_nd(tn(LLM_TENSOR_ATTN_REL,       "weight", il).str(), {n_embd, nh*nr});
+        add_tensor_nd(tn(LLM_TENSOR_ATTN_REL_BIAS,  "weight", il).str(), {nr, extent});
+        add_tensor_nd(tn(LLM_TENSOR_ATTN_Q_CLIP,    "weight", il).str(), {n_hd, nh});
+        add_tensor_nd(tn(LLM_TENSOR_ATTN_REL_CLIP,  "weight", il).str(), {nr, nh});
+        add_tensor_nd(tn(LLM_TENSOR_ATTN_SINK_PROJ, "weight", il).str(), {n_embd, nh});
+        add_tensor_nd(tn(LLM_TENSOR_ATTN_K_CONV,    "weight", il).str(), {kernel, nk*n_hd});
+        add_tensor_nd(tn(LLM_TENSOR_ATTN_V_CONV,    "weight", il).str(), {kernel, nk*n_hd});
+        add_tensor_nd(tn(LLM_TENSOR_ATTN_POST_CONV, "weight", il).str(), {kernel, n_embd});
+        add_tensor_nd(tn(LLM_TENSOR_FFN_POST_CONV,  "weight", il).str(), {kernel, n_embd});
+
+        if (swa) {
+            add_tensor_nd(tn(LLM_TENSOR_ATTN_NORM, "weight", il).str(), {n_embd});
+        } else {
+            add_tensor_nd(tn(LLM_TENSOR_ATTN_Q_INP_NORM,  "weight", il).str(), {n_embd});
+            add_tensor_nd(tn(LLM_TENSOR_ATTN_K_INP_NORM,  "weight", il).str(), {n_embd});
+            add_tensor_nd(tn(LLM_TENSOR_ATTN_V_INP_NORM,  "weight", il).str(), {n_embd});
+            add_tensor_nd(tn(LLM_TENSOR_ATTN_K_CONV_PROJ, "weight", il).str(), {n_embd, kernel*nk});
+            add_tensor_nd(tn(LLM_TENSOR_ATTN_V_CONV_PROJ, "weight", il).str(), {n_embd, kernel*nk});
+        }
+
+        if (i > 0) {
+            add_tensor_nd(tn(LLM_TENSOR_ATTN_RES_QUERY, "weight", il).str(), {n_embd, swa ? 1 : 3});
+        }
+        add_tensor_nd(tn(LLM_TENSOR_FFN_RES_QUERY,    "weight", il).str(), {n_embd});
+        add_tensor_nd(tn(LLM_TENSOR_FFN_NORM,         "weight", il).str(), {n_embd});
+        add_tensor_nd(tn(LLM_TENSOR_FFN_GATE_INP,     "weight", il).str(), {n_embd, n_expert});
+        add_tensor_nd(tn(LLM_TENSOR_FFN_EXP_PROBS_B,  "bias",   il).str(), {n_expert});
+        add_tensor_nd(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", il).str(), {n_embd, 2*n_ff_exp, n_expert});
+        add_tensor_nd(tn(LLM_TENSOR_FFN_DOWN_EXPS,    "weight", il).str(), {n_ff_exp, n_embd, n_expert});
+
+        if (i >= cfg.loop_start && i < cfg.loop_end && cfg.loop_gate_rank > 0) {
+            const int64_t rank = cfg.loop_gate_rank;
+            add_tensor_nd(tn(LLM_TENSOR_LOOP_MSG_QUERY,       "weight", il).str(), {n_embd, 4});
+            add_tensor_nd(tn(LLM_TENSOR_LOOP_Q_CTRL_DOWN,     "weight", il).str(), {2*n_embd, rank});
+            add_tensor_nd(tn(LLM_TENSOR_LOOP_Q_CTRL_GAIN,     "weight", il).str(), {rank, n_embd});
+            add_tensor_nd(tn(LLM_TENSOR_LOOP_Q_CTRL_FORGET,   "weight", il).str(), {rank, n_embd});
+            add_tensor_nd(tn(LLM_TENSOR_LOOP_K_CTRL_DOWN,     "weight", il).str(), {2*n_embd, rank});
+            add_tensor_nd(tn(LLM_TENSOR_LOOP_K_CTRL_GAIN,     "weight", il).str(), {rank, n_embd});
+            add_tensor_nd(tn(LLM_TENSOR_LOOP_K_CTRL_FORGET,   "weight", il).str(), {rank, n_embd});
+            add_tensor_nd(tn(LLM_TENSOR_LOOP_V_CTRL_DOWN,     "weight", il).str(), {2*n_embd, rank});
+            add_tensor_nd(tn(LLM_TENSOR_LOOP_V_CTRL_GAIN,     "weight", il).str(), {rank, n_embd});
+            add_tensor_nd(tn(LLM_TENSOR_LOOP_V_CTRL_FORGET,   "weight", il).str(), {rank, n_embd});
+            add_tensor_nd(tn(LLM_TENSOR_LOOP_FFN_CTRL_DOWN,   "weight", il).str(), {2*n_embd, rank});
+            add_tensor_nd(tn(LLM_TENSOR_LOOP_FFN_CTRL_GAIN,   "weight", il).str(), {rank, n_embd});
+            add_tensor_nd(tn(LLM_TENSOR_LOOP_FFN_CTRL_FORGET, "weight", il).str(), {rank, n_embd});
+        }
+    }
+
+    if (!gguf_write_to_file_ptr(gctx_meta.get(), file, false)) {
+        return false;
+    }
+    std::fflush(file);
+    std::rewind(file);
+    return true;
+}
+
+static bool write_synth_dspark(FILE * file, const synth_dspark_cfg & cfg) {
+    gguf_context_ptr gctx_meta(gguf_init_empty());
+    if (!gctx_meta) {
+        return false;
+    }
+    const uint32_t hd = cfg.n_embd / cfg.n_head;
+    const llm_arch arch = LLM_ARCH_DFLASH;
+    const LLM_KV kv(arch);
+
+    llama_model_saver ms(arch, gctx_meta.get());
+    ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,          llm_arch_name(arch));
+    ms.add_kv(LLM_KV_GENERAL_NAME,                  "synthetic-dspark-v3-test");
+    ms.add_kv(LLM_KV_CONTEXT_LENGTH,                cfg.n_ctx_train);
+    ms.add_kv(LLM_KV_EMBEDDING_LENGTH,              cfg.n_embd);
+    ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,           cfg.n_ff);
+    ms.add_kv(LLM_KV_BLOCK_COUNT,                   cfg.n_layer);
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,          cfg.n_head);
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,       cfg.n_head_kv);
+    ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,          hd);
+    ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,        hd);
+    ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,          hd);
+    ms.add_kv(LLM_KV_ROPE_FREQ_BASE,                1000000.0f);
+    ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,   1e-6f);
+    ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,      cfg.n_swa);
+    ms.add_kv(LLM_KV_FINAL_LOGIT_SOFTCAPPING,       30.0f);
+    ms.add_kv(LLM_KV_DFLASH_BLOCK_SIZE,             cfg.block_size);
+    ms.add_kv(LLM_KV_DFLASH_SAMPLE_FROM_ANCHOR,     false);
+    ms.add_kv(LLM_KV_DFLASH_HAS_CONFIDENCE_HEAD,    false);
+    ms.add_kv(LLM_KV_DFLASH_HAS_MARKOV_CONTEXT,     true);
+    ms.add_kv(LLM_KV_TOKENIZER_MASK_ID,             uint32_t(0));
+
+    std::vector<uint8_t> swa_pattern = { 1, 0, 1 };
+    swa_pattern.resize(cfg.n_layer, 0);
+    gguf_set_arr_data(gctx_meta.get(), kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN).c_str(),
+            GGUF_TYPE_BOOL, swa_pattern.data(), swa_pattern.size());
+    gguf_set_arr_data(gctx_meta.get(), kv(LLM_KV_TARGET_LAYERS).c_str(),
+            GGUF_TYPE_INT32, cfg.target_layers.data(), cfg.target_layers.size());
+
+    ms.add_kv(LLM_KV_TOKENIZER_MODEL, "gpt2");
+    ms.add_kv(LLM_KV_TOKENIZER_PRE,   "inkling2");
+    std::vector<std::string> tokens(cfg.n_vocab);
+    for (uint32_t i = 0; i < cfg.n_vocab; ++i) {
+        tokens[i] = "tok_" + std::to_string(i);
+    }
+    ms.add_kv(LLM_KV_TOKENIZER_LIST,   tokens);
+    ms.add_kv(LLM_KV_TOKENIZER_MERGES, std::vector<std::string>{"tok_0 tok_1"});
+
+    ggml_init_params gparams = { 32u * 1024u * 1024u, nullptr, false };
+    ggml_context_ptr gctx(ggml_init(gparams));
+    if (!gctx) {
+        return false;
+    }
+
+    std::mt19937 rng(67890);
+    std::uniform_real_distribution<float> dist(-0.09f, 0.09f);
+
+    auto add_f32 = [&](const std::string & name, const std::vector<int64_t> & ne, bool is_mix = false) {
+        ggml_tensor * t = ne.size() == 1
+            ? ggml_new_tensor_1d(gctx.get(), GGML_TYPE_F32, ne[0])
+            : ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, ne[0], ne[1]);
+        ggml_set_name(t, name.c_str());
+        const bool is_norm = name.find("norm") != std::string::npos;
+        float * data = static_cast<float *>(t->data);
+        const int64_t n = ggml_nelements(t);
+        for (int64_t i = 0; i < n; ++i) {
+            data[i] = is_mix ? (1.0f / (float) n) : (is_norm ? 1.0f : dist(rng));
+        }
+        gguf_add_tensor(gctx_meta.get(), t);
+    };
+
+    const LLM_TN tn(arch);
+    const int64_t d       = cfg.n_embd;
+    const int64_t r       = cfg.rank;
+    const int64_t v       = cfg.n_vocab;
+    const int64_t ntarget = (int64_t) cfg.target_layers.size();
+
+    {
+        const int64_t n_slots = (int64_t) cfg.block_size - 1;
+        ggml_tensor * t = ggml_new_tensor_2d(gctx.get(), GGML_TYPE_Q8_0, d, n_slots);
+        ggml_set_name(t, tn(LLM_TENSOR_DSPARK_MASK_EMBD, "weight").str().c_str());
+        std::vector<float> tmp((size_t) (d * n_slots));
+        for (auto & x : tmp) x = dist(rng);
+        ggml_quantize_chunk(GGML_TYPE_Q8_0, tmp.data(), t->data, 0, n_slots, d, nullptr);
+        gguf_add_tensor(gctx_meta.get(), t);
+    }
+
+    add_f32(tn(LLM_TENSOR_TOKEN_EMBD_NORM,        "weight", 0).str(), {d});
+    add_f32(tn(LLM_TENSOR_OUTPUT_NORM,            "weight").str(),    {d});
+    add_f32(tn(LLM_TENSOR_DSPARK_MARKOV_CTX_MIX,  "weight").str(),    {ntarget}, true);
+    add_f32(tn(LLM_TENSOR_DSPARK_MARKOV_CTX_NORM, "weight").str(),    {d});
+    add_f32(tn(LLM_TENSOR_DSPARK_MARKOV_W1,       "weight").str(),    {r, v});
+    add_f32(tn(LLM_TENSOR_DSPARK_MARKOV_W2,       "weight").str(),    {r, v});
+    add_f32(tn(LLM_TENSOR_DSPARK_MARKOV_W2,       "bias").str(),      {v});
+    add_f32(tn(LLM_TENSOR_DSPARK_JOINT_PROJ,      "weight").str(),    {2 * r + 2 * d, 3 * r});
+    add_f32(tn(LLM_TENSOR_DSPARK_JOINT_PROJ,      "bias").str(),      {3 * r});
+
+    const int64_t q_dim  = (int64_t) hd * cfg.n_head;
+    const int64_t kv_dim = (int64_t) hd * cfg.n_head_kv;
+    for (uint32_t i = 0; i < cfg.n_layer; ++i) {
+        const int il = (int) i;
+        add_f32(tn(LLM_TENSOR_ATTN_NORM,       "weight", il).str(), {d});
+        add_f32(tn(LLM_TENSOR_FFN_NORM,        "weight", il).str(), {d});
+        add_f32(tn(LLM_TENSOR_DFLASH_CTX_MIX,  "weight", il).str(), {ntarget}, true);
+        add_f32(tn(LLM_TENSOR_DFLASH_CTX_NORM, "weight", il).str(), {d});
+        add_f32(tn(LLM_TENSOR_ATTN_Q,          "weight", il).str(), {d, q_dim});
+        add_f32(tn(LLM_TENSOR_ATTN_K,          "weight", il).str(), {d, kv_dim});
+        add_f32(tn(LLM_TENSOR_ATTN_V,          "weight", il).str(), {d, kv_dim});
+        add_f32(tn(LLM_TENSOR_ATTN_OUT,        "weight", il).str(), {q_dim, d});
+        add_f32(tn(LLM_TENSOR_ATTN_K_CTX,      "weight", il).str(), {d, kv_dim});
+        add_f32(tn(LLM_TENSOR_ATTN_V_CTX,      "weight", il).str(), {d, kv_dim});
+        add_f32(tn(LLM_TENSOR_ATTN_Q_NORM,     "weight", il).str(), {hd});
+        add_f32(tn(LLM_TENSOR_ATTN_K_NORM,     "weight", il).str(), {hd});
+        add_f32(tn(LLM_TENSOR_ATTN_K_CTX_NORM, "weight", il).str(), {hd});
+        add_f32(tn(LLM_TENSOR_FFN_GATE,        "weight", il).str(), {d, (int64_t) cfg.n_ff});
+        add_f32(tn(LLM_TENSOR_FFN_UP,          "weight", il).str(), {d, (int64_t) cfg.n_ff});
+        add_f32(tn(LLM_TENSOR_FFN_DOWN,        "weight", il).str(), {(int64_t) cfg.n_ff, d});
+    }
+
+    if (!gguf_write_to_file_ptr(gctx_meta.get(), file, false)) {
+        return false;
+    }
+    std::fflush(file);
+    std::rewind(file);
+    return true;
+}
+
+static llama_model_ptr load_cpu_model_ptr(FILE * f) {
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    ggml_backend_dev_t devs[] = { cpu_dev, nullptr };
+    llama_model_params mparams = llama_model_default_params();
+    mparams.use_mmap = false;
+    mparams.devices  = devs;
+    return llama_model_ptr(llama_model_load_from_file_ptr(f, mparams));
+}
+
+struct dspark_cb_stats {
+    int n_f_rnn_evals = 0;
+    int n_draft_evals = 0;
+};
+
+static bool dspark_cb_eval(ggml_tensor * t, bool ask, void * ud) {
+    if (!ask && t != nullptr && ud != nullptr) {
+        auto * st = static_cast<dspark_cb_stats *>(ud);
+        const char * name = ggml_get_name(t);
+        if (name != nullptr) {
+            if (std::strcmp(name, "dspark_f_rnn") == 0) {
+                st->n_f_rnn_evals++;
+            } else if (std::strcmp(name, "result_output") == 0) {
+                st->n_draft_evals++;
+            }
+        }
+    }
+    return true;
+}
+
+static void test_dspark_batched_multislot_parity(llama_model * m_tgt, llama_model * m_dft) {
+    printf("[test_dspark_batched_multislot_parity]\n");
+    const uint32_t np = 4;
+    const int32_t  n_draft_max = 5;
+
+    struct run_out {
+        std::vector<std::vector<llama_tokens>> drafts_by_round; // [round][seq]
+        int n_f_rnn_r0 = 0;
+        int n_f_rnn_r1 = 0;
+        int n_f_rnn_r2 = 0;
+    };
+
+    auto run_scenario = [&](int batch_mode, bool dft_kv_unified) -> run_out {
+        run_out out;
+        char mode_buf[8];
+        snprintf(mode_buf, sizeof(mode_buf), "%d", batch_mode);
+        setenv("LLAMA_DSPARK_BATCH_SLOTS", mode_buf, 1);
+
+        dspark_cb_stats cb_st;
+
+        llama_context_params cp_tgt = llama_context_default_params();
+        cp_tgt.n_ctx         = 512;
+        cp_tgt.n_batch       = 256;
+        cp_tgt.n_ubatch      = 256;
+        cp_tgt.n_seq_max     = np;
+        cp_tgt.n_outputs_max = 256;
+        cp_tgt.n_rs_seq      = 7;
+        cp_tgt.n_threads     = 2;
+        cp_tgt.n_threads_batch = 2;
+        cp_tgt.kv_unified    = true;
+        llama_context_ptr ctx_tgt(llama_init_from_model(m_tgt, cp_tgt));
+        if (!ctx_tgt) {
+            CHECK(false && "ctx_tgt init failed");
+            return out;
+        }
+
+        llama_context_params cp_dft = llama_context_default_params();
+        cp_dft.n_ctx             = 512;
+        cp_dft.n_batch           = 256;
+        cp_dft.n_ubatch          = 256;
+        cp_dft.n_seq_max         = np;
+        cp_dft.n_outputs_max     = 256;
+        cp_dft.n_rs_seq          = 0;
+        cp_dft.n_threads         = 2;
+        cp_dft.n_threads_batch   = 2;
+        cp_dft.kv_unified        = dft_kv_unified;
+        cp_dft.ctx_other         = ctx_tgt.get();
+        cp_dft.cb_eval           = dspark_cb_eval;
+        cp_dft.cb_eval_user_data = &cb_st;
+        llama_context_ptr ctx_dft(llama_init_from_model(m_dft, cp_dft));
+        if (!ctx_dft) {
+            CHECK(false && "ctx_dft init failed");
+            return out;
+        }
+
+        common_params_speculative sparams;
+        sparams.types         = { COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK };
+        sparams.draft.ctx_tgt = ctx_tgt.get();
+        sparams.draft.ctx_dft = ctx_dft.get();
+        sparams.draft.n_max   = n_draft_max;
+        sparams.draft.n_min   = 1;
+        sparams.draft.p_min   = 0.0f;
+
+        common_speculative * spec = common_speculative_init(sparams, np);
+        if (!spec) {
+            CHECK(false && "common_speculative_init failed");
+            return out;
+        }
+
+        // Round 0: prefill 4 slots with DIFFERENT prompt lengths [4, 6, 3, 5]!
+        const std::vector<llama_tokens> prompts = {
+            { 3, 11, 27, 42 },
+            { 5, 19, 31, 7, 53, 14 },
+            { 9, 22, 48 },
+            { 2, 17, 33, 61, 8 },
+        };
+        std::vector<llama_pos>   n_past(np, 0);
+        std::vector<llama_token> last_tok(np, 1);
+
+        {
+            llama_batch b = llama_batch_init(64, 0, 1);
+            for (uint32_t s = 0; s < np; ++s) {
+                for (size_t i = 0; i < prompts[s].size(); ++i) {
+                    common_batch_add(b, prompts[s][i], (llama_pos) i, { (llama_seq_id) s }, i + 1 == prompts[s].size());
+                }
+                n_past[s]   = (llama_pos) prompts[s].size();
+                last_tok[s] = prompts[s].back();
+            }
+            CHECK(llama_decode(ctx_tgt.get(), b) == 0);
+            cb_st.n_f_rnn_evals = 0;
+            CHECK(common_speculative_process(spec, b));
+            out.n_f_rnn_r0 = cb_st.n_f_rnn_evals;
+            llama_batch_free(b);
+        }
+
+        auto do_draft = [&](const std::vector<bool> & active) {
+            std::vector<llama_tokens> results(np);
+            for (uint32_t s = 0; s < np; ++s) {
+                auto & dp   = common_speculative_get_draft_params(spec, (llama_seq_id) s);
+                dp.drafting = active[s];
+                dp.id_last  = last_tok[s];
+                dp.n_past   = n_past[s];
+                dp.n_max    = n_draft_max;
+                dp.result   = &results[s];
+            }
+            common_speculative_draft(spec);
+            out.drafts_by_round.push_back(results);
+            return results;
+        };
+
+        auto d0 = do_draft({ true, true, true, true });
+
+        // Round 1: verify all 4 slots with UNEVEN accepted lengths [3, 1, 5, 2] + partial rollback!
+        const int32_t keep_r1[4] = { 3, 1, 5, 2 };
+        {
+            llama_batch b = llama_batch_init(64, 0, 1);
+            for (uint32_t s = 0; s < np; ++s) {
+                // Anchor + all drafted tokens fed to target, then roll back unaccepted suffix
+                const int32_t k = keep_r1[s];
+                for (int32_t i = 0; i < k; ++i) {
+                    const llama_token tok = (i < (int32_t) d0[s].size()) ? d0[s][i] : (llama_token) (10 + s + i);
+                    common_batch_add(b, tok, n_past[s] + i, { (llama_seq_id) s }, i + 1 == k);
+                    last_tok[s] = tok;
+                }
+                n_past[s] += k;
+            }
+            CHECK(llama_decode(ctx_tgt.get(), b) == 0);
+            cb_st.n_f_rnn_evals = 0;
+            CHECK(common_speculative_process(spec, b));
+            out.n_f_rnn_r1 = cb_st.n_f_rnn_evals;
+            llama_batch_free(b);
+        }
+
+        // Simulate rollback of 1 token on seq 0 & seq 2 (still covered by f_rnn ring!)
+        llama_memory_seq_rm(llama_get_memory(ctx_tgt.get()), 0, n_past[0] - 1, -1);
+        llama_memory_seq_rm(llama_get_memory(ctx_dft.get()), 0, n_past[0] - 1, -1);
+        n_past[0] -= 1;
+        llama_memory_seq_rm(llama_get_memory(ctx_tgt.get()), 2, n_past[2] - 2, -1);
+        llama_memory_seq_rm(llama_get_memory(ctx_dft.get()), 2, n_past[2] - 2, -1);
+        n_past[2] -= 2;
+
+        auto d1 = do_draft({ true, true, true, true });
+
+        // Round 2: non-contiguous surviving slots {0, 2, 3} (slot 1 idle/finished!) with equal counts [2, 0, 2, 2]
+        {
+            llama_batch b = llama_batch_init(64, 0, 1);
+            const uint32_t active_s[3] = { 0, 2, 3 };
+            for (uint32_t idx = 0; idx < 3; ++idx) {
+                const uint32_t s = active_s[idx];
+                for (int32_t i = 0; i < 2; ++i) {
+                    const llama_token tok = (i < (int32_t) d1[s].size()) ? d1[s][i] : (llama_token) (20 + s + i);
+                    common_batch_add(b, tok, n_past[s] + i, { (llama_seq_id) s }, i == 1);
+                    last_tok[s] = tok;
+                }
+                n_past[s] += 2;
+            }
+            CHECK(llama_decode(ctx_tgt.get(), b) == 0);
+            cb_st.n_f_rnn_evals = 0;
+            CHECK(common_speculative_process(spec, b));
+            out.n_f_rnn_r2 = cb_st.n_f_rnn_evals;
+            llama_batch_free(b);
+        }
+
+        do_draft({ true, false, true, true });
+
+        common_speculative_free(spec);
+        unsetenv("LLAMA_DSPARK_BATCH_SLOTS");
+        return out;
+    };
+
+    const run_out ref_serial_u = run_scenario(0, /*dft_kv_unified=*/ true);
+    const run_out v3_uni       = run_scenario(1, /*dft_kv_unified=*/ true);
+    const run_out ref_serial_s = run_scenario(0, /*dft_kv_unified=*/ false);
+    const run_out v3_peel      = run_scenario(2, /*dft_kv_unified=*/ false);
+
+    printf("  serial(u=1) f_rnn evals: r0=%d r1=%d r2=%d | v3_uni(u=1): r0=%d r1=%d r2=%d\n",
+           ref_serial_u.n_f_rnn_r0, ref_serial_u.n_f_rnn_r1, ref_serial_u.n_f_rnn_r2,
+           v3_uni.n_f_rnn_r0,       v3_uni.n_f_rnn_r1,       v3_uni.n_f_rnn_r2);
+    printf("  serial(u=0) f_rnn evals: r0=%d r1=%d r2=%d | v3_peel(u=0): r0=%d r1=%d r2=%d\n",
+           ref_serial_s.n_f_rnn_r0, ref_serial_s.n_f_rnn_r1, ref_serial_s.n_f_rnn_r2,
+           v3_peel.n_f_rnn_r0,      v3_peel.n_f_rnn_r1,      v3_peel.n_f_rnn_r2);
+
+    // Verify decode-count collapse: serial does 4,4,3 while v3_uni does 1,1,1!
+    CHECK(ref_serial_u.n_f_rnn_r0 == 4);
+    CHECK(ref_serial_u.n_f_rnn_r1 == 4);
+    CHECK(ref_serial_u.n_f_rnn_r2 == 3);
+    CHECK(v3_uni.n_f_rnn_r0 == 1);
+    CHECK(v3_uni.n_f_rnn_r1 == 1);
+    CHECK(v3_uni.n_f_rnn_r2 == 1);
+    // Non-unified mode=2 uses split_seq inside ONE llama_decode + ONE synchronize: never more ubatches than serial!
+    CHECK(v3_peel.n_f_rnn_r0 == 4);
+    CHECK(v3_peel.n_f_rnn_r1 == 4);
+    CHECK(v3_peel.n_f_rnn_r2 == 3);
+
+    // Verify 100% BIT-EXACT draft token parity across EVERY round and EVERY slot!
+    REQUIRE(ref_serial_u.drafts_by_round.size() == 3);
+    REQUIRE(v3_uni.drafts_by_round.size() == 3);
+    REQUIRE(ref_serial_s.drafts_by_round.size() == 3);
+    REQUIRE(v3_peel.drafts_by_round.size() == 3);
+    for (size_t r = 0; r < 3; ++r) {
+        for (uint32_t s = 0; s < np; ++s) {
+            CHECK(v3_uni.drafts_by_round[r][s]  == ref_serial_u.drafts_by_round[r][s]);
+            CHECK(v3_peel.drafts_by_round[r][s] == ref_serial_s.drafts_by_round[r][s]);
+            CHECK(v3_uni.drafts_by_round[r][s]  == ref_serial_s.drafts_by_round[r][s]);
+            if (r < 2 || s != 1) {
+                CHECK((int32_t) v3_uni.drafts_by_round[r][s].size() == n_draft_max);
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
+    llama_log_set(silent_log_cb, nullptr);
+    llama_backend_init();
+
     test_ak_cpy_batch_v3();
     test_ink2_fuse_multiseq_ns4_c7r();
+
+    synth_ink2_cfg   tcfg;
+    synth_dspark_cfg dcfg;
+    unique_file ft(std::tmpfile());
+    unique_file fd(std::tmpfile());
+    if (!ft || !write_synth_ink2(ft.get(), tcfg) || !fd || !write_synth_dspark(fd.get(), dcfg)) {
+        fprintf(stderr, "FAIL: synthetic GGUF creation failed\n");
+        llama_backend_free();
+        return 1;
+    }
+    llama_model_ptr m_tgt = load_cpu_model_ptr(ft.get());
+    llama_model_ptr m_dft = load_cpu_model_ptr(fd.get());
+    if (!m_tgt || !m_dft) {
+        fprintf(stderr, "FAIL: synthetic model load failed\n");
+        llama_backend_free();
+        return 1;
+    }
+
+    test_dspark_batched_multislot_parity(m_tgt.get(), m_dft.get());
+
+    llama_backend_free();
 
     if (g_failures > 0) {
         fprintf(stderr, "test-ink2-v3-300tps: FAILED (%d failures)\n", g_failures);
