@@ -44,6 +44,7 @@
 //       (max waves per WG, default 16).
 #include "mmq-q8-wvsk.cuh"
 #include "q8wv-mfma16-plan.h"
+#include "q8wv-mfma-smallm-plan.h"
 
 #include <atomic>
 #include <climits>
@@ -54,9 +55,11 @@
 #define Q8WV_LDS_B   65536
 #define Q8WV_MAXWAVE 16
 
-// Distinct content-freshness build marker for strings(1) verification (Q8-MULTICOL-GEMV-1).
+// Distinct content-freshness build markers for strings(1) verification (Q8-MULTICOL-GEMV-1 + Q8-BW-ROOFLINE-SMALLM28).
 static const char q8wv_multicol16_build_marker[] __attribute__((used)) =
     "Q8-MULTICOL-GEMV-1-NCOLS16: gfx90a 4-WG/CU natural-Q8_0 MFMA16 + wvsk ncols=9..16 (GGML_HIP_Q8WV_16)";
+static const char q8wv_smallm_build_marker[] __attribute__((used)) =
+    "Q8-BW-ROOFLINE-SMALLM28: gfx90a 4-WG/CU 13KB-LDS natural-Q8_0 MFMA8 M=2..8 (GGML_HIP_Q8WV_MFMA_SMALLM)";
 
 static int q8wv_env_int(const char * name, int def) {
     const char * v = getenv(name);
@@ -74,22 +77,34 @@ struct q8wv_cfg {
     int     mmax;
     int     waves;
     int64_t min_bytes;
-    int     q8wv16;    // GGML_HIP_Q8WV_16: 1 (default ON: MFMA16 + wvsk fallback for 9..16), 2 (wvsk v_dot4), 0 (revert to ncols<=8)
-    int     mfma_min;  // GGML_HIP_Q8WV_MFMA_MIN: default 9
-    int     mfma_slc;  // GGML_HIP_Q8WV_MFMA_SLC: 0 (default L2-cached boundary lines), 1 (slc nontemporal)
-    int     mfma_wg;   // GGML_HIP_Q8WV_MFMA_WG: 0 (auto 4 * ncu)
+    int     q8wv16;      // GGML_HIP_Q8WV_16: 1 (default ON: MFMA16 + wvsk fallback for 9..16), 2 (wvsk v_dot4), 0 (revert to ncols<=8)
+    int     mfma_min;    // GGML_HIP_Q8WV_MFMA_MIN: default 9
+    int     mfma_slc;    // GGML_HIP_Q8WV_MFMA_SLC: 0 (default L2-cached boundary lines), 1 (slc nontemporal)
+    int     mfma_wg;     // GGML_HIP_Q8WV_MFMA_WG: 0 (auto 4 * ncu)
+    int     smallm;      // GGML_HIP_Q8WV_MFMA_SMALLM: 1 (default ON: 4-WG/CU MFMA8 for M=2..8), 0 (revert to C27-r3), 2 (legacy v_dot4 M=2..8)
+    int     smallm_slc;  // GGML_HIP_Q8WV_MFMA_SMALLM_SLC: 0 (default L2-cached boundary lines), 1 (slc nontemporal)
+    int     smallm_wg;   // GGML_HIP_Q8WV_MFMA_SMALLM_WG: 0 (auto 4 * ncu)
+    int     smallm_p;    // GGML_HIP_Q8WV_MFMA_SMALLM_P: 0 (auto: P=3 when U>=3*G else P=2), 2 or 3 explicit
 };
 
 static const q8wv_cfg & q8wv_get_cfg() {
     static const q8wv_cfg cfg = [] {
         q8wv_cfg c;
-        c.enabled  = q8wv_env_int("GGML_HIP_Q8_WVSK", 1) != 0;
-        c.mmin     = std::max(2, q8wv_env_int("GGML_HIP_Q8_WVSK_MIN", 5));
+        c.enabled    = q8wv_env_int("GGML_HIP_Q8_WVSK", 1) != 0;
+        // Q8-BW-ROOFLINE-SMALLM28 (2026-12-01): eliminate BOTH the M=2..4 scalar MMVQ bottleneck (~39-50% peak)
+        // and the M=5..8 q8wv_mul_mat 65,536 B LDS 1-WG/CU cliff (~38-55% peak) via a 13,056 B LDS 4-WG/CU
+        // natural-Q8_0 MFMA8 kernel behind GGML_HIP_Q8WV_MFMA_SMALLM=1 (default ON).
+        // GGML_HIP_Q8WV_MFMA_SMALLM=0 cleanly reverts mmin to 5 and M=5..8 to incumbent q8wv_mul_mat<5..8> for A/B.
+        c.smallm     = q8wv_env_int("GGML_HIP_Q8WV_MFMA_SMALLM", 1);
+        const int def_min = c.smallm != 0 ? 2 : 5;
+        c.mmin       = std::max(2, q8wv_env_set("GGML_HIP_Q8_WVSK_MIN")
+                                       ? q8wv_env_int("GGML_HIP_Q8_WVSK_MIN", def_min)
+                                       : def_min);
         // Q8-MULTICOL-GEMV-1 (2026-12-01): eliminate the pp8->pp16 (+29.2 ms/step, 621.7->386.5 GB/s) mul_mat_q cliff on
         // MI210 by defaulting ncols<=16 ON via GGML_HIP_Q8WV_16=1 (4-WG/CU natural-Q8_0 MFMA16 for M=9..16 with K%256==0,
         // single-pass q8wv_mul_mat<MK,1> fallback otherwise). GGML_HIP_Q8WV_16=0 cleanly reverts to ncols<=8 for A/B;
         // GGML_HIP_Q8WV_16=2 forces q8wv_mul_mat<MK,1> (v_dot4) for M=9..16.
-        c.q8wv16   = q8wv_env_int("GGML_HIP_Q8WV_16", 1);
+        c.q8wv16     = q8wv_env_int("GGML_HIP_Q8WV_16", 1);
         const int def_max = c.q8wv16 != 0 ? Q8WV_MAXM : 8;
         int raw_max = def_max;
         if (q8wv_env_set("GGML_HIP_Q8WV_MAX_NCOLS")) {
@@ -97,13 +112,17 @@ static const q8wv_cfg & q8wv_get_cfg() {
         } else if (q8wv_env_set("GGML_HIP_Q8_WVSK_MAX")) {
             raw_max = q8wv_env_int("GGML_HIP_Q8_WVSK_MAX", def_max);
         }
-        c.mmax     = std::min(Q8WV_MAXM, std::max(1, raw_max));
-        c.waves    = std::min(Q8WV_MAXWAVE, std::max(1, q8wv_env_int("GGML_HIP_Q8_WVSK_WAVES", Q8WV_MAXWAVE)));
+        c.mmax       = std::min(Q8WV_MAXM, std::max(1, raw_max));
+        c.waves      = std::min(Q8WV_MAXWAVE, std::max(1, q8wv_env_int("GGML_HIP_Q8_WVSK_WAVES", Q8WV_MAXWAVE)));
         const char * mb = getenv("GGML_HIP_Q8_WVSK_MIN_BYTES");
-        c.min_bytes = (mb && *mb) ? std::max(0ll, atoll(mb)) : (6ll << 20);
-        c.mfma_min  = std::max(1, q8wv_env_int("GGML_HIP_Q8WV_MFMA_MIN", 9));
-        c.mfma_slc  = q8wv_env_int("GGML_HIP_Q8WV_MFMA_SLC", 0) != 0 ? 1 : 0;
-        c.mfma_wg   = std::max(0, q8wv_env_int("GGML_HIP_Q8WV_MFMA_WG", 0));
+        c.min_bytes  = (mb && *mb) ? std::max(0ll, atoll(mb)) : (6ll << 20);
+        c.mfma_min   = std::max(1, q8wv_env_int("GGML_HIP_Q8WV_MFMA_MIN", 9));
+        c.mfma_slc   = q8wv_env_int("GGML_HIP_Q8WV_MFMA_SLC", 0) != 0 ? 1 : 0;
+        c.mfma_wg    = std::max(0, q8wv_env_int("GGML_HIP_Q8WV_MFMA_WG", 0));
+        c.smallm_slc = q8wv_env_int("GGML_HIP_Q8WV_MFMA_SMALLM_SLC", 0) != 0 ? 1 : 0;
+        c.smallm_wg  = std::max(0, q8wv_env_int("GGML_HIP_Q8WV_MFMA_SMALLM_WG", 0));
+        const int raw_p = q8wv_env_int("GGML_HIP_Q8WV_MFMA_SMALLM_P", 0);
+        c.smallm_p   = (raw_p == 2 || raw_p == 3) ? raw_p : 0;
         return c;
     }();
     return cfg;
@@ -116,14 +135,26 @@ bool ggml_cuda_q8_wvsk_eligible(const ggml_tensor * src0, const ggml_tensor * sr
         return false;
     }
     const int64_t nbytes = (int64_t) ggml_nbytes(src0);
-    return src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+    const bool base_ok = src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
         src1->ne[1] >= cfg.mmin && src1->ne[1] <= cfg.mmax &&
         src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
         ggml_is_contiguous(src0) && src0->nb[1] % 4 == 0 && src0->ne[0] % 64 == 0 &&   // even nblk: no V#-straddling window at the tensor end
-       
         src1->nb[0] == sizeof(float) && src1->nb[1] % sizeof(float) == 0 &&
         dst->nb[0] == sizeof(float) && dst->nb[1] % sizeof(float) == 0 &&
         nbytes > cfg.min_bytes && nbytes < (int64_t) INT32_MAX - 4096;
+    if (!base_ok) {
+        return false;
+    }
+    // When M=2..4 was unlocked solely by GGML_HIP_Q8WV_MFMA_SMALLM=1, require full MFMA8 shape/alignment
+    // eligibility so K%256!=0 or unaligned M=2..4 falls back cleanly to MMVQ rather than legacy 65KB-LDS wvsk.
+    if (src1->ne[1] < 5 && cfg.smallm == 1 && !q8wv_env_set("GGML_HIP_Q8_WVSK_MIN")) {
+        const q8wv_sm_launch_plan smp = q8wv_sm_make_plan(
+            src0->ne[0], src0->ne[1], src0->nb[1], (uintptr_t) src0->data,
+            (int64_t) (src1->nb[1] / sizeof(float)), (uintptr_t) src1->data,
+            (int) src1->ne[1], 1, cfg.mmin, /*smallm_enabled=*/true, /*wg_override=*/0);
+        return smp.use_mfma8;
+    }
+    return true;
 #else
     GGML_UNUSED(src0); GGML_UNUSED(src1); GGML_UNUSED(dst); GGML_UNUSED(cc);
     return false;
@@ -639,18 +670,341 @@ q8wv_mul_mat_mfma16(const char * __restrict__ W, const int nb01, const uint32_t 
 #endif // defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Q8-BW-ROOFLINE-SMALLM28 (2026-12-01): gfx90a 4-WG/CU low-LDS (13,056 B) natural-Q8_0 int8 MFMA kernel for M = 2..8.
+// Eliminates BOTH the M=2..4 scalar MMVQ bottleneck (~39-50% peak) AND the M=5..8 q8wv_mul_mat 65,536 B LDS 1-WG/CU
+// cliff (~38-55% peak) without load-time weight repacking or extra VRAM.
+//   - Unit = 32 weight rows x 8 Q8_0 blocks (256 K) = 8,704 B (544 aligned 16-B chunks, natural Q8_0 layout).
+//   - Compact 8-column activation stage = 2,304 B (144 aligned 16-B chunks) -> ONE buffer_load_dwordx4 per thread!
+//   - LDS = 8,704 B weights + 2,304 B compact act + 2,048 B dummy/kh-red = 13,056 B -> 4 WGs/CU (16 waves/CU).
+//   - 32-bit fastdiv stream-K partition (eliminates ~300-inst 64-bit software division prologue/epilogue).
+//   - Vectorized float4 + pure 1-cycle DPP q8wv_mfma8_pre_i8 (zero ds_swizzle, char4 32-bit stores, grid.y=(M+3)&~3).
+//   - Non-blocking last-CTA agent-scope deterministic ticket reduction (pool-allocated, 100% HIP-graph safe).
+// ---------------------------------------------------------------------------------------------------------------------
+
+static __global__ void __launch_bounds__(256, 4)
+q8wv_mfma8_pre_i8(const float * __restrict__ y, const int64_t s1, const int nblk, const int M,
+                  char * __restrict__ act, uint32_t * __restrict__ tickets, const int n_ht) {
+    const int nthr = gridDim.x * gridDim.y * blockDim.x;
+    const int gtid = (blockIdx.y * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
+    for (int i = gtid; i < n_ht; i += nthr) {
+        tickets[i] = 0u;
+    }
+    // 8 lanes per Q8_0 block (4 floats/lane = float4), 32 blocks per 256-thread WG.
+    const int c   = blockIdx.y;
+    const int blk = blockIdx.x * (blockDim.x >> 3) + (threadIdx.x >> 3);
+    const int i4  = threadIdx.x & 7;
+    if (blk >= nblk) {
+        return;
+    }
+    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (c < M) {
+        v = *(const float4 *) (y + (int64_t) c * s1 + (int64_t) blk * 32 + i4 * 4);
+    }
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#if defined(__gfx90a__)
+    asm volatile(
+        "s_nop 2\n\t"
+        "v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+        "s_nop 2\n\t"
+        "v_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+        "s_nop 2\n\t"
+        "v_max_f32_dpp %0, %0, %0 row_half_mirror row_mask:0xf bank_mask:0xf bound_ctrl:0"
+        : "+v"(amax));
+#else
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) {
+        amax = fmaxf(amax, __shfl_xor(amax, o, 8));
+    }
+#endif
+    const float d     = amax * (1.0f / 127.0f);
+    const float d_inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    const bool  ok_d  = (d > 0.0f) && isfinite(d) && isfinite(d_inv);
+    uint32_t q4 = 0u;
+    if (ok_d) {
+        const uint32_t b0 = (uint32_t) (int8_t) (int) rintf(v.x * d_inv) & 0xffu;
+        const uint32_t b1 = (uint32_t) (int8_t) (int) rintf(v.y * d_inv) & 0xffu;
+        const uint32_t b2 = (uint32_t) (int8_t) (int) rintf(v.z * d_inv) & 0xffu;
+        const uint32_t b3 = (uint32_t) (int8_t) (int) rintf(v.w * d_inv) & 0xffu;
+        q4 = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+    char * st = act + (int64_t) (blk / Q8WV_SM_KS) * Q8WV_SM_A1;
+    const int b   = blk % Q8WV_SM_KS;
+    const int gq  = i4 >> 1;
+    const int sub = (i4 & 1) << 2;
+    *(uint32_t *) (st + b * 256 + (gq * Q8WV_SM_MAXM + c) * 8 + sub) = q4;
+    if (i4 == 0) {
+        ((float *) (st + Q8WV_SM_AQ_B))[b * Q8WV_SM_MAXM + c] = ok_d ? d : 0.0f;
+    }
+}
+
+static __device__ __forceinline__ void q8wv_mfma8_det_epilogue(
+        char * __restrict__ red, const float * __restrict__ part, uint32_t * __restrict__ tickets,
+        float * __restrict__ out, const int64_t out_s1,
+        const int u0, const int u1, const int S, const uint3 S_fd,
+        const int U, const uint3 U_fd, const int G, const uint3 G_fd,
+        const int M, const int N, const int tid) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+    if (u0 >= u1) {
+        return;
+    }
+    const int  htA = (int) fastdiv((uint32_t) u0, S_fd);
+    const int  htB = (int) fastdiv((uint32_t) (u1 - 1), S_fd);
+    const bool pA  = (htA * S < u0) || (htA * S + S > u1);
+    const bool pB  = (htB != htA) && (htB * S + S > u1);
+    if (!pA && !pB) {
+        return;
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    __syncthreads();
+    uint32_t * s_last = (uint32_t *) red;
+    if (tid == 0) {
+        s_last[0] = 0u;
+        s_last[1] = 0u;
+        if (pA) {
+            const uint32_t ts = (uint32_t) (htA * S);
+            const uint32_t g0 = fastdiv((ts + 1u) * (uint32_t) G - 1u, U_fd);
+            const uint32_t g1 = fastdiv((ts + (uint32_t) S) * (uint32_t) G - 1u, U_fd);
+            const uint32_t prev = __hip_atomic_fetch_add(
+                &tickets[htA], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            s_last[0] = (prev == (g1 - g0)) ? 1u : 0u;
+        }
+        if (pB) {
+            const uint32_t ts = (uint32_t) (htB * S);
+            const uint32_t g0 = fastdiv((ts + 1u) * (uint32_t) G - 1u, U_fd);
+            const uint32_t g1 = fastdiv((ts + (uint32_t) S) * (uint32_t) G - 1u, U_fd);
+            const uint32_t prev = __hip_atomic_fetch_add(
+                &tickets[htB], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            s_last[1] = (prev == (g1 - g0)) ? 1u : 0u;
+        }
+    }
+    __syncthreads();
+    if (s_last[0] || s_last[1]) {
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            if (!s_last[k]) {
+                continue;
+            }
+            const int      ht = (k == 0) ? htA : htB;
+            const uint32_t ts = (uint32_t) (ht * S);
+            const int      g0 = (int) fastdiv((ts + 1u) * (uint32_t) G - 1u, U_fd);
+            const int      g1 = (int) fastdiv((ts + (uint32_t) S) * (uint32_t) G - 1u, U_fd);
+            // M * 32 <= 256 == Q8WV_SM_NT -> single pass, zero loop overhead!
+            if (tid < M * Q8WV_SM_RT) {
+                const int col = tid >> 5;
+                const int rl  = tid & 31;
+                const int row = ht * Q8WV_SM_RT + rl;
+                if (row < N) {
+                    float sum = 0.0f;
+                    for (int gg = g0; gg <= g1; ++gg) {
+                        const int u0_gg = (int) fastdiv((uint32_t) gg * (uint32_t) U, G_fd);
+                        const int sl    = q8wv_sm_part_slot((int) ts, u0_gg);
+                        const float * gp = part + ((size_t) gg * 2 + (size_t) sl) * (Q8WV_SM_MAXM * Q8WV_SM_RT)
+                                           + col * Q8WV_SM_RT + rl;
+                        sum += __hip_atomic_load(gp, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    }
+                    out[(int64_t) col * out_s1 + row] = sum;
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED(red); GGML_UNUSED(part); GGML_UNUSED(tickets); GGML_UNUSED(out); GGML_UNUSED(out_s1);
+    GGML_UNUSED(u0); GGML_UNUSED(u1); GGML_UNUSED(S); GGML_UNUSED(S_fd);
+    GGML_UNUSED(U); GGML_UNUSED(U_fd); GGML_UNUSED(G); GGML_UNUSED(G_fd);
+    GGML_UNUSED(M); GGML_UNUSED(N); GGML_UNUSED(tid);
+#endif
+}
+
+template <int P, int AUX>
+static __global__ void __launch_bounds__(Q8WV_SM_NT, 4)
+q8wv_mul_mat_mfma8(const char * __restrict__ W, const int nb01, const uint32_t tstride, const uint32_t wbytes,
+                   const char * __restrict__ act, const uint32_t abytes,
+                   const int S, const uint3 S_fd, const int U, const uint3 U_fd, const int G, const uint3 G_fd,
+                   const int M, const int N,
+                   float * __restrict__ out, const int64_t out_s1,
+                   float * __restrict__ part, uint32_t * __restrict__ tickets) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+    __shared__ __attribute__((aligned(16))) char lds[Q8WV_SM_LDS_B];
+    const int tid  = threadIdx.x;
+    const int lane = tid & 63;
+    const int w    = __builtin_amdgcn_readfirstlane(tid >> 6);
+    const int g    = blockIdx.x;
+    const int u0   = (int) fastdiv((uint32_t) g * (uint32_t) U, G_fd);
+    const int u1   = (int) fastdiv((uint32_t) (g + 1) * (uint32_t) U, G_fd);
+
+    const uint32_t vb0 = q8wv_sm_vb_offset(tid,       nb01);
+    const uint32_t vb1 = q8wv_sm_vb_offset(tid + 256, nb01);
+    const uint32_t vb2 = q8wv_sm_vb_offset(tid + 512, nb01);
+    const uint32_t ab0 = q8wv_sm_ab_offset(tid,       M);
+
+    const q8wv_int4 wrsrc = q8wv_make_rsrc(W, wbytes);
+    const q8wv_int4 arsrc = q8wv_make_rsrc(act, abytes);
+
+    // Compact 8-column stage: ONLY 4 buffer_load_dwordx4 per thread (3 weights + 1 packed act)!
+    struct regs { q8wv_int4 w[3]; q8wv_int4 a; };
+    int ui = u0;
+    int iht = (int) fastdiv((uint32_t) u0, S_fd);
+    int iks = u0 - iht * S;
+    auto issue_next = [&](regs & R) {
+        const bool live = ui < u1;
+        const uint32_t sw = live ? ((uint32_t) iht * tstride + (uint32_t) (iks * Q8WV_SM_ROWB)) : wbytes;
+        const uint32_t sa = live ? (uint32_t) (iks * Q8WV_SM_A1) : abytes;
+        R.w[0] = q8wv_buf_x4(wrsrc, (int) (sw + vb0), 0, AUX);
+        R.w[1] = q8wv_buf_x4(wrsrc, (int) (sw + vb1), 0, AUX);
+        R.w[2] = q8wv_buf_x4(wrsrc, (int) (sw + vb2), 0, AUX);
+        R.a    = q8wv_buf_x4(arsrc, (int) (sa + ab0), 0, 0);
+        ++ui;
+        if (++iks == S) {
+            iks = 0;
+            ++iht;
+        }
+    };
+
+    char * red = lds + Q8WV_SM_WSTAGE + Q8WV_SM_A1;
+    auto commit = [&](const regs & R) {
+        *(q8wv_int4 *) (lds + tid * 16)         = R.w[0];
+        *(q8wv_int4 *) (lds + (tid + 256) * 16) = R.w[1];
+        *(q8wv_int4 *) (tid < 32 ? lds + (tid + 512) * 16 : red + lane * 16) = R.w[2];
+        *(q8wv_int4 *) (tid < Q8WV_SM_ACHUNKS ? lds + Q8WV_SM_WSTAGE + tid * 16 : red + lane * 16) = R.a;
+    };
+
+    const int rg = w & 1;
+    const int kh = w >> 1;
+    const int j  = lane & 15;
+    const int gq = lane >> 4;
+    const int c0 = 4 * gq;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    auto compute = [&]() {
+        const char * lw = lds + (16 * rg + j) * Q8WV_SM_ROWB + (4 * kh) * 34;
+        const char * la = lds + Q8WV_SM_WSTAGE + (4 * kh) * 256 + (gq * Q8WV_SM_MAXM + (j & 7)) * 8;
+        const char * ld = lds + Q8WV_SM_WSTAGE + Q8WV_SM_AQ_B + (4 * kh) * 32 + (gq & 1) * 16;
+#pragma unroll
+        for (int ii = 0; ii < 4; ++ii) {
+            int w0, w1;
+            if (ii % 2 == 0) {
+                const int * p = (const int *) (lw + 34 * ii + 8 * gq);
+                const int d0 = p[0], d1 = p[1], d2 = p[2];
+                w0 = (int) __builtin_amdgcn_alignbyte((uint32_t) d1, (uint32_t) d0, 2);
+                w1 = (int) __builtin_amdgcn_alignbyte((uint32_t) d2, (uint32_t) d1, 2);
+            } else {
+                const int * p = (const int *) (lw + 34 * ii + 2 + 8 * gq);
+                w0 = p[0];
+                w1 = p[1];
+            }
+            const float  dw = __half2float(*(const __half *) (lw + 34 * ii));
+            const int2   a  = *(const int2 *) (la + ii * 256);
+            const float4 da = *(const float4 *) (ld + ii * 32);
+            const q8wv_int4 z = {0, 0, 0, 0};
+            q8wv_int4 s = __builtin_amdgcn_mfma_i32_16x16x16i8(a.x, w0, z, 0, 0, 0);
+            s           = __builtin_amdgcn_mfma_i32_16x16x16i8(a.y, w1, s, 0, 0, 0);
+            acc[0] += (float) s[0] * (dw * da.x);
+            acc[1] += (float) s[1] * (dw * da.y);
+            acc[2] += (float) s[2] * (dw * da.z);
+            acc[3] += (float) s[3] * (dw * da.w);
+        }
+    };
+
+    int cht = (int) fastdiv((uint32_t) u0, S_fd);
+    int cks = u0 - cht * S;
+    auto end_of_unit = [&](const int uc) {
+        if (cks == S - 1 || uc == u1 - 1) {
+            float * rf = (float *) red;
+            // Only lanes 0..31 (c0 = 0, 4 -> columns 0..7) hold live outputs for M <= 8!
+            if (kh == 1 && lane < 32) {
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    rf[(rg * 4 + r) * 32 + lane] = acc[r];
+                }
+            }
+            Q8WV_LDS_BARRIER();
+            if (kh == 0 && lane < 32) {
+                const int  ts   = cht * S;
+                const bool full = ts >= u0 && ts + S <= u1;
+                // Keep flush pointers out of the hot streaming loop (saves 10 VGPRs across P=2/P=3 stages).
+                int c0_f = c0;
+                asm volatile("" : "+v"(c0_f));
+                if (full) {
+                    const int row = cht * Q8WV_SM_RT + 16 * rg + j;
+                    if (row < N) {
+                        float * op = out + (int64_t) c0_f * out_s1 + row;
+#pragma unroll
+                        for (int r = 0; r < 4; ++r) {
+                            const float v = acc[r] + rf[(rg * 4 + r) * 32 + lane];
+                            if (c0_f + r < M) {
+                                op[(int64_t) r * out_s1] = v;
+                            }
+                        }
+                    }
+                } else {
+                    const int slot = q8wv_sm_part_slot(ts, u0);
+                    float * pp = part + ((size_t) g * 2 + (size_t) slot) * (Q8WV_SM_MAXM * Q8WV_SM_RT)
+                                 + c0_f * Q8WV_SM_RT + 16 * rg + j;
+#pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        const float v = acc[r] + rf[(rg * 4 + r) * 32 + lane];
+                        if (c0_f + r < M) {
+                            __hip_atomic_store(pp + r * Q8WV_SM_RT, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                acc[r] = 0.0f;
+            }
+        }
+        if (++cks == S) {
+            cks = 0;
+            ++cht;
+        }
+    };
+
+    regs R[P];
+#pragma unroll
+    for (int jj = 0; jj < P; ++jj) {
+        issue_next(R[jj]);
+        asm volatile("" ::: "memory");
+    }
+    int u = u0;
+    do {
+#pragma unroll
+        for (int jj = 0; jj < P; ++jj) {
+            commit(R[jj]);
+            issue_next(R[jj]);
+            Q8WV_LDS_BARRIER();
+            if (u + jj < u1) {
+                compute();
+                end_of_unit(u + jj);
+            }
+            Q8WV_LDS_BARRIER();
+        }
+        u += P;
+    } while (u < u1);
+
+    q8wv_mfma8_det_epilogue(red, part, tickets, out, out_s1, u0, u1, S, S_fd, U, U_fd, G, G_fd, M, N, tid);
+#else
+    GGML_UNUSED(W); GGML_UNUSED(nb01); GGML_UNUSED(tstride); GGML_UNUSED(wbytes);
+    GGML_UNUSED(act); GGML_UNUSED(abytes); GGML_UNUSED(S); GGML_UNUSED(S_fd);
+    GGML_UNUSED(U); GGML_UNUSED(U_fd); GGML_UNUSED(G); GGML_UNUSED(G_fd);
+    GGML_UNUSED(M); GGML_UNUSED(N); GGML_UNUSED(out); GGML_UNUSED(out_s1);
+    GGML_UNUSED(part); GGML_UNUSED(tickets);
+    NO_DEVICE_CODE;
+#endif // defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+}
+
 void ggml_cuda_mul_mat_q8_wvsk(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     const q8wv_cfg & cfg = q8wv_get_cfg();
     {
         // Path witness (gate packets grep it; also the build's strings content marker).
         static std::atomic<int64_t> n_calls{0};
         if (n_calls.fetch_add(1) == 0) {
-            GGML_LOG_INFO("ggml_cuda_q8_wvsk: gfx90a wvSplitK Q8_0 path ran (call 1, dpp reduce, lds act pages; %s)\n",
-                q8wv_multicol16_build_marker);
+            GGML_LOG_INFO("ggml_cuda_q8_wvsk: gfx90a wvSplitK Q8_0 path ran (call 1, dpp reduce, lds act pages; %s | %s)\n",
+                q8wv_multicol16_build_marker, q8wv_smallm_build_marker);
         }
     }
     cudaStream_t stream = ctx.stream();
-
     const int     N      = (int) src0->ne[1];
     const int     M      = (int) src1->ne[1];
     const int     nblk   = (int) (src0->ne[0] / 32);
@@ -691,6 +1045,61 @@ void ggml_cuda_mul_mat_q8_wvsk(ggml_backend_cuda_context & ctx, const ggml_tenso
             q8wv_mul_mat_mfma16<2, 0><<<mfp.G, Q8WV_MF_NT, 0, stream>>>(
                 W, nb01, mfp.tstride, mfp.wbytes, act.get(), mfp.abytes,
                 mfp.S, mfp.U, mfp.G, M, N, d, dst_s1, part.get(), tickets.get());
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
+    // Q8-BW-ROOFLINE-SMALLM28: route M in [mmin..8] (default 2..8) to the 13,056 B LDS 4-WG/CU natural-Q8_0
+    // MFMA8 kernel when eligible (K % 256 == 0, 16-B aligned); otherwise fall through cleanly to q8wv_mul_mat.
+    const q8wv_sm_launch_plan smp = q8wv_sm_make_plan(
+        src0->ne[0], src0->ne[1], src0->nb[1], (uintptr_t) src0->data,
+        s1, (uintptr_t) src1->data,
+        M, ncu, cfg.mmin, cfg.smallm == 1, cfg.smallm_wg);
+    if (smp.use_mfma8) {
+        const int use_p = cfg.smallm_p != 0 ? cfg.smallm_p : (smp.U >= 3 * smp.G ? 3 : 2);
+        {
+            static std::atomic<int64_t> n_sm_calls{0};
+            if (n_sm_calls.fetch_add(1) == 0) {
+                GGML_LOG_INFO("ggml_cuda_q8_wvsk: MFMA8 small-M 4-WG/CU 13KB-LDS path ran (call 1, M=%d, P=%d, slc=%d, %s)\n",
+                    M, use_p, cfg.smallm_slc, q8wv_smallm_build_marker);
+            }
+        }
+        ggml_cuda_pool_alloc<char>     act(ctx.pool(), (size_t) smp.abytes);
+        ggml_cuda_pool_alloc<uint32_t> tickets(ctx.pool(), (size_t) smp.n_ht);
+        ggml_cuda_pool_alloc<float>    part(ctx.pool(), (size_t) smp.G * 2 * Q8WV_SM_MAXM * Q8WV_SM_RT);
+        {
+            // 32 Q8_0 blocks per 256-thread WG (8 lanes/block via float4)
+            const dim3 grid((nblk + 31) / 32, smp.pre_cols, 1);
+            q8wv_mfma8_pre_i8<<<grid, 256, 0, stream>>>(
+                (const float *) src1->data, s1, nblk, M, act.get(), tickets.get(), smp.n_ht);
+        }
+        const uint3 S_fd = init_fastdiv_values((uint64_t) smp.S);
+        const uint3 U_fd = init_fastdiv_values((uint64_t) smp.U);
+        const uint3 G_fd = init_fastdiv_values((uint64_t) smp.G);
+        const char * W    = (const char *) src0->data;
+        const int    nb01 = (int) src0->nb[1];
+        float *      d    = (float *) dst->data;
+        if (use_p == 3) {
+            if (cfg.smallm_slc != 0) {
+                q8wv_mul_mat_mfma8<3, 2><<<smp.G, Q8WV_SM_NT, 0, stream>>>(
+                    W, nb01, smp.tstride, smp.wbytes, act.get(), smp.abytes,
+                    smp.S, S_fd, smp.U, U_fd, smp.G, G_fd, M, N, d, dst_s1, part.get(), tickets.get());
+            } else {
+                q8wv_mul_mat_mfma8<3, 0><<<smp.G, Q8WV_SM_NT, 0, stream>>>(
+                    W, nb01, smp.tstride, smp.wbytes, act.get(), smp.abytes,
+                    smp.S, S_fd, smp.U, U_fd, smp.G, G_fd, M, N, d, dst_s1, part.get(), tickets.get());
+            }
+        } else {
+            if (cfg.smallm_slc != 0) {
+                q8wv_mul_mat_mfma8<2, 2><<<smp.G, Q8WV_SM_NT, 0, stream>>>(
+                    W, nb01, smp.tstride, smp.wbytes, act.get(), smp.abytes,
+                    smp.S, S_fd, smp.U, U_fd, smp.G, G_fd, M, N, d, dst_s1, part.get(), tickets.get());
+            } else {
+                q8wv_mul_mat_mfma8<2, 0><<<smp.G, Q8WV_SM_NT, 0, stream>>>(
+                    W, nb01, smp.tstride, smp.wbytes, act.get(), smp.abytes,
+                    smp.S, S_fd, smp.U, U_fd, smp.G, G_fd, M, N, d, dst_s1, part.get(), tickets.get());
+            }
         }
         CUDA_CHECK(cudaGetLastError());
         return;

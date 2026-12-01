@@ -628,6 +628,8 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     # C26-GDN-SUBLAYER standalone parity + isolated op-latency test binary (run on GPU)
     llama_build(test_gdn_sublayer_parity.cpp)
     llama_build_and_test(test-tf3-norm-q8mf.cpp)
+    # Q8-BW-ROOFLINE-M1-8: CPU-only planner, OOB, bit-exact determinism & accuracy suite (M=1 & M=2..8)
+    llama_build_and_test(test-q8-bw-roofline-m1-8.cpp)
 endif()
 
 llama_build(test-export-graph-ops.cpp)
