@@ -12,6 +12,7 @@
 
 #include "arch-fallback.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <cassert>
@@ -4887,6 +4888,28 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
     }
 };
 }  // namespace ggml::cpu::repack
+
+// [IQ4NL-GEMV-ZMM] runtime kill-switch for the 512-bit AVX-512 ZMM IQ4_NL 8x8 GEMV path.
+// Default ON (=1); set GGML_CPU_IQ4NL_ZMM=0 to revert to the 256-bit AVX2 path for paired A/B.
+static std::atomic<int> g_iq4nl_zmm_mode{-1};
+
+static int ggml_cpu_iq4nl_zmm_read_env(void) {
+    const char * e = std::getenv("GGML_CPU_IQ4NL_ZMM");
+    return (e == nullptr || std::atoi(e) != 0) ? 1 : 0;
+}
+
+void ggml_cpu_set_iq4nl_zmm(int mode) {
+    g_iq4nl_zmm_mode.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+int ggml_cpu_get_iq4nl_zmm(void) {
+    int v = g_iq4nl_zmm_mode.load(std::memory_order_relaxed);
+    if (v < 0) {
+        v = ggml_cpu_iq4nl_zmm_read_env();
+        g_iq4nl_zmm_mode.store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
 
 ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
     static struct ggml_backend_buffer_type ggml_backend_cpu_buffer_type_repack = {

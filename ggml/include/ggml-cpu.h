@@ -205,6 +205,12 @@ extern "C" {
     GGML_BACKEND_API void ggml_cpu_fp32_to_bf16(const float *, ggml_bf16_t *, int64_t);
     GGML_BACKEND_API void ggml_cpu_bf16_to_fp32(const ggml_bf16_t *, float *, int64_t);
 
+    // [IQ4NL-GEMV-ZMM] runtime toggle for the 512-bit AVX-512 ZMM ggml_gemv_iq4_nl_8x8_q8_0 kernel.
+    // Env GGML_CPU_IQ4NL_ZMM defaults to 1 (ON); =0 reverts to the 256-bit AVX2 path.
+    // mode < 0 resets to reading env GGML_CPU_IQ4NL_ZMM; 0 forces AVX2; > 0 forces ZMM.
+    GGML_BACKEND_API void ggml_cpu_set_iq4nl_zmm(int mode);
+    GGML_BACKEND_API int  ggml_cpu_get_iq4nl_zmm(void);
+
     //
     // gather_rows_e4m3_e8m0 profiling
     //
