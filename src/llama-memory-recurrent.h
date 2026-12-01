@@ -49,8 +49,14 @@ public:
     bool tree_accept(llama_seq_id seq_id, const int32_t * cols, int32_t n_cols) override; // [AK-DTREE-2]
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
+    void seq_clear_rollback(llama_seq_id seq_id)                                                override;
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
+
+    // INK2-V3: true when any cell belonging to an inactive sequence (not in balloc) holds live rollback
+    // snapshots, OR when active sequences have unequal token counts (so an earlier ubatch could leave a
+    // finished sequence with live rollback snapshots before a later ubatch swaps its cell).
+    bool needs_sequential_rs_split(const llama_batch_allocr & balloc) const;
 
     llama_pos seq_pos_min(llama_seq_id seq_id) const override;
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;

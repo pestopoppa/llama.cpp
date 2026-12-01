@@ -72,6 +72,7 @@
 #include "ggml-cuda/gated_delta_net.cuh"
 #include "ggml-cuda/gdn-sublayer.cuh"
 #include "ggml-cuda/inkling2-fuse.cuh"
+#include "ggml-cuda/mmid-graph-cap.h"
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
@@ -3115,17 +3116,27 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
         if (node->op == GGML_OP_MUL_MAT_ID) {
             const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-            // AK-MMID-SPLIT16: the raised cap applies only to ne2 > 8 (ne2 <= 8 keeps the original cap).
+            const ggml_tensor * src0 = node->src[0];
+            const ggml_tensor * src1 = node->src[1];
+            // AK-MMID-SPLIT16: the raised MMVQ cap applies only to ne2 > 8 (ne2 <= 8 keeps the original cap).
             const int mmvq_mmid_max = node->ne[2] > MMVQ_MAX_BATCH_SIZE ?
-                ggml_cuda_mmvq_mmid_effective_max_batch(node->src[0]->type, cc) : get_mmvq_mmid_max_batch(node->src[0]->type, cc);
-            if (!ggml_is_quantized(node->src[0]->type) || node->ne[2] > mmvq_mmid_max) {
-                // under these conditions, the mul_mat_id operation will need to synchronize the stream, so we cannot use CUDA graphs
-                // TODO: figure out a way to enable for larger batch sizes, without hurting performance
-                // ref: https://github.com/ggml-org/llama.cpp/pull/18958
+                ggml_cuda_mmvq_mmid_effective_max_batch(src0->type, cc) : get_mmvq_mmid_max_batch(src0->type, cc);
+            const int hip_graph_max = ggml_cuda_mmid_graph_detail::hip_graph_mmid_max_ne2();
+            const bool mmq_ok = ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/ src0->ne[2]);
+            if (!ggml_cuda_mmid_graph_detail::mmid_is_graph_compatible(
+                    src0->type, src1->type, node->type, node->ne[2], mmvq_mmid_max, mmq_ok, hip_graph_max)) {
+                // CUBLAS_MMID or unsupported type/batch would synchronize the stream, so disable CUDA/HIP graphs.
                 use_cuda_graph = false;
 #ifndef NDEBUG
-                GGML_LOG_DEBUG("%s: disabling CUDA graphs due to unsupported node type\n", __func__);
+                GGML_LOG_DEBUG("%s: disabling CUDA graphs due to unsupported MUL_MAT_ID node (ne2=%lld, mmvq_max=%d, graph_max=%d, mmq=%d)\n",
+                        __func__, (long long) node->ne[2], mmvq_mmid_max, hip_graph_max, (int) mmq_ok);
 #endif
+            } else if (node->ne[2] > mmvq_mmid_max) {
+                static std::atomic<bool> logged_mmid_graph_cap{false};
+                if (!logged_mmid_graph_cap.exchange(true, std::memory_order_relaxed)) {
+                    GGML_LOG_INFO("ggml-cuda: INK2-HIP-GRAPH-MMID-CAP-V3 allowing graphed MMQ_MMID (ne2=%lld, mmvq_max=%d, GGML_HIP_GRAPH_MMID_MAX_NE2=%d, type=%s)\n",
+                            (long long) node->ne[2], mmvq_mmid_max, hip_graph_max, ggml_type_name(src0->type));
+                }
             }
         }
 

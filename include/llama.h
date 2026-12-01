@@ -808,6 +808,12 @@ extern "C" {
             llama_memory_t mem,
               llama_seq_id seq_id);
 
+    // INK2-V3: clears temporary recurrent rollback snapshot bounds on an idle/finished sequence
+    // while keeping its committed prompt state intact, allowing active slots to stay merged in 1 ubatch.
+    LLAMA_API void llama_memory_seq_clear_rollback(
+            llama_memory_t mem,
+              llama_seq_id seq_id);
+
     // Adds relative position "delta" to all tokens that belong to the specified sequence and have positions in [p0, p1)
     // p0 < 0 : [0,  p1]
     // p1 < 0 : [p0, inf)

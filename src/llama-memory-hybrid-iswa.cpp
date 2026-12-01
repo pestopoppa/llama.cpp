@@ -4,6 +4,15 @@
 #include "llama-model.h"
 #include "llama-context.h"
 
+#include <cstdlib>
+
+namespace {
+static bool hybrid_rs_compact_idle_enabled() {
+    const char * e = std::getenv("LLAMA_HYBRID_RS_COMPACT_IDLE");
+    return e == nullptr || e[0] == '\0' || std::atoi(e) != 0;
+}
+} // namespace
+
 //
 // llama_memory_hybrid_iswa
 //
@@ -71,6 +80,22 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr
         // follow the recurrent pattern for creating the ubatch splits
         std::vector<llama_ubatch> ubatches;
 
+        // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)
+        const bool unified = (mem_attn->get_base()->get_n_stream() == 1);
+
+        // [TAG_RECURRENT_ROLLBACK_SPLITS]
+        // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
+        //   so that the rollback snapshots remain valid
+        const uint32_t n_rs_seq = mem_recr->n_rs_seq;
+
+        // INK2-V3 (LLAMA_HYBRID_RS_COMPACT_IDLE=1 default, =0 reverts):
+        // Rollback snapshots are per-row: swapping an inactive cell that still holds live rollback
+        // snapshots wipes its rs_max (C8-NP4-GARBAGE). When no inactive cell holds live rollback
+        // snapshots and active slots have equal counts (e.g. finished slots cleared/released during
+        // np=4 slot drain), allow non-sequential packing into 1 ubatch for stable HIP graph reuse.
+        const bool need_seq_split = !unified || (n_rs_seq > 0 &&
+                (!hybrid_rs_compact_idle_enabled() || mem_recr->needs_sequential_rs_split(balloc)));
+
         while (true) {
             llama_ubatch ubatch;
 
@@ -78,16 +103,7 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr
                 // if all tokens are output, split by sequence
                 ubatch = balloc.split_seq(n_ubatch);
             } else {
-                // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)
-                const bool unified = (mem_attn->get_base()->get_n_stream() == 1);
-
-                // [TAG_RECURRENT_ROLLBACK_SPLITS]
-                // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
-                //   so that the rollback snapshots remain valid
-                const uint32_t n_rs_seq = mem_recr->n_rs_seq;
-
-                // rollback snapshots are per-row: a non-sequential split reorders cells and breaks them (C8-NP4-GARBAGE)
-                ubatch = balloc.split_equal(n_ubatch, !unified || n_rs_seq > 0, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+                ubatch = balloc.split_equal(n_ubatch, need_seq_split, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
             }
 
             if (ubatch.n_tokens == 0) {
@@ -165,6 +181,10 @@ void llama_memory_hybrid_iswa::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_
 void llama_memory_hybrid_iswa::seq_keep(llama_seq_id seq_id) {
     mem_attn->seq_keep(seq_id);
     mem_recr->seq_keep(seq_id);
+}
+
+void llama_memory_hybrid_iswa::seq_clear_rollback(llama_seq_id seq_id) {
+    mem_recr->seq_clear_rollback(seq_id);
 }
 
 void llama_memory_hybrid_iswa::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {

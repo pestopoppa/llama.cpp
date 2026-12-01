@@ -508,6 +508,66 @@ void llama_memory_recurrent::set_rs_idx(llama_seq_id seq_id, uint32_t idx) {
     rs_idx[seq_id] = idx;
 }
 
+void llama_memory_recurrent::seq_clear_rollback(llama_seq_id seq_id) {
+    if (seq_id < 0 || (uint32_t) seq_id >= size) {
+        return;
+    }
+    const int32_t tail_id = cells[seq_id].tail;
+    if (tail_id >= 0 && (uint32_t) tail_id < size && cells[tail_id].seq_id.size() == 1) {
+        cells[tail_id].rs_max  = 0;
+        cells[tail_id].rs_pend = 0;
+    }
+}
+
+bool llama_memory_recurrent::needs_sequential_rs_split(const llama_batch_allocr & balloc) const {
+    if (n_rs_seq == 0) {
+        return false;
+    }
+
+    const llama_batch & b = balloc.get_batch();
+    std::vector<int32_t> active_counts(n_seq_max, 0);
+    for (int32_t i = 0; i < b.n_tokens; ++i) {
+        const int32_t ns = b.n_seq_id ? b.n_seq_id[i] : 1;
+        if (ns != 1) {
+            return true;
+        }
+        const llama_seq_id s = (b.seq_id && b.seq_id[i]) ? b.seq_id[i][0] : 0;
+        if (s < 0 || (uint32_t) s >= n_seq_max) {
+            return true;
+        }
+        active_counts[s]++;
+    }
+
+    // Active sequences must have equal token counts so an earlier ubatch cannot finish one
+    // sequence (leaving it with live rs_max > 0) before a later ubatch swaps its cell.
+    int32_t common_count = -1;
+    for (uint32_t s = 0; s < n_seq_max; ++s) {
+        if (active_counts[s] == 0) {
+            continue;
+        }
+        if (common_count < 0) {
+            common_count = active_counts[s];
+        } else if (active_counts[s] != common_count) {
+            return true;
+        }
+    }
+
+    // Any cell holding an inactive sequence with live rollback snapshots must NOT be swapped.
+    for (uint32_t i = 0; i < size; ++i) {
+        const auto & cell = cells[i];
+        if (cell.is_empty() || (cell.rs_max == 0 && cell.rs_pend == 0)) {
+            continue;
+        }
+        for (const llama_seq_id s : cell.seq_id) {
+            if (s < 0 || (uint32_t) s >= n_seq_max || active_counts[s] == 0) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_recurrent::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> ret;
     for (const auto & [_, buf] : ctxs_bufs) {

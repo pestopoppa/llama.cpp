@@ -170,6 +170,10 @@ void llama_memory_hybrid::seq_keep(llama_seq_id seq_id) {
     mem_recr->seq_keep(seq_id);
 }
 
+void llama_memory_hybrid::seq_clear_rollback(llama_seq_id seq_id) {
+    mem_recr->seq_clear_rollback(seq_id);
+}
+
 void llama_memory_hybrid::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
     mem_attn->seq_add(seq_id, p0, p1, shift);
     mem_recr->seq_add(seq_id, p0, p1, shift);

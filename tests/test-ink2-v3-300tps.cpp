@@ -34,6 +34,7 @@
 #include "../ggml/src/ggml-backend-impl.h"
 #include "../ggml/src/ggml-cuda/cpy-batch-plan.h"
 #include "../ggml/src/ggml-cuda/inkling2-fuse-plan.h"
+#include "../ggml/src/ggml-cuda/mmid-graph-cap.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1158,6 +1159,172 @@ static void test_dspark_targeted_lm_head_and_dev_argmax(llama_model * m_tgt, lla
     }
 }
 
+static void test_mmid_hip_graph_cap_v3() {
+    printf("[test_mmid_hip_graph_cap_v3]\n");
+    using namespace ggml_cuda_mmid_graph_detail;
+
+    CHECK(parse_hip_graph_mmid_max_ne2_env(nullptr) == 64);
+    CHECK(parse_hip_graph_mmid_max_ne2_env("")      == 64);
+    CHECK(parse_hip_graph_mmid_max_ne2_env("16")    == 16);
+    CHECK(parse_hip_graph_mmid_max_ne2_env("32")    == 32);
+    CHECK(parse_hip_graph_mmid_max_ne2_env("128")   == 128);
+    CHECK(parse_hip_graph_mmid_max_ne2_env("512")   == 128); // hard clamp
+    CHECK(parse_hip_graph_mmid_max_ne2_env("-5")    == 0);
+
+    // Default cap = 64: IQ3_S / Q4_K / Q8_0 routed to MMVQ (<=16) or MMQ (17..64) are graph-safe!
+    for (int ne2 : { 1, 8, 16, 17, 24, 32, 48, 64 }) {
+        CHECK(mmid_is_graph_compatible(GGML_TYPE_IQ3_S, GGML_TYPE_F32, GGML_TYPE_F32, ne2, 16, true, 64) == true);
+        CHECK(mmid_is_graph_compatible(GGML_TYPE_Q4_K,  GGML_TYPE_F32, GGML_TYPE_F32, ne2, 16, true, 64) == true);
+    }
+    // Prefill ne2=65 exceeds default cap -> ungraphed
+    CHECK(mmid_is_graph_compatible(GGML_TYPE_IQ3_S, GGML_TYPE_F32, GGML_TYPE_F32, 65, 16, true, 64) == false);
+
+    // Revert cap = 16 matches V2 exact boundary
+    CHECK(mmid_is_graph_compatible(GGML_TYPE_IQ3_S, GGML_TYPE_F32, GGML_TYPE_F32, 16, 16, true, 16) == true);
+    CHECK(mmid_is_graph_compatible(GGML_TYPE_IQ3_S, GGML_TYPE_F32, GGML_TYPE_F32, 17, 16, true, 16) == false);
+    CHECK(mmid_is_graph_compatible(GGML_TYPE_IQ3_S, GGML_TYPE_F32, GGML_TYPE_F32, 24, 16, true, 16) == false);
+
+    // Fail-closed foils: CUBLAS_MMID (mmq_supported=false), non-quantized F16/BF16/F32, non-F32 src1/dst
+    CHECK(mmid_is_graph_compatible(GGML_TYPE_IQ1_M, GGML_TYPE_F32, GGML_TYPE_F32, 16, 16, false, 64) == true);
+    CHECK(mmid_is_graph_compatible(GGML_TYPE_IQ1_M, GGML_TYPE_F32, GGML_TYPE_F32, 17, 16, false, 64) == false);
+    CHECK(mmid_is_graph_compatible(GGML_TYPE_F16,   GGML_TYPE_F32, GGML_TYPE_F32,  8, 16, true,  64) == false);
+    CHECK(mmid_is_graph_compatible(GGML_TYPE_BF16,  GGML_TYPE_F32, GGML_TYPE_F32, 24, 16, true,  64) == false);
+    CHECK(mmid_is_graph_compatible(GGML_TYPE_IQ3_S, GGML_TYPE_F16, GGML_TYPE_F32, 24, 16, true,  64) == false);
+}
+
+static void test_hybrid_iswa_slot_drain_stability(llama_model * m_tgt) {
+    printf("[test_hybrid_iswa_slot_drain_stability]\n");
+
+    const uint32_t np = 4;
+    const int32_t  n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(m_tgt));
+
+    struct drain_out {
+        int ubatches_r1 = 0; // first {0, 2} decode after slot 1 release
+        int ubatches_r2 = 0; // second {0, 2} decode (steady state!)
+        std::vector<float> logits_s0;
+        std::vector<float> logits_s2;
+        std::vector<float> logits_s1_resume; // exact state preservation of swapped idle slot 1!
+    };
+
+    auto run_drain = [&](int compact_idle_flag, bool release_slot1) -> drain_out {
+        drain_out out;
+        setenv("LLAMA_HYBRID_RS_COMPACT_IDLE", compact_idle_flag ? "1" : "0", 1);
+
+        dspark_cb_stats cb_st;
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx             = 512;
+        cp.n_batch           = 256;
+        cp.n_ubatch          = 256;
+        cp.n_seq_max         = np;
+        cp.n_outputs_max     = 256;
+        cp.n_rs_seq          = 4;
+        cp.n_threads         = 2;
+        cp.n_threads_batch   = 2;
+        cp.kv_unified        = true;
+        cp.cb_eval           = dspark_cb_eval;
+        cp.cb_eval_user_data = &cb_st;
+        llama_context_ptr ctx(llama_init_from_model(m_tgt, cp));
+        if (!ctx) {
+            CHECK(false && "ctx init failed");
+            return out;
+        }
+        llama_memory_t mem = llama_get_memory(ctx.get());
+
+        // Prefill all 4 slots with 5 tokens (= n_rs_seq + 1) -> all have rs_max = 4
+        {
+            llama_batch b = llama_batch_init(64, 0, 1);
+            for (llama_seq_id s = 0; s < (llama_seq_id) np; ++s) {
+                for (llama_pos p = 0; p < 5; ++p) {
+                    common_batch_add(b, (llama_token) (1 + s * 7 + p), p, { s }, p == 4);
+                }
+            }
+            CHECK(llama_decode(ctx.get(), b) == 0);
+            llama_batch_free(b);
+        }
+
+        // Simulate slot 1 finishing (rollback 1 rejected draft token, then release!) and slot 3 cleared
+        if (release_slot1) {
+            CHECK(llama_memory_seq_rm(mem, 1, 4, -1)); // pending rollback rs_idx[1] = 1 -> committed pos = 3!
+            llama_memory_seq_clear_rollback(mem, 1);   // server_slot::release()
+            CHECK(llama_memory_seq_rm(mem, 3, -1, -1));
+        }
+
+        // Round 1 on non-contiguous surviving slots {0, 2} (equal 4 tokens each)
+        {
+            llama_batch b = llama_batch_init(32, 0, 1);
+            for (llama_pos p = 5; p < 9; ++p) common_batch_add(b, (llama_token) (10 + p), p, { 0 }, p == 8);
+            for (llama_pos p = 5; p < 9; ++p) common_batch_add(b, (llama_token) (30 + p), p, { 2 }, p == 8);
+            cb_st = dspark_cb_stats{};
+            CHECK(llama_decode(ctx.get(), b) == 0);
+            out.ubatches_r1 = cb_st.n_result_output;
+            llama_batch_free(b);
+        }
+
+        // Round 2 on {0, 2} (steady state)
+        {
+            llama_batch b = llama_batch_init(32, 0, 1);
+            for (llama_pos p = 9; p < 13; ++p) common_batch_add(b, (llama_token) (15 + p), p, { 0 }, p == 12);
+            for (llama_pos p = 9; p < 13; ++p) common_batch_add(b, (llama_token) (35 + p), p, { 2 }, p == 12);
+            cb_st = dspark_cb_stats{};
+            CHECK(llama_decode(ctx.get(), b) == 0);
+            out.ubatches_r2 = cb_st.n_result_output;
+            const float * l0 = llama_get_logits_ith(ctx.get(), 3);
+            const float * l2 = llama_get_logits_ith(ctx.get(), 7);
+            out.logits_s0.assign(l0, l0 + n_vocab);
+            out.logits_s2.assign(l2, l2 + n_vocab);
+            llama_batch_free(b);
+        }
+
+        if (!release_slot1) {
+            // Paused live slot 1 MUST still roll back cleanly (C8-NP4-GARBAGE guard!)
+            CHECK(llama_memory_seq_rm(mem, 1, 2, -1));
+            CHECK(llama_memory_seq_pos_max(mem, 1) == 1);
+        } else {
+            // Idle swapped slot 1 MUST preserve its exact rolled-back committed state at pos=3!
+            CHECK(llama_memory_seq_pos_max(mem, 1) == 3);
+            llama_batch b = llama_batch_init(4, 0, 1);
+            common_batch_add(b, 47, 4, { 1 }, true);
+            CHECK(llama_decode(ctx.get(), b) == 0);
+            const float * l1 = llama_get_logits_ith(ctx.get(), 0);
+            out.logits_s1_resume.assign(l1, l1 + n_vocab);
+            llama_batch_free(b);
+        }
+
+        unsetenv("LLAMA_HYBRID_RS_COMPACT_IDLE");
+        return out;
+    };
+
+    // 1) Paused live slot 1 (NOT released): MUST stay split (2 ubatches) even with COMPACT_IDLE=1!
+    const drain_out paused = run_drain(1, /*release_slot1=*/ false);
+    printf("  paused live slot 1 {0,2}: ubatches r1=%d r2=%d\n", paused.ubatches_r1, paused.ubatches_r2);
+    CHECK(paused.ubatches_r1 == 2);
+    CHECK(paused.ubatches_r2 == 2);
+
+    // 2) Released idle slot 1: COMPACT_IDLE=0 splits (2, 2); COMPACT_IDLE=1 merges into (1, 1) with exact logits!
+    const drain_out v2_ref = run_drain(0, /*release_slot1=*/ true);
+    const drain_out v3_opt = run_drain(1, /*release_slot1=*/ true);
+    printf("  released idle slot 1 {0,2}: V2 ubatches=(%d,%d) | V3 ubatches=(%d,%d)\n",
+           v2_ref.ubatches_r1, v2_ref.ubatches_r2, v3_opt.ubatches_r1, v3_opt.ubatches_r2);
+    CHECK(v2_ref.ubatches_r1 == 2);
+    CHECK(v2_ref.ubatches_r2 == 2);
+    CHECK(v3_opt.ubatches_r1 == 1);
+    CHECK(v3_opt.ubatches_r2 == 1);
+
+    auto max_diff = [](const std::vector<float> & a, const std::vector<float> & b) {
+        if (a.size() != b.size() || a.empty()) return 1e9f;
+        float m = 0.0f;
+        for (size_t i = 0; i < a.size(); ++i) m = std::max(m, std::fabs(a[i] - b[i]));
+        return m;
+    };
+    const float d0 = max_diff(v2_ref.logits_s0, v3_opt.logits_s0);
+    const float d2 = max_diff(v2_ref.logits_s2, v3_opt.logits_s2);
+    const float d1 = max_diff(v2_ref.logits_s1_resume, v3_opt.logits_s1_resume);
+    printf("  slot-drain logit parity max_abs_diff: s0=%.2e s2=%.2e s1_swapped_resume=%.2e\n", d0, d2, d1);
+    CHECK(d0 < 1e-5f);
+    CHECK(d2 < 1e-5f);
+    CHECK(d1 < 1e-5f);
+}
+
 } // namespace
 
 int main() {
@@ -1166,6 +1333,7 @@ int main() {
 
     test_ak_cpy_batch_v3();
     test_ink2_fuse_multiseq_ns4_c7r();
+    test_mmid_hip_graph_cap_v3();
 
     synth_ink2_cfg   tcfg;
     synth_dspark_cfg dcfg;
@@ -1186,6 +1354,7 @@ int main() {
 
     test_dspark_batched_multislot_parity(m_tgt.get(), m_dft.get());
     test_dspark_targeted_lm_head_and_dev_argmax(m_tgt.get(), m_dft.get());
+    test_hybrid_iswa_slot_drain_stability(m_tgt.get());
 
     llama_backend_free();
 

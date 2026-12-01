@@ -1002,6 +1002,10 @@ struct server_slot {
             // do not keep context of the child slots - the parent's context is enough
             if (task->is_child()) {
                 prompt_clear();
+            } else if (ctx_tgt != nullptr) {
+                // INK2-V3: finished slot no longer needs temporary recurrent rollback snapshots;
+                // clearing rs_max allows remaining non-contiguous active slots to stay merged in 1 ubatch.
+                llama_memory_seq_clear_rollback(llama_get_memory(ctx_tgt), id);
             }
 
             reset();

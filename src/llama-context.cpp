@@ -5253,6 +5253,16 @@ void llama_memory_seq_keep(
     mem->seq_keep(seq_id);
 }
 
+void llama_memory_seq_clear_rollback(
+        llama_memory_t mem,
+          llama_seq_id seq_id) {
+    if (!mem) {
+        return;
+    }
+
+    mem->seq_clear_rollback(seq_id);
+}
+
 void llama_memory_seq_add(
         llama_memory_t mem,
           llama_seq_id seq_id,
