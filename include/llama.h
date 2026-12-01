@@ -1189,6 +1189,9 @@ extern "C" {
     // AK-GAP-1-SAMPLE: LLAMA_DEVICE_ACCEPT=1 witness counters (deferred logits downloads skipped / later flushed by a reader)
     LLAMA_API void llama_device_accept_stats(const struct llama_context * ctx, int64_t * lazy_skipped, int64_t * flushed);
 
+    // P6 (DF2-SINGLE-SYNC-RING-1): GGML_HIP_DF2_SINGLE_SYNC witness counters (backend syncs executed vs redundant syncs skipped)
+    LLAMA_API void llama_sync_stats(const struct llama_context * ctx, int64_t * sync_executed, int64_t * sync_skipped);
+
     // Get the backend sampled probabilities for the ith token
     // The index matches llama_get_sampled_token_ith().
     // Returns NULL if no probabilities were generated.

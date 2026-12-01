@@ -1713,11 +1713,31 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // [AK-DTREE-2] per-seq batch rows in order: in a single-tree-batch verify the accepted path's rows need not be
         // contiguous (shared main prefix, then a side branch further down the batch); everything below indexes rows[]
         std::vector<std::vector<int32_t>> seq_rows(n_seq);
+        bool any_rows = false;
         for (int32_t k = 0; k < n_tokens; ++k) {
             const llama_seq_id s = batch_in.seq_id[k][0];
             if (s >= 0 && s < (llama_seq_id) n_seq) {
                 seq_rows[s].push_back(k);
+                any_rows = true;
             }
+        }
+        if (!any_rows) {
+            return true;
+        }
+
+        // P6 (DF2-SINGLE-SYNC-RING-1): hoist target hidden-state pointer resolution ONCE per process()
+        // instead of re-invoking llama_get_embeddings_layer_inp / llama_get_embeddings_nextn (and
+        // ctx_tgt->synchronize()) on every (seq_id, offset, layer) inner iteration.
+        std::vector<const float *> target_layer_ptrs(target_layer_ids_n, nullptr);
+        for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
+            const int32_t target_layer_id = target_layer_ids[k];
+            const float * layer = use_nextn_for_target_layer(target_layer_id)
+                ? llama_get_embeddings_nextn(ctx_tgt)
+                : llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_id);
+            if (!layer) {
+                GGML_ABORT("DFlash: target hidden state %d not extracted.", target_layer_id);
+            }
+            target_layer_ptrs[k] = layer;
         }
 
         // Batched multi-slot DSpark41 ring write under unified KV cache: pack all active slots'
@@ -1737,13 +1757,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
                 features_buf.resize((size_t) n_chunk * n_embd_enc);
                 for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
-                    const int32_t target_layer_id = target_layer_ids[k];
-                    const float * layer = use_nextn_for_target_layer(target_layer_id)
-                        ? llama_get_embeddings_nextn(ctx_tgt)
-                        : llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_id);
-                    if (!layer) {
-                        GGML_ABORT("DFlash: target hidden state %d not extracted.", target_layer_id);
-                    }
+                    const float * layer = target_layer_ptrs[k];
                     for (int32_t i = 0; i < n_chunk; ++i) {
                         float       * dst = features_buf.data() + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
                         const float * src = layer + (size_t) all_rows[offset + i] * n_embd_tgt;
@@ -1868,13 +1882,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
                     features_buf.resize((size_t) n_chunk * n_embd_enc);
                     for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
-                        const int32_t target_layer_id = target_layer_ids[k];
-                        const float * layer = use_nextn_for_target_layer(target_layer_id)
-                            ? llama_get_embeddings_nextn(ctx_tgt)
-                            : llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_id);
-                        if (!layer) {
-                            GGML_ABORT("DFlash: target hidden state %d not extracted.", target_layer_id);
-                        }
+                        const float * layer = target_layer_ptrs[k];
                         for (int32_t i = 0; i < n_chunk; ++i) {
                             float       * dst = features_buf.data() + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
                             const float * src = layer + (size_t) all_rows[offset + i] * n_embd_tgt;
@@ -1923,8 +1931,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                                 __func__, rc, (int) n_chunk, (int) offset);
                         return false;
                     }
-                    llama_synchronize(ctx_dft);
-
+                    // llama_get_embeddings_nextn(ctx_dft) synchronizes ctx_dft once before returning f_rnn.
                     const float * f_rnn = llama_get_embeddings_nextn(ctx_dft);
                     GGML_ASSERT(f_rnn && "Inkling2 DSpark batched injection produced no f_rnn context");
 
@@ -1967,13 +1974,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 // gather this chunk's target features, interleaved by extract layer
                 features_buf.resize((size_t) n_chunk * n_embd_enc);
                 for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
-                    const int32_t target_layer_id = target_layer_ids[k];
-                    const float * layer = use_nextn_for_target_layer(target_layer_id)
-                        ? llama_get_embeddings_nextn(ctx_tgt)
-                        : llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_id);
-                    if (!layer) {
-                        GGML_ABORT("DFlash: target hidden state %d not extracted.", target_layer_id);
-                    }
+                    const float * layer = target_layer_ptrs[k];
                     for (int32_t i = 0; i < n_chunk; ++i) {
                         float       * dst = features_buf.data() + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
                         const float * src = layer + (size_t) (rows[offset + i]) * n_embd_tgt;
@@ -2027,8 +2028,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                                 __func__, rc, (int) n_chunk, (int) offset);
                         return false;
                     }
-                    llama_synchronize(ctx_dft);
-
+                    // llama_get_embeddings_nextn(ctx_dft) synchronizes ctx_dft once before returning f_rnn.
                     const float * f_rnn = llama_get_embeddings_nextn(ctx_dft);
                     GGML_ASSERT(f_rnn && "Inkling2 DSpark injection produced no f_rnn context");
 
@@ -2172,6 +2172,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             return;
         }
 
+        // P6 (DF2-SINGLE-SYNC-RING-1): synchronize ctx_dft ONCE for all drafting sequences
+        // instead of repeating llama_get_embeddings_nextn(ctx_dft) inside the per-slot loop.
+        const float * dflash2_nextn = is_dflash2 ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_block_beg[seq_id] < 0) {
                 continue;
@@ -2199,7 +2203,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     GGML_ABORT("LLAMA_DFLASH_DEV_SELECT=1 does not support --draft-p-min > 0 (%.3f); unset LLAMA_DFLASH_DEV_SELECT", params.p_min);
                 }
                 GGML_ASSERT(batch.n_tokens <= (int32_t) llama_n_ubatch(ctx_dft) && "DEV_SELECT needs one ubatch");
-                const float * ids = llama_get_embeddings_nextn(ctx_dft);
+                const float * ids = dflash2_nextn;
                 GGML_ASSERT(ids && "DFlash2 dev-select produced no ids");
                 const int32_t blk = beg / n_block_tokens;
                 for (int32_t i = 1; i < n_block_tokens; ++i) {
@@ -2218,7 +2222,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 continue;
             } else if (is_dflash2) {
                 GGML_ASSERT(dp.temperature <= 0.0f || dp.dists);
-                const float * lattice = llama_get_embeddings_nextn(ctx_dft);
+                const float * lattice = dflash2_nextn;
                 GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
 
                 if (selector_reset[seq_id]) {

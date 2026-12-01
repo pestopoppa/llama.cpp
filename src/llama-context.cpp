@@ -24,6 +24,7 @@ bool llama_gdn_snap_inplace_enabled(); // [Q38FN-GDN-SNAP] src/models/delta-net-
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <atomic>
 #include <stdexcept>
 #include <string>
 
@@ -215,6 +216,18 @@ llama_context::llama_context(
                 throw std::runtime_error(model.arch_name() + " requires ctx_other to be set (this warning is normal during memory fitting)");
             }
             cparams.ctx_other = params.ctx_other;
+        }
+    }
+
+    const bool df2_single_sync = llama_df2_single_sync_from_env();
+    sync_tracker.reset(df2_single_sync);
+    {
+        static const char k_df2_single_sync_marker[] __attribute__((used)) =
+            "DF2-SINGLE-SYNC-RING-1: single-sync dirty-bit guard + DFlash2 accessor hoist (GGML_HIP_DF2_SINGLE_SYNC)";
+        static std::atomic<bool> logged_df2_sync = false;
+        if (!logged_df2_sync.exchange(true, std::memory_order_relaxed)) {
+            LLAMA_LOG_INFO("%s: GGML_HIP_DF2_SINGLE_SYNC=%d (%s)\n",
+                    __func__, (int) df2_single_sync, k_df2_single_sync_marker);
         }
     }
 
@@ -814,7 +827,14 @@ void llama_context::synchronize() {
         return;
     }
 
+    // P6 (DF2-SINGLE-SYNC-RING-1): skip redundant host<->device backend syncs when no async
+    // work or queued perf tokens exist since the last synchronize() (GGML_HIP_DF2_SINGLE_SYNC=0 reverts).
+    if (!sync_tracker.should_sync(n_queued_tokens)) {
+        return;
+    }
+
     ggml_backend_sched_synchronize(sched.get());
+    sync_tracker.on_synced();
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -2877,6 +2897,7 @@ void llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
 
         ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
         GGML_ASSERT(backend != nullptr);
+        sync_tracker.mark_dirty();
         ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + dst_offset, 0, nbytes);
     }
 }
@@ -3125,6 +3146,7 @@ ggml_status llama_context::graph_compute(
     mmap_eviction_failed = false;
     copy_experts.reset();
 
+    sync_tracker.mark_dirty();
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
@@ -4504,6 +4526,7 @@ void llama_context::opt_epoch_iter(
                 }
             }
             copy_experts.reset();
+            sync_tracker.mark_dirty();
             ggml_opt_eval(opt_ctx, result);
             if (callback) {
                 callback(train, opt_ctx, dataset, result, idata_in_loop + (pos_ctx + pos_batch)/n_ubatch + 1, ndata_in_loop, t_loop_start);
@@ -4902,6 +4925,15 @@ void llama_device_accept_stats(const llama_context * ctx, int64_t * lazy_skipped
     }
     if (flushed) {
         *flushed = ctx->n_lazy_flushed();
+    }
+}
+
+void llama_sync_stats(const llama_context * ctx, int64_t * sync_executed, int64_t * sync_skipped) {
+    if (sync_executed) {
+        *sync_executed = ctx->n_sync_executed();
+    }
+    if (sync_skipped) {
+        *sync_skipped = ctx->n_sync_skipped();
     }
 }
 

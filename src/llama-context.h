@@ -5,6 +5,7 @@
 #include "llama-cparams.h"
 #include "llama-graph.h"
 #include "llama-adapter.h"
+#include "llama-sync-plan.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
@@ -96,6 +97,8 @@ struct llama_context {
     llama_token get_argmax_ith(int32_t i);
     int64_t n_lazy_skipped() const { return n_logits_lazy_skip; }
     int64_t n_lazy_flushed() const { return n_logits_lazy_flush; }
+    int64_t n_sync_executed() const { return sync_tracker.n_executed; }
+    int64_t n_sync_skipped()  const { return sync_tracker.n_skipped;  }
 
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
@@ -468,6 +471,9 @@ private:
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
     mutable int64_t n_fused_decode = 0; // number of ubatches served by model.fused_decode (no graph)
+
+    // P6 (DF2-SINGLE-SYNC-RING-1): dirty-bit tracker eliminating redundant backend synchronizations
+    mutable llama_sync_tracker sync_tracker;
 
     // HSF-5.P host KV mirror: null unless llama_kv_mirror_enable() was called. Declared last so it is destroyed
     // first, while the memory and backends it observes still exist.
