@@ -232,6 +232,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
             if (0 < p0 && p0 <= cell.pos && p1 > cell.pos) {
                 // a cell shared by several sequences cannot move back for only one of them
                 if (cell.seq_id.size() > 1) {
+                    n_rs_refused++;
                     return false;
                 }
                 // the filter kept no layer (e.g. an MTP draft context), so only the position moves back
@@ -253,6 +254,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                     cell.pos = p0 - 1;
                     return true;
                 }
+                n_rs_refused++;
                 return false;
             }
             // invalidate tails which will be cleared

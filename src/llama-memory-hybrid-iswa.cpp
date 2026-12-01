@@ -164,6 +164,10 @@ void llama_memory_hybrid_iswa::clear(bool data) {
     mem_recr->clear(data);
 }
 
+uint64_t llama_memory_hybrid_iswa::rs_refused_rollbacks() const {
+    return mem_recr->rs_refused_rollbacks();
+}
+
 bool llama_memory_hybrid_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     // Try removing from the recurrent cache first since it may fail. If it does
     // fail, the cache will not have been mutated.

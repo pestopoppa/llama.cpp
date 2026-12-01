@@ -793,6 +793,10 @@ extern "C" {
             const int32_t * cols,
                    int32_t n_cols);
 
+    // [KPF-RS-1-REFUSED-CTR] number of partial llama_memory_seq_rm rollbacks refused by the recurrent-state
+    // guards (shared cell, rollback bound, pending rollback). 0 for memories without recurrent state
+    LLAMA_API uint64_t llama_memory_rs_refused_rollbacks(llama_memory_t mem);
+
     // Copy all tokens that belong to the specified sequence to another sequence
     // p0 < 0 : [0,  p1]
     // p1 < 0 : [p0, inf)

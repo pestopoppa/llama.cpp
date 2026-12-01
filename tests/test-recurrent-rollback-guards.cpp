@@ -110,6 +110,30 @@ static bool case_pending() {
     return true;
 }
 
+// [KPF-RS-1-REFUSED-CTR] every refused partial rollback bumps the counter; accepted ones and refused-free paths do not
+static bool case_refused_counter() {
+    ctx_t * ctx = make_ctx(2, false);
+    REQUIRE(ctx, "ctx failed");
+    llama_memory_t mem = llama_get_memory(ctx);
+    REQUIRE(decode(ctx, {{0, 0, N_PREFIX}}) && decode(ctx, {{0, N_PREFIX, N_PREFIX + 5}}), "decode failed");
+    REQUIRE(llama_memory_rs_refused_rollbacks(mem) == 0, "counter not zero at start");
+    // bound guard: rolling back further than the last ubatch wrote
+    REQUIRE(!rm(ctx, 0, N_PREFIX - 4), "rollback past the bound was accepted");
+    REQUIRE(llama_memory_rs_refused_rollbacks(mem) == 1, "bound refusal not counted");
+    REQUIRE(rm(ctx, 0, N_PREFIX + 3), "legal rollback refused");
+    REQUIRE(llama_memory_rs_refused_rollbacks(mem) == 1, "accepted rollback was counted");
+    // pending guard: a second rollback before any decode
+    REQUIRE(!rm(ctx, 0, N_PREFIX + 2), "second rollback before any decode was accepted");
+    REQUIRE(llama_memory_rs_refused_rollbacks(mem) == 2, "pending refusal not counted");
+    // shared guard
+    REQUIRE(decode(ctx, {{0, N_PREFIX + 3, N_PREFIX + 7}}), "decode failed");
+    llama_memory_seq_cp(mem, 0, 1, -1, -1);
+    REQUIRE(!rm(ctx, 0, N_PREFIX + 5), "rollback of a shared cell was accepted");
+    REQUIRE(llama_memory_rs_refused_rollbacks(mem) == 3, "shared refusal not counted");
+    llama_free(ctx);
+    return true;
+}
+
 static bool case_exact() {
     ctx_t * a = make_ctx(1, false);
     ctx_t * b = make_ctx(1, false);
@@ -199,6 +223,7 @@ int main(int argc, char ** argv) {
 
     const std::vector<std::pair<const char *, std::function<bool()>>> cases = {
         {"bound", case_bound}, {"shared", case_shared}, {"pending", case_pending}, {"exact", case_exact},
+        {"refused_counter", case_refused_counter},
         {"control_not_displaced", case_not_displaced}, {"displaced_by_other_seqs", case_displaced},
         {"displaced_primed_bound", case_displaced_primed}, {"pending_then_displaced", case_pending_displaced},
     };

@@ -5262,6 +5262,10 @@ bool llama_memory_tree_accept(
     return mem->tree_accept(seq_id, cols, n_cols);
 }
 
+uint64_t llama_memory_rs_refused_rollbacks(llama_memory_t mem) {
+    return mem ? mem->rs_refused_rollbacks() : 0;
+}
+
 void llama_memory_seq_cp(
         llama_memory_t mem,
           llama_seq_id seq_id_src,

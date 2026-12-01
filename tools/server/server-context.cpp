@@ -1187,6 +1187,8 @@ struct server_slot {
             {"n_ctx",         n_ctx},
             {"speculative",   can_speculate()},
             {"is_processing", is_processing()},
+            // [KPF-RS-1-REFUSED-CTR] context-wide count of rollbacks refused by the recurrent-state guards
+            {"n_rs_refused_rollbacks", llama_memory_rs_refused_rollbacks(llama_get_memory(ctx_tgt))},
         };
 
         const auto & ptask = task ? task : task_prev;
