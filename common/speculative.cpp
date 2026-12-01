@@ -1304,14 +1304,15 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
     }
 };
 
-// INK2-V3: batched multi-slot Inkling-2 DSpark process() control (LLAMA_DSPARK_BATCH_SLOTS):
-//   1 (default ON): batched multi-slot process() + unified KV on ctx_dft when n_seq_max > 1
-//   2:              batched multi-slot process() keeping inherited ctx_dft kv_unified (peel-batching when non-unified)
-//   0:              revert cleanly to V2 serial per-slot process() & inherited ctx_dft kv_unified
+// INK2-V3 / INK2-DSPARK-BATCH-DEFAULT-OFF: batched multi-slot Inkling-2 DSpark process() control (LLAMA_DSPARK_BATCH_SLOTS):
+//   0 (default OFF): serial per-slot process() & inherited ctx_dft kv_unified (live MI210 INK2-MI210-V3-96104D4FF-300TPS.json
+//                    proved mode=1 regressed -26.8% agg vs mode=0: 82.73 vs 113.05 t/s and altered greedy SHAs at np=4)
+//   1 (opt-in):      experimental batched multi-slot process() + unified KV on ctx_dft when n_seq_max > 1
+//   2 (opt-in):      experimental batched multi-slot process() keeping inherited ctx_dft kv_unified (peel-batching)
 static int ink2_dspark_batch_slots_mode() {
     const char * e = getenv("LLAMA_DSPARK_BATCH_SLOTS");
     if (e == nullptr || e[0] == '\0') {
-        return 1;
+        return 0;
     }
     const int v = std::atoi(e);
     return v <= 0 ? 0 : (v == 2 ? 2 : 1);
@@ -1323,7 +1324,7 @@ static bool ink2_dspark_dev_argmax_enabled() {
 }
 
 static const char * k_ink2_dspark_v3_batch_marker =
-    "common-speculative: INK2-DSPARK-V3 batched multi-slot process + dev-argmax draft (LLAMA_DSPARK_BATCH_SLOTS, LLAMA_DSPARK_DEV_ARGMAX)";
+    "common-speculative: INK2-DSPARK-V3 INK2-DSPARK-BATCH-DEFAULT-OFF (LLAMA_DSPARK_BATCH_SLOTS default=0, LLAMA_DSPARK_DEV_ARGMAX default=1)";
 
 // DFlash: block-diffusion drafting with a draft-side KV cache injection
 struct common_speculative_impl_draft_dflash : public common_speculative_impl {
@@ -1829,7 +1830,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             return true;
         }
 
-        // INK2-V3: Batched multi-slot Inkling-2 DSpark process() (LLAMA_DSPARK_BATCH_SLOTS=1 default, =0 reverts).
+        // INK2-V3 / INK2-DSPARK-BATCH-DEFAULT-OFF: Opt-in batched multi-slot Inkling-2 DSpark process()
+        // (LLAMA_DSPARK_BATCH_SLOTS=0 default serial; =1/=2 opt-in experimental debugging only).
         // Mode 1 injection in dflash-inkling2.cpp is 100% token-independent (no cross-token attention).
         // Packing all active slots' rows in seq_id-sorted order into n_ubatch chunks:
         //   - When ctx_dft has kv_unified=true (auto-enabled in common_speculative_init_result for mode=1),

@@ -804,9 +804,13 @@ static void test_dspark_batched_multislot_parity(llama_model * m_tgt, llama_mode
 
     auto run_scenario = [&](int batch_mode, bool dft_kv_unified) -> run_out {
         run_out out;
-        char mode_buf[8];
-        snprintf(mode_buf, sizeof(mode_buf), "%d", batch_mode);
-        setenv("LLAMA_DSPARK_BATCH_SLOTS", mode_buf, 1);
+        if (batch_mode < 0) {
+            unsetenv("LLAMA_DSPARK_BATCH_SLOTS");
+        } else {
+            char mode_buf[8];
+            snprintf(mode_buf, sizeof(mode_buf), "%d", batch_mode);
+            setenv("LLAMA_DSPARK_BATCH_SLOTS", mode_buf, 1);
+        }
 
         dspark_cb_stats cb_st;
 
@@ -960,19 +964,25 @@ static void test_dspark_batched_multislot_parity(llama_model * m_tgt, llama_mode
         return out;
     };
 
-    const run_out ref_serial_u = run_scenario(0, /*dft_kv_unified=*/ true);
-    const run_out v3_uni       = run_scenario(1, /*dft_kv_unified=*/ true);
-    const run_out ref_serial_s = run_scenario(0, /*dft_kv_unified=*/ false);
-    const run_out v3_peel      = run_scenario(2, /*dft_kv_unified=*/ false);
+    const run_out ref_default  = run_scenario(-1, /*dft_kv_unified=*/ true);
+    const run_out ref_serial_u = run_scenario(0,  /*dft_kv_unified=*/ true);
+    const run_out v3_uni       = run_scenario(1,  /*dft_kv_unified=*/ true);
+    const run_out ref_serial_s = run_scenario(0,  /*dft_kv_unified=*/ false);
+    const run_out v3_peel      = run_scenario(2,  /*dft_kv_unified=*/ false);
 
-    printf("  serial(u=1) f_rnn evals: r0=%d r1=%d r2=%d | v3_uni(u=1): r0=%d r1=%d r2=%d\n",
+    printf("  default(unset) f_rnn evals: r0=%d r1=%d r2=%d | serial(u=1): r0=%d r1=%d r2=%d | v3_uni(u=1): r0=%d r1=%d r2=%d\n",
+           ref_default.n_f_rnn_r0,  ref_default.n_f_rnn_r1,  ref_default.n_f_rnn_r2,
            ref_serial_u.n_f_rnn_r0, ref_serial_u.n_f_rnn_r1, ref_serial_u.n_f_rnn_r2,
            v3_uni.n_f_rnn_r0,       v3_uni.n_f_rnn_r1,       v3_uni.n_f_rnn_r2);
     printf("  serial(u=0) f_rnn evals: r0=%d r1=%d r2=%d | v3_peel(u=0): r0=%d r1=%d r2=%d\n",
            ref_serial_s.n_f_rnn_r0, ref_serial_s.n_f_rnn_r1, ref_serial_s.n_f_rnn_r2,
            v3_peel.n_f_rnn_r0,      v3_peel.n_f_rnn_r1,      v3_peel.n_f_rnn_r2);
 
-    // Verify decode-count collapse: serial does 4,4,3 while v3_uni does 1,1,1!
+    // INK2-DSPARK-BATCH-DEFAULT-OFF: unset LLAMA_DSPARK_BATCH_SLOTS MUST default to serial (mode 0)
+    CHECK(ref_default.n_f_rnn_r0 == 4);
+    CHECK(ref_default.n_f_rnn_r1 == 4);
+    CHECK(ref_default.n_f_rnn_r2 == 3);
+    // Verify decode-count collapse when explicitly opted in: serial does 4,4,3 while v3_uni does 1,1,1!
     CHECK(ref_serial_u.n_f_rnn_r0 == 4);
     CHECK(ref_serial_u.n_f_rnn_r1 == 4);
     CHECK(ref_serial_u.n_f_rnn_r2 == 3);
@@ -985,12 +995,14 @@ static void test_dspark_batched_multislot_parity(llama_model * m_tgt, llama_mode
     CHECK(v3_peel.n_f_rnn_r2 == 3);
 
     // Verify 100% BIT-EXACT draft token parity across EVERY round and EVERY slot!
+    REQUIRE(ref_default.drafts_by_round.size() == 3);
     REQUIRE(ref_serial_u.drafts_by_round.size() == 3);
     REQUIRE(v3_uni.drafts_by_round.size() == 3);
     REQUIRE(ref_serial_s.drafts_by_round.size() == 3);
     REQUIRE(v3_peel.drafts_by_round.size() == 3);
     for (size_t r = 0; r < 3; ++r) {
         for (uint32_t s = 0; s < np; ++s) {
+            CHECK(ref_default.drafts_by_round[r][s] == ref_serial_u.drafts_by_round[r][s]);
             CHECK(v3_uni.drafts_by_round[r][s]  == ref_serial_u.drafts_by_round[r][s]);
             CHECK(v3_peel.drafts_by_round[r][s] == ref_serial_s.drafts_by_round[r][s]);
             CHECK(v3_uni.drafts_by_round[r][s]  == ref_serial_s.drafts_by_round[r][s]);
