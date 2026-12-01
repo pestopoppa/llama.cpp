@@ -346,7 +346,7 @@ moe_router_select_plan_kernel(const float * __restrict__ logits,
 
         if (cfg.with_norm) {
             wt_sum = warp_reduce_sum<WARP_SIZE>(wt_sum);
-            wt_sum = max(wt_sum, clamp_val);
+            wt_sum = cfg.norm_eps ? (wt_sum + clamp_val) : max(wt_sum, clamp_val);
             const float inv_sum = 1.0f / wt_sum;
 #pragma unroll
             for (int i = 0; i < experts_per_thread; ++i) {

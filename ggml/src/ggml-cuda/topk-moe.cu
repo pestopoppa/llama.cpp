@@ -248,7 +248,7 @@ __launch_bounds__(4 * WARP_SIZE, 1) __global__ void topk_moe_cuda(const float * 
 
     if (config.with_norm) {
         wt_sum              = warp_reduce_sum(wt_sum);
-        wt_sum              = max(wt_sum, clamp_val);
+        wt_sum              = config.norm_eps ? (wt_sum + clamp_val) : max(wt_sum, clamp_val);
         const float inv_sum = 1.0f / wt_sum;
 
         for (int i = 0; i < experts_per_thread; i++) {
@@ -380,13 +380,14 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
 
     float clamp_val = -INFINITY;
     if (clamp) {
-        clamp_val = ggml_get_op_params_f32(clamp, 0);
+        clamp_val = args.norm_eps ? ggml_get_op_params_f32(clamp, 1) : ggml_get_op_params_f32(clamp, 0);
     }
 
     topk_moe_config config;
     config.use_sigmoid       = args.sigmoid;
     config.use_sqrt_softplus = args.sqrt_softplus;
     config.with_norm         = with_norm;
+    config.norm_eps          = args.norm_eps;
     config.delayed_softmax   = args.delayed_softmax;
 
     if (bias) {

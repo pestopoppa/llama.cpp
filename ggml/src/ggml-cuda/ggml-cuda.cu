@@ -2174,6 +2174,12 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return;
     }
 
+    if (ggml_cuda_should_use_mmvf_tiny_k(src0, src1, dst, cc)) {
+        ggml_cuda_log_mul_mat_route("MMVF_TINY_K", src0, src1, dst, cc, ne11);
+        ggml_cuda_mul_mat_f32_tiny_k(ctx, src0, src1, dst);
+        return;
+    }
+
     // AK-A3B-VERIFY-CHUNK: on CDNA a float/half src0 whose ne11 exceeds the MMVF cap (C19 default 8) falls to MMF, which
     // runs the Qwen3.6-35B-A3B F32 router (ffn_gate_inp, 256 x 2048) at ~114 us/layer vs ~11 us on MMVF (~4.4 ms per
     // verify step; tree verify at 12 columns pays it under C19). GGML_HIP_MMVF_CHUNK=N (1..MMVF_MAX_BATCH_SIZE,
@@ -3322,6 +3328,8 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
     args.delayed_softmax = false;
     args.prob_bias       = false;
     args.norm            = false;
+    args.norm_eps        = false;
+    args.scale           = false;
 
     const int      n_nodes = cgraph->n_nodes;
     ggml_tensor ** nodes   = cgraph->nodes;
@@ -3433,11 +3441,9 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
     }
 
     if (nodes[node_idx]->op == GGML_OP_RESHAPE) {
-        //check RESHAPE->SUM_ROWS->CLAMP->DIV->RESHAPE
-        static const std::vector<ggml_op> norm_ops = { GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, GGML_OP_CLAMP };
-
+        // check RESHAPE->SUM_ROWS->(CLAMP | SCALE(scale=1, bias>0))->DIV->RESHAPE
         args.norm = true;
-        for (const ggml_op op : norm_ops) {
+        for (const ggml_op op : { GGML_OP_RESHAPE, GGML_OP_SUM_ROWS }) {
             if (node_idx < n_nodes && nodes[node_idx]->op == op && nodes[node_idx]->src[0] == nodes[node_idx - 1]) {
                 node_idx++;
             } else {
@@ -3446,16 +3452,30 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
             }
         }
 
-        // DIV <- CLAMP, RESHAPE
+        if (node_idx < n_nodes && nodes[node_idx]->src[0] == nodes[node_idx - 1] &&
+            (nodes[node_idx]->op == GGML_OP_CLAMP ||
+             (nodes[node_idx]->op == GGML_OP_SCALE &&
+              ggml_get_op_params_f32(nodes[node_idx], 0) == 1.0f &&
+              ggml_get_op_params_f32(nodes[node_idx], 1) > 0.0f))) {
+            args.norm_eps = (nodes[node_idx]->op == GGML_OP_SCALE);
+            node_idx++;
+        } else {
+            args.norm = false;
+            return true;
+        }
+
+        // DIV <- (CLAMP|SCALE), RESHAPE
         if (node_idx >= n_nodes || nodes[node_idx]->op != GGML_OP_DIV || nodes[node_idx]->src[1] != nodes[node_idx - 1] ||
             nodes[node_idx]->src[0] != nodes[node_idx - 3]) {
-            args.norm = false;
+            args.norm     = false;
+            args.norm_eps = false;
             return true;
         }
         node_idx++;
 
         if (node_idx >= n_nodes || nodes[node_idx]->op != GGML_OP_RESHAPE || nodes[node_idx]->src[0] != nodes[node_idx - 1]) {
-            args.norm = false;
+            args.norm     = false;
+            args.norm_eps = false;
             return true;
         }
 
@@ -3468,7 +3488,8 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
         return true;
     }
 
-    if (nodes[node_idx]->op == GGML_OP_SCALE && nodes[node_idx]->src[0] == nodes[node_idx - 1]) {
+    if (nodes[node_idx]->op == GGML_OP_SCALE && nodes[node_idx]->src[0] == nodes[node_idx - 1] &&
+        ggml_get_op_params_f32(nodes[node_idx], 1) == 0.0f) {
         args.scale = true;
     }
 
@@ -3628,7 +3649,7 @@ static bool ggml_cuda_match_moe_weighted_reduction(
 
     static const int min_tokens = [] {
         const char * e = getenv("GGML_CUDA_MOE_WEIGHTED_REDUCTION_MIN_TOKENS");
-        return e != nullptr ? atoi(e) : 16;
+        return e != nullptr ? atoi(e) : 1;
     }();
     const int     n_expert_used = (int) weighted->ne[1];
     const int64_t n_tokens      = weighted->ne[2] * weighted->ne[3];
@@ -4231,7 +4252,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
                 if (args.norm) {
                     ops.insert(ops.end(),
-                               { GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, GGML_OP_CLAMP, GGML_OP_DIV, GGML_OP_RESHAPE });
+                               { GGML_OP_RESHAPE, GGML_OP_SUM_ROWS,
+                                 args.norm_eps ? GGML_OP_SCALE : GGML_OP_CLAMP,
+                                 GGML_OP_DIV, GGML_OP_RESHAPE });
                     clamp = cgraph->nodes[i + ops.size() - 3];
                 }
                 if (args.scale) {
@@ -5497,6 +5520,32 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.expert_scale), match.dst);
             }
             i += match.node_count - 1;
+        }
+
+        // EVL-02: keep multi-row topk-moe logits live across ids/weights so DSpark verify (n_tokens=2..8)
+        // never drops topk-moe fusion due to gallocr overlaying weights/ids onto logits.
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            ggml_tensor * n0 = cgraph->nodes[i];
+            if (n0->op != GGML_OP_UNARY && n0->op != GGML_OP_SOFT_MAX) {
+                continue;
+            }
+            ggml_cuda_topk_moe_args targs;
+            if (!ggml_cuda_topk_moe_fusion(cgraph, i, targs) || targs.delayed_softmax) {
+                continue;
+            }
+            ggml_tensor * logits = n0->src[0];
+            if (!logits || ggml_nrows(logits) <= 1) {
+                continue;
+            }
+            int span = (targs.sqrt_softplus ? 2 : 1) + (targs.prob_bias ? 5 : 4) +
+                       (targs.norm ? 5 : 0) + (targs.scale ? 1 : 0);
+            int id_idx = i + (targs.sqrt_softplus ? 2 : 1) + (targs.prob_bias ? 3 : 2);
+            int wt_idx = i + span - 1;
+            if (wt_idx < cgraph->n_nodes) {
+                params->add_alloc_dep(params->user_data, logits, cgraph->nodes[id_idx]);
+                params->add_alloc_dep(params->user_data, logits, cgraph->nodes[wt_idx]);
+                i += span - 1;
+            }
         }
 
         // C26-GDN-SUBLAYER + #27301 add_alloc_dep: keep all dynamic sub-layer inputs (conv_st, qkv_t, alpha,

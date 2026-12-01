@@ -352,7 +352,8 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(
 
     // the message of controller ctrl, [n_embd, n_tokens]
     auto message = [&](int ctrl) {
-        return ggml_cont(ctx0, ggml_view_2d(ctx0, messages, n_embd, n_tokens, messages->nb[2], ctrl*messages->nb[1]));
+        auto * v = ggml_view_2d(ctx0, messages, n_embd, n_tokens, messages->nb[2], ctrl*messages->nb[1]);
+        return ggml_is_contiguous(v) ? v : ggml_cont(ctx0, v);
     };
 
     auto * state   = recr->mctx->get_r_l(il);
@@ -363,8 +364,14 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(
     ggml_tensor * inputs[3] = {cur, cur, cur};
     if (l.attn_res_query) {
         auto * mixed = mix(blocks, cur, l.attn_res_query);
-        for (int j = 0; j < 3; ++j) {
-            inputs[j] = ggml_cont(ctx0, ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], (swa ? 0 : j)*mixed->nb[1]));
+        if (swa) {
+            auto * v = ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], 0);
+            inputs[0] = inputs[1] = inputs[2] = ggml_is_contiguous(v) ? v : ggml_cont(ctx0, v);
+        } else {
+            for (int j = 0; j < 3; ++j) {
+                auto * v = ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], j*mixed->nb[1]);
+                inputs[j] = ggml_is_contiguous(v) ? v : ggml_cont(ctx0, v);
+            }
         }
     }
 
@@ -465,7 +472,11 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(
                 ggml_build_forward_expand(gf, fa_mask);
             }
         }
-        sinks = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, nh), 0.0f);
+        if (zero_sinks == nullptr || zero_sinks_nh != nh) {
+            zero_sinks    = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, nh), 0.0f);
+            zero_sinks_nh = nh;
+        }
+        sinks = zero_sinks;
     } else {
         bias = ggml_get_rows(ctx0, table, distances[swa]);
         bias = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_4d(ctx0, bias, nh, n_kv, n_tps, streams), 2, 0, 1, 3));
@@ -567,7 +578,8 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
         ggml_mul_mat_set_prec(cur, GGML_PREC_F32);
         const float cap = hparams.f_final_logit_softcapping;
         cur = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/cap)), cap);
-        cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, hparams.n_vocab_unpadded, cur->ne[1], cur->nb[1], 0));
+        auto * logits_v = ggml_view_2d(ctx0, cur, hparams.n_vocab_unpadded, cur->ne[1], cur->nb[1], 0);
+        cur = ggml_is_contiguous(logits_v) ? logits_v : ggml_cont(ctx0, logits_v);
         res->t_logits = cur;
         cb(cur, "result_output", -1);
     }

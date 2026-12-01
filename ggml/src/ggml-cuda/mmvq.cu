@@ -2868,13 +2868,18 @@ void ggml_cuda_mul_mat_vec_q(
     const bool dense_rows_ok = (ids != nullptr) ||
         (ne12 == 1 && (ne11 == 1 || (mmvq_q8_1_reuse_batch_enabled() && ne11 <= MMVQ_MAX_BATCH_SIZE)));
     const bool cache_eligible = ctx.curr_stream_no == 0 && moe_reuse_ok && dense_rows_ok &&
-        (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_Q8_0 ||
-         src0->type == GGML_TYPE_MXFP4 || src0->type == GGML_TYPE_IQ4_XS ||
-         src0->type == GGML_TYPE_IQ4_NL || src0->type == GGML_TYPE_IQ3_S) &&
+        (src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K ||
+         src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_MXFP4 ||
+         src0->type == GGML_TYPE_IQ1_S || src0->type == GGML_TYPE_IQ2_XXS || src0->type == GGML_TYPE_IQ2_XS ||
+         src0->type == GGML_TYPE_IQ2_S || src0->type == GGML_TYPE_IQ3_XXS || src0->type == GGML_TYPE_IQ3_S ||
+         src0->type == GGML_TYPE_IQ4_NL || src0->type == GGML_TYPE_IQ4_XS) &&
         ne13 == 1;
-    const int ds_mode = (src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_MXFP4 ||
-                         src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_IQ4_NL ||
-                         src0->type == GGML_TYPE_IQ3_S) ? 0
+    const int ds_mode = (src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_Q4_0 ||
+                         src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K ||
+                         src0->type == GGML_TYPE_MXFP4 || src0->type == GGML_TYPE_IQ4_NL ||
+                         src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_IQ3_S ||
+                         src0->type == GGML_TYPE_IQ3_XXS || src0->type == GGML_TYPE_IQ2_S ||
+                         src0->type == GGML_TYPE_IQ2_XS || src0->type == GGML_TYPE_IQ2_XXS) ? 0
                       : (src0->type == GGML_TYPE_Q4_K ? 2 : 1);
     const bool is_cont = ggml_is_contiguous(src1);
     const ggml_tensor * cache_src1 = mmvq_q8_1_reuse_moe_enabled() ? mmvq_q8_1_canonical_src1(src1) : src1;

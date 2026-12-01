@@ -2130,9 +2130,11 @@ struct llama_model_inkling2 : public llama_model_base {
         ggml_tensor * out_ids      = nullptr;
         ggml_tensor * tau          = nullptr; // log-scaled positions
         ggml_tensor * distances[2] = { nullptr, nullptr };
-        ggml_tensor * kv_idx[2]    = { nullptr, nullptr };
-        ggml_tensor * kv_mask[2]   = { nullptr, nullptr };
-        ggml_tensor * self_rows    = nullptr;
+        ggml_tensor * kv_idx[2]     = { nullptr, nullptr };
+        ggml_tensor * kv_mask[2]    = { nullptr, nullptr };
+        ggml_tensor * self_rows     = nullptr;
+        ggml_tensor * zero_sinks    = nullptr;
+        int64_t       zero_sinks_nh = 0;
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

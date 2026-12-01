@@ -883,3 +883,100 @@ bool ggml_cuda_should_use_mmvf(enum ggml_type type, int cc, const int64_t * src0
             return false;
     }
 }
+
+// EVL-02 INK2-MI210-FIX1: single-launch tiny-K F32 GEMM eliminating rocBLAS Tensile overhead
+// on odd-ne00 (e.g., Inkling-2 mix_agg [3|5, 2304] x [3|5, 1|3]) and ne11 in (8..32] tiny-K
+// (e.g., Inkling-2 attn_rel_bias [16, 1025] x [16, 24]). Default ON; GGML_HIP_MMVF_TINY_K=0 disables.
+static const char mmvf_tiny_k_build_marker[] __attribute__((used)) =
+    "ggml-cuda: tiny-K F32 GEMM for odd-ne00 and ne11<=32 (GGML_HIP_MMVF_TINY_K)";
+
+static bool ggml_cuda_mmvf_tiny_k_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_HIP_MMVF_TINY_K");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
+__launch_bounds__(64, 4)
+static __global__ void mul_mat_f32_tiny_k(
+        const float * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst,
+        const int ncols, const int nrows,
+        const int64_t s01, const int64_t s02, const int64_t s03,
+        const int64_t s11, const int64_t s12, const int64_t s13,
+        const int64_t s1,  const int64_t s2,  const int64_t s3,
+        const int ne12, const int ch_ratio, const int sm_ratio) {
+    const int row = (int) blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= nrows) {
+        return;
+    }
+    const int col = (int) blockIdx.y;
+    const int z   = (int) blockIdx.z;
+    const int i2  = z % ne12;
+    const int i3  = z / ne12;
+    const int i02 = i2 / ch_ratio;
+    const int i03 = i3 / sm_ratio;
+
+    const float * x_row = x + (int64_t) i03 * s03 + (int64_t) i02 * s02 + (int64_t) row * s01;
+    const float * y_col = y + (int64_t) i3  * s13 + (int64_t) i2  * s12 + (int64_t) col * s11;
+
+    float sum = 0.0f;
+    for (int k = 0; k < ncols; ++k) {
+        sum = fmaf(x_row[k], y_col[k], sum);
+    }
+    dst[(int64_t) i3 * s3 + (int64_t) i2 * s2 + (int64_t) col * s1 + row] = sum;
+}
+
+bool ggml_cuda_should_use_mmvf_tiny_k(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc) {
+    if (!ggml_cuda_mmvf_tiny_k_enabled() || !GGML_CUDA_CC_IS_AMD(cc)) {
+        return false;
+    }
+    if (src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int64_t ne00 = src0->ne[0];
+    const int64_t ne01 = src0->ne[1];
+    const int64_t ne02 = src0->ne[2];
+    const int64_t ne03 = src0->ne[3];
+    const int64_t ne11 = src1->ne[1];
+    const int64_t ne12 = src1->ne[2];
+    const int64_t ne13 = src1->ne[3];
+    if (ne00 <= 0 || ne00 > 32 || ne01 <= 0 || ne11 <= 0 || ne11 > 32) {
+        return false;
+    }
+    if (ne02 <= 0 || ne03 <= 0 || ne12 % ne02 != 0 || ne13 % ne03 != 0 || ne12 * ne13 > 65535) {
+        return false;
+    }
+    if (src0->nb[0] != sizeof(float) || src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float)) {
+        return false;
+    }
+    for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+        if (src0->nb[d] % sizeof(float) != 0 || src1->nb[d] % sizeof(float) != 0 || dst->nb[d] % sizeof(float) != 0) {
+            return false;
+        }
+    }
+    // Only intercept cases that standard MMVF rejects (odd ne00 or ne11 > MMVF CDNA cap)
+    return !ggml_cuda_should_use_mmvf(src0->type, cc, src0->ne, src0->nb, ne11);
+}
+
+void ggml_cuda_mul_mat_f32_tiny_k(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    GGML_TENSOR_BINARY_OP_LOCALS;
+    constexpr int threads = 64;
+    const dim3 blocks((unsigned) ((ne01 + threads - 1) / threads), (unsigned) ne11, (unsigned) (ne12 * ne13));
+    const int64_t s01 = src0->nb[1] / sizeof(float);
+    const int64_t s02 = src0->nb[2] / sizeof(float);
+    const int64_t s03 = src0->nb[3] / sizeof(float);
+    const int64_t s11 = src1->nb[1] / sizeof(float);
+    const int64_t s12 = src1->nb[2] / sizeof(float);
+    const int64_t s13 = src1->nb[3] / sizeof(float);
+    const int64_t s1  =  dst->nb[1] / sizeof(float);
+    const int64_t s2  =  dst->nb[2] / sizeof(float);
+    const int64_t s3  =  dst->nb[3] / sizeof(float);
+    const int ch_ratio = (int) (ne12 / ne02);
+    const int sm_ratio = (int) (ne13 / ne03);
+    mul_mat_f32_tiny_k<<<blocks, threads, 0, ctx.stream()>>>(
+        (const float *) src0->data, (const float *) src1->data, (float *) dst->data,
+        (int) ne00, (int) ne01, s01, s02, s03, s11, s12, s13, s1, s2, s3,
+        (int) ne12, ch_ratio, sm_ratio);
+    CUDA_CHECK(cudaGetLastError());
+}

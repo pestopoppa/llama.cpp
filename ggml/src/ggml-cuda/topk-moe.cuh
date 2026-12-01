@@ -10,6 +10,7 @@ struct topk_moe_config {
     bool use_sigmoid;
     bool use_sqrt_softplus;
     bool with_norm;
+    bool norm_eps;
     bool delayed_softmax;
 };
 
@@ -20,6 +21,7 @@ struct ggml_cuda_topk_moe_args {
     bool delayed_softmax{};
     bool prob_bias{};
     bool norm{};
+    bool norm_eps{};
     bool scale{};
 };
 

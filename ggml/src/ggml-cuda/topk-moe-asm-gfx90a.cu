@@ -240,6 +240,7 @@ bool ggml_cuda_topk_moe_asm_gfx90a_try(ggml_backend_cuda_context & ctx,
 #define TOPK_ASM_REQUIRE(cond, why) do { if (!(cond)) { topk_asm_log_reject(why, logits, k); return false; } } while (0)
     TOPK_ASM_REQUIRE(args.softmax && !args.sigmoid && !args.sqrt_softplus && !args.delayed_softmax, "gating not plain softmax");
     TOPK_ASM_REQUIRE(!args.prob_bias && bias == nullptr, "prob bias");
+    TOPK_ASM_REQUIRE(!args.norm_eps, "norm eps");
     TOPK_ASM_REQUIRE(scale == nullptr || ggml_get_op_params_f32(scale, 0) == 1.0f, "weight scale != 1");
     TOPK_ASM_REQUIRE(logits->type == GGML_TYPE_F32 && ggml_is_contiguous(logits), "logits not contiguous f32");
     TOPK_ASM_REQUIRE(ggml_nrows(logits) == n_rows, "logits not 2-D");
