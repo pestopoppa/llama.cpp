@@ -120,7 +120,8 @@ std::vector<llama_token> common_sampler_tree_accept(
         const std::vector<const std::vector<llama_token> *> & paths,
         const std::vector<common_speculative_token_dist> * dists,
         int32_t * best,
-        int64_t * n_alt);
+        int64_t * n_alt,
+        std::vector<std::vector<llama_token_data>> * out_dists = nullptr);
 
 // assume idxs == [ 0, 1, 2, ..., draft.size() ]
 std::vector<llama_token> common_sampler_sample_and_accept_n(

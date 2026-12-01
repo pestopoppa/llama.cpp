@@ -1,3 +1,4 @@
+#include "server-pit.h"
 #include "server-context.h"
 #include "server-chat.h"
 #include "server-common.h"
@@ -529,6 +530,7 @@ struct server_slot {
     int64_t n_draft_nodes       = 0;   // drafted verify columns: main draft + sibling columns past the shared prefix
     llama_tokens       spec_tree_rrs_tokens; // SPEC-DTREE-SAMPLED-V2: this round's tokens decided by the RRS walk
     common_sampler_ptr spec_tree_rrs_smpl;   // ... and the sampler that accepted them (adopted by the accept pass)
+    std::vector<std::vector<llama_token_data>> spec_tree_rrs_dists; // SPEC-PIT.1: target post-chain dists per RRS token (only when post_sampling_probs)
 
     // the target refused a partial rollback: its memory for this sequence was cleared and must be rebuilt
     // from prompt.tokens before the next decode (see rs_rebuild_slots)
@@ -730,6 +732,7 @@ struct server_slot {
         n_draft_nodes       = 0;
         spec_tree_rrs_tokens.clear();
         spec_tree_rrs_smpl.reset();
+        spec_tree_rrs_dists.clear();
 
         task_prev = std::move(task);
         task.reset();
@@ -2952,6 +2955,14 @@ private:
 
         if (incomplete) {
             slot.has_next_token = true;
+
+            // SPEC-PIT.1-fix: a token that leaves a partial UTF-8 sequence still was generated and
+            // still carries its own target distribution - record it (with no text; the bytes are
+            // sent with the token that completes the character) so that completion_probabilities
+            // holds exactly one record per generated token. Before this, every byte-fallback token
+            // but the last of a multi-byte character silently lost its prob/pit record.
+            result.text_to_send = "";
+            slot.add_token(result);
         }
 
         // if context shifting is disabled, make sure that we don't run out of context
@@ -3040,6 +3051,10 @@ private:
             const auto * cur_p = common_sampler_get_candidates(slot.smpl.get(), true);
             const size_t max_probs = cur_p->size;
             const size_t n_probs = std::min(max_probs, n_probs_request);
+
+            if (slot.task->params.pit_probs) {
+                server_pit_masses(cur_p->data, cur_p->size, result.tok, result.pit_less, result.pit_tie);
+            }
 
             // set probability for sampled token
             for (size_t i = 0; i < max_probs; i++) {
@@ -5556,6 +5571,7 @@ private:
             // SPEC-DTREE-SAMPLED-V2: decided and accepted by the tree resolve's RRS walk
             llama_tokens acc = std::move(slot.spec_tree_rrs_tokens);
             slot.spec_tree_rrs_tokens.clear();
+            slot.spec_tree_rrs_dists.clear();
             slot.smpl = std::move(slot.spec_tree_rrs_smpl);
             return acc;
         }
@@ -5688,6 +5704,7 @@ private:
             any = true;
             slot.spec_tree_rrs_tokens.clear(); // SPEC-DTREE-SAMPLED-V2: never carry a stale round's decision
             slot.spec_tree_rrs_smpl.reset();
+            slot.spec_tree_rrs_dists.clear();
 
             auto inside = [&](const std::vector<int32_t> & rows) {
                 for (const int32_t i : rows) {
@@ -5738,8 +5755,10 @@ private:
                         }
                     }
                     int32_t k = 0;
+                    const bool want_rrs_dists = slot.task->params.sampling.n_probs > 0 && slot.task->params.post_sampling_probs;
                     slot.spec_tree_rrs_tokens = common_sampler_tree_accept(probe.get(), ctx_tgt, prow, ptok,
-                                                                           use_q ? &slot.spec_dists : nullptr, &k, &slot.n_tree_rrs_alt);
+                                                                           use_q ? &slot.spec_dists : nullptr, &k, &slot.n_tree_rrs_alt,
+                                                                           want_rrs_dists ? &slot.spec_tree_rrs_dists : nullptr);
                     slot.n_tree_alts_drafted += (int64_t) slot.spec_tree_alts.size();
                     best_n = (int32_t) slot.spec_tree_rrs_tokens.size() - 1;
                     best   = k - 1;
@@ -6546,6 +6565,10 @@ private:
                         // SPEC-DTREE-SAMPLED-V2: the tree resolve's RRS walk already decided and accepted this round
                         accepted = std::move(slot.spec_tree_rrs_tokens);
                         slot.spec_tree_rrs_tokens.clear();
+                        if (want_post_sampling_dist) {
+                            verify_dists = std::move(slot.spec_tree_rrs_dists);
+                        }
+                        slot.spec_tree_rrs_dists.clear();
                         slot.smpl = std::move(slot.spec_tree_rrs_smpl);
                     } else {
                     accepted = can_rollback && slot.task->params.sampling.temp > 0.0f &&
@@ -6726,10 +6749,16 @@ private:
                 if (want_probs && i < serial_probs.size()) {
                     // DS41-T4.1.2: serial verify captured this row in-loop (see
                     // sample_and_accept_dspark_serial); already post- or pre-sampling as requested.
-                    result.prob  = serial_probs[i].prob;
-                    result.probs = std::move(serial_probs[i].probs);
+                    result.prob     = serial_probs[i].prob;
+                    result.probs    = std::move(serial_probs[i].probs);
+                    result.pit_less = serial_probs[i].pit_less;
+                    result.pit_tie  = serial_probs[i].pit_tie;
                 } else if (want_post_sampling_dist && i < verify_dists.size()) {
                     const auto & cur_p = verify_dists[i];
+
+                    if (slot.task->params.pit_probs) {
+                        server_pit_masses(cur_p.data(), cur_p.size(), result.tok, result.pit_less, result.pit_tie);
+                    }
 
                     for (const auto & cand : cur_p) {
                         if (cand.id == result.tok) {

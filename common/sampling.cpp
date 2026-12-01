@@ -1182,7 +1182,8 @@ std::vector<llama_token> common_sampler_tree_accept(
         const std::vector<const std::vector<llama_token> *> & paths,
         const std::vector<common_speculative_token_dist> * dists,
         int32_t * best,
-        int64_t * n_alt) {
+        int64_t * n_alt,
+        std::vector<std::vector<llama_token_data>> * out_dists) {
     std::vector<llama_token> result;
     const bool use_q = dists != nullptr && !paths.empty() && dists->size() == paths[0]->size();
     llama_token bonus = LLAMA_TOKEN_NULL;
@@ -1193,12 +1194,24 @@ std::vector<llama_token> common_sampler_tree_accept(
             *y = common_sampler_spec_reject_step(gsmpl, ctx, row, (*paths[0])[d], (*dists)[d], &acc);
             return acc;
         }) : std::function<bool(int32_t, int32_t, llama_token *)>(),
-        [&](llama_token tok) { common_sampler_accept(gsmpl, tok, true); result.push_back(tok); },
+        [&](llama_token tok) {
+            common_sampler_accept(gsmpl, tok, true);
+            result.push_back(tok);
+            if (out_dists) {
+                const auto * cur_p = common_sampler_get_candidates(gsmpl, true);
+                out_dists->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+            }
+        },
         &bonus, best, n_alt);
     if (bonus != LLAMA_TOKEN_NULL) {
         common_sampler_accept(gsmpl, bonus, true);
         result.push_back(bonus);
+        if (out_dists) {
+            const auto * cur_p = common_sampler_get_candidates(gsmpl, true);
+            out_dists->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+        }
     }
+    GGML_ASSERT(!out_dists || out_dists->size() == result.size());
     return result;
 }
 
