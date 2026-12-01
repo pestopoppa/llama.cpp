@@ -4993,6 +4993,8 @@ extern bool ggml_iqk_try_dense_up_gate_slab(
         bool dst_aliases_inputs);
 
 extern bool iqk_cpu_fused_upgate_quants_enabled(void);
+extern int  iqk_cpu_fused_upgate_quants_mode(void);
+extern bool iqk_cpu_fused_upgate_allows(int mode, bool is_moe, int typeA);
 
 // CPU-35G-FUSED-UPGATE-SWIGLU-QUANTS: match dense FFN MUL_MAT up + gate + optional clamp + SwiGLU
 // (5-node clamped -> returns 4, 3-node unclamped -> returns 2, otherwise 0).
@@ -5611,8 +5613,7 @@ static int ggml_cpu_try_fuse_ops(
                  up->src[0]->type == GGML_TYPE_IQ4_NL ||
                  up->src[0]->type == GGML_TYPE_IQ3_S  ||
                  up->src[0]->type == GGML_TYPE_IQ4_XS ||
-                 (iqk_cpu_fused_upgate_quants_enabled() &&
-                  (up->src[0]->type == GGML_TYPE_Q4_K || up->src[0]->type == GGML_TYPE_Q8_0))) &&
+                 (iqk_cpu_fused_upgate_allows(iqk_cpu_fused_upgate_quants_mode(), true, (int) up->src[0]->type))) &&
                 !ggml_cpu_mm_ranges_overlap(glu, up->src[2]->view_src ? up->src[2]->view_src : up->src[2])) {
             const bool aliases_src1 = ggml_cpu_mm_ranges_overlap(glu, up->src[1]);
             if (ggml_iqk_try_moe_up_gate_slab(params, up, gate, glu, limit, aliases_src1)) {
@@ -5835,10 +5836,10 @@ static int ggml_cpu_try_fuse_ops(
             return 2;
         }
     }
-    // CPU-35G-FUSED-UPGATE-SWIGLU-QUANTS: Fused flat-slab dense FFN up + gate + optional clamp +
-    // SwiGLU for IQ4_XS / Q4_K / Q8_0 / MXFP4 (respects CPU_REPACK extra-buffers; gated by
-    // GGML_CPU_FUSED_UPGATE_QUANTS=1, =0 restores exact 243a429a9 behavior).
-    if (node->op == GGML_OP_MUL_MAT && node_n + 2 < cgraph->n_nodes && iqk_cpu_fused_upgate_quants_enabled()) {
+    // CPU-35G-FUSED-UPGATE-SWIGLU-QUANTS + WAVE5-DEFAULT-GATING-TUNE: Fused flat-slab dense FFN up + gate +
+    // optional clamp + SwiGLU (off in default auto mode; engaged under explicit GGML_CPU_FUSED_UPGATE_SWIGLU=1
+    // or GGML_CPU_FUSED_UPGATE_QUANTS=1; respects CPU_REPACK extra-buffers).
+    if (node->op == GGML_OP_MUL_MAT && node_n + 2 < cgraph->n_nodes && iqk_cpu_fused_upgate_quants_mode() >= 2) {
         struct ggml_tensor * up = NULL;
         struct ggml_tensor * gate = NULL;
         struct ggml_tensor * glu = NULL;
@@ -5847,10 +5848,7 @@ static int ggml_cpu_try_fuse_ops(
         if (skip > 0 && up->src[0] && gate->src[0] && up->src[1] &&
                 up->src[0]->extra == NULL && gate->src[0]->extra == NULL &&
                 glu->data != NULL && up->src[1]->data != NULL &&
-                (up->src[0]->type == GGML_TYPE_IQ4_XS ||
-                 up->src[0]->type == GGML_TYPE_Q4_K   ||
-                 up->src[0]->type == GGML_TYPE_Q8_0   ||
-                 up->src[0]->type == GGML_TYPE_MXFP4)) {
+                iqk_cpu_fused_upgate_allows(iqk_cpu_fused_upgate_quants_mode(), false, (int) up->src[0]->type)) {
             const bool aliases_src1 = ggml_cpu_mm_ranges_overlap(glu, up->src[1]);
             if (ggml_iqk_try_dense_up_gate_slab(params, up, gate, glu, limit, aliases_src1)) {
                 return skip;

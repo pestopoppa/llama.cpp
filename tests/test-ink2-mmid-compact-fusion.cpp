@@ -39,12 +39,20 @@ namespace {
 // Part 1: GGML_HIP_MMID_COMPACT_FUSE & GGML_HIP_MMID_COMPACT_WPR env parsing semantics
 static void test_env_toggles() {
     using namespace ggml_mmid_compact_detail;
-    // Default ON when unset or empty
+    // Calibrated Wave 7 default: unset/empty/"auto" -> MMID_COMPACT_FUSE_AUTO (engages at n_tokens >= 4)
+    CHECK(parse_compact_fuse_mode_env(nullptr) == MMID_COMPACT_FUSE_AUTO);
+    CHECK(parse_compact_fuse_mode_env("")      == MMID_COMPACT_FUSE_AUTO);
+    CHECK(parse_compact_fuse_mode_env("auto")  == MMID_COMPACT_FUSE_AUTO);
+    CHECK(parse_compact_fuse_mode_env("AUTO")  == MMID_COMPACT_FUSE_AUTO);
+    // Explicit =1 -> MMID_COMPACT_FUSE_FORCE (engages for all n_tokens in [1, 32])
+    CHECK(parse_compact_fuse_mode_env("1")     == MMID_COMPACT_FUSE_FORCE);
+    CHECK(parse_compact_fuse_mode_env("2")     == MMID_COMPACT_FUSE_FORCE);
+    // Explicit =0 -> MMID_COMPACT_FUSE_OFF (force off; restores 243a429a9 behavior)
+    CHECK(parse_compact_fuse_mode_env("0")     == MMID_COMPACT_FUSE_OFF);
+
     CHECK(parse_compact_fuse_env(nullptr) == true);
-    CHECK(parse_compact_fuse_env("")      == true);
+    CHECK(parse_compact_fuse_env("auto")  == true);
     CHECK(parse_compact_fuse_env("1")     == true);
-    CHECK(parse_compact_fuse_env("2")     == true);
-    // Explicit 0 restores 243a429a9 behavior
     CHECK(parse_compact_fuse_env("0")     == false);
 
     // Compact WPR mode toggle sanity
@@ -77,46 +85,52 @@ static void test_eligibility_predicate() {
     for (ggml_type t : supported_types) {
         const int64_t ne00 = 2048; // multiple of both 32 and 256
         for (ggml_glu_op glu : valid_glus) {
-            // Mode 1 (default): B in [9, 32] allowed, B=8 rejected, B=33 rejected
-            CHECK(compact_wpr_fusion_plan_applies(t, ne00, 64,  9, 8, 1, 1, 1, 1, true,  true,  false, false, false, false, glu));
-            CHECK(compact_wpr_fusion_plan_applies(t, ne00, 64, 16, 8, 1, 1, 1, 1, true,  true,  true,  true,  false, false, glu));
-            CHECK(compact_wpr_fusion_plan_applies(t, ne00, 64, 32, 8, 1, 1, 1, 1, true,  true,  false, false, false, false, glu));
-            CHECK(!compact_wpr_fusion_plan_applies(t, ne00, 64, 8, 8, 1, 1, 1, 1, true,  true,  false, false, false, false, glu));
-            CHECK(!compact_wpr_fusion_plan_applies(t, ne00, 64, 33, 8, 1, 1, 1, 1, true, true,  false, false, false, false, glu));
-            // Mode 2 (wide): B in [4, 32] allowed, B=3 rejected
-            CHECK(compact_wpr_fusion_plan_applies(t, ne00, 64,  4, 8, 1, 1, 1, 2, true,  true,  false, false, false, false, glu));
-            CHECK(!compact_wpr_fusion_plan_applies(t, ne00, 64, 3, 8, 1, 1, 1, 2, true,  true,  false, false, false, false, glu));
+            // AUTO mode (unset/"auto"): B in [4, 32] allowed; B=1,2,3 rejected (protects np=1), B=33 rejected
+            CHECK(!compact_wpr_fusion_plan_applies(t, ne00, 64,  1, 8, 1, 1, 1, 1, MMID_COMPACT_FUSE_AUTO,  true,  false, false, false, false, glu));
+            CHECK(!compact_wpr_fusion_plan_applies(t, ne00, 64,  2, 8, 1, 1, 1, 1, MMID_COMPACT_FUSE_AUTO,  true,  false, false, false, false, glu));
+            CHECK(!compact_wpr_fusion_plan_applies(t, ne00, 64,  3, 8, 1, 1, 1, 1, MMID_COMPACT_FUSE_AUTO,  true,  false, false, false, false, glu));
+            CHECK( compact_wpr_fusion_plan_applies(t, ne00, 64,  4, 8, 1, 1, 1, 1, MMID_COMPACT_FUSE_AUTO,  true,  false, false, false, false, glu));
+            CHECK( compact_wpr_fusion_plan_applies(t, ne00, 64,  8, 8, 1, 1, 1, 1, MMID_COMPACT_FUSE_AUTO,  true,  false, false, false, false, glu));
+            CHECK( compact_wpr_fusion_plan_applies(t, ne00, 64,  9, 8, 1, 1, 1, 1, MMID_COMPACT_FUSE_AUTO,  true,  false, false, false, false, glu));
+            CHECK( compact_wpr_fusion_plan_applies(t, ne00, 64, 16, 8, 1, 1, 1, 1, MMID_COMPACT_FUSE_AUTO,  true,  true,  true,  false, false, glu));
+            CHECK( compact_wpr_fusion_plan_applies(t, ne00, 64, 32, 8, 1, 1, 1, 1, MMID_COMPACT_FUSE_AUTO,  true,  false, false, false, false, glu));
+            CHECK(!compact_wpr_fusion_plan_applies(t, ne00, 64, 33, 8, 1, 1, 1, 1, MMID_COMPACT_FUSE_AUTO,  true,  false, false, false, false, glu));
+            // Explicit =1 (FORCE): engages for ALL n_tokens in [1, 32]
+            CHECK( compact_wpr_fusion_plan_applies(t, ne00, 64,  1, 8, 1, 1, 1, 1, MMID_COMPACT_FUSE_FORCE, true,  false, false, false, false, glu));
+            CHECK( compact_wpr_fusion_plan_applies(t, ne00, 64,  3, 8, 1, 1, 1, 1, MMID_COMPACT_FUSE_FORCE, true,  false, false, false, false, glu));
+            CHECK( compact_wpr_fusion_plan_applies(t, ne00, 64,  4, 8, 1, 1, 1, 2, MMID_COMPACT_FUSE_FORCE, true,  false, false, false, false, glu));
+            CHECK(!compact_wpr_fusion_plan_applies(t, ne00, 64, 33, 8, 1, 1, 1, 1, MMID_COMPACT_FUSE_FORCE, true,  false, false, false, false, glu));
             // Kill-switch GGML_HIP_MMID_COMPACT_FUSE=0 -> ALWAYS false
-            CHECK(!compact_wpr_fusion_plan_applies(t, ne00, 64, 16, 8, 1, 1, 1, 1, false, true, false, false, false, false, glu));
+            CHECK(!compact_wpr_fusion_plan_applies(t, ne00, 64, 16, 8, 1, 1, 1, 1, MMID_COMPACT_FUSE_OFF,   true,  false, false, false, false, glu));
             // Kill-switch GGML_HIP_MMID_COMPACT_WPR=0 -> ALWAYS false
-            CHECK(!compact_wpr_fusion_plan_applies(t, ne00, 64, 16, 8, 1, 1, 1, 0, true,  true, false, false, false, false, glu));
+            CHECK(!compact_wpr_fusion_plan_applies(t, ne00, 64, 16, 8, 1, 1, 1, 0, MMID_COMPACT_FUSE_FORCE, true,  false, false, false, false, glu));
         }
         // Bias-only MUL_MAT_ID + ADD_ID fusion
-        CHECK(compact_wpr_fusion_plan_applies(t, ne00, 64, 16, 8, 1, 1, 1, 1, true, false, true,  false, false, false, GGML_GLU_OP_SWIGLU));
+        CHECK(compact_wpr_fusion_plan_applies(t, ne00, 64, 16, 8, 1, 1, 1, 1, MMID_COMPACT_FUSE_AUTO, false, true,  false, false, false, GGML_GLU_OP_SWIGLU));
         // Neither gate nor bias -> false
-        CHECK(!compact_wpr_fusion_plan_applies(t, ne00, 64, 16, 8, 1, 1, 1, 1, true, false, false, false, false, false, GGML_GLU_OP_SWIGLU));
+        CHECK(!compact_wpr_fusion_plan_applies(t, ne00, 64, 16, 8, 1, 1, 1, 1, MMID_COMPACT_FUSE_AUTO, false, false, false, false, false, GGML_GLU_OP_SWIGLU));
         // gate_bias without gate -> false
-        CHECK(!compact_wpr_fusion_plan_applies(t, ne00, 64, 16, 8, 1, 1, 1, 1, true, false, true,  true,  false, false, GGML_GLU_OP_SWIGLU));
+        CHECK(!compact_wpr_fusion_plan_applies(t, ne00, 64, 16, 8, 1, 1, 1, 1, MMID_COMPACT_FUSE_AUTO, false, true,  true,  false, false, GGML_GLU_OP_SWIGLU));
         // Scales (NVFP4-only) -> false
-        CHECK(!compact_wpr_fusion_plan_applies(t, ne00, 64, 16, 8, 1, 1, 1, 1, true, true,  false, false, true,  false, GGML_GLU_OP_SWIGLU));
-        CHECK(!compact_wpr_fusion_plan_applies(t, ne00, 64, 16, 8, 1, 1, 1, 1, true, true,  false, false, false, true,  GGML_GLU_OP_SWIGLU));
+        CHECK(!compact_wpr_fusion_plan_applies(t, ne00, 64, 16, 8, 1, 1, 1, 1, MMID_COMPACT_FUSE_AUTO, true,  false, false, true,  false, GGML_GLU_OP_SWIGLU));
+        CHECK(!compact_wpr_fusion_plan_applies(t, ne00, 64, 16, 8, 1, 1, 1, 1, MMID_COMPACT_FUSE_AUTO, true,  false, false, false, true,  GGML_GLU_OP_SWIGLU));
         // Unsupported GLU op (REGLU) -> false
-        CHECK(!compact_wpr_fusion_plan_applies(t, ne00, 64, 16, 8, 1, 1, 1, 1, true, true,  false, false, false, false, GGML_GLU_OP_REGLU));
+        CHECK(!compact_wpr_fusion_plan_applies(t, ne00, 64, 16, 8, 1, 1, 1, 1, MMID_COMPACT_FUSE_AUTO, true,  false, false, false, false, GGML_GLU_OP_REGLU));
         // 4D batch ne3 != 1 -> false
-        CHECK(!compact_wpr_fusion_plan_applies(t, ne00, 64, 16, 8, 2, 1, 1, 1, true, true,  false, false, false, false, GGML_GLU_OP_SWIGLU));
-        CHECK(!compact_wpr_fusion_plan_applies(t, ne00, 64, 16, 8, 1, 2, 1, 1, true, true,  false, false, false, false, GGML_GLU_OP_SWIGLU));
-        CHECK(!compact_wpr_fusion_plan_applies(t, ne00, 64, 16, 8, 1, 1, 2, 1, true, true,  false, false, false, false, GGML_GLU_OP_SWIGLU));
+        CHECK(!compact_wpr_fusion_plan_applies(t, ne00, 64, 16, 8, 2, 1, 1, 1, MMID_COMPACT_FUSE_AUTO, true,  false, false, false, false, GGML_GLU_OP_SWIGLU));
+        CHECK(!compact_wpr_fusion_plan_applies(t, ne00, 64, 16, 8, 1, 2, 1, 1, MMID_COMPACT_FUSE_AUTO, true,  false, false, false, false, GGML_GLU_OP_SWIGLU));
+        CHECK(!compact_wpr_fusion_plan_applies(t, ne00, 64, 16, 8, 1, 1, 2, 1, MMID_COMPACT_FUSE_AUTO, true,  false, false, false, false, GGML_GLU_OP_SWIGLU));
         // Unaligned K (ne00 % qk != 0) -> false
-        CHECK(!compact_wpr_fusion_plan_applies(t, ggml_blck_size(t) + 16, 64, 16, 8, 1, 1, 1, 1, true, true, false, false, false, false, GGML_GLU_OP_SWIGLU));
+        CHECK(!compact_wpr_fusion_plan_applies(t, ggml_blck_size(t) + 16, 64, 16, 8, 1, 1, 1, 1, MMID_COMPACT_FUSE_AUTO, true, false, false, false, false, GGML_GLU_OP_SWIGLU));
     }
 
     for (ggml_type t : unsupported_types) {
-        CHECK(!compact_wpr_fusion_plan_applies(t, 2048, 64, 16, 8, 1, 1, 1, 1, true, true, false, false, false, false, GGML_GLU_OP_SWIGLU));
+        CHECK(!compact_wpr_fusion_plan_applies(t, 2048, 64, 16, 8, 1, 1, 1, 1, MMID_COMPACT_FUSE_FORCE, true, false, false, false, false, GGML_GLU_OP_SWIGLU));
     }
 
     // 512 experts, 32 tokens, top-10 (max_pairs == 4096 == HARD_MAX_PAIRS) -> allowed; 513 experts -> rejected
-    CHECK(compact_wpr_fusion_plan_applies(GGML_TYPE_IQ3_S, 2048, 512, 32, 10, 1, 1, 1, 1, true, true, false, false, false, false, GGML_GLU_OP_SWIGLU));
-    CHECK(!compact_wpr_fusion_plan_applies(GGML_TYPE_IQ3_S, 2048, 513, 32, 10, 1, 1, 1, 1, true, true, false, false, false, false, GGML_GLU_OP_SWIGLU));
+    CHECK(compact_wpr_fusion_plan_applies(GGML_TYPE_IQ3_S, 2048, 512, 32, 10, 1, 1, 1, 1, MMID_COMPACT_FUSE_AUTO, true, false, false, false, false, GGML_GLU_OP_SWIGLU));
+    CHECK(!compact_wpr_fusion_plan_applies(GGML_TYPE_IQ3_S, 2048, 513, 32, 10, 1, 1, 1, 1, MMID_COMPACT_FUSE_AUTO, true, false, false, false, false, GGML_GLU_OP_SWIGLU));
 }
 
 // Part 3: Full compacted-pair 2-pass fused gate+up+GLU (+bias) host emulator vs unfused scalar reference
@@ -292,6 +306,8 @@ static void test_scalar_parity() {
     // Bias-only MUL_MAT_ID + ADD_ID with nchannels_y == n_expert_used (down projection shape)
     run_compact_fusion_parity_case( 64, 16,  8, 32, 32, false, true,  false, GGML_GLU_OP_SWIGLU,     8, 1008u);
     run_compact_fusion_parity_case( 64,  4,  8, 32, 32, true,  true,  true,  GGML_GLU_OP_SWIGLU,     1, 1009u);
+    // Explicit FORCE=1 single-token parity case
+    run_compact_fusion_parity_case( 64,  1,  8, 32, 32, true,  true,  true,  GGML_GLU_OP_SWIGLU,     1, 1010u);
 }
 
 } // namespace

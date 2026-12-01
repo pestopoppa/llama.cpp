@@ -26,6 +26,9 @@
 #include <vector>
 
 extern "C" bool iqk_cpu_fused_upgate_quants_enabled(void);
+extern "C" int  iqk_cpu_fused_upgate_quants_mode(void);
+extern "C" int  iqk_parse_cpu_fused_upgate_mode(const char * swiglu_env, const char * quants_env);
+extern "C" bool iqk_cpu_fused_upgate_allows(int mode, bool is_moe, int typeA);
 
 static int g_passed = 0;
 static int g_failed = 0;
@@ -252,6 +255,7 @@ static float verify_moe_case(
     const float * p_fused = static_cast<const float *>(g_fused.out->data);
     const int64_t nelem   = ggml_nelements(g_ref.out);
     float max_abs = 0.0f;
+    float max_rel = 0.0f;
     bool any_nan = false;
     for (int64_t i = 0; i < nelem; ++i) {
         if (!std::isfinite(p_ref[i]) || !std::isfinite(p_fused[i])) {
@@ -260,13 +264,17 @@ static float verify_moe_case(
         }
         const float d = std::fabs(p_ref[i] - p_fused[i]);
         if (d > max_abs) max_abs = d;
+        const float denom = std::max(1.0f, std::fabs(p_ref[i]));
+        const float r = d / denom;
+        if (r > max_rel) max_rel = r;
     }
     CHECK(!any_nan);
-    CHECK(max_abs <= 1e-5f);
-    printf("  [PARITY-MOE]   %-22s type=%-6s K=%4lld N=%4lld E=%2lld topk=%lld ntok=%2lld clamp=%4.1f -> max_abs_diff=%.3e %s\n",
+    // Allow FP32 horizontal-reduction / silu rounding across seeds (abs <= 2e-5, rel <= 1e-5)
+    CHECK(max_abs <= 2e-5f && max_rel <= 1e-5f);
+    printf("  [PARITY-MOE]   %-22s type=%-6s K=%4lld N=%4lld E=%2lld topk=%lld ntok=%2lld clamp=%4.1f -> max_abs_diff=%.3e max_rel=%.3e %s\n",
            label, ggml_type_name(wtype), (long long) K, (long long) N, (long long) n_experts,
-           (long long) top_k, (long long) n_tok, (double) clamp_limit, (double) max_abs,
-           (!any_nan && max_abs <= 1e-5f) ? "PASS" : "FAIL");
+           (long long) top_k, (long long) n_tok, (double) clamp_limit, (double) max_abs, (double) max_rel,
+           (!any_nan && max_abs <= 2e-5f && max_rel <= 1e-5f) ? "PASS" : "FAIL");
     return max_abs;
 }
 
@@ -441,15 +449,19 @@ static void run_microbench(ggml_backend_t backend) {
     }
 }
 
-static bool test_kill_switch_subprocess(const char * argv0) {
+static bool test_env_subprocess(const char * argv0, const char * mode_arg, const char * env_name, const char * env_val) {
     pid_t pid = fork();
     if (pid < 0) {
         return false;
     }
     if (pid == 0) {
         setenv("GGML_IQK", "1", 1);
-        setenv("GGML_CPU_FUSED_UPGATE_QUANTS", "0", 1);
-        execl(argv0, argv0, "--child-disabled", (char *) nullptr);
+        unsetenv("GGML_CPU_FUSED_UPGATE_SWIGLU");
+        unsetenv("GGML_CPU_FUSED_UPGATE_QUANTS");
+        if (env_name != nullptr && env_val != nullptr) {
+            setenv(env_name, env_val, 1);
+        }
+        execl(argv0, argv0, mode_arg, (char *) nullptr);
         _exit(127);
     }
     int status = 0;
@@ -459,15 +471,58 @@ static bool test_kill_switch_subprocess(const char * argv0) {
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
+static void test_calibrated_gating_policy() {
+    // Unset / empty / "auto" -> AUTO (mode 1)
+    CHECK(iqk_parse_cpu_fused_upgate_mode(nullptr, nullptr) == 1);
+    CHECK(iqk_parse_cpu_fused_upgate_mode("",      "")      == 1);
+    CHECK(iqk_parse_cpu_fused_upgate_mode("auto",  nullptr) == 1);
+    CHECK(iqk_parse_cpu_fused_upgate_mode(nullptr, "AUTO")  == 1);
+    // Explicit =0 -> OFF (mode 0) via either env var
+    CHECK(iqk_parse_cpu_fused_upgate_mode("0",     nullptr) == 0);
+    CHECK(iqk_parse_cpu_fused_upgate_mode(nullptr, "0")     == 0);
+    CHECK(iqk_parse_cpu_fused_upgate_mode("0",     "1")     == 0); // SWIGLU takes precedence when non-empty
+    // Explicit =1 -> ALL (mode 2) via either env var
+    CHECK(iqk_parse_cpu_fused_upgate_mode("1",     nullptr) == 2);
+    CHECK(iqk_parse_cpu_fused_upgate_mode(nullptr, "1")     == 2);
+    CHECK(iqk_parse_cpu_fused_upgate_mode("1",     "0")     == 2);
+
+    // Mode 0 (OFF): all types blocked for both MoE and Dense
+    for (int t : { (int) GGML_TYPE_Q4_K, (int) GGML_TYPE_Q8_0, (int) GGML_TYPE_IQ4_XS, (int) GGML_TYPE_MXFP4 }) {
+        CHECK(!iqk_cpu_fused_upgate_allows(0, true,  t));
+        CHECK(!iqk_cpu_fused_upgate_allows(0, false, t));
+    }
+
+    // Mode 1 (AUTO default): MoE MUL_MAT_ID Q4_K and Q8_0 ONLY; MoE IQ4_XS and all Dense OFF
+    CHECK( iqk_cpu_fused_upgate_allows(1, true,  GGML_TYPE_Q4_K));
+    CHECK( iqk_cpu_fused_upgate_allows(1, true,  GGML_TYPE_Q8_0));
+    CHECK(!iqk_cpu_fused_upgate_allows(1, true,  GGML_TYPE_IQ4_XS));
+    CHECK(!iqk_cpu_fused_upgate_allows(1, true,  GGML_TYPE_MXFP4));
+    CHECK(!iqk_cpu_fused_upgate_allows(1, false, GGML_TYPE_Q4_K));
+    CHECK(!iqk_cpu_fused_upgate_allows(1, false, GGML_TYPE_Q8_0));
+    CHECK(!iqk_cpu_fused_upgate_allows(1, false, GGML_TYPE_IQ4_XS));
+    CHECK(!iqk_cpu_fused_upgate_allows(1, false, GGML_TYPE_MXFP4));
+
+    // Mode 2 (ALL explicit =1): all supported types ON for MoE and Dense
+    CHECK( iqk_cpu_fused_upgate_allows(2, true,  GGML_TYPE_Q4_K));
+    CHECK( iqk_cpu_fused_upgate_allows(2, true,  GGML_TYPE_Q8_0));
+    CHECK( iqk_cpu_fused_upgate_allows(2, true,  GGML_TYPE_IQ4_XS));
+    CHECK( iqk_cpu_fused_upgate_allows(2, false, GGML_TYPE_Q4_K));
+    CHECK( iqk_cpu_fused_upgate_allows(2, false, GGML_TYPE_Q8_0));
+    CHECK( iqk_cpu_fused_upgate_allows(2, false, GGML_TYPE_IQ4_XS));
+    CHECK( iqk_cpu_fused_upgate_allows(2, false, GGML_TYPE_MXFP4));
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
     const bool child_disabled = (argc > 1 && std::strcmp(argv[1], "--child-disabled") == 0);
+    const bool child_force    = (argc > 1 && std::strcmp(argv[1], "--child-force-all") == 0);
 
     // Ensure GGML_IQK=1 is active before backend initialization
     setenv("GGML_IQK", "1", 0);
 
     if (child_disabled) {
+        CHECK(iqk_cpu_fused_upgate_quants_mode() == 0);
         CHECK(!iqk_cpu_fused_upgate_quants_enabled());
         ggml_backend_t backend = ggml_backend_cpu_init();
         ggml_backend_cpu_set_n_threads(backend, 4);
@@ -478,6 +533,28 @@ int main(int argc, char ** argv) {
         return g_failed == 0 ? 0 : 1;
     }
 
+    if (child_force) {
+        CHECK(iqk_cpu_fused_upgate_quants_mode() == 2);
+        CHECK(iqk_cpu_fused_upgate_quants_enabled());
+        ggml_backend_t backend = ggml_backend_cpu_init();
+        CHECK(backend != nullptr);
+        ggml_backend_cpu_set_n_threads(backend, 8);
+        const ggml_type types[] = { GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 };
+        uint32_t seed = 20261250u;
+        for (ggml_type t : types) {
+            verify_moe_case  (backend, "force-MoE-tok1",     t, 2048,  512, 16, 8,  1, 0.0f, seed += 10u);
+            verify_moe_case  (backend, "force-MoE-mt4-clmp", t, 2048,  512, 16, 8,  4, 7.0f, seed += 10u);
+            verify_dense_case(backend, "force-Dense-tok1",   t, 5120, 1024,        1, 0.0f, seed += 10u);
+            verify_dense_case(backend, "force-Dense-tok4",   t, 5120, 1024,        4, 0.0f, seed += 10u);
+            verify_dense_case(backend, "force-Dense-tok12",  t, 5120,  512,       12, 0.0f, seed += 10u);
+        }
+        ggml_backend_free(backend);
+        return g_failed == 0 ? 0 : 1;
+    }
+
+    test_calibrated_gating_policy();
+    // Default (unset) mode is AUTO (1): MoE Q4_K & Q8_0 enabled, Dense & IQ4_XS on baseline
+    CHECK(iqk_cpu_fused_upgate_quants_mode() == 1);
     CHECK(iqk_cpu_fused_upgate_quants_enabled());
 
     ggml_backend_t backend = ggml_backend_cpu_init();
@@ -487,7 +564,7 @@ int main(int argc, char ** argv) {
     const ggml_type types[] = { GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 };
     uint32_t seed = 20261201u;
 
-    printf("[CPU-35G-FUSED-UPGATE-SWIGLU-QUANTS Parity Suite (8T)]\n");
+    printf("[CPU-35G-FUSED-UPGATE-SWIGLU-QUANTS Parity Suite (8T, default AUTO=MoE Q4_K/Q8_0)]\n");
     for (ggml_type t : types) {
         // Q38FN MoE FFN shapes (n_tok=1, n_tok=4, unclamped & DS41F-clamped)
         verify_moe_case(backend, "Q38FN-MoE-unclamp",  t, 2048,  512, 16, 8,  1, 0.0f, seed += 10u);
@@ -497,15 +574,18 @@ int main(int argc, char ** argv) {
         // 35B-A3B MoE FFN shapes (n_tok=8, n_tok=12 exercising >8 chunking)
         verify_moe_case(backend, "35B-A3B-MoE-mt8",    t, 2048,  512, 16, 8,  8, 0.0f, seed += 10u);
         verify_moe_case(backend, "35B-A3B-MoE-mt12",   t, 2048,  256, 12, 6, 12, 0.0f, seed += 10u);
-        // 27B Dense FFN shapes (K=5120, n_tok=1, 4, 12, unclamped & clamped)
+        // 27B Dense FFN shapes (baseline under AUTO; exercised fused under --child-force-all)
         verify_dense_case(backend, "27B-Dense-tok1",     t, 5120, 1024,  1, 0.0f, seed += 10u);
         verify_dense_case(backend, "27B-Dense-tok1-clp", t, 5120, 1024,  1, 7.0f, seed += 10u);
         verify_dense_case(backend, "27B-Dense-tok4",     t, 5120, 1024,  4, 0.0f, seed += 10u);
         verify_dense_case(backend, "27B-Dense-tok12",    t, 5120,  512, 12, 0.0f, seed += 10u);
     }
 
-    // Verify GGML_CPU_FUSED_UPGATE_QUANTS=0 kill-switch cleanly disables extension
-    CHECK(test_kill_switch_subprocess(argv[0]));
+    // Verify explicit =0 kill-switch via both env names and explicit =1 force-all via both env names
+    CHECK(test_env_subprocess(argv[0], "--child-disabled",  "GGML_CPU_FUSED_UPGATE_QUANTS", "0"));
+    CHECK(test_env_subprocess(argv[0], "--child-disabled",  "GGML_CPU_FUSED_UPGATE_SWIGLU", "0"));
+    CHECK(test_env_subprocess(argv[0], "--child-force-all", "GGML_CPU_FUSED_UPGATE_SWIGLU", "1"));
+    CHECK(test_env_subprocess(argv[0], "--child-force-all", "GGML_CPU_FUSED_UPGATE_QUANTS", "1"));
 
     run_microbench(backend);
 

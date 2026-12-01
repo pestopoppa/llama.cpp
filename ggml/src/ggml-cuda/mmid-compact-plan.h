@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #    define MMID_COMPACT_HD __host__ __device__ __forceinline__
@@ -27,10 +28,17 @@
 static constexpr int MMID_COMPACT_MAX_EXPERTS       = 512;
 static constexpr int MMID_COMPACT_MAX_TOKENS        = 32;
 static constexpr int MMID_COMPACT_GROUP_MAX         = 4;
-static constexpr int MMID_COMPACT_DEFAULT_MIN_BATCH = 9;
-static constexpr int MMID_COMPACT_WIDE_MIN_BATCH    = 4;
-static constexpr int MMID_COMPACT_DEFAULT_MAX_BATCH = 32;
-static constexpr int MMID_COMPACT_HARD_MAX_PAIRS    = MMID_COMPACT_MAX_EXPERTS * (MMID_COMPACT_MAX_TOKENS / MMID_COMPACT_GROUP_MAX); // 4096
+static constexpr int MMID_COMPACT_DEFAULT_MIN_BATCH    = 9;
+static constexpr int MMID_COMPACT_WIDE_MIN_BATCH       = 4;
+static constexpr int MMID_COMPACT_FUSE_AUTO_MIN_TOKENS = 4;
+static constexpr int MMID_COMPACT_DEFAULT_MAX_BATCH    = 32;
+static constexpr int MMID_COMPACT_HARD_MAX_PAIRS       = MMID_COMPACT_MAX_EXPERTS * (MMID_COMPACT_MAX_TOKENS / MMID_COMPACT_GROUP_MAX); // 4096
+
+enum mmid_compact_fuse_mode {
+    MMID_COMPACT_FUSE_OFF   = 0, // explicit =0: force off for all n_tokens
+    MMID_COMPACT_FUSE_AUTO  = 1, // unset/empty/"auto": engage when n_tokens >= 4 (up to 32)
+    MMID_COMPACT_FUSE_FORCE = 2, // explicit =1 (or !=0): force on for all n_tokens in [1, 32]
+};
 
 // Exact 2,048 B (2 KiB) static LDS layout (fits 32 WGs/CU = 8 w/s on gfx90a):
 //   - expert_mask[512] : 512 experts x 32-bit token presence bitmask = 2,048 B
@@ -113,17 +121,61 @@ inline int parse_compact_wpr_mode_env(const char * e) {
     return v <= 0 ? 0 : (v >= 2 ? 2 : 1);
 }
 
-// INK2-MMID-COMPACT-FUSION-1: runtime toggle GGML_HIP_MMID_COMPACT_FUSE.
-// Default ON (1) when unset/empty; =0 disables compact WPR fusion and restores exact 243a429a9 behavior.
-inline bool parse_compact_fuse_env(const char * e) {
-    if (e == nullptr || e[0] == '\0') {
-        return true;
+// INK2-MMID-COMPACT-FUSION-1 + WAVE5-DEFAULT-GATING-TUNE: runtime toggle GGML_HIP_MMID_COMPACT_FUSE.
+//   unset / empty / "auto" -> MMID_COMPACT_FUSE_AUTO  (engage when n_tokens >= 4, skipping np=1 batch<4)
+//   "0"                    -> MMID_COMPACT_FUSE_OFF   (force off; restores exact 243a429a9 behavior)
+//   "1" (or != 0)          -> MMID_COMPACT_FUSE_FORCE (force on for all n_tokens in [1, 32])
+inline int parse_compact_fuse_mode_env(const char * e) {
+    if (e == nullptr || e[0] == '\0' ||
+            std::strcmp(e, "auto") == 0 || std::strcmp(e, "AUTO") == 0) {
+        return MMID_COMPACT_FUSE_AUTO;
     }
-    return std::atoi(e) != 0;
+    return std::atoi(e) != 0 ? MMID_COMPACT_FUSE_FORCE : MMID_COMPACT_FUSE_OFF;
+}
+
+inline bool parse_compact_fuse_env(const char * e) {
+    return parse_compact_fuse_mode_env(e) != MMID_COMPACT_FUSE_OFF;
 }
 
 inline int compact_wpr_min_batch_for_mode(int mode) {
     return mode >= 2 ? MMID_COMPACT_WIDE_MIN_BATCH : MMID_COMPACT_DEFAULT_MIN_BATCH;
+}
+
+inline int compact_wpr_fusion_min_batch(int wpr_mode, int fuse_mode) {
+    if (wpr_mode <= 0 || fuse_mode <= MMID_COMPACT_FUSE_OFF) {
+        return MMID_COMPACT_DEFAULT_MAX_BATCH + 1;
+    }
+    if (fuse_mode >= MMID_COMPACT_FUSE_FORCE) {
+        return 1;
+    }
+    return MMID_COMPACT_FUSE_AUTO_MIN_TOKENS;
+}
+
+inline bool compact_wpr_fusion_node_eligible(
+        const enum ggml_type type,
+        const int64_t        ne00,
+        const int64_t        n_experts,
+        const int64_t        n_tokens,
+        const int64_t        n_expert_used,
+        const int            wpr_mode,
+        const int            fuse_mode) {
+    if (wpr_mode <= 0 || fuse_mode <= MMID_COMPACT_FUSE_OFF || !mmid_compact_wpr_type_supported(type)) {
+        return false;
+    }
+    if (n_experts <= 0 || n_experts > MMID_COMPACT_MAX_EXPERTS || n_expert_used <= 0) {
+        return false;
+    }
+    const int min_b = compact_wpr_fusion_min_batch(wpr_mode, fuse_mode);
+    if (n_tokens < min_b || n_tokens > MMID_COMPACT_DEFAULT_MAX_BATCH) {
+        return false;
+    }
+    const int64_t qk = ggml_blck_size(type);
+    if (qk <= 0 || ne00 <= 0 || (ne00 % qk) != 0) {
+        return false;
+    }
+    const int max_pairs = mmid_compact_max_pairs(
+        static_cast<int>(n_experts), static_cast<int>(n_tokens), static_cast<int>(n_expert_used));
+    return max_pairs > 0 && max_pairs <= MMID_COMPACT_HARD_MAX_PAIRS;
 }
 
 inline bool compact_wpr_plan_applies(
@@ -167,14 +219,14 @@ inline bool compact_wpr_fusion_plan_applies(
         const int64_t          ne13,
         const int64_t          ne3,
         const int              wpr_mode,
-        const bool             fuse_enabled,
+        const int              fuse_mode,
         const bool             has_gate,
         const bool             has_x_bias,
         const bool             has_gate_bias,
         const bool             has_x_scale,
         const bool             has_gate_scale,
         const enum ggml_glu_op glu_op) {
-    if (!fuse_enabled || ne03 != 1 || ne13 != 1 || ne3 != 1) {
+    if (fuse_mode <= MMID_COMPACT_FUSE_OFF || ne03 != 1 || ne13 != 1 || ne3 != 1) {
         return false;
     }
     if (has_x_scale || has_gate_scale) {
@@ -189,15 +241,8 @@ inline bool compact_wpr_fusion_plan_applies(
     if (has_gate && !compact_wpr_glu_op_supported(glu_op)) {
         return false;
     }
-    if (n_expert_used <= 0) {
-        return false;
-    }
-    if (!compact_wpr_plan_applies(type, ne00, n_experts, n_tokens, wpr_mode)) {
-        return false;
-    }
-    const int max_pairs = mmid_compact_max_pairs(
-        static_cast<int>(n_experts), static_cast<int>(n_tokens), static_cast<int>(n_expert_used));
-    return max_pairs > 0 && max_pairs <= MMID_COMPACT_HARD_MAX_PAIRS;
+    return compact_wpr_fusion_node_eligible(
+        type, ne00, n_experts, n_tokens, n_expert_used, wpr_mode, fuse_mode);
 }
 
 // Scalar reference epilogue matching ggml_cuda_op_{silu,gelu,swiglu_oai}_single in unary.cuh.

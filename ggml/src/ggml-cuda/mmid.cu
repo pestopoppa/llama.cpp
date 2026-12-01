@@ -284,15 +284,23 @@ bool ggml_cuda_mmid_compact_wpr_applies(
 #endif
 }
 
-bool ggml_cuda_mmid_compact_fuse_enabled() {
+int ggml_cuda_mmid_compact_fuse_mode() {
 #if defined(GGML_USE_HIP)
-    static const bool enabled = [] {
-        return ggml_mmid_compact_detail::parse_compact_fuse_env(std::getenv("GGML_HIP_MMID_COMPACT_FUSE"));
+    static const char k_compact_fuse_tune_marker[] __attribute__((used)) =
+        "ggml-cuda: WAVE5-DEFAULT-GATING-TUNE GGML_HIP_MMID_COMPACT_FUSE auto>=4 / 0=off / 1=all";
+    static const int mode = [] {
+        const int m = ggml_mmid_compact_detail::parse_compact_fuse_mode_env(std::getenv("GGML_HIP_MMID_COMPACT_FUSE"));
+        GGML_LOG_INFO("%s: GGML_HIP_MMID_COMPACT_FUSE mode=%d (%s)\n", __func__, m, k_compact_fuse_tune_marker);
+        return m;
     }();
-    return enabled;
+    return mode;
 #else
-    return false;
+    return MMID_COMPACT_FUSE_OFF;
 #endif
+}
+
+bool ggml_cuda_mmid_compact_fuse_enabled() {
+    return ggml_cuda_mmid_compact_fuse_mode() != MMID_COMPACT_FUSE_OFF;
 }
 
 bool ggml_cuda_mmid_compact_wpr_fusion_applies(
@@ -325,7 +333,7 @@ bool ggml_cuda_mmid_compact_wpr_fusion_applies(
         src0->type, src0->ne[0], src0->ne[2], dst->ne[2], dst->ne[1],
         src0->ne[3], src1->ne[3], dst->ne[3],
         ggml_cuda_mmid_compact_wpr_mode(),
-        ggml_cuda_mmid_compact_fuse_enabled(),
+        ggml_cuda_mmid_compact_fuse_mode(),
         fusion->gate       != nullptr,
         fusion->x_bias     != nullptr,
         fusion->gate_bias  != nullptr,
@@ -347,6 +355,8 @@ void ggml_cuda_mmid_compact_prepare(ggml_backend_cuda_context & ctx, const ggml_
     if (cc != GGML_CUDA_CC_CDNA2) {
         return;
     }
+    const int wpr_mode  = ggml_cuda_mmid_compact_wpr_mode();
+    const int fuse_mode = ggml_cuda_mmid_compact_fuse_mode();
     bool needed = false;
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * node = cgraph->nodes[i];
@@ -356,7 +366,9 @@ void ggml_cuda_mmid_compact_prepare(ggml_backend_cuda_context & ctx, const ggml_
             if (src0 != nullptr && src1 != nullptr &&
                 src1->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
                 src0->ne[3] == 1 && src1->ne[3] == 1 && node->ne[3] == 1 &&
-                ggml_cuda_mmid_compact_wpr_applies(src0->type, src0->ne[0], src0->ne[2], node->ne[2], cc)) {
+                (ggml_cuda_mmid_compact_wpr_applies(src0->type, src0->ne[0], src0->ne[2], node->ne[2], cc) ||
+                 ggml_mmid_compact_detail::compact_wpr_fusion_node_eligible(
+                     src0->type, src0->ne[0], src0->ne[2], node->ne[2], node->ne[1], wpr_mode, fuse_mode))) {
                 needed = true;
                 break;
             }

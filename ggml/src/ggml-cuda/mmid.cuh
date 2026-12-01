@@ -14,6 +14,7 @@ struct ggml_cuda_mm_fusion_args_host;
 int  ggml_cuda_mmid_compact_wpr_mode();
 bool ggml_cuda_mmid_compact_wpr_enabled();
 bool ggml_cuda_mmid_compact_wpr_applies(ggml_type type, int64_t ne00, int64_t n_experts, int64_t n_tokens, int cc);
+int  ggml_cuda_mmid_compact_fuse_mode();
 bool ggml_cuda_mmid_compact_fuse_enabled();
 bool ggml_cuda_mmid_compact_wpr_fusion_applies(
         const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst,

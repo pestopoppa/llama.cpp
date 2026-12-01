@@ -321,21 +321,54 @@ inline bool iqk_mxfp4_fuse_upgate_enabled() {
     return e;
 }
 
-// CPU-35G-FUSED-UPGATE-SWIGLU-QUANTS: Extend Zen 5 #35g lockstep ZMM L1d-fused up+gate+SwiGLU
-// from MXFP4 to IQ4_XS, Q4_K, and Q8_0 (both MoE MUL_MAT_ID and Dense MUL_MAT FFN).
-// Default ON (=1); set GGML_CPU_FUSED_UPGATE_QUANTS=0 to restore exact 243a429a9 behavior.
+// CPU-35G-FUSED-UPGATE-SWIGLU-QUANTS + WAVE5-DEFAULT-GATING-TUNE:
+// Extend Zen 5 #35g lockstep ZMM L1d-fused up+gate+SwiGLU from MXFP4 to IQ4_XS, Q4_K, and Q8_0.
+// Honors GGML_CPU_FUSED_UPGATE_SWIGLU (and legacy alias GGML_CPU_FUSED_UPGATE_QUANTS):
+//   0 (OFF):  explicit =0; disables all Wave 5 #35g quant extensions (restores 243a429a9 behavior)
+//   1 (AUTO): default when unset/empty/"auto"; engages on MUL_MAT_ID (MoE) Q4_K and Q8_0 only
+//             (proven +8.07% tg/+9.42% pp on VL-30B-A3B Q4_K_M and +1.32% tg on 35B-A3B Q8_0,
+//              while leaving Dense 27B Q8_0 and Q38FN IQ4_XS on exact 243a429a9 path)
+//   2 (ALL):  explicit =1 (or !=0); forces on all supported types (MoE + Dense; IQ4_XS/Q4_K/Q8_0/MXFP4)
 static const char k_cpu_35g_fused_quants_marker[] __attribute__((used)) =
-    "CPU-35G-FUSED-UPGATE-SWIGLU-QUANTS: Zen 5 L1d lockstep ZMM fused up+gate+SwiGLU for IQ4_XS/Q4_K/Q8_0 (GGML_CPU_FUSED_UPGATE_QUANTS)";
+    "WAVE5-DEFAULT-GATING-TUNE: GGML_CPU_FUSED_UPGATE_SWIGLU / GGML_CPU_FUSED_UPGATE_QUANTS auto=MoE(Q4_K,Q8_0) 0=off 1=all";
+
+extern "C" IQK_API int iqk_parse_cpu_fused_upgate_mode(const char * swiglu_env, const char * quants_env) {
+    const char * s = (swiglu_env != nullptr && swiglu_env[0] != '\0') ? swiglu_env : quants_env;
+    if (s == nullptr || s[0] == '\0' || strcmp(s, "auto") == 0 || strcmp(s, "AUTO") == 0) {
+        return 1; // AUTO: MoE MUL_MAT_ID Q4_K & Q8_0
+    }
+    return atoi(s) != 0 ? 2 : 0; // 2 = ALL (explicit =1), 0 = OFF (explicit =0)
+}
+
+extern "C" IQK_API bool iqk_cpu_fused_upgate_allows(int mode, bool is_moe, int typeA) {
+    if (mode <= 0) {
+        return false;
+    }
+    if (mode == 1) {
+        return is_moe && (typeA == GGML_TYPE_Q4_K || typeA == GGML_TYPE_Q8_0);
+    }
+    // mode >= 2 (explicit =1 force all supported types)
+    if (is_moe) {
+        return typeA == GGML_TYPE_IQ4_XS || typeA == GGML_TYPE_Q4_K || typeA == GGML_TYPE_Q8_0;
+    }
+    return typeA == GGML_TYPE_IQ4_XS || typeA == GGML_TYPE_Q4_K ||
+           typeA == GGML_TYPE_Q8_0   || typeA == GGML_TYPE_MXFP4;
+}
+
+extern "C" IQK_API int iqk_cpu_fused_upgate_quants_mode(void) {
+    static const int mode = []() {
+        const int m = iqk_parse_cpu_fused_upgate_mode(
+                getenv("GGML_CPU_FUSED_UPGATE_SWIGLU"),
+                getenv("GGML_CPU_FUSED_UPGATE_QUANTS"));
+        fprintf(stderr, "[iqk] INFO: GGML_CPU_FUSED_UPGATE_SWIGLU mode=%d (%s)\n",
+                m, k_cpu_35g_fused_quants_marker);
+        return m;
+    }();
+    return mode;
+}
 
 extern "C" IQK_API bool iqk_cpu_fused_upgate_quants_enabled(void) {
-    static const bool e = []() {
-        const char * s = getenv("GGML_CPU_FUSED_UPGATE_QUANTS");
-        const bool on = (s == nullptr || *s == '\0') ? true : (atoi(s) != 0);
-        fprintf(stderr, "[iqk] INFO: GGML_CPU_FUSED_UPGATE_QUANTS=%d (%s)\n",
-                on ? 1 : 0, k_cpu_35g_fused_quants_marker);
-        return on;
-    }();
-    return e;
+    return iqk_cpu_fused_upgate_quants_mode() != 0;
 }
 inline bool iqk_slab_weighted_all_enabled() {
     static const bool e = []() {
@@ -1265,11 +1298,11 @@ extern "C" bool ggml_iqk_try_moe_up_gate_slab(
     }
 
     const int tA = (int) Wu->type;
-    const bool ext_quants_on = iqk_cpu_fused_upgate_quants_enabled();
-    const bool is_ext_quant  = (tA == GGML_TYPE_IQ4_XS || tA == GGML_TYPE_Q4_K || tA == GGML_TYPE_Q8_0);
+    const int fused_mode = iqk_cpu_fused_upgate_quants_mode();
+    const bool ext_quant_active = iqk_cpu_fused_upgate_allows(fused_mode, /*is_moe=*/true, tA);
     if (tA != GGML_TYPE_MXFP4 && tA != GGML_TYPE_IQ4_NL &&
             tA != GGML_TYPE_IQ3_S && tA != GGML_TYPE_IQ4_XS &&
-            !(ext_quants_on && (tA == GGML_TYPE_Q4_K || tA == GGML_TYPE_Q8_0))) {
+            !ext_quant_active) {
         return false;
     }
     if (!iqk_typeA_supported_rt(tA) || !iqk_shape_supported(tA, Wu->ne[1]) ||
@@ -1296,9 +1329,9 @@ extern "C" bool ggml_iqk_try_moe_up_gate_slab(
     int64_t slab_gran = base_gran;
     if (tA == GGML_TYPE_MXFP4 && iqk_mxfp4_zmm_enabled() && ne01 % 4 == 0) {
         slab_gran = 4;
-    } else if (ext_quants_on && tA == GGML_TYPE_Q8_0 && iqk_q8_0_zmm_enabled()) {
+    } else if (ext_quant_active && tA == GGML_TYPE_Q8_0 && iqk_q8_0_zmm_enabled()) {
         slab_gran = (ne01 % 16 == 0) ? 16 : ((ne01 % 4 == 0) ? 4 : base_gran);
-    } else if (ext_quants_on && (tA == GGML_TYPE_IQ4_XS || tA == GGML_TYPE_Q4_K)) {
+    } else if (ext_quant_active && (tA == GGML_TYPE_IQ4_XS || tA == GGML_TYPE_Q4_K)) {
         slab_gran = (ne01 % 4 == 0) ? 4 : ((ne01 % 2 == 0) ? 2 : base_gran);
     }
     if (slab_gran <= 0 || ne01 <= 0 || ne01 % slab_gran != 0) {
@@ -1449,7 +1482,7 @@ extern "C" bool ggml_iqk_try_moe_up_gate_slab(
     if (n_tok < 2 || n_tok > 32) {
         return false;
     }
-    const bool zmm_mt_native = (tA == GGML_TYPE_MXFP4) || (ext_quants_on && is_ext_quant);
+    const bool zmm_mt_native = (tA == GGML_TYPE_MXFP4) || ext_quant_active;
     if (!zmm_mt_native) {
         static const bool all_mt = []() {
             const char * s = getenv("GGML_IQK_FUSE_UPGATE_ALL_MT");
@@ -1663,8 +1696,7 @@ extern "C" bool ggml_iqk_try_dense_up_gate_slab(
     }
 
     const int tA = (int) Wu->type;
-    if (tA != GGML_TYPE_IQ4_XS && tA != GGML_TYPE_Q4_K &&
-            tA != GGML_TYPE_Q8_0 && tA != GGML_TYPE_MXFP4) {
+    if (!iqk_cpu_fused_upgate_allows(iqk_cpu_fused_upgate_quants_mode(), /*is_moe=*/false, tA)) {
         return false;
     }
     if (!iqk_typeA_supported_rt(tA) || !iqk_shape_supported(tA, Wu->ne[1])) {
@@ -1908,6 +1940,24 @@ extern "C" bool ggml_iqk_try_dense_up_gate_slab(const struct ggml_compute_params
         struct ggml_tensor * up, struct ggml_tensor * gate, struct ggml_tensor * glu,
         float limit, bool dst_aliases_inputs) {
     (void) params; (void) up; (void) gate; (void) glu; (void) limit; (void) dst_aliases_inputs;
+    return false;
+}
+
+extern "C" IQK_API int iqk_parse_cpu_fused_upgate_mode(const char * swiglu_env, const char * quants_env) {
+    (void) swiglu_env; (void) quants_env;
+    return 0;
+}
+
+extern "C" IQK_API int iqk_cpu_fused_upgate_quants_mode(void) {
+    return 0;
+}
+
+extern "C" IQK_API bool iqk_cpu_fused_upgate_allows(int mode, bool is_moe, int typeA) {
+    (void) mode; (void) is_moe; (void) typeA;
+    return false;
+}
+
+extern "C" IQK_API bool iqk_cpu_fused_upgate_quants_enabled(void) {
     return false;
 }
 

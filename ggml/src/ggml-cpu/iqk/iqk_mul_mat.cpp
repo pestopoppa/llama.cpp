@@ -1107,25 +1107,27 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate_rows(
     const mmid_row_mapping * row_mapping = (const mmid_row_mapping *)vrow_mapping;
 
     if (unary_op == GGML_UNARY_OP_SILU && Ny >= 1 && Ny <= 8) {
+        const bool is_moe     = (vrow_mapping != nullptr);
+        const int  fused_mode = iqk_cpu_fused_upgate_quants_mode();
         if (typeA == GGML_TYPE_MXFP4 && typeB == GGML_TYPE_Q8_2_X4_H && iqk_mxfp4_zmm_enabled()) {
             if (iqk_mxfp4_zmm_up_gate_rows(Nx, Ny, ne00, ne11, Aup, Agate, strideA,
                     B, strideB, C, nb1, nb2, vrow_mapping, limit, first_x, nrc_x)) {
                 return true;
             }
         } else if (typeA == GGML_TYPE_Q8_0 && typeB == GGML_TYPE_Q8_2_X4_H &&
-                iqk_cpu_fused_upgate_quants_enabled() && iqk_q8_0_zmm_enabled()) {
+                iqk_cpu_fused_upgate_allows(fused_mode, is_moe, GGML_TYPE_Q8_0) && iqk_q8_0_zmm_enabled()) {
             if (iqk_q8_0_zmm_up_gate_rows(Nx, Ny, ne00, ne11, Aup, Agate, strideA,
                     B, strideB, C, nb1, nb2, vrow_mapping, limit, first_x, nrc_x)) {
                 return true;
             }
         } else if (typeA == GGML_TYPE_IQ4_XS && typeB == GGML_TYPE_Q8_K &&
-                iqk_cpu_fused_upgate_quants_enabled()) {
+                iqk_cpu_fused_upgate_allows(fused_mode, is_moe, GGML_TYPE_IQ4_XS)) {
             if (iqk_iq4_xs_zmm_up_gate_rows(Nx, Ny, ne00, ne11, Aup, Agate, strideA,
                     B, strideB, C, nb1, nb2, vrow_mapping, limit, first_x, nrc_x)) {
                 return true;
             }
         } else if (typeA == GGML_TYPE_Q4_K && typeB == GGML_TYPE_Q8_2_X4 &&
-                iqk_cpu_fused_upgate_quants_enabled()) {
+                iqk_cpu_fused_upgate_allows(fused_mode, is_moe, GGML_TYPE_Q4_K)) {
             if (iqk_q4_k_zmm_up_gate_rows(Nx, Ny, ne00, ne11, Aup, Agate, strideA,
                     B, strideB, C, nb1, nb2, vrow_mapping, limit, first_x, nrc_x)) {
                 return true;
