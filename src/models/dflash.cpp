@@ -1,6 +1,7 @@
 #include "models.h"
 
 #include "llama-impl.h"
+#include "llama-ext.h"
 #include "llama-dflash-select.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -1119,10 +1120,11 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
     if (ubatch.embd && !ubatch.token) {
         ggml_tensor * inp_g = nullptr;
         if (ggml_tensor * src = cparams.dflash_dev_inject) {
-            // Q8-SERVED-DEV-INJECT-1: read the encoder output straight from the persistent device buffer;
-            // batch.embd only selects this graph, its host contents are ignored (no H2D)
-            GGML_ASSERT(src->ne[0] == n_embd && n_tokens <= src->ne[1]);
-            inp_g = ggml_view_2d(ctx0, src, n_embd, n_tokens, src->nb[1], 0);
+            // Q8-SERVED-DEV-INJECT-1 / Q8-SERVED-IDLE-1: read the encoder output straight from the persistent
+            // device buffer at the active ubatch row offset; batch.embd only selects this graph (no H2D)
+            const int64_t row_off = cparams.dflash_dev_inject_offset;
+            GGML_ASSERT(src->ne[0] == n_embd && row_off >= 0 && row_off + n_tokens <= src->ne[1]);
+            inp_g = ggml_view_2d(ctx0, src, n_embd, n_tokens, src->nb[1], (size_t) row_off * src->nb[1]);
         } else {
             auto inp = std::make_unique<llm_graph_input_embd>(n_embd);
 
@@ -1474,20 +1476,18 @@ void llama_model_dflash::graph<is_enc>::build_post_sampling() const {
     packed = ggml_reshape_2d(ctx0, packed, n_embd, block_size * n_blocks);
     cb(packed, "dflash2_lattice", -1);
 
-    // Q8-SERVED-DEV-SELECT-1 (LLAMA_DFLASH_DEV_SELECT=1, default off): run the greedy selector argmax chain on the
-    // device as a graph tail and emit only the drafted ids, so the host reads (block_size-1) floats per block instead
-    // of the whole lattice. Same rule as the host chain in common/speculative.cpp: depth 1 reads predecessor 0, each
-    // depth takes argmax over scores[pred][*] with ties to the LOWEST index (ggml_argmax's DTREE-A rule, matching
-    // std::max_element), and the drafted id is candidate_ids[argmax]. Ids are exact in F32 (< 2^24).
-    static const bool dev_select = [] {
-        const char * e = getenv("LLAMA_DFLASH_DEV_SELECT");
-        const bool on = e != nullptr && atoi(e) != 0;
-        if (on) {
-            LLAMA_LOG_INFO("dflash2_dev_select: Q8-SERVED-DEV-SELECT-1 device selector chain enabled (LLAMA_DFLASH_DEV_SELECT=1)\n");
+    // Q8-SERVED-DEV-SELECT-1 / Q8-SERVED-IDLE-1 (LLAMA_DFLASH_DEV_SELECT, default auto=ON when selector is on GPU):
+    // run the greedy selector argmax chain on the device as a graph tail and emit only the drafted ids, so the host
+    // reads (block_size-1) floats per block instead of the whole lattice. Same rule as the host chain in
+    // common/speculative.cpp: depth 1 reads predecessor 0, each depth takes argmax over scores[pred][*] with ties to
+    // the LOWEST index (ggml_argmax's DTREE-A rule, matching std::max_element), and the drafted id is
+    // candidate_ids[argmax]. Ids are exact in F32 (< 2^24). Controlled per-context via cparams.dflash_dev_select.
+    if (cparams.dflash_dev_select && block_size > 1) {
+        static std::atomic<bool> logged_dev_select{false};
+        if (!logged_dev_select.exchange(true, std::memory_order_relaxed)) {
+            LLAMA_LOG_INFO("dflash2_dev_select: Q8-SERVED-IDLE-1 device selector chain active (selector_on_gpu=%d, n_blocks=%lld, block_size=%lld)\n",
+                    (int) llama_model_dflash_selector_on_gpu(&model), (long long) n_blocks, (long long) block_size);
         }
-        return on;
-    }();
-    if (dev_select && block_size > 1) {
         ggml_tensor * chain = llama_dflash2_dev_select(ctx0, packed, top_k, block_size, n_blocks);
         cb(chain, "dflash2_dev_select", -1);
         res->t_h_nextn = chain;

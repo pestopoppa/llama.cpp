@@ -168,6 +168,9 @@ LLAMA_API void llama_set_embeddings_nextn(struct llama_context * ctx, bool value
 // inject graph but its contents are ignored. Must be set before the first encode/decode; returns false if unsupported.
 LLAMA_API bool llama_set_dflash_dev_inject(struct llama_context * ctx, bool enable);
 LLAMA_API bool llama_get_dflash_dev_inject(const struct llama_context * ctx);
+LLAMA_API void llama_set_dflash_dev_select(struct llama_context * ctx, bool enable);
+LLAMA_API bool llama_get_dflash_dev_select(const struct llama_context * ctx);
+LLAMA_API bool llama_model_dflash_selector_on_gpu(const struct llama_model * model);
 LLAMA_API bool llama_get_kv_unified(const struct llama_context * ctx);
 
 // Select which appended NextN block the DECODER_MTP graph runs (offset past

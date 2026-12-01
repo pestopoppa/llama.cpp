@@ -1,6 +1,8 @@
 #pragma once
 
-// Q8-SERVED-DEV-SELECT-1: greedy DFlash2 selector argmax chain as a ggml graph tail.
+// Q8-SERVED-DEV-SELECT-1 + Q8-SERVED-IDLE-1-DFLASH-DEV-SELECT-AND-INJECT:
+// Greedy DFlash2 selector argmax chain as a ggml graph tail, plus runtime policy and
+// multi-slot / multi-ubatch offset invariants shared by llama-context, dflash, and speculative.
 //
 // lattice: F32 [n_embd, block_size * n_blocks], the DFlash2 selector layout. Row (b*block_size + pos), pos >= 1, holds
 //   [ candidate ids (top_k, as F32) | transition scores (top_k x top_k, predecessor-major) | padding ].
@@ -9,6 +11,175 @@
 // lowest index (ggml_argmax's DTREE-A rule == std::max_element); the drafted id is ids[argmax].
 
 #include "ggml.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+
+enum llama_dflash_dev_select_mode {
+    LLAMA_DFLASH_DEV_SELECT_OFF   = 0, // explicit LLAMA_DFLASH_DEV_SELECT=0
+    LLAMA_DFLASH_DEV_SELECT_AUTO  = 1, // unset/empty/"auto": default ON when selector weights are on GPU & greedy/no-pmin/no-tree
+    LLAMA_DFLASH_DEV_SELECT_FORCE = 2, // explicit LLAMA_DFLASH_DEV_SELECT=1 (or !=0)
+};
+
+enum llama_dflash_dev_inject_mode {
+    LLAMA_DFLASH_DEV_INJECT_OFF   = 0, // explicit LLAMA_DFLASH_DEV_INJECT=0
+    LLAMA_DFLASH_DEV_INJECT_AUTO  = 1, // unset/empty/"auto": default ON for GPU-resident DFlash2
+    LLAMA_DFLASH_DEV_INJECT_FORCE = 2, // explicit LLAMA_DFLASH_DEV_INJECT=1 (or !=0)
+};
+
+static inline llama_dflash_dev_select_mode llama_dflash_parse_dev_select_env(const char * env) {
+    if (env == nullptr || env[0] == '\0' ||
+            std::strcmp(env, "auto") == 0 || std::strcmp(env, "AUTO") == 0) {
+        return LLAMA_DFLASH_DEV_SELECT_AUTO;
+    }
+    return std::atoi(env) != 0 ? LLAMA_DFLASH_DEV_SELECT_FORCE : LLAMA_DFLASH_DEV_SELECT_OFF;
+}
+
+static inline llama_dflash_dev_inject_mode llama_dflash_parse_dev_inject_env(const char * env) {
+    if (env == nullptr || env[0] == '\0' ||
+            std::strcmp(env, "auto") == 0 || std::strcmp(env, "AUTO") == 0) {
+        return LLAMA_DFLASH_DEV_INJECT_AUTO;
+    }
+    return std::atoi(env) != 0 ? LLAMA_DFLASH_DEV_INJECT_FORCE : LLAMA_DFLASH_DEV_INJECT_OFF;
+}
+
+// LLAMA_DFLASH_DEV_INJECT_MULTI: default ON (=1) when unset/empty; =0 restricts DFlash2 dev_inject to n_seq == 1.
+static inline bool llama_dflash_parse_dev_inject_multi_env(const char * env) {
+    if (env == nullptr || env[0] == '\0') {
+        return true;
+    }
+    return std::atoi(env) != 0;
+}
+
+static inline bool llama_dflash_should_dev_select(
+        llama_dflash_dev_select_mode mode,
+        bool selector_on_gpu,
+        bool is_dflash2,
+        bool is_lilicorr,
+        bool is_dspark,
+        int32_t block_size,
+        float max_temperature,
+        float p_min,
+        bool has_tree_alts) {
+    if (!is_dflash2 || is_lilicorr || is_dspark || block_size <= 1) {
+        return false;
+    }
+    if (mode == LLAMA_DFLASH_DEV_SELECT_OFF) {
+        return false;
+    }
+    if (mode == LLAMA_DFLASH_DEV_SELECT_AUTO) {
+        if (!selector_on_gpu) {
+            return false;
+        }
+        if (max_temperature > 0.0f || p_min > 0.0f || has_tree_alts) {
+            return false;
+        }
+        return true;
+    }
+    return true;
+}
+
+static inline bool llama_dflash_should_dev_inject(
+        llama_dflash_dev_inject_mode inject_mode,
+        bool inject_multi_enabled,
+        bool selector_on_gpu,
+        bool is_dflash2,
+        bool is_lilicorr,
+        bool is_dspark,
+        bool is_dspark41,
+        uint32_t n_seq) {
+    if (is_dspark41) {
+        return inject_mode == LLAMA_DFLASH_DEV_INJECT_FORCE;
+    }
+    if (!is_dflash2 || is_lilicorr || is_dspark) {
+        return false;
+    }
+    if (inject_mode == LLAMA_DFLASH_DEV_INJECT_OFF) {
+        return false;
+    }
+    if (inject_mode == LLAMA_DFLASH_DEV_INJECT_AUTO && !selector_on_gpu) {
+        return false;
+    }
+    if (n_seq > 1 && !inject_multi_enabled) {
+        return false;
+    }
+    return true;
+}
+
+// Bounds-checked ubatch slice into persistent device buffer dflash_dev_inject [n_embd, n_ubatch].
+static inline bool llama_dflash_dev_inject_ubatch_slice(
+        int64_t n_tokens_prev,
+        int64_t ubatch_n_tokens,
+        int64_t encoded_n_tokens,
+        int64_t buf_capacity,
+        int64_t & out_row_offset) {
+    if (n_tokens_prev < 0 || ubatch_n_tokens <= 0 || encoded_n_tokens <= 0 || buf_capacity <= 0) {
+        return false;
+    }
+    if (encoded_n_tokens > buf_capacity) {
+        return false;
+    }
+    if (n_tokens_prev > encoded_n_tokens - ubatch_n_tokens) {
+        return false;
+    }
+    out_row_offset = n_tokens_prev;
+    return true;
+}
+
+// Verifies that each seq_id appears in at most one contiguous run in batch_inp (no interleaving),
+// guaranteeing split_seq() peels ubatches in exact 0..n_tokens-1 monotonic order with zero cross-slot aliasing.
+static inline bool llama_dflash_dev_inject_seq_contiguous(
+        const int32_t * seq_ids,
+        int32_t n_tokens) {
+    if (n_tokens <= 1) {
+        return n_tokens >= 0;
+    }
+    if (seq_ids == nullptr) {
+        return false;
+    }
+    for (int32_t i = 1; i < n_tokens; ++i) {
+        if (seq_ids[i] == seq_ids[i - 1]) {
+            continue;
+        }
+        // seq_ids[i] starts a new run: verify it never appeared earlier
+        for (int32_t j = 0; j < i; ++j) {
+            if (seq_ids[j] == seq_ids[i]) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Computes destination float offset and copy count in embd_nextn across ubatches.
+// For full-width outputs (tensor_bytes >= n_rows * n_embd * sizeof(float)), uses token_offset * n_embd.
+// For compact dev_select outputs ([block_size - 1, n_blocks]), packs ubatches contiguously via prev_floats.
+static inline bool llama_dflash_dev_select_nextn_offset(
+        size_t prev_floats,
+        int64_t token_offset,
+        uint32_t n_embd,
+        int64_t n_rows,
+        size_t tensor_bytes,
+        size_t buf_floats,
+        size_t & out_offset_floats,
+        size_t & out_copy_floats) {
+    if (token_offset < 0 || n_rows <= 0 || n_embd == 0 || (tensor_bytes % sizeof(float)) != 0) {
+        return false;
+    }
+    const size_t full_floats   = static_cast<size_t>(n_rows) * static_cast<size_t>(n_embd);
+    const size_t tensor_floats = tensor_bytes / sizeof(float);
+    const bool   is_compact    = tensor_floats < full_floats;
+    const size_t copy_floats   = is_compact ? tensor_floats : full_floats;
+    const size_t dst_offset    = is_compact ? prev_floats : static_cast<size_t>(token_offset) * static_cast<size_t>(n_embd);
+    if (dst_offset > buf_floats || copy_floats > buf_floats - dst_offset) {
+        return false;
+    }
+    out_offset_floats = dst_offset;
+    out_copy_floats   = copy_floats;
+    return true;
+}
 
 static inline ggml_tensor * llama_dflash2_dev_select(ggml_context * ctx, ggml_tensor * lattice,
         int64_t top_k, int64_t block_size, int64_t n_blocks) {

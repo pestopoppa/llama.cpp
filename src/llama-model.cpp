@@ -3154,6 +3154,17 @@ int32_t llama_model_dspark_block_size(const struct llama_model * model) {
     return (int32_t) model->hparams.dflash_block_size;
 }
 
+bool llama_model_dflash_selector_on_gpu(const struct llama_model * model) {
+    if (!model || !model->dflash_selector_prev || !model->dflash_selector_next) {
+        return false;
+    }
+    if (!model->dflash_selector_prev->buffer || !model->dflash_selector_next->buffer) {
+        return false;
+    }
+    return !ggml_backend_buffer_is_host(model->dflash_selector_prev->buffer) &&
+           !ggml_backend_buffer_is_host(model->dflash_selector_next->buffer);
+}
+
 bool llama_model_dspark_is_v41(const struct llama_model * model) {
     return model->hparams.dspark_v41;
 }

@@ -12,6 +12,7 @@
 #include "sampling.h"
 
 #include "../src/llama-ext.h" // staging API: llama_set_embeddings_nextn / llama_get_embeddings_nextn_ith (used by MTP)
+#include "../src/llama-dflash-select.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1379,11 +1380,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     llama_batch              batch_ink = {}; // token+embd draft blocks (Inkling-2 DSpark only)
     std::vector<llama_token> batch_ink_tokens;
     int32_t selector_top_k = 0;
-    // Q8-SERVED-DEV-SELECT-1: greedy selector chain runs on the device (read by the drafter graph too)
-    const bool dev_select = [] {
-        const char * e = getenv("LLAMA_DFLASH_DEV_SELECT");
-        return e != nullptr && atoi(e) != 0;
-    }();
+    bool    selector_on_gpu = false;
+    // Q8-SERVED-DEV-SELECT-1 / Q8-SERVED-IDLE-1: greedy selector chain runs on device (default auto=ON when
+    // selector weights are on GPU; LLAMA_DFLASH_DEV_SELECT=0 cleanly disables for ABBA)
+    const llama_dflash_dev_select_mode dev_select_mode = llama_dflash_parse_dev_select_env(getenv("LLAMA_DFLASH_DEV_SELECT"));
     // LLAMA_DFLASH_DRAFT_LOG=1: one line per draft with the drafted ids (the DEV-SELECT ON/OFF identity test)
     const bool draft_log = [] {
         const char * e = getenv("LLAMA_DFLASH_DRAFT_LOG");
@@ -1623,14 +1623,22 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // (Inkling2 DSpark emits f_rnn on logits=false injection batches).
         llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ !is_dflash2 && !is_lilicorr && !is_inkling2_dspark);
 
+        selector_on_gpu = llama_model_dflash_selector_on_gpu(model_dft);
+
         {
-            const char * env = getenv("LLAMA_DFLASH_DEV_INJECT");
-            if (env && atoi(env) != 0) {
-                if ((is_dflash2 && !is_lilicorr && !is_dspark && n_seq == 1) || is_dspark41) {
-                    dev_inject = llama_set_dflash_dev_inject(ctx_dft, true);
-                }
-                LOG_INF("%s: LLAMA_DFLASH_DEV_INJECT=%s -> dev_inject=%d (dflash2=%d dspark41=%d np=%d kv_unified=%d)\n",
-                        __func__, env, (int) dev_inject, (int) is_dflash2, (int) is_dspark41, (int) n_seq,
+            const char * env_inject       = getenv("LLAMA_DFLASH_DEV_INJECT");
+            const char * env_inject_multi = getenv("LLAMA_DFLASH_DEV_INJECT_MULTI");
+            const auto   inject_mode      = llama_dflash_parse_dev_inject_env(env_inject);
+            const bool   inject_multi     = llama_dflash_parse_dev_inject_multi_env(env_inject_multi);
+            if (llama_dflash_should_dev_inject(
+                    inject_mode, inject_multi, selector_on_gpu,
+                    is_dflash2, is_lilicorr, is_dspark, is_dspark41, n_seq)) {
+                dev_inject = llama_set_dflash_dev_inject(ctx_dft, true);
+            }
+            if (is_dflash2 || is_dspark41 || (env_inject && env_inject[0] != '\0')) {
+                LOG_INF("%s: DFlash dev_inject=%d dev_select_mode=%d (selector_on_gpu=%d dflash2=%d dspark41=%d np=%u inject_multi=%d kv_unified=%d)\n",
+                        __func__, (int) dev_inject, (int) dev_select_mode, (int) selector_on_gpu,
+                        (int) is_dflash2, (int) is_dspark41, n_seq, (int) inject_multi,
                         (int) llama_get_kv_unified(ctx_dft));
             }
         }
@@ -1740,11 +1748,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             target_layer_ptrs[k] = layer;
         }
 
-        // Batched multi-slot DSpark41 ring write under unified KV cache: pack all active slots'
+        // Batched multi-slot DSpark41 / DFlash2 ring/KV write under unified KV cache: pack all active slots'
         // rows (ordered by seq_id for per-sequence contiguity) into one llama_encode + one
         // llama_decode per n_ubatch chunk (with device-resident dev_inject when enabled),
         // eliminating n_seq serial encode/D2H/H2D/decode/sync round-trips per step.
-        if (is_dspark41 && !is_lilicorr && n_seq > 1 && llama_get_kv_unified(ctx_dft)) {
+        if ((is_dspark41 || (is_dflash2 && !is_lilicorr && !is_dspark && dev_inject)) &&
+                !is_lilicorr && n_seq > 1 && llama_get_kv_unified(ctx_dft)) {
             std::vector<int32_t> all_rows;
             all_rows.reserve(n_tokens);
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
@@ -2165,6 +2174,31 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             return;
         }
 
+        bool use_dev_select = false;
+        if (is_dflash2) {
+            float   max_temp  = 0.0f;
+            bool    has_tree  = false;
+            int32_t n_blk_tok = 0;
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (i_block_beg[seq_id] < 0) {
+                    continue;
+                }
+                const auto & dp = dparams[seq_id];
+                if (dp.temperature > max_temp) {
+                    max_temp = dp.temperature;
+                }
+                if (dp.tree_alts && dp.tree_nodes > 0) {
+                    has_tree = true;
+                }
+                n_blk_tok = n_block[seq_id];
+            }
+            use_dev_select = llama_dflash_should_dev_select(
+                    dev_select_mode, selector_on_gpu,
+                    is_dflash2, is_lilicorr, is_dspark,
+                    n_blk_tok, max_temp, params.p_min, has_tree);
+            llama_set_dflash_dev_select(ctx_dft, use_dev_select);
+        }
+
         // decode all sequence's noise block in a single batch
         int ret = llama_decode(ctx_dft, batch);
         if (ret != 0) {
@@ -2193,16 +2227,17 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 dp.dists->clear();
             }
 
-            if (is_dflash2 && dev_select) {
-                // Q8-SERVED-DEV-SELECT-1: the drafter graph ran the greedy selector chain on the device; the nextn
-                // output holds (n_block_tokens-1) F32 ids per block, blocks in batch order (single ubatch)
+            if (is_dflash2 && use_dev_select) {
+                // Q8-SERVED-DEV-SELECT-1 / Q8-SERVED-IDLE-1: the drafter graph ran the greedy selector chain on the
+                // device; the nextn output holds (n_block_tokens-1) F32 ids per block packed in batch order across
+                // single-ubatch and multi-ubatch (split_seq) np>1 decodes.
                 if (dp.temperature > 0.0f) {
                     GGML_ABORT("LLAMA_DFLASH_DEV_SELECT=1 supports greedy drafting only (temperature %.3f)", dp.temperature);
                 }
                 if (params.p_min > 0.0f) {
-                    GGML_ABORT("LLAMA_DFLASH_DEV_SELECT=1 does not support --draft-p-min > 0 (%.3f); unset LLAMA_DFLASH_DEV_SELECT", params.p_min);
+                    GGML_ABORT("LLAMA_DFLASH_DEV_SELECT=1 does not support --draft-p-min > 0 (%.3f); set LLAMA_DFLASH_DEV_SELECT=0", params.p_min);
                 }
-                GGML_ASSERT(batch.n_tokens <= (int32_t) llama_n_ubatch(ctx_dft) && "DEV_SELECT needs one ubatch");
+                GGML_ASSERT(n_block_tokens <= (int32_t) llama_n_ubatch(ctx_dft) && "DEV_SELECT needs n_block_tokens <= n_ubatch");
                 const float * ids = dflash2_nextn;
                 GGML_ASSERT(ids && "DFlash2 dev-select produced no ids");
                 const int32_t blk = beg / n_block_tokens;

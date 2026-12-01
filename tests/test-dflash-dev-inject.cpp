@@ -38,7 +38,7 @@ static run_trace run_once(common_params & params, llama_model * model_tgt, const
     if (on) {
         setenv("LLAMA_DFLASH_DEV_INJECT", "1", 1);
     } else {
-        unsetenv("LLAMA_DFLASH_DEV_INJECT");
+        setenv("LLAMA_DFLASH_DEV_INJECT", "0", 1);
     }
 
     llama_context * ctx_tgt = llama_init_from_model(model_tgt, common_context_params_to_llama(params));

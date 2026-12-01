@@ -81,5 +81,10 @@ struct llama_cparams {
     // Q8-SERVED-DEV-INJECT-1 (LLAMA_DFLASH_DEV_INJECT): persistent device tensor [n_embd, n_ubatch] that the
     // DFlash encoder graph writes its output into and the KV-inject decode graph reads from, so the encoder
     // output never round-trips through the host. nullptr = off (default).
-    struct ggml_tensor * dflash_dev_inject = nullptr;
+    struct ggml_tensor * dflash_dev_inject          = nullptr;
+    int64_t              dflash_dev_inject_offset   = 0;
+    uint32_t             dflash_dev_inject_n_tokens = 0;
+
+    // Q8-SERVED-IDLE-1-DFLASH-DEV-SELECT-AND-INJECT: per-context DFlash2 device selector argmax chain toggle
+    bool                 dflash_dev_select          = false;
 };

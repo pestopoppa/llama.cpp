@@ -16,6 +16,7 @@ bool llama_gdn_snap_inplace_enabled(); // [Q38FN-GDN-SNAP] src/models/delta-net-
 #include "llama-model.h"
 #include "llama-moe-cache.h"
 #include "llama-ext.h"
+#include "llama-dflash-select.h"
 #include "llama-fused-guard.h"
 #include "llama.h"
 
@@ -367,6 +368,13 @@ llama_context::llama_context(
 
     // initialized later
     cparams.pipeline_parallel = false;
+
+    if (model.arch == LLM_ARCH_DFLASH && model.dflash_selector_hidden != nullptr) {
+        const auto ds_mode = llama_dflash_parse_dev_select_env(std::getenv("LLAMA_DFLASH_DEV_SELECT"));
+        cparams.dflash_dev_select =
+            (ds_mode == LLAMA_DFLASH_DEV_SELECT_FORCE) ||
+            (ds_mode == LLAMA_DFLASH_DEV_SELECT_AUTO && llama_model_dflash_selector_on_gpu(&model));
+    }
 
     {
         const char * LLAMA_GRAPH_REUSE_DISABLE = getenv("LLAMA_GRAPH_REUSE_DISABLE");
@@ -1378,8 +1386,12 @@ void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
 }
 
 bool llama_context::set_dflash_dev_inject(bool enable) {
+    static const char k_dflash_dev_select_inject_marker[] __attribute__((used)) =
+        "llama-context: Q8-SERVED-IDLE-1-DFLASH-DEV-SELECT-AND-INJECT GPU-resident DEV_SELECT default-ON + multi-slot DEV_INJECT (LLAMA_DFLASH_DEV_SELECT, LLAMA_DFLASH_DEV_INJECT_MULTI)";
     if (!enable) {
-        cparams.dflash_dev_inject = nullptr;
+        cparams.dflash_dev_inject          = nullptr;
+        cparams.dflash_dev_inject_offset   = 0;
+        cparams.dflash_dev_inject_n_tokens = 0;
         dev_inject_buf.reset();
         dev_inject_ctx.reset();
         return true;
@@ -1388,8 +1400,8 @@ bool llama_context::set_dflash_dev_inject(bool enable) {
         LLAMA_LOG_WARN("%s: dflash dev inject requires a DFlash/DSpark draft model\n", __func__);
         return false;
     }
-    if (cparams.n_seq_max > 1 && !cparams.kv_unified) {
-        LLAMA_LOG_WARN("%s: dflash dev inject with n_seq_max=%u requires kv_unified=true\n",
+    if (model.arch == LLM_ARCH_DEEPSEEK41_DSPARK && cparams.n_seq_max > 1 && !cparams.kv_unified) {
+        LLAMA_LOG_WARN("%s: dspark41 dev inject with n_seq_max=%u requires kv_unified=true\n",
                 __func__, cparams.n_seq_max);
         return false;
     }
@@ -1417,11 +1429,24 @@ bool llama_context::set_dflash_dev_inject(bool enable) {
         dev_inject_ctx.reset();
         return false;
     }
-    cparams.dflash_dev_inject = t;
-    LLAMA_LOG_INFO("%s: DFlash dev inject on: %s buffer [%lld, %u] (%.2f MiB)\n", __func__,
+    cparams.dflash_dev_inject          = t;
+    cparams.dflash_dev_inject_offset   = 0;
+    cparams.dflash_dev_inject_n_tokens = 0;
+    LLAMA_LOG_INFO("%s: DFlash dev inject on: %s buffer [%lld, %u] (%.2f MiB, n_seq_max=%u, kv_unified=%d) [%s]\n", __func__,
             ggml_backend_name(backend), (long long) model.hparams.n_embd, cparams.n_ubatch,
-            ggml_backend_buffer_get_size(dev_inject_buf.get()) / 1048576.0);
+            ggml_backend_buffer_get_size(dev_inject_buf.get()) / 1048576.0,
+            cparams.n_seq_max, (int) cparams.kv_unified, k_dflash_dev_select_inject_marker);
     return true;
+}
+
+void llama_context::set_dflash_dev_select(bool enable) {
+    if (cparams.dflash_dev_select == enable) {
+        return;
+    }
+    cparams.dflash_dev_select = enable;
+    if (gf_res_prev) {
+        gf_res_prev->reset();
+    }
 }
 
 void llama_context::set_nextn_layer_offset(int32_t offset) {
@@ -2011,6 +2036,17 @@ int llama_context::encode(const llama_batch & batch_inp) {
     // micro-batching is not possible for non-causal encoding, so we process the batch in a single shot
     GGML_ASSERT(cparams.n_ubatch >= n_tokens && "encoder requires n_ubatch >= n_tokens");
 
+    if (cparams.dflash_dev_inject != nullptr) {
+        GGML_ASSERT((int64_t) n_tokens <= cparams.dflash_dev_inject->ne[1] && "dflash_dev_inject encode exceeds n_ubatch");
+        cparams.dflash_dev_inject_n_tokens = n_tokens;
+        if (cparams.dflash_dev_inject_offset != 0) {
+            cparams.dflash_dev_inject_offset = 0;
+            if (gf_res_prev) {
+                gf_res_prev->reset();
+            }
+        }
+    }
+
     if (t_compute_start_us == 0) {
         t_compute_start_us = ggml_time_us();
     }
@@ -2444,6 +2480,18 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
     int64_t n_outputs_prev = 0;
     int64_t n_tokens_prev  = 0;
+    size_t  embd_nextn_floats_prev = 0;
+
+    if (batch_inp.embd != nullptr && cparams.dflash_dev_inject != nullptr && !cparams.kv_unified && cparams.n_seq_max > 1) {
+        std::vector<int32_t> batch_seqs((size_t) batch_inp.n_tokens, 0);
+        for (int32_t i = 0; i < batch_inp.n_tokens; ++i) {
+            const int32_t ns = batch_inp.n_seq_id ? batch_inp.n_seq_id[i] : 1;
+            GGML_ASSERT(ns == 1 && "dflash_dev_inject multi-slot requires single seq_id per token");
+            batch_seqs[(size_t) i] = batch_inp.seq_id ? batch_inp.seq_id[i][0] : 0;
+        }
+        GGML_ASSERT(llama_dflash_dev_inject_seq_contiguous(batch_seqs.data(), batch_inp.n_tokens) &&
+                "dflash_dev_inject multi-slot requires seq-contiguous rows to avoid cross-slot aliasing");
+    }
 
     argmax_out.assign(n_outputs_all, -1);
     argmax_valid = true;
@@ -2470,7 +2518,20 @@ int llama_context::decode(const llama_batch & batch_inp) {
         ggml_status status;
 
         if (batch_inp.embd != nullptr && cparams.dflash_dev_inject != nullptr) {
-            GGML_ASSERT(n_tokens_prev == 0 && "dflash_dev_inject requires single-ubatch embd decode");
+            int64_t row_off = 0;
+            const bool slice_ok = llama_dflash_dev_inject_ubatch_slice(
+                    n_tokens_prev,
+                    (int64_t) ubatch.n_tokens,
+                    (int64_t) cparams.dflash_dev_inject_n_tokens,
+                    cparams.dflash_dev_inject->ne[1],
+                    row_off);
+            GGML_ASSERT(slice_ok && "dflash_dev_inject ubatch slice exceeds encoded device buffer");
+            if (cparams.dflash_dev_inject_offset != row_off) {
+                cparams.dflash_dev_inject_offset = row_off;
+                if (gf_res_prev) {
+                    gf_res_prev->reset();
+                }
+            }
         }
 
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
@@ -2632,14 +2693,19 @@ int llama_context::decode(const llama_batch & batch_inp) {
                 ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
                 GGML_ASSERT(backend_h != nullptr);
 
-                const uint32_t n_embd  = hparams.n_embd_out();
-                float * embd_nextn_out = embd_nextn.data + offset*n_embd;
-
-                GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
-                // Q8-SERVED-DEV-SELECT-1: a graph may emit a smaller nextn tensor (the device-selected DFlash2
-                // draft ids); copy only what it holds
-                const size_t nb_h = std::min((size_t) n_rows*n_embd*sizeof(float), ggml_nbytes(t_h_nextn));
-                ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, nb_h);
+                const uint32_t n_embd = hparams.n_embd_out();
+                size_t dst_offset_floats = 0;
+                size_t copy_floats       = 0;
+                const bool ok = llama_dflash_dev_select_nextn_offset(
+                        embd_nextn_floats_prev, offset, n_embd, n_rows,
+                        ggml_nbytes(t_h_nextn), embd_nextn.size,
+                        dst_offset_floats, copy_floats);
+                GGML_ASSERT(ok && "embd_nextn copy out of bounds");
+                ggml_backend_tensor_get_async(
+                        backend_h, t_h_nextn,
+                        embd_nextn.data + dst_offset_floats,
+                        0, copy_floats * sizeof(float));
+                embd_nextn_floats_prev += copy_floats;
             }
         }
 
@@ -2659,6 +2725,13 @@ int llama_context::decode(const llama_batch & batch_inp) {
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
     } while (mctx->next());
+
+    if (cparams.dflash_dev_inject_offset != 0) {
+        cparams.dflash_dev_inject_offset = 0;
+        if (gf_res_prev) {
+            gf_res_prev->reset();
+        }
+    }
 
     // set to total number of outputs in the batch, for use in llama_get_logits_ith
     n_outputs = n_outputs_all;
@@ -4897,6 +4970,14 @@ bool llama_set_dflash_dev_inject(llama_context * ctx, bool enable) {
 
 bool llama_get_dflash_dev_inject(const llama_context * ctx) {
     return ctx->get_dflash_dev_inject();
+}
+
+void llama_set_dflash_dev_select(llama_context * ctx, bool enable) {
+    ctx->set_dflash_dev_select(enable);
+}
+
+bool llama_get_dflash_dev_select(const llama_context * ctx) {
+    return ctx->get_dflash_dev_select();
 }
 
 bool llama_get_kv_unified(const llama_context * ctx) {

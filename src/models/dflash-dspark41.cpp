@@ -178,8 +178,9 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llama_model & model, const ll
         if (ggml_tensor * src = cparams.dflash_dev_inject) {
             // Q8-SERVED-DEV-INJECT-1 / #35g-d64k: read main_x straight from the persistent device
             // buffer written by the encoder graph; batch.embd only selects this mode (no H2D).
-            GGML_ASSERT(src->ne[0] == n_embd && n_tokens <= src->ne[1]);
-            main_x = ggml_view_2d(ctx0, src, n_embd, n_tokens, src->nb[1], 0);
+            const int64_t row_off = cparams.dflash_dev_inject_offset;
+            GGML_ASSERT(src->ne[0] == n_embd && row_off >= 0 && row_off + n_tokens <= src->ne[1]);
+            main_x = ggml_view_2d(ctx0, src, n_embd, n_tokens, src->nb[1], (size_t) row_off * src->nb[1]);
         } else {
             auto inp = std::make_unique<llm_graph_input_embd>(n_embd);
 

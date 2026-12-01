@@ -139,6 +139,8 @@ struct llama_context {
     void set_embeddings_nextn(bool value, bool masked);
     bool set_dflash_dev_inject(bool enable);
     bool get_dflash_dev_inject() const { return cparams.dflash_dev_inject != nullptr; }
+    void set_dflash_dev_select(bool enable);
+    bool get_dflash_dev_select() const { return cparams.dflash_dev_select; }
     bool get_kv_unified() const { return cparams.kv_unified; }
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_nextn_layer_offset(int32_t offset);
