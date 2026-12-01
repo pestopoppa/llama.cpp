@@ -381,9 +381,8 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
 
     auto run_layer = [&](int il, ggml_tensor * layer_in, bool write_state, bool write_kv,
                          euler_gdn_cache * gdn_cache, bool allow_last_mask) -> ggml_tensor * {
-        if (res->t_layer_inp[il] == nullptr) {
-            res->t_layer_inp[il] = layer_in;
-        }
+        // Always overwrite so multi-pass Euler loops capture the final pass (k = K - 1) rather than latching pass 0 (C26-ABI-BUG-1)
+        res->t_layer_inp[il] = layer_in;
 
         ggml_tensor * inpSA = layer_in;
 

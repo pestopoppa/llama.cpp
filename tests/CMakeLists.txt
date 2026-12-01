@@ -287,6 +287,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-dca.cpp)
     llama_build_and_test(test-inkling2-schema.cpp)
     target_include_directories(test-inkling2-schema PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    llama_build_and_test(test-qwen35-euler-layer-inp.cpp)
+    target_include_directories(test-qwen35-euler-layer-inp PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_test(test-llama-archs NAME test-yarn-kshift LABEL main ARGS --yarn-kshift -s 1234)
 
     set(MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models/")
