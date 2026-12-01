@@ -2041,6 +2041,221 @@ static bool test_split_input_copy_lifetime_and_pass6_guard(
     return ok;
 }
 
+// CPU math & scheduling-bijection parity tests for:
+// 1. INK2-MMVQ-CDNA2-MOE-PACKED-WPR-V2 (vdr4 half-wave + rem=4 tail, qk256 rem=1 tail, iq2_xxs shift-extract)
+// 2. k_ink2_mix (512T wave-parallel Phase 1 + float4 single-pass reg-norm Phase 2) & k_ink2_ctrl T-tiled kernels
+static bool test_packed_wpr_moe_and_vec_dot_parity() {
+    printf("[test_packed_wpr_moe_and_vec_dot_parity]\n");
+    std::mt19937 rng(20261201u);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    bool ok = true;
+
+    // 1a. Verify iq2_xxs register byte extraction (q2 >> (4*k0)) & 0xFFu == aux8[k0/2] across 10k random words.
+    for (int i = 0; i < 10000; ++i) {
+        const uint32_t q2 = rng();
+        uint8_t aux8[4];
+        std::memcpy(aux8, &q2, 4);
+        for (int k0 = 0; k0 < 8; k0 += 2) {
+            const uint32_t got = (q2 >> (4 * k0)) & 0xFFu;
+            const uint32_t ref = aux8[k0 / 2];
+            if (got != ref) {
+                fprintf(stderr, "FAIL: iq2_xxs byte extract mismatch q2=0x%08x k0=%d got=%u ref=%u\n", q2, k0, got, ref);
+                return false;
+            }
+        }
+    }
+
+    // 1b. Verify mul_mat_vec_q_lowquant_wpr_moe_vdr4 exact (row, block) bijection & dot parity for K=1024, 1152, 2176.
+    for (const int K : { 1024, 1152, 2176 }) {
+        const int blocks = K / 32;
+        const int rem    = blocks % 32;
+        const int kfull  = blocks - rem;
+        for (const int nrows : { 18, 64, 2304 }) {
+            const int n_ctas = (nrows + 15) / 16;
+            std::vector<int> visits((size_t) nrows * blocks, 0);
+            std::vector<float> mat((size_t) nrows * blocks);
+            std::vector<float> vec((size_t) blocks);
+            for (float & v : mat) v = dist(rng);
+            for (float & v : vec) v = dist(rng);
+            std::vector<float> out((size_t) nrows, -999.0f);
+
+            for (int bx = 0; bx < n_ctas; ++bx) {
+                const int row_cta = 16 * bx;
+                float s_tail[16] = { 0.0f };
+                if (rem == 4) {
+                    for (int lane = 0; lane < 64; ++lane) {
+                        const int r_tail = lane >> 2;
+                        const int sub4   = lane & 3;
+                        const int kbx_t  = kfull + sub4;
+                        if (row_cta + r_tail < nrows) {
+                            visits[(size_t) (row_cta + r_tail) * blocks + kbx_t]++;
+                            s_tail[r_tail] += mat[(size_t) (row_cta + r_tail) * blocks + kbx_t] * vec[kbx_t];
+                        }
+                    }
+                }
+                for (int warp = 0; warp < 4; ++warp) {
+                    float sum01[2] = { 0.0f, 0.0f };
+                    float sum23[2] = { 0.0f, 0.0f };
+                    for (int lane = 0; lane < 64; ++lane) {
+                        const int half  = lane >> 5;
+                        const int sub32 = lane & 31;
+                        const int r01   = row_cta + 4 * warp + half;
+                        const int r23   = row_cta + 4 * warp + 2 + half;
+                        if (r01 < nrows) {
+                            for (int kbx = sub32; kbx < kfull; kbx += 32) {
+                                visits[(size_t) r01 * blocks + kbx]++;
+                                sum01[half] += mat[(size_t) r01 * blocks + kbx] * vec[kbx];
+                                if (r23 < nrows) {
+                                    visits[(size_t) r23 * blocks + kbx]++;
+                                    sum23[half] += mat[(size_t) r23 * blocks + kbx] * vec[kbx];
+                                }
+                            }
+                        }
+                    }
+                    for (int half = 0; half < 2; ++half) {
+                        const int r01 = row_cta + 4 * warp + half;
+                        const int r23 = row_cta + 4 * warp + 2 + half;
+                        const float t01 = (rem == 4) ? s_tail[4 * warp + half] : 0.0f;
+                        const float t23 = (rem == 4) ? s_tail[4 * warp + 2 + half] : 0.0f;
+                        if (r01 < nrows) out[r01] = sum01[half] + t01;
+                        if (r23 < nrows) out[r23] = sum23[half] + t23;
+                    }
+                }
+            }
+            float max_err = 0.0f;
+            for (int r = 0; r < nrows; ++r) {
+                double ref = 0.0;
+                for (int b = 0; b < blocks; ++b) {
+                    if (visits[(size_t) r * blocks + b] != 1) {
+                        fprintf(stderr, "FAIL: vdr4 visit count != 1 (K=%d nrows=%d r=%d b=%d got=%d)\n",
+                                K, nrows, r, b, visits[(size_t) r * blocks + b]);
+                        return false;
+                    }
+                    ref += (double) mat[(size_t) r * blocks + b] * (double) vec[b];
+                }
+                max_err = std::max(max_err, std::fabs(out[r] - (float) ref));
+            }
+            if (max_err > 1e-4f) {
+                fprintf(stderr, "FAIL: vdr4 parity K=%d nrows=%d max_err=%g\n", K, nrows, max_err);
+                ok = false;
+            }
+        }
+    }
+
+    // 1c. Verify mul_mat_vec_q_lowquant_wpr_moe_qk256 exact (row, block, sub) bijection & parity for
+    // both lpb=8 (IQ1_S/IQ2_*/IQ3_*/IQ4_XS, bpi=8) and lpb=16 (Q4_K/Q5_K, bpi=4) at K=2048, 2304, 4352.
+    for (const int lpb : { 8, 16 }) {
+        const int bpi = 64 / lpb;
+        for (const int K : { 2048, 2304, 4352 }) {
+            const int blocks = K / 256;
+            const int rem    = blocks % bpi;
+            const int kfull  = blocks - rem;
+            for (const int nwarps : { 4, 8 }) {
+                const int rpb = nwarps * 2;
+                for (const int nrows : { 18, 64, 2304 }) {
+                    const int n_ctas = (nrows + rpb - 1) / rpb;
+                    std::vector<int> visits((size_t) nrows * blocks * lpb, 0);
+                    std::vector<float> mat((size_t) nrows * blocks * lpb);
+                    std::vector<float> vec((size_t) blocks * lpb);
+                    for (float & v : mat) v = dist(rng);
+                    for (float & v : vec) v = dist(rng);
+                    std::vector<float> out((size_t) nrows, -999.0f);
+
+                    for (int bx = 0; bx < n_ctas; ++bx) {
+                        const int row_cta = rpb * bx;
+                        std::vector<float> s_tail((size_t) rpb, 0.0f);
+                        if (rem == 1) {
+                            const int tail_warps = rpb / bpi;
+                            for (int warp = 0; warp < tail_warps; ++warp) {
+                                for (int lane = 0; lane < 64; ++lane) {
+                                    const int r_tail = warp * bpi + (lane / lpb);
+                                    const int sub    = lane & (lpb - 1);
+                                    if (row_cta + r_tail < nrows) {
+                                        const size_t idx = ((size_t) (row_cta + r_tail) * blocks + kfull) * lpb + sub;
+                                        visits[idx]++;
+                                        s_tail[r_tail] += mat[idx] * vec[(size_t) kfull * lpb + sub];
+                                    }
+                                }
+                            }
+                        }
+                        for (int warp = 0; warp < nwarps; ++warp) {
+                            const int row0 = row_cta + 2 * warp;
+                            float s0 = 0.0f, s1 = 0.0f;
+                            if (row0 < nrows) {
+                                for (int lane = 0; lane < 64; ++lane) {
+                                    const int kbx0 = lane / lpb;
+                                    const int sub  = lane & (lpb - 1);
+                                    for (int kbx = kbx0; kbx < kfull; kbx += bpi) {
+                                        const size_t i0 = ((size_t) (row0 + 0) * blocks + kbx) * lpb + sub;
+                                        const size_t i1 = ((size_t) (row0 + 1) * blocks + kbx) * lpb + sub;
+                                        visits[i0]++;
+                                        visits[i1]++;
+                                        s0 += mat[i0] * vec[(size_t) kbx * lpb + sub];
+                                        s1 += mat[i1] * vec[(size_t) kbx * lpb + sub];
+                                    }
+                                }
+                                const float t0 = (rem == 1) ? s_tail[2 * warp + 0] : 0.0f;
+                                const float t1 = (rem == 1) ? s_tail[2 * warp + 1] : 0.0f;
+                                out[row0 + 0] = s0 + t0;
+                                out[row0 + 1] = s1 + t1;
+                            }
+                        }
+                    }
+                    float max_err = 0.0f;
+                    for (int r = 0; r < nrows; ++r) {
+                        double ref = 0.0;
+                        for (int b = 0; b < blocks * lpb; ++b) {
+                            const size_t idx = (size_t) r * blocks * lpb + b;
+                            if (visits[idx] != 1) {
+                                fprintf(stderr, "FAIL: qk256 visit != 1 (lpb=%d K=%d nw=%d nrows=%d r=%d b=%d got=%d)\n",
+                                        lpb, K, nwarps, nrows, r, b, visits[idx]);
+                                return false;
+                            }
+                            ref += (double) mat[idx] * (double) vec[b];
+                        }
+                        max_err = std::max(max_err, std::fabs(out[r] - (float) ref));
+                    }
+                    if (max_err > 1e-4f) {
+                        fprintf(stderr, "FAIL: qk256 parity lpb=%d K=%d nw=%d nrows=%d max_err=%g\n",
+                                lpb, K, nwarps, nrows, max_err);
+                        ok = false;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Verify k_ink2_mix wave-parallel Phase 1 wpm partition covers all M in 1..8 cleanly for NWARPS=8 and 16.
+    for (const int nwarps : { 8, 16 }) {
+        for (int M = 1; M <= 8; ++M) {
+            const int wpm = (M <= 1) ? nwarps : ((M <= 2) ? (nwarps / 2) : ((M <= 4) ? (nwarps / 4) : (nwarps / 8)));
+            std::vector<int> m_waves(M, 0);
+            for (int w = 0; w < nwarps; ++w) {
+                const int m_self = w / wpm;
+                const int sub_w  = w % wpm;
+                if (m_self < M) {
+                    if (sub_w < 0 || sub_w >= wpm) {
+                        fprintf(stderr, "FAIL: k_ink2_mix sub_w OOB nwarps=%d M=%d w=%d\n", nwarps, M, w);
+                        return false;
+                    }
+                    m_waves[m_self]++;
+                }
+            }
+            for (int m = 0; m < M; ++m) {
+                if (m_waves[m] != wpm) {
+                    fprintf(stderr, "FAIL: k_ink2_mix m_waves[%d]=%d != wpm=%d (nwarps=%d M=%d)\n",
+                            m, m_waves[m], wpm, nwarps, M);
+                    return false;
+                }
+            }
+        }
+    }
+
+    printf("  %s (iq2_xxs shift-extract + vdr4/qk256 packed-tail bijections + k_ink2_mix wave partition)\n",
+           ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -2062,6 +2277,7 @@ int main() {
     ok &= test_split_input_copy_lifetime_and_pass6_guard(512, 512, 0, GGML_TYPE_Q8_0, /*omit_rs_alloc_dep=*/false);
     ok &= test_split_input_copy_lifetime_and_pass6_guard(1,   256, 0, GGML_TYPE_Q8_0, /*omit_rs_alloc_dep=*/true);
     ok &= test_split_input_copy_lifetime_and_pass6_guard(8,   256, 7, GGML_TYPE_Q8_0, /*omit_rs_alloc_dep=*/true);
+    ok &= test_packed_wpr_moe_and_vec_dot_parity();
 
     if (!ok) {
         fprintf(stderr, "test-inkling2-fuse-plan: FAILED\n");

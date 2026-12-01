@@ -785,6 +785,7 @@ static __device__ __forceinline__ float vec_dot_q4_0_q8_1(
 // EVL-02 Fix 3a: Full-block VDR=4 Q4_0 dot product for CDNA2 WPR / MoE MMVQ (8 w/s on gfx90a).
 // Loads all 16 weight bytes in one unaligned 128-bit global_load_dwordx4 + 1x f16 scale,
 // eliminating duplicate d/ds loads and 8x global_load_ushort per block. Exact integer centering (ds_mode=0).
+template <bool c_full_unroll = true>
 static __device__ __forceinline__ float vec_dot_q4_0_q8_1_vdr4(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx) {
 
@@ -792,20 +793,52 @@ static __device__ __forceinline__ float vec_dot_q4_0_q8_1_vdr4(
     const int * q8 = (const int *) bq8_1->qs;
 
     static_assert(QI4_0 == 4, "QI4_0 must equal 4 for 16B load");
-    using q4_0_u32x4_t = __attribute__((ext_vector_type(4))) uint32_t;
-    q4_0_u32x4_t v;
-    __builtin_memcpy(&v, bq4_0->qs, sizeof(v));
-
+    // Two 64-bit loads (2x global_load_dwordx2) + compile-time constant vh[0]/vh[1]: zero dynamic
+    // lane-mux tree; c_full_unroll=false keeps mul_mat_vec_q_moe<Q4_0,4> <= 64 VGPR (8 w/s on gfx90a).
+    using q4_0_u32x2_t = __attribute__((ext_vector_type(2))) uint32_t;
     int sumi = 0;
-#pragma unroll 2
-    for (int i = 0; i < QI4_0; ++i) {
-        const uint32_t vi = v[i];
-        uint32_t w = vi & 0x0f0f0f0fU;
-        w = (w & 0x07070707U) | (((~w) & 0x08080808U) * 31U);
-        sumi = ggml_cuda_dp4a(static_cast<int>(w), q8[i + 0], sumi);
-        w = (vi >> 4) & 0x0f0f0f0fU;
-        w = (w & 0x07070707U) | (((~w) & 0x08080808U) * 31U);
-        sumi = ggml_cuda_dp4a(static_cast<int>(w), q8[i + 4], sumi);
+    if constexpr (c_full_unroll) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            q4_0_u32x2_t vh;
+            __builtin_memcpy(&vh, bq4_0->qs + 8 * h, sizeof(vh));
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int i = 2 * h + j;
+                const uint32_t vi = (j == 0) ? vh[0] : vh[1];
+                uint32_t w = vi & 0x0f0f0f0fU;
+                w = (w & 0x07070707U) | (((~w) & 0x08080808U) * 31U);
+                sumi = ggml_cuda_dp4a(static_cast<int>(w), q8[i + 0], sumi);
+                w = (vi >> 4) & 0x0f0f0f0fU;
+                w = (w & 0x07070707U) | (((~w) & 0x08080808U) * 31U);
+                sumi = ggml_cuda_dp4a(static_cast<int>(w), q8[i + 4], sumi);
+            }
+        }
+    } else {
+#pragma unroll 1
+        for (int h = 0; h < 2; ++h) {
+            q4_0_u32x2_t vh;
+            __builtin_memcpy(&vh, bq4_0->qs + 8 * h, sizeof(vh));
+            const int i0 = 2 * h;
+            {
+                const uint32_t vi = vh[0];
+                uint32_t w = vi & 0x0f0f0f0fU;
+                w = (w & 0x07070707U) | (((~w) & 0x08080808U) * 31U);
+                sumi = ggml_cuda_dp4a(static_cast<int>(w), q8[i0 + 0], sumi);
+                w = (vi >> 4) & 0x0f0f0f0fU;
+                w = (w & 0x07070707U) | (((~w) & 0x08080808U) * 31U);
+                sumi = ggml_cuda_dp4a(static_cast<int>(w), q8[i0 + 4], sumi);
+            }
+            {
+                const uint32_t vi = vh[1];
+                uint32_t w = vi & 0x0f0f0f0fU;
+                w = (w & 0x07070707U) | (((~w) & 0x08080808U) * 31U);
+                sumi = ggml_cuda_dp4a(static_cast<int>(w), q8[i0 + 1], sumi);
+                w = (vi >> 4) & 0x0f0f0f0fU;
+                w = (w & 0x07070707U) | (((~w) & 0x08080808U) * 31U);
+                sumi = ggml_cuda_dp4a(static_cast<int>(w), q8[i0 + 5], sumi);
+            }
+        }
     }
     return __half2float(bq4_0->d) * float(sumi) * __low2float(bq8_1->ds);
 }
@@ -1144,6 +1177,7 @@ static __device__ __forceinline__ uint32_t iq_unpack_ksigns_8b_hip(const uint8_t
 #define VDR_IQ2_XXS_Q8_1_MMVQ 2
 #define VDR_IQ2_XXS_Q8_1_MMQ  2
 
+template <int c_hip_unroll = 2>
 static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1_grid(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs,
     const uint2 * __restrict__ grid) {
@@ -1156,7 +1190,6 @@ static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1_grid(
     __builtin_memcpy(&packed, ((const uint8_t *) bq2->qs) + 4 * iqs, sizeof(packed));
     const uint32_t q2    = packed[0];
     const uint32_t aux32 = packed[1];
-    const uint8_t * aux8 = (const uint8_t *) &q2;
 #else
     const int q2 = get_int_b2(bq2->qs, iqs);
     const uint8_t * aux8 = (const uint8_t *) &q2;
@@ -1165,13 +1198,13 @@ static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1_grid(
 
     int sumi = 0;
 #if defined(GGML_USE_HIP)
-#pragma unroll 1
+#pragma unroll c_hip_unroll
 #else
 #pragma unroll
 #endif
     for (int k0 = 0; k0 < 8; k0 += 2) {
-        const uint2 grid_pos = grid[aux8[k0/2]];
 #if defined(GGML_USE_HIP)
+        const uint2 grid_pos = grid[(q2 >> (4 * k0)) & 0xFFu];
         const uint32_t s8 = iq_unpack_ksigns_8b_hip(static_cast<uint8_t>(aux32 >> (7 * k0 / 2)));
         const int grid0 = iq_apply_signs_hip(grid_pos.x, s8 & 0x0Fu);
         const int u0 = get_int_b4(bq8_1[iqs/2].qs, k0 + 0);
@@ -1181,6 +1214,7 @@ static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1_grid(
         const int u1 = get_int_b4(bq8_1[iqs/2].qs, k0 + 1);
         sumi = ggml_cuda_dp4a(grid1, u1, sumi);
 #else
+        const uint2 grid_pos = grid[aux8[k0/2]];
         const uint32_t signs = unpack_ksigns(aux32 >> (7 * k0 / 2));
 
         const int signs0 = __vcmpne4(signs & 0x08040201, 0);
@@ -1203,7 +1237,7 @@ static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1_grid(
 
 static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
-    return vec_dot_iq2_xxs_q8_1_grid(vbq, bq8_1, kbx, iqs, (const uint2 *) iq2xxs_grid);
+    return vec_dot_iq2_xxs_q8_1_grid<1>(vbq, bq8_1, kbx, iqs, (const uint2 *) iq2xxs_grid);
 }
 
 #define VDR_IQ2_XS_Q8_1_MMVQ 2
