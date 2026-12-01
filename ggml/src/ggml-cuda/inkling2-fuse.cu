@@ -22,9 +22,12 @@ bool ggml_cuda_ink2_fuse_enabled() {
 }
 
 static bool ink2_rel_bias_v2_enabled() {
+    // Default OFF (0) per live MI210 32K ABBA (V2=1 regressed pp32768 -18.8% and tg128 -31.2%
+    // due to T=1 CU starvation and 24 strided write streams; V2=0 keeps chunked SET_ROWS
+    // fusion active on V1 and wins +9.36% pp32768). Opt-in via GGML_CUDA_INK2_REL_BIAS_V2=1.
     static const bool on = []() {
         const char * e = std::getenv("GGML_CUDA_INK2_REL_BIAS_V2");
-        return e == nullptr || e[0] == '\0' || std::atoi(e) != 0;
+        return e != nullptr && e[0] != '\0' && std::atoi(e) != 0;
     }();
     return on;
 }
