@@ -517,12 +517,124 @@ struct suite_stats {
     int failed_cases              = 0;
     int valid_count               = 0;
     int failure_cases_tested      = 0;
+    int restore_control_cases     = 0;
     bool all_failed_dest_removed  = true;
     bool all_survivor_hashes_eq   = true;
+    bool restore_control_honest_ok       = false;
+    bool restore_control_stale_detected  = false;
+    bool restore_control_zero_detected   = false;
     size_t total_deferred_writes_after_failure = 0;
 };
 
 static suite_stats g_stats;
+
+// -----------------------------------------------------------------------------
+// [KPF-RS-1-ZERO-STATE] Live 3-arm hybrid restore detector helpers
+// Mirrors scripts/benchmark/kpf18/kpf18_arms.py::restore_detects / judge_restore_arms.
+// -----------------------------------------------------------------------------
+
+struct restore_detect_result {
+    bool  detected = true;
+    float max_abs  = INFINITY;
+    const char * reason = "uninitialized";
+};
+
+static restore_detect_result restore_detects_arm(
+        const std::vector<float> & logits,
+        const std::vector<float> & ref_logits,
+        float floor,
+        bool refused) {
+    if (refused) {
+        return { true, INFINITY, "refused" };
+    }
+    if (!std::isfinite(floor)) {
+        return { true, INFINITY, "non-finite floor" };
+    }
+    if (logits.empty() || logits.size() != ref_logits.size()) {
+        return { true, INFINITY, "missing or wrong-length logits" };
+    }
+    float d = 0.0f;
+    for (size_t i = 0; i < logits.size(); ++i) {
+        if (!std::isfinite(logits[i]) || !std::isfinite(ref_logits[i])) {
+            return { true, INFINITY, "non-finite logit" };
+        }
+        d = std::max(d, std::fabs(logits[i] - ref_logits[i]));
+    }
+    const bool det = (d > floor);
+    return { det, d, det ? "maxabs > floor" : "within floor" };
+}
+
+static std::vector<tensor_snapshot> snapshot_subcache_tensors(llama_context * ctx, bool attention_only) {
+    llama_memory_t mem = llama_get_memory(ctx);
+    auto * hyb = dynamic_cast<llama_memory_hybrid *>(mem);
+    std::vector<ggml_tensor *> tensors;
+    if (hyb) {
+        if (attention_only) {
+            collect_kv_tensors(hyb->get_mem_attn(), tensors);
+        } else {
+            collect_recr_tensors(hyb->get_mem_recr(), tensors);
+        }
+    }
+    std::vector<tensor_snapshot> snaps;
+    snaps.reserve(tensors.size());
+    for (ggml_tensor * t : tensors) {
+        tensor_snapshot s;
+        s.name = t->name;
+        s.bytes.resize(ggml_nbytes(t));
+        ggml_backend_tensor_get(t, s.bytes.data(), 0, s.bytes.size());
+        snaps.push_back(std::move(s));
+    }
+    return snaps;
+}
+
+static bool restore_recr_tensors_from_snapshot(
+        llama_context * ctx,
+        const std::vector<tensor_snapshot> & snap) {
+    auto * hyb = dynamic_cast<llama_memory_hybrid *>(llama_get_memory(ctx));
+    if (!hyb) {
+        return false;
+    }
+    std::vector<ggml_tensor *> tensors;
+    collect_recr_tensors(hyb->get_mem_recr(), tensors);
+    if (tensors.size() != snap.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        if (ggml_nbytes(tensors[i]) != snap[i].bytes.size()) {
+            return false;
+        }
+        ggml_backend_tensor_set(tensors[i], snap[i].bytes.data(), 0, snap[i].bytes.size());
+    }
+    return true;
+}
+
+static size_t zero_hybrid_recurrent_tensors(llama_context * ctx) {
+    auto * hyb = dynamic_cast<llama_memory_hybrid *>(llama_get_memory(ctx));
+    if (!hyb) {
+        return 0;
+    }
+    std::vector<ggml_tensor *> tensors;
+    collect_recr_tensors(hyb->get_mem_recr(), tensors);
+    size_t zeroed_bytes = 0;
+    for (ggml_tensor * t : tensors) {
+        const size_t nb = ggml_nbytes(t);
+        std::vector<uint8_t> zeros(nb, 0u);
+        ggml_backend_tensor_set(t, zeros.data(), 0, nb);
+        zeroed_bytes += nb;
+    }
+    return zeroed_bytes;
+}
+
+static bool all_snapshots_zero(const std::vector<tensor_snapshot> & snaps) {
+    for (const auto & s : snaps) {
+        for (uint8_t b : s.bytes) {
+            if (b != 0u) {
+                return false;
+            }
+        }
+    }
+    return !snaps.empty();
+}
 
 static bool check_failure_case(
         const std::string & suite_name,
@@ -1076,6 +1188,189 @@ static void run_suite(
                            h0.data(), h0.size() - 4, LLAMA_STATE_SEQ_FLAGS_NONE,
                            nh0, nl0, probe_tok);
     }
+
+    // -------------------------------------------------------------------------
+    // 6. KPF-RS-1-ZERO-STATE: LIVE 3-ARM HYBRID RESTORE-DETECTOR CONTROLS
+    //    (honest restore PASS, stale-state mutation FAILURE, zero-state FAILURE)
+    // -------------------------------------------------------------------------
+    if (is_hybrid && want("restore-controls")) {
+        constexpr float FLOOR_EPS = 1e-4f;
+        const std::vector<llama_token> toks_ctrl = { 5, 11, 23, 37, 17, 31, 47, 59 };
+        const std::vector<llama_token> toks_ctrl_stale(toks_ctrl.begin(), toks_ctrl.end() - 1);
+        const llama_token extra_tok = 12;
+
+        // Fresh unmutated reference logits after toks_ctrl + probe_tok
+        std::vector<float> ref_logits;
+        {
+            auto ref_ctx = make_ctx(model, kv_unified);
+            if (!ref_ctx ||
+                !decode_tokens_seq(ref_ctx.get(), 0, toks_ctrl, 0) ||
+                !decode_tokens_seq(ref_ctx.get(), 0, { probe_tok }, (llama_pos) toks_ctrl.size(), &ref_logits)) {
+                fprintf(stderr, "FATAL: failed to compute reference logits for restore-controls\n");
+                g_stats.failed_cases++;
+                return;
+            }
+        }
+
+        // Measure A/A restore floor over two independent honest PARTIAL_ONLY|ON_DEVICE restores
+        auto run_honest_on_device_arm = [&](std::vector<float> & out_logits) -> bool {
+            auto c = make_ctx(model, kv_unified);
+            if (!c || !decode_tokens_seq(c.get(), 0, toks_ctrl, 0)) return false;
+            const auto ckpt = save_seq_host(
+                    c.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
+            if (ckpt.empty()) return false;
+            if (!decode_tokens_seq(c.get(), 0, { extra_tok }, (llama_pos) toks_ctrl.size())) return false;
+            const size_t nset = llama_state_seq_set_data_ext(
+                    c.get(), ckpt.data(), ckpt.size(), 0,
+                    LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
+            if (nset != ckpt.size()) return false;
+            if (!llama_memory_seq_rm(llama_get_memory(c.get()), 0, (llama_pos) toks_ctrl.size(), -1)) return false;
+            return decode_tokens_seq(c.get(), 0, { probe_tok }, (llama_pos) toks_ctrl.size(), &out_logits);
+        };
+
+        std::vector<float> honest_logits_a, honest_logits_b;
+        const bool honest_a_ok = run_honest_on_device_arm(honest_logits_a);
+        const bool honest_b_ok = run_honest_on_device_arm(honest_logits_b);
+        const float aa_diff    = (honest_a_ok && honest_b_ok) ? logits_max_abs_diff(honest_logits_a, honest_logits_b) : INFINITY;
+        const float floor_used = std::isfinite(aa_diff) ? std::max(aa_diff, FLOOR_EPS) : INFINITY;
+
+        // Arm 1: Honest restore (PARTIAL_ONLY | ON_DEVICE) -> detector MUST NOT flag (PASS)
+        {
+            g_stats.total_cases++;
+            g_stats.restore_control_cases++;
+            const auto det = restore_detects_arm(honest_logits_a, ref_logits, floor_used, !honest_a_ok);
+            const bool pass = honest_a_ok && honest_b_ok && !det.detected;
+            g_stats.restore_control_honest_ok = pass;
+            if (pass) {
+                g_stats.passed_cases++;
+                g_stats.valid_count++;
+            } else {
+                g_stats.failed_cases++;
+            }
+            printf("CASE suite=%s name=restore_control_honest_partial_on_device kind=restore_control arm=honest "
+                   "aa_diff=%.3g floor=%.3g max_abs=%.3g detected=%d reason=%s status=%s\n",
+                   suite_name.c_str(), aa_diff, floor_used, det.max_abs, det.detected ? 1 : 0,
+                   det.reason, pass ? "PASS" : "FAIL");
+            fflush(stdout);
+        }
+
+        // Arm 2: Stale-state mutation (recurrent state from pos_max-1, attention KV intact at pos_max) -> detector MUST flag (FAILURE detected)
+        {
+            g_stats.total_cases++;
+            g_stats.restore_control_cases++;
+            auto c = make_ctx(model, kv_unified);
+            bool setup_ok = c && decode_tokens_seq(c.get(), 0, toks_ctrl_stale, 0);
+            const auto stale_recr_snap = setup_ok ? snapshot_subcache_tensors(c.get(), /*attention_only=*/ false) : std::vector<tensor_snapshot>{};
+            setup_ok = setup_ok && decode_tokens_seq(c.get(), 0, { toks_ctrl.back() }, (llama_pos) toks_ctrl_stale.size());
+
+            const auto kv_before   = setup_ok ? snapshot_subcache_tensors(c.get(), /*attention_only=*/ true)  : std::vector<tensor_snapshot>{};
+            const auto recr_before = setup_ok ? snapshot_subcache_tensors(c.get(), /*attention_only=*/ false) : std::vector<tensor_snapshot>{};
+            const bool mutated     = setup_ok && restore_recr_tensors_from_snapshot(c.get(), stale_recr_snap);
+            const auto kv_after    = mutated  ? snapshot_subcache_tensors(c.get(), /*attention_only=*/ true)  : std::vector<tensor_snapshot>{};
+            const auto recr_after  = mutated  ? snapshot_subcache_tensors(c.get(), /*attention_only=*/ false) : std::vector<tensor_snapshot>{};
+
+            const auto kv_diff   = diff_memory_tensors(kv_before, kv_after);
+            const auto recr_diff = diff_memory_tensors(recr_before, recr_after);
+            const bool kv_intact = mutated && (kv_diff.mutated_tensors == 0 && kv_diff.mutated_bytes == 0);
+            const bool recr_mut  = mutated && (recr_diff.mutated_bytes > 0);
+
+            std::vector<float> stale_logits;
+            const bool dec_ok = kv_intact && recr_mut &&
+                                decode_tokens_seq(c.get(), 0, { probe_tok }, (llama_pos) toks_ctrl.size(), &stale_logits);
+            const auto det = restore_detects_arm(stale_logits, ref_logits, floor_used, !dec_ok);
+            const bool pass = kv_intact && recr_mut && det.detected;
+            g_stats.restore_control_stale_detected = pass;
+            if (pass) {
+                g_stats.passed_cases++;
+            } else {
+                g_stats.failed_cases++;
+            }
+            printf("CASE suite=%s name=restore_control_stale_state_mutation kind=restore_control arm=stale "
+                   "kv_intact=%d recr_mutated_bytes=%zu floor=%.3g max_abs=%.3g detected=%d reason=%s status=%s\n",
+                   suite_name.c_str(), kv_intact ? 1 : 0, recr_diff.mutated_bytes, floor_used, det.max_abs,
+                   det.detected ? 1 : 0, det.reason, pass ? "PASS" : "FAIL");
+            fflush(stdout);
+        }
+
+        // Arm 3a: Zero-state control arm (live recurrent tensors explicitly zeroed, attention KV kept intact) -> detector MUST flag
+        bool zero_live_ok = false;
+        std::vector<uint8_t> zero_partial_ckpt;
+        {
+            g_stats.total_cases++;
+            g_stats.restore_control_cases++;
+            auto c = make_ctx(model, kv_unified);
+            const bool setup_ok = c && decode_tokens_seq(c.get(), 0, toks_ctrl, 0);
+            const auto kv_before   = setup_ok ? snapshot_subcache_tensors(c.get(), /*attention_only=*/ true)  : std::vector<tensor_snapshot>{};
+            const auto recr_before = setup_ok ? snapshot_subcache_tensors(c.get(), /*attention_only=*/ false) : std::vector<tensor_snapshot>{};
+            const size_t zeroed_b  = setup_ok ? zero_hybrid_recurrent_tensors(c.get()) : 0;
+            const auto kv_after    = setup_ok ? snapshot_subcache_tensors(c.get(), /*attention_only=*/ true)  : std::vector<tensor_snapshot>{};
+            const auto recr_after  = setup_ok ? snapshot_subcache_tensors(c.get(), /*attention_only=*/ false) : std::vector<tensor_snapshot>{};
+
+            const auto kv_diff   = diff_memory_tensors(kv_before, kv_after);
+            const auto recr_diff = diff_memory_tensors(recr_before, recr_after);
+            const bool kv_intact = setup_ok && (kv_diff.mutated_tensors == 0 && kv_diff.mutated_bytes == 0);
+            const bool recr_zero = setup_ok && (zeroed_b > 0) && (recr_diff.mutated_bytes > 0) && all_snapshots_zero(recr_after);
+
+            // Serialize this zero-state recurrent checkpoint (valid metadata, all-zero recurrent tensors) for Arm 3b
+            if (recr_zero) {
+                zero_partial_ckpt = save_seq_host(c.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            }
+
+            std::vector<float> zero_logits;
+            const bool dec_ok = kv_intact && recr_zero &&
+                                decode_tokens_seq(c.get(), 0, { probe_tok }, (llama_pos) toks_ctrl.size(), &zero_logits);
+            const auto det = restore_detects_arm(zero_logits, ref_logits, floor_used, !dec_ok);
+            zero_live_ok = kv_intact && recr_zero && det.detected;
+            if (zero_live_ok) {
+                g_stats.passed_cases++;
+            } else {
+                g_stats.failed_cases++;
+            }
+            printf("CASE suite=%s name=restore_control_zero_state_live_tensors kind=restore_control arm=zero_live "
+                   "kv_intact=%d recr_zeroed_bytes=%zu floor=%.3g max_abs=%.3g detected=%d reason=%s status=%s\n",
+                   suite_name.c_str(), kv_intact ? 1 : 0, recr_diff.mutated_bytes, floor_used, det.max_abs,
+                   det.detected ? 1 : 0, det.reason, zero_live_ok ? "PASS" : "FAIL");
+            fflush(stdout);
+        }
+
+        // Arm 3b: Zero-state control arm via PARTIAL_ONLY restore API (restoring all-zero recurrent checkpoint over intact KV)
+        bool zero_restore_ok = false;
+        {
+            g_stats.total_cases++;
+            g_stats.restore_control_cases++;
+            auto c = make_ctx(model, kv_unified);
+            const bool setup_ok  = c && !zero_partial_ckpt.empty() && decode_tokens_seq(c.get(), 0, toks_ctrl, 0);
+            const auto kv_before = setup_ok ? snapshot_subcache_tensors(c.get(), /*attention_only=*/ true) : std::vector<tensor_snapshot>{};
+            const size_t nset    = setup_ok
+                ? llama_state_seq_set_data_ext(
+                        c.get(), zero_partial_ckpt.data(), zero_partial_ckpt.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)
+                : 0;
+            const auto kv_after   = setup_ok ? snapshot_subcache_tensors(c.get(), /*attention_only=*/ true)  : std::vector<tensor_snapshot>{};
+            const auto recr_after = setup_ok ? snapshot_subcache_tensors(c.get(), /*attention_only=*/ false) : std::vector<tensor_snapshot>{};
+            const auto kv_diff    = diff_memory_tensors(kv_before, kv_after);
+            const bool kv_intact  = (nset == zero_partial_ckpt.size() && nset > 0) &&
+                                    (kv_diff.mutated_tensors == 0 && kv_diff.mutated_bytes == 0);
+            const bool recr_zero  = kv_intact && all_snapshots_zero(recr_after);
+
+            std::vector<float> zero_logits;
+            const bool dec_ok = recr_zero &&
+                                decode_tokens_seq(c.get(), 0, { probe_tok }, (llama_pos) toks_ctrl.size(), &zero_logits);
+            const auto det = restore_detects_arm(zero_logits, ref_logits, floor_used, !dec_ok);
+            zero_restore_ok = kv_intact && recr_zero && det.detected;
+            if (zero_restore_ok) {
+                g_stats.passed_cases++;
+            } else {
+                g_stats.failed_cases++;
+            }
+            printf("CASE suite=%s name=restore_control_zero_state_partial_restore kind=restore_control arm=zero_restore "
+                   "ret=%zu kv_intact=%d recr_all_zero=%d floor=%.3g max_abs=%.3g detected=%d reason=%s status=%s\n",
+                   suite_name.c_str(), nset, kv_intact ? 1 : 0, recr_zero ? 1 : 0, floor_used, det.max_abs,
+                   det.detected ? 1 : 0, det.reason, zero_restore_ok ? "PASS" : "FAIL");
+            fflush(stdout);
+        }
+
+        g_stats.restore_control_zero_detected = zero_live_ok && zero_restore_ok;
+    }
 }
 
 } // namespace
@@ -1103,21 +1398,30 @@ int main(int argc, char ** argv) {
     run_suite("qwen35_hybrid",       qwen35_model.get(), true,  true,  only_case);
 
     printf("\nSUMMARY total_cases=%d passed_cases=%d failed_cases=%d valid_count=%d "
-           "failure_cases_tested=%d failed_destination_removed=%s survivor_hash_equal=%s "
-           "deferred_writes_after_failure=%zu\n",
+           "failure_cases_tested=%d restore_control_cases=%d failed_destination_removed=%s survivor_hash_equal=%s "
+           "deferred_writes_after_failure=%zu restore_control_honest_ok=%s "
+           "restore_control_stale_detected=%s restore_control_zero_detected=%s\n",
            g_stats.total_cases,
            g_stats.passed_cases,
            g_stats.failed_cases,
            g_stats.valid_count,
            g_stats.failure_cases_tested,
+           g_stats.restore_control_cases,
            g_stats.all_failed_dest_removed ? "true" : "false",
            g_stats.all_survivor_hashes_eq ? "true" : "false",
-           g_stats.total_deferred_writes_after_failure);
+           g_stats.total_deferred_writes_after_failure,
+           g_stats.restore_control_honest_ok ? "true" : "false",
+           g_stats.restore_control_stale_detected ? "true" : "false",
+           g_stats.restore_control_zero_detected ? "true" : "false");
 
+    const bool check_controls = only_case.empty() || only_case == "restore-controls";
     const bool ok =
         g_stats.failed_cases == 0 &&
         g_stats.total_cases > 0 &&
         (only_case.empty() ? (g_stats.valid_count >= 2 && g_stats.failure_cases_tested > 0) : true) &&
+        (check_controls ? (g_stats.restore_control_honest_ok &&
+                           g_stats.restore_control_stale_detected &&
+                           g_stats.restore_control_zero_detected) : true) &&
         g_stats.all_failed_dest_removed &&
         g_stats.all_survivor_hashes_eq &&
         g_stats.total_deferred_writes_after_failure == 0;
