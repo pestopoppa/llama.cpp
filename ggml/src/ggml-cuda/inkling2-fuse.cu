@@ -14,8 +14,19 @@
 static const char ink2_fuse_build_marker[] __attribute__((used)) =
     "ggml-cuda: Inkling-2 fused micro-kernels + SITU + conv/mix-v2-vec4/ctrl-tbatch/rel_bias + v3-ns-slice + ctrl-par (GGML_CUDA_INK2_FUSE)";
 
+static const char ink2_wave9_rel_bias_v2_marker[] __attribute__((used)) =
+    "c27r6-wave9: INK2-REL-BIAS-FA-MASK-V2-CHUNKED-FUSE";
+
 bool ggml_cuda_ink2_fuse_enabled() {
     return ggml_c27r6_default_cuda_ink2_fuse(getenv("GGML_CUDA_INK2_FUSE")); // default ON; =0 gives exact unfused A/B rollback
+}
+
+static bool ink2_rel_bias_v2_enabled() {
+    static const bool on = []() {
+        const char * e = std::getenv("GGML_CUDA_INK2_REL_BIAS_V2");
+        return e == nullptr || e[0] == '\0' || std::atoi(e) != 0;
+    }();
+    return on;
 }
 
 static std::atomic<uint64_t> g_ink2_fuse_n_calls{0};
@@ -189,6 +200,157 @@ static __global__ void k_ink2_rel_bias_fa_mask(
 
     const int64_t out_off = (((int64_t) s * nh + h) * n_tps + t_ps) * n_kv + kv;
     fa_mask[out_off] = __float2half((dot - sink) + m_val);
+}
+
+// ====================================================================================================
+// 3b. Vectorized head-shared rel_bias_fa_mask_v2 (c27r6-wave9: INK2-REL-BIAS-FA-MASK-V2-CHUNKED-FUSE)
+//     256 threads (4 x wave64) x 1 token t; each thread processes 4 contiguous KV elements.
+//     Loads r[0..nh-1][0..nr-1] and sinks[0..nh-1] into dynamic LDS once per block; reads
+//     distances[t, kv..kv+3] (int4) and mask[t, kv..kv+3] (half4/float4) ONCE across all nh heads
+//     (24x HBM read reduction), and emits coalesced 8-byte uint2 (half4) stores to fa_mask.
+// ====================================================================================================
+template <bool mask_is_f16, bool fuse_r_clip>
+__launch_bounds__(256, 4)
+static __global__ void k_ink2_rel_bias_fa_mask_v2(
+        const float * __restrict__ rel_bias,
+        const float * __restrict__ r_in,
+        const float * __restrict__ r_scale,
+        const float * __restrict__ r_tau,
+        const float * __restrict__ sinks,
+        const int32_t * __restrict__ distances,
+        const void * __restrict__ mask_ptr,
+        half * __restrict__ fa_mask,
+        const int nr, const int extent, const int n_kv, const int n_tps, const int nh,
+        const int64_t mask_s1, const int64_t mask_s3, const int mask_ne3,
+        const float r_eps, const float r_thr, const float r_cmin, const float r_cmax) {
+    extern __shared__ float s_mem[];
+    float * s_r     = s_mem;
+    float * s_sinks = s_mem + nh * nr;
+
+    const int tid = (int) threadIdx.x;
+    const int t   = (int) blockIdx.y;
+
+    if constexpr (fuse_r_clip) {
+        const float tau_t = r_tau ? r_tau[t] : 1.0f;
+        for (int h = tid; h < nh; h += 256) {
+            const float * r_h  = r_in + ((int64_t) t * nh + h) * nr;
+            const float * sc_h = r_scale ? (r_scale + (int64_t) h * nr) : nullptr;
+            float * dst_h      = s_r + h * nr;
+            float sq = 0.0f;
+            for (int k = 0; k < nr; ++k) {
+                float v = r_h[k];
+                if (sc_h) v *= sc_h[k];
+                dst_h[k] = v;
+                sq = fmaf(v, v, sq);
+            }
+            const float fac = fminf(fmaxf(r_thr / (sqrtf(sq) + r_eps), r_cmin), r_cmax) * tau_t;
+            for (int k = 0; k < nr; ++k) {
+                dst_h[k] *= fac;
+            }
+        }
+    } else {
+        const int total_r = nh * nr;
+        const float * r_t = r_in + (int64_t) t * total_r;
+        for (int idx = tid; idx < total_r; idx += 256) {
+            s_r[idx] = r_t[idx];
+        }
+    }
+    for (int h = tid; h < nh; h += 256) {
+        s_sinks[h] = sinks[(int64_t) t * nh + h];
+    }
+    __syncthreads();
+
+    const int kv0 = ((int) blockIdx.x * 256 + tid) * 4;
+    if (kv0 >= n_kv) {
+        return;
+    }
+
+    const int t_ps   = t % n_tps;
+    const int s      = t / n_tps;
+    const bool full4 = (kv0 + 3 < n_kv);
+
+    const int32_t * dist_row = distances + (int64_t) t * n_kv + kv0;
+    int d0 = -1, d1 = -1, d2 = -1, d3 = -1;
+    if (full4 && (((uintptr_t) dist_row) & 15u) == 0u) {
+        const int4 dv = *reinterpret_cast<const int4 *>(dist_row);
+        d0 = dv.x; d1 = dv.y; d2 = dv.z; d3 = dv.w;
+    } else {
+        d0 = dist_row[0];
+        if (kv0 + 1 < n_kv) d1 = dist_row[1];
+        if (kv0 + 2 < n_kv) d2 = dist_row[2];
+        if (kv0 + 3 < n_kv) d3 = dist_row[3];
+    }
+
+    const int ms_idx     = (mask_ne3 > 1) ? s : 0;
+    const int64_t m_base = (int64_t) ms_idx * mask_s3 + (int64_t) t_ps * mask_s1 + kv0;
+    float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
+    if constexpr (mask_is_f16) {
+        const half * mp = ((const half *) mask_ptr) + m_base;
+        if (full4 && (((uintptr_t) mp) & 7u) == 0u) {
+            const uint2 mv    = *reinterpret_cast<const uint2 *>(mp);
+            const __half2 h01 = *reinterpret_cast<const __half2 *>(&mv.x);
+            const __half2 h23 = *reinterpret_cast<const __half2 *>(&mv.y);
+            m0 = __low2float(h01);
+            m1 = __high2float(h01);
+            m2 = __low2float(h23);
+            m3 = __high2float(h23);
+        } else {
+            m0 = __half2float(mp[0]);
+            if (kv0 + 1 < n_kv) m1 = __half2float(mp[1]);
+            if (kv0 + 2 < n_kv) m2 = __half2float(mp[2]);
+            if (kv0 + 3 < n_kv) m3 = __half2float(mp[3]);
+        }
+    } else {
+        const float * mp = ((const float *) mask_ptr) + m_base;
+        if (full4 && (((uintptr_t) mp) & 15u) == 0u) {
+            const float4 mv = *reinterpret_cast<const float4 *>(mp);
+            m0 = mv.x; m1 = mv.y; m2 = mv.z; m3 = mv.w;
+        } else {
+            m0 = mp[0];
+            if (kv0 + 1 < n_kv) m1 = mp[1];
+            if (kv0 + 2 < n_kv) m2 = mp[2];
+            if (kv0 + 3 < n_kv) m3 = mp[3];
+        }
+    }
+
+    const int64_t head_stride = (int64_t) n_tps * n_kv;
+    half * out_base = fa_mask + ((int64_t) s * nh * n_tps + t_ps) * n_kv + kv0;
+
+    for (int h = 0; h < nh; ++h) {
+        const float * r_h = s_r + h * nr;
+        const float sink  = s_sinks[h];
+
+        auto eval_dot = [&](int d) -> float {
+            float dot = 0.0f;
+            if (d >= 0 && d < extent) {
+                const float * brow = rel_bias + (int64_t) d * nr;
+                for (int k = 0; k < nr; ++k) {
+                    dot = fmaf(brow[k], r_h[k], dot);
+                }
+            }
+            return dot;
+        };
+
+        const float o0 = (eval_dot(d0) - sink) + m0;
+        const float o1 = (eval_dot(d1) - sink) + m1;
+        const float o2 = (eval_dot(d2) - sink) + m2;
+        const float o3 = (eval_dot(d3) - sink) + m3;
+
+        half * out_p = out_base + (int64_t) h * head_stride;
+        if (full4 && (((uintptr_t) out_p) & 7u) == 0u) {
+            const __half2 h01 = __floats2half2_rn(o0, o1);
+            const __half2 h23 = __floats2half2_rn(o2, o3);
+            uint2 packed;
+            packed.x = *reinterpret_cast<const unsigned int *>(&h01);
+            packed.y = *reinterpret_cast<const unsigned int *>(&h23);
+            *reinterpret_cast<uint2 *>(out_p) = packed;
+        } else {
+            out_p[0] = __float2half(o0);
+            if (kv0 + 1 < n_kv) out_p[1] = __float2half(o1);
+            if (kv0 + 2 < n_kv) out_p[2] = __float2half(o2);
+            if (kv0 + 3 < n_kv) out_p[3] = __float2half(o3);
+        }
+    }
 }
 
 // ====================================================================================================
@@ -1356,6 +1518,27 @@ void ggml_cuda_ink2_fuse_run(ggml_backend_cuda_context & ctx, const ggml_cuda_in
             const float * r_scale = an.rb_r_scale ? (const float *) an.rb_r_scale->data : nullptr;
             const float * r_tau   = an.rb_r_tau   ? (const float *) an.rb_r_tau->data   : nullptr;
 
+            const size_t v2_smem_floats = (size_t) nh * (size_t) nr + (size_t) nh;
+            if (ink2_rel_bias_v2_enabled() && v2_smem_floats <= 4096) {
+                const dim3 grid_v2((unsigned) ((n_kv + 1023) / 1024), (unsigned) T, 1);
+                const size_t smem_bytes = v2_smem_floats * sizeof(float);
+
+#define LAUNCH_RB_V2(MF16, FRC) \
+    k_ink2_rel_bias_fa_mask_v2<MF16, FRC><<<grid_v2, 256, smem_bytes, stream>>>( \
+        (const float *) an.rb_rel_bias->data, (const float *) an.rb_r->data, r_scale, r_tau, \
+        (const float *) an.rb_sinks->data, (const int32_t *) an.rb_distances->data, \
+        an.rb_mask->data, (half *) an.dst->data, nr, extent, n_kv, n_tps, nh, \
+        mask_s1, mask_s3, mask_ne3, an.rb_r_eps, an.rb_r_thr, an.rb_r_cmin, an.rb_r_cmax)
+
+                if (mask_f16) {
+                    if (an.rb_fuse_r_clip) { LAUNCH_RB_V2(true,  true);  }
+                    else                   { LAUNCH_RB_V2(true,  false); }
+                } else {
+                    if (an.rb_fuse_r_clip) { LAUNCH_RB_V2(false, true);  }
+                    else                   { LAUNCH_RB_V2(false, false); }
+                }
+#undef LAUNCH_RB_V2
+            } else {
 #define LAUNCH_RB(MF16, FRC) \
     k_ink2_rel_bias_fa_mask<MF16, FRC><<<grid, (unsigned) wsize, 0, stream>>>( \
         (const float *) an.rb_rel_bias->data, (const float *) an.rb_r->data, r_scale, r_tau, \
@@ -1363,14 +1546,15 @@ void ggml_cuda_ink2_fuse_run(ggml_backend_cuda_context & ctx, const ggml_cuda_in
         an.rb_mask->data, (half *) an.dst->data, nr, extent, n_kv, n_tps, nh, \
         mask_s1, mask_s3, mask_ne3, an.rb_r_eps, an.rb_r_thr, an.rb_r_cmin, an.rb_r_cmax)
 
-            if (mask_f16) {
-                if (an.rb_fuse_r_clip) { LAUNCH_RB(true,  true);  }
-                else                   { LAUNCH_RB(true,  false); }
-            } else {
-                if (an.rb_fuse_r_clip) { LAUNCH_RB(false, true);  }
-                else                   { LAUNCH_RB(false, false); }
-            }
+                if (mask_f16) {
+                    if (an.rb_fuse_r_clip) { LAUNCH_RB(true,  true);  }
+                    else                   { LAUNCH_RB(true,  false); }
+                } else {
+                    if (an.rb_fuse_r_clip) { LAUNCH_RB(false, true);  }
+                    else                   { LAUNCH_RB(false, false); }
+                }
 #undef LAUNCH_RB
+            }
         } break;
 
         case INK2_FUSE_CONVOLVE: {

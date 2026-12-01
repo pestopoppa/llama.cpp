@@ -688,6 +688,9 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     # KVQ-KMEAN-STATIC-SUB-1: static post-RoPE K-mean centering shift-invariance, Q4_0 KL proof, live CPU graph & fail-closed guards
     llama_build_and_test(test-kvq-kmean-static-sub.cpp)
     target_include_directories(test-kvq-kmean-static-sub PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    # INK2-REL-BIAS-FA-MASK-V2-CHUNKED-FUSE: chunked SET_ROWS rel-bias planner + head-shared vectorized v2 parity
+    llama_build_and_test(test-ink2-rel-bias-v2.cpp)
+    target_include_directories(test-ink2-rel-bias-v2 PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
 endif()
 
 llama_build(test-export-graph-ops.cpp)

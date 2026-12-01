@@ -649,52 +649,290 @@ inline bool try_match_clip(
 }
 
 // ====================================================================================================
-// 3. INK2_FUSE_REL_BIAS_FA_MASK (+ optional r_clip absorption)
+// 3. INK2_FUSE_REL_BIAS_FA_MASK (+ optional r_clip absorption; unchunked & chunked SET_ROWS)
 // ====================================================================================================
 inline bool try_match_rel_bias_fa_mask(
         const plan_ctx & ctx, ggml_tensor * fa_mask,
         const std::unordered_set<const ggml_tensor *> & claimed,
         ggml_cuda_ink2_anchor & out) {
-    // fa_mask = ggml_cast(ctx0, ggml_add(ctx0, bias, mask_f32), GGML_TYPE_F16)
-    if (!is_cast_op(fa_mask) || fa_mask->type != GGML_TYPE_F16 || !ggml_is_contiguous(fa_mask)) {
-        return false;
-    }
-    const ggml_tensor * add_n = fa_mask->src[0];
-    if (!add_n || add_n->op != GGML_OP_ADD || !f32c(add_n)) {
-        return false;
-    }
-    std::vector<const ggml_tensor *> internal = { add_n };
-
-    // Identify bias_p (CONT(PERMUTE(...))) and mask_f32
-    const ggml_tensor * bias_p = nullptr;
-    const ggml_tensor * mask_s = nullptr;
-    for (int side = 0; side < 2; ++side) {
-        const ggml_tensor * cand = add_n->src[side];
-        if (cand && cand->op == GGML_OP_CONT && cand->src[0] && cand->src[0]->op == GGML_OP_PERMUTE) {
-            bias_p = cand;
-            mask_s = add_n->src[1 - side];
-            break;
-        }
-    }
-    if (!bias_p || !mask_s) {
+    const bool is_unchunked = is_cast_op(fa_mask);
+    const bool is_chunked   = (fa_mask != nullptr && fa_mask->op == GGML_OP_SET_ROWS);
+    if ((!is_unchunked && !is_chunked) || fa_mask->type != GGML_TYPE_F16 || !ggml_is_contiguous(fa_mask)) {
         return false;
     }
 
-    const ggml_tensor * mask_in = mask_s;
-    if (is_cast_op(mask_s) && mask_s->type == GGML_TYPE_F32 && mask_s->src[0] != nullptr &&
-        mask_s->src[0]->type == GGML_TYPE_F16) {
-        internal.push_back(mask_s);
-        mask_in = mask_s->src[0];
-    }
-    if (!mask_in || (mask_in->type != GGML_TYPE_F16 && mask_in->type != GGML_TYPE_F32)) {
-        return false;
-    }
-    // mask_in must broadcast over dim 2 (nh): [n_kv, n_tps, 1, streams]
     const int64_t n_kv    = fa_mask->ne[0];
     const int64_t n_tps   = fa_mask->ne[1];
     const int64_t nh      = fa_mask->ne[2];
     const int64_t streams = fa_mask->ne[3];
     const int64_t T       = n_tps * streams;
+    if (n_kv <= 0 || n_tps <= 0 || nh <= 0 || streams <= 0) {
+        return false;
+    }
+
+    std::vector<const ggml_tensor *> internal;
+    const ggml_tensor * table_p = nullptr;
+    const ggml_tensor * dist_n  = nullptr;
+    const ggml_tensor * mask_in = nullptr;
+
+    if (is_unchunked) {
+        // fa_mask = ggml_cast(ctx0, ggml_add(ctx0, bias, mask_f32), GGML_TYPE_F16)
+        const ggml_tensor * add_n = fa_mask->src[0];
+        if (!add_n || add_n->op != GGML_OP_ADD || !f32c(add_n)) {
+            return false;
+        }
+        internal.push_back(add_n);
+
+        // Identify bias_p (CONT(PERMUTE(...))) and mask_f32
+        const ggml_tensor * bias_p = nullptr;
+        const ggml_tensor * mask_s = nullptr;
+        for (int side = 0; side < 2; ++side) {
+            const ggml_tensor * cand = add_n->src[side];
+            if (cand && cand->op == GGML_OP_CONT && cand->src[0] && cand->src[0]->op == GGML_OP_PERMUTE) {
+                bias_p = cand;
+                mask_s = add_n->src[1 - side];
+                break;
+            }
+        }
+        if (!bias_p || !mask_s) {
+            return false;
+        }
+
+        mask_in = mask_s;
+        if (is_cast_op(mask_s) && mask_s->type == GGML_TYPE_F32 && mask_s->src[0] != nullptr &&
+            mask_s->src[0]->type == GGML_TYPE_F16) {
+            internal.push_back(mask_s);
+            mask_in = mask_s->src[0];
+        }
+
+        // bias_p = CONT(PERMUTE(RESHAPE_4D(GET_ROWS(table_p, distances)), 2, 0, 1, 3))
+        const ggml_tensor * perm2 = bias_p->src[0];
+        if (!perm2 || perm2->op != GGML_OP_PERMUTE ||
+            ggml_get_op_params_i32(perm2, 0) != 2 || ggml_get_op_params_i32(perm2, 1) != 0 ||
+            ggml_get_op_params_i32(perm2, 2) != 1 || ggml_get_op_params_i32(perm2, 3) != 3) {
+            return false;
+        }
+        internal.push_back(bias_p);
+        internal.push_back(perm2);
+        const ggml_tensor * gr_n = strip_reshape(perm2->src[0], internal);
+        if (!gr_n || gr_n->op != GGML_OP_GET_ROWS || !f32c(gr_n)) {
+            return false;
+        }
+        if (gr_n->ne[0] != nh || gr_n->ne[1] != n_kv || gr_n->ne[2] != T || gr_n->ne[3] != 1) {
+            return false;
+        }
+        internal.push_back(gr_n);
+
+        table_p = gr_n->src[0];
+        dist_n  = gr_n->src[1];
+    } else {
+        // Chunked SET_ROWS loop (src/models/inkling2.cpp:453-479 when n_tps > 32):
+        // Match ONLY on the final SET_ROWS node (no downstream SET_ROWS consumes it on src[2]).
+        auto cit = ctx.consumers.find(fa_mask);
+        if (cit != ctx.consumers.end()) {
+            for (const ggml_tensor * cons : cit->second) {
+                if (cons && cons->op == GGML_OP_SET_ROWS && cons->src[2] == fa_mask) {
+                    return false;
+                }
+            }
+        }
+
+        struct rb_chunk_rec {
+            const ggml_tensor * sr;
+            const ggml_tensor * rows_v;
+            const ggml_tensor * bias_chunk;
+            const ggml_tensor * pos_chunk;
+            const ggml_tensor * mask_chunk;
+            int64_t             n;
+        };
+        std::vector<rb_chunk_rec> chunks;
+        const ggml_tensor * self_rows_root = nullptr;
+        const ggml_tensor * rel_pos        = nullptr;
+
+        const ggml_tensor * cur_sr = fa_mask;
+        while (cur_sr != nullptr && cur_sr->op == GGML_OP_SET_ROWS) {
+            if (cur_sr->type != GGML_TYPE_F16 || !ggml_is_contiguous(cur_sr) ||
+                cur_sr->ne[0] != n_kv || cur_sr->ne[1] != n_tps ||
+                cur_sr->ne[2] != nh   || cur_sr->ne[3] != streams) {
+                return false;
+            }
+            if (cur_sr != fa_mask) {
+                internal.push_back(cur_sr);
+            }
+
+            const ggml_tensor * cur_b  = cur_sr->src[0];
+            const ggml_tensor * rows_v = cur_sr->src[1];
+            const ggml_tensor * prev   = cur_sr->src[2];
+            if (!cur_b || !rows_v || !prev) {
+                return false;
+            }
+            if (rows_v->op != GGML_OP_VIEW || !rows_v->src[0] ||
+                (rows_v->type != GGML_TYPE_I32 && rows_v->type != GGML_TYPE_I64) ||
+                rows_v->ne[0] <= 0 || rows_v->ne[1] != 1 || rows_v->ne[2] != 1 || rows_v->ne[3] != 1) {
+                return false;
+            }
+            const ggml_tensor * sr_root = rows_v->src[0];
+            if (sr_root->op != GGML_OP_NONE) {
+                return false;
+            }
+            if (!self_rows_root) {
+                self_rows_root = sr_root;
+            } else if (self_rows_root != sr_root) {
+                return false;
+            }
+            const int64_t n = rows_v->ne[0];
+
+            if (cur_b->op != GGML_OP_ADD || !f32c(cur_b) ||
+                cur_b->ne[0] != n_kv || cur_b->ne[1] != n ||
+                cur_b->ne[2] != nh   || cur_b->ne[3] != streams) {
+                return false;
+            }
+            internal.push_back(rows_v);
+            internal.push_back(cur_b);
+
+            const ggml_tensor * bias_p = nullptr;
+            const ggml_tensor * mask_s = nullptr;
+            for (int side = 0; side < 2; ++side) {
+                const ggml_tensor * cand = cur_b->src[side];
+                if (cand && cand->op == GGML_OP_CONT && cand->src[0] && cand->src[0]->op == GGML_OP_PERMUTE) {
+                    bias_p = cand;
+                    mask_s = cur_b->src[1 - side];
+                    break;
+                }
+            }
+            if (!bias_p || !mask_s) {
+                return false;
+            }
+
+            const ggml_tensor * mask_chunk = mask_s;
+            if (is_cast_op(mask_s) && mask_s->type == GGML_TYPE_F32 && mask_s->src[0] != nullptr &&
+                mask_s->src[0]->type == GGML_TYPE_F16) {
+                internal.push_back(mask_s);
+                mask_chunk = mask_s->src[0];
+            }
+            if (!mask_chunk || mask_chunk->op != GGML_OP_VIEW || !mask_chunk->src[0] ||
+                mask_chunk->ne[0] != n_kv || mask_chunk->ne[1] != n ||
+                mask_chunk->ne[2] != 1    || mask_chunk->ne[3] != streams) {
+                return false;
+            }
+            const ggml_tensor * m_root = mask_chunk->src[0];
+            if (!mask_in) {
+                mask_in = m_root;
+            } else if (mask_in != m_root) {
+                return false;
+            }
+            if (mask_chunk->nb[1] != mask_in->nb[1] ||
+                mask_chunk->nb[2] != mask_in->nb[2] ||
+                mask_chunk->nb[3] != mask_in->nb[3]) {
+                return false;
+            }
+            internal.push_back(mask_chunk);
+
+            const ggml_tensor * perm2 = bias_p->src[0];
+            if (!perm2 || perm2->op != GGML_OP_PERMUTE ||
+                ggml_get_op_params_i32(perm2, 0) != 2 || ggml_get_op_params_i32(perm2, 1) != 0 ||
+                ggml_get_op_params_i32(perm2, 2) != 1 || ggml_get_op_params_i32(perm2, 3) != 3) {
+                return false;
+            }
+            internal.push_back(bias_p);
+            internal.push_back(perm2);
+            const ggml_tensor * gr_n = strip_reshape(perm2->src[0], internal);
+            if (!gr_n || gr_n->op != GGML_OP_GET_ROWS || !f32c(gr_n) ||
+                gr_n->ne[0] != nh || gr_n->ne[1] != n_kv ||
+                gr_n->ne[2] != n  || gr_n->ne[3] != streams) {
+                return false;
+            }
+            internal.push_back(gr_n);
+
+            const ggml_tensor * bias_chunk = gr_n->src[0];
+            const ggml_tensor * pos_chunk  = gr_n->src[1];
+            if (!bias_chunk || bias_chunk->op != GGML_OP_VIEW || !bias_chunk->src[0] ||
+                !pos_chunk  || pos_chunk->op  != GGML_OP_VIEW || !pos_chunk->src[0]) {
+                return false;
+            }
+            const ggml_tensor * tp_root = bias_chunk->src[0];
+            const ggml_tensor * rp_root = pos_chunk->src[0];
+            if (!table_p) {
+                table_p = tp_root;
+            } else if (table_p != tp_root) {
+                return false;
+            }
+            if (!rel_pos) {
+                rel_pos = rp_root;
+            } else if (rel_pos != rp_root) {
+                return false;
+            }
+            if (bias_chunk->ne[0] != nh || bias_chunk->ne[2] != n || bias_chunk->ne[3] != streams ||
+                bias_chunk->nb[1] != table_p->nb[1] || bias_chunk->nb[2] != table_p->nb[2] ||
+                bias_chunk->nb[3] != (size_t) n_tps * table_p->nb[2]) {
+                return false;
+            }
+            if (pos_chunk->ne[0] != n_kv || pos_chunk->ne[1] != n ||
+                pos_chunk->ne[2] != streams || pos_chunk->ne[3] != 1 ||
+                pos_chunk->nb[1] != rel_pos->nb[1] ||
+                pos_chunk->nb[2] != (size_t) n_tps * rel_pos->nb[1]) {
+                return false;
+            }
+            internal.push_back(bias_chunk);
+            internal.push_back(pos_chunk);
+
+            chunks.push_back({ cur_sr, rows_v, bias_chunk, pos_chunk, mask_chunk, n });
+            cur_sr = prev;
+        }
+
+        if (chunks.empty() || !cur_sr || !self_rows_root || !rel_pos || !table_p || !mask_in) {
+            return false;
+        }
+        // Bottom of SET_ROWS chain must be ggml_repeat_4d(mask_f16, n_kv, n_tps, nh, streams)
+        const ggml_tensor * repeat_4d = cur_sr;
+        if (repeat_4d->op != GGML_OP_REPEAT || repeat_4d->type != GGML_TYPE_F16 || !ggml_is_contiguous(repeat_4d) ||
+            repeat_4d->ne[0] != n_kv || repeat_4d->ne[1] != n_tps ||
+            repeat_4d->ne[2] != nh   || repeat_4d->ne[3] != streams) {
+            return false;
+        }
+        const ggml_tensor * mask_f16 = repeat_4d->src[0];
+        if (!mask_f16) {
+            return false;
+        }
+        internal.push_back(repeat_4d);
+        if (mask_f16 != mask_in) {
+            if (!is_cast_op(mask_f16) || mask_f16->type != GGML_TYPE_F16 || mask_f16->src[0] != mask_in) {
+                return false;
+            }
+            internal.push_back(mask_f16);
+        }
+
+        // Verify contiguous [0, n_tps) coverage in forward chunk order
+        const size_t sr_elem_sz = ggml_element_size(self_rows_root);
+        int64_t expected_i0 = 0;
+        for (size_t ci = chunks.size(); ci-- > 0; ) {
+            const rb_chunk_rec & ch = chunks[ci];
+            if (ch.rows_v->view_offs != self_rows_root->view_offs + (size_t) expected_i0 * sr_elem_sz ||
+                ch.bias_chunk->view_offs != table_p->view_offs + (size_t) expected_i0 * table_p->nb[2] ||
+                ch.pos_chunk->view_offs  != rel_pos->view_offs + (size_t) expected_i0 * rel_pos->nb[1] ||
+                ch.mask_chunk->view_offs != mask_in->view_offs + (size_t) expected_i0 * mask_in->nb[1]) {
+                return false;
+            }
+            expected_i0 += ch.n;
+        }
+        if (expected_i0 != n_tps) {
+            return false;
+        }
+
+        // Elide rel_pos = ggml_cont(ctx0, distances[swa]) when distances[swa] is already contiguous I32
+        if (rel_pos->op == GGML_OP_CONT && rel_pos->src[0] != nullptr &&
+            rel_pos->src[0]->type == GGML_TYPE_I32 && ggml_is_contiguous(rel_pos->src[0])) {
+            internal.push_back(rel_pos);
+            dist_n = rel_pos->src[0];
+        } else {
+            dist_n = rel_pos;
+        }
+    }
+
+    if (!mask_in || (mask_in->type != GGML_TYPE_F16 && mask_in->type != GGML_TYPE_F32)) {
+        return false;
+    }
+    // mask_in must broadcast over dim 2 (nh): [n_kv, n_tps, 1, streams]
     if (mask_in->ne[0] != n_kv || mask_in->ne[1] != n_tps || mask_in->ne[2] != 1 ||
         (mask_in->ne[3] != streams && mask_in->ne[3] != 1) ||
         mask_in->nb[0] != ggml_type_size(mask_in->type) ||
@@ -703,26 +941,6 @@ inline bool try_match_rel_bias_fa_mask(
         return false;
     }
 
-    // bias_p = CONT(PERMUTE(RESHAPE_4D(GET_ROWS(table_p, distances)), 2, 0, 1, 3))
-    const ggml_tensor * perm2 = bias_p->src[0];
-    if (!perm2 || perm2->op != GGML_OP_PERMUTE ||
-        ggml_get_op_params_i32(perm2, 0) != 2 || ggml_get_op_params_i32(perm2, 1) != 0 ||
-        ggml_get_op_params_i32(perm2, 2) != 1 || ggml_get_op_params_i32(perm2, 3) != 3) {
-        return false;
-    }
-    internal.push_back(bias_p);
-    internal.push_back(perm2);
-    const ggml_tensor * gr_n = strip_reshape(perm2->src[0], internal);
-    if (!gr_n || gr_n->op != GGML_OP_GET_ROWS || !f32c(gr_n)) {
-        return false;
-    }
-    if (gr_n->ne[0] != nh || gr_n->ne[1] != n_kv || gr_n->ne[2] != T || gr_n->ne[3] != 1) {
-        return false;
-    }
-    internal.push_back(gr_n);
-
-    const ggml_tensor * table_p = gr_n->src[0];
-    const ggml_tensor * dist_n  = gr_n->src[1];
     if (!table_p || !dist_n || dist_n->type != GGML_TYPE_I32 || !ggml_is_contiguous(dist_n) ||
         dist_n->ne[0] != n_kv || dist_n->ne[1] != T || dist_n->ne[2] != 1 || dist_n->ne[3] != 1) {
         return false;
@@ -1982,7 +2200,7 @@ inline void ggml_ink2_fuse_plan_build(const ggml_cgraph * cgraph, ggml_cuda_ink2
         ggml_tensor * n = cgraph->nodes[i];
         if (!n || claimed.count(n)) continue;
         ggml_cuda_ink2_anchor an;
-        if (is_cast_op(n) && try_match_rel_bias_fa_mask(ctx, n, claimed, an)) {
+        if ((is_cast_op(n) || n->op == GGML_OP_SET_ROWS) && try_match_rel_bias_fa_mask(ctx, n, claimed, an)) {
             commit_anchor(an);
         }
     }
