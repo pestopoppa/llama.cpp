@@ -3277,10 +3277,23 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_SIN:
         case GGML_OP_COS:
         case GGML_OP_SUM:
-        case GGML_OP_SUM_ROWS:
         case GGML_OP_MEAN:
             {
                 n_tasks = 1;
+            } break;
+        case GGML_OP_SUM_ROWS:
+            {
+                const char * env = getenv("GGML_CPU_SUM_ROWS_MT");
+                const bool mt_on = (env == NULL || atoi(env) != 0);
+                const int64_t nrows = ggml_nrows(node->src[0]);
+                const int64_t nelem = ggml_nelements(node->src[0]);
+                if (!mt_on || nrows <= 1 || nelem < 4096) {
+                    n_tasks = 1;
+                } else {
+                    const int64_t work_tasks = MAX((int64_t) 1, nelem / 4096);
+                    const int64_t max_tasks  = MIN(nrows, work_tasks);
+                    n_tasks = MIN(n_threads, (int) MIN((int64_t) n_threads, max_tasks));
+                }
             } break;
         case GGML_OP_ARGMAX:
             {

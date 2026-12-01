@@ -1570,15 +1570,234 @@ void ggml_compute_forward_cumsum(
 
 // ggml_compute_forward_sum_rows
 
+// CPU-SUMROWS-MT-AVX512-1: multi-threaded + AVX-512 row sum (default ON; GGML_CPU_SUM_ROWS_MT=0 restores legacy scalar ith==0 path).
+static const char ggml_cpu_sum_rows_mt_marker[] __attribute__((used)) =
+    "GGML_CPU_SUM_ROWS_MT_AVX512_V1";
+
+static inline bool ggml_cpu_sum_rows_mt_enabled(void) {
+    const char * env = getenv("GGML_CPU_SUM_ROWS_MT");
+    return env == nullptr || atoi(env) != 0;
+}
+
+#if defined(__AVX512F__)
+static inline float ggml_sum_row_f32_avx512(const int64_t n, const float * x) {
+    __m512 acc0 = _mm512_setzero_ps();
+    int64_t i = 0;
+
+    if (n >= 64) {
+        __m512 acc1 = _mm512_setzero_ps();
+        __m512 acc2 = _mm512_setzero_ps();
+        __m512 acc3 = _mm512_setzero_ps();
+        for (; i + 64 <= n; i += 64) {
+            acc0 = _mm512_add_ps(acc0, _mm512_loadu_ps(x + i +  0));
+            acc1 = _mm512_add_ps(acc1, _mm512_loadu_ps(x + i + 16));
+            acc2 = _mm512_add_ps(acc2, _mm512_loadu_ps(x + i + 32));
+            acc3 = _mm512_add_ps(acc3, _mm512_loadu_ps(x + i + 48));
+        }
+        acc0 = _mm512_add_ps(acc0, acc1);
+        acc2 = _mm512_add_ps(acc2, acc3);
+        acc0 = _mm512_add_ps(acc0, acc2);
+    }
+
+    for (; i + 16 <= n; i += 16) {
+        acc0 = _mm512_add_ps(acc0, _mm512_loadu_ps(x + i));
+    }
+
+    if (i < n) {
+        const __mmask16 tail_mask = (__mmask16) ((1u << (unsigned) (n - i)) - 1u);
+        acc0 = _mm512_add_ps(acc0, _mm512_maskz_loadu_ps(tail_mask, x + i));
+    }
+
+    return _mm512_reduce_add_ps(acc0);
+}
+
+// Horizontally reduce 16 rows of 4 floats stored across 4 ZMMs:
+//   r0 = [row0(4f), row1(4f), row2(4f), row3(4f)], ..., r3 = [row12(4f) .. row15(4f)]
+// Returns 1 ZMM = [sum(row0), sum(row1), ..., sum(row15)].
+static inline __m512 ggml_sum_16rows_4col_avx512(
+        const __m512 r0, const __m512 r1, const __m512 r2, const __m512 r3) {
+    const __m512 s01 = _mm512_add_ps(
+        _mm512_shuffle_ps(r0, r1, _MM_SHUFFLE(2, 0, 2, 0)),
+        _mm512_shuffle_ps(r0, r1, _MM_SHUFFLE(3, 1, 3, 1)));
+    const __m512 s23 = _mm512_add_ps(
+        _mm512_shuffle_ps(r2, r3, _MM_SHUFFLE(2, 0, 2, 0)),
+        _mm512_shuffle_ps(r2, r3, _MM_SHUFFLE(3, 1, 3, 1)));
+    const __m512 v = _mm512_add_ps(
+        _mm512_shuffle_ps(s01, s23, _MM_SHUFFLE(2, 0, 2, 0)),
+        _mm512_shuffle_ps(s01, s23, _MM_SHUFFLE(3, 1, 3, 1)));
+    const __m512i idx = _mm512_setr_epi32(
+        0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+    return _mm512_permutexvar_ps(idx, v);
+}
+
+// Horizontally reduce 16 rows of 8 floats stored across 8 ZMMs (2 rows per ZMM).
+static inline __m512 ggml_sum_16rows_8col_avx512(
+        const __m512 a0, const __m512 a1, const __m512 a2, const __m512 a3,
+        const __m512 a4, const __m512 a5, const __m512 a6, const __m512 a7) {
+    const __m512 r0 = _mm512_add_ps(
+        _mm512_shuffle_f32x4(a0, a1, _MM_SHUFFLE(2, 0, 2, 0)),
+        _mm512_shuffle_f32x4(a0, a1, _MM_SHUFFLE(3, 1, 3, 1)));
+    const __m512 r1 = _mm512_add_ps(
+        _mm512_shuffle_f32x4(a2, a3, _MM_SHUFFLE(2, 0, 2, 0)),
+        _mm512_shuffle_f32x4(a2, a3, _MM_SHUFFLE(3, 1, 3, 1)));
+    const __m512 r2 = _mm512_add_ps(
+        _mm512_shuffle_f32x4(a4, a5, _MM_SHUFFLE(2, 0, 2, 0)),
+        _mm512_shuffle_f32x4(a4, a5, _MM_SHUFFLE(3, 1, 3, 1)));
+    const __m512 r3 = _mm512_add_ps(
+        _mm512_shuffle_f32x4(a6, a7, _MM_SHUFFLE(2, 0, 2, 0)),
+        _mm512_shuffle_f32x4(a6, a7, _MM_SHUFFLE(3, 1, 3, 1)));
+    return ggml_sum_16rows_4col_avx512(r0, r1, r2, r3);
+}
+
+// Horizontally reduce 16 rows of up to 16 floats stored across 16 ZMMs (1 row per ZMM).
+static inline __m512 ggml_sum_16rows_16col_avx512(const __m512 z[16]) {
+    const __m512 a0 = _mm512_add_ps(_mm512_shuffle_f32x4(z[ 0], z[ 1], 0x44), _mm512_shuffle_f32x4(z[ 0], z[ 1], 0xEE));
+    const __m512 a1 = _mm512_add_ps(_mm512_shuffle_f32x4(z[ 2], z[ 3], 0x44), _mm512_shuffle_f32x4(z[ 2], z[ 3], 0xEE));
+    const __m512 a2 = _mm512_add_ps(_mm512_shuffle_f32x4(z[ 4], z[ 5], 0x44), _mm512_shuffle_f32x4(z[ 4], z[ 5], 0xEE));
+    const __m512 a3 = _mm512_add_ps(_mm512_shuffle_f32x4(z[ 6], z[ 7], 0x44), _mm512_shuffle_f32x4(z[ 6], z[ 7], 0xEE));
+    const __m512 a4 = _mm512_add_ps(_mm512_shuffle_f32x4(z[ 8], z[ 9], 0x44), _mm512_shuffle_f32x4(z[ 8], z[ 9], 0xEE));
+    const __m512 a5 = _mm512_add_ps(_mm512_shuffle_f32x4(z[10], z[11], 0x44), _mm512_shuffle_f32x4(z[10], z[11], 0xEE));
+    const __m512 a6 = _mm512_add_ps(_mm512_shuffle_f32x4(z[12], z[13], 0x44), _mm512_shuffle_f32x4(z[12], z[13], 0xEE));
+    const __m512 a7 = _mm512_add_ps(_mm512_shuffle_f32x4(z[14], z[15], 0x44), _mm512_shuffle_f32x4(z[14], z[15], 0xEE));
+    return ggml_sum_16rows_8col_avx512(a0, a1, a2, a3, a4, a5, a6, a7);
+}
+
+static inline void ggml_sum_rows_short_contig_avx512(
+        const int64_t ncols, const int64_t nrows, const float * src, float * dst) {
+    int64_t ir = 0;
+
+    if (ncols == 1) {
+        for (; ir + 16 <= nrows; ir += 16) {
+            _mm512_storeu_ps(dst + ir, _mm512_loadu_ps(src + ir));
+        }
+        for (; ir < nrows; ++ir) {
+            dst[ir] = src[ir];
+        }
+        return;
+    }
+
+    if (ncols == 2) {
+        const __m512i even_idx = _mm512_setr_epi32(
+            0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+        const __m512i odd_idx  = _mm512_setr_epi32(
+            1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+        for (; ir + 16 <= nrows; ir += 16) {
+            const float * p = src + ir * 2;
+            const __m512 z0 = _mm512_loadu_ps(p);
+            const __m512 z1 = _mm512_loadu_ps(p + 16);
+            const __m512 ev = _mm512_permutex2var_ps(z0, even_idx, z1);
+            const __m512 od = _mm512_permutex2var_ps(z0, odd_idx,  z1);
+            _mm512_storeu_ps(dst + ir, _mm512_add_ps(ev, od));
+        }
+    } else if (ncols == 4) {
+        for (; ir + 16 <= nrows; ir += 16) {
+            const float * p = src + ir * 4;
+            const __m512 r0 = _mm512_loadu_ps(p +  0);
+            const __m512 r1 = _mm512_loadu_ps(p + 16);
+            const __m512 r2 = _mm512_loadu_ps(p + 32);
+            const __m512 r3 = _mm512_loadu_ps(p + 48);
+            _mm512_storeu_ps(dst + ir, ggml_sum_16rows_4col_avx512(r0, r1, r2, r3));
+        }
+    } else if (ncols == 8) {
+        for (; ir + 16 <= nrows; ir += 16) {
+            const float * p = src + ir * 8;
+            const __m512 a0 = _mm512_loadu_ps(p +   0);
+            const __m512 a1 = _mm512_loadu_ps(p +  16);
+            const __m512 a2 = _mm512_loadu_ps(p +  32);
+            const __m512 a3 = _mm512_loadu_ps(p +  48);
+            const __m512 a4 = _mm512_loadu_ps(p +  64);
+            const __m512 a5 = _mm512_loadu_ps(p +  80);
+            const __m512 a6 = _mm512_loadu_ps(p +  96);
+            const __m512 a7 = _mm512_loadu_ps(p + 112);
+            _mm512_storeu_ps(dst + ir, ggml_sum_16rows_8col_avx512(a0, a1, a2, a3, a4, a5, a6, a7));
+        }
+    } else if (ncols == 16) {
+        for (; ir + 16 <= nrows; ir += 16) {
+            const float * p = src + ir * 16;
+            __m512 z[16];
+            for (int k = 0; k < 16; ++k) {
+                z[k] = _mm512_loadu_ps(p + k * 16);
+            }
+            _mm512_storeu_ps(dst + ir, ggml_sum_16rows_16col_avx512(z));
+        }
+    } else if (ncols > 0 && ncols < 16) {
+        const __mmask16 mask = (__mmask16) ((1u << (unsigned) ncols) - 1u);
+        for (; ir + 16 <= nrows; ir += 16) {
+            const float * p = src + ir * ncols;
+            __m512 z[16];
+            for (int k = 0; k < 16; ++k) {
+                z[k] = _mm512_maskz_loadu_ps(mask, p + k * ncols);
+            }
+            _mm512_storeu_ps(dst + ir, ggml_sum_16rows_16col_avx512(z));
+        }
+    }
+
+    for (; ir < nrows; ++ir) {
+        dst[ir] = ggml_sum_row_f32_avx512(ncols, src + ir * ncols);
+    }
+}
+#elif defined(__AVX2__)
+static inline float ggml_sum_row_f32_avx2(const int64_t n, const float * x) {
+    __m256 acc0 = _mm256_setzero_ps();
+    int64_t i = 0;
+    if (n >= 32) {
+        __m256 acc1 = _mm256_setzero_ps();
+        __m256 acc2 = _mm256_setzero_ps();
+        __m256 acc3 = _mm256_setzero_ps();
+        for (; i + 32 <= n; i += 32) {
+            acc0 = _mm256_add_ps(acc0, _mm256_loadu_ps(x + i +  0));
+            acc1 = _mm256_add_ps(acc1, _mm256_loadu_ps(x + i +  8));
+            acc2 = _mm256_add_ps(acc2, _mm256_loadu_ps(x + i + 16));
+            acc3 = _mm256_add_ps(acc3, _mm256_loadu_ps(x + i + 24));
+        }
+        acc0 = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+    }
+    for (; i + 8 <= n; i += 8) {
+        acc0 = _mm256_add_ps(acc0, _mm256_loadu_ps(x + i));
+    }
+    __m128 hi = _mm256_extractf128_ps(acc0, 1);
+    __m128 lo = _mm256_castps256_ps128(acc0);
+    __m128 s4 = _mm_add_ps(lo, hi);
+    __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    __m128 s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+    float sum = _mm_cvtss_f32(s1);
+    for (; i < n; ++i) {
+        sum += x[i];
+    }
+    return sum;
+}
+#endif
+
+static inline float ggml_sum_row_f32_fast(const int64_t n, const float * x) {
+    if (n <= 0) {
+        return 0.0f;
+    }
+#if defined(__AVX512F__)
+    return ggml_sum_row_f32_avx512(n, x);
+#elif defined(__AVX2__)
+    return ggml_sum_row_f32_avx2(n, x);
+#else
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    int64_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        s0 += x[i + 0];
+        s1 += x[i + 1];
+        s2 += x[i + 2];
+        s3 += x[i + 3];
+    }
+    float sum = (s0 + s1) + (s2 + s3);
+    for (; i < n; ++i) {
+        sum += x[i];
+    }
+    return sum;
+#endif
+}
+
 static void ggml_compute_forward_sum_rows_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
 
     const ggml_tensor * src0 = dst->src[0];
-
-    if (params->ith != 0) {
-        return;
-    }
 
     GGML_ASSERT(src0->nb[0] == sizeof(float));
     GGML_ASSERT(dst->nb[0] == sizeof(float));
@@ -1590,14 +1809,79 @@ static void ggml_compute_forward_sum_rows_f32(
     GGML_ASSERT(ne2 == ne02);
     GGML_ASSERT(ne3 == ne03);
 
-    for (int64_t i3 = 0; i3 < ne03; i3++) {
-        for (int64_t i2 = 0; i2 < ne02; i2++) {
-            for (int64_t i1 = 0; i1 < ne01; i1++) {
-                float * src_row = (float *) ((char *) src0->data + i1*nb01 + i2*nb02 + i3*nb03);
-                float * dst_row = (float *) ((char *) dst->data  + i1*nb1  + i2*nb2  + i3*nb3);
-                float row_sum = 0;
-                ggml_vec_sum_f32(ne00, &row_sum, src_row);
-                dst_row[0] = row_sum;
+    if (params->use_ref || !ggml_cpu_sum_rows_mt_enabled()) {
+        if (params->ith != 0) {
+            return;
+        }
+        for (int64_t i3 = 0; i3 < ne03; i3++) {
+            for (int64_t i2 = 0; i2 < ne02; i2++) {
+                for (int64_t i1 = 0; i1 < ne01; i1++) {
+                    float * src_row = (float *) ((char *) src0->data + i1*nb01 + i2*nb02 + i3*nb03);
+                    float * dst_row = (float *) ((char *) dst->data  + i1*nb1  + i2*nb2  + i3*nb3);
+                    float row_sum = 0;
+                    ggml_vec_sum_f32(ne00, &row_sum, src_row);
+                    dst_row[0] = row_sum;
+                }
+            }
+        }
+        return;
+    }
+
+    const int64_t nr = ne01 * ne02 * ne03;
+    if (nr == 0) {
+        return;
+    }
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t dr  = (nr + nth - 1) / nth;
+    const int64_t ir0 = dr * ith;
+    const int64_t ir1 = MIN(ir0 + dr, nr);
+
+    if (ir0 >= ir1) {
+        return;
+    }
+
+    const bool contiguous =
+        nb01 == (size_t) ne00 * sizeof(float) &&
+        nb02 == (size_t) ne01 * nb01 &&
+        nb03 == (size_t) ne02 * nb02 &&
+        nb1  == sizeof(float) &&
+        nb2  == (size_t) ne1 * nb1 &&
+        nb3  == (size_t) ne2 * nb2;
+
+    if (contiguous) {
+        const float * src_base = (const float *) src0->data + ir0 * ne00;
+        float       * dst_base = (float *) dst->data + ir0;
+        const int64_t n_rows_th = ir1 - ir0;
+#if defined(__AVX512F__)
+        if (ne00 <= 16) {
+            ggml_sum_rows_short_contig_avx512(ne00, n_rows_th, src_base, dst_base);
+            return;
+        }
+#endif
+        for (int64_t ir = 0; ir < n_rows_th; ++ir) {
+            dst_base[ir] = ggml_sum_row_f32_fast(ne00, src_base + ir * ne00);
+        }
+        return;
+    }
+
+    int64_t i1 = ir0 % ne01;
+    int64_t t  = ir0 / ne01;
+    int64_t i2 = t % ne02;
+    int64_t i3 = t / ne02;
+
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const float * src_row = (const float *) ((const char *) src0->data + i1*nb01 + i2*nb02 + i3*nb03);
+        float       * dst_row = (float *)       ((char *)       dst->data  + i1*nb1  + i2*nb2  + i3*nb3);
+        dst_row[0] = ggml_sum_row_f32_fast(ne00, src_row);
+
+        if (++i1 == ne01) {
+            i1 = 0;
+            if (++i2 == ne02) {
+                i2 = 0;
+                ++i3;
             }
         }
     }
