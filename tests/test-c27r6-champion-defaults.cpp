@@ -247,9 +247,12 @@ static void test_must_stay_default_off_and_wave6() {
     CHECK(ggml_c27r6_default_llama_dspark_batch_slots("1")     == 1, "LLAMA_DSPARK_BATCH_SLOTS=1 -> 1 (opt-in)");
     CHECK(ggml_c27r6_default_llama_dspark_batch_slots("2")     == 2, "LLAMA_DSPARK_BATCH_SLOTS=2 -> 2 (opt-in)");
 
-    // Wave 6 MMID defaults preserved (GGML_HIP_MMID_TILED_SK / GGML_HIP_MMID_EXPERT_MMQ)
-    CHECK( ggml_mmid_tile_dispatch_detail::parse_bool_env_default_on(nullptr), "Wave6 MMID_TILED_SK/EXPERT_MMQ unset -> ON");
-    CHECK(!ggml_mmid_tile_dispatch_detail::parse_bool_env_default_on("0"),     "Wave6 MMID_TILED_SK/EXPERT_MMQ=0 -> OFF");
+    // Wave 6 MMID defaults reverted to OFF (GGML_HIP_MMID_TILED_SK / GGML_HIP_MMID_EXPERT_MMQ)
+    // per live MI210 WAVE6-MMID-UB-CEIL2-PERF-ABBA-MI210.json (0.281x-0.693x regression on 32x4 n=512)
+    CHECK(!ggml_mmid_tile_dispatch_detail::parse_bool_env_default_off(nullptr), "Wave9 MMID_TILED_SK/EXPERT_MMQ unset -> OFF (0)");
+    CHECK(!ggml_mmid_tile_dispatch_detail::parse_bool_env_default_off(""),      "Wave9 MMID_TILED_SK/EXPERT_MMQ empty -> OFF (0)");
+    CHECK(!ggml_mmid_tile_dispatch_detail::parse_bool_env_default_off("0"),     "Wave9 MMID_TILED_SK/EXPERT_MMQ=0 -> OFF");
+    CHECK( ggml_mmid_tile_dispatch_detail::parse_bool_env_default_off("1"),     "Wave9 MMID_TILED_SK/EXPERT_MMQ=1 -> opt-in ON");
 
     // Freshness marker non-empty
     CHECK(std::strcmp(GGML_C27R6_WAVE8_CHAMPION_DEFAULTS_MARKER,
@@ -297,9 +300,11 @@ static int run_child_live_check(const char * mode) {
         CHECK(get_iqk_fa() == expect_on, "live ggml_backend_cpu_set_iqk_fa() restores state");
     }
 
-    // 3. Live LLAMA_LSA_CPU must stay default OFF in clean env
+    // 3. Live LLAMA_LSA_CPU and Wave 6 MMID flags must stay default OFF in clean env
     if (expect_on) {
         CHECK(!llama_lsa_cpu::get_config().enabled, "live llama_lsa_cpu::get_config().enabled clean unset -> false");
+        CHECK(!ggml_mmid_tile_dispatch_detail::mmid_cdna2_tiled_sk_enabled(),   "live GGML_HIP_MMID_TILED_SK clean unset -> 0");
+        CHECK(!ggml_mmid_tile_dispatch_detail::mmid_cdna2_expert_mmq_enabled(), "live GGML_HIP_MMID_EXPERT_MMQ clean unset -> 0");
     }
 
     return g_failed == 0 ? 0 : 1;
@@ -345,6 +350,8 @@ static bool spawn_self_child(const char * self_exe, const char * mode) {
             "GGML_CUDA_AK_CONCAT_FLAT",
             "GGML_CUDA_INK2_FUSE",
             "GGML_HIP_MMID_COMPACT_WPR",
+            "GGML_HIP_MMID_TILED_SK",
+            "GGML_HIP_MMID_EXPERT_MMQ",
             "GGML_HIP_TOPK_MOE_STAGE",
             "GGML_HIP_I8PC",
             "GGML_HIP_GV_LDS_ALIAS",

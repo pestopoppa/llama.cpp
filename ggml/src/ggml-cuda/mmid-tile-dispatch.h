@@ -21,29 +21,30 @@
 //    dynamically load-balance active tiles (1.29x-2.0x better balance), eliminates tmp_fixup
 //    and fixup launch, and adds zero new kernels / zero spills.
 //
-// Env kill-switches (default ON; =0 restores exact Wave 5 / C27-r5 behavior):
-// - GGML_HIP_MMID_EXPERT_MMQ=1 (default ON)
-// - GGML_HIP_MMID_TILED_SK=1   (default ON)
+// Env opt-in flags (default OFF per live MI210 WAVE6-MMID-UB-CEIL2-PERF-ABBA-MI210.json
+// showing 0.281x-0.693x regressions on 32x4 n=512; =1 opts in for future 128x8-only gating):
+// - GGML_HIP_MMID_EXPERT_MMQ=0 (default OFF; =1 opt-in)
+// - GGML_HIP_MMID_TILED_SK=0   (default OFF; =1 opt-in)
 
 #include <cstdint>
 #include <cstdlib>
 
 namespace ggml_mmid_tile_dispatch_detail {
 
-inline bool parse_bool_env_default_on(const char * e) {
+inline bool parse_bool_env_default_off(const char * e) {
     if (e == nullptr || e[0] == '\0') {
-        return true;
+        return false;
     }
     return std::atoi(e) != 0;
 }
 
 inline bool mmid_cdna2_expert_mmq_enabled() {
-    static const bool on = parse_bool_env_default_on(std::getenv("GGML_HIP_MMID_EXPERT_MMQ"));
+    static const bool on = parse_bool_env_default_off(std::getenv("GGML_HIP_MMID_EXPERT_MMQ"));
     return on;
 }
 
 inline bool mmid_cdna2_tiled_sk_enabled() {
-    static const bool on = parse_bool_env_default_on(std::getenv("GGML_HIP_MMID_TILED_SK"));
+    static const bool on = parse_bool_env_default_off(std::getenv("GGML_HIP_MMID_TILED_SK"));
     return on;
 }
 

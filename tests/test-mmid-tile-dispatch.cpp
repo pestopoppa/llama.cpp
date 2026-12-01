@@ -29,11 +29,11 @@ static int g_fail = 0;
 } while (0)
 
 static void test_env_parsing() {
-    CHECK(parse_bool_env_default_on(nullptr) == true,  "env nullptr defaults ON");
-    CHECK(parse_bool_env_default_on("") == true,       "env empty defaults ON");
-    CHECK(parse_bool_env_default_on("1") == true,      "env '1' is ON");
-    CHECK(parse_bool_env_default_on("2") == true,      "env '2' is ON");
-    CHECK(parse_bool_env_default_on("0") == false,     "env '0' is OFF");
+    CHECK(parse_bool_env_default_off(nullptr) == false, "env nullptr defaults OFF (0)");
+    CHECK(parse_bool_env_default_off("") == false,      "env empty defaults OFF (0)");
+    CHECK(parse_bool_env_default_off("0") == false,     "env '0' is OFF");
+    CHECK(parse_bool_env_default_off("1") == true,      "env '1' is opt-in ON");
+    CHECK(parse_bool_env_default_off("2") == true,      "env '2' is opt-in ON");
 }
 
 static void test_expert_mmq_dispatch() {
