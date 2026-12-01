@@ -70,6 +70,7 @@
 #include "ggml-cuda/wkv.cuh"
 #include "ggml-cuda/gla.cuh"
 #include "ggml-cuda/gated_delta_net.cuh"
+#include "ggml-cuda/gdn-sublayer.cuh"
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
@@ -786,6 +787,25 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         CUDA_CHECK(cudaDeviceSynchronize());
         CUDA_CHECK(cudaFree(h20_src1_buf));
         h20_src1_buf = nullptr;
+    }
+    if (gdn_sublayer_conv_counts != nullptr || gdn_sublayer_rms_counts != nullptr || gdn_sublayer_rms_ss != nullptr) {
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        if (gdn_sublayer_conv_counts != nullptr) {
+            CUDA_CHECK(cudaFree(gdn_sublayer_conv_counts));
+            gdn_sublayer_conv_counts     = nullptr;
+            gdn_sublayer_conv_counts_cap = 0;
+        }
+        if (gdn_sublayer_rms_counts != nullptr) {
+            CUDA_CHECK(cudaFree(gdn_sublayer_rms_counts));
+            gdn_sublayer_rms_counts     = nullptr;
+            gdn_sublayer_rms_counts_cap = 0;
+        }
+        if (gdn_sublayer_rms_ss != nullptr) {
+            CUDA_CHECK(cudaFree(gdn_sublayer_rms_ss));
+            gdn_sublayer_rms_ss     = nullptr;
+            gdn_sublayer_rms_ss_cap = 0;
+        }
     }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
@@ -5075,8 +5095,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
             // AK-ASM-H13b: hyper-connection seam fusions (hc-fuse.cu). Single-stream graphs only.
             ggml_cuda_hc_plan hc_plan;
+            // C26-GDN-SUBLAYER: 10-op GDN decode/verify sub-layer fusion (gdn-sublayer.cu). Single-stream graphs only.
+            ggml_cuda_gdn_sublayer_plan gdn_sl_plan;
             if (stream_ctx.concurrent_events.empty()) {
                 ggml_cuda_hc_fuse_plan(cgraph, hc_plan);
+                ggml_cuda_gdn_sublayer_build_plan(cgraph, gdn_sl_plan, /*check_addresses=*/true);
             }
 
             std::vector<bool> nodes_fused(cgraph->n_nodes, false);
@@ -5132,6 +5155,17 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     const auto hc_it = hc_plan.anchors.find(node);
                     if (hc_it != hc_plan.anchors.end()) {
                         ggml_cuda_hc_fuse_run(*cuda_ctx, node, hc_it->second);
+                        continue;
+                    }
+                }
+
+                if (!gdn_sl_plan.anchors.empty()) {
+                    if (gdn_sl_plan.skip.count(node)) {
+                        continue;  // elided into a later GDN sub-layer anchor
+                    }
+                    const auto gdn_it = gdn_sl_plan.anchors.find(node);
+                    if (gdn_it != gdn_sl_plan.anchors.end()) {
+                        ggml_cuda_gdn_sublayer_run(*cuda_ctx, gdn_it->second);
                         continue;
                     }
                 }
@@ -5270,6 +5304,17 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                     properties_changed = true;
                 }
             }
+            // C26-GDN-SUBLAYER: invalidate captured HIP graph if GGML_HIP_GDN_SUBLAYER / CTAS mode changes.
+            {
+                const bool   sl_on = ggml_cuda_gdn_sublayer_enabled();
+                const char * ce    = sl_on ? getenv("GGML_HIP_GDN_SUBLAYER_CTAS") : nullptr;
+                const int    c_env = (ce != nullptr && (ce[0] == '1' || ce[0] == '2')) ? (ce[0] - '0') : 0;
+                const int    sl_m  = sl_on ? (1 | (c_env << 1)) : 0;
+                if (sl_m != graph->gdn_sublayer_mode) {
+                    graph->gdn_sublayer_mode = sl_m;
+                    properties_changed       = true;
+                }
+            }
 
             if (!graph->warmup_complete) {
                 // Warmup: need at least 2 calls with no property change on the 2nd call
@@ -5309,6 +5354,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     if (ggml_cuda_q8ip_any() && (!use_cuda_graph || cuda_graph_update_required)) {
         ggml_cuda_q8ip_prepare_graph(cgraph, cuda_ctx->stream());
+    }
+
+    if (!use_cuda_graph || cuda_graph_update_required) {
+        ggml_cuda_gdn_sublayer_prepare(*cuda_ctx, cgraph);
     }
 
     if (use_cuda_graph && cuda_graph_update_required) {
@@ -5448,6 +5497,18 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.expert_scale), match.dst);
             }
             i += match.node_count - 1;
+        }
+
+        // C26-GDN-SUBLAYER + #27301 add_alloc_dep: keep all dynamic sub-layer inputs (conv_st, qkv_t, alpha,
+        // beta, state_in, z_in) live until the fused anchor finishes so gallocr never reuses them prematurely.
+        if (ggml_cuda_gdn_sublayer_enabled()) {
+            ggml_cuda_gdn_sublayer_plan opt_sl_plan;
+            ggml_cuda_gdn_sublayer_build_plan(cgraph, opt_sl_plan, /*check_addresses=*/false);
+            for (const auto & kv : opt_sl_plan.anchors) {
+                for (ggml_tensor * root : kv.second.keep_live) {
+                    params->add_alloc_dep(params->user_data, root, kv.second.dst);
+                }
+            }
         }
     }
 
@@ -6782,6 +6843,10 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_gdn_fused_auto_cols") == 0) {
         return (void *)gdn_fused_auto_cols;
+    }
+    // C26-GDN-SUBLAYER test witness: fused 10-op GDN decode/verify sub-layer launches since process start
+    if (strcmp(name, "ggml_backend_cuda_gdn_sublayer_n_calls") == 0) {
+        return (void *)ggml_cuda_gdn_sublayer_n_calls;
     }
     // AK-ASM-H13b test witness: hc fused-kernel launches since process start
     if (strcmp(name, "ggml_backend_cuda_hc_fuse_n_calls") == 0) {

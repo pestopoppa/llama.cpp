@@ -1,0 +1,604 @@
+// test-gdn-sublayer-plan.cpp: CPU-only host planner, C7R buffer-lifetime guard, and scalar equivalence
+// unit test for C26-GDN-SUBLAYER (ggml/src/ggml-cuda/gdn-sublayer-plan.h).
+// Runs 100% on CPU (zero GPU calls).
+
+#include "ggml.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+
+#include "../ggml/src/ggml-cuda/gdn-sublayer-plan.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <vector>
+
+namespace {
+
+static float f32_silu(float x) { return x / (1.0f + std::exp(-x)); }
+static float f32_sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
+static float f32_softplus(float x) { return (x > 20.0f) ? x : std::log(1.0f + std::exp(x)); }
+
+struct sublayer_case {
+    int64_t   S_v          = 128;
+    int64_t   H_k          = 16;
+    int64_t   H_v          = 48;
+    int64_t   T            = 1;
+    int64_t   B            = 1;
+    int       K_state      = 1;
+    int       K_conv       = 1;
+    ggml_type state_type   = GGML_TYPE_F32;
+    bool      snap_inplace = false;
+    bool      with_intervening = true;
+    bool      inplace_conv = false;
+    bool      inplace_state = false;
+    bool      add_extra_ci_consumer = false;
+};
+
+struct built_graph {
+    ggml_context * ctx   = nullptr;
+    ggml_cgraph  * gf    = nullptr;
+    ggml_tensor  * anchor = nullptr;
+    ggml_tensor  * conv_st = nullptr;
+    ggml_tensor  * qkv_mixed = nullptr;
+    ggml_tensor  * conv_w = nullptr;
+    ggml_tensor  * alpha_in = nullptr;
+    ggml_tensor  * dt = nullptr;
+    ggml_tensor  * a = nullptr;
+    ggml_tensor  * beta_in = nullptr;
+    ggml_tensor  * state_in = nullptr;
+    ggml_tensor  * norm_w = nullptr;
+    ggml_tensor  * z_in = nullptr;
+    ggml_tensor  * conv_cache = nullptr;
+    ggml_tensor  * ssm_cache = nullptr;
+    ggml_tensor  * dummy_mid = nullptr;
+    ggml_tensor  * extra_consumer = nullptr;
+    int64_t        mem_size = 4;
+    int64_t        kv_head  = 0;
+};
+
+// Build an exact qwen35.cpp / delta-net-base.cpp GDN sub-layer graph
+static built_graph build_qwen35_sublayer(const sublayer_case & cfg) {
+    built_graph g;
+    const int64_t d_conv = 4;
+    const int64_t nk     = d_conv - 1;
+    const int64_t C      = 2 * cfg.H_k * cfg.S_v + cfg.H_v * cfg.S_v;
+    const int64_t D      = cfg.S_v * cfg.S_v * cfg.H_v;
+    g.mem_size           = std::max<int64_t>(cfg.B + 2, 4);
+    g.kv_head            = 0;
+
+    const size_t ctx_size = 256 * ggml_tensor_overhead() + ggml_graph_overhead();
+    ggml_init_params ip = { ctx_size, nullptr, true };
+    g.ctx = ggml_init(ip);
+    g.gf  = ggml_new_graph(g.ctx);
+
+    // Leaf inputs (representing weights & cache buffers)
+    ggml_tensor * leaf_conv_st = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, nk * C, cfg.B);
+    ggml_tensor * leaf_qkv     = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, C, cfg.T * cfg.B);
+    ggml_tensor * leaf_alpha   = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, cfg.H_v, cfg.T * cfg.B);
+    ggml_tensor * leaf_beta    = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, cfg.H_v, cfg.T * cfg.B);
+    ggml_tensor * leaf_state   = ggml_new_tensor_2d(g.ctx, cfg.state_type, D, cfg.B);
+    ggml_tensor * leaf_z       = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, cfg.S_v * cfg.H_v, cfg.T * cfg.B);
+
+    g.conv_w   = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, d_conv, C);
+    g.dt       = ggml_new_tensor_1d(g.ctx, GGML_TYPE_F32, cfg.H_v);
+    g.a        = ggml_new_tensor_1d(g.ctx, GGML_TYPE_F32, cfg.H_v);
+    g.norm_w   = ggml_new_tensor_1d(g.ctx, GGML_TYPE_F32, cfg.S_v);
+    g.conv_cache = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, nk * C, g.mem_size * std::max(cfg.K_conv, 1));
+    g.ssm_cache  = ggml_new_tensor_2d(g.ctx, cfg.state_type, D, g.mem_size * std::max(cfg.K_state, 1));
+
+    // Dynamic producers mimicking MUL_MAT / build_rs outputs (so gallocr manages their lifetimes)
+    g.qkv_mixed = ggml_scale(g.ctx, leaf_qkv, 1.0f);
+    ggml_tensor * qkv_3d = ggml_reshape_3d(g.ctx, g.qkv_mixed, C, cfg.T, cfg.B);
+
+    g.z_in = ggml_scale(g.ctx, leaf_z, 1.0f);
+    ggml_build_forward_expand(g.gf, g.z_in);
+
+    g.beta_in = ggml_scale(g.ctx, leaf_beta, 1.0f);
+    ggml_tensor * beta_4d  = ggml_reshape_4d(g.ctx, g.beta_in, 1, cfg.H_v, cfg.T, cfg.B);
+    ggml_tensor * beta_sig = ggml_sigmoid(g.ctx, beta_4d);
+
+    g.alpha_in = ggml_scale(g.ctx, leaf_alpha, 1.0f);
+    ggml_tensor * alpha_3d = ggml_reshape_3d(g.ctx, g.alpha_in, cfg.H_v, cfg.T, cfg.B);
+    ggml_tensor * alpha_b  = ggml_add(g.ctx, alpha_3d, g.dt);
+    ggml_tensor * alpha_sp = ggml_softplus(g.ctx, alpha_b);
+    ggml_tensor * gate     = ggml_mul(g.ctx, alpha_sp, g.a);
+    gate = ggml_reshape_4d(g.ctx, gate, 1, cfg.H_v, cfg.T, cfg.B);
+
+    // Conv state gather + concat + K_conv rollback CPYs
+    ggml_tensor * conv_st_src = cfg.inplace_conv
+        ? ggml_view_2d(g.ctx, g.conv_cache, nk * C, cfg.B, g.conv_cache->nb[1], 0)
+        : ggml_scale(g.ctx, leaf_conv_st, 1.0f);
+    g.conv_st = ggml_reshape_3d(g.ctx, conv_st_src, nk, C, cfg.B);
+    ggml_tensor * qkv_t = ggml_transpose(g.ctx, qkv_3d);
+    ggml_tensor * conv_input = ggml_concat(g.ctx, g.conv_st, qkv_t, 0);
+
+    const size_t conv_row_sz = ggml_row_size(GGML_TYPE_F32, nk * C);
+    for (int t = 1; t <= cfg.K_conv; ++t) {
+        const int64_t s_idx  = std::max<int64_t>(0, conv_input->ne[0] - nk - cfg.K_conv + t);
+        const int64_t s_slot = cfg.K_conv - t;
+        ggml_tensor * last = ggml_view_3d(g.ctx, conv_input, nk, C, cfg.B,
+                conv_input->nb[1], conv_input->nb[2], ggml_row_size(GGML_TYPE_F32, s_idx));
+        ggml_tensor * upd = ggml_view_2d(g.ctx, g.conv_cache, nk * C, cfg.B,
+                g.conv_cache->nb[1], (s_slot * g.mem_size + g.kv_head) * conv_row_sz);
+        ggml_build_forward_expand(g.gf, ggml_cpy(g.ctx, last, upd));
+    }
+
+    if (cfg.add_extra_ci_consumer) {
+        g.extra_consumer = ggml_scale(g.ctx, conv_input, 0.5f);
+        ggml_build_forward_expand(g.gf, g.extra_consumer);
+    }
+
+    // Intervening node mimicking build_rs(ssm_states_all) between conv_cpy and GDN
+    if (cfg.with_intervening) {
+        ggml_tensor * tmp = ggml_new_tensor_1d(g.ctx, GGML_TYPE_F32, 64);
+        g.dummy_mid = ggml_scale(g.ctx, tmp, 2.0f);
+        ggml_build_forward_expand(g.gf, g.dummy_mid);
+    }
+
+    ggml_tensor * state_src = cfg.inplace_state
+        ? ggml_view_2d(g.ctx, g.ssm_cache, D, cfg.B, g.ssm_cache->nb[1], 0)
+        : (cfg.state_type == GGML_TYPE_F32 ? ggml_scale(g.ctx, leaf_state, 1.0f) : leaf_state);
+    g.state_in = ggml_reshape_4d(g.ctx, state_src, cfg.S_v, cfg.S_v, cfg.H_v, cfg.B);
+
+    ggml_tensor * conv_raw  = ggml_ssm_conv(g.ctx, conv_input, g.conv_w);
+    ggml_tensor * conv_silu = ggml_silu(g.ctx, conv_raw);
+
+    const size_t nb1_qkv = ggml_row_size(GGML_TYPE_F32, C);
+    ggml_tensor * q_conv = ggml_view_4d(g.ctx, conv_silu, cfg.S_v, cfg.H_k, cfg.T, cfg.B,
+            ggml_row_size(GGML_TYPE_F32, cfg.S_v), nb1_qkv, nb1_qkv * cfg.T, 0);
+    ggml_tensor * k_conv = ggml_view_4d(g.ctx, conv_silu, cfg.S_v, cfg.H_k, cfg.T, cfg.B,
+            ggml_row_size(GGML_TYPE_F32, cfg.S_v), nb1_qkv, nb1_qkv * cfg.T,
+            ggml_row_size(GGML_TYPE_F32, cfg.S_v * cfg.H_k));
+    ggml_tensor * v_conv = ggml_view_4d(g.ctx, conv_silu, cfg.S_v, cfg.H_v, cfg.T, cfg.B,
+            ggml_row_size(GGML_TYPE_F32, cfg.S_v), nb1_qkv, nb1_qkv * cfg.T,
+            ggml_row_size(GGML_TYPE_F32, 2 * cfg.S_v * cfg.H_k));
+
+    q_conv = ggml_l2_norm(g.ctx, q_conv, 1e-6f);
+    k_conv = ggml_l2_norm(g.ctx, k_conv, 1e-6f);
+
+    ggml_tensor * gdn_out = ggml_gated_delta_net(g.ctx, q_conv, k_conv, v_conv, gate, beta_sig, g.state_in, cfg.K_state);
+    ggml_tensor * output  = ggml_view_4d(g.ctx, gdn_out, cfg.S_v, cfg.H_v, cfg.T, cfg.B,
+            ggml_row_size(gdn_out->type, cfg.S_v),
+            ggml_row_size(gdn_out->type, cfg.S_v * cfg.H_v),
+            ggml_row_size(gdn_out->type, cfg.S_v * cfg.H_v * cfg.T), 0);
+
+    const size_t esz          = ggml_type_size(cfg.state_type);
+    const size_t ssm_row_sz   = (size_t) D * esz;
+    const size_t out_bytes    = ggml_row_size(gdn_out->type, cfg.S_v * cfg.H_v * cfg.T * cfg.B);
+    const int64_t n_written   = std::min<int64_t>(cfg.T, cfg.K_state);
+
+    if (cfg.K_state == 1) {
+        ggml_tensor * new_state = ggml_view_4d(g.ctx, gdn_out, cfg.S_v, cfg.S_v, cfg.H_v, cfg.B,
+                ggml_row_size(gdn_out->type, cfg.S_v),
+                ggml_row_size(gdn_out->type, cfg.S_v * cfg.S_v),
+                ggml_row_size(gdn_out->type, cfg.S_v * cfg.S_v * cfg.H_v),
+                out_bytes);
+        ggml_tensor * sdst = ggml_view_2d(g.ctx, g.ssm_cache, D, cfg.B, g.ssm_cache->nb[1], g.kv_head * ssm_row_sz);
+        ggml_build_forward_expand(g.gf, ggml_cpy(g.ctx, new_state, sdst));
+    } else {
+        ggml_tensor * src = ggml_view_3d(g.ctx, gdn_out, D, cfg.B, n_written,
+                ggml_row_size(gdn_out->type, D),
+                ggml_row_size(gdn_out->type, D * cfg.B),
+                out_bytes);
+        ggml_tensor * dst = ggml_view_3d(g.ctx, g.ssm_cache, D, cfg.B, n_written,
+                g.ssm_cache->nb[1], (size_t) g.mem_size * ssm_row_sz, (size_t) g.kv_head * ssm_row_sz);
+        if (cfg.snap_inplace && cfg.state_type == GGML_TYPE_F32) {
+            ggml_gated_delta_net_set_snap_dst(gdn_out, dst);
+            ggml_build_forward_expand(g.gf, gdn_out);
+        } else {
+            ggml_build_forward_expand(g.gf, ggml_cpy(g.ctx, src, dst));
+        }
+    }
+
+    if (output->type != GGML_TYPE_F32) {
+        output = ggml_cast(g.ctx, output, GGML_TYPE_F32);
+    }
+
+    ggml_tensor * z_4d   = ggml_reshape_4d(g.ctx, g.z_in, cfg.S_v, cfg.H_v, cfg.T, cfg.B);
+    ggml_tensor * rms    = ggml_rms_norm(g.ctx, output, 1e-6f);
+    ggml_tensor * nw     = ggml_mul(g.ctx, rms, g.norm_w);
+    ggml_tensor * sl     = ggml_silu(g.ctx, z_4d);
+    g.anchor             = ggml_mul(g.ctx, nw, sl);
+    ggml_set_output(g.anchor);
+    ggml_build_forward_expand(g.gf, g.anchor);
+
+    return g;
+}
+
+// Scalar CPU mirror of gdn_sublayer_cuda using ONLY the anchor descriptor extracted by the planner
+static void run_scalar_mirror(const ggml_cuda_gdn_sublayer_anchor & an) {
+    const int64_t S = an.S_v, H_k = an.H_k, H_v = an.H_v, C = an.C, T = an.T, B = an.B;
+    const int64_t st_s1 = (int64_t) (an.conv_st->nb[1] / sizeof(float));
+    const int64_t st_s2 = (int64_t) (an.conv_st->nb[2] / sizeof(float));
+    const int64_t qkv_s0 = (int64_t) (an.qkv_t->nb[0] / sizeof(float));
+    const int64_t qkv_s1 = (int64_t) (an.qkv_t->nb[1] / sizeof(float));
+    const int64_t qkv_s2 = (int64_t) (an.qkv_t->nb[2] / sizeof(float));
+    const int64_t w_s1   = (int64_t) (an.conv_w->nb[1] / sizeof(float));
+    const int64_t z_s1   = (int64_t) (an.z_in->nb[1] / sizeof(float));
+
+    const float * conv_st = (const float *) an.conv_st->data;
+    const float * qkv     = (const float *) an.qkv_t->data;
+    const float * conv_w  = (const float *) an.conv_w->data;
+    const float * alpha   = (const float *) an.alpha->data;
+    const float * dt      = (const float *) an.dt->data;
+    const float * a       = (const float *) an.a->data;
+    const float * beta    = (const float *) an.beta->data;
+    const float * st_in   = (const float *) an.state_in->data;
+    const float * norm_w  = (const float *) an.norm_w->data;
+    const float * z_in    = (const float *) an.z_in->data;
+    float *       dst     = (float *) an.dst->data;
+    float *       st_dst  = (float *) ((char *) an.state_dst->data + an.state_dst_off);
+
+    // Snapshot conv_st first (simulating register hi0..2 before atomicInc writeback)
+    std::vector<float> hi_copy((size_t) B * C * 3);
+    for (int64_t b = 0; b < B; ++b) {
+        for (int64_t ch = 0; ch < C; ++ch) {
+            for (int j = 0; j < 3; ++j) {
+                hi_copy[(b * C + ch) * 3 + j] = conv_st[b * st_s2 + ch * st_s1 + j];
+            }
+        }
+    }
+
+    // 1. Conv + SiLU + conv_state writeback
+    std::vector<float> conv_y((size_t) B * T * C);
+    for (int64_t b = 0; b < B; ++b) {
+        for (int64_t ch = 0; ch < C; ++ch) {
+            float x0 = hi_copy[(b * C + ch) * 3 + 0];
+            float x1 = hi_copy[(b * C + ch) * 3 + 1];
+            float x2 = hi_copy[(b * C + ch) * 3 + 2];
+            const float * wp = conv_w + ch * w_s1;
+            for (int64_t t = 0; t < T; ++t) {
+                const float x3 = qkv[b * qkv_s2 + ch * qkv_s1 + t * qkv_s0];
+                const float sum = x0 * wp[0] + x1 * wp[1] + x2 * wp[2] + x3 * wp[3];
+                conv_y[(b * T + t) * C + ch] = f32_silu(sum);
+                x0 = x1; x1 = x2; x2 = x3;
+            }
+            for (int k = 0; k < an.K_conv; ++k) {
+                float * cd = (float *) an.conv_dst[k]->data + b * an.conv_dst_s1[k] + ch * 3;
+                for (int j = 0; j < 3; ++j) {
+                    const int idx = an.conv_sidx[k] + j;
+                    if (idx < 3) cd[j] = hi_copy[(b * C + ch) * 3 + idx];
+                    else         cd[j] = qkv[b * qkv_s2 + ch * qkv_s1 + (idx - 3) * qkv_s0];
+                }
+            }
+        }
+    }
+
+    // 2. Per-head recurrence + gated RMSNorm
+    const float scale = 1.0f / std::sqrt((float) S);
+    for (int64_t b = 0; b < B; ++b) {
+        for (int64_t hv = 0; hv < H_v; ++hv) {
+            const int64_t hk = hv % H_k;
+            const int64_t sh = (b * H_v + hv) * S * S;
+            std::vector<float> state(st_in + sh, st_in + sh + S * S);
+
+            for (int64_t t = 0; t < T; ++t) {
+                std::vector<float> q(S), k(S), v(S);
+                float qss = 0.0f, kss = 0.0f;
+                for (int64_t i = 0; i < S; ++i) {
+                    q[i] = conv_y[(b * T + t) * C + an.q_off + hk * S + i];
+                    k[i] = conv_y[(b * T + t) * C + an.k_off + hk * S + i];
+                    v[i] = conv_y[(b * T + t) * C + an.v_off + hv * S + i];
+                    qss += q[i] * q[i];
+                    kss += k[i] * k[i];
+                }
+                const float qr = 1.0f / std::sqrt(std::max(qss, an.eps_q * an.eps_q));
+                const float kr = 1.0f / std::sqrt(std::max(kss, an.eps_k * an.eps_k));
+                for (int64_t i = 0; i < S; ++i) { q[i] *= qr; k[i] *= kr; }
+
+                const int64_t gi = (b * T + t) * H_v + hv;
+                const float eg   = std::exp(f32_softplus(alpha[gi] + dt[hv]) * a[hv]);
+                const float bv   = f32_sigmoid(beta[gi]);
+
+                std::vector<float> o(S);
+                float oss = 0.0f;
+                for (int64_t c = 0; c < S; ++c) {
+                    float sk = 0.0f, sq = 0.0f;
+                    for (int64_t r = 0; r < S; ++r) {
+                        sk += state[c * S + r] * k[r];
+                        sq += state[c * S + r] * q[r];
+                    }
+                    float kq = 0.0f;
+                    for (int64_t r = 0; r < S; ++r) kq += k[r] * q[r];
+                    const float delta = (v[c] - eg * sk) * bv;
+                    o[c] = (eg * sq + delta * kq) * scale;
+                    oss += o[c] * o[c];
+                    for (int64_t r = 0; r < S; ++r) {
+                        state[c * S + r] = eg * state[c * S + r] + delta * k[r];
+                    }
+                }
+                const float rsc = 1.0f / std::sqrt(oss / (float) S + an.eps_rms);
+                const int64_t row = (b * T + t) * H_v + hv;
+                for (int64_t c = 0; c < S; ++c) {
+                    dst[row * S + c] = f32_silu(z_in[row * z_s1 + c]) * (rsc * o[c] * norm_w[c]);
+                }
+
+                const int slot = (int) (T - 1 - t);
+                if (an.K_state > 1 && slot < an.K_state) {
+                    float * out_p = st_dst + (int64_t) slot * an.state_slot_stride + sh;
+                    std::memcpy(out_p, state.data(), (size_t) S * S * sizeof(float));
+                }
+            }
+            if (an.K_state == 1) {
+                std::memcpy(st_dst + sh, state.data(), (size_t) S * S * sizeof(float));
+            }
+        }
+    }
+}
+
+static bool test_case_equivalence(const char * label, const sublayer_case & cfg, int expect_ops) {
+    built_graph g = build_qwen35_sublayer(cfg);
+
+    // 1. Pre-allocation plan (as in graph_optimize)
+    ggml_cuda_gdn_sublayer_plan opt_plan;
+    ggml_gdn_sublayer_plan_build(g.gf, opt_plan, /*check_addresses=*/false);
+    if (opt_plan.anchors.size() != 1) {
+        fprintf(stderr, "FAIL [%s]: opt_plan matched %zu anchors (expected 1)\n", label, opt_plan.anchors.size());
+        ggml_free(g.ctx);
+        return false;
+    }
+    const auto & an_opt = opt_plan.anchors.at(g.anchor);
+    if (an_opt.ops_fused != expect_ops) {
+        fprintf(stderr, "FAIL [%s]: ops_fused=%d (expected %d)\n", label, an_opt.ops_fused, expect_ops);
+        ggml_free(g.ctx);
+        return false;
+    }
+
+    // Allocate all tensors separately on CPU backend (mimicking add_alloc_dep live buffers)
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(g.ctx, cpu);
+
+    // Populate random deterministic inputs
+    std::mt19937 rng(42 + (unsigned) cfg.T * 17 + (unsigned) cfg.K_state * 31);
+    std::uniform_real_distribution<float> dist(-0.3f, 0.3f);
+    auto fill_f32 = [&](ggml_tensor * t, float lo, float hi) {
+        std::uniform_real_distribution<float> d(lo, hi);
+        float * p = (float *) t->data;
+        const int64_t n = ggml_nelements(t);
+        for (int64_t i = 0; i < n; ++i) p[i] = d(rng);
+    };
+    for (int i = 0; i < g.gf->n_leafs; ++i) {
+        ggml_tensor * lf = g.gf->leafs[i];
+        if (lf->type == GGML_TYPE_F32) {
+            fill_f32(lf, -0.3f, 0.3f);
+        } else if (lf->type == GGML_TYPE_BF16) {
+            uint16_t * p = (uint16_t *) lf->data;
+            for (int64_t j = 0; j < ggml_nelements(lf); ++j) {
+                float v = dist(rng);
+                uint32_t u; std::memcpy(&u, &v, 4);
+                p[j] = (uint16_t) (u >> 16);
+            }
+        }
+    }
+    fill_f32(g.a, -1.2f, -0.2f);
+    fill_f32(g.dt, -0.2f, 0.2f);
+    fill_f32(g.norm_w, 0.5f, 1.5f);
+
+    // 2. Post-allocation plan with C7R address verification
+    ggml_cuda_gdn_sublayer_plan run_plan;
+    ggml_gdn_sublayer_plan_build(g.gf, run_plan, /*check_addresses=*/true);
+    if (run_plan.anchors.size() != 1 || run_plan.n_unsafe != 0) {
+        fprintf(stderr, "FAIL [%s]: run_plan anchors=%zu n_unsafe=%d last_fail=%d\n",
+                label, run_plan.anchors.size(), run_plan.n_unsafe, run_plan.last_fail);
+        ggml_backend_buffer_free(buf);
+        ggml_backend_free(cpu);
+        ggml_free(g.ctx);
+        return false;
+    }
+
+    // 3. For F32 cases, verify scalar CPU mirror matches unfused ggml CPU backend execution!
+    if (cfg.state_type == GGML_TYPE_F32) {
+        // Save initial caches before unfused run
+        std::vector<float> conv_init(ggml_nelements(g.conv_cache));
+        std::vector<float> ssm_init(ggml_nelements(g.ssm_cache));
+        std::memcpy(conv_init.data(), g.conv_cache->data, ggml_nbytes(g.conv_cache));
+        std::memcpy(ssm_init.data(), g.ssm_cache->data, ggml_nbytes(g.ssm_cache));
+
+        // Run unfused CPU graph
+        ggml_backend_graph_compute(cpu, g.gf);
+        std::vector<float> ref_o(ggml_nelements(g.anchor));
+        std::vector<float> ref_conv(ggml_nelements(g.conv_cache));
+        std::vector<float> ref_ssm(ggml_nelements(g.ssm_cache));
+        std::memcpy(ref_o.data(), g.anchor->data, ggml_nbytes(g.anchor));
+        std::memcpy(ref_conv.data(), g.conv_cache->data, ggml_nbytes(g.conv_cache));
+        std::memcpy(ref_ssm.data(), g.ssm_cache->data, ggml_nbytes(g.ssm_cache));
+
+        // Restore caches and zero output, then run ONLY non-skipped nodes + scalar mirror at anchor!
+        std::memcpy(g.conv_cache->data, conv_init.data(), ggml_nbytes(g.conv_cache));
+        std::memcpy(g.ssm_cache->data, ssm_init.data(), ggml_nbytes(g.ssm_cache));
+        std::memset(g.anchor->data, 0, ggml_nbytes(g.anchor));
+
+        // Recompute non-skipped producer nodes (scale ops) via unfused single-op subgraphs or direct copy
+        // (Actually all non-skipped scale producers already hold their exact outputs from the unfused pass,
+        // and we didn't overwrite them! Just run the scalar mirror!)
+        run_scalar_mirror(run_plan.anchors.at(g.anchor));
+
+        auto max_abs = [](const std::vector<float> & a, const float * b) {
+            float m = 0.0f;
+            for (size_t i = 0; i < a.size(); ++i) m = std::max(m, std::fabs(a[i] - b[i]));
+            return m;
+        };
+        const float o_err    = max_abs(ref_o, (const float *) g.anchor->data);
+        const float conv_err = max_abs(ref_conv, (const float *) g.conv_cache->data);
+        const float ssm_err  = max_abs(ref_ssm, (const float *) g.ssm_cache->data);
+        if (o_err > 1e-5f || conv_err > 1e-6f || ssm_err > 1e-5f) {
+            fprintf(stderr, "FAIL [%s]: scalar mirror mismatch: o_err=%.3e conv_err=%.3e ssm_err=%.3e\n",
+                    label, o_err, conv_err, ssm_err);
+            ggml_backend_buffer_free(buf);
+            ggml_backend_free(cpu);
+            ggml_free(g.ctx);
+            return false;
+        }
+        printf("PASS [%s]: ops_fused=%d keep_live=%zu o_err=%.2e ssm_err=%.2e conv_err=%.2e\n",
+               label, an_opt.ops_fused, an_opt.keep_live.size(), o_err, ssm_err, conv_err);
+    } else {
+        printf("PASS [%s]: ops_fused=%d keep_live=%zu state_type=BF16\n",
+               label, an_opt.ops_fused, an_opt.keep_live.size());
+    }
+
+    ggml_backend_buffer_free(buf);
+    ggml_backend_free(cpu);
+    ggml_free(g.ctx);
+    return true;
+}
+
+static bool test_hazards() {
+    // Hazard 1: T = 17 (> GDN_SUBLAYER_TMAX) -> unmatched
+    {
+        sublayer_case cfg;
+        cfg.S_v = 64; cfg.H_k = 2; cfg.H_v = 4; cfg.T = 17; cfg.B = 1;
+        built_graph g = build_qwen35_sublayer(cfg);
+        ggml_cuda_gdn_sublayer_plan plan;
+        ggml_gdn_sublayer_plan_build(g.gf, plan, false);
+        if (!plan.anchors.empty()) {
+            fprintf(stderr, "FAIL [hazard T=17]: unexpectedly matched\n");
+            ggml_free(g.ctx);
+            return false;
+        }
+        ggml_free(g.ctx);
+        printf("PASS [hazard T=17]: cleanly unmatched\n");
+    }
+
+    // Hazard 2: extra consumer on conv_input -> unmatched
+    {
+        sublayer_case cfg;
+        cfg.S_v = 64; cfg.H_k = 2; cfg.H_v = 4; cfg.T = 4; cfg.B = 1;
+        cfg.add_extra_ci_consumer = true;
+        built_graph g = build_qwen35_sublayer(cfg);
+        ggml_cuda_gdn_sublayer_plan plan;
+        ggml_gdn_sublayer_plan_build(g.gf, plan, false);
+        if (!plan.anchors.empty()) {
+            fprintf(stderr, "FAIL [hazard extra conv_input consumer]: unexpectedly matched\n");
+            ggml_free(g.ctx);
+            return false;
+        }
+        ggml_free(g.ctx);
+        printf("PASS [hazard extra conv_input consumer]: cleanly unmatched\n");
+    }
+
+    // Hazards 3..6: C7R planted address-overlap & alignment hazards
+    auto run_c7r_hazard = [](const char * name, int mode, int expect_fail) -> bool {
+        sublayer_case cfg;
+        cfg.S_v = 64; cfg.H_k = 2; cfg.H_v = 4; cfg.T = 4; cfg.B = 1; cfg.K_conv = 1; cfg.K_state = 1;
+        built_graph g = build_qwen35_sublayer(cfg);
+        ggml_backend_t cpu = ggml_backend_cpu_init();
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(g.ctx, cpu);
+
+        if (mode == 1) {
+            // Intervening node dummy_mid overwrites qkv_mixed buffer
+            g.dummy_mid->data = g.qkv_mixed->data;
+        } else if (mode == 2) {
+            // anchor dst aliases z_in
+            g.anchor->data = g.z_in->data;
+        } else if (mode == 3) {
+            // conv_dst[0] overlaps qkv_mixed (only conv_st is allowed to alias conv_dst)
+            for (int i = 0; i < g.gf->n_nodes; ++i) {
+                ggml_tensor * n = g.gf->nodes[i];
+                if (n->op == GGML_OP_CPY && n->src[1] && n->src[1]->view_src == g.conv_cache) {
+                    n->src[1]->data = g.qkv_mixed->data;
+                    break;
+                }
+            }
+        } else if (mode == 4) {
+            // state_in misaligned (+4 bytes, violates 16-byte float4 alignment)
+            g.state_in->data = (char *) g.state_in->data + 4;
+        } else if (mode == 5) {
+            // Intervening node dummy_mid reads conv_dst[0] between conv_cpy and anchor
+            g.dummy_mid->src[0]->data = g.conv_cache->data;
+        }
+
+        ggml_cuda_gdn_sublayer_plan plan;
+        ggml_gdn_sublayer_plan_build(g.gf, plan, /*check_addresses=*/true);
+        const bool ok = plan.anchors.empty() && plan.n_unsafe == 1 && plan.last_fail == expect_fail;
+        if (!ok) {
+            fprintf(stderr, "FAIL [%s]: anchors=%zu n_unsafe=%d last_fail=%d (expected fail=%d)\n",
+                    name, plan.anchors.size(), plan.n_unsafe, plan.last_fail, expect_fail);
+        } else {
+            printf("PASS [%s]: C7R rejected with rc=%d\n", name, plan.last_fail);
+        }
+        ggml_backend_buffer_free(buf);
+        ggml_backend_free(cpu);
+        ggml_free(g.ctx);
+        return ok;
+    };
+
+    if (!run_c7r_hazard("hazard C7R mid overwrites qkv", 1, 71)) return false;
+    if (!run_c7r_hazard("hazard C7R dst overlaps z_in",  2, 19)) return false;
+    if (!run_c7r_hazard("hazard C7R conv_dst overlaps qkv", 3, 51)) return false;
+    if (!run_c7r_hazard("hazard C7R state_in misaligned", 4, 2)) return false;
+    if (!run_c7r_hazard("hazard C7R mid reads conv_dst", 5, 83)) return false;
+
+    return true;
+}
+
+} // namespace
+
+int main() {
+    bool ok = true;
+
+    // 1. Qwen3.8-27B decode (S_v=128, H_k=16, H_v=48, T=1, K=1) — compact H_k=4, H_v=12 for fast scalar mirror,
+    //    plus full 27B geometry (H_k=16, H_v=48) plan check!
+    {
+        sublayer_case c;
+        c.S_v = 128; c.H_k = 4; c.H_v = 12; c.T = 1; c.B = 1; c.K_state = 1; c.K_conv = 1;
+        ok &= test_case_equivalence("decode_T1_K1_F32", c, 16);
+    }
+    {
+        sublayer_case c;
+        c.S_v = 128; c.H_k = 16; c.H_v = 48; c.T = 1; c.B = 1; c.K_state = 1; c.K_conv = 1;
+        ok &= test_case_equivalence("27B_decode_T1_K1_F32", c, 16);
+    }
+    // 2. DFlash2 verify (T=8, K=8, B=1 and T=7, K=8, B=2)
+    {
+        sublayer_case c;
+        c.S_v = 128; c.H_k = 4; c.H_v = 12; c.T = 8; c.B = 1; c.K_state = 8; c.K_conv = 8;
+        ok &= test_case_equivalence("dflash2_T8_K8_B1_F32", c, 23);
+    }
+    {
+        sublayer_case c;
+        c.S_v = 128; c.H_k = 2; c.H_v = 6; c.T = 7; c.B = 2; c.K_state = 8; c.K_conv = 8;
+        ok &= test_case_equivalence("dflash2_T7_K8_B2_F32", c, 23);
+    }
+    // 3. T=16 multi-chunk (chunk 0 + chunk 1)
+    {
+        sublayer_case c;
+        c.S_v = 64; c.H_k = 2; c.H_v = 6; c.T = 16; c.B = 1; c.K_state = 1; c.K_conv = 1;
+        ok &= test_case_equivalence("multichunk_T16_Sv64_F32", c, 16);
+    }
+    // 4. In-place conv_st & state_in aliases (allowed!)
+    {
+        sublayer_case c;
+        c.S_v = 64; c.H_k = 2; c.H_v = 6; c.T = 4; c.B = 1; c.K_state = 1; c.K_conv = 1;
+        c.inplace_conv = true; c.inplace_state = true;
+        ok &= test_case_equivalence("inplace_conv_and_state_T4_K1", c, 16);
+    }
+    // 5. snap_inplace (gdn->src[7])
+    {
+        sublayer_case c;
+        c.S_v = 64; c.H_k = 2; c.H_v = 6; c.T = 8; c.B = 1; c.K_state = 8; c.K_conv = 8;
+        c.snap_inplace = true;
+        ok &= test_case_equivalence("snap_inplace_T8_K8_F32", c, 22);
+    }
+    // 6. BF16 state + ggml_cast
+    {
+        sublayer_case c;
+        c.S_v = 128; c.H_k = 16; c.H_v = 48; c.T = 8; c.B = 1; c.K_state = 8; c.K_conv = 8;
+        c.state_type = GGML_TYPE_BF16;
+        ok &= test_case_equivalence("27B_dflash2_T8_K8_BF16", c, 24);
+    }
+    // 7. Hazards
+    ok &= test_hazards();
+
+    if (!ok) {
+        fprintf(stderr, "test-gdn-sublayer-plan: FAILED\n");
+        return 1;
+    }
+    printf("test-gdn-sublayer-plan: ALL PASSED\n");
+    return 0;
+}

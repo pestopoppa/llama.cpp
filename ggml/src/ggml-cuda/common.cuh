@@ -1264,6 +1264,8 @@ struct ggml_cuda_graph {
     // AK-ASM-H5-PORT graph mode: signature of the host-side FA asm/CK decisions (mask kind, effective KV length)
     // baked into the captured kernargs; a change forces the same path as a node-property change
     uint64_t fa_asm_sig = 0;
+    // C26-GDN-SUBLAYER: invalidate captured graph if GGML_HIP_GDN_SUBLAYER / CTAS mode changes
+    int gdn_sublayer_mode = 0;
     int64_t last_used_time = 0;
     struct node_properties {
         ggml_tensor node;
@@ -1493,6 +1495,15 @@ struct ggml_backend_cuda_context {
     };
     std::unordered_map<const ggml_tensor *, mmq_scratch_plan> mmq_scratch_map;
     std::unordered_set<const ggml_tensor *>                   mmq_scratch_ready;
+
+    // C26-GDN-SUBLAYER: persistent self-resetting atomicInc tickets + CTAS=2 RMSNorm partials
+    // Allocated & zero-initialized outside HIP graph capture in ggml_cuda_gdn_sublayer_prepare.
+    uint32_t * gdn_sublayer_conv_counts     = nullptr;
+    size_t     gdn_sublayer_conv_counts_cap = 0;
+    uint32_t * gdn_sublayer_rms_counts      = nullptr;
+    size_t     gdn_sublayer_rms_counts_cap  = 0;
+    float *    gdn_sublayer_rms_ss          = nullptr;
+    size_t     gdn_sublayer_rms_ss_cap      = 0;
 
     // C8-5-H20: persistent f16 copy of the last cuBLAS src1 (activation) so consecutive GEMMs that
     // share one input (gate/up, q/k/v, GDN in-projections) convert it once. GGML_HIP_H20_REUSE=0 disables.

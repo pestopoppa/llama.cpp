@@ -606,6 +606,10 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
 
     # AK-ASM-H13b hc seam fusion planner (host-only header from ggml-cuda; runs on the CPU backend)
     llama_build_and_test(test-hc-fuse-plan.cpp)
+    # C26-GDN-SUBLAYER planner + C7R buffer-lifetime guard (host-only header from ggml-cuda; runs on CPU)
+    llama_build_and_test(test-gdn-sublayer-plan.cpp)
+    # C26-GDN-SUBLAYER standalone parity + isolated op-latency test binary (run on GPU)
+    llama_build(test_gdn_sublayer_parity.cpp)
     llama_build_and_test(test-tf3-norm-q8mf.cpp)
 endif()
 
