@@ -1,7 +1,11 @@
 #include "cpy.cuh"
+#include "wave9-cpy-getrows-plan.h"
 #include <atomic>
 #include "dequantize.cuh"
 #include "cpy-utils.cuh"
+
+static const char cpy_wave9_strided_transpose_marker[] __attribute__((used)) =
+    "c27r6-wave9: CUDA-CPY-STRIDED-TRANSPOSE-AND-GETROWS-SMALLROW";
 #if defined(GGML_USE_MUSA) && defined(GGML_MUSA_MUDNN_COPY)
 #include "ggml-musa/mudnn.cuh"
 #endif // GGML_USE_MUSA && GGML_MUSA_MUDNN_COPY
@@ -51,8 +55,10 @@ static __global__ void cpy_scalar_transpose(const char * cx, char * cdst, const 
     const T* src = reinterpret_cast<const T*>(cx);
     T* dst = reinterpret_cast<T*>(cdst);
 
-    const int64_t nmat = ne / (ne00 * ne01);
-    const int64_t n = ne00 * ne01;
+    const int64_t nmat   = ne / (ne00 * ne01);
+    const int64_t n      = ne00 * ne01;
+    const int64_t src_s0 = nb00 / (int64_t) sizeof(T);
+    const int64_t src_s2 = nb02 / (int64_t) sizeof(T);
 
     const int64_t x  = (int64_t) blockIdx.x * CUDA_CPY_TILE_DIM_2D + threadIdx.x;
     const int64_t y  = (int64_t) blockIdx.y * CUDA_CPY_TILE_DIM_2D + threadIdx.y;
@@ -76,7 +82,7 @@ static __global__ void cpy_scalar_transpose(const char * cx, char * cdst, const 
                 const int row = threadIdx.y+j;
                 const int col = threadIdx.x * sizeof(float)/sizeof(T);
                 T *tile2 = reinterpret_cast<T*>(tile[cur_tile_buf][row]);
-                tile2[col] = src[imat*n + (y+j)*ne01 + x];
+                tile2[col] = src[(int64_t) imat * src_s2 + (y+j) * src_s0 + x];
             }
         }
 
@@ -94,7 +100,7 @@ static __global__ void cpy_scalar_transpose(const char * cx, char * cdst, const 
         cur_tile_buf = (cur_tile_buf + 1) % 2;
     }
 
-    GGML_UNUSED_VARS(ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11,
+    GGML_UNUSED_VARS(ne02, nb01, nb03, ne10, ne11, ne12, nb10, nb11,
         nb12, nb13);
 }
 
@@ -459,8 +465,9 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
     char * src1_ddc = (char *) src1->data;
 
     const bool contiguous_srcs = ggml_is_contiguous(src0) && ggml_is_contiguous(src1);
-    const bool can_be_transposed = nb01 == (int64_t)ggml_element_size(src0) &&
-        src0->ne[3] == 1 && nb02 == ne00 * ne01 * (int64_t)ggml_element_size(src0);
+    const bool can_be_transposed = ggml_wave9_cpy_getrows_detail::cpy_can_be_transposed_strided(
+        ne00, ne01, ne02, src0->ne[3], nb00, nb01, nb02,
+        (int64_t) ggml_element_size(src0), ggml_is_contiguous(src1));
 
     size_t mc_width = 0, mc_height = 0, mc_spitch = 0, mc_dpitch = 0;
 

@@ -401,10 +401,19 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(
     }
 
     auto * q = build_lora_mm(l.wq, inputs[0]);
-    auto * k = convolve(build_lora_mm(l.wk, inputs[1]), l.attn_k_conv,
-            swa ? nullptr : build_lora_mm(l.attn_k_conv_proj, inputs[1]), state, history, recr, 0);
-    auto * v = convolve(build_lora_mm(l.wv, inputs[2]), l.attn_v_conv,
-            swa ? nullptr : build_lora_mm(l.attn_v_conv_proj, inputs[2]), state, history, recr, kv);
+    auto * k_cur = build_lora_mm(l.wk, inputs[1]);
+    auto * v_cur = build_lora_mm(l.wv, inputs[2]);
+    // Hoist dynamic conv projections before convolve() so no MUL_MAT interleaves between ssm_conv and scale_n
+    auto * k_dyn = swa ? nullptr : build_lora_mm(l.attn_k_conv_proj, inputs[1]);
+    auto * v_dyn = swa ? nullptr : build_lora_mm(l.attn_v_conv_proj, inputs[2]);
+    if (k_dyn) {
+        ggml_build_forward_expand(gf, k_dyn);
+    }
+    if (v_dyn) {
+        ggml_build_forward_expand(gf, v_dyn);
+    }
+    auto * k = convolve(k_cur, l.attn_k_conv, k_dyn, state, history, recr, 0);
+    auto * v = convolve(v_cur, l.attn_v_conv, v_dyn, state, history, recr, kv);
     auto * r = build_lora_mm(l.attn_rel, inputs[0]);
 
     q = clip(ggml_reshape_3d(ctx0, q, hd, nh, n_tokens), l.attn_q_clip, hparams.f_qk_clip);

@@ -691,6 +691,9 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     # INK2-REL-BIAS-FA-MASK-V2-CHUNKED-FUSE: chunked SET_ROWS rel-bias planner + head-shared vectorized v2 parity
     llama_build_and_test(test-ink2-rel-bias-v2.cpp)
     target_include_directories(test-ink2-rel-bias-v2 PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+    # CUDA-CPY-STRIDED-TRANSPOSE-AND-GETROWS-SMALLROW: strided transpose + small-row get_rows packing planner & parity
+    llama_build_and_test(test-wave9-cpy-getrows-plan.cpp)
+    target_include_directories(test-wave9-cpy-getrows-plan PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
 endif()
 
 llama_build(test-export-graph-ops.cpp)

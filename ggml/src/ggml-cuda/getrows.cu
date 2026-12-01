@@ -1,7 +1,9 @@
 #include "getrows.cuh"
 #include "getrows-kquant.h"
+#include "wave9-cpy-getrows-plan.h"
 #include "dequantize.cuh"
 #include "convert.cuh"
+#include <type_traits>
 
 template<int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
 static __global__ void k_get_rows(
@@ -116,6 +118,52 @@ static __global__ void k_get_rows_float(
             const src0_t * src0_row = (const src0_t *)((const char *) src0 + i01*nb01 + i11*nb02 + i12*nb03);
 
             dst_row[i00] = ggml_cuda_cast<dst_t>(src0_row[i00]);
+        }
+    }
+}
+
+template<typename src0_t, typename dst_t, bool use_f4>
+__launch_bounds__(256, 4)
+static __global__ void k_get_rows_float_small(
+        const src0_t * __restrict__ src0_ptr, const int32_t * __restrict__ src1_ptr, dst_t * __restrict__ dst_ptr,
+        const int64_t ne00, const int64_t ne10, const int64_t ne11, const uint3 ne12_fdv,
+        const size_t s1, const size_t s2, const size_t s3,
+        const size_t nb01, const size_t nb02, const size_t nb03,
+        const size_t s10, const size_t s11, const size_t s12) {
+    ggml_cuda_pdl_lc();
+    const src0_t  * GGML_CUDA_RESTRICT src0 = src0_ptr;
+    const int32_t * GGML_CUDA_RESTRICT src1 = src1_ptr;
+    dst_t         * GGML_CUDA_RESTRICT dst  = dst_ptr;
+    ggml_cuda_pdl_sync();
+
+    const int64_t i10 = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
+    if (i10 >= ne10) {
+        return;
+    }
+    const int64_t col = (int64_t) threadIdx.x;
+    if constexpr (use_f4) {
+        if (col * 4 >= ne00) {
+            return;
+        }
+    } else {
+        if (col >= ne00) {
+            return;
+        }
+    }
+
+    for (int64_t z = blockIdx.z; z < ne11 * (int64_t) ne12_fdv.z; z += gridDim.z) {
+        const uint2 dm = fast_div_modulo((uint32_t) z, ne12_fdv);
+        const int i11 = dm.x;
+        const int i12 = dm.y;
+        const int i01 = src1[i10 * s10 + i11 * s11 + i12 * s12];
+
+        dst_t * dst_row = dst + i10 * s1 + i11 * s2 + i12 * s3;
+        const src0_t * src0_row = (const src0_t *) ((const char *) src0 + i01 * nb01 + i11 * nb02 + i12 * nb03);
+
+        if constexpr (use_f4) {
+            reinterpret_cast<float4 *>(dst_row)[col] = reinterpret_cast<const float4 *>(src0_row)[col];
+        } else {
+            dst_row[col] = ggml_cuda_cast<dst_t>(src0_row[col]);
         }
     }
 }
@@ -243,6 +291,32 @@ static void get_rows_cuda_float(
     GGML_ASSERT(ne12 > 0);
     GGML_ASSERT(ne11 <= std::numeric_limits<uint32_t>::max() / ne12);
     const uint3 ne12_fdv = init_fastdiv_values(ne12);
+
+    constexpr bool both_f32 = std::is_same_v<src0_t, float> && std::is_same_v<dst_t, float>;
+    const auto sp = ggml_wave9_cpy_getrows_detail::plan_getrows_smallrow(
+        ne00, ne10, both_f32,
+        (uintptr_t) src0_d, (uintptr_t) dst_d,
+        nb01, nb02, nb03, nb1, nb2, nb3);
+    if (sp.use_smallrow) {
+        const dim3 sm_block((unsigned) sp.cols_per_row, (unsigned) sp.rows_per_block, 1);
+        const int64_t sm_grid_x = (ne10 + sp.rows_per_block - 1) / sp.rows_per_block;
+        const dim3 sm_grid((unsigned) sm_grid_x, 1, (unsigned) MIN(ne11 * ne12, UINT16_MAX));
+        const ggml_cuda_kernel_launch_params sm_params = ggml_cuda_kernel_launch_params{sm_grid, sm_block, 0, stream};
+        if constexpr (both_f32) {
+            if (sp.use_float4) {
+                ggml_cuda_kernel_launch(k_get_rows_float_small<src0_t, dst_t, true>, sm_params,
+                    src0_d, src1_d, dst_d,
+                    ne00, ne10, ne11, ne12_fdv,
+                    s1, s2, s3, nb01, nb02, nb03, s10, s11, s12);
+                return;
+            }
+        }
+        ggml_cuda_kernel_launch(k_get_rows_float_small<src0_t, dst_t, false>, sm_params,
+            src0_d, src1_d, dst_d,
+            ne00, ne10, ne11, ne12_fdv,
+            s1, s2, s3, nb01, nb02, nb03, s10, s11, s12);
+        return;
+    }
 
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params{block_nums, block_dims, 0, stream};
     ggml_cuda_kernel_launch(k_get_rows_float<src0_t, dst_t>, launch_params,
