@@ -3,6 +3,7 @@
 #include "fattn-mma-f16.cuh"
 #include "fattn-tile.cuh"
 #include "fattn-asm-gfx90a.cuh"
+#include "fattn-gv-minmax-plan.h"
 #include "fattn-vec-kvrows-plan.h"
 
 #include <atomic>
@@ -1009,9 +1010,10 @@ struct ggml_cuda_fattn_rows_buf {
 };
 struct ggml_cuda_fattn_rows_entry {
     std::vector<ggml_cuda_fattn_rows_buf> bufs[GGML_CUDA_MAX_DEVICES];
-    int64_t  n_rows   = 0;
-    int64_t  n_slices = 0;
-    uint64_t n_set    = 0;
+    int64_t  n_rows           = 0;
+    int64_t  n_slices         = 0;
+    uint64_t n_set            = 0;
+    bool     all_full_uniform = false;
 };
 static std::mutex & ggml_cuda_fattn_rows_mutex() {
     static std::mutex m;
@@ -1055,14 +1057,31 @@ bool ggml_cuda_fa_rows_set(int32_t key, const int32_t * rows, int64_t n_rows, in
     }
     ggml_cuda_set_device(cur_device);
 
-    e.n_rows   = n_rows;
-    e.n_slices = n_slices;
+    // GV-MINMAX-PERSEQ-SPLIT: O(n_slices * log(n_rows)) host check whether every slice fills all
+    // padded chunks (n_rows / GV_KC). When true outside HIP graph capture, gv_run skips minmax planning.
+    bool all_full_uniform = true;
+    if (n_slices > 1 && n_rows > 0 && n_rows <= INT32_MAX) {
+        const int32_t full_chunks = (int32_t) ((n_rows + GGML_HIP_GV_MINMAX_KC - 1) / GGML_HIP_GV_MINMAX_KC);
+        for (int64_t s = 0; s < n_slices; ++s) {
+            const int32_t live = ggml_hip_gv_minmax_find_live_rows(rows + s * n_rows, (int32_t) n_rows);
+            const int32_t c    = (live + GGML_HIP_GV_MINMAX_KC - 1) / GGML_HIP_GV_MINMAX_KC;
+            if (c != full_chunks) {
+                all_full_uniform = false;
+                break;
+            }
+        }
+    }
+
+    e.n_rows           = n_rows;
+    e.n_slices         = n_slices;
+    e.all_full_uniform = all_full_uniform;
     e.n_set++;
     return true;
 }
 
 // device pointer of the list for dst (nullptr: no list, or the registry does not hold this shape for the key)
-static const int32_t * ggml_cuda_fattn_rows_lookup(const int device, const ggml_tensor * dst, const char ** why) {
+static const int32_t * ggml_cuda_fattn_rows_lookup(
+        const int device, const ggml_tensor * dst, const char ** why, bool * all_full_uniform_out = nullptr) {
     int64_t R = 0;
     int64_t S = 0;
     const int32_t key = ggml_flash_attn_ext_get_rows_key(dst, &R, &S);
@@ -1077,6 +1096,9 @@ static const int32_t * ggml_cuda_fattn_rows_lookup(const int device, const ggml_
     if (e.n_rows != R || e.n_slices != S) {
         *why = "registry: uploaded shape != op shape (stale list)";
         return nullptr;
+    }
+    if (all_full_uniform_out != nullptr) {
+        *all_full_uniform_out = e.all_full_uniform;
     }
     // the newest buffer is the largest; any buffer that fits holds the current list
     for (auto b = e.bufs[device].rbegin(); b != e.bufs[device].rend(); ++b) {
@@ -1674,7 +1696,8 @@ static bool ggml_cuda_fattn_rows_gather_run(ggml_backend_cuda_context & ctx, ggm
 
     // side channel: the list must have been uploaded for this key with exactly the op's shape
     const char * reg_why = nullptr;
-    const int32_t * rows_d = ggml_cuda_fattn_rows_lookup(device, dst, &reg_why);
+    bool rows_all_full_uniform = false;
+    const int32_t * rows_d = ggml_cuda_fattn_rows_lookup(device, dst, &reg_why, &rows_all_full_uniform);
     if (rows_d == nullptr) {
         ggml_cuda_fattn_rows_trace(dst, "dense", reg_why, (int) ggml_cuda_get_best_fattn_kernel(device, dst));
         return false;
@@ -1841,7 +1864,7 @@ static bool ggml_cuda_fattn_rows_gather_run(ggml_backend_cuda_context & ctx, ggm
                 __func__, (long long) K->ne[1], (long long) p.K.ne[1], (long long) p.K.ne[3]);
         }
         ggml_cuda_fattn_rows_trace(dst, "inplace", nullptr, (int) kernel);
-        ggml_cuda_fattn_gqa_verify_rows(ctx, &p.dst, rows_d, rows_s1);
+        ggml_cuda_fattn_gqa_verify_rows(ctx, &p.dst, rows_d, rows_s1, rows_all_full_uniform);
         return true;
     }
 

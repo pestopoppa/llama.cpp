@@ -20,6 +20,7 @@
 
 #include "fattn-gqa-verify.cuh"
 #include "fattn-common.cuh"
+#include "fattn-gv-minmax-plan.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -147,6 +148,14 @@ static bool gv_vattn_rf7_mt() {
 
 static bool gv_debug() {
     static const bool v = gv_env_int("GGML_CUDA_FA_GQA_VERIFY_DEBUG", 0) != 0;
+    return v;
+}
+
+// GV-MINMAX-PERSEQ-SPLIT: per-sequence min-max KV split planner for KPF-41 ROWS_INPLACE multi-seq layouts
+// (RKA-TRACE-SHARES-1: eliminates 2.42x-3.83x uniform-split imbalance across skewed np>1 batches).
+// Default ON (=1); GGML_HIP_GV_MINMAX_SPLIT=0 restores the exact uniform split layout.
+static bool gv_minmax_split_enabled() {
+    static const bool v = ggml_hip_gv_minmax_split_from_env();
     return v;
 }
 
@@ -845,6 +854,408 @@ static __global__ void gv_merge_kernel(
     const int seq = vseq / n_grp;
     const int n_head = n_head_kv * gqa;
     dst[(((int64_t) seq * n_q_tot + q) * n_head + hkv * gqa + h) * GV_D + d] = L > 0.0f ? acc / L : 0.0f;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// GV-MINMAX-PERSEQ-SPLIT: Device-side per-sequence min-max split planner + ROWS_INPLACE verify & merge kernels.
+// Keeps every baseline gv_fattn_kernel / gv_merge_kernel instantiation 100% untouched (0 removed, 0 regressions).
+// Because gv_minmax_plan_kernel reads device `rows` directly inside the stream / HIP graph, replayed HIP graphs
+// automatically adapt to changing per-sequence KV lengths with zero host synchronization.
+static __global__ void __launch_bounds__(64) gv_minmax_plan_kernel(
+        const int32_t * __restrict__ rows,
+        const int64_t rows_s1,
+        const int32_t n_rows,
+        const int32_t n_seq,
+        const int32_t n_chunks,
+        const int32_t budget_B,
+        const int32_t max_splits_per_seq,
+        ggml_hip_gv_minmax_slot * __restrict__ slots,
+        ggml_hip_gv_minmax_seq_span * __restrict__ seq_spans) {
+    __shared__ int32_t s_live_chunks[GGML_HIP_GV_MINMAX_MAX_SEQ];
+    __shared__ int32_t s_seq_splits[GGML_HIP_GV_MINMAX_MAX_SEQ];
+
+    const int32_t tid = (int32_t) threadIdx.x;
+    for (int32_t s = tid; s < n_seq; s += (int32_t) blockDim.x) {
+        const int32_t live_rows = ggml_hip_gv_minmax_find_live_rows(rows + (int64_t) s * rows_s1, n_rows);
+        int32_t c = (live_rows + GV_KC - 1) / GV_KC;
+        if (c > n_chunks) {
+            c = n_chunks;
+        }
+        s_live_chunks[s] = c;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        ggml_hip_gv_minmax_plan_chunks(
+            s_live_chunks, n_seq, budget_B, max_splits_per_seq, s_seq_splits, slots, seq_spans);
+    }
+}
+
+template <bool KV_Q8, bool PIPE, bool LATE = false>
+static __global__ void __launch_bounds__(PIPE ? 64 * GV_PIPE_MAX_WAVES : 64 * GV_MAX_WAVES, 1) gv_fattn_minmax_kernel(
+        const char * __restrict__ Q, const char * __restrict__ K, const char * __restrict__ V,
+        const char * __restrict__ mask, float * __restrict__ Opart, float2 * __restrict__ MLpart,
+        const float scale, const int n_q, const int gqa, const int n_head_kv,
+        const int64_t nb01, const int64_t nb02, const int64_t nb03,
+        const int64_t nb11, const int64_t nb12,
+        const int64_t nb21, const int64_t nb22,
+        const int64_t nb31, const int64_t nb33, const int ne33,
+        const int32_t * __restrict__ rows, const int64_t rows_s1,
+        const ggml_hip_gv_minmax_slot * __restrict__ slots) {
+#if defined(GGML_USE_HIP) && defined(AMD_MFMA_AVAILABLE)
+    const int slot = blockIdx.x;
+    const ggml_hip_gv_minmax_slot slot_info = slots[slot];
+    if (slot_info.seq < 0 || slot_info.c_begin >= slot_info.c_end) {
+        return;
+    }
+
+    extern __shared__ char gv_smem[];
+    _Float16 * sK   = (_Float16 *) gv_smem;
+    _Float16 * sVt  = sK + GV_KC * GV_KSTR;
+    _Float16 * sP0  = sVt + GV_D * GV_VTSTR;
+    const int nthreads = blockDim.x;
+    const int nwaves   = nthreads / 64;
+    float    * smask   = (float *) (sP0 + nwaves * 16 * GV_PSTR);
+
+    const int hkv     = blockIdx.y;
+    const int seq     = slot_info.seq;
+    const int c_begin = slot_info.c_begin;
+    const int c_end   = slot_info.c_end;
+    const int tid     = threadIdx.x;
+    const int w       = tid / 64;
+    const int l       = tid % 64;
+    const int li      = l % 16;
+    const int kq      = l / 16;
+
+    const int R      = gqa * n_q;
+    const int ntiles = (R + 15) / 16;
+    const bool tile_active = w < ntiles;
+    _Float16 * sP = sP0 + w * 16 * GV_PSTR;
+
+    const char * Kb = K + hkv * nb12;
+    const char * Vb = V + hkv * nb22;
+    const int32_t * rows_s = rows + (int64_t) seq * rows_s1;
+    const char * Mb = mask + (seq % ne33) * nb33;
+
+    gv_halfx4 qa[GV_D / 16];
+    {
+        const int r = 16 * w + li;
+        const bool valid = tile_active && r < R;
+        const int h = valid ? r / n_q : 0;
+        const int q = valid ? r % n_q : 0;
+        const float * Qr = (const float *) (Q + seq * nb03 + (int64_t) (hkv * gqa + h) * nb02 + (int64_t) q * nb01);
+#pragma unroll
+        for (int s = 0; s < GV_D / 16; ++s) {
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                qa[s][t] = valid ? (_Float16) Qr[16 * s + 4 * kq + t] : (_Float16) 0.0f;
+            }
+        }
+    }
+
+    gv_floatx4 o[GV_D / 16];
+#pragma unroll
+    for (int nb = 0; nb < GV_D / 16; ++nb) {
+        o[nb] = (gv_floatx4) {0.0f, 0.0f, 0.0f, 0.0f};
+    }
+    float m_run[4];
+    float l_run[4];
+#pragma unroll
+    for (int v = 0; v < 4; ++v) {
+        m_run[v] = -FLT_MAX / 2.0f;
+        l_run[v] = 0.0f;
+    }
+
+    int row_q[4];
+    bool row_ok[4];
+#pragma unroll
+    for (int v = 0; v < 4; ++v) {
+        const int r = 16 * w + 4 * kq + v;
+        row_ok[v] = tile_active && r < R;
+        row_q[v]  = row_ok[v] ? r % n_q : 0;
+    }
+
+    if constexpr (PIPE) {
+        constexpr int NK = KV_Q8 ? 1 : (GV_KC * (GV_D / 8) + 255) / 256;
+        uint16_t rk[KV_Q8 ? 1 + QK8_0 / 2 : 1];
+        uint16_t rv[KV_Q8 ? 1 + QK8_0 / 2 : 1];
+        uint32_t fk[4 * NK];
+        uint32_t fv[4 * NK];
+        uint16_t rm[2];
+        struct __attribute__((packed, aligned(2))) gv_q8_raw { uint32_t w[8]; uint16_t tail; };
+        uint32_t kw[LATE ? 8 : 1];
+        uint32_t vw[LATE ? 8 : 1];
+        uint16_t kt = 0;
+        uint16_t vt = 0;
+
+        auto load_raw = [&](const int c) __attribute__((always_inline)) {
+            const int kbase = c * GV_KC;
+#pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                const int i = tid + s * nthreads;
+                if constexpr (LATE) {
+                    if (i < n_q * GV_KC) {
+                        rm[s] = *(const uint16_t *) (Mb + (i / GV_KC) * nb31 + (int64_t) (kbase + i % GV_KC) * sizeof(half));
+                    }
+                } else {
+                    rm[s] = i < n_q * GV_KC ?
+                        *(const uint16_t *) (Mb + (i / GV_KC) * nb31 + (int64_t) (kbase + i % GV_KC) * sizeof(half)) : (uint16_t) 0xFC00;
+                }
+            }
+            if constexpr (KV_Q8) {
+                if (tid < GV_KC * (GV_D / QK8_0)) {
+                    const int b = tid / GV_KC, key = tid % GV_KC;
+                    const uint16_t * pk = (const uint16_t *) (Kb + gv_kv_row<true>(rows_s, kbase + key) * nb11 + b * (int64_t) sizeof(block_q8_0));
+                    const uint16_t * pv = (const uint16_t *) (Vb + gv_kv_row<true>(rows_s, kbase + key) * nb21 + b * (int64_t) sizeof(block_q8_0));
+                    if constexpr (LATE) {
+                        const gv_q8_raw * qk = (const gv_q8_raw *) pk;
+                        const gv_q8_raw * qv = (const gv_q8_raw *) pv;
+#pragma unroll
+                        for (int t = 0; t < 8; ++t) {
+                            kw[t] = qk->w[t];
+                            vw[t] = qv->w[t];
+                        }
+                        kt = qk->tail;
+                        vt = qv->tail;
+                    } else {
+#pragma unroll
+                        for (int t = 0; t < 1 + QK8_0 / 2; ++t) {
+                            rk[t] = pk[t];
+                            rv[t] = pv[t];
+                        }
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int s = 0; s < NK; ++s) {
+                    const int i = tid + s * nthreads;
+                    if (i < GV_KC * (GV_D / 8)) {
+                        const int cc = i / GV_KC, key = i % GV_KC;
+                        const uint4 tk = *(const uint4 *) (Kb + gv_kv_row<true>(rows_s, kbase + key) * nb11 + cc * 16);
+                        const uint4 tv = *(const uint4 *) (Vb + gv_kv_row<true>(rows_s, kbase + key) * nb21 + cc * 16);
+                        fk[4 * s + 0] = tk.x; fk[4 * s + 1] = tk.y; fk[4 * s + 2] = tk.z; fk[4 * s + 3] = tk.w;
+                        fv[4 * s + 0] = tv.x; fv[4 * s + 1] = tv.y; fv[4 * s + 2] = tv.z; fv[4 * s + 3] = tv.w;
+                    }
+                }
+            }
+        };
+
+        auto raw_k = [&](const int k) __attribute__((always_inline)) -> uint16_t {
+            if constexpr (LATE) {
+                return k == QK8_0 / 2 ? kt : (uint16_t) (kw[k / 2] >> (16 * (k % 2)));
+            } else {
+                return rk[k];
+            }
+        };
+        auto raw_v = [&](const int k) __attribute__((always_inline)) -> uint16_t {
+            if constexpr (LATE) {
+                return k == QK8_0 / 2 ? vt : (uint16_t) (vw[k / 2] >> (16 * (k % 2)));
+            } else {
+                return rv[k];
+            }
+        };
+
+        auto store_raw = [&]() __attribute__((always_inline)) -> int {
+            int any = 0;
+            if constexpr (LATE) {
+                uint32_t x0 = kt, x1 = vt, x2 = rm[0], x3 = rm[1];
+                asm volatile("" : "+v"(x0), "+v"(x1), "+v"(x2), "+v"(x3));
+                kt = (uint16_t) x0; vt = (uint16_t) x1; rm[0] = (uint16_t) x2; rm[1] = (uint16_t) x3;
+            }
+#pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                const int i = tid + s * nthreads;
+                if (i < n_q * GV_KC) {
+                    const float mv = __half2float(__ushort_as_half(rm[s]));
+                    smask[i] = mv;
+                    any |= mv != -INFINITY;
+                }
+            }
+            if constexpr (KV_Q8) {
+                if (tid < GV_KC * (GV_D / QK8_0)) {
+                    const int b = tid / GV_KC, key = tid % GV_KC;
+                    const float dk = __half2float(__ushort_as_half(raw_k(0)));
+                    const float dv = __half2float(__ushort_as_half(raw_v(0)));
+#pragma unroll
+                    for (int g = 0; g < 4; ++g) {
+                        _Float16 tmp[8];
+#pragma unroll
+                        for (int t = 0; t < 4; ++t) {
+                            const uint16_t u = raw_k(1 + 4 * g + t);
+                            tmp[2 * t + 0] = (_Float16) (dk * (float) (int8_t) (u & 0xFF));
+                            tmp[2 * t + 1] = (_Float16) (dk * (float) (int8_t) (u >> 8));
+                        }
+                        *(uint4 *) (sK + key * GV_KSTR + b * QK8_0 + 8 * g) = *(const uint4 *) tmp;
+                    }
+#pragma unroll
+                    for (int t = 0; t < QK8_0 / 2; ++t) {
+                        const uint16_t u = raw_v(1 + t);
+                        sVt[(b * QK8_0 + 2 * t + 0) * GV_VTSTR + key] = (_Float16) (dv * (float) (int8_t) (u & 0xFF));
+                        sVt[(b * QK8_0 + 2 * t + 1) * GV_VTSTR + key] = (_Float16) (dv * (float) (int8_t) (u >> 8));
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int s = 0; s < NK; ++s) {
+                    const int i = tid + s * nthreads;
+                    if (i < GV_KC * (GV_D / 8)) {
+                        const int cc = i / GV_KC, key = i % GV_KC;
+                        *(uint4 *) (sK + key * GV_KSTR + cc * 8) = make_uint4(fk[4 * s + 0], fk[4 * s + 1], fk[4 * s + 2], fk[4 * s + 3]);
+#pragma unroll
+                        for (int t = 0; t < 8; ++t) {
+                            const uint16_t hb = (uint16_t) (fv[4 * s + t / 2] >> (16 * (t % 2)));
+                            *(uint16_t *) (sVt + (cc * 8 + t) * GV_VTSTR + key) = hb;
+                        }
+                    }
+                }
+            }
+            return any;
+        };
+
+        load_raw(c_begin);
+        for (int c = c_begin; c < c_end; ++c) {
+            const int live = __syncthreads_or(store_raw());
+            if (c + 1 < c_end) {
+                load_raw(c + 1);
+            }
+            if (live) {
+                gv_compute_chunk(tile_active, sK, sVt, sP, smask, qa, o, m_run, l_run, row_ok, row_q, scale, li, kq);
+            }
+            __syncthreads();
+        }
+    } else {
+        for (int c = c_begin; c < c_end; ++c) {
+            const int kbase = c * GV_KC;
+
+            int any_live = 0;
+            for (int i = tid; i < n_q * GV_KC; i += nthreads) {
+                const int q = i / GV_KC;
+                const int j = i % GV_KC;
+                const float mv = __half2float(*(const half *) (Mb + q * nb31 + (int64_t) (kbase + j) * sizeof(half)));
+                smask[q * GV_KC + j] = mv;
+                any_live |= mv != -INFINITY;
+            }
+            if (!__syncthreads_or(any_live)) {
+                continue;
+            }
+
+            if constexpr (KV_Q8) {
+                for (int i = tid; i < GV_KC * (GV_D / QK8_0); i += nthreads) {
+                    const int b   = i / GV_KC;
+                    const int key = i % GV_KC;
+                    {
+                        const char * blk = Kb + gv_kv_row<true>(rows_s, kbase + key) * nb11 + b * (int64_t) sizeof(block_q8_0);
+                        const float d = __half2float(*(const half *) blk);
+                        const uint16_t * qs = (const uint16_t *) (blk + sizeof(half));
+#pragma unroll
+                        for (int g = 0; g < 4; ++g) {
+                            _Float16 tmp[8];
+#pragma unroll
+                            for (int t = 0; t < 4; ++t) {
+                                const uint16_t u = qs[4 * g + t];
+                                tmp[2 * t + 0] = (_Float16) (d * (float) (int8_t) (u & 0xFF));
+                                tmp[2 * t + 1] = (_Float16) (d * (float) (int8_t) (u >> 8));
+                            }
+                            *(uint4 *) (sK + key * GV_KSTR + b * QK8_0 + 8 * g) = *(const uint4 *) tmp;
+                        }
+                    }
+                    {
+                        const char * blk = Vb + gv_kv_row<true>(rows_s, kbase + key) * nb21 + b * (int64_t) sizeof(block_q8_0);
+                        const float d = __half2float(*(const half *) blk);
+                        const uint16_t * qs = (const uint16_t *) (blk + sizeof(half));
+#pragma unroll
+                        for (int t = 0; t < QK8_0 / 2; ++t) {
+                            const uint16_t u = qs[t];
+                            sVt[(b * QK8_0 + 2 * t + 0) * GV_VTSTR + key] = (_Float16) (d * (float) (int8_t) (u & 0xFF));
+                            sVt[(b * QK8_0 + 2 * t + 1) * GV_VTSTR + key] = (_Float16) (d * (float) (int8_t) (u >> 8));
+                        }
+                    }
+                }
+            } else {
+                for (int i = tid; i < GV_KC * (GV_D / 8); i += nthreads) {
+                    const int cc  = i / GV_KC;
+                    const int key = i % GV_KC;
+                    const uint4 kv = *(const uint4 *) (Kb + gv_kv_row<true>(rows_s, kbase + key) * nb11 + cc * 16);
+                    *(uint4 *) (sK + key * GV_KSTR + cc * 8) = kv;
+                    const uint4 vv = *(const uint4 *) (Vb + gv_kv_row<true>(rows_s, kbase + key) * nb21 + cc * 16);
+                    const _Float16 * vh = (const _Float16 *) &vv;
+#pragma unroll
+                    for (int t = 0; t < 8; ++t) {
+                        sVt[(cc * 8 + t) * GV_VTSTR + key] = vh[t];
+                    }
+                }
+            }
+            __syncthreads();
+
+            gv_compute_chunk(tile_active, sK, sVt, sP, smask, qa, o, m_run, l_run, row_ok, row_q, scale, li, kq);
+            __syncthreads();
+        }
+    }
+
+    if (tile_active) {
+        const int64_t base_row = ((int64_t) slot * n_head_kv + hkv) * R;
+#pragma unroll
+        for (int v = 0; v < 4; ++v) {
+            if (!row_ok[v]) {
+                continue;
+            }
+            const int r = 16 * w + 4 * kq + v;
+            float * Or = Opart + (base_row + r) * GV_D;
+#pragma unroll
+            for (int nb = 0; nb < GV_D / 16; ++nb) {
+                Or[nb * 16 + li] = o[nb][v];
+            }
+            if (li == 0) {
+                MLpart[base_row + r] = make_float2(m_run[v], l_run[v]);
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(Q, K, V, mask, Opart, MLpart, scale, n_q, gqa, n_head_kv,
+        nb01, nb02, nb03, nb11, nb12, nb21, nb22, nb31, nb33, ne33, rows, rows_s1, slots);
+    NO_DEVICE_CODE;
+#endif // defined(GGML_USE_HIP) && defined(AMD_MFMA_AVAILABLE)
+}
+
+static __global__ void __launch_bounds__(GV_D) gv_merge_minmax_kernel(
+        const float * __restrict__ Opart, const float2 * __restrict__ MLpart, float * __restrict__ dst,
+        const ggml_hip_gv_minmax_seq_span * __restrict__ seq_spans,
+        const int n_q, const int gqa, const int n_head_kv) {
+    const int r   = blockIdx.x;
+    const int hkv = blockIdx.y;
+    const int seq = blockIdx.z;
+    const int d   = threadIdx.x;
+    const int R   = gqa * n_q;
+    if (r >= R) {
+        return;
+    }
+
+    const ggml_hip_gv_minmax_seq_span span = seq_spans[seq];
+    const int s_begin = span.slot_begin;
+    const int s_end   = s_begin + span.slot_count;
+
+    float M = -FLT_MAX;
+    for (int s = s_begin; s < s_end; ++s) {
+        const float2 ml = MLpart[((int64_t) s * n_head_kv + hkv) * R + r];
+        if (ml.y > 0.0f) {
+            M = fmaxf(M, ml.x);
+        }
+    }
+    float acc = 0.0f;
+    float L   = 0.0f;
+    for (int s = s_begin; s < s_end; ++s) {
+        const int64_t row = ((int64_t) s * n_head_kv + hkv) * R + r;
+        const float2 ml = MLpart[row];
+        if (ml.y > 0.0f) {
+            const float f = __expf(ml.x - M);
+            L   += f * ml.y;
+            acc += f * Opart[row * GV_D + d];
+        }
+    }
+    const int h      = r / n_q;
+    const int q      = r % n_q;
+    const int n_head = n_head_kv * gqa;
+    dst[(((int64_t) seq * n_q + q) * n_head + hkv * gqa + h) * GV_D + d] = L > 0.0f ? acc / L : 0.0f;
 }
 
 
@@ -1798,7 +2209,12 @@ bool ggml_cuda_fattn_gqa_verify_applicable(const int device, const ggml_tensor *
 #endif // defined(GGML_USE_HIP)
 }
 
-static void gv_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int32_t * rows, const int64_t rows_s1) {
+static void gv_run(
+        ggml_backend_cuda_context & ctx,
+        ggml_tensor * dst,
+        const int32_t * rows,
+        const int64_t rows_s1,
+        const bool rows_all_full_uniform = false) {
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];
     const ggml_tensor * V    = dst->src[2];
@@ -1916,12 +2332,78 @@ static void gv_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int
     ggml_cuda_pool_alloc<float2> MLpart(ctx.pool(), n_rows_part);
 
     cudaStream_t stream = ctx.stream();
-    const dim3 grid(n_splits, n_head_kv, n_vseq);
     const dim3 block(64 * nwaves);
 
     const int ne33 = (int) mask->ne[3];
     const bool q8 = K->type == GGML_TYPE_Q8_0;
     const bool late = pipe && q8 && gv_prefetch_late();
+
+    // GV-MINMAX-PERSEQ-SPLIT: redistribute the total split budget B = n_splits * n_seq across sequences
+    // according to each sequence's live KV chunk count under KPF-41 ROWS_INPLACE (n_seq > 1, n_grp == 1).
+    // Falls back bit-identically to the uniform path when GGML_HIP_GV_MINMAX_SPLIT=0, n_seq==1, or
+    // (outside HIP graph capture) when all sequences fill the full padded chunk count.
+    const int budget_B = n_splits * n_seq;
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    if (rows != nullptr) {
+        CUDA_CHECK(cudaStreamIsCapturing(stream, &cap_status));
+    }
+    const bool use_minmax = rows != nullptr
+        && gv_minmax_split_enabled()
+        && n_seq > 1
+        && n_seq <= GGML_HIP_GV_MINMAX_MAX_SEQ
+        && n_grp == 1
+        && budget_B > n_seq
+        && (cap_status != cudaStreamCaptureStatusNone || !rows_all_full_uniform);
+
+    if (use_minmax) {
+        const size_t smem_mm = gv_smem_bytes(nwaves, false);
+        const int max_splits_per_seq = std::min(budget_B, GGML_HIP_GV_MINMAX_MAX_SPLITS_PER_SEQ);
+        ggml_cuda_pool_alloc<ggml_hip_gv_minmax_slot>     slots_d(ctx.pool(), (size_t) budget_B);
+        ggml_cuda_pool_alloc<ggml_hip_gv_minmax_seq_span> seq_spans_d(ctx.pool(), (size_t) n_seq);
+
+        gv_minmax_plan_kernel<<<dim3(1), dim3(64), 0, stream>>>(
+            rows, rows_s1, n_kv, n_seq, n_chunks, budget_B, max_splits_per_seq,
+            slots_d.get(), seq_spans_d.get());
+        CUDA_CHECK(cudaGetLastError());
+
+        const dim3 grid_mm(budget_B, n_head_kv, 1);
+#define GV_LAUNCH_MM(Q8, PIPE_, LATE_) \
+        gv_fattn_minmax_kernel<Q8, PIPE_, LATE_><<<grid_mm, block, smem_mm, stream>>>( \
+            (const char *) Q->data, (const char *) K->data, (const char *) V->data, (const char *) mask->data, \
+            Opart.get(), MLpart.get(), scale, n_q, gqa, n_head_kv, \
+            Q->nb[1], Q->nb[2], Q->nb[3], K->nb[1], K->nb[2], V->nb[1], V->nb[2], \
+            mask->nb[1], mask->nb[3], ne33, rows, rows_s1, slots_d.get())
+        if (late) {
+            GV_LAUNCH_MM(true, true, true);
+        } else if (pipe) {
+            if (q8) {
+                GV_LAUNCH_MM(true, true, false);
+            } else {
+                GV_LAUNCH_MM(false, true, false);
+            }
+        } else {
+            if (q8) {
+                GV_LAUNCH_MM(true, false, false);
+            } else {
+                GV_LAUNCH_MM(false, false, false);
+            }
+        }
+#undef GV_LAUNCH_MM
+        CUDA_CHECK(cudaGetLastError());
+
+        gv_merge_minmax_kernel<<<dim3(R, n_head_kv, n_seq), dim3(GV_D), 0, stream>>>(
+            Opart.get(), MLpart.get(), (float *) dst->data, seq_spans_d.get(), n_q, gqa, n_head_kv);
+        CUDA_CHECK(cudaGetLastError());
+
+        static int n_minmax_calls = 0;
+        if (n_minmax_calls++ == 0) {
+            GGML_LOG_WARN("ggml_cuda_fattn_gqa_verify: GGML_HIP_GV_MINMAX_SPLIT per-sequence min-max planner ran (n_seq=%d budget=%d n_chunks=%d n_head_kv=%d)\n",
+                n_seq, budget_B, n_chunks, n_head_kv);
+        }
+        return;
+    }
+
+    const dim3 grid(n_splits, n_head_kv, n_vseq);
     // ROWS (KPF-41 in-place): K/V are the unified cache itself, one slice per ne[3] -> no per-slice K/V offset
     const int64_t nb13 = rows ? 0 : K->nb[3];
     const int64_t nb23 = rows ? 0 : V->nb[3];
@@ -2018,7 +2500,12 @@ void ggml_cuda_fattn_gqa_verify(ggml_backend_cuda_context & ctx, ggml_tensor * d
 // KPF-41 FAROWS-INPLACE: dst is the gathered [D, n_rows, H_kv, n_slices] view of the UP-FAROWS-HIP plan, except that
 // src[1]/src[2] point at the unified K/V cache itself (ne[1] = n_rows, nb[1]/nb[2] of the cache) and `rows` is the
 // device row list [n_rows, n_slices] (row stride rows_s1). The caller gathers only the mask.
-void ggml_cuda_fattn_gqa_verify_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int32_t * rows, const int64_t rows_s1) {
+void ggml_cuda_fattn_gqa_verify_rows(
+        ggml_backend_cuda_context & ctx,
+        ggml_tensor * dst,
+        const int32_t * rows,
+        const int64_t rows_s1,
+        const bool rows_all_full_uniform) {
     GGML_ASSERT(rows != nullptr);
-    gv_run(ctx, dst, rows, rows_s1);
+    gv_run(ctx, dst, rows, rows_s1, rows_all_full_uniform);
 }

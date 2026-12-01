@@ -652,6 +652,9 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     llama_build_and_test(test-tf3-norm-q8mf.cpp)
     # Q8-BW-ROOFLINE-M1-8: CPU-only planner, OOB, bit-exact determinism & accuracy suite (M=1 & M=2..8)
     llama_build_and_test(test-q8-bw-roofline-m1-8.cpp)
+    # GV-MINMAX-PERSEQ-SPLIT: CPU-only per-sequence min-max KV split planner & online-softmax equivalence suite
+    llama_build_and_test(test-gv-minmax-perseq-split.cpp)
+    target_include_directories(test-gv-minmax-perseq-split PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
 endif()
 
 llama_build(test-export-graph-ops.cpp)
