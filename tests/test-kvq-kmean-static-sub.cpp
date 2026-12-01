@@ -627,11 +627,67 @@ static void test_binary_io_validation_and_guards() {
           "KVQ-KMEAN-STATIC-SUB-1 freshness marker exact string");
 }
 
+// Regression test for KVQ-KMEAN-PERSIST-ON-CLEAR (Wave 9b):
+// Proves that separating k_mean into its own persistent backend buffer keeps k_mean bit-exact
+// intact when the KV cache buffer is zeroed by ggml_backend_buffer_clear(kv_buf, 0)
+// (as done by llama_kv_cache::clear(true) post-warmup and between chunks in llama-perplexity).
+static void test_kmean_persists_across_kv_clear() {
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
+
+    const int D  = 128;
+    const int Hk = 4;
+    const int T  = 16;
+
+    ggml_init_params kv_params    = { 8 * ggml_tensor_overhead(), nullptr, true };
+    ggml_init_params kmean_params = { 8 * ggml_tensor_overhead(), nullptr, true };
+    ggml_context * kv_ctx    = ggml_init(kv_params);
+    ggml_context * kmean_ctx = ggml_init(kmean_params);
+
+    ggml_tensor * kv_k   = ggml_new_tensor_2d(kv_ctx,    GGML_TYPE_F32, (int64_t) D * Hk, T);
+    ggml_tensor * k_mean = ggml_new_tensor_2d(kmean_ctx, GGML_TYPE_F32, D, Hk);
+
+    ggml_backend_buffer_t kv_buf    = ggml_backend_alloc_ctx_tensors_from_buft(kv_ctx, buft);
+    ggml_backend_buffer_t kmean_buf = ggml_backend_alloc_ctx_tensors_from_buft(kmean_ctx, buft);
+    CHECK(kv_buf != nullptr && kmean_buf != nullptr && kv_buf != kmean_buf,
+          "k_mean lives in separate backend buffer from KV cache");
+
+    std::vector<float> kv_init((size_t) D * Hk * T, 3.25f);
+    std::vector<float> mu_init((size_t) D * Hk);
+    for (size_t i = 0; i < mu_init.size(); ++i) {
+        mu_init[i] = -12.5f + 0.0625f * (float) i;
+    }
+    ggml_backend_tensor_set(kv_k,   kv_init.data(), 0, kv_init.size() * sizeof(float));
+    ggml_backend_tensor_set(k_mean, mu_init.data(), 0, mu_init.size() * sizeof(float));
+
+    // Simulate llama_kv_cache::clear(true): clears only ctxs_bufs (kv_buf), NOT kmean_ctxs_bufs
+    ggml_backend_buffer_clear(kv_buf, 0);
+
+    std::vector<float> kv_after(kv_init.size(), -1.0f);
+    std::vector<float> mu_after(mu_init.size(),  0.0f);
+    ggml_backend_tensor_get(kv_k,   kv_after.data(), 0, kv_after.size() * sizeof(float));
+    ggml_backend_tensor_get(k_mean, mu_after.data(), 0, mu_after.size() * sizeof(float));
+
+    bool kv_zeroed = true;
+    for (float v : kv_after) {
+        if (v != 0.0f) { kv_zeroed = false; break; }
+    }
+    CHECK(kv_zeroed, "KV cache buffer is zeroed by clear(true)");
+    CHECK(mu_after == mu_init, "persistent k_mean buffer survives clear(true) bit-exact");
+
+    ggml_backend_buffer_free(kv_buf);
+    ggml_backend_buffer_free(kmean_buf);
+    ggml_free(kv_ctx);
+    ggml_free(kmean_ctx);
+    ggml_backend_free(cpu);
+}
+
 int main() {
     test_softmax_shift_invariance_gqa();
     test_q4_0_kl_divergence_reduction();
     test_live_ggml_cpu_graph_sub_and_q4_cache();
     test_binary_io_validation_and_guards();
+    test_kmean_persists_across_kv_clear();
 
     std::printf("test-kvq-kmean-static-sub: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

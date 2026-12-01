@@ -138,6 +138,29 @@ llama_kv_cache::llama_kv_cache(
         return it->second.get();
     };
 
+    std::map<ggml_backend_buffer_type_t, ggml_context_ptr> kmean_ctx_map;
+    auto kmean_ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+        auto it = kmean_ctx_map.find(buft);
+        if (it == kmean_ctx_map.end()) {
+            ggml_init_params params = {
+                /*.mem_size   =*/ size_t((n_layer + 1u)*ggml_tensor_overhead()),
+                /*.mem_buffer =*/ NULL,
+                /*.no_alloc   =*/ true,
+            };
+
+            ggml_context * ctx = ggml_init(params);
+            if (!ctx) {
+                return nullptr;
+            }
+
+            kmean_ctx_map.emplace(buft, ctx);
+
+            return ctx;
+        }
+
+        return it->second.get();
+    };
+
     GGML_ASSERT(n_stream == 1 || n_stream == n_seq_max);
 
     v_heads.resize(n_stream);
@@ -308,7 +331,11 @@ llama_kv_cache::llama_kv_cache(
                 }
                 const bool nonzero = kmean_tbl.layer_has_nonzero(il);
                 if (llama_kvq_kmean_layer_eligible(is_full_attn, is_mla, kmean_eff_softcap, has_sinks, nonzero)) {
-                    k_mean = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kmean_tbl.head_dim, kmean_tbl.n_head_kv);
+                    ggml_context * kmean_ctx = kmean_ctx_for_buft(buft);
+                    if (!kmean_ctx) {
+                        throw std::runtime_error("failed to create persistent ggml context for kvq k_mean");
+                    }
+                    k_mean = ggml_new_tensor_2d(kmean_ctx, GGML_TYPE_F32, kmean_tbl.head_dim, kmean_tbl.n_head_kv);
                     ggml_format_name(k_mean, "cache_%sk_mean_l%d", name_tag, il);
                     ++kmean_layers_applied;
                 }
@@ -374,6 +401,26 @@ llama_kv_cache::llama_kv_cache(
 
         ggml_backend_buffer_clear(buf, 0);
         ctxs_bufs.emplace_back(std::move(ctx), buf);
+    }
+
+    // Allocate persistent k_mean buffers separately from ctxs_bufs so llama_kv_cache::clear(true)
+    // (e.g. post-warmup in common_init_from_params and between chunks in llama-perplexity)
+    // never zeroes out static post-RoPE K-mean vectors.
+    for (auto & [buft, kctx] : kmean_ctx_map) {
+        ggml_backend_buffer_t kbuf;
+        if (hparams.no_alloc) {
+            kbuf = ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0);
+            for (ggml_tensor * t = ggml_get_first_tensor(kctx.get()); t != nullptr; t = ggml_get_next_tensor(kctx.get(), t)) {
+                t->buffer = kbuf;
+            }
+        } else {
+            kbuf = ggml_backend_alloc_ctx_tensors_from_buft(kctx.get(), buft);
+        }
+        if (!kbuf) {
+            throw std::runtime_error("failed to allocate persistent buffer for kvq k_mean");
+        }
+        ggml_backend_buffer_clear(kbuf, 0);
+        kmean_ctxs_bufs.emplace_back(std::move(kctx), kbuf);
     }
 
     if (kmean_active && kmean_layers_applied > 0) {
@@ -832,6 +879,17 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
             ret[buft] += ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.get(), buft);
         } else {
             // GGML_ASSERT(ggml_backend_buffer_get_base(buf.get()) != nullptr); // multi_buffer does not have a defined base
+            ret[buft] += ggml_backend_buffer_get_size(buf.get());
+        }
+    }
+
+    for (const auto & [ctx, buf] : kmean_ctxs_bufs) {
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf.get());
+
+        if (hparams.no_alloc) {
+            GGML_ASSERT(ggml_backend_buffer_get_base(buf.get()) == nullptr);
+            ret[buft] += ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.get(), buft);
+        } else {
             ret[buft] += ggml_backend_buffer_get_size(buf.get());
         }
     }
@@ -2593,6 +2651,9 @@ size_t llama_kv_cache::total_size() const {
     size_t size = 0;
 
     for (const auto & [_, buf] : ctxs_bufs) {
+        size += ggml_backend_buffer_get_size(buf.get());
+    }
+    for (const auto & [_, buf] : kmean_ctxs_bufs) {
         size += ggml_backend_buffer_get_size(buf.get());
     }
 
