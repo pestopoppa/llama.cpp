@@ -391,7 +391,7 @@ private:
     uint32_t draft_sink   = 0;
     uint32_t draft_min_pos = 0; // [TAG_MTP_DRAFT_WINDOW_ADAPT] window only for query positions >= this (0 = always)
 
-    // env: LLAMA_ATTN_ROT_DISABLE
+    // env: LLAMA_ATTN_ROT_DISABLE, LLAMA_ATTN_ROT_K, LLAMA_ATTN_ROT_V (M4 KVQ-ROT-SPLIT-KV-1)
     bool attn_rot_k = false;
     bool attn_rot_v = false;
 

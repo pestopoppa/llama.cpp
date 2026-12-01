@@ -1,4 +1,5 @@
 #include "llama-kv-cache.h"
+#include "llama-kv-rot-plan.h"
 #include "llama-kv-prev-tokens.h"
 
 #include "llama-impl.h"
@@ -316,34 +317,49 @@ llama_kv_cache::llama_kv_cache(
         attn_rot_k = other->attn_rot_k;
         attn_rot_v = other->attn_rot_v;
     } else {
-        const char * LLAMA_ATTN_ROT_DISABLE = getenv("LLAMA_ATTN_ROT_DISABLE");
-        const bool attn_rot_disable = LLAMA_ATTN_ROT_DISABLE ? atoi(LLAMA_ATTN_ROT_DISABLE) : false;
-        if (attn_rot_disable) {
-            LLAMA_LOG_WARN("%s: attention rotation force disabled (LLAMA_ATTN_ROT_DISABLE)\n", __func__);
-        }
+        static const char k_kvrot_split_marker[] __attribute__((used)) =
+            "LLAMA_ATTN_ROT_SPLIT_KV_V1: independent LLAMA_ATTN_ROT_K / LLAMA_ATTN_ROT_V with LLAMA_ATTN_ROT_DISABLE precedence (M4)";
 
-        attn_rot_k =
-            !attn_rot_disable &&
+        const char * env_disable = getenv("LLAMA_ATTN_ROT_DISABLE");
+        const char * env_rot_k   = getenv("LLAMA_ATTN_ROT_K");
+        const char * env_rot_v   = getenv("LLAMA_ATTN_ROT_V");
+
+        const bool k_eligible =
             n_embd_head_k_all > 0 &&
             ggml_is_quantized(type_k) &&
             hparams.n_embd_head_k() % 64 == 0;
 
         // always create Hadamard rotation tensors for DSA lightning indexers
-        if ((model.arch == LLM_ARCH_DEEPSEEK32 || model.arch == LLM_ARCH_DEEPSEEK4 ||
-                    model.arch == LLM_ARCH_DEEPSEEK41 || model.arch == LLM_ARCH_GLM_DSA) &&
-                hparams.n_embd_head_k_full == hparams.indexer_head_size) {
-            attn_rot_k = true;
-        }
+        const bool force_k_for_dsa =
+            (model.arch == LLM_ARCH_DEEPSEEK32 || model.arch == LLM_ARCH_DEEPSEEK4 ||
+             model.arch == LLM_ARCH_DEEPSEEK41 || model.arch == LLM_ARCH_GLM_DSA) &&
+            hparams.n_embd_head_k_full == hparams.indexer_head_size;
 
-        attn_rot_v =
-            !attn_rot_disable &&
+        const bool v_eligible =
             n_embd_head_v_all > 0 &&
             ggml_is_quantized(type_v) &&
             hparams.n_embd_head_v() % 64 == 0;
+
+        const llama_attn_rot_decision rot_dec = llama_attn_rot_resolve(
+            env_disable, env_rot_k, env_rot_v, k_eligible, v_eligible, force_k_for_dsa);
+
+        if (rot_dec.disable_all) {
+            LLAMA_LOG_WARN("%s: attention rotation force disabled (LLAMA_ATTN_ROT_DISABLE)\n", __func__);
+        } else {
+            if (!rot_dec.allow_k_env) {
+                LLAMA_LOG_WARN("%s: K attention rotation disabled via LLAMA_ATTN_ROT_K=0 (%s)\n", __func__, k_kvrot_split_marker);
+            }
+            if (!rot_dec.allow_v_env) {
+                LLAMA_LOG_WARN("%s: V attention rotation disabled via LLAMA_ATTN_ROT_V=0 (%s)\n", __func__, k_kvrot_split_marker);
+            }
+        }
+
+        attn_rot_k = rot_dec.attn_rot_k;
+        attn_rot_v = rot_dec.attn_rot_v;
     }
 
-    LLAMA_LOG_INFO("%s: attn_rot_k = %d, n_embd_head_k_all = %d\n", __func__, attn_rot_k, n_embd_head_k_all);
-    LLAMA_LOG_INFO("%s: attn_rot_v = %d, n_embd_head_k_all = %d\n", __func__, attn_rot_v, n_embd_head_v_all);
+    LLAMA_LOG_INFO("%s: attn_rot_k = %d, n_embd_head_k_all = %d (%s)\n", __func__, attn_rot_k, n_embd_head_k_all, LLAMA_ATTN_ROT_SPLIT_KV_MARKER);
+    LLAMA_LOG_INFO("%s: attn_rot_v = %d, n_embd_head_v_all = %d\n", __func__, attn_rot_v, n_embd_head_v_all);
 
     // pre-compute the haramard matrices and keep them in host memory
     // TODO: in the future, we can make copies in the backend buffers to avoid host -> device transfers
@@ -2527,15 +2543,19 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
         // dequantize to f32 -> RoPE -> quantize back
         tmp = ggml_cast(ctx, cur, GGML_TYPE_F32);
 
-        // rotate back
-        tmp = llama_mul_mat_hadamard(ctx, tmp, rot);
+        // rotate back (only when K rotation is active; rot == nullptr if LLAMA_ATTN_ROT_K=0 or DISABLE=1)
+        if (rot) {
+            tmp = llama_mul_mat_hadamard(ctx, tmp, rot);
+        }
 
         tmp = ggml_rope_ext(ctx, tmp,
                 shift, factors, n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
                 yarn_ext_factor, yarn_attn_factor, yarn_beta_fast, yarn_beta_slow);
 
         // rotate fwd
-        tmp = llama_mul_mat_hadamard(ctx, tmp, rot);
+        if (rot) {
+            tmp = llama_mul_mat_hadamard(ctx, tmp, rot);
+        }
 
         tmp = ggml_cpy(ctx, tmp, cur);
     } else {
