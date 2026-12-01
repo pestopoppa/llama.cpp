@@ -1266,6 +1266,8 @@ struct ggml_cuda_graph {
     uint64_t fa_asm_sig = 0;
     // C26-GDN-SUBLAYER: invalidate captured graph if GGML_HIP_GDN_SUBLAYER / CTAS mode changes
     int gdn_sublayer_mode = 0;
+    // EVL-02 INK2-FUSE: invalidate captured graph if GGML_CUDA_INK2_FUSE toggles dynamically
+    int ink2_fuse_mode = -1;
     int64_t last_used_time = 0;
     struct node_properties {
         ggml_tensor node;

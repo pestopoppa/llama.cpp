@@ -71,6 +71,7 @@
 #include "ggml-cuda/gla.cuh"
 #include "ggml-cuda/gated_delta_net.cuh"
 #include "ggml-cuda/gdn-sublayer.cuh"
+#include "ggml-cuda/inkling2-fuse.cuh"
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
@@ -5120,9 +5121,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             ggml_cuda_hc_plan hc_plan;
             // C26-GDN-SUBLAYER: 10-op GDN decode/verify sub-layer fusion (gdn-sublayer.cu). Single-stream graphs only.
             ggml_cuda_gdn_sublayer_plan gdn_sl_plan;
+            // EVL-02 INK2-FUSE: Inkling-2 fused micro-kernels + SITU (inkling2-fuse.cu). Single-stream graphs only.
+            ggml_cuda_ink2_plan ink2_plan;
             if (stream_ctx.concurrent_events.empty()) {
                 ggml_cuda_hc_fuse_plan(cgraph, hc_plan);
                 ggml_cuda_gdn_sublayer_build_plan(cgraph, gdn_sl_plan, /*check_addresses=*/true);
+                if (hc_plan.anchors.empty() && gdn_sl_plan.anchors.empty()) {
+                    ggml_cuda_ink2_fuse_plan(cgraph, ink2_plan, /*check_addresses=*/true);
+                }
             }
 
             std::vector<bool> nodes_fused(cgraph->n_nodes, false);
@@ -5189,6 +5195,17 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     const auto gdn_it = gdn_sl_plan.anchors.find(node);
                     if (gdn_it != gdn_sl_plan.anchors.end()) {
                         ggml_cuda_gdn_sublayer_run(*cuda_ctx, gdn_it->second);
+                        continue;
+                    }
+                }
+
+                if (!ink2_plan.anchors.empty()) {
+                    if (ink2_plan.skip.count(node)) {
+                        continue;  // elided into a later Inkling-2 fused anchor
+                    }
+                    const auto ink2_it = ink2_plan.anchors.find(node);
+                    if (ink2_it != ink2_plan.anchors.end()) {
+                        ggml_cuda_ink2_fuse_run(*cuda_ctx, ink2_it->second);
                         continue;
                     }
                 }
@@ -5336,6 +5353,14 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                 if (sl_m != graph->gdn_sublayer_mode) {
                     graph->gdn_sublayer_mode = sl_m;
                     properties_changed       = true;
+                }
+            }
+            // EVL-02 INK2-FUSE: invalidate captured HIP graph if GGML_CUDA_INK2_FUSE mode changes.
+            {
+                const int ink2_m = ggml_cuda_ink2_fuse_enabled() ? 1 : 0;
+                if (ink2_m != graph->ink2_fuse_mode) {
+                    graph->ink2_fuse_mode = ink2_m;
+                    properties_changed    = true;
                 }
             }
 
@@ -5554,6 +5579,18 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             ggml_cuda_gdn_sublayer_plan opt_sl_plan;
             ggml_cuda_gdn_sublayer_build_plan(cgraph, opt_sl_plan, /*check_addresses=*/false);
             for (const auto & kv : opt_sl_plan.anchors) {
+                for (ggml_tensor * root : kv.second.keep_live) {
+                    params->add_alloc_dep(params->user_data, root, kv.second.dst);
+                }
+            }
+        }
+
+        // EVL-02 INK2-FUSE + #27301 add_alloc_dep: keep all fused Inkling-2 anchor inputs & gate_bufs live
+        // until the fused anchor finishes so gallocr never overlays them prematurely.
+        if (ggml_cuda_ink2_fuse_enabled()) {
+            ggml_cuda_ink2_plan opt_ink2_plan;
+            ggml_cuda_ink2_fuse_plan(cgraph, opt_ink2_plan, /*check_addresses=*/false);
+            for (const auto & kv : opt_ink2_plan.anchors) {
                 for (ggml_tensor * root : kv.second.keep_live) {
                     params->add_alloc_dep(params->user_data, root, kv.second.dst);
                 }
@@ -6896,6 +6933,10 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     // C26-GDN-SUBLAYER test witness: fused 10-op GDN decode/verify sub-layer launches since process start
     if (strcmp(name, "ggml_backend_cuda_gdn_sublayer_n_calls") == 0) {
         return (void *)ggml_cuda_gdn_sublayer_n_calls;
+    }
+    // EVL-02 INK2-FUSE test witness: fused Inkling-2 micro-kernel launches since process start
+    if (strcmp(name, "ggml_backend_cuda_ink2_fuse_n_calls") == 0) {
+        return (void *)ggml_cuda_ink2_fuse_n_calls;
     }
     // AK-ASM-H13b test witness: hc fused-kernel launches since process start
     if (strcmp(name, "ggml_backend_cuda_hc_fuse_n_calls") == 0) {

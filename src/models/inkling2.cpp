@@ -379,12 +379,14 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(
         // the messages make the Q, K and V inputs of a SWA layer differ
         for (int j = 0; j < 3; ++j) {
             inputs[j] = control(inputs[j], message(LOOP_CTRL_Q + j), *loop, LOOP_CTRL_Q + j);
+            ggml_build_forward_expand(gf, inputs[j]);
         }
     }
 
     if (swa && messages) {
         for (int j = 0; j < 3; ++j) {
             inputs[j] = build_norm(inputs[j], l.attn_norm, nullptr, LLM_NORM_RMS, il);
+            ggml_build_forward_expand(gf, inputs[j]);
         }
     } else if (swa) {
         inputs[0] = build_norm(inputs[0], l.attn_norm, nullptr, LLM_NORM_RMS, il);
@@ -393,6 +395,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(
         inputs[0] = build_norm(inputs[0], l.attn_q_inp_norm, nullptr, LLM_NORM_RMS, il);
         inputs[1] = build_norm(inputs[1], l.attn_k_inp_norm, nullptr, LLM_NORM_RMS, il);
         inputs[2] = build_norm(inputs[2], l.attn_v_inp_norm, nullptr, LLM_NORM_RMS, il);
+        for (int j = 0; j < 3; ++j) {
+            ggml_build_forward_expand(gf, inputs[j]);
+        }
     }
 
     auto * q = build_lora_mm(l.wq, inputs[0]);
