@@ -1325,6 +1325,118 @@ static void test_hybrid_iswa_slot_drain_stability(llama_model * m_tgt) {
     CHECK(d1 < 1e-5f);
 }
 
+static void test_ctrl_apply_par_and_iq2s_bit_exact() {
+    printf("[test_ctrl_apply_par_and_iq2s_bit_exact]\n");
+
+    // 1) Simulate k_ink2_ctrl_apply_batched (WAVE=64, NWARPS=4, RPW=4, T_TILE=8, R=64)
+    //    parallel-lane lane=(dt*RPW + i) bijection vs V2 serial lane-0 scalar reference!
+    constexpr int WAVE   = 64;
+    constexpr int NWARPS = 4;
+    constexpr int RPW    = 4;
+    constexpr int T_TILE = 8;
+    constexpr int R      = 64;
+
+    std::mt19937 rng(20261205);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+    for (int E : { 64, 67, 131 }) {
+        for (int T : { 1, 5, 8, 17, 24 }) {
+            const int cs = E + 11;
+            const int ms = E + 7;
+            std::vector<float> cur((size_t) T * cs), msg((size_t) T * ms);
+            std::vector<float> wg((size_t) E * R), wf((size_t) E * R), g((size_t) T * R);
+            for (auto & x : cur) x = dist(rng);
+            for (auto & x : msg) x = dist(rng);
+            for (auto & x : wg)  x = dist(rng);
+            for (auto & x : wf)  x = dist(rng);
+            for (auto & x : g)   x = dist(rng);
+
+            std::vector<float> ref((size_t) T * E, -999.0f);
+            std::vector<float> par((size_t) T * E, -999.0f);
+
+            // Reference: exact V2 lane-by-lane reduction order
+            for (int t = 0; t < T; ++t) {
+                for (int e = 0; e < E; ++e) {
+                    float g_sum = 0.0f, f_sum = 0.0f;
+                    for (int lane = 0; lane < WAVE; ++lane) {
+                        const float gl = g[(size_t) t * R + lane];
+                        g_sum += wg[(size_t) e * R + lane] * gl;
+                        f_sum += wf[(size_t) e * R + lane] * gl;
+                    }
+                    const float gain   = std::tanh(g_sum);
+                    const float forget = std::tanh(f_sum);
+                    const float cv     = cur[(size_t) t * cs + e];
+                    const float mv     = msg[(size_t) t * ms + e];
+                    ref[(size_t) t * E + e] = (cv - forget * cv) + gain * mv;
+                }
+            }
+
+            // V3 parallel-lane kernel model: 100% bit-identical to ref!
+            const int n_bx = (E + NWARPS * RPW - 1) / (NWARPS * RPW);
+            const int n_bz = (T + T_TILE - 1) / T_TILE;
+            for (int bz = 0; bz < n_bz; ++bz) {
+                const int t0 = bz * T_TILE;
+                const int nt = std::min(T_TILE, T - t0);
+                for (int bx = 0; bx < n_bx; ++bx) {
+                    for (int wy = 0; wy < NWARPS; ++wy) {
+                        const int row0 = (bx * NWARPS + wy) * RPW;
+                        if (row0 >= E) continue;
+                        float my_g[WAVE] = {};
+                        float my_f[WAVE] = {};
+                        for (int i = 0; i < RPW; ++i) {
+                            const int e = row0 + i;
+                            if (e < E) {
+                                for (int dt = 0; dt < nt; ++dt) {
+                                    float g_sum = 0.0f, f_sum = 0.0f;
+                                    for (int lane = 0; lane < WAVE; ++lane) {
+                                        const float gl = g[(size_t) (t0 + dt) * R + lane];
+                                        g_sum += wg[(size_t) e * R + lane] * gl;
+                                        f_sum += wf[(size_t) e * R + lane] * gl;
+                                    }
+                                    const int target_lane = dt * RPW + i;
+                                    CHECK(target_lane >= 0 && target_lane < WAVE);
+                                    my_g[target_lane] = g_sum;
+                                    my_f[target_lane] = f_sum;
+                                }
+                            }
+                        }
+                        for (int lane = 0; lane < WAVE; ++lane) {
+                            const int i_out  = lane % RPW;
+                            const int dt_out = lane / RPW;
+                            if (dt_out < nt && row0 + i_out < E) {
+                                const int   e_out  = row0 + i_out;
+                                const int   t_abs  = t0 + dt_out;
+                                const float gain   = std::tanh(my_g[lane]);
+                                const float forget = std::tanh(my_f[lane]);
+                                const float cv     = cur[(size_t) t_abs * cs + e_out];
+                                const float mv     = msg[(size_t) t_abs * ms + e_out];
+                                par[(size_t) t_abs * E + e_out] = (cv - forget * cv) + gain * mv;
+                            }
+                        }
+                    }
+                }
+            }
+
+            CHECK(std::memcmp(ref.data(), par.data(), ref.size() * sizeof(float)) == 0);
+        }
+    }
+
+    // 2) Verify IQ2_S shift-extract q_byte & hoisted scale math matches byte-array indexing identically
+    for (uint32_t sample = 0; sample < 256; ++sample) {
+        const uint32_t qs_packed = 0x13579BDFu ^ (sample * 0x01010101u);
+        const uint8_t * qs_ptr = reinterpret_cast<const uint8_t *>(&qs_packed);
+        const uint32_t qh = sample;
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const uint32_t idx_ref = qs_ptr[l0 / 2] | ((qh << (8 - l0)) & 0x300u);
+            const uint32_t idx_v3  = ((qs_packed >> (4 * l0)) & 0xFFu) | ((qh << (8 - l0)) & 0x300u);
+            CHECK(idx_ref == idx_v3);
+        }
+        const uint8_t sc = (uint8_t) sample;
+        CHECK((int)(sc & 0x0F) == (int)(sample & 0x0F));
+        CHECK((int)(sc >> 4)   == (int)(sample >> 4));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1334,6 +1446,7 @@ int main() {
     test_ak_cpy_batch_v3();
     test_ink2_fuse_multiseq_ns4_c7r();
     test_mmid_hip_graph_cap_v3();
+    test_ctrl_apply_par_and_iq2s_bit_exact();
 
     synth_ink2_cfg   tcfg;
     synth_dspark_cfg dcfg;

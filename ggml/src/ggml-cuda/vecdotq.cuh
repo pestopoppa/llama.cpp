@@ -1345,9 +1345,8 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1_grid(
 #if defined(GGML_USE_HIP)
     uint32_t qs_packed;
     __builtin_memcpy(&qs_packed, ((const uint8_t *) bq2->qs) + 4 * (iqs/2), sizeof(qs_packed));
-    const uint8_t * qs = (const uint8_t *) &qs_packed;
 
-    const int qh = bq2->qh[iqs/2];
+    const uint32_t qh = bq2->qh[iqs/2];
 
     uint32_t signs_packed_32;
     __builtin_memcpy(&signs_packed_32, ((const uint8_t *) bq2->qs) + 4 * (QK_K/32 + iqs/2), sizeof(signs_packed_32));
@@ -1361,21 +1360,19 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1_grid(
     const uint8_t * signs_packed_8  = (const uint8_t *) &signs_packed_32;
 #endif
 
-    const int ls0 = bq2->scales[iqs/2] & 0x0F;
-    const int ls1 = bq2->scales[iqs/2] >> 4;
-
     int sumi0 = 0;
     int sumi1 = 0;
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
-        const uint2 grid_pos = grid[qs[l0/2] | ((qh << (8 - l0)) & 0x300)];
-
 #if defined(GGML_USE_HIP)
+        const uint32_t q_byte   = (qs_packed >> (4 * l0)) & 0xFFu;
+        const uint2    grid_pos = grid[q_byte | ((qh << (8 - l0)) & 0x300u)];
         const uint32_t s0 = (signs_packed_32 >> (4 * l0 + 0)) & 0x0Fu;
         const uint32_t s1 = (signs_packed_32 >> (4 * l0 + 4)) & 0x0Fu;
         const int grid_l = iq_apply_signs_hip(grid_pos.x, s0);
         const int grid_h = iq_apply_signs_hip(grid_pos.y, s1);
 #else
+        const uint2 grid_pos = grid[qs[l0/2] | ((qh << (8 - l0)) & 0x300)];
         const int signs0 = __vcmpne4(((signs_packed_8[l0/2] & 0x03) << 7) | ((signs_packed_8[l0/2] & 0x0C) << 21), 0x00000000);
         const int signs1 = __vcmpne4(((signs_packed_8[l0/2] & 0x30) << 3) | ((signs_packed_8[l0/2] & 0xC0) << 17), 0x00000000);
 
@@ -1394,6 +1391,9 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1_grid(
             sumi1 = ggml_cuda_dp4a(grid_h, u1, sumi1);
         }
     }
+    const uint8_t sc = bq2->scales[iqs/2];
+    const int ls0 = sc & 0x0F;
+    const int ls1 = sc >> 4;
     const int sumi = (sumi0*ls0 + sumi1*ls1 + (sumi0 + sumi1)/2)/4;
 
     const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs/2].ds);

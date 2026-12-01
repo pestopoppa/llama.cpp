@@ -12,7 +12,7 @@
 #include <cstdlib>
 
 static const char ink2_fuse_build_marker[] __attribute__((used)) =
-    "ggml-cuda: Inkling-2 fused micro-kernels + SITU + conv/mix-v2-vec4/ctrl-tbatch/rel_bias (GGML_CUDA_INK2_FUSE)";
+    "ggml-cuda: Inkling-2 fused micro-kernels + SITU + conv/mix-v2-vec4/ctrl-tbatch/rel_bias + v3-ns-slice + ctrl-par (GGML_CUDA_INK2_FUSE)";
 
 bool ggml_cuda_ink2_fuse_enabled() {
     const char * e = getenv("GGML_CUDA_INK2_FUSE");
@@ -1121,6 +1121,7 @@ static __global__ void k_ink2_ctrl_apply_batched(
     const int64_t ms    = (c == 0) ? d.ms0  : ((c == 1) ? d.ms1  : d.ms2);
 
     if (R == WAVE) {
+        static_assert(RPW * T_TILE <= WAVE, "RPW * T_TILE must fit in one wave");
         const int total_g = nt * WAVE;
         for (int idx = tid; idx < total_g; idx += NWARPS * WAVE) {
             const int dt = idx / WAVE;
@@ -1132,24 +1133,49 @@ static __global__ void k_ink2_ctrl_apply_batched(
         if (row0 >= E) {
             return;
         }
-        // Load wg[e, lane] and wf[e, lane] ONCE from HBM across all nt <= 8 tokens (8x HBM traffic cut!).
+        // INK2-V3: overlap all RPW=4 wg/wf HBM loads in flight, collect all RPW*nt <= 32
+        // reduced (g_sum, f_sum) pairs into distinct lanes (dt*RPW + i) with zero extra LDS,
+        // then execute all tanhf() + coalesced cur/msg loads + dst stores in ONE parallel wave!
+        float wgl[RPW];
+        float wfl[RPW];
+#pragma unroll
         for (int i = 0; i < RPW; ++i) {
             const int e = row0 + i;
-            if (e >= E) break;
-            const float wgl = wg[(int64_t) e * R + lane];
-            const float wfl = wf[(int64_t) e * R + lane];
-            for (int dt = 0; dt < nt; ++dt) {
-                const float gl    = s_gate[dt * WAVE + lane];
-                const float g_sum = warp_reduce_sum<WAVE, true>(wgl * gl);
-                const float f_sum = warp_reduce_sum<WAVE, true>(wfl * gl);
-                if (lane == 0) {
-                    const int t_abs    = t0 + dt;
-                    const float gain   = tanhf(g_sum);
-                    const float forget = tanhf(f_sum);
-                    const float cv     = cur_b[(int64_t) t_abs * cs + e];
-                    const float mv     = msg_b[(int64_t) t_abs * ms + e];
-                    d_b[(int64_t) t_abs * E + e] = (cv - forget * cv) + gain * mv;
+            if (e < E) {
+                wgl[i] = wg[(int64_t) e * R + lane];
+                wfl[i] = wf[(int64_t) e * R + lane];
+            } else {
+                wgl[i] = 0.0f;
+                wfl[i] = 0.0f;
+            }
+        }
+        float my_g = 0.0f;
+        float my_f = 0.0f;
+#pragma unroll
+        for (int i = 0; i < RPW; ++i) {
+            if (row0 + i < E) {
+                for (int dt = 0; dt < nt; ++dt) {
+                    const float gl    = s_gate[dt * WAVE + lane];
+                    const float g_sum = warp_reduce_sum<WAVE, true>(wgl[i] * gl);
+                    const float f_sum = warp_reduce_sum<WAVE, true>(wfl[i] * gl);
+                    if (lane == dt * RPW + i) {
+                        my_g = g_sum;
+                        my_f = f_sum;
+                    }
                 }
+            }
+        }
+        const int i_out  = lane % RPW;
+        const int dt_out = lane / RPW;
+        if (dt_out < nt) {
+            const int e_out = row0 + i_out;
+            if (e_out < E) {
+                const int   t_abs  = t0 + dt_out;
+                const float gain   = tanhf(my_g);
+                const float forget = tanhf(my_f);
+                const float cv     = cur_b[(int64_t) t_abs * cs + e_out];
+                const float mv     = msg_b[(int64_t) t_abs * ms + e_out];
+                d_b[(int64_t) t_abs * E + e_out] = (cv - forget * cv) + gain * mv;
             }
         }
         return;

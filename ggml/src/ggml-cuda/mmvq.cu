@@ -2277,7 +2277,7 @@ static __device__ __forceinline__ float mmvq_call_qk256_cdna2(
 }
 
 template <ggml_type type, int c_nwarps, int c_tail_rem, bool c_has_ids>
-__launch_bounds__(c_nwarps * 64, (type == GGML_TYPE_IQ2_S && c_tail_rem == 1) ? 4 : 1)
+__launch_bounds__(c_nwarps * 64, (type == GGML_TYPE_IQ2_S && c_tail_rem == 1) ? 8 : 1)
 static __global__ void mul_mat_vec_q_lowquant_wpr_moe_qk256(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, float * dst_ptr,
         const uint32_t ncols_x, const uint32_t nrows_x, const uint3 nchannels_y,
@@ -2376,7 +2376,6 @@ static __global__ void mul_mat_vec_q_lowquant_wpr_moe_qk256(
     ggml_cuda_pdl_sync();
 
     const block_q8_1 * y = nullptr;
-    float * dst_base = nullptr;
     int kbx_base_cta = 0;
 
     if constexpr (c_has_ids) {
@@ -2385,7 +2384,6 @@ static __global__ void mul_mat_vec_q_lowquant_wpr_moe_qk256(
         const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
         y            = ((const block_q8_1 *) vy) + channel_y * stride_channel_y + token_idx * stride_col_y;
         kbx_base_cta = (int) (channel_x * stride_channel_x + row_cta * stride_row_x);
-        dst_base     = dst + channel_dst * stride_channel_dst + token_idx * stride_col_dst;
         GGML_UNUSED_VARS(channel_ratio, sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst);
     } else {
         const uint32_t sample_dst = blockIdx.z;
@@ -2393,7 +2391,6 @@ static __global__ void mul_mat_vec_q_lowquant_wpr_moe_qk256(
         const uint32_t sample_x   = fastdiv(sample_dst, sample_ratio);
         y            = ((const block_q8_1 *) vy) + sample_dst * stride_sample_y + channel_dst * stride_channel_y;
         kbx_base_cta = (int) (sample_x * stride_sample_x + channel_x * stride_channel_x + row_cta * stride_row_x);
-        dst_base     = dst + sample_dst * stride_sample_dst + channel_dst * stride_channel_dst;
         GGML_UNUSED_VARS(ids, nchannels_y, stride_col_y, stride_col_dst, ids_stride);
     }
 
@@ -2428,14 +2425,13 @@ static __global__ void mul_mat_vec_q_lowquant_wpr_moe_qk256(
         const int kbx0 = lane / lpb;
         const int kqs  = vdr * (lane & (lpb - 1));
         const int off0 = kbx_base_cta + (c_rpw * warp + 0) * (int) stride_row_x;
-        const int off1 = kbx_base_cta + (c_rpw * warp + 1) * (int) stride_row_x;
         for (int kbx = kbx0; kbx < kbx_full; kbx += bpi) {
             const int kby = kbx * 8;
             tmp0 += mmvq_call_qk256_cdna2<type>(
                 vx, &y[kby], off0 + kbx, kqs,
                 s_iq3s_grid, s_iq3xxs_grid, s_iq2xxs_grid, s_iq2xs_grid, s_iq2s_grid, s_iq1s_grid);
             tmp1 += mmvq_call_qk256_cdna2<type>(
-                vx, &y[kby], off1 + kbx, kqs,
+                vx, &y[kby], off0 + (int) stride_row_x + kbx, kqs,
                 s_iq3s_grid, s_iq3xxs_grid, s_iq2xxs_grid, s_iq2xs_grid, s_iq2s_grid, s_iq1s_grid);
         }
     }
@@ -2449,11 +2445,18 @@ static __global__ void mul_mat_vec_q_lowquant_wpr_moe_qk256(
         __syncthreads();
     }
 
-    if (lane == 0 && row0 < nrows_x) {
+    const uint32_t row0_ep = c_rpb * blockIdx.x + (uint32_t) (c_rpw * warp);
+    if (lane == 0 && row0_ep < nrows_x) {
+        float * dst_base = nullptr;
+        if constexpr (c_has_ids) {
+            dst_base = dst + channel_dst * stride_channel_dst + (uint32_t) blockIdx.z * stride_col_dst;
+        } else {
+            dst_base = dst + (uint32_t) blockIdx.z * stride_sample_dst + channel_dst * stride_channel_dst;
+        }
         const float t0 = (c_tail_rem == 1) ? s_tail_lds[c_rpw * warp + 0] : 0.0f;
         const float t1 = (c_tail_rem == 1) ? s_tail_lds[c_rpw * warp + 1] : 0.0f;
-        dst_base[row0 + 0] = val0 + t0;
-        dst_base[row0 + 1] = val1 + t1;
+        dst_base[row0_ep + 0] = val0 + t0;
+        dst_base[row0_ep + 1] = val1 + t1;
     }
 #else
     GGML_UNUSED_VARS(vx_ptr, vy_ptr, ids_ptr, dst_ptr, ncols_x, nrows_x, nchannels_y,
