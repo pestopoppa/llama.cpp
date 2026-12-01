@@ -1252,12 +1252,33 @@ static void test_m1_v2_bias_fusion() {
                 total_runs, worst_q_nmse, worst_nmse);
 }
 
+static void test_m1_before_mf_precedence() {
+    // Q8-BW-HYBRID-M1-MF6: verify M==1 q8m1_gemv precedence ahead of Q8_MF=1..6 and M=2..16 handoff.
+    CHECK( q8m1_should_dispatch_before_mf(1, true,  true,  true,  false), "M=1 CDNA2 natural + M1_OPT=1 + BEFORE_MF=1 must prefer q8m1_gemv");
+    CHECK(!q8m1_should_dispatch_before_mf(1, true,  false, true,  false), "GGML_HIP_Q8_M1_BEFORE_MF=0 must restore exact C27-r4 order");
+    CHECK(!q8m1_should_dispatch_before_mf(1, false, true,  true,  false), "GGML_HIP_Q8_M1_OPT=0 must disable pre-MF dispatch");
+    CHECK(!q8m1_should_dispatch_before_mf(1, false, false, true,  false), "both disabled must not prefer q8m1_gemv");
+    CHECK(!q8m1_should_dispatch_before_mf(1, true,  true,  false, false), "non-CDNA2 must not take CDNA2 q8m1_gemv path");
+    CHECK(!q8m1_should_dispatch_before_mf(1, true,  true,  true,  true),  "in-place stage-packed q8ip weights must stay on packed Q8_MF");
+    CHECK(!q8m1_should_dispatch_before_mf(0, true,  true,  true,  false), "M=0 must not dispatch");
+    for (int64_t m = 2; m <= 16; ++m) {
+        CHECK(!q8m1_should_dispatch_before_mf(m, true, true, true, false),
+              "M=%lld must continue routing to Q8_MF / Q8_WVSK", (long long) m);
+    }
+    // Verify combined M=1 + MUL_MAT+ADD x_bias eligibility remains intact under hybrid precedence.
+    CHECK(q8m1_should_dispatch_before_mf(1, true, true, true, false) &&
+          q8m1_bias_fusion_eligible(true, false, true, true, 0x4000u, false),
+          "M=1 fused MUL_MAT+ADD x_bias must stay eligible under Q8-BW-HYBRID-M1-MF6");
+    std::printf("[PASS] Part 3d: Q8-BW-HYBRID-M1-MF6 precedence truth table (M=1->q8m1_gemv, M=2..16->Q8_MF, BEFORE_MF=0/OPT=0/q8ip guards)\n");
+}
+
 int main() {
     test_m28_planner_and_partitions();
     test_m28_emulator();
     test_m1_planner_and_layout();
     test_m1_emulator();
     test_m1_v2_bias_fusion();
+    test_m1_before_mf_precedence();
     std::printf("ALL Q8-BW-ROOFLINE-M1-8 CPU TESTS PASSED!\n");
     return 0;
 }

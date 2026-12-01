@@ -37,6 +37,8 @@
 #include "ggml-cuda/mmq-q8-wvsk.cuh"
 #include "ggml-cuda/mmq-q8-w8.cuh"
 #include "ggml-cuda/mmq-q8-mf.cuh"
+#include "ggml-cuda/mmq-q8-m1.cuh"
+#include "ggml-cuda/q8m1-gemv-plan.h"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/moe-weighted-reduction.cuh"
@@ -2240,6 +2242,17 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (ggml_cuda_q8_w8_eligible(src0, src1, dst, cc)) {
         ggml_cuda_log_mul_mat_route("Q8_W8", src0, src1, dst, cc, ne11);
         ggml_cuda_mul_mat_q8_w8(ctx, src0, src1, dst);
+        return;
+    }
+    // Q8-BW-HYBRID-M1-MF6: at M==1 (ne11 == 1) on CDNA2 with natural-layout Q8_0 weights,
+    // dispatch q8m1_gemv ahead of Q8_MF (GGML_HIP_Q8_MF=1..6) when GGML_HIP_Q8_M1_BEFORE_MF=1
+    // (default ON unless GGML_HIP_Q8_M1_OPT=0; =0 restores exact C27-r4 order).
+    // M=2..16 continues routing to Q8_MF / Q8_WVSK unchanged; fused MUL_MAT+ADD x_bias at M==1
+    // already dispatches to q8m1_gemv via ggml_cuda_should_fuse_mul_mat_vec_q -> ggml_cuda_mul_mat_vec_q.
+    if (q8m1_should_dispatch_before_mf(ne11, true, ggml_cuda_q8_m1_before_mf_enabled(),
+            GGML_CUDA_CC_IS_CDNA2(cc), ggml_cuda_q8ip_is_packed(src0)) &&
+        ggml_cuda_q8_m1_opt_try(ctx, src0, src1, nullptr, dst, nullptr)) {
+        ggml_cuda_log_mul_mat_route("Q8_M1_OPT", src0, src1, dst, cc, ne11);
         return;
     }
     // DTREE-0-Q8MF-V2: stream-K MFMA small-M Q8_0 path (M 9..16, > 6 MiB, K % 256 == 0, CDNA2); OPT-IN

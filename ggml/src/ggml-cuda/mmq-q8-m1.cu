@@ -13,11 +13,12 @@
 //        - Interleaved 64-lane DPP reduction (zero s_nop stalls, zero atomics, 100% deterministic).
 //
 // Runtime A/B toggle:
-//   GGML_HIP_Q8_M1_OPT=1 (default ON)  -> enables this kernel.
-//   GGML_HIP_Q8_M1_OPT=0               -> reverts cleanly to incumbent quantize_q8_1_1d + mul_mat_vec_q.
-//   GGML_HIP_Q8_M1_BIAS=1 (default ON) -> fuses 1D contiguous F32 x_bias (MUL_MAT+ADD residual/bias); =0 reverts.
-//   GGML_HIP_Q8_M1_SLC=0|1             -> 0 (default L2-cached boundary lines), 1 (slc nontemporal).
-//   GGML_HIP_Q8_M1_YT=0|2|4            -> 0 (auto: 2 for N<=8192, 4 for N>8192), 2 or 4 explicit.
+//   GGML_HIP_Q8_M1_OPT=1 (default ON)       -> enables this kernel.
+//   GGML_HIP_Q8_M1_OPT=0                    -> reverts cleanly to incumbent quantize_q8_1_1d + mul_mat_vec_q.
+//   GGML_HIP_Q8_M1_BIAS=1 (default ON)      -> fuses 1D contiguous F32 x_bias (MUL_MAT+ADD residual/bias); =0 reverts.
+//   GGML_HIP_Q8_M1_BEFORE_MF=1 (default ON) -> dispatches M=1 q8m1_gemv ahead of Q8_MF=1..6 when M1_OPT!=0; =0 restores C27-r4 order.
+//   GGML_HIP_Q8_M1_SLC=0|1                  -> 0 (default L2-cached boundary lines), 1 (slc nontemporal).
+//   GGML_HIP_Q8_M1_YT=0|2|4                 -> 0 (auto: 2 for N<=8192, 4 for N>8192), 2 or 4 explicit.
 
 #include "mmq-q8-m1.cuh"
 #include "q8m1-gemv-plan.h"
@@ -26,11 +27,13 @@
 #include <atomic>
 #include <cstdlib>
 
-// Distinct content-freshness build markers for strings(1) verification (Q8-BW-ROOFLINE-M1 + V2-BIAS).
+// Distinct content-freshness build markers for strings(1) verification (Q8-BW-ROOFLINE-M1 + V2-BIAS + HYBRID-M1-MF6).
 static const char q8m1_roofline_build_marker[] __attribute__((used)) =
     "Q8-BW-ROOFLINE-M1: gfx90a 8-WG/CU fused-quantize coalesced M=1 Q8_0 GEMV+SwiGLU (GGML_HIP_Q8_M1_OPT)";
 static const char q8m1_v2_bias_build_marker[] __attribute__((used)) =
     "Q8-BW-ROOFLINE-M1-V2-BIAS: M=1 Q8_0 fused MUL_MAT+ADD x_bias epilogue (GGML_HIP_Q8_M1_BIAS)";
+static const char q8m1_before_mf_build_marker[] __attribute__((used)) =
+    "Q8-BW-HYBRID-M1-MF6: M=1 q8m1_gemv precedence ahead of Q8_MF (GGML_HIP_Q8_M1_BEFORE_MF)";
 
 static int q8m1_env_int(const char * name, int def) {
     const char * v = getenv(name);
@@ -40,6 +43,7 @@ static int q8m1_env_int(const char * name, int def) {
 struct q8m1_cfg {
     bool enabled;
     bool bias_enabled;
+    bool before_mf;
     int  slc;
     int  yt;
 };
@@ -49,12 +53,21 @@ static const q8m1_cfg & q8m1_get_cfg() {
         q8m1_cfg c;
         c.enabled      = q8m1_env_int("GGML_HIP_Q8_M1_OPT", 1) != 0;
         c.bias_enabled = q8m1_env_int("GGML_HIP_Q8_M1_BIAS", 1) != 0;
+        c.before_mf    = c.enabled && (q8m1_env_int("GGML_HIP_Q8_M1_BEFORE_MF", 1) != 0);
         c.slc          = q8m1_env_int("GGML_HIP_Q8_M1_SLC", 0) != 0 ? 1 : 0;
         const int raw_yt = q8m1_env_int("GGML_HIP_Q8_M1_YT", 0);
         c.yt           = (raw_yt == 2 || raw_yt == 4) ? raw_yt : 0;
         return c;
     }();
     return cfg;
+}
+
+bool ggml_cuda_q8_m1_before_mf_enabled() {
+#if defined(GGML_USE_HIP)
+    return q8m1_get_cfg().before_mf;
+#else
+    return false;
+#endif
 }
 
 #if defined(GGML_USE_HIP)
@@ -450,9 +463,9 @@ bool ggml_cuda_q8_m1_opt_try(
     {
         static std::atomic<int64_t> n_calls{0};
         if (n_calls.fetch_add(1) == 0) {
-            GGML_LOG_INFO("ggml_cuda_q8_m1: fused-quantize M=1 Q8_0 GEMV ran (call 1, yt=%d, fused=%d, bias=%d, slc=%d, %s | %s)\n",
-                plan.yt, gate != nullptr ? 1 : 0, x_bias != nullptr ? 1 : 0, cfg.slc,
-                q8m1_roofline_build_marker, q8m1_v2_bias_build_marker);
+            GGML_LOG_INFO("ggml_cuda_q8_m1: fused-quantize M=1 Q8_0 GEMV ran (call 1, yt=%d, fused=%d, bias=%d, before_mf=%d, slc=%d, %s | %s | %s)\n",
+                plan.yt, gate != nullptr ? 1 : 0, x_bias != nullptr ? 1 : 0, cfg.before_mf ? 1 : 0, cfg.slc,
+                q8m1_roofline_build_marker, q8m1_v2_bias_build_marker, q8m1_before_mf_build_marker);
         }
     }
     if (x_bias != nullptr) {

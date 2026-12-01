@@ -126,3 +126,17 @@ static inline bool q8m1_bias_fusion_eligible(
     }
     return bias_enabled && !has_gate && x_bias_f32_cont_same_shape && ((x_bias_addr & 3u) == 0u);
 }
+
+// Q8-BW-HYBRID-M1-MF6: precedence guard for dispatching M==1 natural-Q8_0 q8m1_gemv ahead of Q8_MF
+// (GGML_HIP_Q8_MF=1..6) on CDNA2. Default ON (=1) when GGML_HIP_Q8_M1_OPT is enabled; setting
+// GGML_HIP_Q8_M1_BEFORE_MF=0 (or GGML_HIP_Q8_M1_OPT=0) restores exact C27-r4 precedence.
+// In-place stage-packed weights (is_q8ip_packed) are never sent to natural-layout q8m1_gemv;
+// M >= 2 continues routing to Q8_MF / Q8_WVSK unchanged.
+static inline bool q8m1_should_dispatch_before_mf(
+        const int64_t ne11,
+        const bool    m1_opt_enabled,
+        const bool    m1_before_mf_env,
+        const bool    is_cdna2,
+        const bool    is_q8ip_packed) {
+    return ne11 == 1 && m1_opt_enabled && m1_before_mf_env && is_cdna2 && !is_q8ip_packed;
+}
