@@ -1624,15 +1624,32 @@ inline bool anchor_is_address_safe(
             return false;
     }
 
-    // Collect all output buffers written by this anchor
+    // Collect all output buffers written by this anchor, along with the cgraph position where each
+    // extra_write buffer becomes live (-1 for persistent external buffer views such as conv_cells;
+    // ctx.pos[ew] for gallocr-allocated compute outputs such as CONTROL_3X gate_bufs / 3x outputs).
+    struct ew_rec {
+        const ggml_tensor * t;
+        int alloc_pos;
+    };
     std::vector<const ggml_tensor *> outputs;
+    std::vector<ew_rec>              ew_recs;
     if (an.dst && an.dst->data) outputs.push_back(an.dst);
     for (const ggml_tensor * ew : an.extra_writes) {
-        if (ew && ew->data) outputs.push_back(ew);
+        if (ew && ew->data) {
+            outputs.push_back(ew);
+            int apos = -1;
+            if (ew->view_src == nullptr) {
+                auto pit = ctx.pos.find(ew);
+                if (pit != ctx.pos.end()) {
+                    apos = pit->second;
+                }
+            }
+            ew_recs.push_back({ ew, apos });
+        }
     }
 
     // Rule A: No computed node strictly between [min_pos, anchor_pos) may overwrite an already-produced input
-    // (i.e. at p > inp.prod_pos) or collide with an extra_write output buffer.
+    // (i.e. at p > inp.prod_pos) or collide with an already-live extra_write output buffer (at p > ew.alloc_pos).
     for (int p = std::max(0, an.min_pos); p < an.anchor_pos; ++p) {
         const ggml_tensor * mid = cgraph->nodes[p];
         if (!mid || is_noop_node(mid) || skip_set.count(mid)) {
@@ -1652,8 +1669,11 @@ inline bool anchor_is_address_safe(
                     return false;
                 }
             }
-            for (const ggml_tensor * outp : an.extra_writes) {
-                if (outp && outp->data && ranges_overlap(w, outp)) {
+            for (const ew_rec & ew : ew_recs) {
+                if (p <= ew.alloc_pos) {
+                    continue; // ew was not allocated yet at p; any prior buffer at this address was freed <= ew.alloc_pos < anchor_pos
+                }
+                if (ranges_overlap(w, ew.t)) {
                     return false;
                 }
             }
@@ -1669,13 +1689,25 @@ inline bool anchor_is_address_safe(
             const ggml_tensor * w = (mid->op == GGML_OP_CPY && mid->src[1] && mid->src[1] != mid) ? mid->src[1] : mid;
             if (!check_writer(w)) return false;
         }
-        // Also check no un-elided node between [min_pos, anchor_pos) READS one of our delayed extra_writes
-        if (!an.extra_writes.empty()) {
-            for (int s = 0; s < GGML_MAX_SRC; ++s) {
-                const ggml_tensor * ms = mid->src[s];
-                if (!ms || ms == mid) continue;
-                for (const ggml_tensor * ew : an.extra_writes) {
-                    if (ranges_overlap(ms, ew)) return false;
+        // Also check no un-elided node after ew.alloc_pos (in (ew.alloc_pos, anchor_pos)) READS one of our delayed extra_writes
+        if (!ew_recs.empty()) {
+            auto check_reader = [&](const ggml_tensor * ms) -> bool {
+                if (!ms || ms == mid) return true;
+                for (const ew_rec & ew : ew_recs) {
+                    if (p <= ew.alloc_pos) {
+                        continue;
+                    }
+                    if (ranges_overlap(ms, ew.t)) return false;
+                }
+                return true;
+            };
+            if (ait != anchors.end()) {
+                for (const ggml_tensor * kl : ait->second.keep_live) {
+                    if (!check_reader(kl)) return false;
+                }
+            } else {
+                for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                    if (!check_reader(mid->src[s])) return false;
                 }
             }
         }
