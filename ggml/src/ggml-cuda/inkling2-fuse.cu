@@ -32,6 +32,14 @@ static bool ink2_rel_bias_v2_enabled() {
     return on;
 }
 
+static bool ink2_mix_1pass_enabled() {
+    static const bool on = []() {
+        const char * e = std::getenv("GGML_CUDA_INK2_MIX_1PASS");
+        return e == nullptr || e[0] == '\0' || std::atoi(e) != 0;
+    }();
+    return on;
+}
+
 static std::atomic<uint64_t> g_ink2_fuse_n_calls{0};
 static std::atomic<uint64_t> g_ink2_fuse_n_unsafe{0};
 
@@ -974,6 +982,209 @@ static __global__ void k_ink2_mix(
 #undef INK2_MIX_ACC4_ALL
 }
 
+// WAVE 18D (GGML_CUDA_INK2_MIX_1PASS=1): Single-pass register-resident mix() for Ink2 E=2304 (E4=576=9x64) on CDNA2.
+// Eliminates the 2nd global read pass over all M states, Wave-0's 2x Phase-2 straggler (e4_1=tid+512), idle Phase-1
+// waves when M=3/5/6/7, and cuts barriers from 2 -> 1 (!has_norm) and 4 -> 2 (has_norm) via in-wave lane-packed softmax.
+template <bool has_norm, int Q_FIXED>
+__launch_bounds__(576, 2)
+static __global__ void k_ink2_mix_e2304_1pass(
+        const ink2_mix_desc desc,
+        const float * __restrict__ query,
+        float * __restrict__ dst,
+        const int M,
+        const float rms_eps, const float sm_scale, const float norm_eps) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+    static_assert(Q_FIXED >= 1 && Q_FIXED <= 4, "k_ink2_mix_e2304_1pass supports Q_FIXED in 1..4");
+    constexpr int E      = 2304;
+    constexpr int NWARPS = 9; // 576 / 64
+
+    __shared__ float s_red_sq [INK2_FUSE_MAX_MIX_STATES][NWARPS];
+    __shared__ float s_red_dot[INK2_FUSE_MAX_MIX_STATES][Q_FIXED][NWARPS];
+    __shared__ float s_norm   [has_norm ? Q_FIXED : 1][NWARPS];
+
+    const int     tid   = (int) threadIdx.x;
+    const int     warp  = tid >> 6;
+    const int     lane  = tid & 63;
+    const int     t     = (int) blockIdx.x;
+    const int64_t t_off = (int64_t) t * E;
+
+    // Issue all M state float4 loads and all Q_FIXED query float4 loads up front to overlap memory latency.
+    const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 x0 = z4, x1 = z4, x2 = z4, x3 = z4;
+    float4 x4 = z4, x5 = z4, x6 = z4, x7 = z4;
+    if (M > 0) { x0 = ((const float4 *) (desc.s0 + t_off))[tid]; }
+    if (M > 1) { x1 = ((const float4 *) (desc.s1 + t_off))[tid]; }
+    if (M > 2) { x2 = ((const float4 *) (desc.s2 + t_off))[tid]; }
+    if (M > 3) { x3 = ((const float4 *) (desc.s3 + t_off))[tid]; }
+    if (M > 4) { x4 = ((const float4 *) (desc.s4 + t_off))[tid]; }
+    if (M > 5) { x5 = ((const float4 *) (desc.s5 + t_off))[tid]; }
+    if (M > 6) { x6 = ((const float4 *) (desc.s6 + t_off))[tid]; }
+    if (M > 7) { x7 = ((const float4 *) (desc.s7 + t_off))[tid]; }
+
+    float4 q0 = z4, q1 = z4, q2 = z4, q3 = z4;
+    if constexpr (Q_FIXED > 0) { q0 = ((const float4 *) (query + (int64_t) 0 * E))[tid]; }
+    if constexpr (Q_FIXED > 1) { q1 = ((const float4 *) (query + (int64_t) 1 * E))[tid]; }
+    if constexpr (Q_FIXED > 2) { q2 = ((const float4 *) (query + (int64_t) 2 * E))[tid]; }
+    if constexpr (Q_FIXED > 3) { q3 = ((const float4 *) (query + (int64_t) 3 * E))[tid]; }
+
+    auto dot4 = [](const float4 a, const float4 b) __attribute__((always_inline)) {
+        return fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, a.w * b.w)));
+    };
+
+#define INK2_1P_REDUCE_M(IDX, XV) \
+    do { \
+        if (M > (IDX)) { \
+            const float r_sq = warp_reduce_sum<64, true>(dot4((XV), (XV))); \
+            if (lane == 0) { s_red_sq[(IDX)][warp] = r_sq; } \
+            if constexpr (Q_FIXED > 0) { \
+                const float r_d = warp_reduce_sum<64, true>(dot4((XV), q0)); \
+                if (lane == 0) { s_red_dot[(IDX)][0][warp] = r_d; } \
+            } \
+            if constexpr (Q_FIXED > 1) { \
+                const float r_d = warp_reduce_sum<64, true>(dot4((XV), q1)); \
+                if (lane == 0) { s_red_dot[(IDX)][1][warp] = r_d; } \
+            } \
+            if constexpr (Q_FIXED > 2) { \
+                const float r_d = warp_reduce_sum<64, true>(dot4((XV), q2)); \
+                if (lane == 0) { s_red_dot[(IDX)][2][warp] = r_d; } \
+            } \
+            if constexpr (Q_FIXED > 3) { \
+                const float r_d = warp_reduce_sum<64, true>(dot4((XV), q3)); \
+                if (lane == 0) { s_red_dot[(IDX)][3][warp] = r_d; } \
+            } \
+        } \
+    } while (0)
+
+    INK2_1P_REDUCE_M(0, x0);
+    INK2_1P_REDUCE_M(1, x1);
+    INK2_1P_REDUCE_M(2, x2);
+    INK2_1P_REDUCE_M(3, x3);
+    INK2_1P_REDUCE_M(4, x4);
+    INK2_1P_REDUCE_M(5, x5);
+    INK2_1P_REDUCE_M(6, x6);
+    INK2_1P_REDUCE_M(7, x7);
+#undef INK2_1P_REDUCE_M
+
+    // Barrier #1: all 9 waves' partial sums visible in LDS.
+    __syncthreads();
+
+    // Every wave computes all (q, m) softmax weights in parallel across lanes 0..Q_FIXED*8-1 (no Barrier #2!).
+    const int q_lane = lane >> 3;
+    const int m_lane = lane & 7;
+    float r_m   = 0.0f;
+    float logit = -INFINITY;
+    if (q_lane < Q_FIXED && m_lane < M) {
+        const float tot_sq =
+            s_red_sq[m_lane][0] + s_red_sq[m_lane][1] + s_red_sq[m_lane][2] +
+            s_red_sq[m_lane][3] + s_red_sq[m_lane][4] + s_red_sq[m_lane][5] +
+            s_red_sq[m_lane][6] + s_red_sq[m_lane][7] + s_red_sq[m_lane][8];
+        r_m = rsqrtf(tot_sq / (float) E + rms_eps);
+        const float tot_d =
+            s_red_dot[m_lane][q_lane][0] + s_red_dot[m_lane][q_lane][1] + s_red_dot[m_lane][q_lane][2] +
+            s_red_dot[m_lane][q_lane][3] + s_red_dot[m_lane][q_lane][4] + s_red_dot[m_lane][q_lane][5] +
+            s_red_dot[m_lane][q_lane][6] + s_red_dot[m_lane][q_lane][7] + s_red_dot[m_lane][q_lane][8];
+        logit = r_m * tot_d * sm_scale;
+    }
+    const float mx     = warp_reduce_max<8>(logit);
+    const float ex     = (q_lane < Q_FIXED && m_lane < M) ? expf(logit - mx) : 0.0f;
+    const float sm_sum = warp_reduce_sum<8>(ex);
+    const float w_qm   = (q_lane < Q_FIXED && m_lane < M) ? ((ex * (1.0f / sm_sum)) * r_m) : 0.0f;
+
+    // Phase 2: Accumulate directly from register-resident x0..x7 (zero 2nd memory pass!).
+    float4 acc0 = z4, acc1 = z4, acc2 = z4, acc3 = z4;
+#define INK2_1P_ACC_M(IDX, XV) \
+    do { \
+        if (M > (IDX)) { \
+            if constexpr (Q_FIXED > 0) { \
+                const float w = __shfl(w_qm, 0 * 8 + (IDX), 64); \
+                acc0.x = fmaf((XV).x, w, acc0.x); acc0.y = fmaf((XV).y, w, acc0.y); \
+                acc0.z = fmaf((XV).z, w, acc0.z); acc0.w = fmaf((XV).w, w, acc0.w); \
+            } \
+            if constexpr (Q_FIXED > 1) { \
+                const float w = __shfl(w_qm, 1 * 8 + (IDX), 64); \
+                acc1.x = fmaf((XV).x, w, acc1.x); acc1.y = fmaf((XV).y, w, acc1.y); \
+                acc1.z = fmaf((XV).z, w, acc1.z); acc1.w = fmaf((XV).w, w, acc1.w); \
+            } \
+            if constexpr (Q_FIXED > 2) { \
+                const float w = __shfl(w_qm, 2 * 8 + (IDX), 64); \
+                acc2.x = fmaf((XV).x, w, acc2.x); acc2.y = fmaf((XV).y, w, acc2.y); \
+                acc2.z = fmaf((XV).z, w, acc2.z); acc2.w = fmaf((XV).w, w, acc2.w); \
+            } \
+            if constexpr (Q_FIXED > 3) { \
+                const float w = __shfl(w_qm, 3 * 8 + (IDX), 64); \
+                acc3.x = fmaf((XV).x, w, acc3.x); acc3.y = fmaf((XV).y, w, acc3.y); \
+                acc3.z = fmaf((XV).z, w, acc3.z); acc3.w = fmaf((XV).w, w, acc3.w); \
+            } \
+        } \
+    } while (0)
+
+    INK2_1P_ACC_M(0, x0);
+    INK2_1P_ACC_M(1, x1);
+    INK2_1P_ACC_M(2, x2);
+    INK2_1P_ACC_M(3, x3);
+    INK2_1P_ACC_M(4, x4);
+    INK2_1P_ACC_M(5, x5);
+    INK2_1P_ACC_M(6, x6);
+    INK2_1P_ACC_M(7, x7);
+#undef INK2_1P_ACC_M
+
+    if constexpr (!has_norm) {
+        if constexpr (Q_FIXED > 0) { ((float4 *) (dst + ((int64_t) t * Q_FIXED + 0) * E))[tid] = acc0; }
+        if constexpr (Q_FIXED > 1) { ((float4 *) (dst + ((int64_t) t * Q_FIXED + 1) * E))[tid] = acc1; }
+        if constexpr (Q_FIXED > 2) { ((float4 *) (dst + ((int64_t) t * Q_FIXED + 2) * E))[tid] = acc2; }
+        if constexpr (Q_FIXED > 3) { ((float4 *) (dst + ((int64_t) t * Q_FIXED + 3) * E))[tid] = acc3; }
+    } else {
+        // Phase 3: Fused RMSNorm + gamma with ONLY 1 barrier (Barrier #2 total!).
+        if constexpr (Q_FIXED > 0) {
+            const float r = warp_reduce_sum<64, true>(dot4(acc0, acc0));
+            if (lane == 0) { s_norm[0][warp] = r; }
+        }
+        if constexpr (Q_FIXED > 1) {
+            const float r = warp_reduce_sum<64, true>(dot4(acc1, acc1));
+            if (lane == 0) { s_norm[1][warp] = r; }
+        }
+        if constexpr (Q_FIXED > 2) {
+            const float r = warp_reduce_sum<64, true>(dot4(acc2, acc2));
+            if (lane == 0) { s_norm[2][warp] = r; }
+        }
+        __syncthreads();
+
+        float inv_rms_lane = 0.0f;
+        if (lane < Q_FIXED) {
+            const float tot =
+                s_norm[lane][0] + s_norm[lane][1] + s_norm[lane][2] +
+                s_norm[lane][3] + s_norm[lane][4] + s_norm[lane][5] +
+                s_norm[lane][6] + s_norm[lane][7] + s_norm[lane][8];
+            inv_rms_lane = rsqrtf(tot / (float) E + norm_eps);
+        }
+        if constexpr (Q_FIXED > 0) {
+            const float  inv_rms = __shfl(inv_rms_lane, 0, 64);
+            const float4 gv      = ((const float4 *) desc.g0)[tid];
+            ((float4 *) (desc.d0 + t_off))[tid] = make_float4(
+                acc0.x * inv_rms * gv.x, acc0.y * inv_rms * gv.y,
+                acc0.z * inv_rms * gv.z, acc0.w * inv_rms * gv.w);
+        }
+        if constexpr (Q_FIXED > 1) {
+            const float  inv_rms = __shfl(inv_rms_lane, 1, 64);
+            const float4 gv      = ((const float4 *) desc.g1)[tid];
+            ((float4 *) (desc.d1 + t_off))[tid] = make_float4(
+                acc1.x * inv_rms * gv.x, acc1.y * inv_rms * gv.y,
+                acc1.z * inv_rms * gv.z, acc1.w * inv_rms * gv.w);
+        }
+        if constexpr (Q_FIXED > 2) {
+            const float  inv_rms = __shfl(inv_rms_lane, 2, 64);
+            const float4 gv      = ((const float4 *) desc.g2)[tid];
+            ((float4 *) (desc.d2 + t_off))[tid] = make_float4(
+                acc2.x * inv_rms * gv.x, acc2.y * inv_rms * gv.y,
+                acc2.z * inv_rms * gv.z, acc2.w * inv_rms * gv.w);
+        }
+    }
+#else
+    GGML_UNUSED_VARS(desc, query, dst, M, rms_eps, sm_scale, norm_eps);
+    NO_DEVICE_CODE;
+#endif
+}
+
 // ====================================================================================================
 // 6. Fused control() & control_3x() — scalar fields (zero array scratch!), 2 fast multi-CU kernels
 //    Single-token path uses float4 + overlapped RPW=4 loads; batched path tiles T to share wd/wg/wf!
@@ -1691,6 +1902,21 @@ void ggml_cuda_ink2_fuse_run(ggml_backend_cuda_context & ctx, const ggml_cuda_in
                 desc.d0 = an.mix_n_norm_outs > 0 ? (float *) an.mix_norm_dst[0]->data : nullptr;
                 desc.d1 = an.mix_n_norm_outs > 1 ? (float *) an.mix_norm_dst[1]->data : nullptr;
                 desc.d2 = an.mix_n_norm_outs > 2 ? (float *) an.mix_norm_dst[2]->data : nullptr;
+#if defined(GGML_USE_HIP)
+                if (E == 2304 && M >= 1 && M <= 8 && ink2_mix_1pass_enabled() &&
+                    GGML_CUDA_CC_IS_CDNA2(ggml_cuda_info().devices[ctx.device].cc)) {
+                    if (an.mix_n_norm_outs == 1) {
+                        k_ink2_mix_e2304_1pass<true, 1><<<(unsigned) T, 576, 0, stream>>>(
+                            desc, (const float *) an.mix_query->data, (float *) an.dst->data,
+                            M, an.mix_rms_eps, an.mix_sm_scale, an.mix_norm_eps);
+                    } else {
+                        k_ink2_mix_e2304_1pass<true, 3><<<(unsigned) T, 576, 0, stream>>>(
+                            desc, (const float *) an.mix_query->data, (float *) an.dst->data,
+                            M, an.mix_rms_eps, an.mix_sm_scale, an.mix_norm_eps);
+                    }
+                    break;
+                }
+#endif
                 if (an.mix_n_norm_outs == 1) {
                     k_ink2_mix<true, 1><<<(unsigned) T, 512, 0, stream>>>(
                         desc, (const float *) an.mix_query->data, (float *) an.dst->data,
@@ -1701,6 +1927,25 @@ void ggml_cuda_ink2_fuse_run(ggml_backend_cuda_context & ctx, const ggml_cuda_in
                         E, M, 3, an.mix_rms_eps, an.mix_sm_scale, an.mix_norm_eps);
                 }
             } else {
+#if defined(GGML_USE_HIP)
+                if (E == 2304 && M >= 1 && M <= 8 && (Q == 1 || Q == 3 || Q == 4) && ink2_mix_1pass_enabled() &&
+                    GGML_CUDA_CC_IS_CDNA2(ggml_cuda_info().devices[ctx.device].cc)) {
+                    if (Q == 1) {
+                        k_ink2_mix_e2304_1pass<false, 1><<<(unsigned) T, 576, 0, stream>>>(
+                            desc, (const float *) an.mix_query->data, (float *) an.dst->data,
+                            M, an.mix_rms_eps, an.mix_sm_scale, 0.0f);
+                    } else if (Q == 3) {
+                        k_ink2_mix_e2304_1pass<false, 3><<<(unsigned) T, 576, 0, stream>>>(
+                            desc, (const float *) an.mix_query->data, (float *) an.dst->data,
+                            M, an.mix_rms_eps, an.mix_sm_scale, 0.0f);
+                    } else {
+                        k_ink2_mix_e2304_1pass<false, 4><<<(unsigned) T, 576, 0, stream>>>(
+                            desc, (const float *) an.mix_query->data, (float *) an.dst->data,
+                            M, an.mix_rms_eps, an.mix_sm_scale, 0.0f);
+                    }
+                    break;
+                }
+#endif
                 if (Q == 1) {
                     k_ink2_mix<false, 1><<<(unsigned) T, 512, 0, stream>>>(
                         desc, (const float *) an.mix_query->data, (float *) an.dst->data,
