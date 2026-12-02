@@ -415,6 +415,13 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(
     auto * k = convolve(k_cur, l.attn_k_conv, k_dyn, state, history, recr, 0);
     auto * v = convolve(v_cur, l.attn_v_conv, v_dyn, state, history, recr, kv);
     auto * r = build_lora_mm(l.attn_rel, inputs[0]);
+    ggml_tensor * sinks = nullptr;
+    if (n_tokens == 1) {
+        sinks = build_lora_mm(l.attn_sink_proj, inputs[0]);
+        // Keep attn_rel + attn_sink_proj adjacent in M=1 graph order so twin-GEMV fusion pairs them
+        ggml_build_forward_expand(gf, r);
+        ggml_build_forward_expand(gf, sinks);
+    }
 
     q = clip(ggml_reshape_3d(ctx0, q, hd, nh, n_tokens), l.attn_q_clip, hparams.f_qk_clip);
     k = clip(ggml_reshape_3d(ctx0, k, hd, nk, n_tokens), nullptr, hparams.f_qk_clip);
@@ -434,7 +441,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(
     GGML_ASSERT(n_tokens % streams == 0);
     const int64_t n_tps = n_tokens / streams;
 
-    auto * sinks = build_lora_mm(l.attn_sink_proj, inputs[0]);
+    if (!sinks) {
+        sinks = build_lora_mm(l.attn_sink_proj, inputs[0]);
+    }
     // project r on the bias table first, then gather by distance: only the gathered bias is n_kv x n_tokens x nh
     auto * table = ggml_mul_mat(ctx0, ggml_pad(ctx0, l.attn_rel_bias, 0, 1, 0, 0), r);
     if (cparams.flash_attn) {

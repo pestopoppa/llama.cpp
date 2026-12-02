@@ -729,3 +729,220 @@ void ggml_cuda_op_rope_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
 void ggml_cuda_op_rope_fused(ggml_backend_cuda_context & ctx, ggml_tensor * rope, ggml_tensor * set_rows) {
     ggml_cuda_op_rope_impl<true>(ctx, rope, set_rows);
 }
+
+#if defined(GGML_USE_HIP)
+// WAVE 25C: 1-wave64-per-head fused RMS_NORM(256) + MUL(w) + ROPE_MULTI (forward, F32->F32, !has_ff).
+// Eliminates rms_norm_f32<256> launches (340/tg16 on 35B, 544/tg16 on 27B) and replaces 256T rope_multi
+// with 0-LDS, 0-barrier, 0-divmod in-register RMSNorm -> weight mul -> IMRoPE/MRoPE.
+static __device__ __forceinline__ void rope_multi_cos_sin_f32(
+        const int i0, const int i2, const int ne02,
+        const int32_t * __restrict__ pos,
+        const float freq_scale, const float ext_factor, const float attn_factor,
+        const rope_corr_dims corr_dims, const float theta_scale,
+        const mrope_sections sections, const bool is_imrope,
+        float & cos_theta, float & sin_theta) {
+    const int sect_dims = sections.v[0] + sections.v[1] + sections.v[2] + sections.v[3];
+    const int sec_w     = sections.v[1] + sections.v[0];
+    const int sector    = (i0 / 2) % sect_dims;
+
+    float theta_base = 0.0f;
+    if (is_imrope) {
+        if (sector % 3 == 1 && sector < 3 * sections.v[1]) {
+            theta_base = pos[i2 + ne02 * 1] * powf(theta_scale, i0 / 2.0f);
+        } else if (sector % 3 == 2 && sector < 3 * sections.v[2]) {
+            theta_base = pos[i2 + ne02 * 2] * powf(theta_scale, i0 / 2.0f);
+        } else if (sector % 3 == 0 && sector < 3 * sections.v[0]) {
+            theta_base = pos[i2] * powf(theta_scale, i0 / 2.0f);
+        } else {
+            theta_base = pos[i2 + ne02 * 3] * powf(theta_scale, i0 / 2.0f);
+        }
+    } else {
+        if (sector < sections.v[0]) {
+            theta_base = pos[i2] * powf(theta_scale, i0 / 2.0f);
+        } else if (sector < sec_w) {
+            theta_base = pos[i2 + ne02 * 1] * powf(theta_scale, i0 / 2.0f);
+        } else if (sector < sec_w + sections.v[2]) {
+            theta_base = pos[i2 + ne02 * 2] * powf(theta_scale, i0 / 2.0f);
+        } else {
+            theta_base = pos[i2 + ne02 * 3] * powf(theta_scale, i0 / 2.0f);
+        }
+    }
+    rope_yarn<true>(theta_base, freq_scale, corr_dims, i0, ext_factor, attn_factor, cos_theta, sin_theta);
+}
+
+template <int N_DIMS>
+static __global__ void __launch_bounds__(64, 8)
+k_rms_norm_mul_rope_multi_256(
+        const float * __restrict__   x,
+        const float * __restrict__   w,
+        float * __restrict__         dst,
+        const int64_t                s01,
+        const int64_t                s02,
+        const int64_t                s1,
+        const int64_t                s2,
+        const int                    ne02,
+        const float                  eps,
+        const int32_t * __restrict__ pos,
+        const float                  freq_scale,
+        const float                  ext_factor,
+        const float                  attn_factor,
+        const rope_corr_dims         corr_dims,
+        const float                  theta_scale,
+        const mrope_sections         sections,
+        const bool                   is_imrope) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+    const int i1   = (int) blockIdx.x;
+    const int i2   = (int) blockIdx.y;
+    const int lane = (int) threadIdx.x;
+
+    const float * x_row   = x   + (int64_t) i1 * s01 + (int64_t) i2 * s02;
+    float *       dst_row = dst + (int64_t) i1 * s1  + (int64_t) i2 * s2;
+
+    float v0 = x_row[lane +   0];
+    float v1 = x_row[lane +  64];
+    float v2 = x_row[lane + 128];
+    float v3 = x_row[lane + 192];
+
+    const float sq0 = warp_reduce_sum<64, false>(v0 * v0);
+    const float sq1 = warp_reduce_sum<64, false>(v1 * v1);
+    const float sq2 = warp_reduce_sum<64, false>(v2 * v2);
+    const float sq3 = warp_reduce_sum<64, false>(v3 * v3);
+    const float sq  = (sq0 + sq1) + (sq2 + sq3);
+    const float scale = rsqrtf(sq / 256.0f + eps);
+
+    v0 = v0 * scale * w[lane +   0];
+    v1 = v1 * scale * w[lane +  64];
+    v2 = v2 * scale * w[lane + 128];
+    v3 = v3 * scale * w[lane + 192];
+
+    if constexpr (N_DIMS == 64) {
+        const int i0 = 2 * (lane & 31);
+        float c, s;
+        rope_multi_cos_sin_f32(i0, i2, ne02, pos, freq_scale, ext_factor, attn_factor,
+                               corr_dims, theta_scale, sections, is_imrope, c, s);
+        const float vp = __shfl_xor(v0, 32, 64);
+        dst_row[lane +   0] = (lane < 32) ? (v0 * c - vp * s) : (vp * s + v0 * c);
+        dst_row[lane +  64] = v1;
+        dst_row[lane + 128] = v2;
+        dst_row[lane + 192] = v3;
+    } else if constexpr (N_DIMS == 128) {
+        const int i0 = 2 * lane;
+        float c, s;
+        rope_multi_cos_sin_f32(i0, i2, ne02, pos, freq_scale, ext_factor, attn_factor,
+                               corr_dims, theta_scale, sections, is_imrope, c, s);
+        dst_row[lane +   0] = v0 * c - v1 * s;
+        dst_row[lane +  64] = v0 * s + v1 * c;
+        dst_row[lane + 128] = v2;
+        dst_row[lane + 192] = v3;
+    } else {
+        static_assert(N_DIMS == 256, "N_DIMS must be 64, 128, or 256");
+        float c0, s0, c1, s1_;
+        rope_multi_cos_sin_f32(2 * lane,       i2, ne02, pos, freq_scale, ext_factor, attn_factor,
+                               corr_dims, theta_scale, sections, is_imrope, c0, s0);
+        rope_multi_cos_sin_f32(2 * lane + 128, i2, ne02, pos, freq_scale, ext_factor, attn_factor,
+                               corr_dims, theta_scale, sections, is_imrope, c1, s1_);
+        dst_row[lane +   0] = v0 * c0 - v2 * s0;
+        dst_row[lane +  64] = v1 * c1 - v3 * s1_;
+        dst_row[lane + 128] = v0 * s0 + v2 * c0;
+        dst_row[lane + 192] = v1 * s1_ + v3 * c1;
+    }
+#else
+    GGML_UNUSED_VARS(x, w, dst, s01, s02, s1, s2, ne02, eps, pos, freq_scale, ext_factor, attn_factor,
+                     corr_dims, theta_scale, sections, is_imrope);
+    NO_DEVICE_CODE;
+#endif
+}
+#endif
+
+bool ggml_cuda_op_rms_norm_mul_rope_multi_256(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * rms_norm_node,
+        const ggml_tensor * mul_node,
+        ggml_tensor * rope_node) {
+#if defined(GGML_USE_HIP)
+    if (!GGML_CUDA_CC_IS_CDNA2(ggml_cuda_info().devices[ctx.device].cc)) {
+        return false;
+    }
+    const ggml_tensor * x = rms_norm_node->src[0];
+    const ggml_tensor * w = (mul_node->src[0] == rms_norm_node) ? mul_node->src[1] : mul_node->src[0];
+    const ggml_tensor * pos_t = rope_node->src[1];
+    if (x == nullptr || w == nullptr || pos_t == nullptr || rope_node->src[2] != nullptr) {
+        return false;
+    }
+    if (x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || rope_node->type != GGML_TYPE_F32 ||
+        pos_t->type != GGML_TYPE_I32) {
+        return false;
+    }
+    if (x->ne[0] != 256 || x->ne[3] != 1 || rope_node->ne[3] != 1 ||
+        !ggml_are_same_shape(x, rope_node) || w->ne[0] != 256 || ggml_nrows(w) != 1 || !ggml_is_contiguous(w)) {
+        return false;
+    }
+    if (x->nb[0] != sizeof(float) || (x->nb[1] % sizeof(float)) != 0 || (x->nb[2] % sizeof(float)) != 0 ||
+        rope_node->nb[0] != sizeof(float) || (rope_node->nb[1] % sizeof(float)) != 0 || (rope_node->nb[2] % sizeof(float)) != 0) {
+        return false;
+    }
+
+    float eps = 0.0f;
+    memcpy(&eps, rms_norm_node->op_params, sizeof(float));
+    if (!(eps >= 0.0f)) {
+        return false;
+    }
+
+    const int n_dims     = ((const int32_t *) rope_node->op_params)[1];
+    const int mode       = ((const int32_t *) rope_node->op_params)[2];
+    const int n_ctx_orig = ((const int32_t *) rope_node->op_params)[4];
+    const bool is_mrope  = (mode & GGML_ROPE_TYPE_MROPE) != 0;
+    const bool is_imrope = mode == GGML_ROPE_TYPE_IMROPE;
+    const bool is_vision = mode == GGML_ROPE_TYPE_VISION;
+    if (!is_mrope || is_vision || (n_dims != 64 && n_dims != 128 && n_dims != 256)) {
+        return false;
+    }
+
+    float freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow;
+    mrope_sections sections;
+    memcpy(&freq_base,   (const int32_t *) rope_node->op_params +  5, sizeof(float));
+    memcpy(&freq_scale,  (const int32_t *) rope_node->op_params +  6, sizeof(float));
+    memcpy(&ext_factor,  (const int32_t *) rope_node->op_params +  7, sizeof(float));
+    memcpy(&attn_factor, (const int32_t *) rope_node->op_params +  8, sizeof(float));
+    memcpy(&beta_fast,   (const int32_t *) rope_node->op_params +  9, sizeof(float));
+    memcpy(&beta_slow,   (const int32_t *) rope_node->op_params + 10, sizeof(float));
+    memcpy(&sections.v,  (const int32_t *) rope_node->op_params + 11, sizeof(int) * 4);
+    if (sections.v[0] + sections.v[1] + sections.v[2] + sections.v[3] <= 0) {
+        return false;
+    }
+
+    rope_corr_dims corr_dims;
+    ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, corr_dims.v);
+    const float theta_scale = powf(freq_base, -2.0f / n_dims);
+
+    const int64_t s01 = (int64_t) (x->nb[1] / sizeof(float));
+    const int64_t s02 = (int64_t) (x->nb[2] / sizeof(float));
+    const int64_t s1  = (int64_t) (rope_node->nb[1] / sizeof(float));
+    const int64_t s2  = (int64_t) (rope_node->nb[2] / sizeof(float));
+    const dim3 grid((unsigned) x->ne[1], (unsigned) x->ne[2], 1);
+    const dim3 block(64, 1, 1);
+    cudaStream_t stream = ctx.stream();
+
+    if (n_dims == 64) {
+        k_rms_norm_mul_rope_multi_256<64><<<grid, block, 0, stream>>>(
+            (const float *) x->data, (const float *) w->data, (float *) rope_node->data,
+            s01, s02, s1, s2, (int) x->ne[2], eps, (const int32_t *) pos_t->data,
+            freq_scale, ext_factor, attn_factor, corr_dims, theta_scale, sections, is_imrope);
+    } else if (n_dims == 128) {
+        k_rms_norm_mul_rope_multi_256<128><<<grid, block, 0, stream>>>(
+            (const float *) x->data, (const float *) w->data, (float *) rope_node->data,
+            s01, s02, s1, s2, (int) x->ne[2], eps, (const int32_t *) pos_t->data,
+            freq_scale, ext_factor, attn_factor, corr_dims, theta_scale, sections, is_imrope);
+    } else {
+        k_rms_norm_mul_rope_multi_256<256><<<grid, block, 0, stream>>>(
+            (const float *) x->data, (const float *) w->data, (float *) rope_node->data,
+            s01, s02, s1, s2, (int) x->ne[2], eps, (const int32_t *) pos_t->data,
+            freq_scale, ext_factor, attn_factor, corr_dims, theta_scale, sections, is_imrope);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+#else
+    GGML_UNUSED_VARS(ctx, rms_norm_node, mul_node, rope_node);
+    return false;
+#endif
+}

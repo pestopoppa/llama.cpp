@@ -26,6 +26,7 @@
 #include "ggml-cuda/diag.cuh"
 #include "ggml-cuda/qsa-sparse.cuh"
 #include "ggml-cuda/fattn.cuh"
+#include "ggml-cuda/fattn-gqa-verify.cuh"
 #include "ggml-cuda/fattn-asm-gfx90a.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
@@ -4984,6 +4985,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             ggml_cuda_q8_m1_pair_try(*cuda_ctx, mm0, mm1)) {
             return 1;
         }
+        // WAVE 25A (GGML_HIP_MMVF_M1_PAIR=1): fuse two adjacent small-N M==1 F32/F16/BF16 MUL_MAT sharing src1.
+        if (!is_glu_pair &&
+            ggml_cuda_mmvf_cdna_m1_pair_supported(mm0, mm1, cc) &&
+            ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, out_idxs, 2) &&
+            ggml_cuda_mmvf_cdna_m1_pair_try(*cuda_ctx, mm0, mm1)) {
+            return 1;
+        }
     }
 #endif
 
@@ -5269,6 +5277,40 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                         return 2;
                     }
                 }
+            }
+        }
+    }
+
+    // WAVE 25D (GGML_HIP_GV_FWHT64_FUSE=1): Fuse FLASH_ATTN_EXT (GQA verify hd256) + RESHAPE + RESHAPE + FWHT<64>.
+    // Runs exact wave64 FWHT<64> butterfly in registers inside gv7_merge_fwht64_kernel / gv_merge_fwht64_kernel.
+    if (node->op == GGML_OP_FLASH_ATTN_EXT && i + 3 < cgraph->n_nodes) {
+        static const bool gv_fwht_on = [] {
+            const char * e = getenv("GGML_HIP_GV_FWHT64_FUSE");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        const int out_idx = i + 3;
+        if (gv_fwht_on &&
+            ggml_can_fuse_subgraph(cgraph, i,
+                { GGML_OP_FLASH_ATTN_EXT, GGML_OP_RESHAPE, GGML_OP_RESHAPE, GGML_OP_MUL_MAT }, { i + 3 }) &&
+            ggml_cuda_check_fusion_memory_ranges(cgraph, i, 4, &out_idx, 1)) {
+            ggml_tensor * fa_node   = node;
+            ggml_tensor * r1        = cgraph->nodes[i + 1];
+            ggml_tensor * r2        = cgraph->nodes[i + 2];
+            ggml_tensor * hadamard  = cgraph->nodes[i + 3];
+            if (ggml_get_op_params_i32(hadamard, 1) == GGML_HINT_SRC0_IS_HADAMARD &&
+                hadamard->ne[0] == 64 &&
+                r1->src[0] == fa_node && r2->src[0] == r1 && hadamard->src[1] == r2 &&
+                fa_node->type == GGML_TYPE_F32 && hadamard->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(fa_node) && ggml_is_contiguous(r2) && ggml_is_contiguous(hadamard) &&
+                ggml_nelements(fa_node) == ggml_nelements(hadamard) &&
+                ggml_cuda_fattn_gqa_verify_applicable(cuda_ctx->device, fa_node)) {
+                ggml_cuda_fattn_gqa_verify_set_fwht64_out((float *) hadamard->data);
+                ggml_cuda_flash_attn_ext(*cuda_ctx, fa_node);
+                if (!ggml_cuda_fattn_gqa_verify_take_fwht64_consumed()) {
+                    // Fallback if a non-GV FA path ran (e.g. rows_gather chose VEC/MMA): run exact FWHT<64>.
+                    GGML_ASSERT(ggml_cuda_op_fwht(*cuda_ctx, r2, hadamard));
+                }
+                return 3;
             }
         }
     }
@@ -5845,6 +5887,28 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         ggml_cuda_op_rms_norm_fused_add(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
         return 2;
     }
+
+#if defined(GGML_USE_HIP)
+    // WAVE 25C (GGML_HIP_NORM_ROPE_FUSE=1): Fuse RMS_NORM(256) + MUL(w) + ROPE_MULTI (F32->F32) into 1 wave64/head.
+    if (node->op == GGML_OP_RMS_NORM && i + 2 < cgraph->n_nodes) {
+        static const bool norm_rope_on = [] {
+            const char * e = getenv("GGML_HIP_NORM_ROPE_FUSE");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        const int out_idx = i + 2;
+        if (norm_rope_on &&
+            ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE }, { i + 2 }) &&
+            ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, &out_idx, 1)) {
+            ggml_tensor * mul_n  = cgraph->nodes[i + 1];
+            ggml_tensor * rope_n = cgraph->nodes[i + 2];
+            if ((mul_n->src[0] == node || mul_n->src[1] == node) &&
+                rope_n->src[0] == mul_n &&
+                ggml_cuda_op_rms_norm_mul_rope_multi_256(*cuda_ctx, node, mul_n, rope_n)) {
+                return 2;
+            }
+        }
+    }
+#endif
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
         ggml_tensor * mul_n = cgraph->nodes[i + 1];

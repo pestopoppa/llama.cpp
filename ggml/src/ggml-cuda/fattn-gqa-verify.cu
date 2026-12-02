@@ -860,6 +860,57 @@ static __global__ void gv_merge_kernel(
     dst[(((int64_t) seq * n_q_tot + q) * n_head + hkv * gqa + h) * GV_D + d] = L > 0.0f ? acc / L : 0.0f;
 }
 
+static __device__ __forceinline__ float gv_fwht64_wave_f32(float val, const int lane) {
+    val *= 0.125f; // 1.0f / sqrtf(64.0f) exact
+#pragma unroll
+    for (int h = 1; h < 64; h *= 2) {
+        const float val2 = __shfl_xor_sync(0xFFFFFFFF, val, h, 64);
+        val = (lane & h) == 0 ? val + val2 : val2 - val;
+    }
+    return val;
+}
+
+static __global__ void gv_merge_fwht64_kernel(
+        const float * __restrict__ Opart, const float2 * __restrict__ MLpart, float * __restrict__ dst,
+        const int n_splits, const int n_q_tot, const int gqa, const int n_head_kv, const int n_grp, const int G) {
+    const int r    = blockIdx.x;
+    const int hkv  = blockIdx.y;
+    const int vseq = blockIdx.z;
+    const int n_seq = gridDim.z;
+    const int d    = threadIdx.x;
+    const int R    = gqa * G;
+    const int q0   = (vseq % n_grp) * G;
+    const int n_q  = min(G, n_q_tot - q0);
+    if (r >= gqa * n_q) {
+        return;
+    }
+
+    float M = -FLT_MAX;
+    for (int s = 0; s < n_splits; ++s) {
+        const float2 ml = MLpart[((int64_t) (s * n_seq + vseq) * n_head_kv + hkv) * R + r];
+        if (ml.y > 0.0f) {
+            M = fmaxf(M, ml.x);
+        }
+    }
+    float acc = 0.0f;
+    float L   = 0.0f;
+    for (int s = 0; s < n_splits; ++s) {
+        const int64_t row = ((int64_t) (s * n_seq + vseq) * n_head_kv + hkv) * R + r;
+        const float2 ml = MLpart[row];
+        if (ml.y > 0.0f) {
+            const float f = __expf(ml.x - M);
+            L   += f * ml.y;
+            acc += f * Opart[row * GV_D + d];
+        }
+    }
+    const int h = r / n_q;
+    const int q = q0 + r % n_q;
+    const int seq = vseq / n_grp;
+    const int n_head = n_head_kv * gqa;
+    const float out_v = gv_fwht64_wave_f32(L > 0.0f ? acc / L : 0.0f, d & 63);
+    dst[(((int64_t) seq * n_q_tot + q) * n_head + hkv * gqa + h) * GV_D + d] = out_v;
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // GV-MINMAX-PERSEQ-SPLIT: Device-side per-sequence min-max split planner + ROWS_INPLACE verify & merge kernels.
 // Keeps every baseline gv_fattn_kernel / gv_merge_kernel instantiation 100% untouched (0 removed, 0 regressions).
@@ -2105,6 +2156,96 @@ static __global__ void __launch_bounds__(GV_D) gv7_merge_kernel(
     dst[(((int64_t) seq * n_q + q) * n_head + hkv * gqa + h) * GV_D + t] = L > 0.0f ? acc / L : 0.0f;
 }
 
+static __global__ void __launch_bounds__(GV_D) gv7_merge_fwht64_kernel(
+        const float * __restrict__ Opart, const float2 * __restrict__ MLpart, float * __restrict__ dst,
+        const int n_splits, const int n_q, const int G, const int n_grp, const int n_vseq,
+        const int gqa, const int n_head_kv) {
+    __shared__ float sf[GV_D];
+    __shared__ float sl[GV_D];
+    __shared__ float swm[GV_D / 64];
+    const int r   = blockIdx.x;
+    const int hkv = blockIdx.y;
+    const int vs  = blockIdx.z;
+    const int seq = vs / n_grp;
+    const int grp = vs % n_grp;
+    const int h   = r / G;
+    const int ql  = r % G;
+    const int q   = grp * G + ql;
+    if (q >= n_q) {
+        return;
+    }
+    const int t   = threadIdx.x;
+    const int R   = gqa * G;
+
+    float m = -FLT_MAX;
+    float lv = 0.0f;
+    if (t < n_splits) {
+        const float2 ml = MLpart[(((int64_t) t * n_vseq + vs) * n_head_kv + hkv) * R + r];
+        lv = ml.y;
+        m  = lv > 0.0f ? ml.x : -FLT_MAX;
+    }
+    float mx = m;
+#pragma unroll
+    for (int off = 32; off >= 1; off >>= 1) {
+        mx = fmaxf(mx, __shfl_xor(mx, off));
+    }
+    if (t % 64 == 0) {
+        swm[t / 64] = mx;
+    }
+    __syncthreads();
+    float M = swm[0];
+#pragma unroll
+    for (int u = 1; u < GV_D / 64; ++u) {
+        M = fmaxf(M, swm[u]);
+    }
+    const float f = (t < n_splits && lv > 0.0f) ? __expf(m - M) : 0.0f;
+    sf[t] = f;
+    sl[t] = f * lv;
+    __syncthreads();
+
+    float L = 0.0f;
+    float acc = 0.0f;
+    const float * op = Opart + (((int64_t) vs * n_head_kv + hkv) * R + r) * GV_D + t;
+    const int64_t sstride = (int64_t) n_vseq * n_head_kv * R * GV_D;
+    int s = 0;
+    for (; s + 4 <= n_splits; s += 4) {
+        const float o0 = op[(s + 0) * sstride];
+        const float o1 = op[(s + 1) * sstride];
+        const float o2 = op[(s + 2) * sstride];
+        const float o3 = op[(s + 3) * sstride];
+        acc += sf[s + 0] * o0;
+        acc += sf[s + 1] * o1;
+        acc += sf[s + 2] * o2;
+        acc += sf[s + 3] * o3;
+        L += sl[s + 0];
+        L += sl[s + 1];
+        L += sl[s + 2];
+        L += sl[s + 3];
+    }
+    for (; s < n_splits; ++s) {
+        acc += sf[s] * op[s * sstride];
+        L   += sl[s];
+    }
+    const int n_head = n_head_kv * gqa;
+    const float out_v = gv_fwht64_wave_f32(L > 0.0f ? acc / L : 0.0f, t & 63);
+    dst[(((int64_t) seq * n_q + q) * n_head + hkv * gqa + h) * GV_D + t] = out_v;
+}
+
+static thread_local float * g_gv_fwht64_out      = nullptr;
+static thread_local bool    g_gv_fwht64_consumed = false;
+
+void ggml_cuda_fattn_gqa_verify_set_fwht64_out(float * dst_fwht64) {
+    g_gv_fwht64_out      = dst_fwht64;
+    g_gv_fwht64_consumed = false;
+}
+
+bool ggml_cuda_fattn_gqa_verify_take_fwht64_consumed() {
+    const bool c         = g_gv_fwht64_consumed;
+    g_gv_fwht64_out      = nullptr;
+    g_gv_fwht64_consumed = false;
+    return c;
+}
+
 // GGML_CUDA_FA_GQA_VERIFY_DEBUG=1: the first 32 rejections of hd256 FA nodes are logged with their reason (WARN level, so that
 // llama-server's default verbosity shows them; ggml INFO lines are filtered there).
 static bool gv_reject(const ggml_tensor * dst, const char * why) {
@@ -2303,8 +2444,16 @@ static void gv_run(
 #undef GV7_MT_LAUNCH
 #undef GV7_LAUNCH
         CUDA_CHECK(cudaGetLastError());
-        gv7_merge_kernel<<<dim3(R, n_head_kv, n_vseq), dim3(GV_D), 0, stream>>>(
-            Opart.get(), MLpart.get(), (float *) dst->data, n_splits, n_q, G, n_grp, n_vseq, gqa, n_head_kv);
+        if (g_gv_fwht64_out != nullptr) {
+            float * fwht_dst = g_gv_fwht64_out;
+            g_gv_fwht64_out      = nullptr;
+            g_gv_fwht64_consumed = true;
+            gv7_merge_fwht64_kernel<<<dim3(R, n_head_kv, n_vseq), dim3(GV_D), 0, stream>>>(
+                Opart.get(), MLpart.get(), fwht_dst, n_splits, n_q, G, n_grp, n_vseq, gqa, n_head_kv);
+        } else {
+            gv7_merge_kernel<<<dim3(R, n_head_kv, n_vseq), dim3(GV_D), 0, stream>>>(
+                Opart.get(), MLpart.get(), (float *) dst->data, n_splits, n_q, G, n_grp, n_vseq, gqa, n_head_kv);
+        }
         CUDA_CHECK(cudaGetLastError());
         static int n_rf7_calls = 0;
         if (n_rf7_calls++ == 0) {
@@ -2461,8 +2610,16 @@ static void gv_run(
 #undef GV_LAUNCH
     CUDA_CHECK(cudaGetLastError());
 
-    gv_merge_kernel<<<dim3(R, n_head_kv, n_vseq), dim3(GV_D), 0, stream>>>(
-        Opart.get(), MLpart.get(), (float *) dst->data, n_splits, n_q, gqa, n_head_kv, n_grp, G);
+    if (g_gv_fwht64_out != nullptr) {
+        float * fwht_dst = g_gv_fwht64_out;
+        g_gv_fwht64_out      = nullptr;
+        g_gv_fwht64_consumed = true;
+        gv_merge_fwht64_kernel<<<dim3(R, n_head_kv, n_vseq), dim3(GV_D), 0, stream>>>(
+            Opart.get(), MLpart.get(), fwht_dst, n_splits, n_q, gqa, n_head_kv, n_grp, G);
+    } else {
+        gv_merge_kernel<<<dim3(R, n_head_kv, n_vseq), dim3(GV_D), 0, stream>>>(
+            Opart.get(), MLpart.get(), (float *) dst->data, n_splits, n_q, gqa, n_head_kv, n_grp, G);
+    }
     CUDA_CHECK(cudaGetLastError());
 
     // path witness for the gate: emitted once per process, on the first call

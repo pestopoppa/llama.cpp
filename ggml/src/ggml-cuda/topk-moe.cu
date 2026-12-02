@@ -282,6 +282,27 @@ static bool topk_moe_w64_enabled() {
     return on;
 }
 
+#if defined(__gfx90a__)
+template <int mask>
+static __device__ __forceinline__ float topk_swizzle_xor_f32(float x) {
+    union { float f; int32_t i; } u = { x };
+    u.i = __builtin_amdgcn_ds_swizzle(u.i, (mask << 10) | 0x1f);
+    return u.f;
+}
+
+template <int mask>
+static __device__ __forceinline__ int32_t topk_swizzle_xor_i32(int32_t x) {
+    return __builtin_amdgcn_ds_swizzle(x, (mask << 10) | 0x1f);
+}
+
+static __device__ __forceinline__ void topk_argmax_step(float & mv, int & mx, const float vs, const int ex) {
+    if (vs > mv || (vs == mv && ex < mx)) {
+        mv = vs;
+        mx = ex;
+    }
+}
+#endif
+
 template <int n_experts, bool has_bias>
 __launch_bounds__(64, 8)
 static __global__ void topk_moe_wave64(
@@ -381,6 +402,33 @@ static __global__ void topk_moe_wave64(
             }
         }
 
+#if defined(__gfx90a__)
+        {
+            // WAVE 25B: Replace 5 of 6 wave64 ds_bpermute steps with ds_swizzle (16,8,4) + 1-cycle DPP (2,1), bit-exact.
+            topk_argmax_step(max_val_s, max_expert,
+                __shfl_xor(max_val_s, 32, 64), __shfl_xor(max_expert, 32, 64));
+            topk_argmax_step(max_val_s, max_expert,
+                topk_swizzle_xor_f32<16>(max_val_s), topk_swizzle_xor_i32<16>(max_expert));
+            topk_argmax_step(max_val_s, max_expert,
+                topk_swizzle_xor_f32<8>(max_val_s),  topk_swizzle_xor_i32<8>(max_expert));
+            topk_argmax_step(max_val_s, max_expert,
+                topk_swizzle_xor_f32<4>(max_val_s),  topk_swizzle_xor_i32<4>(max_expert));
+            float vs2; int ex2;
+            asm volatile(
+                "s_nop 1\n\t"
+                "v_mov_b32_dpp %0, %2 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+                "v_mov_b32_dpp %1, %3 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0"
+                : "=&v"(vs2), "=&v"(ex2) : "v"(max_val_s), "v"(max_expert));
+            topk_argmax_step(max_val_s, max_expert, vs2, ex2);
+            float vs1; int ex1;
+            asm volatile(
+                "s_nop 1\n\t"
+                "v_mov_b32_dpp %0, %2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+                "v_mov_b32_dpp %1, %3 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0"
+                : "=&v"(vs1), "=&v"(ex1) : "v"(max_val_s), "v"(max_expert));
+            topk_argmax_step(max_val_s, max_expert, vs1, ex1);
+        }
+#else
 #pragma unroll
         for (int mask = 32; mask > 0; mask >>= 1) {
             const float vs = __shfl_xor(max_val_s,  mask, 64);
@@ -390,6 +438,7 @@ static __global__ void topk_moe_wave64(
                 max_expert = ex;
             }
         }
+#endif
 
         float max_val = max_val_s;
         if constexpr (has_bias) {
