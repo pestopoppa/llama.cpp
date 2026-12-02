@@ -667,6 +667,36 @@ static bool iqk_mul_mat_impl(long Nx, long Ny, long ne00,
             MulMat::prepare(GGML_TYPE_Q8_0_R16U, typeB, ne00, mm_r16u, Ny);
         const int    r16u_min_ny = r16u_mxfp4_ok ? 32 : iqk_q8_0_zmm_repack_min_ny();
         const size_t r16u_row_sz = use_r16u_skinny ? iqk_row_size(GGML_TYPE_Q8_0_R16U, ne00) : 0;
+
+        // Wave 19C: Skinny-branch Q8_K_R16 (or Q8_K_R8) repack for IQ4_XS and IQ3_S when Nx/nth < 32
+        // (e.g., Q38FN wo/ssm_out/shexp_down Nx=2560 at 96T or shexp_gate/up Nx=640 at 48T during prefill).
+        static const bool q8k_skinny_on = []() {
+            const char * s1 = std::getenv("GGML_IQK_IQ4XS_REPACK");
+            const char * s2 = std::getenv("GGML_IQK_IQ4XS_SKINNY_REPACK");
+            const bool r_on = (s1 == nullptr || s1[0] == '\0' || std::atoi(s1) != 0);
+            const bool k_on = (s2 == nullptr || s2[0] == '\0' || std::atoi(s2) != 0);
+            return r_on && k_on;
+        }();
+        static const int q8k_skinny_min_ny_iq4xs = []() {
+            const char * s = std::getenv("GGML_IQK_IQ4XS_SKINNY_MIN_NY");
+            return (s != nullptr && s[0] != '\0') ? std::max(1, std::atoi(s)) : 16;
+        }();
+#ifdef HAVE_FANCY_SIMD
+        constexpr int q8k_skinny_type = GGML_TYPE_Q8_K_R16;
+        constexpr int q8k_skinny_nr   = 16;
+#else
+        constexpr int q8k_skinny_type = GGML_TYPE_Q8_K_R8;
+        constexpr int q8k_skinny_nr   = 8;
+#endif
+        MulMat mm_q8k_skinny;
+        const int  q8k_skinny_min_ny = (typeA == GGML_TYPE_IQ3_S) ? 4 : q8k_skinny_min_ny_iq4xs;
+        const bool use_q8k_skinny = !use_r16u_skinny && !rowexact && q8k_skinny_on &&
+            iqk_dequant_enabled() &&
+            (typeA == GGML_TYPE_IQ4_XS || typeA == GGML_TYPE_IQ3_S) &&
+            typeB == GGML_TYPE_Q8_K && (ne00 % QK_K == 0) && Ny >= q8k_skinny_min_ny &&
+            MulMat::prepare(q8k_skinny_type, typeB, ne00, mm_q8k_skinny, Ny);
+        const size_t q8k_skinny_row_sz = use_q8k_skinny ? iqk_row_size(q8k_skinny_type, ne00) : 0;
+
         for (int itile = ith; itile < ntile; itile += nth) {
             int iy = (itile / ntile_x) * min_step;
             int ix = (itile % ntile_x) * min_step;
@@ -683,6 +713,14 @@ static bool iqk_mul_mat_impl(long Nx, long Ny, long ne00,
                     iqk_convert_q80_q80_r16u(ne00, (const char *)A + ix*row_size_qx, row_size_qx, f.data(), nrc_x);
                 }
                 mm_r16u.mul_mat_NxM(ne00, f.data(), r16u_row_sz, info, nrc_x, iy + nrc_y);
+            } else if (use_q8k_skinny && (nrc_x % q8k_skinny_nr) == 0 && nrc_y >= q8k_skinny_min_ny) {
+                auto & f = thread_local_work_buffer();
+                if (f.size() < q8k_skinny_row_sz * (size_t) nrc_x) f.resize(q8k_skinny_row_sz * (size_t) nrc_x);
+                if (iqk_convert_repack(typeA, q8k_skinny_type, ne00, (const char *)A + ix*row_size_qx, row_size_qx, f.data(), ne00, nrc_x)) {
+                    mm_q8k_skinny.mul_mat_NxM(ne00, f.data(), q8k_skinny_row_sz, info, nrc_x, iy + nrc_y);
+                } else {
+                    mm.mul_mat_NxM(ne00, (const char *)A + ix*row_size_qx, row_size_qx, info, nrc_x, iy + nrc_y);
+                }
             } else {
                 mm.mul_mat_NxM(ne00, (const char *)A + ix*row_size_qx, row_size_qx, info, nrc_x, iy + nrc_y);
             }

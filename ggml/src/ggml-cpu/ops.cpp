@@ -5240,6 +5240,312 @@ void ggml_compute_forward_concat_dim1_rms_norm_fused(
     }
 }
 
+// Wave 19A: Pure-CPU Q38FN GDN gate 3-op AVX-512 fusion:
+//   ADD(alpha, ssm_dt) -> SOFTPLUS -> MUL(ssm_a)
+// Eliminates 2 barriers/layer (72 barriers/eval across 36 GDN layers) and vectorizes scalar log1p(exp(x)).
+void ggml_compute_forward_gdn_gate_fused(
+        const ggml_compute_params * params,
+        const ggml_tensor * src_a,
+        const ggml_tensor * src_b,
+        const ggml_tensor * src_w,
+        ggml_tensor * dst) {
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t ne0   = dst->ne[0];
+    const int64_t nrows = ggml_nrows(dst);
+    const bool b_1d = (src_b->ne[1] == 1 && src_b->ne[2] == 1 && src_b->ne[3] == 1);
+    const bool w_1d = (src_w->ne[1] == 1 && src_w->ne[2] == 1 && src_w->ne[3] == 1);
+
+    const float * a_base = (const float *) src_a->data;
+    const float * b_base = (const float *) src_b->data;
+    const float * w_base = (const float *) src_w->data;
+    float       * d_base = (float *)       dst->data;
+
+    auto run_range = [&](const float * ap, const float * bp, const float * wp, float * dp, int64_t i0, int64_t i1) {
+        int64_t i = i0;
+#if defined(__AVX512F__)
+        const __m512 vzero = _mm512_setzero_ps();
+        const __m512 vtwo  = _mm512_set1_ps(2.0f);
+        const __m512 vone  = _mm512_set1_ps(1.0f);
+        const __m512 vc3   = _mm512_set1_ps(1.0f / 3.0f);
+        const __m512 vc5   = _mm512_set1_ps(1.0f / 5.0f);
+        const __m512 vc7   = _mm512_set1_ps(1.0f / 7.0f);
+        const __m512 vc9   = _mm512_set1_ps(1.0f / 9.0f);
+        const __m512 vc11  = _mm512_set1_ps(1.0f / 11.0f);
+        const __m512 vabs_mask = _mm512_castsi512_ps(_mm512_set1_epi32(0x7fffffff));
+        const __m512 vneg_zero = _mm512_set1_ps(-0.0f);
+        for (; i + 16 <= i1; i += 16) {
+            const __m512 vx = _mm512_add_ps(_mm512_loadu_ps(ap + i), _mm512_loadu_ps(bp + i));
+            const __m512 vw = _mm512_loadu_ps(wp + i);
+            // softplus(x) = max(x, 0) + log1p(exp(-|x|))
+            const __m512 vax   = _mm512_and_ps(vx, vabs_mask);
+            const __m512 vnax  = _mm512_xor_ps(vax, vneg_zero);
+            const __m512 vu    = ggml_v_expf(vnax); // in [0, 1]
+            const __m512 vz    = _mm512_div_ps(vu, _mm512_add_ps(vtwo, vu)); // in [0, 1/3]
+            const __m512 vz2   = _mm512_mul_ps(vz, vz);
+            __m512 vp = _mm512_fmadd_ps(vz2, vc11, vc9);
+            vp = _mm512_fmadd_ps(vz2, vp, vc7);
+            vp = _mm512_fmadd_ps(vz2, vp, vc5);
+            vp = _mm512_fmadd_ps(vz2, vp, vc3);
+            vp = _mm512_fmadd_ps(vz2, vp, vone);
+            const __m512 vlog1p = _mm512_mul_ps(_mm512_mul_ps(vtwo, vz), vp);
+            const __m512 vsp    = _mm512_add_ps(_mm512_max_ps(vx, vzero), vlog1p);
+            _mm512_storeu_ps(dp + i, _mm512_mul_ps(vsp, vw));
+        }
+#endif
+        for (; i < i1; ++i) {
+            const float x = ap[i] + bp[i];
+            const float sp = (x > 20.0f) ? x : logf(1.0f + expf(x));
+            dp[i] = sp * wp[i];
+        }
+    };
+
+    if (nrows == 1) {
+        if (ne0 < 32) {
+            if (ith == 0) {
+                run_range(a_base, b_base, w_base, d_base, 0, ne0);
+            }
+            return;
+        }
+        const int64_t n16 = (ne0 + 15) / 16;
+        const int64_t i0  = std::min(ne0, ((n16 * ith) / nth) * 16);
+        const int64_t i1  = std::min(ne0, ((n16 * (ith + 1)) / nth) * 16);
+        if (i0 < i1) {
+            run_range(a_base, b_base, w_base, d_base, i0, i1);
+        }
+        return;
+    }
+
+    const int64_t r0 = (nrows * ith) / nth;
+    const int64_t r1 = (nrows * (ith + 1)) / nth;
+    for (int64_t r = r0; r < r1; ++r) {
+        const size_t off = (size_t) r * (size_t) ne0;
+        const float * ap = a_base + off;
+        const float * bp = b_1d ? b_base : (b_base + off);
+        const float * wp = w_1d ? w_base : (w_base + off);
+        float       * dp = d_base + off;
+        run_range(ap, bp, wp, dp, 0, ne0);
+    }
+}
+
+// Wave 19B: Pure-CPU DS41 29-node candidate-mask block-8 max-pool fusion:
+//   CONT(VIEW_0(s)) + 7x {CONT(VIEW_j(s)), SUB, RELU, ADD}  for contiguous s[8, N] -> dst[1, N]
+// Eliminates 28 barriers + 8 strided copies + 21 intermediate passes per call.
+void ggml_compute_forward_block8_maxpool_fused(
+        const ggml_compute_params * params,
+        const ggml_tensor * src,
+        ggml_tensor * dst) {
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t N = src->ne[1] * src->ne[2] * src->ne[3];
+    const int64_t n0 = (N * ith) / nth;
+    const int64_t n1 = (N * (ith + 1)) / nth;
+    if (n0 >= n1) {
+        return;
+    }
+
+    const float * sp = (const float *) src->data;
+    float       * dp = (float *)       dst->data;
+
+    int64_t i = n0;
+#if defined(__AVX512F__)
+    for (; i + 2 <= n1; i += 2) {
+        __m512 v = _mm512_loadu_ps(sp + i * 8);
+        v = _mm512_max_ps(v, _mm512_permute_ps(v, 0x4E));
+        v = _mm512_max_ps(v, _mm512_permute_ps(v, 0xB1));
+        v = _mm512_max_ps(v, _mm512_shuffle_f32x4(v, v, 0xB1));
+        dp[i + 0] = _mm_cvtss_f32(_mm512_castps512_ps128(v));
+        dp[i + 1] = _mm_cvtss_f32(_mm512_extractf32x4_ps(v, 2));
+    }
+#endif
+    for (; i < n1; ++i) {
+        const float * p = sp + i * 8;
+        float m = p[0];
+        for (int j = 1; j < 8; ++j) {
+            if (p[j] > m) {
+                m = p[j];
+            }
+        }
+        dp[i] = m;
+    }
+}
+
+// Wave 20B: Pure-CPU Q38FN GDN build_conv_state_at multi-slot scatter fusion:
+//   n_slots x { CONT(VIEW_3D(conv_input, state_cols, channels, n_seqs, offs_s)), CPY(cont, dst_s) }
+// Scatters all rollback slots directly from conv_input into conv_states_all in one parallel pass.
+void ggml_compute_forward_gdn_conv_scatter_fused(
+        const ggml_compute_params * params,
+        const ggml_tensor * conv_input,
+        int64_t state_cols,
+        const size_t * src_offs,
+        ggml_tensor * const * dsts,
+        int n_slots) {
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t channels = conv_input->ne[1];
+    const int64_t n_seqs   = conv_input->ne[2];
+    const int64_t total    = channels * n_seqs;
+
+    const int64_t r0 = (total * ith) / nth;
+    const int64_t r1 = (total * (ith + 1)) / nth;
+    if (r0 >= r1) {
+        return;
+    }
+
+    const size_t nb1 = conv_input->nb[1];
+    const size_t nb2 = conv_input->nb[2];
+    const char * src_base = (const char *) conv_input->data;
+    const size_t copy_bytes = (size_t) state_cols * sizeof(float);
+
+    for (int s = 0; s < n_slots; ++s) {
+        const char * slot_src = src_base + src_offs[s];
+        char       * slot_dst = (char *) dsts[s]->data;
+        const size_t dst_nb1  = dsts[s]->nb[1];
+        for (int64_t r = r0; r < r1; ++r) {
+            const int64_t seq = r / channels;
+            const int64_t ch  = r - seq * channels;
+            const char * sp = slot_src + (size_t) seq * nb2 + (size_t) ch * nb1;
+            char       * dp = slot_dst + (size_t) seq * dst_nb1 + (size_t) ch * copy_bytes;
+            if (state_cols == 3) {
+                const float * sf = (const float *) sp;
+                float       * df = (float *)       dp;
+                df[0] = sf[0];
+                df[1] = sf[1];
+                df[2] = sf[2];
+            } else {
+                memcpy(dp, sp, copy_bytes);
+            }
+        }
+    }
+}
+
+// Wave 20C: Pure-CPU Q38FN shared-expert broadcast gate + residual add fusion:
+//   SIGMOID(z [1, T, ...]) -> MUL(a [D, T, ...], sig) -> ADD(b [D, T, ...], mul)
+// Computes dst[r, i] = b[r, i] + a[r, i] * sigmoid(z[r]) in one AVX-512 FMA pass.
+void ggml_compute_forward_shexp_gate_add_fused(
+        const ggml_compute_params * params,
+        const ggml_tensor * src_z,
+        const ggml_tensor * src_a,
+        const ggml_tensor * src_b,
+        ggml_tensor * dst) {
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t ne0   = dst->ne[0];
+    const int64_t nrows = ggml_nrows(dst);
+    const float * zp = (const float *) src_z->data;
+    const float * ap = (const float *) src_a->data;
+    const float * bp = (const float *) src_b->data;
+    float       * dp = (float *)       dst->data;
+
+    const int64_t total_chunks = (nrows * ((ne0 + 15) / 16));
+    if (nrows >= nth) {
+        const int64_t r0 = (nrows * ith) / nth;
+        const int64_t r1 = (nrows * (ith + 1)) / nth;
+        for (int64_t r = r0; r < r1; ++r) {
+            const float g = 1.0f / (1.0f + expf(-zp[r]));
+            const size_t off = (size_t) r * (size_t) ne0;
+            const float * ar = ap + off;
+            const float * br = bp + off;
+            float       * dr = dp + off;
+            int64_t i = 0;
+#if defined(__AVX512F__)
+            const __m512 vg = _mm512_set1_ps(g);
+            for (; i + 16 <= ne0; i += 16) {
+                _mm512_storeu_ps(dr + i, _mm512_fmadd_ps(_mm512_loadu_ps(ar + i), vg, _mm512_loadu_ps(br + i)));
+            }
+#endif
+            for (; i < ne0; ++i) {
+                dr[i] = br[i] + ar[i] * g;
+            }
+        }
+        return;
+    }
+
+    const int64_t c0 = (total_chunks * ith) / nth;
+    const int64_t c1 = (total_chunks * (ith + 1)) / nth;
+    const int64_t chunks_per_row = (ne0 + 15) / 16;
+    for (int64_t c = c0; c < c1; ) {
+        const int64_t r   = c / chunks_per_row;
+        const int64_t ci0 = c - r * chunks_per_row;
+        const int64_t ci1 = std::min(chunks_per_row, ci0 + (c1 - c));
+        const int64_t i0  = ci0 * 16;
+        const int64_t i1  = std::min(ne0, ci1 * 16);
+        const float g = 1.0f / (1.0f + expf(-zp[r]));
+        const size_t off = (size_t) r * (size_t) ne0;
+        const float * ar = ap + off;
+        const float * br = bp + off;
+        float       * dr = dp + off;
+        int64_t i = i0;
+#if defined(__AVX512F__)
+        const __m512 vg = _mm512_set1_ps(g);
+        for (; i + 16 <= i1; i += 16) {
+            _mm512_storeu_ps(dr + i, _mm512_fmadd_ps(_mm512_loadu_ps(ar + i), vg, _mm512_loadu_ps(br + i)));
+        }
+#endif
+        for (; i < i1; ++i) {
+            dr[i] = br[i] + ar[i] * g;
+        }
+        c += (ci1 - ci0);
+    }
+}
+
+// Wave 20D: Pure-CPU Q38FN QSA indexer r-way member mean pooling fusion:
+//   CONT(VIEW_0(members)) + (r-1)x { CONT(VIEW_i(members)), ADD } + SCALE(1/r)
+// For contiguous members [D, r, n_rc, n_stream] -> dst [D, n_rc, n_stream].
+void ggml_compute_forward_qsa_idxk_pool_fused(
+        const ggml_compute_params * params,
+        const ggml_tensor * members,
+        ggml_tensor * dst,
+        int r,
+        float scale) {
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t D = members->ne[0];
+    const int64_t N = members->ne[2] * members->ne[3];
+    const int64_t n0 = (N * ith) / nth;
+    const int64_t n1 = (N * (ith + 1)) / nth;
+    if (n0 >= n1) {
+        return;
+    }
+
+    const float * mp = (const float *) members->data;
+    float       * dp = (float *)       dst->data;
+    const int64_t block_stride = (int64_t) r * D;
+
+    for (int64_t b = n0; b < n1; ++b) {
+        const float * base = mp + b * block_stride;
+        float       * out  = dp + b * D;
+        int64_t i = 0;
+#if defined(__AVX512F__)
+        const __m512 vscale = _mm512_set1_ps(scale);
+        for (; i + 16 <= D; i += 16) {
+            __m512 acc = _mm512_loadu_ps(base + i);
+            for (int k = 1; k < r; ++k) {
+                acc = _mm512_add_ps(acc, _mm512_loadu_ps(base + k * D + i));
+            }
+            _mm512_storeu_ps(out + i, _mm512_mul_ps(acc, vscale));
+        }
+#endif
+        for (; i < D; ++i) {
+            float acc = base[i];
+            for (int k = 1; k < r; ++k) {
+                acc += base[k * D + i];
+            }
+            out[i] = acc * scale;
+        }
+    }
+}
+
 static void ggml_compute_forward_rms_norm_back_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -15258,6 +15564,13 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
 
     const float scale = 1.0f / sqrtf((float) S_v);
 
+    // Wave 20A (GGML_CPU_GDN_STATE_FWD): direct cache read (elided GET_ROWS) and K=1 direct write-back (elided CPY).
+    const ggml_tensor * fwd_R_in    = nullptr;
+    const ggml_tensor * fwd_dst_out = nullptr;
+    if ((dst->flags & GGML_CPU_TFLAG_GDN_FWD) != 0) {
+        ggml_cpu_gdn_fwd_lookup(params, dst, &fwd_R_in, &fwd_dst_out);
+    }
+
     for (int64_t ir = ir0; ir < ir1; ++ir) {
         const int64_t iv1 = ir % H; // head_index
         const int64_t iv3 = ir / H; // sequence
@@ -15268,15 +15581,21 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
         const int64_t iq3 = iv3 / rq3;
         const int64_t ik3 = iv3 / rk3;
 
-        // For K=1, write directly to the single output slot to avoid an extra memcpy at the end.
+        // For K=1, write directly to the single output slot (or directly to ssm_states_all when fwd_dst_out != nullptr).
         // For K>1, work in scratch and copy out per-token when the slot is in range.
         float * s_out = (K > 1 || keep)
             ? state_work
-            : state_out_base + (iv3 * H + iv1) * S_v * S_v;
+            : (fwd_dst_out != nullptr
+                ? (float *) ((char *) fwd_dst_out->data + (size_t) iv3 * fwd_dst_out->nb[1]) + iv1 * S_v * S_v
+                : state_out_base + (iv3 * H + iv1) * S_v * S_v);
 
         // copy input state into the working buffer and operate in-place
         // state layout [S_v, S_v, H, n_seqs]: seq iv3 starts at iv3 * state_seq_stride.
         const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v;
+        if (fwd_R_in != nullptr) {
+            const int32_t row_idx = ((const int32_t *) fwd_R_in->src[1]->data)[iv3];
+            s_in = (const float *) ((const char *) fwd_R_in->src[0]->data + (size_t) row_idx * fwd_R_in->src[0]->nb[1]) + iv1 * S_v * S_v;
+        }
 #if defined(__AVX512F__)
         const bool gdn_fused_avx512 = (!kda && (S_v % 16) == 0);
         // [AK-DTREE-2] a linear chain (par_d[t] == t-1 for every t) is the chain code path: treat it like par_d == nullptr
@@ -15294,7 +15613,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
 #else
         const bool skip_init_copy   = false;
 #endif
-        if (!skip_init_copy) {
+        if (!skip_init_copy && s_out != s_in) {
             memcpy(s_out, s_in, S_v * S_v * sizeof(float));
         }
 

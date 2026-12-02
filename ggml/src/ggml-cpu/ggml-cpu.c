@@ -646,6 +646,14 @@ struct ggml_threadpool {
     // AK-CPU-CONV-STATE-FWD: forwarded (CONCAT, GET_ROWS) pairs for the graph being computed
     int n_conv_fwd;
     struct { const struct ggml_tensor * concat, * R; } conv_fwd[GGML_CONV_FWD_MAX];
+    // Wave 20A (GGML_CPU_GDN_STATE_FWD): forwarded (GDN, GET_ROWS, CPY) tuples for ssm_states_all
+    int n_gdn_fwd;
+    struct {
+        struct ggml_tensor * gdn;
+        struct ggml_tensor * R_in;
+        struct ggml_tensor * C_out;
+        const struct ggml_tensor * dst_out;
+    } gdn_fwd[128];
     // Wave10: elided dead QSA sparse mask ops (FILL(-inf), FILL(0), SET_ROWS, ADD) under FA_SPARSE_TOPK
     int n_qsa_skip;
     struct ggml_tensor * qsa_skip[256];
@@ -3448,6 +3456,241 @@ bool ggml_cpu_conv_fwd_lookup(const struct ggml_compute_params * params, const s
 
 long long ggml_cpu_conv_state_fwd_count(void) {
     return atomic_load_explicit(&ggml_cpu_conv_fwd_total, memory_order_relaxed);
+}
+
+// Wave 20A (GGML_CPU_GDN_STATE_FWD, default ON, =0 disables):
+//   1) Forward GDN input state read straight from ssm_states_all (eliding GET_ROWS, -216 MiB/tok & -36 bar/tok)
+//   2) On K==1 (!keep, !replay, !src_snap), write GDN output state directly to ssm_states_all (eliding CPY, -216 MiB/tok & -36 bar/tok)
+static void ggml_cpu_gdn_fwd_setup(struct ggml_threadpool * tp, struct ggml_cgraph * g, const struct ggml_cplan * cplan) {
+    tp->n_gdn_fwd = 0;
+    static int gdn_state_fwd_cached = -1;
+    if (gdn_state_fwd_cached < 0) {
+        const char * env = getenv("GGML_CPU_GDN_STATE_FWD");
+        gdn_state_fwd_cached = (!env || atoi(env) != 0) ? 1 : 0;
+    }
+    if (!gdn_state_fwd_cached || (cplan && cplan->use_ref)) {
+        return;
+    }
+    for (int i = 0; i < g->n_nodes && tp->n_gdn_fwd < 128; i++) {
+        struct ggml_tensor * G = g->nodes[i];
+        if (G->op != GGML_OP_GATED_DELTA_NET || (G->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+            G->type != GGML_TYPE_F32 || G->src[0] == NULL || G->src[2] == NULL || G->src[5] == NULL) {
+            continue;
+        }
+        const struct ggml_tensor * T = G->src[5];
+        if (T->type != GGML_TYPE_F32 || !ggml_is_contiguous(T)) {
+            continue;
+        }
+        const int64_t S_v      = T->ne[0];
+        const int64_t H        = T->ne[2];
+        const int64_t n_seqs   = T->ne[3];
+        const int64_t n_tokens = G->src[2]->ne[2];
+        const int64_t state_per_seq = S_v * S_v * H;
+
+        // 1) Check input GET_ROWS -> RESHAPE -> GDN.src[5] forwarding
+        struct ggml_tensor * R_in = NULL;
+        if (T->view_src != NULL && T->view_offs == 0 &&
+            (T->op == GGML_OP_RESHAPE || T->op == GGML_OP_VIEW) &&
+            (T->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+            struct ggml_tensor * R = T->view_src;
+            if (R->op == GGML_OP_GET_ROWS && R->type == GGML_TYPE_F32 && ggml_is_contiguous(R) &&
+                R->view_src == NULL && (R->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                (R->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && (R->flags & GGML_CPU_TFLAG_CONV_SKIP) == 0 &&
+                R->ne[2] == 1 && R->ne[3] == 1 && R->ne[1] == n_seqs && R->ne[0] == state_per_seq &&
+                T->nb[3] == R->nb[1]) {
+                const struct ggml_tensor * rs = R->src[0];
+                const struct ggml_tensor * ri = R->src[1];
+                if (rs != NULL && ri != NULL && rs->type == GGML_TYPE_F32 && rs->nb[0] == sizeof(float) &&
+                    rs->ne[0] == state_per_seq && rs->ne[2] == 1 && rs->ne[3] == 1 &&
+                    ri->type == GGML_TYPE_I32 && ri->ne[0] == n_seqs && ri->ne[1] == 1 &&
+                    ggml_is_contiguous(ri) && rs->data != NULL && ri->data != NULL) {
+                    const int tpos = ggml_cpu_graph_find_back(g, i - 1, T, 4096);
+                    const int rpos = tpos >= 0 ? ggml_cpu_graph_find_back(g, tpos - 1, R, 4096) : -1;
+                    if (tpos >= 0 && rpos >= 0 &&
+                        ggml_node_get_use_count(g, rpos) == 1 &&
+                        ggml_node_get_use_count(g, tpos) == 1) {
+                        const int32_t * idx = (const int32_t *) ri->data;
+                        bool ok = true;
+                        for (int64_t s = 0; s < n_seqs && ok; s++) {
+                            ok = idx[s] >= 0 && idx[s] < rs->ne[1];
+                            for (int64_t p = 0; p < s && ok; p++) {
+                                if (idx[p] == idx[s]) {
+                                    ok = false;
+                                }
+                            }
+                        }
+                        for (int j = rpos + 1; ok && j < i; j++) {
+                            const struct ggml_tensor * m = g->nodes[j];
+                            if (ggml_op_is_empty(m->op) || (m->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+                                m->data == NULL || ggml_nelements(m) == 0) {
+                                continue;
+                            }
+                            const char * lo = (const char *) m->data;
+                            const char * hi = lo + ggml_nbytes(m);
+                            for (int64_t s = 0; s < n_seqs && ok; s++) {
+                                const char * row = (const char *) rs->data + (size_t) idx[s] * rs->nb[1];
+                                ok = !(lo < row + rs->nb[1] && row < hi);
+                            }
+                        }
+                        if (ok) {
+                            R_in = R;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2) Check K==1 direct output write-back forwarding (elide VIEW(new_state) -> CPY(dst_view))
+        struct ggml_tensor * C_out = NULL;
+        const struct ggml_tensor * dst_out = NULL;
+        const int32_t K         = ggml_get_op_params_i32(G, 0);
+        const int32_t replay_np = ggml_get_op_params_i32(G, 1);
+        const int32_t snap_flag = ggml_get_op_params_i32(G, 3);
+        const int64_t attn_score_elems = S_v * H * n_tokens * n_seqs;
+        const size_t  state_offs_bytes = (size_t) attn_score_elems * sizeof(float);
+        const size_t  row_bytes        = (size_t) state_per_seq * sizeof(float);
+        if (K == 1 && replay_np == 0 && snap_flag == 0 && G->src[6] == NULL &&
+            (G->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+            ggml_node_get_use_count(g, i) == 2) {
+            const int j_end = (i + 16 < g->n_nodes) ? (i + 16) : g->n_nodes;
+            for (int j = i + 1; j < j_end; j++) {
+                struct ggml_tensor * C = g->nodes[j];
+                if (C->op != GGML_OP_CPY || (C->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+                    (C->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || (C->flags & GGML_CPU_TFLAG_CONV_SKIP) != 0 ||
+                    ggml_node_get_use_count(g, j) != 0) {
+                    continue;
+                }
+                const struct ggml_tensor * V = C->src[0];
+                const struct ggml_tensor * D = C->src[1];
+                if (V == NULL || D == NULL || V->op != GGML_OP_VIEW || V->view_src != G ||
+                    V->type != GGML_TYPE_F32 || !ggml_is_contiguous(V) ||
+                    V->view_offs != state_offs_bytes || ggml_nelements(V) != state_per_seq * n_seqs ||
+                    (V->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+                    D->type != GGML_TYPE_F32 || D->nb[0] != sizeof(float) ||
+                    D->ne[0] != state_per_seq || D->ne[1] != n_seqs || D->ne[2] != 1 || D->ne[3] != 1 ||
+                    D->data == NULL || D->nb[1] < row_bytes) {
+                    continue;
+                }
+                const int vpos = ggml_cpu_graph_find_back(g, j - 1, V, 16);
+                if (vpos <= i || ggml_node_get_use_count(g, vpos) != 1) {
+                    continue;
+                }
+                // Ensure the only other consumer of G is a view strictly inside [0, state_offs_bytes)
+                bool other_ok = false;
+                for (int u = i + 1; u < g->n_nodes; u++) {
+                    if (u == vpos) {
+                        continue;
+                    }
+                    const struct ggml_tensor * un = g->nodes[u];
+                    bool uses_g = (un->view_src == G);
+                    for (int si = 0; si < GGML_MAX_SRC && !uses_g; si++) {
+                        if (un->src[si] == G) {
+                            uses_g = true;
+                        }
+                    }
+                    if (uses_g) {
+                        other_ok = (un->op == GGML_OP_VIEW && un->view_src == G &&
+                                    un->view_offs == 0 && ggml_nbytes(un) <= state_offs_bytes);
+                        break;
+                    }
+                }
+                if (!other_ok) {
+                    continue;
+                }
+                // Ensure no compute node in (i, j) accesses D
+                bool clean = true;
+                for (int k = i + 1; k < j && clean; k++) {
+                    const struct ggml_tensor * m = g->nodes[k];
+                    if (ggml_op_is_empty(m->op) || (m->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || m->data == NULL) {
+                        continue;
+                    }
+                    const char * lo = (const char *) m->data;
+                    const char * hi = lo + ggml_nbytes(m);
+                    for (int64_t s = 0; s < n_seqs && clean; s++) {
+                        const char * drow = (const char *) D->data + (size_t) s * D->nb[1];
+                        if (lo < drow + row_bytes && drow < hi) {
+                            clean = false;
+                        }
+                    }
+                    for (int si = 0; si < GGML_MAX_SRC && clean; si++) {
+                        const struct ggml_tensor * ms = m->src[si];
+                        if (ms == NULL || ms->data == NULL) {
+                            continue;
+                        }
+                        const char * slo = (const char *) ms->data;
+                        const char * shi = slo + ggml_nbytes(ms);
+                        for (int64_t s = 0; s < n_seqs && clean; s++) {
+                            const char * drow = (const char *) D->data + (size_t) s * D->nb[1];
+                            if (slo < drow + row_bytes && drow < shi) {
+                                clean = false;
+                            }
+                        }
+                    }
+                }
+                // Check D rows do not overlap different sequences' input rows (same-seq exact match is in-place safe)
+                if (clean) {
+                    for (int64_t s1 = 0; s1 < n_seqs && clean; s1++) {
+                        const char * d1 = (const char *) D->data + (size_t) s1 * D->nb[1];
+                        for (int64_t s2 = 0; s2 < n_seqs && clean; s2++) {
+                            const char * i2 = R_in != NULL
+                                ? (const char *) R_in->src[0]->data + (size_t) ((const int32_t *) R_in->src[1]->data)[s2] * R_in->src[0]->nb[1]
+                                : (const char *) T->data + (size_t) s2 * T->nb[3];
+                            if (s1 == s2) {
+                                if (d1 != i2 && (d1 < i2 + row_bytes && i2 < d1 + row_bytes)) {
+                                    clean = false;
+                                }
+                            } else {
+                                if (d1 < i2 + row_bytes && i2 < d1 + row_bytes) {
+                                    clean = false;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (clean) {
+                    C_out = C;
+                    dst_out = D;
+                    break;
+                }
+            }
+        }
+
+        if (R_in != NULL || C_out != NULL) {
+            const int idx = tp->n_gdn_fwd++;
+            tp->gdn_fwd[idx].gdn     = G;
+            tp->gdn_fwd[idx].R_in    = R_in;
+            tp->gdn_fwd[idx].C_out   = C_out;
+            tp->gdn_fwd[idx].dst_out = dst_out;
+            G->flags |= GGML_CPU_TFLAG_GDN_FWD;
+            if (R_in  != NULL) R_in->flags  |= GGML_CPU_TFLAG_CONV_SKIP;
+            if (C_out != NULL) C_out->flags |= GGML_CPU_TFLAG_CONV_SKIP;
+        }
+    }
+}
+
+static void ggml_cpu_gdn_fwd_teardown(struct ggml_threadpool * tp) {
+    for (int k = 0; k < tp->n_gdn_fwd; k++) {
+        tp->gdn_fwd[k].gdn->flags &= ~GGML_CPU_TFLAG_GDN_FWD;
+        if (tp->gdn_fwd[k].R_in  != NULL) tp->gdn_fwd[k].R_in->flags  &= ~GGML_CPU_TFLAG_CONV_SKIP;
+        if (tp->gdn_fwd[k].C_out != NULL) tp->gdn_fwd[k].C_out->flags &= ~GGML_CPU_TFLAG_CONV_SKIP;
+    }
+    tp->n_gdn_fwd = 0;
+}
+
+bool ggml_cpu_gdn_fwd_lookup(const struct ggml_compute_params * params, const struct ggml_tensor * gdn,
+                             const struct ggml_tensor ** R_in, const struct ggml_tensor ** dst_out) {
+    const struct ggml_threadpool * tp = params->threadpool;
+    if (tp == NULL || (gdn->flags & GGML_CPU_TFLAG_GDN_FWD) == 0) {
+        return false;
+    }
+    for (int k = 0; k < tp->n_gdn_fwd; k++) {
+        if (tp->gdn_fwd[k].gdn == gdn) {
+            *R_in    = tp->gdn_fwd[k].R_in;
+            *dst_out = tp->gdn_fwd[k].dst_out;
+            return true;
+        }
+    }
+    return false;
 }
 
 // index of the next node the graph loop would actually execute and barrier on, or n_nodes.
@@ -6608,6 +6851,323 @@ static int ggml_cpu_try_fuse_ops(
         }
     }
 
+    // Wave 19A: Pure-CPU Q38FN GDN gate 3-op AVX-512 fusion:
+    //   ADD(alpha, ssm_dt) -> SOFTPLUS -> MUL(ssm_a)
+    if (node->op == GGML_OP_ADD && !cplan->use_ref && node_n + 2 < cgraph->n_nodes) {
+        static int gdn_gate_fuse_cached = -1;
+        if (gdn_gate_fuse_cached < 0) {
+            const char * env = getenv("GGML_CPU_GDN_GATE_FUSE");
+            gdn_gate_fuse_cached = (!env || atoi(env) != 0) ? 1 : 0;
+        }
+        if (gdn_gate_fuse_cached) {
+            struct ggml_tensor * sp  = cgraph->nodes[node_n + 1];
+            struct ggml_tensor * mul = cgraph->nodes[node_n + 2];
+            if (sp->op == GGML_OP_UNARY && ggml_get_unary_op(sp) == GGML_UNARY_OP_SOFTPLUS &&
+                sp->src[0] == node &&
+                mul->op == GGML_OP_MUL &&
+                ((mul->src[0] == sp && mul->src[1] != sp) ||
+                 (mul->src[1] == sp && mul->src[0] != sp)) &&
+                ggml_node_get_use_count(cgraph, node_n)     == 1 &&
+                ggml_node_get_use_count(cgraph, node_n + 1) == 1 &&
+                ((node->flags | sp->flags) & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                const struct ggml_tensor * a = node->src[0];
+                const struct ggml_tensor * b = node->src[1];
+                const struct ggml_tensor * w = (mul->src[0] == sp) ? mul->src[1] : mul->src[0];
+                if (a && b && w &&
+                    a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 &&
+                    w->type == GGML_TYPE_F32 && mul->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous(a) && ggml_is_contiguous(b) &&
+                    ggml_is_contiguous(w) && ggml_is_contiguous(mul) &&
+                    ggml_are_same_shape(a, mul) &&
+                    b->ne[0] == a->ne[0] &&
+                    ((b->ne[1] == 1 && b->ne[2] == 1 && b->ne[3] == 1) || ggml_are_same_shape(a, b)) &&
+                    w->ne[0] == a->ne[0] &&
+                    ((w->ne[1] == 1 && w->ne[2] == 1 && w->ne[3] == 1) || ggml_are_same_shape(a, w)) &&
+                    !ggml_cpu_mm_ranges_overlap(mul, b) &&
+                    !ggml_cpu_mm_ranges_overlap(mul, w) &&
+                    (mul->data == a->data || !ggml_cpu_mm_ranges_overlap(mul, a))) {
+                    ggml_compute_forward_gdn_gate_fused(params, a, b, w, mul);
+                    return 2;
+                }
+            }
+        }
+    }
+
+    // Wave 19B: Pure-CPU DS41 29-node candidate-mask block-8 max-pool fusion:
+    //   CONT(VIEW_0(s)) + 7x {[VIEW_j], CONT(VIEW_j(s)), SUB(CONT_j, prev), RELU(SUB_j), ADD(prev, RELU_j)}
+    if (node->op == GGML_OP_CONT && !cplan->use_ref && node_n + 28 < cgraph->n_nodes) {
+        static int blk8_maxpool_fuse_cached = -1;
+        if (blk8_maxpool_fuse_cached < 0) {
+            const char * env = getenv("GGML_CPU_BLOCK8_MAXPOOL_FUSE");
+            blk8_maxpool_fuse_cached = (!env || atoi(env) != 0) ? 1 : 0;
+        }
+        const struct ggml_tensor * v0 = node->src[0];
+        if (blk8_maxpool_fuse_cached &&
+            v0 && v0->op == GGML_OP_VIEW && v0->view_src && v0->view_offs == 0 &&
+            v0->view_src->type == GGML_TYPE_F32 && ggml_is_contiguous(v0->view_src) &&
+            v0->view_src->ne[0] == 8 &&
+            v0->ne[0] == 1 && v0->ne[1] == v0->view_src->ne[1] &&
+            v0->ne[2] == v0->view_src->ne[2] && v0->ne[3] == v0->view_src->ne[3] &&
+            v0->nb[1] == v0->view_src->nb[1] && v0->nb[2] == v0->view_src->nb[2] &&
+            v0->nb[3] == v0->view_src->nb[3] &&
+            ggml_node_get_use_count(cgraph, node_n) == 2 &&
+            (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+            const struct ggml_tensor * s = v0->view_src;
+            struct ggml_tensor * prev = node;
+            int cur = node_n + 1;
+            bool ok = true;
+            for (int j = 1; j <= 7 && ok; ++j) {
+                if (cur < cgraph->n_nodes && cgraph->nodes[cur]->op == GGML_OP_VIEW) {
+                    if ((cgraph->nodes[cur]->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+                        ok = false;
+                        break;
+                    }
+                    ++cur;
+                }
+                if (cur + 3 >= cgraph->n_nodes) {
+                    ok = false;
+                    break;
+                }
+                struct ggml_tensor * cj   = cgraph->nodes[cur + 0];
+                struct ggml_tensor * subj = cgraph->nodes[cur + 1];
+                struct ggml_tensor * relj = cgraph->nodes[cur + 2];
+                struct ggml_tensor * addj = cgraph->nodes[cur + 3];
+                const struct ggml_tensor * vj = (cj->op == GGML_OP_CONT) ? cj->src[0] : NULL;
+                if (!vj || vj->op != GGML_OP_VIEW || vj->view_src != s ||
+                    vj->view_offs != (size_t) j * sizeof(float) ||
+                    vj->ne[0] != 1 || vj->ne[1] != s->ne[1] || vj->ne[2] != s->ne[2] || vj->ne[3] != s->ne[3] ||
+                    vj->nb[1] != s->nb[1] || vj->nb[2] != s->nb[2] || vj->nb[3] != s->nb[3] ||
+                    subj->op != GGML_OP_SUB || subj->src[0] != cj || subj->src[1] != prev ||
+                    relj->op != GGML_OP_UNARY || ggml_get_unary_op(relj) != GGML_UNARY_OP_RELU || relj->src[0] != subj ||
+                    addj->op != GGML_OP_ADD ||
+                    !((addj->src[0] == prev && addj->src[1] == relj) ||
+                      (addj->src[0] == relj && addj->src[1] == prev)) ||
+                    ggml_node_get_use_count(cgraph, cur + 0) != 1 ||
+                    ggml_node_get_use_count(cgraph, cur + 1) != 1 ||
+                    ggml_node_get_use_count(cgraph, cur + 2) != 1 ||
+                    ((cj->flags | subj->flags | relj->flags) & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+                    ok = false;
+                    break;
+                }
+                if (j < 7 && (ggml_node_get_use_count(cgraph, cur + 3) != 2 ||
+                              (addj->flags & GGML_TENSOR_FLAG_OUTPUT) != 0)) {
+                    ok = false;
+                    break;
+                }
+                prev = addj;
+                cur += 4;
+            }
+            if (ok && prev->type == GGML_TYPE_F32 && ggml_is_contiguous(prev) &&
+                !ggml_cpu_mm_ranges_overlap(prev, s)) {
+                ggml_compute_forward_block8_maxpool_fused(params, s, prev);
+                return (cur - 1) - node_n;
+            }
+        }
+    }
+
+    // Wave 20B (GGML_CPU_GDN_CONV_SCATTER_FUSE, default ON, =0 disables):
+    //   1..16 consecutive { CONT(VIEW_3D(conv_input, state_cols, ch, n_seqs, offs_s)), [VIEW dst], CPY(cont, dst) }
+    if (node->op == GGML_OP_CONT && !cplan->use_ref && node_n + 1 < cgraph->n_nodes) {
+        static int gdn_conv_scatter_cached = -1;
+        if (gdn_conv_scatter_cached < 0) {
+            const char * env = getenv("GGML_CPU_GDN_CONV_SCATTER_FUSE");
+            gdn_conv_scatter_cached = (!env || atoi(env) != 0) ? 1 : 0;
+        }
+        const struct ggml_tensor * v0 = node->src[0];
+        if (gdn_conv_scatter_cached &&
+            v0 && v0->op == GGML_OP_VIEW && v0->view_src &&
+            v0->view_src->type == GGML_TYPE_F32 && ggml_is_contiguous(v0->view_src) &&
+            v0->ne[3] == 1 && v0->view_src->ne[3] == 1 &&
+            v0->ne[0] >= 1 && v0->ne[0] <= 8 &&
+            v0->ne[1] == v0->view_src->ne[1] && v0->ne[2] == v0->view_src->ne[2] &&
+            v0->nb[0] == sizeof(float) &&
+            v0->nb[1] == v0->view_src->nb[1] && v0->nb[2] == v0->view_src->nb[2]) {
+            const struct ggml_tensor * ci = v0->view_src;
+            const int64_t state_cols = v0->ne[0];
+            const int64_t channels   = ci->ne[1];
+            const int64_t n_seqs     = ci->ne[2];
+            size_t src_offs[16];
+            struct ggml_tensor * dsts[16];
+            int n_slots = 0;
+            int cur = node_n;
+            int last_cpy = -1;
+            while (n_slots < 16 && cur < cgraph->n_nodes) {
+                int p = cur;
+                if (n_slots > 0 && p < cgraph->n_nodes && cgraph->nodes[p]->op == GGML_OP_VIEW &&
+                    (cgraph->nodes[p]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                    p++;
+                }
+                if (p >= cgraph->n_nodes) {
+                    break;
+                }
+                struct ggml_tensor * cont_n = cgraph->nodes[p];
+                if (cont_n->op != GGML_OP_CONT || (cont_n->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+                    ggml_node_get_use_count(cgraph, p) != 1) {
+                    break;
+                }
+                const struct ggml_tensor * tv = cont_n->src[0];
+                if (!tv || tv->op != GGML_OP_VIEW || tv->view_src != ci ||
+                    tv->ne[0] != state_cols || tv->ne[1] != channels || tv->ne[2] != n_seqs || tv->ne[3] != 1 ||
+                    tv->nb[0] != sizeof(float) || tv->nb[1] != ci->nb[1] || tv->nb[2] != ci->nb[2] ||
+                    tv->view_offs + (size_t) state_cols * sizeof(float) > ci->nb[1]) {
+                    break;
+                }
+                int q = p + 1;
+                if (q < cgraph->n_nodes && cgraph->nodes[q]->op == GGML_OP_VIEW &&
+                    (cgraph->nodes[q]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                    q++;
+                }
+                if (q >= cgraph->n_nodes) {
+                    break;
+                }
+                struct ggml_tensor * cpy_n = cgraph->nodes[q];
+                if (cpy_n->op != GGML_OP_CPY || cpy_n->src[0] != cont_n || cpy_n->src[1] == NULL ||
+                    (cpy_n->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+                    ggml_node_get_use_count(cgraph, q) != 0) {
+                    break;
+                }
+                struct ggml_tensor * dst_n = cpy_n->src[1];
+                if (dst_n->type != GGML_TYPE_F32 || dst_n->nb[0] != sizeof(float) ||
+                    dst_n->ne[0] != state_cols * channels || dst_n->ne[1] != n_seqs ||
+                    dst_n->ne[2] != 1 || dst_n->ne[3] != 1 || dst_n->data == NULL ||
+                    ggml_cpu_mm_ranges_overlap(dst_n, ci)) {
+                    break;
+                }
+                bool dup_dst = false;
+                for (int k = 0; k < n_slots; ++k) {
+                    if (ggml_cpu_mm_ranges_overlap(dst_n, dsts[k])) {
+                        dup_dst = true;
+                        break;
+                    }
+                }
+                if (dup_dst) {
+                    break;
+                }
+                src_offs[n_slots] = tv->view_offs;
+                dsts[n_slots]     = dst_n;
+                n_slots++;
+                last_cpy = q;
+                cur = q + 1;
+            }
+            if (n_slots >= 1 && last_cpy > node_n) {
+                ggml_compute_forward_gdn_conv_scatter_fused(params, ci, state_cols, src_offs, dsts, n_slots);
+                return last_cpy - node_n;
+            }
+        }
+    }
+
+    // Wave 20D (GGML_CPU_QSA_IDXK_POOL_FUSE, default ON, =0 disables):
+    //   CONT(VIEW_0(members)) + (r-1)x { [VIEW_k], CONT(VIEW_k(members)), ADD(prev, cont_k) } + SCALE(1/r)
+    if (node->op == GGML_OP_CONT && !cplan->use_ref && node_n + 4 < cgraph->n_nodes) {
+        static int qsa_idxk_pool_cached = -1;
+        if (qsa_idxk_pool_cached < 0) {
+            const char * env = getenv("GGML_CPU_QSA_IDXK_POOL_FUSE");
+            qsa_idxk_pool_cached = (!env || atoi(env) != 0) ? 1 : 0;
+        }
+        const struct ggml_tensor * v0 = node->src[0];
+        if (qsa_idxk_pool_cached &&
+            v0 && v0->op == GGML_OP_VIEW && v0->view_src && v0->view_offs == 0 &&
+            v0->view_src->type == GGML_TYPE_F32 && ggml_is_contiguous(v0->view_src) &&
+            v0->view_src->ne[1] >= 2 && v0->view_src->ne[1] <= 8 &&
+            v0->ne[0] == v0->view_src->ne[0] && v0->ne[1] == v0->view_src->ne[2] &&
+            v0->ne[2] == v0->view_src->ne[3] && v0->ne[3] == 1 &&
+            v0->nb[0] == sizeof(float) &&
+            v0->nb[1] == v0->view_src->nb[2] && v0->nb[2] == v0->view_src->nb[3] &&
+            ggml_node_get_use_count(cgraph, node_n) == 1 &&
+            (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+            const struct ggml_tensor * mem = v0->view_src;
+            const int r = (int) mem->ne[1];
+            struct ggml_tensor * prev = node;
+            int cur = node_n + 1;
+            bool ok = true;
+            for (int k = 1; k < r && ok; ++k) {
+                if (cur < cgraph->n_nodes && cgraph->nodes[cur]->op == GGML_OP_VIEW) {
+                    if ((cgraph->nodes[cur]->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+                        ok = false;
+                        break;
+                    }
+                    cur++;
+                }
+                if (cur + 1 >= cgraph->n_nodes) {
+                    ok = false;
+                    break;
+                }
+                struct ggml_tensor * ck   = cgraph->nodes[cur + 0];
+                struct ggml_tensor * addk = cgraph->nodes[cur + 1];
+                const struct ggml_tensor * vk = (ck->op == GGML_OP_CONT) ? ck->src[0] : NULL;
+                if (!vk || vk->op != GGML_OP_VIEW || vk->view_src != mem ||
+                    vk->view_offs != (size_t) k * mem->nb[1] ||
+                    vk->ne[0] != mem->ne[0] || vk->ne[1] != mem->ne[2] || vk->ne[2] != mem->ne[3] || vk->ne[3] != 1 ||
+                    vk->nb[1] != mem->nb[2] || vk->nb[2] != mem->nb[3] ||
+                    addk->op != GGML_OP_ADD ||
+                    !((addk->src[0] == prev && addk->src[1] == ck) ||
+                      (addk->src[0] == ck   && addk->src[1] == prev)) ||
+                    ggml_node_get_use_count(cgraph, cur + 0) != 1 ||
+                    ggml_node_get_use_count(cgraph, cur + 1) != 1 ||
+                    ((ck->flags | addk->flags) & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+                    ok = false;
+                    break;
+                }
+                prev = addk;
+                cur += 2;
+            }
+            if (ok && cur < cgraph->n_nodes && cgraph->nodes[cur]->op == GGML_OP_SCALE &&
+                cgraph->nodes[cur]->src[0] == prev) {
+                struct ggml_tensor * sc = cgraph->nodes[cur];
+                float scale_s = 0.0f, scale_b = 0.0f;
+                memcpy(&scale_s, (const char *) sc->op_params + 0, sizeof(float));
+                memcpy(&scale_b, (const char *) sc->op_params + sizeof(float), sizeof(float));
+                if (scale_b == 0.0f && sc->type == GGML_TYPE_F32 && ggml_is_contiguous(sc) &&
+                    sc->ne[0] == mem->ne[0] && sc->ne[1] == mem->ne[2] && sc->ne[2] == mem->ne[3] &&
+                    !ggml_cpu_mm_ranges_overlap(sc, mem)) {
+                    ggml_compute_forward_qsa_idxk_pool_fused(params, mem, sc, r, scale_s);
+                    return cur - node_n;
+                }
+            }
+        }
+    }
+
+    // Wave 20C (GGML_CPU_SHEXP_GATE_ADD_FUSE, default ON, =0 disables):
+    //   SIGMOID(z [1, T, ...]) -> MUL(a [D, T, ...], sig) -> ADD(b [D, T, ...], mul)
+    if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID &&
+        !cplan->use_ref && node_n + 2 < cgraph->n_nodes) {
+        static int shexp_gate_add_cached = -1;
+        if (shexp_gate_add_cached < 0) {
+            const char * env = getenv("GGML_CPU_SHEXP_GATE_ADD_FUSE");
+            shexp_gate_add_cached = (!env || atoi(env) != 0) ? 1 : 0;
+        }
+        if (shexp_gate_add_cached) {
+            struct ggml_tensor * mul_n = cgraph->nodes[node_n + 1];
+            struct ggml_tensor * add_n = cgraph->nodes[node_n + 2];
+            if (mul_n->op == GGML_OP_MUL &&
+                ((mul_n->src[0] == node && mul_n->src[1] != node) ||
+                 (mul_n->src[1] == node && mul_n->src[0] != node)) &&
+                add_n->op == GGML_OP_ADD &&
+                ((add_n->src[0] == mul_n && add_n->src[1] != mul_n) ||
+                 (add_n->src[1] == mul_n && add_n->src[0] != mul_n)) &&
+                ggml_node_get_use_count(cgraph, node_n)     == 1 &&
+                ggml_node_get_use_count(cgraph, node_n + 1) == 1 &&
+                ((node->flags | mul_n->flags) & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                const struct ggml_tensor * z = node->src[0];
+                const struct ggml_tensor * a = (mul_n->src[0] == node) ? mul_n->src[1] : mul_n->src[0];
+                const struct ggml_tensor * b = (add_n->src[0] == mul_n) ? add_n->src[1] : add_n->src[0];
+                if (z && a && b &&
+                    z->type == GGML_TYPE_F32 && a->type == GGML_TYPE_F32 &&
+                    b->type == GGML_TYPE_F32 && add_n->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous(z) && ggml_is_contiguous(a) &&
+                    ggml_is_contiguous(b) && ggml_is_contiguous(add_n) &&
+                    z->ne[0] == 1 && z->ne[1] == a->ne[1] && z->ne[2] == a->ne[2] && z->ne[3] == a->ne[3] &&
+                    ggml_are_same_shape(a, b) && ggml_are_same_shape(a, add_n) &&
+                    !ggml_cpu_mm_ranges_overlap(add_n, z) &&
+                    (add_n->data == a->data || !ggml_cpu_mm_ranges_overlap(add_n, a)) &&
+                    (add_n->data == b->data || !ggml_cpu_mm_ranges_overlap(add_n, b))) {
+                    ggml_compute_forward_shexp_gate_add_fused(params, z, a, b, add_n);
+                    return 2;
+                }
+            }
+        }
+    }
+
     return 0;
 }
 
@@ -7042,6 +7602,7 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         threadpool->prio             = tpp->prio;
         threadpool->ec               = GGML_STATUS_SUCCESS;
         threadpool->n_conv_fwd       = 0;
+        threadpool->n_gdn_fwd        = 0;
         threadpool->hc_plan          = NULL;
     }
 
@@ -7131,6 +7692,8 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 
     // AK-CPU-CONV-STATE-FWD: single-threaded plan-time forwarding analysis (no-op with the knob off)
     ggml_cpu_conv_fwd_setup(threadpool, cgraph);
+    // Wave 20A (GGML_CPU_GDN_STATE_FWD): direct ssm_states_all read & K=1 write-back
+    ggml_cpu_gdn_fwd_setup(threadpool, cgraph, cplan);
     // Wave10: elide dead QSA FILL/SET_ROWS/ADD mask chains when FA_SPARSE_TOPK consumes src[5]/src[6]
     ggml_cpu_qsa_mask_elide_setup(threadpool, cgraph, cplan);
     // C25-CPU-HC-FUSE: single-threaded hyper-connection seam fusion plan (no-op with the knob off)
@@ -7179,6 +7742,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     ggml_cpu_hc_fuse_teardown(threadpool->hc_plan);
     threadpool->hc_plan = NULL;
     ggml_cpu_qsa_mask_elide_teardown(threadpool);
+    ggml_cpu_gdn_fwd_teardown(threadpool);
     ggml_cpu_conv_fwd_teardown(threadpool);
 
     enum ggml_status ret = threadpool->ec;
