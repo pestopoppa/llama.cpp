@@ -1586,6 +1586,145 @@ void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     *s = sumf;
 }
 
+// Zen5 AVX-512 VNNI multi-row Q8_0 x Q8_0 GEMV: dst[r] = dot(x_row r, y), r in [0, nrows).
+// y is packed once (aligned codes, fp32 scales, per-block bias); 4 weight rows share one y load.
+// Weight codes are XORed with 0x80 (int8 -> uint8 = q+128): dpbusd is exact for any int8, the
+// 128*sum(qy) bias is removed through y_bias. Integer dot products are exact.
+void ggml_gemv_q8_0_q8_0_avx512(int n, int nrows, float * GGML_RESTRICT dst, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy) {
+    assert(n % QK8_0 == 0);
+    const int nb = n / QK8_0;
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512F__) && defined(__F16C__)
+    if (nrows >= 16 && nb <= 1024) {
+        const block_q8_0 * GGML_RESTRICT y = (const block_q8_0 *) vy;
+        _Alignas(64) int8_t y_qs[1024 * QK8_0];
+        _Alignas(64) float  y_d[1024];
+        _Alignas(64) float  y_bias[1024];
+
+        const __m256i ones256 = _mm256_set1_epi8(1);
+        const __m256i zero256 = _mm256_setzero_si256();
+        for (int ib = 0; ib < nb; ++ib) {
+            const __m256i q = _mm256_loadu_si256((const __m256i *) y[ib].qs);
+            _mm256_store_si256((__m256i *) (y_qs + ib * QK8_0), q);
+            const float d = GGML_CPU_FP16_TO_FP32(y[ib].d);
+            const __m256i s8 = _mm256_dpbusd_epi32(zero256, ones256, q); // 8 lanes, each sum of 4 qy
+            const __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(s8), _mm256_extracti128_si256(s8, 1));
+            const __m128i s2 = _mm_add_epi32(s4, _mm_unpackhi_epi64(s4, s4));
+            const int sum = _mm_cvtsi128_si32(s2) + _mm_extract_epi32(s2, 1);
+            y_d[ib]    = d;
+            y_bias[ib] = -128.0f * d * (float) sum;
+        }
+
+        const __m512i zero = _mm512_setzero_si512();
+        const __m512i v128 = _mm512_set1_epi8((char) 0x80);
+        const __m256i v128_256 = _mm256_set1_epi8((char) 0x80);
+
+        int r = 0;
+        for (; r + 4 <= nrows; r += 4) {
+            const block_q8_0 * GGML_RESTRICT x0 = (const block_q8_0 *) ((const char *) vx + (size_t) (r + 0) * bx);
+            const block_q8_0 * GGML_RESTRICT x1 = (const block_q8_0 *) ((const char *) vx + (size_t) (r + 1) * bx);
+            const block_q8_0 * GGML_RESTRICT x2 = (const block_q8_0 *) ((const char *) vx + (size_t) (r + 2) * bx);
+            const block_q8_0 * GGML_RESTRICT x3 = (const block_q8_0 *) ((const char *) vx + (size_t) (r + 3) * bx);
+            __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
+            __m512 acc2 = _mm512_setzero_ps(), acc3 = _mm512_setzero_ps();
+            __m128 bias4 = _mm_setzero_ps();
+
+            int ib = 0;
+            for (; ib + 1 < nb; ib += 2) {
+                if (ib + 16 < nb) {
+                    _mm_prefetch((const char *) (x0 + ib + 16), _MM_HINT_T0);
+                    _mm_prefetch((const char *) (x1 + ib + 16), _MM_HINT_T0);
+                    _mm_prefetch((const char *) (x2 + ib + 16), _MM_HINT_T0);
+                    _mm_prefetch((const char *) (x3 + ib + 16), _MM_HINT_T0);
+                }
+                const __m512i qy = _mm512_load_si512((const void *) (y_qs + ib * QK8_0));
+                const __m128 dx_a = _mm_cvtph_ps(_mm_setr_epi16((short) x0[ib].d, (short) x1[ib].d, (short) x2[ib].d, (short) x3[ib].d, 0, 0, 0, 0));
+                const __m128 dx_b = _mm_cvtph_ps(_mm_setr_epi16((short) x0[ib + 1].d, (short) x1[ib + 1].d, (short) x2[ib + 1].d, (short) x3[ib + 1].d, 0, 0, 0, 0));
+                bias4 = _mm_fmadd_ps(dx_a, _mm_set1_ps(y_bias[ib]),     bias4);
+                bias4 = _mm_fmadd_ps(dx_b, _mm_set1_ps(y_bias[ib + 1]), bias4);
+                const __m128 vsa = _mm_mul_ps(dx_a, _mm_set1_ps(y_d[ib]));
+                const __m128 vsb = _mm_mul_ps(dx_b, _mm_set1_ps(y_d[ib + 1]));
+
+#define Q8_ROW(K, XK, ACC) do { \
+                const __m512i qx = _mm512_inserti32x8(_mm512_castsi256_si512( \
+                        _mm256_loadu_si256((const __m256i *) (XK)[ib].qs)), \
+                        _mm256_loadu_si256((const __m256i *) (XK)[ib + 1].qs), 1); \
+                const __m512i dot = _mm512_dpbusd_epi32(zero, _mm512_xor_si512(qx, v128), qy); \
+                const __m512 sc = _mm512_mask_blend_ps(0xFF00, \
+                        _mm512_broadcastss_ps(_mm_permute_ps(vsa, _MM_SHUFFLE(K, K, K, K))), \
+                        _mm512_broadcastss_ps(_mm_permute_ps(vsb, _MM_SHUFFLE(K, K, K, K)))); \
+                ACC = _mm512_fmadd_ps(sc, _mm512_cvtepi32_ps(dot), ACC); \
+            } while (0)
+                Q8_ROW(0, x0, acc0);
+                Q8_ROW(1, x1, acc1);
+                Q8_ROW(2, x2, acc2);
+                Q8_ROW(3, x3, acc3);
+#undef Q8_ROW
+            }
+            float ta[4] = { 0, 0, 0, 0 };
+            if (ib < nb) {
+                const __m256i qy = _mm256_load_si256((const __m256i *) (y_qs + ib * QK8_0));
+                const block_q8_0 * xs[4] = { x0, x1, x2, x3 };
+                for (int k = 0; k < 4; ++k) {
+                    const __m256i qx = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *) xs[k][ib].qs), v128_256);
+                    const __m256 q = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(zero256, qx, qy));
+                    const float dx = GGML_CPU_FP16_TO_FP32(xs[k][ib].d);
+                    ta[k] = dx * y_d[ib];
+                    __m256 tmp = _mm256_mul_ps(_mm256_set1_ps(ta[k]), q);
+                    // fold tail into the lane-0..7 half of the row accumulator
+                    switch (k) {
+                        case 0: acc0 = _mm512_add_ps(acc0, _mm512_zextps256_ps512(tmp)); break;
+                        case 1: acc1 = _mm512_add_ps(acc1, _mm512_zextps256_ps512(tmp)); break;
+                        case 2: acc2 = _mm512_add_ps(acc2, _mm512_zextps256_ps512(tmp)); break;
+                        default: acc3 = _mm512_add_ps(acc3, _mm512_zextps256_ps512(tmp)); break;
+                    }
+                    bias4 = _mm_add_ps(bias4, _mm_setr_ps(k == 0 ? dx * y_bias[ib] : 0.f, k == 1 ? dx * y_bias[ib] : 0.f,
+                                                        k == 2 ? dx * y_bias[ib] : 0.f, k == 3 ? dx * y_bias[ib] : 0.f));
+                }
+            }
+            float bv[4];
+            _mm_storeu_ps(bv, bias4);
+            dst[r + 0] = _mm512_reduce_add_ps(acc0) + bv[0];
+            dst[r + 1] = _mm512_reduce_add_ps(acc1) + bv[1];
+            dst[r + 2] = _mm512_reduce_add_ps(acc2) + bv[2];
+            dst[r + 3] = _mm512_reduce_add_ps(acc3) + bv[3];
+        }
+
+        for (; r < nrows; ++r) {
+            const block_q8_0 * GGML_RESTRICT x = (const block_q8_0 *) ((const char *) vx + (size_t) r * bx);
+            __m512 acc = _mm512_setzero_ps();
+            float bias = 0.0f;
+            int ib = 0;
+            for (; ib + 1 < nb; ib += 2) {
+                const __m512i qy = _mm512_load_si512((const void *) (y_qs + ib * QK8_0));
+                const __m512i qx = _mm512_inserti32x8(_mm512_castsi256_si512(
+                        _mm256_loadu_si256((const __m256i *) x[ib].qs)),
+                        _mm256_loadu_si256((const __m256i *) x[ib + 1].qs), 1);
+                const __m512 dot = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(zero, _mm512_xor_si512(qx, v128), qy));
+                const float dxa = GGML_CPU_FP16_TO_FP32(x[ib].d);
+                const float dxb = GGML_CPU_FP16_TO_FP32(x[ib + 1].d);
+                bias += dxa * y_bias[ib] + dxb * y_bias[ib + 1];
+                const __m512 sc = _mm512_mask_blend_ps(0xFF00, _mm512_set1_ps(dxa * y_d[ib]), _mm512_set1_ps(dxb * y_d[ib + 1]));
+                acc = _mm512_fmadd_ps(sc, dot, acc);
+            }
+            if (ib < nb) {
+                const __m256i qy = _mm256_load_si256((const __m256i *) (y_qs + ib * QK8_0));
+                const __m256i qx = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *) x[ib].qs), v128_256);
+                const __m256 q = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(zero256, qx, qy));
+                const float dx = GGML_CPU_FP16_TO_FP32(x[ib].d);
+                bias += dx * y_bias[ib];
+                acc = _mm512_add_ps(acc, _mm512_zextps256_ps512(_mm256_mul_ps(_mm256_set1_ps(dx * y_d[ib]), q)));
+            }
+            dst[r] = _mm512_reduce_add_ps(acc) + bias;
+        }
+        return;
+    }
+#endif
+    for (int r = 0; r < nrows; ++r) {
+        ggml_vec_dot_q8_0_q8_0(n, dst + r, 0, (const char *) vx + (size_t) r * bx, 0, vy, 0, 1);
+    }
+}
+
+
 void ggml_vec_dot_tq1_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
     UNUSED(nrc);

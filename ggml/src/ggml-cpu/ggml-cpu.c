@@ -1344,6 +1344,34 @@ static inline void ggml_mul_mat_chunk_plan(
     *nchunk1 = c1;
 }
 
+static inline bool ggml_cpu_rowexact_batch(const struct ggml_compute_params * params, int64_t ne11);
+
+// Zen5 AVX-512 VNNI 4-row Q8_0 GEMV gate:
+//   default / 1 = auto (enabled for nth <= 32, where 4-row streaming wins on L2/L3 + DRAM; defers at 48T/96T
+//                 where 192+ concurrent DRAM streams on DDR5-5600 favor 1-row/2-row streaming)
+//   2           = force ON for any thread count (for A/B testing)
+//   0           = disabled everywhere
+static inline bool ggml_cpu_q8_0_4row_zmm_enabled(int nth) {
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512F__) && defined(__F16C__)
+    static int mode = -1;
+    if (mode < 0) {
+        const char * e = getenv("GGML_CPU_Q8_0_4ROW_ZMM");
+        if (e == NULL || e[0] == '\0') {
+            mode = 1;
+        } else {
+            mode = atoi(e);
+        }
+    }
+    if (mode >= 2) {
+        return true;
+    }
+    return mode == 1 && nth <= 32;
+#else
+    GGML_UNUSED(nth);
+    return false;
+#endif
+}
+
 static void ggml_compute_forward_mul_mat_one_chunk(
     const struct ggml_compute_params * params,
     struct ggml_tensor * dst,
@@ -1393,6 +1421,32 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     // attempt to reduce false-sharing (does not seem to make a difference)
     // 16 * 2, accounting for mmla kernels
     float tmp[32];
+
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512F__) && defined(__F16C__)
+    // Q8_0 4-row zmm GEMV: pack y once per (column, chunk) instead of once per 16 rows. Used for
+    // single-column chunks (decode) and whenever rowexact batching is on, so every column of a
+    // small batch goes through the identical kernel (bit-equal to n=1 decode).
+    if (type == GGML_TYPE_Q8_0 && num_rows_per_vec_dot == 1 && !params->use_ref &&
+        ggml_cpu_q8_0_4row_zmm_enabled(params->nth) &&
+        (ir1_end - ir1_start == 1 || ggml_cpu_rowexact_batch(params, ne11))) {
+        for (int64_t ir1 = ir1_start; ir1 < ir1_end; ++ir1) {
+            const int64_t i13 = (ir1 / (ne12 * ne1));
+            const int64_t i12 = (ir1 - i13 * ne12 * ne1) / ne1;
+            const int64_t i11 = (ir1 - i13 * ne12 * ne1 - i12 * ne1);
+            const int64_t i03 = i13 / r3;
+            const int64_t i02 = i12 / r2;
+            const char * src0_row = (const char *) src0->data + (i02 * nb02 + i03 * nb03);
+            const char * src1_col = (const char *) wdata +
+                (src1_cont || src1->type != vec_dot_type
+                    ? (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size
+                    : (i11 * nb11 + i12 * nb12 + i13 * nb13));
+            float * dst_col = (float *) ((char *) dst->data + (i11 * nb1 + i12 * nb2 + i13 * nb3));
+            ggml_gemv_q8_0_q8_0_avx512(ne00, (int) (ir0_end - ir0_start), &dst_col[ir0_start],
+                    src0_row + ir0_start * nb01, nb01, src1_col);
+        }
+        return;
+    }
+#endif
 
     for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
         for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
@@ -1975,7 +2029,8 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     const struct mmid_row_mapping * matrix_rows,
     const size_t row_size,
     const bool src1_cont,
-    const void * wdata) {
+    const void * wdata,
+    const bool allow_q8_fast) {
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -1987,6 +2042,25 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     const int64_t blck_0 = 16;
     const int64_t blck_1 = 16;
 
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512F__) && defined(__F16C__)
+    if (type == GGML_TYPE_Q8_0 && allow_q8_fast &&
+        (ir1_end - ir1_start == 1 || ggml_cpu_rowexact_n() > 0)) {
+        for (int64_t ir1 = ir1_start; ir1 < ir1_end; ++ir1) {
+            struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1);
+            const int id = row_mapping.i1;
+            const int64_t i11 = id % ne11;
+            const int64_t i12 = row_mapping.i2;
+            const char * src1_col = (const char *) wdata +
+                (src1_cont || src1->type != vec_dot_type
+                ? (i11      + i12*ne11)*row_size
+                : (i11*nb11 + i12*nb12));
+            float * dst_col = (float *) ((char *) dst->data + (id*nb1 + i12*nb2));
+            ggml_gemv_q8_0_q8_0_avx512(ne00, (int) (ir0_end - ir0_start), &dst_col[ir0_start],
+                    src0_cur + ir0_start*nb01, nb01, src1_col);
+        }
+        return;
+    }
+#endif
     float tmp[16];
 
     for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
@@ -2213,7 +2287,8 @@ static void ggml_compute_forward_mul_mat_id(
                     ggml_compute_forward_mul_mat_id_one_chunk(
                         dst, src0, src1, ids, /*cur_a =*/ 0,
                         r - g0, re - g0, /*ir1_start =*/ 0, /*ir1_end =*/ 1,
-                        src0_cur, b1_row + grp_start[g], row_size, src1_cont, wdata_used
+                        src0_cur, b1_row + grp_start[g], row_size, src1_cont, wdata_used,
+                        !params->use_ref && ggml_cpu_q8_0_4row_zmm_enabled(params->nth)
                     );
 
                     r = re;
@@ -2256,7 +2331,8 @@ static void ggml_compute_forward_mul_mat_id(
                 ggml_compute_forward_mul_mat_id_one_chunk(
                     dst, src0, src1, ids, /*cur_a =*/ 0,
                     ir0_start, ir0_end, ir1_start, ir1_end,
-                    src0_cur, b1_row + i, row_size, src1_cont, wdata_used
+                    src0_cur, b1_row + i, row_size, src1_cont, wdata_used,
+                    !params->use_ref && ggml_cpu_q8_0_4row_zmm_enabled(params->nth)
                 );
             }
 
@@ -2412,7 +2488,8 @@ static void ggml_compute_forward_mul_mat_id(
             ggml_compute_forward_mul_mat_id_one_chunk(
                 dst, src0, src1, ids, cur_a,
                 ir0_start, ir0_end, ir1_start, ir1_end,
-                src0_cur, matrix_rows, row_size, src1_cont, wdata
+                src0_cur, matrix_rows, row_size, src1_cont, wdata,
+                !params->use_ref && ggml_cpu_q8_0_4row_zmm_enabled(params->nth)
             );
 
             if (nth >= nchunk0 * nchunk1) {
