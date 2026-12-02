@@ -370,6 +370,14 @@ extern "C" IQK_API int iqk_cpu_fused_upgate_quants_mode(void) {
 extern "C" IQK_API bool iqk_cpu_fused_upgate_quants_enabled(void) {
     return iqk_cpu_fused_upgate_quants_mode() != 0;
 }
+
+extern "C" IQK_API bool iqk_cpu_q8_0_dense_upgate_enabled(void) {
+    static const bool e = []() {
+        const char * s = getenv("GGML_CPU_Q8_0_DENSE_UPGATE");
+        return !(s != nullptr && s[0] == '0');
+    }();
+    return e && iqk_q8_0_zmm_enabled() && iqk_cpu_fused_upgate_quants_mode() != 0;
+}
 inline bool iqk_slab_weighted_all_enabled() {
     static const bool e = []() {
         const bool on = ggml_c27r6_default_iqk_slab_weighted_all(getenv("GGML_IQK_SLAB_WEIGHTED_ALL"));
@@ -1708,7 +1716,8 @@ extern "C" bool ggml_iqk_try_dense_up_gate_slab(
     }
 
     const int tA = (int) Wu->type;
-    if (!iqk_cpu_fused_upgate_allows(iqk_cpu_fused_upgate_quants_mode(), /*is_moe=*/false, tA)) {
+    if (!iqk_cpu_fused_upgate_allows(iqk_cpu_fused_upgate_quants_mode(), /*is_moe=*/false, tA) &&
+            !(tA == GGML_TYPE_Q8_0 && iqk_cpu_q8_0_dense_upgate_enabled())) {
         return false;
     }
     if (!iqk_typeA_supported_rt(tA) || !iqk_shape_supported(tA, Wu->ne[1])) {
@@ -1733,7 +1742,7 @@ extern "C" bool ggml_iqk_try_dense_up_gate_slab(
     if (tA == GGML_TYPE_MXFP4 && iqk_mxfp4_zmm_enabled() && ne01 % 4 == 0) {
         slab_gran = 4;
     } else if (tA == GGML_TYPE_Q8_0 && iqk_q8_0_zmm_enabled()) {
-        slab_gran = (ne01 % 16 == 0) ? 16 : ((ne01 % 4 == 0) ? 4 : slab_gran);
+        slab_gran = 1; // k-paired up/gate kernel: any nrc_x, no 16-row granularity
     } else if (tA == GGML_TYPE_IQ4_XS || tA == GGML_TYPE_Q4_K) {
         slab_gran = (ne01 % 4 == 0) ? 4 : ((ne01 % 2 == 0) ? 2 : slab_gran);
     }
@@ -1787,6 +1796,46 @@ extern "C" bool ggml_iqk_try_dense_up_gate_slab(
             if (iqk_first_engagement(logged_dense, tA)) {
                 fprintf(stderr, "[iqk] ACTIVE: fused flat-slab dense up+gate+clamp+SwiGLU (type=%d limit=%.4g n_tok=1)\n",
                         tA, (double) limit);
+            }
+        }
+        return true;
+    }
+
+    // Small multi-token (2..8): thread-private stack activation, zero internal barriers.
+    if (ne11 <= 8 && (size_t) ne11 * act_row <= 32768 && !dst_aliases_inputs) {
+        alignas(64) char stack_qact[32768];
+        if (iqk_dequant_type(tA, (int) ne11) != tA) {
+            return false;
+        }
+        if (!iqk_moe_fused_up_gate_rows(ne01, ne11, ne10, (int) ne11, (int) GGML_UNARY_OP_SILU,
+                tA, Wu->data, Wg->data, Wu->nb[1],
+                activation_type, stack_qact, act_row,
+                (float *) glu->data, glu->nb[1], glu->nb[2],
+                nullptr, limit, 0, 0)) {
+            return false;
+        }
+        const int64_t units_total = ne01 / slab_gran;
+        const int64_t u0 = (units_total * ith) / nth;
+        const int64_t u1 = (units_total * (ith + 1)) / nth;
+        if (u0 < u1) {
+            for (int64_t r = 0; r < ne11; ++r) {
+                iqk_quantize_activation(activation_type,
+                        (const float *)((const char *) src1->data + r * src1->nb[1]),
+                        stack_qact + (size_t) r * act_row, ne10);
+            }
+            if (!iqk_moe_fused_up_gate_rows(ne01, ne11, ne10, (int) ne11, (int) GGML_UNARY_OP_SILU,
+                    tA, Wu->data, Wg->data, Wu->nb[1],
+                    activation_type, stack_qact, act_row,
+                    (float *) glu->data, glu->nb[1], glu->nb[2],
+                    nullptr, limit, u0 * slab_gran, (u1 - u0) * slab_gran)) {
+                GGML_ABORT("IQK dense fused up-gate small-multi-tok preflight mismatch");
+            }
+        }
+        if (ith == 0) {
+            static std::atomic<uint64_t> logged_dense_sm{0};
+            if (iqk_first_engagement(logged_dense_sm, tA)) {
+                fprintf(stderr, "[iqk] ACTIVE: fused flat-slab dense up+gate+clamp+SwiGLU (type=%d limit=%.4g n_tok=%lld stack)\n",
+                        tA, (double) limit, (long long) ne11);
             }
         }
         return true;
@@ -1906,6 +1955,10 @@ extern "C" IQK_API bool iqk_mxfp4_zmm_enabled(void) {
 }
 
 extern "C" IQK_API bool iqk_cpu_fused_upgate_quants_enabled(void) {
+    return false;
+}
+
+extern "C" IQK_API bool iqk_cpu_q8_0_dense_upgate_enabled(void) {
     return false;
 }
 

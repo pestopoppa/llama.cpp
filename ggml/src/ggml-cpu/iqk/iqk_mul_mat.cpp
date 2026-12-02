@@ -1136,7 +1136,8 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate_rows(
                 return true;
             }
         } else if (typeA == GGML_TYPE_Q8_0 && typeB == GGML_TYPE_Q8_2_X4_H &&
-                iqk_cpu_fused_upgate_allows(fused_mode, is_moe, GGML_TYPE_Q8_0) && iqk_q8_0_zmm_enabled()) {
+                (iqk_cpu_fused_upgate_allows(fused_mode, is_moe, GGML_TYPE_Q8_0) ||
+                    (!is_moe && iqk_cpu_q8_0_dense_upgate_enabled())) && iqk_q8_0_zmm_enabled()) {
             if (iqk_q8_0_zmm_up_gate_rows(Nx, Ny, ne00, ne11, Aup, Agate, strideA,
                     B, strideB, C, nb1, nb2, vrow_mapping, limit, first_x, nrc_x)) {
                 return true;

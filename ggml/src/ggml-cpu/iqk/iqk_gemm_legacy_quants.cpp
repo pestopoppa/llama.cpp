@@ -3452,6 +3452,132 @@ static IQK_Q8_ZMM_NOINLINE void mul_mat_q8_0_q8_2H_zmm_up_gate_16row(
     }
 }
 
+// K-paired W_gate/W_up + clamp + SwiGLU. Any nrc_x >= 1. R<=4: lockstep gate+up (2 streams/thr);
+// R=5..8: sequential gate then up (1 stream/thr), acc[R] <= 8 ZMMs. No transposes.
+template <int R>
+static IQK_Q8_ZMM_NOINLINE void mul_mat_q8_0_q8_2H_zmm_up_gate_kpaired(
+        int n, const void * vx_up, const void * vx_gate, size_t bx,
+        const DataInfo& info, int nrc_x, float limit) {
+    static_assert(R >= 1 && R <= 8, "mul_mat_q8_0_q8_2H_zmm_up_gate_kpaired expects R in 1..8");
+    if (nrc_x <= 0) return;
+    Q8<R, block_q8_2_x4> q8(info);
+    const int nb  = n / QK8_0;
+    const int nb4 = nb / 4;
+    const __m512i off8  = _mm512_set1_epi8((char) 0x80);
+    const __m256i off8h = _mm256_set1_epi8((char) 0x80);
+
+    // NW weight rows in lockstep sharing da/seed/ay.
+    auto run = [&](auto nw_tag, const block_q8_0 * const * xs, float (*out)[R]) {
+        constexpr int NW = decltype(nw_tag)::value;
+        __m512 acc[NW][R];
+        for (int w = 0; w < NW; ++w) for (int c = 0; c < R; ++c) acc[w][c] = _mm512_setzero_ps();
+        for (int i4 = 0; i4 < nb4; ++i4) {
+            float da[R][4];
+            __m512i seed01[R], seed23[R];
+            for (int c = 0; c < R; ++c) {
+                _mm_storeu_ps(da[c], _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *) q8.y[c][i4].d)));
+                const int32_t s0 = -16 * (int32_t)(int16_t) q8.y[c][i4].d[4];
+                const int32_t s1 = -16 * (int32_t)(int16_t) q8.y[c][i4].d[5];
+                const int32_t s2 = -16 * (int32_t)(int16_t) q8.y[c][i4].d[6];
+                const int32_t s3 = -16 * (int32_t)(int16_t) q8.y[c][i4].d[7];
+                seed01[c] = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set1_epi32(s0)), _mm256_set1_epi32(s1), 1);
+                seed23[c] = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set1_epi32(s2)), _mm256_set1_epi32(s3), 1);
+            }
+            const int b0 = 4 * i4;
+            for (int w = 0; w < NW; ++w) {
+                const block_q8_0 * x = xs[w];
+                if (b0 + 8 < nb) {
+                    _mm_prefetch((const char *) (x + b0 + 8), _MM_HINT_T0);
+                }
+                const __m512i ux01 = _mm512_xor_si512(_mm512_inserti64x4(
+                    _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *) x[b0 + 0].qs)),
+                    _mm256_loadu_si256((const __m256i *) x[b0 + 1].qs), 1), off8);
+                const float dx0 = GGML_FP16_TO_FP32(x[b0 + 0].d);
+                const float dx1 = GGML_FP16_TO_FP32(x[b0 + 1].d);
+                const __m512i ux23 = _mm512_xor_si512(_mm512_inserti64x4(
+                    _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *) x[b0 + 2].qs)),
+                    _mm256_loadu_si256((const __m256i *) x[b0 + 3].qs), 1), off8);
+                const float dx2 = GGML_FP16_TO_FP32(x[b0 + 2].d);
+                const float dx3 = GGML_FP16_TO_FP32(x[b0 + 3].d);
+                for (int c = 0; c < R; ++c) {
+                    const __m512i d01 = _mm512_dpbusd_epi32(seed01[c], ux01, _mm512_loadu_si512((const __m512i *) (q8.y[c][i4].qs + 0)));
+                    const __m512 vsc01 = _mm512_insertf32x8(
+                        _mm512_castps256_ps512(_mm256_set1_ps(dx0 * da[c][0])), _mm256_set1_ps(dx1 * da[c][1]), 1);
+                    acc[w][c] = _mm512_fmadd_ps(vsc01, _mm512_cvtepi32_ps(d01), acc[w][c]);
+                    const __m512i d23 = _mm512_dpbusd_epi32(seed23[c], ux23, _mm512_loadu_si512((const __m512i *) (q8.y[c][i4].qs + 64)));
+                    const __m512 vsc23 = _mm512_insertf32x8(
+                        _mm512_castps256_ps512(_mm256_set1_ps(dx2 * da[c][2])), _mm256_set1_ps(dx3 * da[c][3]), 1);
+                    acc[w][c] = _mm512_fmadd_ps(vsc23, _mm512_cvtepi32_ps(d23), acc[w][c]);
+                }
+            }
+        }
+        float tail[NW][R] = {};
+        for (int ib = 4 * nb4; ib < nb; ++ib) {
+            for (int c = 0; c < R; ++c) {
+                const block_q8_2 * qy = (const block_q8_2 *) q8.y[c];
+                const float   da   = GGML_FP16_TO_FP32(qy[ib].d);
+                const __m256i seed = _mm256_set1_epi32(-16 * (int32_t)(int16_t) qy[ib].s);
+                const __m256i ay   = _mm256_loadu_si256((const __m256i *) qy[ib].qs);
+                for (int w = 0; w < NW; ++w) {
+                    const __m256i ux = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *) xs[w][ib].qs), off8h);
+                    const __m256i di = _mm256_dpbusd_epi32(seed, ux, ay);
+                    tail[w][c] += GGML_FP16_TO_FP32(xs[w][ib].d) * da * (float) hsum_i32_8(di);
+                }
+            }
+        }
+        for (int w = 0; w < NW; ++w) for (int c = 0; c < R; ++c) out[w][c] = _mm512_reduce_add_ps(acc[w][c]) + tail[w][c];
+    };
+
+    // Tile up to TILE_R rows per 16-wide ZMM SwiGLU (16 rows @ R=1 -> 16x fewer v_silu calls).
+    // 1-stream sequential gate-tile then up-tile obeys Zen 5 DDR5-5600 stream-count law (48 streams @ 48T).
+    constexpr int TILE_R = 16 / R;
+    static_assert(TILE_R >= 1 && TILE_R * R <= 16);
+    for (int ix0 = 0; ix0 < nrc_x; ix0 += TILE_R) {
+        const int nr = std::min(TILE_R, nrc_x - ix0);
+        alignas(64) float g16[16] = {};
+        alignas(64) float u16[16] = {};
+        float res[2][R];
+        if constexpr (R == 1 || R >= 5) {
+            // 1 DRAM stream/thread: all gate rows in tile, then all up rows in tile
+            for (int r = 0; r < nr; ++r) {
+                const block_q8_0 * xg = (const block_q8_0 *) ((const char *) vx_gate + (size_t) (ix0 + r) * bx);
+                run(std::integral_constant<int, 1>{}, &xg, res);
+                for (int c = 0; c < R; ++c) g16[r * R + c] = res[0][c];
+            }
+            for (int r = 0; r < nr; ++r) {
+                const block_q8_0 * xu = (const block_q8_0 *) ((const char *) vx_up + (size_t) (ix0 + r) * bx);
+                run(std::integral_constant<int, 1>{}, &xu, res);
+                for (int c = 0; c < R; ++c) u16[r * R + c] = res[0][c];
+            }
+        } else {
+            // R in 2..4: lockstep gate+up sharing da/seed/ay across R columns
+            for (int r = 0; r < nr; ++r) {
+                const block_q8_0 * xg = (const block_q8_0 *) ((const char *) vx_gate + (size_t) (ix0 + r) * bx);
+                const block_q8_0 * xu = (const block_q8_0 *) ((const char *) vx_up   + (size_t) (ix0 + r) * bx);
+                const block_q8_0 * xs[2] = { xg, xu };
+                run(std::integral_constant<int, 2>{}, xs, res);
+                for (int c = 0; c < R; ++c) {
+                    g16[r * R + c] = res[0][c];
+                    u16[r * R + c] = res[1][c];
+                }
+            }
+        }
+        __m512 vg = _mm512_load_ps(g16);
+        __m512 vu = _mm512_load_ps(u16);
+        if (limit > 1e-6f) {
+            const __m512 vlim  = _mm512_set1_ps(limit);
+            const __m512 vnlim = _mm512_set1_ps(-limit);
+            vg = _mm512_min_ps(vg, vlim);
+            vu = _mm512_max_ps(vnlim, _mm512_min_ps(vu, vlim));
+        }
+        alignas(64) float out16[16];
+        _mm512_store_ps(out16, _mm512_mul_ps(v_silu(vg), vu));
+        for (int r = 0; r < nr; ++r) {
+            for (int c = 0; c < R; ++c) info.store(ix0 + r, c, out16[r * R + c]);
+        }
+    }
+}
+
 template <int nrc_y>
 static IQK_Q8_ZMM_NOINLINE void mul_mat_mxfp4_q8_2H_zmm_up_gate_nyN(
         int n, const void * vx_up, const void * vx_gate, size_t bx,
@@ -4511,14 +4637,14 @@ extern "C" IQK_API bool iqk_q8_0_zmm_up_gate_rows(
     const char * pu = (const char *) Aup   + (size_t) first_x * (size_t) strideA;
     const char * pg = (const char *) Agate + (size_t) first_x * (size_t) strideA;
     switch (Ny) {
-        case 1: mul_mat_q8_0_q8_2H_zmm_up_gate_16row<1>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
-        case 2: mul_mat_q8_0_q8_2H_zmm_up_gate_16row<2>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
-        case 3: mul_mat_q8_0_q8_2H_zmm_up_gate_16row<3>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
-        case 4: mul_mat_q8_0_q8_2H_zmm_up_gate_16row<4>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
-        case 5: mul_mat_q8_0_q8_2H_zmm_up_gate_16row<5>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
-        case 6: mul_mat_q8_0_q8_2H_zmm_up_gate_16row<6>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
-        case 7: mul_mat_q8_0_q8_2H_zmm_up_gate_16row<7>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
-        case 8: mul_mat_q8_0_q8_2H_zmm_up_gate_16row<8>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+        case 1: mul_mat_q8_0_q8_2H_zmm_up_gate_kpaired<1>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+        case 2: mul_mat_q8_0_q8_2H_zmm_up_gate_kpaired<2>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+        case 3: mul_mat_q8_0_q8_2H_zmm_up_gate_kpaired<3>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+        case 4: mul_mat_q8_0_q8_2H_zmm_up_gate_kpaired<4>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+        case 5: mul_mat_q8_0_q8_2H_zmm_up_gate_kpaired<5>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+        case 6: mul_mat_q8_0_q8_2H_zmm_up_gate_kpaired<6>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+        case 7: mul_mat_q8_0_q8_2H_zmm_up_gate_kpaired<7>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+        case 8: mul_mat_q8_0_q8_2H_zmm_up_gate_kpaired<8>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
         default: return false;
     }
 #else
