@@ -578,14 +578,7 @@ static void quantize_row_q8_K_avx512(const float * GGML_RESTRICT x, void * GGML_
             __m512i q = _mm512_sub_epi32(_mm512_and_si512(b, mmant), mbias);
             q = _mm512_min_epi32(q, m127);
             _mm_storeu_si128((__m128i *)(y[i].qs + j), _mm512_cvtepi32_epi8(q));
-        }
-
-        for (int j = 0; j < QK_K/16; ++j) {
-            int sum = 0;
-            for (int ii = 0; ii < 16; ++ii) {
-                sum += y[i].qs[j*16 + ii];
-            }
-            y[i].bsums[j] = sum;
+            y[i].bsums[j >> 4] = (int16_t) _mm512_reduce_add_epi32(q);
         }
         y[i].d = 1/iscale;
     }

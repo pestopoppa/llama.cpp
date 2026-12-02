@@ -1358,19 +1358,17 @@ static void mul_mat_q6_K_q8_2_X4_zmm(int n, const void * vx, size_t bx, const Da
             for (int iy = 0; iy < nrc_y; ++iy) acc[r][iy] = _mm512_setzero_ps();
         }
         for (int i = 0; i < nb; ++i) {
-            if constexpr (R_ROWS >= 2) {
-                for (int r = 0; r < R_ROWS; ++r) {
-                    const char * pf = nullptr;
-                    if (i + kPfDist < nb) {
-                        pf = (const char *) (x[r] + i + kPfDist);
-                    } else if (ix + R_ROWS + r < nrc_x) {
-                        pf = ((const char *) vx + (size_t) (ix + R_ROWS + r) * bx) + (size_t) (i + kPfDist - nb) * sizeof(block_q6_K);
-                    }
-                    if (pf) {
-                        _mm_prefetch(pf +   0, _MM_HINT_T0);
-                        _mm_prefetch(pf +  64, _MM_HINT_T0);
-                        _mm_prefetch(pf + 128, _MM_HINT_T0);
-                    }
+            for (int r = 0; r < R_ROWS; ++r) {
+                const char * pf = nullptr;
+                if (i + kPfDist < nb) {
+                    pf = (const char *) (x[r] + i + kPfDist);
+                } else if (ix + R_ROWS + r < nrc_x) {
+                    pf = ((const char *) vx + (size_t) (ix + R_ROWS + r) * bx) + (size_t) (i + kPfDist - nb) * sizeof(block_q6_K);
+                }
+                if (pf) {
+                    _mm_prefetch(pf +   0, _MM_HINT_T0);
+                    _mm_prefetch(pf +  64, _MM_HINT_T0);
+                    _mm_prefetch(pf + 128, _MM_HINT_T0);
                 }
             }
             if constexpr (nrc_y == 1) {

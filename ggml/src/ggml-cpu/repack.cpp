@@ -4505,12 +4505,15 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
         struct mmid_row_mapping * matrix_rows = (struct mmid_row_mapping *) (matrix_row_counts + n_as); // [n_as][ne12]
 
         // src1: float32 => param type
-        for (int64_t i12 = 0; i12 < ne12; ++i12) {
-            for (int64_t i11 = ith; i11 < ne11; i11 += nth) {
-                from_float((float *)((char *) src1->data + i12 * nb12 + i11 * nb11),
-                           (void *)               (wdata + i12 * nbw2 + i11 * nbw1),
-                           ne10);
-            }
+        // Wave 22A: flatten (i12, i11) across all nth threads so small ne11 (e.g. Q38FN MTP D5 ne12=6, ne11=10 -> 60 rows)
+        // uses all 48/96 threads instead of leaving 38/86 threads idle before the barrier across 43 IQ4_NL down_proj layers.
+        const int64_t total_q = ne12 * ne11;
+        for (int64_t q = ith; q < total_q; q += nth) {
+            const int64_t i12 = q / ne11;
+            const int64_t i11 = q - i12 * ne11;
+            from_float((float *)((char *) src1->data + i12 * nb12 + i11 * nb11),
+                       (void *)               (wdata + i12 * nbw2 + i11 * nbw1),
+                       ne10);
         }
 
 #define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id) * ne12 + (i1)]

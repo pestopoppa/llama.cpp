@@ -6055,16 +6055,30 @@ static void ggml_cpu_moe_wsum_compute(const struct ggml_compute_params * params,
         float * o = (float *) ((char *) out->data + t * out->nb[1]);
         const float * x0 = (const float *) ((const char *) X->data + t * X->nb[2]);
         const float w0 = *wt;
-        for (int64_t i = i0; i < i1; i++) {
-            o[i] = x0[i] * w0;
-        }
-        for (int64_t k = 1; k < n_used; k++) {
-            const float * xk = (const float *) ((const char *) X->data + k * X->nb[1] + t * X->nb[2]);
-            const float wk = *(const float *) ((const char *) wt + k * w->nb[1]);
-            for (int64_t i = i0; i < i1; i++) {
-                const float p = xk[i] * wk;
-                o[i] = o[i] + p;
+        int64_t i = i0;
+#if defined(__AVX512F__)
+        {
+            const __m512 vw0 = _mm512_set1_ps(w0);
+            for (; i + 16 <= i1; i += 16) {
+                __m512 acc = _mm512_mul_ps(_mm512_loadu_ps(x0 + i), vw0);
+                for (int64_t k = 1; k < n_used; k++) {
+                    const float * xk = (const float *) ((const char *) X->data + k * X->nb[1] + t * X->nb[2]);
+                    const float wk = *(const float *) ((const char *) wt + k * w->nb[1]);
+                    acc = _mm512_add_ps(acc, _mm512_mul_ps(_mm512_loadu_ps(xk + i), _mm512_set1_ps(wk)));
+                }
+                _mm512_storeu_ps(o + i, acc);
             }
+        }
+#endif
+        for (; i < i1; i++) {
+            float acc = x0[i] * w0;
+            for (int64_t k = 1; k < n_used; k++) {
+                const float * xk = (const float *) ((const char *) X->data + k * X->nb[1] + t * X->nb[2]);
+                const float wk = *(const float *) ((const char *) wt + k * w->nb[1]);
+                const float p = xk[i] * wk;
+                acc = acc + p;
+            }
+            o[i] = acc;
         }
     }
     if (params->ith == 0) {
