@@ -141,6 +141,9 @@ struct llama_context {
     bool get_dflash_dev_inject() const { return cparams.dflash_dev_inject != nullptr; }
     void set_dflash_dev_select(bool enable);
     bool get_dflash_dev_select() const { return cparams.dflash_dev_select; }
+    bool set_ink2_dev_ring(bool enable, uint32_t ring_rows);
+    bool get_ink2_dev_ring() const { return cparams.ink2_dev_ring != nullptr; }
+    void set_ink2_dev_ring_read_slots(const int32_t * slots, uint32_t n);
     bool get_kv_unified() const { return cparams.kv_unified; }
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_nextn_layer_offset(int32_t offset);
@@ -433,6 +436,10 @@ private:
     // Q8-SERVED-DEV-INJECT-1 persistent encoder-output buffer (see cparams.dflash_dev_inject)
     ggml_context_ptr        dev_inject_ctx;
     ggml_backend_buffer_ptr dev_inject_buf;
+
+    // DF2-SINGLE-SYNC-RING-1 persistent device f_rnn ring for Inkling-2 DSpark (see cparams.ink2_dev_ring)
+    ggml_context_ptr        ink2_ring_ctx;
+    ggml_backend_buffer_ptr ink2_ring_buf;
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;

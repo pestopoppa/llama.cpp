@@ -87,4 +87,11 @@ struct llama_cparams {
 
     // Q8-SERVED-IDLE-1-DFLASH-DEV-SELECT-AND-INJECT: per-context DFlash2 device selector argmax chain toggle
     bool                 dflash_dev_select          = false;
+
+    // DF2-SINGLE-SYNC-RING-1 (LLAMA_INK2_DSPARK_DEV_RING): persistent device F32 ring
+    // [n_embd, n_seq_max * ring_rows] for Inkling-2 DSpark f_rnn handoff (zero D2H/sync/8xH2D).
+    struct ggml_tensor * ink2_dev_ring              = nullptr;
+    int32_t              ink2_dev_ring_rows         = 0;
+    const int32_t      * ink2_dev_ring_read_slots   = nullptr;
+    uint32_t             ink2_dev_ring_read_n       = 0;
 };

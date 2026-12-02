@@ -91,7 +91,15 @@ static inline bool llama_dflash_should_dev_inject(
         bool is_dspark41,
         uint32_t n_seq) {
     if (is_dspark41) {
-        return inject_mode == LLAMA_DFLASH_DEV_INJECT_FORCE;
+        if (inject_mode == LLAMA_DFLASH_DEV_INJECT_OFF) {
+            return false;
+        }
+        if (inject_mode == LLAMA_DFLASH_DEV_INJECT_FORCE) {
+            return true;
+        }
+        // DF2-SINGLE-SYNC-RING-1: enable DSpark41 device-resident inject by default (AUTO)
+        // for single-slot (and multi-slot when MULTI=1; set_dflash_dev_inject enforces kv_unified).
+        return n_seq <= 1 || inject_multi_enabled;
     }
     if (!is_dflash2 || is_lilicorr || is_dspark) {
         return false;

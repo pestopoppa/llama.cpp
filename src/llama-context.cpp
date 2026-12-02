@@ -1449,6 +1449,71 @@ void llama_context::set_dflash_dev_select(bool enable) {
     }
 }
 
+bool llama_context::set_ink2_dev_ring(bool enable, uint32_t ring_rows) {
+    if (!enable) {
+        cparams.ink2_dev_ring            = nullptr;
+        cparams.ink2_dev_ring_rows       = 0;
+        cparams.ink2_dev_ring_read_slots = nullptr;
+        cparams.ink2_dev_ring_read_n     = 0;
+        ink2_ring_buf.reset();
+        ink2_ring_ctx.reset();
+        if (gf_res_prev) {
+            gf_res_prev->reset();
+        }
+        return true;
+    }
+    if (model.arch != LLM_ARCH_DFLASH || !model.hparams.inkling2_dspark) {
+        LLAMA_LOG_WARN("%s: ink2 dev ring requires an Inkling2 DSpark draft model\n", __func__);
+        return false;
+    }
+    if (ring_rows < 2 || cparams.n_seq_max == 0) {
+        return false;
+    }
+    if (cparams.ink2_dev_ring != nullptr) {
+        return (uint32_t) cparams.ink2_dev_ring_rows == ring_rows;
+    }
+    ggml_backend_t backend = backend_cpu;
+    for (auto & b : backends) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(b.get());
+        if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            backend = b.get();
+            break;
+        }
+    }
+    if (!backend) {
+        return false;
+    }
+    const int64_t total_rows = (int64_t) cparams.n_seq_max * (int64_t) ring_rows;
+    ggml_init_params ip = { ggml_tensor_overhead() * 2, nullptr, true };
+    ink2_ring_ctx.reset(ggml_init(ip));
+    ggml_tensor * t = ggml_new_tensor_2d(ink2_ring_ctx.get(), GGML_TYPE_F32, model.hparams.n_embd, total_rows);
+    ggml_set_name(t, "ink2_dev_ring");
+    ink2_ring_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(
+            ink2_ring_ctx.get(), ggml_backend_get_default_buffer_type(backend)));
+    if (!ink2_ring_buf) {
+        ink2_ring_ctx.reset();
+        return false;
+    }
+    ggml_backend_buffer_clear(ink2_ring_buf.get(), 0);
+    cparams.ink2_dev_ring            = t;
+    cparams.ink2_dev_ring_rows       = (int32_t) ring_rows;
+    cparams.ink2_dev_ring_read_slots = nullptr;
+    cparams.ink2_dev_ring_read_n     = 0;
+    if (gf_res_prev) {
+        gf_res_prev->reset();
+    }
+    LLAMA_LOG_INFO("%s: Inkling2 DSpark dev_ring on: %s buffer [%lld, %lld] (%.3f MiB, n_seq_max=%u, ring_rows=%u) [DF2-SINGLE-SYNC-RING-1]\n",
+            __func__, ggml_backend_name(backend), (long long) model.hparams.n_embd, (long long) total_rows,
+            ggml_backend_buffer_get_size(ink2_ring_buf.get()) / 1048576.0,
+            cparams.n_seq_max, ring_rows);
+    return true;
+}
+
+void llama_context::set_ink2_dev_ring_read_slots(const int32_t * slots, uint32_t n) {
+    cparams.ink2_dev_ring_read_slots = slots;
+    cparams.ink2_dev_ring_read_n     = n;
+}
+
 void llama_context::set_nextn_layer_offset(int32_t offset) {
     cparams.nextn_layer_offset = offset;
 }
@@ -4978,6 +5043,18 @@ void llama_set_dflash_dev_select(llama_context * ctx, bool enable) {
 
 bool llama_get_dflash_dev_select(const llama_context * ctx) {
     return ctx->get_dflash_dev_select();
+}
+
+bool llama_set_ink2_dev_ring(llama_context * ctx, bool enable, uint32_t ring_rows) {
+    return ctx->set_ink2_dev_ring(enable, ring_rows);
+}
+
+bool llama_get_ink2_dev_ring(const llama_context * ctx) {
+    return ctx->get_ink2_dev_ring();
+}
+
+void llama_set_ink2_dev_ring_read_slots(llama_context * ctx, const int32_t * slots, uint32_t n) {
+    ctx->set_ink2_dev_ring_read_slots(slots, n);
 }
 
 bool llama_get_kv_unified(const llama_context * ctx) {

@@ -78,6 +78,20 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     //       https://github.com/ggml-org/llama.cpp/issues/17037
     uint32_t size_swa = GGML_PAD(std::min(kv_size, hparams.n_swa*(unified ? n_seq_max : 1) + n_ubatch), 256);
 
+    // DF2-SINGLE-SYNC-RING-1 SWA safety assert: ensure DFlash/DSpark SWA ring capacity holds
+    // at least n_swa + block_size per stream when kv_size permits.
+    if (hparams.n_swa > 0 && hparams.dflash_block_size > 0 && !swa_full) {
+        const uint64_t n_streams = unified ? (uint64_t) n_seq_max : 1ULL;
+        const uint64_t min_ring  = n_streams * ((uint64_t) hparams.n_swa + (uint64_t) hparams.dflash_block_size);
+        if ((uint64_t) kv_size >= min_ring) {
+            if ((uint64_t) size_swa < min_ring) {
+                size_swa = (uint32_t) GGML_PAD(std::min<uint64_t>(kv_size, min_ring), 256);
+            }
+            GGML_ASSERT((uint64_t) size_swa >= min_ring &&
+                    "DF2-SINGLE-SYNC-RING-1: SWA KV ring_cap must be >= n_swa + block_size");
+        }
+    }
+
     // when using full-size SWA cache, we set the SWA cache size to be equal to the base cache size
     if (swa_full) {
         LLAMA_LOG_WARN("%s: using full-size SWA cache (ref: %s)\n",

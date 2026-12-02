@@ -121,11 +121,18 @@ static void test_dev_inject_env_and_multi_policy() {
             LLAMA_DFLASH_DEV_INJECT_FORCE, true,  false, true, false, false, false, 4) == true);
     CHECK(llama_dflash_should_dev_inject(
             LLAMA_DFLASH_DEV_INJECT_FORCE, false, false, true, false, false, false, 4) == false);
-    // DSpark41 keeps explicit FORCE (=1) semantics (AUTO stays OFF)
+    // DSpark41 DF2-SINGLE-SYNC-RING-1: AUTO enables single-slot (and multi-slot when MULTI=1),
+    // OFF (=0) cleanly disables, FORCE (=1) enables regardless.
     CHECK(llama_dflash_should_dev_inject(
-            LLAMA_DFLASH_DEV_INJECT_AUTO,  true, true, false, false, true, true, 4) == false);
+            LLAMA_DFLASH_DEV_INJECT_AUTO,  true,  true, false, false, true, true, 1) == true);
     CHECK(llama_dflash_should_dev_inject(
-            LLAMA_DFLASH_DEV_INJECT_FORCE, true, true, false, false, true, true, 4) == true);
+            LLAMA_DFLASH_DEV_INJECT_AUTO,  true,  true, false, false, true, true, 4) == true);
+    CHECK(llama_dflash_should_dev_inject(
+            LLAMA_DFLASH_DEV_INJECT_AUTO,  false, true, false, false, true, true, 4) == false);
+    CHECK(llama_dflash_should_dev_inject(
+            LLAMA_DFLASH_DEV_INJECT_OFF,   true,  true, false, false, true, true, 1) == false);
+    CHECK(llama_dflash_should_dev_inject(
+            LLAMA_DFLASH_DEV_INJECT_FORCE, true,  true, false, false, true, true, 4) == true);
     // LiLiCorr -> ALWAYS OFF
     CHECK(llama_dflash_should_dev_inject(
             LLAMA_DFLASH_DEV_INJECT_FORCE, true, true, true, true, false, false, 1) == false);

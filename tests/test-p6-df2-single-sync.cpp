@@ -297,11 +297,52 @@ static void test_live_context_sync_collapse() {
     CHECK(r_def.layer1 == r_off.layer1 && r_on.layer1 == r_off.layer1);
 }
 
+static void test_swa_ring_and_specfit() {
+    printf("[test_swa_ring_and_specfit]\n");
+
+    // 1. SWA ring safety assert helper (ring_cap >= n_swa + block_size)
+    CHECK( llama_dflash_swa_ring_cap_ok(1033, 1025, 8));
+    CHECK( llama_dflash_swa_ring_cap_ok(2048, 1025, 8));
+    CHECK(!llama_dflash_swa_ring_cap_ok(1032, 1025, 8));
+    CHECK(!llama_dflash_swa_ring_cap_ok(1025, 1025, 8));
+    CHECK(!llama_dflash_swa_ring_cap_ok(1033, 1025, 0));
+    CHECK( llama_dflash_swa_ring_cap_ok(64,      0, 8)); // non-SWA drafter
+
+    // 2. Ink2 dev-ring env parser (default ON, =0 reverts)
+    CHECK( llama_ink2_dev_ring_parse_env(nullptr));
+    CHECK( llama_ink2_dev_ring_parse_env(""));
+    CHECK( llama_ink2_dev_ring_parse_env("1"));
+    CHECK(!llama_ink2_dev_ring_parse_env("0"));
+
+    // 3. SpecFit O(K) lossless adaptive depth selector & cost parser
+    const auto parsed = llama_specfit_parse_costs("1.0, 1.38, 1.72, 2.04, 2.34");
+    CHECK(parsed.size() == 5);
+    CHECK(parsed[0] == 1.0f && parsed[4] == 2.34f);
+    CHECK(llama_specfit_parse_costs("1.0, -0.5").empty());
+    CHECK(llama_specfit_parse_costs("1.0,abc").empty());
+
+    const float costs[5] = { 1.00f, 1.38f, 1.72f, 2.04f, 2.34f };
+    // High confidence -> keep full depth d=4
+    const float p_high[4] = { 0.95f, 0.93f, 0.90f, 0.88f };
+    CHECK(llama_specfit_select_depth(p_high, 4, 0, costs, 5, true) == 4);
+    // Low confidence -> stop early at d=0
+    const float p_low[4]  = { 0.20f, 0.15f, 0.10f, 0.05f };
+    CHECK(llama_specfit_select_depth(p_low,  4, 0, costs, 5, true) == 0);
+    // Respects n_min=1 even when low confidence
+    CHECK(llama_specfit_select_depth(p_low,  4, 1, costs, 5, true) == 1);
+    // Mid-drop -> stops right before cliff (d=2):
+    // d=0: 1.0/1.0=1.0; d=1: 1.9/1.38=1.377; d=2: (1.9+0.81)/1.72=1.576;
+    // d=3: (2.71+0.081)/2.04=1.368 -> best_d = 2
+    const float p_cliff[4] = { 0.90f, 0.90f, 0.10f, 0.90f };
+    CHECK(llama_specfit_select_depth(p_cliff, 4, 0, costs, 5, true) == 2);
+}
+
 int main() {
     llama_log_set(silent_log_cb, nullptr);
     llama_backend_init();
 
     test_tracker_state_machine();
+    test_swa_ring_and_specfit();
     test_live_context_sync_collapse();
 
     llama_backend_free();

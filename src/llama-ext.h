@@ -170,6 +170,9 @@ LLAMA_API bool llama_set_dflash_dev_inject(struct llama_context * ctx, bool enab
 LLAMA_API bool llama_get_dflash_dev_inject(const struct llama_context * ctx);
 LLAMA_API void llama_set_dflash_dev_select(struct llama_context * ctx, bool enable);
 LLAMA_API bool llama_get_dflash_dev_select(const struct llama_context * ctx);
+LLAMA_API bool llama_set_ink2_dev_ring(struct llama_context * ctx, bool enable, uint32_t ring_rows);
+LLAMA_API bool llama_get_ink2_dev_ring(const struct llama_context * ctx);
+LLAMA_API void llama_set_ink2_dev_ring_read_slots(struct llama_context * ctx, const int32_t * slots, uint32_t n);
 LLAMA_API bool llama_model_dflash_selector_on_gpu(const struct llama_model * model);
 LLAMA_API bool llama_get_kv_unified(const struct llama_context * ctx);
 

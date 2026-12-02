@@ -198,6 +198,114 @@ static bool ink2_dspark_dev_argmax_enabled() {
 static const char * k_ink2_dspark_v3_graph_marker =
     "dflash-inkling2: INK2-DSPARK-V3 targeted LM-head + in-graph device argmax (LLAMA_DSPARK_DEV_ARGMAX)";
 
+static uint32_t ink2_output_prefix(const llm_graph_params & params) {
+    const auto & batch = params.ubatch;
+    if (batch.n_seqs_unq == 1 && params.n_outputs > 0 && params.n_outputs < batch.n_tokens && batch.output &&
+            std::all_of(batch.output, batch.output + params.n_outputs, [](int8_t flag) { return flag != 0; })) {
+        return params.n_outputs;
+    }
+    return 0;
+}
+
+static uint32_t ink2_output_draft_rows(const llm_graph_params & params) {
+    const auto & batch = params.ubatch;
+    if (!batch.output || batch.n_seqs_unq == 0 || batch.n_tokens % batch.n_seqs_unq != 0) {
+        return 0;
+    }
+    const uint32_t nb    = batch.n_seqs_unq;
+    const uint32_t block = batch.n_tokens / nb;
+    if (block < 2 || params.n_outputs <= 0 || (uint32_t) params.n_outputs % nb != 0) {
+        return 0;
+    }
+    const uint32_t K = (uint32_t) params.n_outputs / nb;
+    if (K == 0 || K >= block) {
+        return 0;
+    }
+    for (uint32_t b = 0; b < nb; ++b) {
+        const int8_t * row = batch.output + (size_t) b * block;
+        if (row[0] != 0) {
+            return 0;
+        }
+        for (uint32_t i = 1; i <= K; ++i) {
+            if (row[i] == 0) {
+                return 0;
+            }
+        }
+        for (uint32_t i = K + 1; i < block; ++i) {
+            if (row[i] != 0) {
+                return 0;
+            }
+        }
+    }
+    return K;
+}
+
+static bool ink2_want_dev_argmax_only(const llm_graph_params & params, uint32_t dr) {
+    return dr > 0 && ink2_dspark_dev_argmax_enabled() && params.samplers.empty();
+}
+
+// Mode 1 (KV + f_rnn injection) graph input: optionally writes the tail of f_rnn directly
+// into the persistent device ring (cparams.ink2_dev_ring) via ggml_set_rows so Mode 1 needs
+// zero D2H copy and zero host sync (DF2-SINGLE-SYNC-RING-1).
+class llm_graph_input_inkling2_inject final : public llm_graph_input_embd {
+public:
+    llm_graph_input_inkling2_inject(
+            int64_t width, ggml_tensor * ring_buf, int32_t ring_rows, int64_t n_write)
+        : llm_graph_input_embd(width)
+        , ring_buf(ring_buf)
+        , ring_rows(ring_rows)
+        , n_write(n_write) {}
+
+    void set_input(const llama_ubatch * ubatch) override {
+        llm_graph_input_embd::set_input(ubatch);
+        if (ring_write_idxs != nullptr) {
+            GGML_ASSERT(ubatch != nullptr && ubatch->n_seqs_unq == 1);
+            GGML_ASSERT(ring_buf != nullptr && ring_rows > 0 && n_write > 0 && n_write <= (int64_t) ubatch->n_tokens);
+            const int64_t start = (int64_t) ubatch->n_tokens - n_write;
+            std::vector<int64_t> idxs((size_t) n_write);
+            for (int64_t i = 0; i < n_write; ++i) {
+                const int64_t k      = start + i;
+                const int64_t seq_id = (int64_t) ubatch->seq_id[k][0];
+                const int64_t pos    = (int64_t) ubatch->pos[k];
+                GGML_ASSERT(seq_id >= 0 && pos >= 0);
+                const int64_t slot = seq_id * (int64_t) ring_rows + (pos % (int64_t) ring_rows);
+                GGML_ASSERT(slot < ring_buf->ne[1]);
+                idxs[(size_t) i] = slot;
+            }
+            ggml_backend_tensor_set(ring_write_idxs, idxs.data(), 0, (size_t) n_write * sizeof(int64_t));
+        }
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        if (params.ubatch.embd == nullptr || params.ubatch.token != nullptr) {
+            return false;
+        }
+        const bool want_ring =
+            params.cparams.ink2_dev_ring != nullptr &&
+            params.cparams.ink2_dev_ring_rows > 0 &&
+            params.ubatch.n_seqs_unq == 1;
+        if (want_ring != (ring_write_idxs != nullptr)) {
+            return false;
+        }
+        if (want_ring) {
+            if (params.cparams.ink2_dev_ring != ring_buf ||
+                params.cparams.ink2_dev_ring_rows != ring_rows) {
+                return false;
+            }
+            const int64_t want_write = std::min<int64_t>(params.ubatch.n_tokens, ring_rows);
+            if (want_write != n_write) {
+                return false;
+            }
+        }
+        return llm_graph_input_embd::can_reuse(params);
+    }
+
+    ggml_tensor * ring_write_idxs = nullptr; // I64 [n_write] when dev_ring active
+    ggml_tensor * ring_buf        = nullptr;
+    const int32_t ring_rows       = 0;
+    const int64_t n_write         = 0;
+};
+
 // A prefix or targeted draft-slot request stops the recurrent head early and (for Pattern A)
 // slices the 200k-vocab LM head to only the K requested draft columns [1..K] per block while
 // emitting in-graph device argmax directly without materializing full logits.
@@ -205,19 +313,19 @@ class llm_graph_input_inkling2_draft final : public llm_graph_input_embd_h {
 public:
     llm_graph_input_inkling2_draft(int64_t width, const llm_graph_params & params)
         : llm_graph_input_embd_h(width)
-        , prefix_rows(output_prefix(params))
-        , draft_rows(output_draft_rows(params))
-        , dev_argmax_only(want_dev_argmax_only(params, draft_rows))
+        , prefix_rows(ink2_output_prefix(params))
+        , draft_rows(ink2_output_draft_rows(params))
+        , dev_argmax_only(ink2_want_dev_argmax_only(params, draft_rows))
         , n_seqs_unq(params.ubatch.n_seqs_unq) {}
 
     bool can_reuse(const llm_graph_params & params) override {
-        const uint32_t dr = output_draft_rows(params);
+        const uint32_t dr = ink2_output_draft_rows(params);
         return params.ubatch.token != nullptr &&
                params.ubatch.embd  != nullptr &&
                n_seqs_unq      == params.ubatch.n_seqs_unq &&
-               prefix_rows     == output_prefix(params) &&
+               prefix_rows     == ink2_output_prefix(params) &&
                draft_rows      == dr &&
-               dev_argmax_only == want_dev_argmax_only(params, dr) &&
+               dev_argmax_only == ink2_want_dev_argmax_only(params, dr) &&
                llm_graph_input_embd_h::can_reuse(params);
     }
 
@@ -225,57 +333,74 @@ public:
     const uint32_t draft_rows;
     const bool     dev_argmax_only;
     const uint32_t n_seqs_unq;
+};
 
-private:
-    static uint32_t output_prefix(const llm_graph_params & params) {
-        const auto & batch = params.ubatch;
-        if (batch.n_seqs_unq == 1 && params.n_outputs > 0 && params.n_outputs < batch.n_tokens && batch.output &&
-                std::all_of(batch.output, batch.output + params.n_outputs, [](int8_t flag) { return flag != 0; })) {
-            return params.n_outputs;
+// Mode 2 (draft block) with GPU-resident f_rnn ring: passes ONLY token IDs + 1 int32 ring slot
+// index per active block (4 B/slot instead of 8*n_embd*4 B H2D) and reads context via ggml_get_rows.
+class llm_graph_input_inkling2_draft_ring final : public llm_graph_input_i {
+public:
+    explicit llm_graph_input_inkling2_draft_ring(const llm_graph_params & params)
+        : cparams(params.cparams)
+        , ring_buf(params.cparams.ink2_dev_ring)
+        , n_tokens_expected(params.ubatch.n_tokens)
+        , prefix_rows(ink2_output_prefix(params))
+        , draft_rows(ink2_output_draft_rows(params))
+        , dev_argmax_only(ink2_want_dev_argmax_only(params, draft_rows))
+        , n_seqs_unq(params.ubatch.n_seqs_unq) {}
+
+    void set_input(const llama_ubatch * ubatch) override {
+        GGML_ASSERT(ubatch != nullptr && ubatch->token != nullptr && ubatch->embd == nullptr);
+        GGML_ASSERT((int64_t) ubatch->n_tokens == n_tokens_expected);
+        GGML_ASSERT(cparams.ink2_dev_ring == ring_buf && cparams.ink2_dev_ring_read_slots != nullptr);
+
+        ggml_backend_tensor_set(tokens, ubatch->token, 0, (size_t) ubatch->n_tokens * sizeof(int32_t));
+
+        const int64_t nb    = ubatch->n_seqs_unq;
+        const int64_t block = ubatch->n_tokens / nb;
+        GGML_ASSERT(nb == (int64_t) n_seqs_unq && ubatch->n_tokens % nb == 0);
+
+        std::vector<int32_t> idxs((size_t) nb);
+        for (int64_t b = 0; b < nb; ++b) {
+            const llama_seq_id sid = ubatch->seq_id[b * block][0];
+            GGML_ASSERT(sid >= 0 && (uint32_t) sid < cparams.ink2_dev_ring_read_n);
+            const int32_t slot = cparams.ink2_dev_ring_read_slots[sid];
+            GGML_ASSERT(slot >= 0 && slot < ring_buf->ne[1]);
+            idxs[(size_t) b] = slot;
         }
-        return 0;
+        ggml_backend_tensor_set(read_idxs, idxs.data(), 0, (size_t) nb * sizeof(int32_t));
     }
 
-    static uint32_t output_draft_rows(const llm_graph_params & params) {
-        const auto & batch = params.ubatch;
-        if (!batch.output || batch.n_seqs_unq == 0 || batch.n_tokens % batch.n_seqs_unq != 0) {
-            return 0;
+    bool can_reuse(const llm_graph_params & params) override {
+        if (params.ubatch.token == nullptr || params.ubatch.embd != nullptr) {
+            return false;
         }
-        const uint32_t nb    = batch.n_seqs_unq;
-        const uint32_t block = batch.n_tokens / nb;
-        if (block < 2 || params.n_outputs <= 0 || (uint32_t) params.n_outputs % nb != 0) {
-            return 0;
+        if (params.cparams.ink2_dev_ring != ring_buf ||
+            params.cparams.ink2_dev_ring_read_slots == nullptr ||
+            params.cparams.ink2_dev_ring_read_n == 0) {
+            return false;
         }
-        const uint32_t K = (uint32_t) params.n_outputs / nb;
-        if (K == 0 || K >= block) {
-            return 0;
-        }
-        for (uint32_t b = 0; b < nb; ++b) {
-            const int8_t * row = batch.output + (size_t) b * block;
-            if (row[0] != 0) {
-                return 0;
-            }
-            for (uint32_t i = 1; i <= K; ++i) {
-                if (row[i] == 0) {
-                    return 0;
-                }
-            }
-            for (uint32_t i = K + 1; i < block; ++i) {
-                if (row[i] != 0) {
-                    return 0;
-                }
-            }
-        }
-        return K;
+        const uint32_t dr = ink2_output_draft_rows(params);
+        return (int64_t) params.ubatch.n_tokens == n_tokens_expected &&
+               n_seqs_unq      == params.ubatch.n_seqs_unq &&
+               prefix_rows     == ink2_output_prefix(params) &&
+               draft_rows      == dr &&
+               dev_argmax_only == ink2_want_dev_argmax_only(params, dr);
     }
 
-    static bool want_dev_argmax_only(const llm_graph_params & params, uint32_t dr) {
-        return dr > 0 && ink2_dspark_dev_argmax_enabled() && params.samplers.empty();
-    }
+    ggml_tensor * tokens    = nullptr; // I32 [n_tokens]
+    ggml_tensor * read_idxs = nullptr; // I32 [nb]
+
+    const llama_cparams & cparams;
+    ggml_tensor * ring_buf = nullptr;
+    const int64_t n_tokens_expected;
+    const uint32_t prefix_rows;
+    const uint32_t draft_rows;
+    const bool     dev_argmax_only;
+    const uint32_t n_seqs_unq;
 };
 
 // Graph-reserve input for token-only dummy ubatches (ubatch.embd == nullptr): never reused for
-// real token+embd draft blocks.
+// real token+embd or dev-ring draft blocks.
 class llm_graph_input_inkling2_reserve final : public llm_graph_input_embd {
 public:
     explicit llm_graph_input_inkling2_reserve(int64_t width) : llm_graph_input_embd(width) {}
@@ -283,6 +408,7 @@ public:
     bool can_reuse(const llm_graph_params & params) override {
         return params.ubatch.token != nullptr &&
                params.ubatch.embd  == nullptr &&
+               params.cparams.ink2_dev_ring_read_slots == nullptr &&
                llm_graph_input_embd::can_reuse(params);
     }
 };
@@ -313,13 +439,27 @@ llama_model_dflash::graph_inkling2::graph_inkling2(const llama_model & model, co
     //
     // Mode 1: KV cache injection (embd-only batch, width = n_embd_inp_enc = ntarget * n_embd).
     // Mixes the 4 target visit taps separately for each draft layer's K/V context projection and
-    // emits the Markov head's fused context vector f_rnn in res->t_h_nextn.
+    // emits the Markov head's fused context vector f_rnn in res->t_h_nextn (or directly into
+    // cparams.ink2_dev_ring on GPU with zero D2H / zero host sync under DF2-SINGLE-SYNC-RING-1).
     //
     if (ubatch.embd && !ubatch.token) {
-        const int64_t n_embd_inp = hparams.n_embd_inp_enc();
-        auto inp = std::make_unique<llm_graph_input_embd>(n_embd_inp);
+        const int64_t n_embd_inp   = hparams.n_embd_inp_enc();
+        const bool    use_dev_ring = cparams.ink2_dev_ring != nullptr &&
+                                     cparams.ink2_dev_ring_rows > 0 &&
+                                     ubatch.n_seqs_unq == 1;
+        const int64_t n_write      = use_dev_ring ? std::min<int64_t>(n_tokens, cparams.ink2_dev_ring_rows) : 0;
+        auto inp = std::make_unique<llm_graph_input_inkling2_inject>(
+                n_embd_inp,
+                use_dev_ring ? cparams.ink2_dev_ring : nullptr,
+                use_dev_ring ? cparams.ink2_dev_ring_rows : 0,
+                n_write);
         inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_inp, n_tokens);
         ggml_set_input(inp->embd);
+        ggml_tensor * ring_write_idxs = nullptr;
+        if (use_dev_ring) {
+            ring_write_idxs = inp->ring_write_idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_write);
+            ggml_set_input(ring_write_idxs);
+        }
         auto * features = inp->embd;
         cb(features, "inp_target_features", -1);
         res->add_input(std::move(inp));
@@ -356,14 +496,25 @@ llama_model_dflash::graph_inkling2::graph_inkling2(const llama_model & model, co
             ggml_build_forward_expand(gf, kv->cpy_v(ctx0, v, swa ? attn->get_v_idxs_swa() : attn->get_v_idxs(), il));
         }
 
-        res->t_embd = res->t_h_nextn = mix(features, n_layer, model.dspark_norm);
-        cb(res->t_h_nextn, "dspark_f_rnn", -1);
-        ggml_build_forward_expand(gf, res->t_h_nextn);
+        ggml_tensor * f_rnn_out = mix(features, n_layer, model.dspark_norm);
+        cb(f_rnn_out, "dspark_f_rnn", -1);
+        res->t_embd = f_rnn_out;
+        if (use_dev_ring) {
+            const int64_t start = n_tokens - n_write;
+            ggml_tensor * f_src = (start == 0)
+                ? f_rnn_out
+                : ggml_view_2d(ctx0, f_rnn_out, n_embd, n_write, f_rnn_out->nb[1], (size_t) start * f_rnn_out->nb[1]);
+            ggml_tensor * ring_upd = ggml_set_rows(ctx0, cparams.ink2_dev_ring, f_src, ring_write_idxs);
+            ggml_build_forward_expand(gf, ring_upd);
+        } else {
+            res->t_h_nextn = f_rnn_out;
+            ggml_build_forward_expand(gf, res->t_h_nextn);
+        }
         return;
     }
 
     //
-    // Mode 2: Draft block decode (token+embd batch for live drafting, or token-only for sched_reserve).
+    // Mode 2: Draft block decode (token+embd batch, dev-ring token batch, or token-only sched_reserve).
     //
     GGML_ASSERT(cparams.ctx_other != nullptr);
     const auto * target = llama_get_model(cparams.ctx_other);
@@ -374,11 +525,23 @@ llama_model_dflash::graph_inkling2::graph_inkling2(const llama_model & model, co
         throw std::runtime_error("Inkling2 DSpark requires a matching Inkling2 target model");
     }
 
-    ggml_tensor * tokens = nullptr;
-    ggml_tensor * f_rnn  = nullptr;
+    const int64_t nb = ubatch.n_seqs_unq;
+    GGML_ASSERT(nb > 0 && n_tokens % nb == 0);
+    const int64_t block = n_tokens / nb;
+
+    ggml_tensor * tokens       = nullptr;
+    ggml_tensor * f_rnn        = nullptr;
+    ggml_tensor * ring_context = nullptr;
     uint32_t prefix_rows     = 0;
     uint32_t draft_rows      = 0;
     bool     dev_argmax_only = false;
+
+    const bool use_dev_ring_read =
+        ubatch.token != nullptr &&
+        ubatch.embd  == nullptr &&
+        cparams.ink2_dev_ring != nullptr &&
+        cparams.ink2_dev_ring_read_slots != nullptr &&
+        cparams.ink2_dev_ring_read_n > 0;
 
     if (ubatch.embd) {
         auto inp = std::make_unique<llm_graph_input_inkling2_draft>(n_embd, params);
@@ -393,6 +556,18 @@ llama_model_dflash::graph_inkling2::graph_inkling2(const llama_model & model, co
         inp->embd = inp->h;
         res->t_inp_tokens = tokens;
         res->add_input(std::move(inp));
+    } else if (use_dev_ring_read) {
+        auto inp = std::make_unique<llm_graph_input_inkling2_draft_ring>(params);
+        prefix_rows     = inp->prefix_rows;
+        draft_rows      = inp->draft_rows;
+        dev_argmax_only = inp->dev_argmax_only;
+        tokens = inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+        ggml_set_input(inp->tokens);
+        ggml_tensor * read_idxs = inp->read_idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, nb);
+        ggml_set_input(read_idxs);
+        ring_context = ggml_get_rows(ctx0, cparams.ink2_dev_ring, read_idxs); // [n_embd, nb]
+        res->t_inp_tokens = tokens;
+        res->add_input(std::move(inp));
     } else {
         auto inp = std::make_unique<llm_graph_input_inkling2_reserve>(n_embd);
         tokens = inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
@@ -401,10 +576,6 @@ llama_model_dflash::graph_inkling2::graph_inkling2(const llama_model & model, co
         res->add_input(std::move(inp));
         f_rnn = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens), 0.0f);
     }
-
-    const int64_t nb = ubatch.n_seqs_unq;
-    GGML_ASSERT(nb > 0 && n_tokens % nb == 0);
-    const int64_t block = n_tokens / nb;
 
     auto * ids     = ggml_cont_1d(ctx0, ggml_view_2d(ctx0, tokens, 1, nb, block * tokens->nb[0], 0), nb);
     auto * anchors = ggml_get_rows(ctx0, target->tok_embd, ids);
@@ -492,7 +663,9 @@ llama_model_dflash::graph_inkling2::graph_inkling2(const llama_model & model, co
         };
 
         auto * state   = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, rank, nb), 0.0f);
-        auto * context = ggml_cont(ctx0, ggml_view_2d(ctx0, f_rnn, f_rnn->ne[0], nb, block * f_rnn->nb[1], 0));
+        auto * context = ring_context
+            ? ring_context
+            : ggml_cont(ctx0, ggml_view_2d(ctx0, f_rnn, f_rnn->ne[0], nb, block * f_rnn->nb[1], 0));
         auto * prev    = ids;
 
         ggml_tensor * am_2d      = nullptr;
@@ -558,7 +731,7 @@ llama_model_dflash::graph_inkling2::graph_inkling2(const llama_model & model, co
         return ggml_cont(ctx0, ggml_view_2d(ctx0, t, t->ne[0], nb, block * t->nb[1], i * t->nb[1]));
     };
 
-    auto * context = column(f_rnn, 0);
+    auto * context = ring_context ? ring_context : column(f_rnn, 0);
     auto * prev    = ids;
 
     const int64_t head_rows = prefix_rows ? (int64_t) prefix_rows : block;

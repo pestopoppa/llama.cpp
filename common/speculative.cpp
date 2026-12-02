@@ -14,6 +14,7 @@
 
 #include "../src/llama-ext.h" // staging API: llama_set_embeddings_nextn / llama_get_embeddings_nextn_ith (used by MTP)
 #include "../src/llama-dflash-select.h"
+#include "../src/llama-sync-plan.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1370,11 +1371,32 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     bool    has_confidence_head = true;
     // Inkling-2 DSpark Markov RNN context ring (same shape as LiLiCorr): keeps f_rnn of the last
     // block_size + 1 committed positions so partial verification rollbacks retain the anchor context.
+    bool                     ink2_dev_ring = false;
     size_t                   ink2_ctx_rows = 0;
     std::vector<float>       ink2_ctx_embd;
     std::vector<llama_pos>   ink2_ctx_pos;
     llama_batch              batch_ink = {}; // token+embd draft blocks (Inkling-2 DSpark only)
     std::vector<llama_token> batch_ink_tokens;
+
+    // DF2-SINGLE-SYNC-RING-1 / SpecFit O(K) (<1 us) lossless adaptive depth stopper (DSpark41)
+    bool               specfit_enabled     = false;
+    bool               specfit_cumulative  = true;
+    std::vector<float> specfit_costs;
+    size_t             specfit_cycles      = 0;
+    size_t             specfit_early_stops = 0;
+    size_t             specfit_sum_d       = 0;
+    size_t             specfit_sum_max_d   = 0;
+    double             specfit_conf_sum[16] = {};
+    size_t             specfit_conf_cnt[16] = {};
+
+    // DF2-SINGLE-SYNC-RING-1 sync-per-cycle witness instrumentation (LLAMA_SPEC_SYNC_STATS=1)
+    bool    log_sync_stats    = false;
+    int64_t dft_sync_exec_0   = 0;
+    int64_t dft_sync_skip_0   = 0;
+    int64_t tgt_sync_exec_0   = 0;
+    int64_t tgt_sync_skip_0   = 0;
+    size_t  n_process_calls   = 0;
+    size_t  n_draft_cycles    = 0;
     int32_t selector_top_k = 0;
     bool    selector_on_gpu = false;
     // Q8-SERVED-DEV-SELECT-1 / Q8-SERVED-IDLE-1: greedy selector chain runs on device (default auto=ON when
@@ -1544,16 +1566,68 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 throw std::runtime_error("Inkling2 DSpark draft blocks exceed draft n_batch or n_ubatch");
             }
             ink2_ctx_rows = (size_t) block_size + 1;
-            ink2_ctx_embd.assign((size_t) n_seq * ink2_ctx_rows * (size_t) n_embd_dec, 0.0f);
             ink2_ctx_pos.assign((size_t) n_seq * ink2_ctx_rows, -1);
 
-            const int32_t n_b = (int32_t) llama_n_batch(ctx_dft);
-            batch_ink = llama_batch_init(n_b, n_embd_dec, n_seq);
-            batch_ink_tokens.resize(n_b);
-            batch_ink.token = batch_ink_tokens.data();
+            if (llama_ink2_dev_ring_from_env() && ink2_dspark_batch_slots_mode() == 0) {
+                ink2_dev_ring = llama_set_ink2_dev_ring(ctx_dft, true, (uint32_t) ink2_ctx_rows);
+            }
+            if (!ink2_dev_ring) {
+                ink2_ctx_embd.assign((size_t) n_seq * ink2_ctx_rows * (size_t) n_embd_dec, 0.0f);
+            }
 
-            LOG_INF("%s: - Inkling2 DSpark Markov RNN head: block=%d, n_draft_max=%d, ctx_rows=%zu\n",
-                    __func__, block_size, n_draft_max, ink2_ctx_rows);
+            const int32_t n_b = (int32_t) llama_n_batch(ctx_dft);
+            batch_ink = llama_batch_init(n_b, ink2_dev_ring ? 0 : n_embd_dec, n_seq);
+            if (!ink2_dev_ring) {
+                batch_ink_tokens.resize(n_b);
+                batch_ink.token = batch_ink_tokens.data();
+            }
+
+            LOG_INF("%s: - Inkling2 DSpark Markov RNN head: block=%d, n_draft_max=%d, ctx_rows=%zu, dev_ring=%d\n",
+                    __func__, block_size, n_draft_max, ink2_ctx_rows, (int) ink2_dev_ring);
+        }
+
+        // DF2-SINGLE-SYNC-RING-1 SWA safety assert: drafter per-seq KV ring capacity must hold
+        // at least n_swa + block_size so draft-block KV cells never evict live SWA context cells.
+        {
+            const uint32_t n_swa_dft = (uint32_t) std::max<int32_t>(0, llama_model_n_swa(model_dft));
+            const uint64_t ring_cap  = llama_n_ctx_seq(ctx_dft);
+            GGML_ASSERT(llama_dflash_swa_ring_cap_ok(ring_cap, n_swa_dft, block_size) &&
+                    "DF2-SINGLE-SYNC-RING-1: drafter SWA ring_cap must be >= n_swa + block_size");
+            if (n_swa_dft > 0) {
+                LOG_INF("%s: - SWA ring safety assert PASS: ring_cap=%llu >= n_swa(%u) + block_size(%d)\n",
+                        __func__, (unsigned long long) ring_cap, n_swa_dft, block_size);
+            }
+        }
+
+        // DF2-SINGLE-SYNC-RING-1 / SpecFit O(K) (<1 us) lossless adaptive depth stopper (DSpark).
+        if (is_dspark && has_confidence_head) {
+            const char * env_sf = getenv("LLAMA_DSPARK_SPECFIT");
+            if (env_sf != nullptr && env_sf[0] != '\0') {
+                specfit_enabled = std::atoi(env_sf) != 0;
+            }
+            const char * env_cum = getenv("LLAMA_DSPARK_SPECFIT_CUM");
+            if (env_cum != nullptr && env_cum[0] != '\0') {
+                specfit_cumulative = std::atoi(env_cum) != 0;
+            }
+            specfit_costs = llama_specfit_parse_costs(getenv("LLAMA_DSPARK_SPECFIT_COSTS"));
+            if (specfit_costs.size() < 2) {
+                // Default calibrated relative verify+draft step costs for hybrid -ncmoe 37 DS41+DSpark
+                // (d = 0..8; d=0 is 1-token verify, d=k is (1+k)-token verify + DSpark draft).
+                specfit_costs = { 1.00f, 1.38f, 1.72f, 2.04f, 2.34f, 2.63f, 2.91f, 3.18f, 3.45f };
+            }
+            if (specfit_enabled) {
+                LOG_INF("%s: - SpecFit O(K) adaptive depth stopper ENABLED (cum=%d, n_costs=%zu, c0=%.2f, c1=%.2f, c4=%.2f)\n",
+                        __func__, (int) specfit_cumulative, specfit_costs.size(),
+                        specfit_costs[0], specfit_costs[1],
+                        specfit_costs[std::min<size_t>(4, specfit_costs.size() - 1)]);
+            }
+        }
+
+        {
+            const char * env_stats = getenv("LLAMA_SPEC_SYNC_STATS");
+            log_sync_stats = env_stats != nullptr && env_stats[0] != '\0' && std::atoi(env_stats) != 0;
+            llama_sync_stats(ctx_dft, &dft_sync_exec_0, &dft_sync_skip_0);
+            llama_sync_stats(ctx_tgt, &tgt_sync_exec_0, &tgt_sync_skip_0);
         }
 
         if (is_lilicorr) {
@@ -1651,6 +1725,42 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     }
 
     ~common_speculative_impl_draft_dflash() override {
+        if (log_sync_stats && params.ctx_dft && params.ctx_tgt) {
+            int64_t dft_exec = 0, dft_skip = 0, tgt_exec = 0, tgt_skip = 0;
+            llama_sync_stats(params.ctx_dft, &dft_exec, &dft_skip);
+            llama_sync_stats(params.ctx_tgt, &tgt_exec, &tgt_skip);
+            const int64_t d_dft_exec = dft_exec - dft_sync_exec_0;
+            const int64_t d_dft_skip = dft_skip - dft_sync_skip_0;
+            const int64_t d_tgt_exec = tgt_exec - tgt_sync_exec_0;
+            const int64_t d_tgt_skip = tgt_skip - tgt_sync_skip_0;
+            const double dft_per_cyc = n_draft_cycles > 0 ? (double) d_dft_exec / (double) n_draft_cycles : 0.0;
+            const double tgt_per_cyc = n_draft_cycles > 0 ? (double) d_tgt_exec / (double) n_draft_cycles : 0.0;
+            const double sf_avg_d    = specfit_cycles > 0 ? (double) specfit_sum_d / (double) specfit_cycles : 0.0;
+            const double sf_avg_max  = specfit_cycles > 0 ? (double) specfit_sum_max_d / (double) specfit_cycles : 0.0;
+            const double sf_es_pct   = specfit_cycles > 0 ? 100.0 * (double) specfit_early_stops / (double) specfit_cycles : 0.0;
+            LOG_INF("%s: DF2-SINGLE-SYNC-RING-1 stats: cycles=%zu process=%zu "
+                    "ctx_dft_sync_exec=%" PRId64 " ctx_dft_sync_skip=%" PRId64 " dft_syncs_per_cycle=%.4f "
+                    "ctx_tgt_sync_exec=%" PRId64 " ctx_tgt_sync_skip=%" PRId64 " tgt_syncs_per_cycle=%.4f "
+                    "dev_inject=%d ink2_dev_ring=%d specfit=%d specfit_avg_d=%.2f/%.2f specfit_early_stop=%.1f%%\n",
+                    __func__, n_draft_cycles, n_process_calls,
+                    d_dft_exec, d_dft_skip, dft_per_cyc,
+                    d_tgt_exec, d_tgt_skip, tgt_per_cyc,
+                    (int) dev_inject, (int) ink2_dev_ring, (int) specfit_enabled,
+                    sf_avg_d, sf_avg_max, sf_es_pct);
+            if (specfit_cycles > 0) {
+                std::string conf_str;
+                for (int i = 0; i < 16; ++i) {
+                    if (specfit_conf_cnt[i] == 0) {
+                        break;
+                    }
+                    char buf[64];
+                    snprintf(buf, sizeof(buf), "%s[%d]=%.4f", i ? " " : "", i,
+                            specfit_conf_sum[i] / (double) specfit_conf_cnt[i]);
+                    conf_str += buf;
+                }
+                LOG_INF("%s: DF2-SINGLE-SYNC-RING-1 specfit mean_conf: %s\n", __func__, conf_str.c_str());
+            }
+        }
         llama_batch_free(batch);
         llama_batch_free(batch_inject);
         if (is_lilicorr) {
@@ -1658,7 +1768,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             llama_batch_free(batch_lili);
         }
         if (is_inkling2_dspark) {
-            batch_ink.token = nullptr; // owned by batch_ink_tokens
+            if (!ink2_dev_ring) {
+                batch_ink.token = nullptr; // owned by batch_ink_tokens
+            }
             llama_batch_free(batch_ink);
         }
     }
@@ -1728,6 +1840,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         if (!any_rows) {
             return true;
         }
+        ++n_process_calls;
 
         // P6 (DF2-SINGLE-SYNC-RING-1): hoist target hidden-state pointer resolution ONCE per process()
         // instead of re-invoking llama_get_embeddings_layer_inp / llama_get_embeddings_nextn (and
@@ -2033,6 +2146,20 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                                 __func__, rc, (int) n_chunk, (int) offset);
                         return false;
                     }
+                    if (ink2_dev_ring) {
+                        // DF2-SINGLE-SYNC-RING-1: Mode 1 wrote the tail f_rnn rows straight into
+                        // ctx_dft's persistent device ring via ggml_set_rows -- zero D2H, zero sync!
+                        const size_t    seq_offset = (size_t) seq_id * ink2_ctx_rows;
+                        const int32_t   n_write    = (int32_t) std::min<size_t>((size_t) n_chunk, ink2_ctx_rows);
+                        const int32_t   start      = n_chunk - n_write;
+                        for (int32_t i = start; i < n_chunk; ++i) {
+                            const llama_pos pos  = batch_in.pos[rows[offset + i]];
+                            const size_t    slot = seq_offset + (size_t) pos % ink2_ctx_rows;
+                            ink2_ctx_pos[slot]   = pos;
+                        }
+                        continue;
+                    }
+
                     // llama_get_embeddings_nextn(ctx_dft) synchronizes ctx_dft once before returning f_rnn.
                     const float * f_rnn = llama_get_embeddings_nextn(ctx_dft);
                     GGML_ASSERT(f_rnn && "Inkling2 DSpark injection produced no f_rnn context");
@@ -2169,6 +2296,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         if (batch.n_tokens == 0) {
             return;
         }
+        ++n_draft_cycles;
 
         bool use_dev_select = false;
         if (is_dflash2) {
@@ -2384,13 +2512,42 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
             if (is_dspark) {
                 // DSpark predicts the next token from position 0 and optionally truncates
-                // at the first position below the confidence threshold.
-                const float * conf = params.p_min > 0.0f ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
+                // via p_min threshold and/or O(K) (<1 us) lossless SpecFit adaptive depth stopper.
+                const bool need_conf = (params.p_min > 0.0f) || specfit_enabled || (log_sync_stats && has_confidence_head);
+                const float * conf = need_conf ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
 
-                for (int32_t i = 0; i < n_block_tokens; ++i) {
+                int32_t d_limit = n_block_tokens;
+                if (conf && (specfit_enabled || log_sync_stats)) {
+                    float probs[16] = {};
+                    const int32_t k_cap = std::min<int32_t>(n_block_tokens, 16);
+                    for (int32_t j = 0; j < k_cap; ++j) {
+                        const float c = conf[(size_t) (beg + j) * n_embd_dec];
+                        probs[j] = c;
+                        specfit_conf_sum[j] += (double) c;
+                        specfit_conf_cnt[j] += 1;
+                    }
+                    if (specfit_enabled) {
+                        d_limit = llama_specfit_select_depth(
+                                probs, k_cap, params.n_min,
+                                specfit_costs.data(), (int32_t) specfit_costs.size(),
+                                specfit_cumulative);
+                        ++specfit_cycles;
+                        specfit_sum_d     += (size_t) d_limit;
+                        specfit_sum_max_d += (size_t) k_cap;
+                        if (d_limit < k_cap) {
+                            ++specfit_early_stops;
+                        }
+                    } else if (log_sync_stats) {
+                        ++specfit_cycles;
+                        specfit_sum_d     += (size_t) k_cap;
+                        specfit_sum_max_d += (size_t) k_cap;
+                    }
+                }
+
+                for (int32_t i = 0; i < d_limit; ++i) {
                     const int32_t idx = beg + i;
 
-                    if (conf && conf[(size_t) idx * n_embd_dec] < params.p_min) {
+                    if (conf && params.p_min > 0.0f && conf[(size_t) idx * n_embd_dec] < params.p_min) {
                         // model.py:1156 -- the confidence head TRUNCATES the proposal; it never
                         // rejects a token. Counted separately so that alpha/pos (accepted over
                         // proposed) is not polluted by positions that were never proposed.
@@ -2555,6 +2712,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         std::vector<int32_t> i_block_beg(n_seq, -1);
         std::vector<int32_t> n_draft_seq(n_seq,  0);
+        std::vector<int32_t> ring_read_slots;
+        if (ink2_dev_ring) {
+            ring_read_slots.assign(n_seq, -1);
+        }
         const uint64_t n_ctx_seq = llama_n_ctx_seq(ctx_dft);
 
         const bool use_dev_argmax = ink2_dspark_dev_argmax_enabled();
@@ -2585,7 +2746,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
 
             common_sampler_reset(smpls[seq_id].get());
-            const float * ctx_row = ink2_ctx_embd.data() + slot * (size_t) n_embd_dec;
+            const float * ctx_row = ink2_dev_ring ? nullptr : (ink2_ctx_embd.data() + slot * (size_t) n_embd_dec);
+            if (ink2_dev_ring) {
+                ring_read_slots[seq_id] = (int32_t) slot;
+            }
 
             i_block_beg[seq_id] = batch_ink.n_tokens;
             n_draft_seq[seq_id] = n_draft;
@@ -2599,7 +2763,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 batch_ink.n_seq_id[idx]    = 1;
                 batch_ink.seq_id  [idx][0] = seq_id;
                 batch_ink.logits  [idx]    = (n_seq != 1 || i <= n_draft) ? 1 : 0;
-                std::memcpy(batch_ink.embd + (size_t) idx * n_embd_dec, ctx_row, (size_t) n_embd_dec * sizeof(float));
+                if (!ink2_dev_ring) {
+                    std::memcpy(batch_ink.embd + (size_t) idx * n_embd_dec, ctx_row, (size_t) n_embd_dec * sizeof(float));
+                }
                 batch_ink.n_tokens++;
             }
         }
@@ -2607,6 +2773,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         if (batch_ink.n_tokens == 0) {
             return;
         }
+        ++n_draft_cycles;
 
         // INK2-V3 Pattern A: request ONLY draft slots [1..max_draft] across every active block
         // (anchor slot 0 and tail slots max_draft+1..block_size-1 are excluded), so dflash-inkling2
@@ -2623,7 +2790,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
         }
 
+        if (ink2_dev_ring) {
+            llama_set_ink2_dev_ring_read_slots(ctx_dft, ring_read_slots.data(), (uint32_t) ring_read_slots.size());
+        }
         const int ret = llama_decode(ctx_dft, batch_ink);
+        if (ink2_dev_ring) {
+            llama_set_ink2_dev_ring_read_slots(ctx_dft, nullptr, 0);
+        }
         if (ret != 0) {
             LOG_WRN("%s: Inkling2 DSpark draft llama_decode returned %d\n", __func__, ret);
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
