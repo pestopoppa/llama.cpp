@@ -470,13 +470,15 @@ static void decode_score_op(ggml_tensor * dst, const ggml_tensor * mask, const g
     }
 }
 
-// single thread: exact top-k per query row, write the masked copy
+// single thread: exact top-k per query row, write the masked copy (and fuse ascending kept-index list when requested)
 static void decode_select_impl(ggml_tensor * dst, const ggml_tensor * mask, int64_t n_q, void * ud) {
     layer_state & st = *(layer_state *) ud;
     const int64_t n_kv = mask->ne[0];
     GGML_ASSERT(ggml_is_contiguous(mask) && ggml_are_same_shape(mask, dst) && mask->type == dst->type);
     memcpy(dst->data, mask->data, ggml_nbytes(mask));
     std::vector<uint8_t> keep(n_kv);
+    const int64_t max_active = st.kept_stride;
+    const bool emit_idx = max_active > 0 && (int64_t) st.kept_idx.size() >= n_q * max_active;
     st.last_eligible = 0;
     st.last_kept     = 0;
     for (int64_t qi = 0; qi < n_q; ++qi) {
@@ -490,14 +492,44 @@ static void decode_select_impl(ggml_tensor * dst, const ggml_tensor * mask, int6
             st.last_eligible = n_elig;
             st.last_kept     = kept;
         }
-        for (int64_t j = 0; j < n_kv; ++j) {
-            if (!keep[j]) {
-                char * p = (char *) dst->data + qi*dst->nb[1] + j*dst->nb[0];
-                if (dst->type == GGML_TYPE_F16) {
-                    *(ggml_fp16_t *) p = ggml_fp32_to_fp16(-INFINITY);
-                } else {
-                    *(float *) p = -INFINITY;
+        int32_t * idx_row = emit_idx ? st.kept_idx.data() + qi * max_active : nullptr;
+        int64_t cnt = 0;
+        bool overflow = false;
+        const ggml_fp16_t h_ninf = ggml_fp32_to_fp16(-INFINITY);
+        if (dst->type == GGML_TYPE_F16) {
+            ggml_fp16_t * dp = (ggml_fp16_t *) ((char *) dst->data + qi * dst->nb[1]);
+            for (int64_t j = 0; j < n_kv; ++j) {
+                if (!keep[j]) {
+                    dp[j] = h_ninf;
+                } else if (idx_row && !overflow && score[j] != -INFINITY) {
+                    if (cnt < max_active) {
+                        idx_row[cnt++] = (int32_t) j;
+                    } else {
+                        overflow = true;
+                    }
                 }
+            }
+        } else {
+            float * dp = (float *) ((char *) dst->data + qi * dst->nb[1]);
+            for (int64_t j = 0; j < n_kv; ++j) {
+                if (!keep[j]) {
+                    dp[j] = -INFINITY;
+                } else if (idx_row && !overflow && score[j] != -INFINITY) {
+                    if (cnt < max_active) {
+                        idx_row[cnt++] = (int32_t) j;
+                    } else {
+                        overflow = true;
+                    }
+                }
+            }
+        }
+        if (idx_row) {
+            if (overflow) {
+                idx_row[0] = -2;
+                cnt = 1;
+            }
+            for (int64_t t = cnt; t < max_active; ++t) {
+                idx_row[t] = -1;
             }
         }
     }
@@ -520,17 +552,21 @@ static void decode_select_op_n(ggml_tensor * dst, const ggml_tensor * mask, cons
     }
 }
 
-// single thread: ascending kept-cell list per query row from the sparsified mask
+// single thread: publish the fused ascending kept-cell list computed inside decode_select_impl
 static void decode_indices_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     GGML_UNUSED(nth);
-    GGML_UNUSED(ud);
     if (ith != 0) {
+        return;
+    }
+    const layer_state & st = *(const layer_state *) ud;
+    const int64_t max_active = dst->ne[0];
+    const int64_t n_q = dst->ne[1];
+    if (st.kept_stride == max_active && (int64_t) st.kept_idx.size() >= n_q * max_active) {
+        memcpy(dst->data, st.kept_idx.data(), (size_t) (n_q * max_active) * sizeof(int32_t));
         return;
     }
     const ggml_tensor * m = dst->src[0];
     const int64_t n_kv = m->ne[0];
-    const int64_t max_active = dst->ne[0];
-    const int64_t n_q = dst->ne[1];
     int32_t * out = (int32_t *) dst->data;
     for (int64_t qi = 0; qi < n_q; ++qi) {
         int32_t * row = out + qi*max_active;
@@ -570,10 +606,14 @@ decode_sparse_result build_decode_sparse(ggml_context * ctx, layer_state * st, g
     if ((int64_t) st->score.size() < n_q*n_kv) {
         st->score.resize(n_q*n_kv, 0.0f);
     }
+    const int64_t max_active = n_kv > 1 ? std::min<int64_t>(n_kv - 1, (int64_t) st->top_k + st->window + st->sink + 64) : 1;
+    st->kept_stride = max_active;
+    if ((int64_t) st->kept_idx.size() < n_q * max_active) {
+        st->kept_idx.resize((size_t) (n_q * max_active), -1);
+    }
     ggml_tensor * scored = ggml_map_custom3(ctx, kq_mask, q_cur, ik_written, decode_score_op, GGML_N_TASKS_MAX, st);
     ggml_tensor * mask = ggml_map_custom3(ctx, kq_mask, scored, q_cur, decode_select_op_n, 1, st);
 
-    const int64_t max_active = n_kv > 1 ? std::min<int64_t>(n_kv - 1, (int64_t) st->top_k + st->window + st->sink + 64) : 1;
     ggml_tensor * args[1] = { mask };
     ggml_tensor * topk = ggml_custom_4d(ctx, GGML_TYPE_I32, max_active, n_q, 1, 1, args, 1, decode_indices_op, 1, st);
     return { mask, topk };

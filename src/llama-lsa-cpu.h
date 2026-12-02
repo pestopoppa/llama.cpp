@@ -99,8 +99,10 @@ struct layer_state {
     // (seq_rm + reuse, K-shift, state restore) is never scored: it is force-kept (dense-safe).
     std::vector<int32_t> ik_pos;
 
-    // decode scratch [kv_size]
-    std::vector<float> score;
+    // decode scratch [n_q * kv_size] and fused ascending kept-index buffer [n_q * kept_stride]
+    std::vector<float>   score;
+    std::vector<int32_t> kept_idx;
+    int64_t              kept_stride = 0;
 
     // budgets (from config at init; tests may override)
     int top_k = 4096, window = 512, sink = 4;
