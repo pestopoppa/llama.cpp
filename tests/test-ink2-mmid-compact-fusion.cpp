@@ -128,6 +128,16 @@ static void test_eligibility_predicate() {
         CHECK(!compact_wpr_fusion_plan_applies(t, 2048, 64, 16, 8, 1, 1, 1, 1, MMID_COMPACT_FUSE_FORCE, true, false, false, false, false, GGML_GLU_OP_SWIGLU));
     }
 
+    // NVFP4 compact WPR supports scale-only fusion (x_scale != null, no gate/bias/gate_scale)
+    CHECK( mmid_compact_wpr_type_supported(GGML_TYPE_NVFP4));
+    CHECK( compact_wpr_fusion_plan_applies(GGML_TYPE_NVFP4, 2304, 128,  4, 8, 1, 1, 1, 1, MMID_COMPACT_FUSE_AUTO,  false, false, false, true,  false, GGML_GLU_OP_SWIGLU));
+    CHECK( compact_wpr_fusion_plan_applies(GGML_TYPE_NVFP4, 1152, 128,  9, 8, 1, 1, 1, 1, MMID_COMPACT_FUSE_AUTO,  false, false, false, true,  false, GGML_GLU_OP_SWIGLU));
+    CHECK(!compact_wpr_fusion_plan_applies(GGML_TYPE_NVFP4, 2304, 128,  1, 8, 1, 1, 1, 1, MMID_COMPACT_FUSE_AUTO,  false, false, false, true,  false, GGML_GLU_OP_SWIGLU));
+    CHECK( compact_wpr_fusion_plan_applies(GGML_TYPE_NVFP4, 2304, 128,  1, 8, 1, 1, 1, 1, MMID_COMPACT_FUSE_FORCE, false, false, false, true,  false, GGML_GLU_OP_SWIGLU));
+    CHECK(!compact_wpr_fusion_plan_applies(GGML_TYPE_NVFP4, 2304, 128,  9, 8, 1, 1, 1, 1, MMID_COMPACT_FUSE_AUTO,  true,  false, false, true,  false, GGML_GLU_OP_SWIGLU));
+    CHECK(!compact_wpr_fusion_plan_applies(GGML_TYPE_NVFP4, 2304, 128,  9, 8, 1, 1, 1, 1, MMID_COMPACT_FUSE_AUTO,  false, true,  false, true,  false, GGML_GLU_OP_SWIGLU));
+    CHECK(!compact_wpr_fusion_plan_applies(GGML_TYPE_NVFP4, 2304, 128,  9, 8, 1, 1, 1, 1, MMID_COMPACT_FUSE_AUTO,  false, false, false, false, false, GGML_GLU_OP_SWIGLU));
+
     // 512 experts, 32 tokens, top-10 (max_pairs == 4096 == HARD_MAX_PAIRS) -> allowed; 513 experts -> rejected
     CHECK(compact_wpr_fusion_plan_applies(GGML_TYPE_IQ3_S, 2048, 512, 32, 10, 1, 1, 1, 1, MMID_COMPACT_FUSE_AUTO, true, false, false, false, false, GGML_GLU_OP_SWIGLU));
     CHECK(!compact_wpr_fusion_plan_applies(GGML_TYPE_IQ3_S, 2048, 513, 32, 10, 1, 1, 1, 1, MMID_COMPACT_FUSE_AUTO, true, false, false, false, false, GGML_GLU_OP_SWIGLU));

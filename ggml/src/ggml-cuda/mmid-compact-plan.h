@@ -107,6 +107,7 @@ MMID_COMPACT_HD bool mmid_compact_wpr_type_supported(const enum ggml_type type) 
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_MXFP4:
+        case GGML_TYPE_NVFP4:
         case GGML_TYPE_IQ3_S:
         case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_IQ2_XXS:
@@ -236,8 +237,16 @@ inline bool compact_wpr_fusion_plan_applies(
     if (fuse_mode <= MMID_COMPACT_FUSE_OFF || ne03 != 1 || ne13 != 1 || ne3 != 1) {
         return false;
     }
+    if (type == GGML_TYPE_NVFP4) {
+        // NVFP4 compact WPR supports per-expert scale-only fusion (MUL_MAT_ID + x_scale).
+        if (!has_x_scale || has_gate || has_x_bias || has_gate_bias || has_gate_scale) {
+            return false;
+        }
+        return compact_wpr_fusion_node_eligible(
+            type, ne00, n_experts, n_tokens, n_expert_used, wpr_mode, fuse_mode);
+    }
     if (has_x_scale || has_gate_scale) {
-        return false; // scale fusion is NVFP4-only (not a compact WPR type)
+        return false; // scale fusion is NVFP4-only
     }
     if (!has_gate && !has_x_bias) {
         return false;

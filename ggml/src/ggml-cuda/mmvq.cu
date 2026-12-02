@@ -3472,6 +3472,564 @@ static void launch_moe_qk256_compact(
     }
 }
 
+// ====================================================================================================
+// INK2-NVFP4-CDNA2-WPR-1 (Wave 29A):
+// Zero-barrier CDNA2 (gfx90a) packed-tail WPR + G=4 expert-grouped compact WPR kernels for GGML_TYPE_NVFP4
+// (GGML_HIP_NVFP4_WPR=1 default ON, =0 reverts cleanly to generic mul_mat_vec_q / MMQ).
+// Supports optional per-expert/scalar F32 x_scale fusion directly in the epilogue (0 extra launches).
+// ====================================================================================================
+static const char nvfp4_wpr_build_marker[] __attribute__((used)) =
+    "ggml-cuda: INK2-NVFP4-CDNA2-WPR-1 packed-tail WPR + G=4 compact WPR with x_scale fusion (GGML_HIP_NVFP4_WPR)";
+
+static bool ggml_cuda_nvfp4_wpr_enabled() {
+    static const bool enabled = []() {
+        const char * e = getenv("GGML_HIP_NVFP4_WPR");
+        return (e == nullptr || e[0] == '\0') ? true : (atoi(e) != 0);
+    }();
+    return enabled;
+}
+
+template <bool c_halfwave, int c_tail_rem>
+__launch_bounds__(4 * 64, 4)
+static __global__ void mul_mat_vec_q_nvfp4_wpr_m1(
+        const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const float * x_scale_ptr, float * dst_ptr,
+        const uint32_t ncols_x, const uint32_t nrows_x, const uint3 nchannels_y,
+        const uint32_t stride_row_x, const uint32_t stride_col_dst,
+        const uint3 channel_ratio, const uint32_t stride_channel_x, const uint32_t stride_channel_y,
+        const uint32_t stride_channel_dst, const uint3 sample_ratio,
+        const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst) {
+    static_assert((!c_halfwave && (c_tail_rem == 0 || c_tail_rem == 8)) ||
+                  ( c_halfwave && (c_tail_rem == 0 || c_tail_rem == 4)),
+        "mul_mat_vec_q_nvfp4_wpr_m1 tail_rem mismatch");
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+    constexpr int c_nwarps = 4;
+    constexpr int c_rpb    = c_halfwave ? 16 : 8;
+
+    const void    * GGML_CUDA_RESTRICT vx  = vx_ptr;
+    const void    * GGML_CUDA_RESTRICT vy  = vy_ptr;
+    const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
+    float         * GGML_CUDA_RESTRICT dst = dst_ptr;
+
+    __shared__ float s_tail_lds[c_tail_rem > 0 ? c_rpb : 1];
+
+    const int      lane        = static_cast<int>(threadIdx.x);
+    const int      warp        = static_cast<int>(threadIdx.y);
+    const uint32_t row_cta     = c_rpb * blockIdx.x;
+    const uint32_t channel_dst = blockIdx.y;
+    const uint32_t sample_dst  = blockIdx.z;
+
+    ggml_cuda_pdl_sync();
+    const uint32_t channel_x = ids ? static_cast<uint32_t>(ids[channel_dst]) : fastdiv(channel_dst, channel_ratio);
+    const uint32_t channel_y = ids ? fastmodulo(channel_dst, nchannels_y)    : channel_dst;
+    const uint32_t sample_x  = fastdiv(sample_dst, sample_ratio);
+    const uint32_t sample_y  = sample_dst;
+
+    const float scale = (x_scale_ptr != nullptr) ? x_scale_ptr[ids ? channel_x : 0u] : 1.0f;
+
+    const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y * stride_sample_y + channel_y * stride_channel_y;
+    const int kbx_base_cta = static_cast<int>(sample_x * stride_sample_x + channel_x * stride_channel_x + row_cta * stride_row_x);
+    const int n_halves     = static_cast<int>(ncols_x / 32u);
+    const int nh_full      = n_halves - c_tail_rem;
+
+    if constexpr (c_halfwave) {
+        const int      half  = lane >> 5;
+        const int      sub32 = lane & 31;
+        const uint32_t r01   = row_cta + static_cast<uint32_t>(4 * warp + half);
+        const uint32_t r23   = row_cta + static_cast<uint32_t>(4 * warp + 2 + half);
+        const bool     ok01  = r01 < nrows_x;
+        const bool     ok23  = r23 < nrows_x;
+
+        float acc01 = 0.0f;
+        float acc23 = 0.0f;
+        if (ok01) {
+            const int off01 = kbx_base_cta + (4 * warp + half) * static_cast<int>(stride_row_x);
+            const int off23 = kbx_base_cta + (4 * warp + 2 + half) * static_cast<int>(stride_row_x);
+#pragma unroll 1
+            for (int h = sub32; h < nh_full; h += 32) {
+                const int kbx = h >> 1;
+                const int hb  = h & 1;
+                acc01 += vec_dot_nvfp4_q8_1_cdna2_half(vx, y + h, off01 + kbx, hb);
+                if (ok23) {
+                    acc23 += vec_dot_nvfp4_q8_1_cdna2_half(vx, y + h, off23 + kbx, hb);
+                }
+            }
+        }
+
+        if constexpr (c_tail_rem == 4) {
+            if (warp == 0) {
+                const int r_tail = lane >> 2;
+                const int sub4   = lane & 3;
+                const int h_t    = nh_full + sub4;
+                float tv = 0.0f;
+                if (row_cta + static_cast<uint32_t>(r_tail) < nrows_x) {
+                    tv = vec_dot_nvfp4_q8_1_cdna2_half(
+                        vx, y + h_t, kbx_base_cta + r_tail * static_cast<int>(stride_row_x) + (h_t >> 1), h_t & 1);
+                }
+                tv = warp_reduce_sum<4>(tv);
+                if (sub4 == 0) {
+                    s_tail_lds[r_tail] = tv;
+                }
+            }
+        }
+
+        ggml_cuda_pdl_lc();
+
+        acc01 = warp_reduce_sum<32>(acc01);
+        acc23 = warp_reduce_sum<32>(acc23);
+
+        if constexpr (c_tail_rem == 4) {
+            __syncthreads();
+        }
+
+        if (sub32 == 0) {
+            float * dst_out = dst + sample_dst * stride_sample_dst + channel_dst * stride_channel_dst;
+            const float t01 = (c_tail_rem == 4) ? s_tail_lds[4 * warp + half]     : 0.0f;
+            const float t23 = (c_tail_rem == 4) ? s_tail_lds[4 * warp + 2 + half] : 0.0f;
+            if (ok01) { dst_out[r01] = (acc01 + t01) * scale; }
+            if (ok23) { dst_out[r23] = (acc23 + t23) * scale; }
+        }
+    } else {
+        const uint32_t r0  = row_cta + static_cast<uint32_t>(2 * warp);
+        const uint32_t r1  = r0 + 1u;
+        const bool     ok0 = r0 < nrows_x;
+        const bool     ok1 = r1 < nrows_x;
+
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        if (ok0) {
+            const int off0 = kbx_base_cta + (2 * warp) * static_cast<int>(stride_row_x);
+            const int off1 = off0 + static_cast<int>(stride_row_x);
+#pragma unroll 1
+            for (int h = lane; h < nh_full; h += 64) {
+                const int kbx = h >> 1;
+                const int hb  = h & 1;
+                acc0 += vec_dot_nvfp4_q8_1_cdna2_half(vx, y + h, off0 + kbx, hb);
+                if (ok1) {
+                    acc1 += vec_dot_nvfp4_q8_1_cdna2_half(vx, y + h, off1 + kbx, hb);
+                }
+            }
+        }
+
+        if constexpr (c_tail_rem == 8) {
+            if (warp == 0) {
+                const int r_tail = lane >> 3;
+                const int sub8   = lane & 7;
+                const int h_t    = nh_full + sub8;
+                float tv = 0.0f;
+                if (row_cta + static_cast<uint32_t>(r_tail) < nrows_x) {
+                    tv = vec_dot_nvfp4_q8_1_cdna2_half(
+                        vx, y + h_t, kbx_base_cta + r_tail * static_cast<int>(stride_row_x) + (h_t >> 1), h_t & 1);
+                }
+                tv = warp_reduce_sum<8>(tv);
+                if (sub8 == 0) {
+                    s_tail_lds[r_tail] = tv;
+                }
+            }
+        }
+
+        ggml_cuda_pdl_lc();
+
+        acc0 = warp_reduce_sum<64, true>(acc0);
+        acc1 = warp_reduce_sum<64, true>(acc1);
+
+        if constexpr (c_tail_rem == 8) {
+            __syncthreads();
+        }
+
+        if (lane == 0) {
+            float * dst_out = dst + sample_dst * stride_sample_dst + channel_dst * stride_channel_dst;
+            const float t0  = (c_tail_rem == 8) ? s_tail_lds[2 * warp]     : 0.0f;
+            const float t1  = (c_tail_rem == 8) ? s_tail_lds[2 * warp + 1] : 0.0f;
+            if (ok0) { dst_out[r0] = (acc0 + t0) * scale; }
+            if (ok1) { dst_out[r1] = (acc1 + t1) * scale; }
+        }
+    }
+    GGML_UNUSED_VARS(stride_col_dst);
+#else
+    GGML_UNUSED_VARS(vx_ptr, vy_ptr, ids_ptr, x_scale_ptr, dst_ptr, ncols_x, nrows_x, nchannels_y,
+        stride_row_x, stride_col_dst, channel_ratio, stride_channel_x, stride_channel_y,
+        stride_channel_dst, sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst);
+    NO_DEVICE_CODE;
+#endif
+}
+
+template <bool c_halfwave, int c_tail_rem>
+__launch_bounds__(4 * 64, 4)
+static __global__ void mul_mat_vec_q_nvfp4_wpr_moe(
+        const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, float * dst_ptr,
+        const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
+        const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
+        const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
+        const uint32_t ids_stride) {
+    static_assert((!c_halfwave && (c_tail_rem == 0 || c_tail_rem == 8)) ||
+                  ( c_halfwave && (c_tail_rem == 0 || c_tail_rem == 4)),
+        "mul_mat_vec_q_nvfp4_wpr_moe tail_rem mismatch");
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+    constexpr int c_rpb = c_halfwave ? 16 : 8;
+
+    const void    * GGML_CUDA_RESTRICT vx  = vx_ptr;
+    const void    * GGML_CUDA_RESTRICT vy  = vy_ptr;
+    const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
+    float         * GGML_CUDA_RESTRICT dst = dst_ptr;
+
+    __shared__ float s_tail_lds[c_tail_rem > 0 ? c_rpb : 1];
+
+    const int      lane        = static_cast<int>(threadIdx.x);
+    const int      warp        = static_cast<int>(threadIdx.y);
+    const uint32_t row_cta     = c_rpb * blockIdx.x;
+    const uint32_t channel_dst = blockIdx.y;
+    const uint32_t token_idx   = blockIdx.z;
+
+    ggml_cuda_pdl_sync();
+    const uint32_t channel_x = static_cast<uint32_t>(ids[channel_dst + token_idx * ids_stride]);
+    const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
+
+    const block_q8_1 * y = ((const block_q8_1 *) vy) + channel_y * stride_channel_y + token_idx * stride_col_y;
+    const int kbx_base_cta = static_cast<int>(channel_x * stride_channel_x + row_cta * stride_row_x);
+    const int n_halves     = static_cast<int>(ncols_x / 32u);
+    const int nh_full      = n_halves - c_tail_rem;
+
+    if constexpr (c_halfwave) {
+        const int      half  = lane >> 5;
+        const int      sub32 = lane & 31;
+        const uint32_t r01   = row_cta + static_cast<uint32_t>(4 * warp + half);
+        const uint32_t r23   = row_cta + static_cast<uint32_t>(4 * warp + 2 + half);
+        const bool     ok01  = r01 < nrows_x;
+        const bool     ok23  = r23 < nrows_x;
+
+        float acc01 = 0.0f;
+        float acc23 = 0.0f;
+        if (ok01) {
+            const int off01 = kbx_base_cta + (4 * warp + half) * static_cast<int>(stride_row_x);
+            const int off23 = kbx_base_cta + (4 * warp + 2 + half) * static_cast<int>(stride_row_x);
+#pragma unroll 1
+            for (int h = sub32; h < nh_full; h += 32) {
+                const int kbx = h >> 1;
+                const int hb  = h & 1;
+                acc01 += vec_dot_nvfp4_q8_1_cdna2_half(vx, y + h, off01 + kbx, hb);
+                if (ok23) {
+                    acc23 += vec_dot_nvfp4_q8_1_cdna2_half(vx, y + h, off23 + kbx, hb);
+                }
+            }
+        }
+
+        if constexpr (c_tail_rem == 4) {
+            if (warp == 0) {
+                const int r_tail = lane >> 2;
+                const int sub4   = lane & 3;
+                const int h_t    = nh_full + sub4;
+                float tv = 0.0f;
+                if (row_cta + static_cast<uint32_t>(r_tail) < nrows_x) {
+                    tv = vec_dot_nvfp4_q8_1_cdna2_half(
+                        vx, y + h_t, kbx_base_cta + r_tail * static_cast<int>(stride_row_x) + (h_t >> 1), h_t & 1);
+                }
+                tv = warp_reduce_sum<4>(tv);
+                if (sub4 == 0) {
+                    s_tail_lds[r_tail] = tv;
+                }
+            }
+        }
+
+        ggml_cuda_pdl_lc();
+
+        acc01 = warp_reduce_sum<32>(acc01);
+        acc23 = warp_reduce_sum<32>(acc23);
+
+        if constexpr (c_tail_rem == 4) {
+            __syncthreads();
+        }
+
+        if (sub32 == 0) {
+            float * dst_out = dst + channel_dst * stride_channel_dst + token_idx * stride_col_dst;
+            const float t01 = (c_tail_rem == 4) ? s_tail_lds[4 * warp + half]     : 0.0f;
+            const float t23 = (c_tail_rem == 4) ? s_tail_lds[4 * warp + 2 + half] : 0.0f;
+            if (ok01) { dst_out[r01] = acc01 + t01; }
+            if (ok23) { dst_out[r23] = acc23 + t23; }
+        }
+    } else {
+        const uint32_t r0  = row_cta + static_cast<uint32_t>(2 * warp);
+        const uint32_t r1  = r0 + 1u;
+        const bool     ok0 = r0 < nrows_x;
+        const bool     ok1 = r1 < nrows_x;
+
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        if (ok0) {
+            const int off0 = kbx_base_cta + (2 * warp) * static_cast<int>(stride_row_x);
+            const int off1 = off0 + static_cast<int>(stride_row_x);
+#pragma unroll 1
+            for (int h = lane; h < nh_full; h += 64) {
+                const int kbx = h >> 1;
+                const int hb  = h & 1;
+                acc0 += vec_dot_nvfp4_q8_1_cdna2_half(vx, y + h, off0 + kbx, hb);
+                if (ok1) {
+                    acc1 += vec_dot_nvfp4_q8_1_cdna2_half(vx, y + h, off1 + kbx, hb);
+                }
+            }
+        }
+
+        if constexpr (c_tail_rem == 8) {
+            if (warp == 0) {
+                const int r_tail = lane >> 3;
+                const int sub8   = lane & 7;
+                const int h_t    = nh_full + sub8;
+                float tv = 0.0f;
+                if (row_cta + static_cast<uint32_t>(r_tail) < nrows_x) {
+                    tv = vec_dot_nvfp4_q8_1_cdna2_half(
+                        vx, y + h_t, kbx_base_cta + r_tail * static_cast<int>(stride_row_x) + (h_t >> 1), h_t & 1);
+                }
+                tv = warp_reduce_sum<8>(tv);
+                if (sub8 == 0) {
+                    s_tail_lds[r_tail] = tv;
+                }
+            }
+        }
+
+        ggml_cuda_pdl_lc();
+
+        acc0 = warp_reduce_sum<64, true>(acc0);
+        acc1 = warp_reduce_sum<64, true>(acc1);
+
+        if constexpr (c_tail_rem == 8) {
+            __syncthreads();
+        }
+
+        if (lane == 0) {
+            float * dst_out = dst + channel_dst * stride_channel_dst + token_idx * stride_col_dst;
+            const float t0  = (c_tail_rem == 8) ? s_tail_lds[2 * warp]     : 0.0f;
+            const float t1  = (c_tail_rem == 8) ? s_tail_lds[2 * warp + 1] : 0.0f;
+            if (ok0) { dst_out[r0] = acc0 + t0; }
+            if (ok1) { dst_out[r1] = acc1 + t1; }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(vx_ptr, vy_ptr, ids_ptr, dst_ptr, ncols_x, nchannels_y, nrows_x,
+        stride_row_x, stride_col_y, stride_col_dst, stride_channel_x, stride_channel_y,
+        stride_channel_dst, ids_stride);
+    NO_DEVICE_CODE;
+#endif
+}
+
+template <bool c_halfwave, int c_tail_rem>
+__launch_bounds__(4 * 64, 4)
+static __global__ void mul_mat_vec_q_nvfp4_wpr_compact(
+        const void * vx_ptr, const void * vy_ptr,
+        const mmid_compact_pair * pairs_ptr, const uint32_t * n_pairs_ptr,
+        const float * x_scale_ptr, float * dst_ptr,
+        const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
+        const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
+        const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst) {
+    static_assert((!c_halfwave && (c_tail_rem == 0 || c_tail_rem == 8)) ||
+                  ( c_halfwave && (c_tail_rem == 0 || c_tail_rem == 4)),
+        "mul_mat_vec_q_nvfp4_wpr_compact tail_rem mismatch");
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+    constexpr int c_rpb = c_halfwave ? 16 : 8;
+
+    const uint32_t pair_idx = blockIdx.y;
+    ggml_cuda_pdl_sync();
+    if (pair_idx >= *n_pairs_ptr) {
+        ggml_cuda_pdl_lc();
+        return;
+    }
+
+    const mmid_compact_pair pair = pairs_ptr[pair_idx];
+    const uint32_t count = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(pair.count)));
+    const int expert_id  = __builtin_amdgcn_readfirstlane(pair.expert_id);
+    if (count == 0u || expert_id < 0) {
+        ggml_cuda_pdl_lc();
+        return;
+    }
+
+    const void       * GGML_CUDA_RESTRICT vx     = vx_ptr;
+    const block_q8_1 * GGML_CUDA_RESTRICT y_base = (const block_q8_1 *) vy_ptr;
+    float            * GGML_CUDA_RESTRICT dst    = dst_ptr;
+
+    const float scale = (x_scale_ptr != nullptr) ? x_scale_ptr[expert_id] : 1.0f;
+
+    __shared__ float s_tail_lds[c_tail_rem > 0 ? c_rpb : 1][c_tail_rem > 0 ? MMID_COMPACT_GROUP_MAX : 1];
+
+    const uint32_t e0 = pair.entries[0];
+    const block_q8_1 * y0 = y_base + fastmodulo(mmid_compact_entry_slot(e0), nchannels_y) * stride_channel_y
+                                   + mmid_compact_entry_token(e0) * stride_col_y;
+    const block_q8_1 * y1 = y0;
+    const block_q8_1 * y2 = y0;
+    const block_q8_1 * y3 = y0;
+    if (count > 1u) {
+        const uint32_t e1 = pair.entries[1];
+        y1 = y_base + fastmodulo(mmid_compact_entry_slot(e1), nchannels_y) * stride_channel_y
+                    + mmid_compact_entry_token(e1) * stride_col_y;
+    }
+    if (count > 2u) {
+        const uint32_t e2 = pair.entries[2];
+        y2 = y_base + fastmodulo(mmid_compact_entry_slot(e2), nchannels_y) * stride_channel_y
+                    + mmid_compact_entry_token(e2) * stride_col_y;
+    }
+    if (count > 3u) {
+        const uint32_t e3 = pair.entries[3];
+        y3 = y_base + fastmodulo(mmid_compact_entry_slot(e3), nchannels_y) * stride_channel_y
+                    + mmid_compact_entry_token(e3) * stride_col_y;
+    }
+
+    const int      lane         = static_cast<int>(threadIdx.x);
+    const int      warp         = static_cast<int>(threadIdx.y);
+    const uint32_t row_cta      = c_rpb * blockIdx.x;
+    const int      kbx_base_cta = static_cast<int>(static_cast<uint32_t>(expert_id) * stride_channel_x + row_cta * stride_row_x);
+    const int      n_halves     = static_cast<int>(ncols_x / 32u);
+    const int      nh_full      = n_halves - c_tail_rem;
+
+    const int row_local_a = c_halfwave ? (4 * warp + 2 * (lane >> 5)) : (2 * warp);
+    const int row_local_b = row_local_a + 1;
+    const uint32_t row_a  = row_cta + static_cast<uint32_t>(row_local_a);
+    const uint32_t row_b  = row_a + 1u;
+    const bool     ok_a   = row_a < nrows_x;
+    const bool     ok_b   = row_b < nrows_x;
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    float bcc0 = 0.0f, bcc1 = 0.0f, bcc2 = 0.0f, bcc3 = 0.0f;
+
+    const int h_start = c_halfwave ? (lane & 31) : lane;
+    const int h_step  = c_halfwave ? 32 : 64;
+
+    if (ok_a) {
+        const int off_a = kbx_base_cta + row_local_a * static_cast<int>(stride_row_x);
+        const int off_b = off_a + static_cast<int>(stride_row_x);
+        if (count == 1u) {
+#pragma unroll 1
+            for (int h = h_start; h < nh_full; h += h_step) {
+                const int kbx = h >> 1;
+                const int hb  = h & 1;
+                acc0 += vec_dot_nvfp4_q8_1_cdna2_half(vx, y0 + h, off_a + kbx, hb);
+                if (ok_b) {
+                    bcc0 += vec_dot_nvfp4_q8_1_cdna2_half(vx, y0 + h, off_b + kbx, hb);
+                }
+            }
+        } else {
+#pragma unroll 1
+            for (int h = h_start; h < nh_full; h += h_step) {
+                const int kbx = h >> 1;
+                const int hb  = h & 1;
+                vec_dot_nvfp4_q8_1_cdna2_half_g4(
+                    vx, y0 + h, y1 + h, y2 + h, y3 + h, count, off_a + kbx, hb, acc0, acc1, acc2, acc3);
+                if (ok_b) {
+                    vec_dot_nvfp4_q8_1_cdna2_half_g4(
+                        vx, y0 + h, y1 + h, y2 + h, y3 + h, count, off_b + kbx, hb, bcc0, bcc1, bcc2, bcc3);
+                }
+            }
+        }
+    }
+
+    if constexpr (c_tail_rem > 0) {
+        if (warp == 0) {
+            const int r_tail = c_halfwave ? (lane >> 2) : (lane >> 3);
+            const int sub_t  = c_halfwave ? (lane & 3)  : (lane & 7);
+            const int h_t    = nh_full + sub_t;
+            float tv0 = 0.0f, tv1 = 0.0f, tv2 = 0.0f, tv3 = 0.0f;
+            if (row_cta + static_cast<uint32_t>(r_tail) < nrows_x) {
+                vec_dot_nvfp4_q8_1_cdna2_half_g4(
+                    vx, y0 + h_t, y1 + h_t, y2 + h_t, y3 + h_t, count,
+                    kbx_base_cta + r_tail * static_cast<int>(stride_row_x) + (h_t >> 1), h_t & 1,
+                    tv0, tv1, tv2, tv3);
+            }
+            constexpr int t_red = c_halfwave ? 4 : 8;
+            tv0 = warp_reduce_sum<t_red>(tv0);
+            if (count > 1u) { tv1 = warp_reduce_sum<t_red>(tv1); }
+            if (count > 2u) { tv2 = warp_reduce_sum<t_red>(tv2); }
+            if (count > 3u) { tv3 = warp_reduce_sum<t_red>(tv3); }
+            if (sub_t == 0) {
+                s_tail_lds[r_tail][0] = tv0;
+                if (count > 1u) { s_tail_lds[r_tail][1] = tv1; }
+                if (count > 2u) { s_tail_lds[r_tail][2] = tv2; }
+                if (count > 3u) { s_tail_lds[r_tail][3] = tv3; }
+            }
+        }
+    }
+
+    ggml_cuda_pdl_lc();
+
+    if constexpr (c_halfwave) {
+        acc0 = warp_reduce_sum<32>(acc0); bcc0 = warp_reduce_sum<32>(bcc0);
+        if (count > 1u) { acc1 = warp_reduce_sum<32>(acc1); bcc1 = warp_reduce_sum<32>(bcc1); }
+        if (count > 2u) { acc2 = warp_reduce_sum<32>(acc2); bcc2 = warp_reduce_sum<32>(bcc2); }
+        if (count > 3u) { acc3 = warp_reduce_sum<32>(acc3); bcc3 = warp_reduce_sum<32>(bcc3); }
+    } else {
+        acc0 = warp_reduce_sum<64, true>(acc0); bcc0 = warp_reduce_sum<64, true>(bcc0);
+        if (count > 1u) { acc1 = warp_reduce_sum<64, true>(acc1); bcc1 = warp_reduce_sum<64, true>(bcc1); }
+        if (count > 2u) { acc2 = warp_reduce_sum<64, true>(acc2); bcc2 = warp_reduce_sum<64, true>(bcc2); }
+        if (count > 3u) { acc3 = warp_reduce_sum<64, true>(acc3); bcc3 = warp_reduce_sum<64, true>(bcc3); }
+    }
+
+    if constexpr (c_tail_rem > 0) {
+        __syncthreads();
+    }
+
+    if (h_start == 0) {
+        const uint32_t d0 = mmid_compact_entry_slot(e0) * stride_channel_dst + mmid_compact_entry_token(e0) * stride_col_dst;
+        if (ok_a) { dst[d0 + row_a] = (acc0 + (c_tail_rem > 0 ? s_tail_lds[row_local_a][0] : 0.0f)) * scale; }
+        if (ok_b) { dst[d0 + row_b] = (bcc0 + (c_tail_rem > 0 ? s_tail_lds[row_local_b][0] : 0.0f)) * scale; }
+        if (count > 1u) {
+            const uint32_t e1 = pair.entries[1];
+            const uint32_t d1 = mmid_compact_entry_slot(e1) * stride_channel_dst + mmid_compact_entry_token(e1) * stride_col_dst;
+            if (ok_a) { dst[d1 + row_a] = (acc1 + (c_tail_rem > 0 ? s_tail_lds[row_local_a][1] : 0.0f)) * scale; }
+            if (ok_b) { dst[d1 + row_b] = (bcc1 + (c_tail_rem > 0 ? s_tail_lds[row_local_b][1] : 0.0f)) * scale; }
+        }
+        if (count > 2u) {
+            const uint32_t e2 = pair.entries[2];
+            const uint32_t d2 = mmid_compact_entry_slot(e2) * stride_channel_dst + mmid_compact_entry_token(e2) * stride_col_dst;
+            if (ok_a) { dst[d2 + row_a] = (acc2 + (c_tail_rem > 0 ? s_tail_lds[row_local_a][2] : 0.0f)) * scale; }
+            if (ok_b) { dst[d2 + row_b] = (bcc2 + (c_tail_rem > 0 ? s_tail_lds[row_local_b][2] : 0.0f)) * scale; }
+        }
+        if (count > 3u) {
+            const uint32_t e3 = pair.entries[3];
+            const uint32_t d3 = mmid_compact_entry_slot(e3) * stride_channel_dst + mmid_compact_entry_token(e3) * stride_col_dst;
+            if (ok_a) { dst[d3 + row_a] = (acc3 + (c_tail_rem > 0 ? s_tail_lds[row_local_a][3] : 0.0f)) * scale; }
+            if (ok_b) { dst[d3 + row_b] = (bcc3 + (c_tail_rem > 0 ? s_tail_lds[row_local_b][3] : 0.0f)) * scale; }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(vx_ptr, vy_ptr, pairs_ptr, n_pairs_ptr, x_scale_ptr, dst_ptr,
+        ncols_x, nchannels_y, nrows_x, stride_row_x, stride_col_y, stride_col_dst,
+        stride_channel_x, stride_channel_y, stride_channel_dst);
+    NO_DEVICE_CODE;
+#endif
+}
+
+static void launch_moe_nvfp4_compact(
+        const void * vx, const void * vy,
+        const mmid_compact_pair * pairs, const uint32_t * n_pairs,
+        const float * x_scale, float * dst,
+        const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
+        const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
+        const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
+        const int max_pairs, cudaStream_t stream) {
+    const uint32_t n_halves = ncols_x / 32u;
+    const dim3 block_dims(64u, 4u, 1u);
+    if (n_halves <= 48u && (n_halves % 32u) == 4u && n_halves >= 36u) {
+        const dim3 block_nums((nrows_x + 15u) / 16u, static_cast<uint32_t>(max_pairs), 1u);
+        const ggml_cuda_kernel_launch_params lp(block_nums, block_dims, 0, stream);
+        ggml_cuda_kernel_launch(mul_mat_vec_q_nvfp4_wpr_compact<true, 4>, lp,
+            vx, vy, pairs, n_pairs, x_scale, dst, ncols_x, nchannels_y, nrows_x,
+            stride_row_x, stride_col_y, stride_col_dst, stride_channel_x, stride_channel_y, stride_channel_dst);
+    } else if (n_halves <= 48u && (n_halves % 32u) == 0u && n_halves >= 32u) {
+        const dim3 block_nums((nrows_x + 15u) / 16u, static_cast<uint32_t>(max_pairs), 1u);
+        const ggml_cuda_kernel_launch_params lp(block_nums, block_dims, 0, stream);
+        ggml_cuda_kernel_launch(mul_mat_vec_q_nvfp4_wpr_compact<true, 0>, lp,
+            vx, vy, pairs, n_pairs, x_scale, dst, ncols_x, nchannels_y, nrows_x,
+            stride_row_x, stride_col_y, stride_col_dst, stride_channel_x, stride_channel_y, stride_channel_dst);
+    } else if (n_halves >= 72u && (n_halves % 64u) == 8u) {
+        const dim3 block_nums((nrows_x + 7u) / 8u, static_cast<uint32_t>(max_pairs), 1u);
+        const ggml_cuda_kernel_launch_params lp(block_nums, block_dims, 0, stream);
+        ggml_cuda_kernel_launch(mul_mat_vec_q_nvfp4_wpr_compact<false, 8>, lp,
+            vx, vy, pairs, n_pairs, x_scale, dst, ncols_x, nchannels_y, nrows_x,
+            stride_row_x, stride_col_y, stride_col_dst, stride_channel_x, stride_channel_y, stride_channel_dst);
+    } else {
+        const dim3 block_nums((nrows_x + 7u) / 8u, static_cast<uint32_t>(max_pairs), 1u);
+        const ggml_cuda_kernel_launch_params lp(block_nums, block_dims, 0, stream);
+        ggml_cuda_kernel_launch(mul_mat_vec_q_nvfp4_wpr_compact<false, 0>, lp,
+            vx, vy, pairs, n_pairs, x_scale, dst, ncols_x, nchannels_y, nrows_x,
+            stride_row_x, stride_col_y, stride_col_dst, stride_channel_x, stride_channel_y, stride_channel_dst);
+    }
+}
+
 static bool ggml_cuda_try_mul_mat_vec_q_moe_compact_wpr(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0, const void * src1_q8_1, const ggml_tensor * ids, float * dst_d,
@@ -3569,6 +4127,15 @@ static bool ggml_cuda_try_mul_mat_vec_q_moe_compact_wpr(
         case GGML_TYPE_MXFP4:
             launch_moe_vdr4_compact<GGML_TYPE_MXFP4>(
                 src0->data, src1_q8_1, pairs_ptr, n_pairs_ptr, dst_d,
+                ne00, nchannels_y_fd, ne01, s01, stride_col_y, stride_col_dst,
+                s02, stride_channel_y, stride_channel_dst, max_pairs, stream);
+            return true;
+        case GGML_TYPE_NVFP4:
+            if (!ggml_cuda_nvfp4_wpr_enabled()) {
+                return false;
+            }
+            launch_moe_nvfp4_compact(
+                src0->data, src1_q8_1, pairs_ptr, n_pairs_ptr, nullptr, dst_d,
                 ne00, nchannels_y_fd, ne01, s01, stride_col_y, stride_col_dst,
                 s02, stride_channel_y, stride_channel_dst, max_pairs, stream);
             return true;
@@ -4292,6 +4859,15 @@ static bool ggml_cuda_try_mul_mat_vec_q_moe_compact_wpr_fused(
                 ne00, ne01, nchannels_y_fd, s01, stride_col_y, stride_col_dst,
                 s02, stride_channel_y, stride_channel_dst, x_bias_stride, gate_bias_stride, fusion_local.glu_op, max_pairs, stream);
             return true;
+        case GGML_TYPE_NVFP4:
+            if (!ggml_cuda_nvfp4_wpr_enabled()) {
+                return false;
+            }
+            launch_moe_nvfp4_compact(
+                src0->data, src1_q8_1, pairs_ptr, n_pairs_ptr, (const float *) fusion_local.x_scale, dst_d,
+                ne00, nchannels_y_fd, ne01, s01, stride_col_y, stride_col_dst,
+                s02, stride_channel_y, stride_channel_dst, max_pairs, stream);
+            return true;
         default:
             return false;
     }
@@ -4450,6 +5026,45 @@ static void mul_mat_vec_q_moe_launch(
         const int warp_size, const int nchannels_dst, cudaStream_t stream) {
 
 #if defined(GGML_USE_HIP)
+    // INK2-NVFP4-CDNA2-WPR-1: CDNA2 (gfx90a) shared-y + packed-tail multi-token MoE kernel for NVFP4.
+    if constexpr (type == GGML_TYPE_NVFP4) {
+        const int device = ggml_cuda_get_device();
+        const int cc     = ggml_cuda_info().devices[device].cc;
+        if (cc == GGML_CUDA_CC_CDNA2 && warp_size == 64 && ncols_x >= 1024 && ggml_cuda_nvfp4_wpr_enabled()) {
+            const uint32_t n_halves = ncols_x / 32u;
+            const dim3 block_dims(64, 4, 1);
+            if (n_halves <= 48u && (n_halves % 32u) == 4u && n_halves >= 36u) {
+                const dim3 block_nums((nrows_x + 15) / 16, nchannels_dst, ncols_dst);
+                const ggml_cuda_kernel_launch_params lp(block_nums, block_dims, 0, stream);
+                ggml_cuda_kernel_launch(mul_mat_vec_q_nvfp4_wpr_moe<true, 4>, lp,
+                    vx, vy, ids, dst, ncols_x, nchannels_y, nrows_x,
+                    stride_row_x, stride_col_y, stride_col_dst,
+                    stride_channel_x, stride_channel_y, stride_channel_dst, ids_stride);
+            } else if (n_halves <= 48u && (n_halves % 32u) == 0u && n_halves >= 32u) {
+                const dim3 block_nums((nrows_x + 15) / 16, nchannels_dst, ncols_dst);
+                const ggml_cuda_kernel_launch_params lp(block_nums, block_dims, 0, stream);
+                ggml_cuda_kernel_launch(mul_mat_vec_q_nvfp4_wpr_moe<true, 0>, lp,
+                    vx, vy, ids, dst, ncols_x, nchannels_y, nrows_x,
+                    stride_row_x, stride_col_y, stride_col_dst,
+                    stride_channel_x, stride_channel_y, stride_channel_dst, ids_stride);
+            } else if (n_halves >= 72u && (n_halves % 64u) == 8u) {
+                const dim3 block_nums((nrows_x + 7) / 8, nchannels_dst, ncols_dst);
+                const ggml_cuda_kernel_launch_params lp(block_nums, block_dims, 0, stream);
+                ggml_cuda_kernel_launch(mul_mat_vec_q_nvfp4_wpr_moe<false, 8>, lp,
+                    vx, vy, ids, dst, ncols_x, nchannels_y, nrows_x,
+                    stride_row_x, stride_col_y, stride_col_dst,
+                    stride_channel_x, stride_channel_y, stride_channel_dst, ids_stride);
+            } else {
+                const dim3 block_nums((nrows_x + 7) / 8, nchannels_dst, ncols_dst);
+                const ggml_cuda_kernel_launch_params lp(block_nums, block_dims, 0, stream);
+                ggml_cuda_kernel_launch(mul_mat_vec_q_nvfp4_wpr_moe<false, 0>, lp,
+                    vx, vy, ids, dst, ncols_x, nchannels_y, nrows_x,
+                    stride_row_x, stride_col_y, stride_col_dst,
+                    stride_channel_x, stride_channel_y, stride_channel_dst, ids_stride);
+            }
+            return;
+        }
+    }
     // INK2-MMVQ-CDNA2-MOE-PACKED-WPR-V2: CDNA2 (gfx90a) shared-y + packed-tail multi-token MoE kernels.
     if constexpr (type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q4_0 || type == GGML_TYPE_MXFP4) {
         const int device = ggml_cuda_get_device();
@@ -4631,6 +5246,52 @@ static void mul_mat_vec_q_switch_ncols_dst(
             constexpr int c_ncols_dst = 1;
 
 #if defined(GGML_USE_HIP)
+            // INK2-NVFP4-CDNA2-WPR-1 (ncols_dst == 1): zero-barrier packed-tail CDNA2 WPR for NVFP4
+            // (dense or MoE ids, with or without per-expert/scalar x_scale fusion).
+            if constexpr (type == GGML_TYPE_NVFP4) {
+                const bool scale_only_or_plain = fusion.gate == nullptr && fusion.x_bias == nullptr &&
+                    fusion.gate_bias == nullptr && fusion.gate_scale == nullptr;
+                if (cc == GGML_CUDA_CC_CDNA2 && warp_size == 64 && scale_only_or_plain &&
+                    ncols_x >= 1024 && ggml_cuda_nvfp4_wpr_enabled()) {
+                    const uint32_t n_halves = ncols_x / 32u;
+                    const dim3 block_dims(64, 4, 1);
+                    const float * x_scale_d = (const float *) fusion.x_scale;
+                    if (n_halves <= 48u && (n_halves % 32u) == 4u && n_halves >= 36u) {
+                        const dim3 block_nums((nrows_x + 15) / 16, nchannels_dst, nsamples_dst);
+                        const ggml_cuda_kernel_launch_params lp(block_nums, block_dims, 0, stream);
+                        ggml_cuda_kernel_launch(mul_mat_vec_q_nvfp4_wpr_m1<true, 4>, lp,
+                            vx, vy, ids, x_scale_d, dst, ncols_x, nrows_x, nchannels_y_fd,
+                            stride_row_x, stride_col_dst, channel_ratio_fd,
+                            stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
+                            stride_sample_x, stride_sample_y, stride_sample_dst);
+                    } else if (n_halves <= 48u && (n_halves % 32u) == 0u && n_halves >= 32u) {
+                        const dim3 block_nums((nrows_x + 15) / 16, nchannels_dst, nsamples_dst);
+                        const ggml_cuda_kernel_launch_params lp(block_nums, block_dims, 0, stream);
+                        ggml_cuda_kernel_launch(mul_mat_vec_q_nvfp4_wpr_m1<true, 0>, lp,
+                            vx, vy, ids, x_scale_d, dst, ncols_x, nrows_x, nchannels_y_fd,
+                            stride_row_x, stride_col_dst, channel_ratio_fd,
+                            stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
+                            stride_sample_x, stride_sample_y, stride_sample_dst);
+                    } else if (n_halves >= 72u && (n_halves % 64u) == 8u) {
+                        const dim3 block_nums((nrows_x + 7) / 8, nchannels_dst, nsamples_dst);
+                        const ggml_cuda_kernel_launch_params lp(block_nums, block_dims, 0, stream);
+                        ggml_cuda_kernel_launch(mul_mat_vec_q_nvfp4_wpr_m1<false, 8>, lp,
+                            vx, vy, ids, x_scale_d, dst, ncols_x, nrows_x, nchannels_y_fd,
+                            stride_row_x, stride_col_dst, channel_ratio_fd,
+                            stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
+                            stride_sample_x, stride_sample_y, stride_sample_dst);
+                    } else {
+                        const dim3 block_nums((nrows_x + 7) / 8, nchannels_dst, nsamples_dst);
+                        const ggml_cuda_kernel_launch_params lp(block_nums, block_dims, 0, stream);
+                        ggml_cuda_kernel_launch(mul_mat_vec_q_nvfp4_wpr_m1<false, 0>, lp,
+                            vx, vy, ids, x_scale_d, dst, ncols_x, nrows_x, nchannels_y_fd,
+                            stride_row_x, stride_col_dst, channel_ratio_fd,
+                            stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
+                            stride_sample_x, stride_sample_y, stride_sample_dst);
+                    }
+                    return;
+                }
+            }
             // INK2-MMVQ-CDNA2-MOE-PACKED-WPR-V2 (ncols_dst == 1): eliminate 56.25% tail-lane waste on
             // K=1152 (36 = 32+4 vdr4 blocks) and K=2304 (9 = 8+1 qk256 superblocks) at n=1 decode too.
             if constexpr (type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q4_0 || type == GGML_TYPE_MXFP4) {
@@ -5467,13 +6128,15 @@ void ggml_cuda_mul_mat_vec_q(
     const bool cache_eligible = ctx.curr_stream_no == 0 && moe_reuse_ok && dense_rows_ok &&
         (src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K ||
          src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_MXFP4 ||
+         src0->type == GGML_TYPE_NVFP4 ||
          src0->type == GGML_TYPE_IQ1_S || src0->type == GGML_TYPE_IQ2_XXS || src0->type == GGML_TYPE_IQ2_XS ||
          src0->type == GGML_TYPE_IQ2_S || src0->type == GGML_TYPE_IQ3_XXS || src0->type == GGML_TYPE_IQ3_S ||
          src0->type == GGML_TYPE_IQ4_NL || src0->type == GGML_TYPE_IQ4_XS) &&
         ne13 == 1;
     const int ds_mode = (src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_Q4_0 ||
                          src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K ||
-                         src0->type == GGML_TYPE_MXFP4 || src0->type == GGML_TYPE_IQ4_NL ||
+                         src0->type == GGML_TYPE_MXFP4 || src0->type == GGML_TYPE_NVFP4 ||
+                         src0->type == GGML_TYPE_IQ4_NL ||
                          src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_IQ3_S ||
                          src0->type == GGML_TYPE_IQ3_XXS || src0->type == GGML_TYPE_IQ2_S ||
                          src0->type == GGML_TYPE_IQ2_XS || src0->type == GGML_TYPE_IQ2_XXS) ? 0

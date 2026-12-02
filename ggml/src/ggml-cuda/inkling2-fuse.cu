@@ -1651,8 +1651,8 @@ static __global__ void k_ink2_ctrl_apply_batched(
             if (row0 + i < E) {
                 for (int dt = 0; dt < nt; ++dt) {
                     const float gl    = s_gate[dt * WAVE + lane];
-                    const float g_sum = warp_reduce_sum<WAVE, true>(wgl[i] * gl);
-                    const float f_sum = warp_reduce_sum<WAVE, true>(wfl[i] * gl);
+                    const float g_sum = warp_reduce_sum<WAVE, false>(wgl[i] * gl);
+                    const float f_sum = warp_reduce_sum<WAVE, false>(wfl[i] * gl);
                     if (lane == dt * RPW + i) {
                         my_g = g_sum;
                         my_f = f_sum;

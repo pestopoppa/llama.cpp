@@ -392,6 +392,148 @@ static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
 
     return sum;
 }
+
+#if defined(GGML_USE_HIP)
+// CDNA2/HIP branchless bit-exact IEEE-754 UE4M3->FP32 (0/256 mismatches vs ldexpf, 0 branches).
+static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32_cdna2_fast(uint8_t x) {
+    const uint32_t exp       = (x >> 3) & 0xFu;
+    const uint32_t man       = x & 0x7u;
+    const uint32_t norm_bits = ((exp + 119u) << 23) | (man << 20);
+    const float    res       = (exp == 0u) ? (static_cast<float>(man) * (1.0f / 1024.0f)) : __uint_as_float(norm_bits);
+    return (x == 0x7Fu) ? 0.0f : res;
+}
+
+// CDNA2 half-block (32-element = 1 block_q8_1) NVFP4 dot product for WPR / packed-tail MoE kernels.
+// Loads all 16 weight bytes for the half-block in one 128-bit load + 2 UE4M3 scales, factorizing d8 once.
+static __device__ __forceinline__ float vec_dot_nvfp4_q8_1_cdna2_half(
+        const void * __restrict__ vbq,
+        const block_q8_1 * __restrict__ bq8,
+        const int kbx_row,
+        const int half_blk) {
+    const block_nvfp4 * bq4 = (const block_nvfp4 *) vbq + kbx_row;
+    const int * q8 = (const int *) bq8->qs;
+
+    using nvfp4_u32x4_t = __attribute__((ext_vector_type(4))) uint32_t;
+    nvfp4_u32x4_t aux_q4;
+    __builtin_memcpy(&aux_q4, bq4->qs + (half_blk << 4), sizeof(aux_q4));
+
+    const int is0 = half_blk << 1;
+    const int2 v0 = get_int_from_table_16(static_cast<int>(aux_q4[0]), kvalues_mxfp4);
+    const int2 v1 = get_int_from_table_16(static_cast<int>(aux_q4[1]), kvalues_mxfp4);
+    int sumi0 = ggml_cuda_dp4a(v0.x, q8[0], 0);
+    sumi0     = ggml_cuda_dp4a(v0.y, q8[2], sumi0);
+    sumi0     = ggml_cuda_dp4a(v1.x, q8[1], sumi0);
+    sumi0     = ggml_cuda_dp4a(v1.y, q8[3], sumi0);
+
+    const int2 v2 = get_int_from_table_16(static_cast<int>(aux_q4[2]), kvalues_mxfp4);
+    const int2 v3 = get_int_from_table_16(static_cast<int>(aux_q4[3]), kvalues_mxfp4);
+    int sumi1 = ggml_cuda_dp4a(v2.x, q8[4], 0);
+    sumi1     = ggml_cuda_dp4a(v2.y, q8[6], sumi1);
+    sumi1     = ggml_cuda_dp4a(v3.x, q8[5], sumi1);
+    sumi1     = ggml_cuda_dp4a(v3.y, q8[7], sumi1);
+
+    const float d0 = ggml_cuda_ue4m3_to_fp32_cdna2_fast(bq4->d[is0 + 0]);
+    const float d1 = ggml_cuda_ue4m3_to_fp32_cdna2_fast(bq4->d[is0 + 1]);
+    return __low2float(bq8->ds) * (d0 * float(sumi0) + d1 * float(sumi1));
+}
+
+// CDNA2 G=4 expert-grouped half-block NVFP4 dot product: loads & dequants weight half-block ONCE,
+// reuses across count in [1..4] tokens sharing the same expert.
+static __device__ __forceinline__ void vec_dot_nvfp4_q8_1_cdna2_half_g4(
+        const void * __restrict__ vbq,
+        const block_q8_1 * __restrict__ y0,
+        const block_q8_1 * __restrict__ y1,
+        const block_q8_1 * __restrict__ y2,
+        const block_q8_1 * __restrict__ y3,
+        const uint32_t count,
+        const int kbx_row,
+        const int half_blk,
+        float & acc0, float & acc1, float & acc2, float & acc3) {
+    const block_nvfp4 * bq4 = (const block_nvfp4 *) vbq + kbx_row;
+    using nvfp4_u32x4_t = __attribute__((ext_vector_type(4))) uint32_t;
+    nvfp4_u32x4_t aux_q4;
+    __builtin_memcpy(&aux_q4, bq4->qs + (half_blk << 4), sizeof(aux_q4));
+
+    const int is0 = half_blk << 1;
+    const float d0 = ggml_cuda_ue4m3_to_fp32_cdna2_fast(bq4->d[is0 + 0]);
+    const float d1 = ggml_cuda_ue4m3_to_fp32_cdna2_fast(bq4->d[is0 + 1]);
+
+    // Sub-block 0 (elements 0..15)
+    {
+        const int2 v0 = get_int_from_table_16(static_cast<int>(aux_q4[0]), kvalues_mxfp4);
+        const int2 v1 = get_int_from_table_16(static_cast<int>(aux_q4[1]), kvalues_mxfp4);
+        {
+            const int * q8 = (const int *) y0->qs;
+            int s = ggml_cuda_dp4a(v0.x, q8[0], 0);
+            s     = ggml_cuda_dp4a(v0.y, q8[2], s);
+            s     = ggml_cuda_dp4a(v1.x, q8[1], s);
+            s     = ggml_cuda_dp4a(v1.y, q8[3], s);
+            acc0 += (d0 * __low2float(y0->ds)) * float(s);
+        }
+        if (count > 1u) {
+            const int * q8 = (const int *) y1->qs;
+            int s = ggml_cuda_dp4a(v0.x, q8[0], 0);
+            s     = ggml_cuda_dp4a(v0.y, q8[2], s);
+            s     = ggml_cuda_dp4a(v1.x, q8[1], s);
+            s     = ggml_cuda_dp4a(v1.y, q8[3], s);
+            acc1 += (d0 * __low2float(y1->ds)) * float(s);
+        }
+        if (count > 2u) {
+            const int * q8 = (const int *) y2->qs;
+            int s = ggml_cuda_dp4a(v0.x, q8[0], 0);
+            s     = ggml_cuda_dp4a(v0.y, q8[2], s);
+            s     = ggml_cuda_dp4a(v1.x, q8[1], s);
+            s     = ggml_cuda_dp4a(v1.y, q8[3], s);
+            acc2 += (d0 * __low2float(y2->ds)) * float(s);
+        }
+        if (count > 3u) {
+            const int * q8 = (const int *) y3->qs;
+            int s = ggml_cuda_dp4a(v0.x, q8[0], 0);
+            s     = ggml_cuda_dp4a(v0.y, q8[2], s);
+            s     = ggml_cuda_dp4a(v1.x, q8[1], s);
+            s     = ggml_cuda_dp4a(v1.y, q8[3], s);
+            acc3 += (d0 * __low2float(y3->ds)) * float(s);
+        }
+    }
+    // Sub-block 1 (elements 16..31)
+    {
+        const int2 v2 = get_int_from_table_16(static_cast<int>(aux_q4[2]), kvalues_mxfp4);
+        const int2 v3 = get_int_from_table_16(static_cast<int>(aux_q4[3]), kvalues_mxfp4);
+        {
+            const int * q8 = (const int *) y0->qs;
+            int s = ggml_cuda_dp4a(v2.x, q8[4], 0);
+            s     = ggml_cuda_dp4a(v2.y, q8[6], s);
+            s     = ggml_cuda_dp4a(v3.x, q8[5], s);
+            s     = ggml_cuda_dp4a(v3.y, q8[7], s);
+            acc0 += (d1 * __low2float(y0->ds)) * float(s);
+        }
+        if (count > 1u) {
+            const int * q8 = (const int *) y1->qs;
+            int s = ggml_cuda_dp4a(v2.x, q8[4], 0);
+            s     = ggml_cuda_dp4a(v2.y, q8[6], s);
+            s     = ggml_cuda_dp4a(v3.x, q8[5], s);
+            s     = ggml_cuda_dp4a(v3.y, q8[7], s);
+            acc1 += (d1 * __low2float(y1->ds)) * float(s);
+        }
+        if (count > 2u) {
+            const int * q8 = (const int *) y2->qs;
+            int s = ggml_cuda_dp4a(v2.x, q8[4], 0);
+            s     = ggml_cuda_dp4a(v2.y, q8[6], s);
+            s     = ggml_cuda_dp4a(v3.x, q8[5], s);
+            s     = ggml_cuda_dp4a(v3.y, q8[7], s);
+            acc2 += (d1 * __low2float(y2->ds)) * float(s);
+        }
+        if (count > 3u) {
+            const int * q8 = (const int *) y3->qs;
+            int s = ggml_cuda_dp4a(v2.x, q8[4], 0);
+            s     = ggml_cuda_dp4a(v2.y, q8[6], s);
+            s     = ggml_cuda_dp4a(v3.x, q8[5], s);
+            s     = ggml_cuda_dp4a(v3.y, q8[7], s);
+            acc3 += (d1 * __low2float(y3->ds)) * float(s);
+        }
+    }
+}
+#endif // defined(GGML_USE_HIP)
 #define VDR_Q2_K_Q8_1_MMVQ 1
 #define VDR_Q2_K_Q8_1_MMQ  4
 

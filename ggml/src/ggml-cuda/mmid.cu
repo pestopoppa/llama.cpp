@@ -266,6 +266,14 @@ bool ggml_cuda_mmid_compact_wpr_enabled() {
 #endif
 }
 
+static bool ggml_cuda_mmid_nvfp4_wpr_enabled() {
+    static const bool enabled = []() {
+        const char * e = std::getenv("GGML_HIP_NVFP4_WPR");
+        return (e == nullptr || e[0] == '\0') ? true : (std::atoi(e) != 0);
+    }();
+    return enabled;
+}
+
 bool ggml_cuda_mmid_compact_wpr_applies(
         const ggml_type type,
         const int64_t   ne00,
@@ -274,6 +282,9 @@ bool ggml_cuda_mmid_compact_wpr_applies(
         const int       cc) {
 #if defined(GGML_USE_HIP)
     if (cc != GGML_CUDA_CC_CDNA2) {
+        return false;
+    }
+    if (type == GGML_TYPE_NVFP4 && !ggml_cuda_mmid_nvfp4_wpr_enabled()) {
         return false;
     }
     return ggml_mmid_compact_detail::compact_wpr_plan_applies(
@@ -313,6 +324,14 @@ bool ggml_cuda_mmid_compact_wpr_fusion_applies(
 #if defined(GGML_USE_HIP)
     if (cc != GGML_CUDA_CC_CDNA2 || warp_size != 64 ||
         src0 == nullptr || src1 == nullptr || dst == nullptr || fusion == nullptr) {
+        return false;
+    }
+    if (src0->type == GGML_TYPE_NVFP4 && !ggml_cuda_mmid_nvfp4_wpr_enabled()) {
+        return false;
+    }
+    if (fusion->x_scale != nullptr &&
+        (src0->type != GGML_TYPE_NVFP4 || fusion->x_scale->type != GGML_TYPE_F32 ||
+         !ggml_is_contiguous(fusion->x_scale) || ggml_nelements(fusion->x_scale) != src0->ne[2])) {
         return false;
     }
     if (fusion->gate != nullptr &&
