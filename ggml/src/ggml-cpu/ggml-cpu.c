@@ -1346,12 +1346,12 @@ static inline void ggml_mul_mat_chunk_plan(
 
 static inline bool ggml_cpu_rowexact_batch(const struct ggml_compute_params * params, int64_t ne11);
 
-// Zen5 AVX-512 VNNI 4-row Q8_0 GEMV gate:
-//   default / 1 = auto (enabled for nth <= 32, where 4-row streaming wins on L2/L3 + DRAM; defers at 48T/96T
-//                 where 192+ concurrent DRAM streams on DDR5-5600 favor 1-row/2-row streaming)
-//   2           = force ON for any thread count (for A/B testing)
+// Zen5 AVX-512 VNNI multi-row Q8_0 GEMV gate:
+//   default / 1 = auto (4-row for nth <= 32; defers at 48T/96T until 2-row ABBA proves win)
+//   2           = force 4-row for any thread count
+//   3           = force 2-row for any thread count (96 streams at 48T instead of 192)
 //   0           = disabled everywhere
-static inline bool ggml_cpu_q8_0_4row_zmm_enabled(int nth) {
+static inline int ggml_cpu_q8_0_zmm_rows(int nth) {
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512F__) && defined(__F16C__)
     static int mode = -1;
     if (mode < 0) {
@@ -1362,13 +1362,16 @@ static inline bool ggml_cpu_q8_0_4row_zmm_enabled(int nth) {
             mode = atoi(e);
         }
     }
-    if (mode >= 2) {
-        return true;
+    if (mode == 3) {
+        return 2;
     }
-    return mode == 1 && nth <= 32;
+    if (mode == 2) {
+        return 4;
+    }
+    return (mode == 1 && nth <= 32) ? 4 : 0;
 #else
     GGML_UNUSED(nth);
-    return false;
+    return 0;
 #endif
 }
 
@@ -1423,12 +1426,13 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     float tmp[32];
 
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512F__) && defined(__F16C__)
-    // Q8_0 4-row zmm GEMV: pack y once per (column, chunk) instead of once per 16 rows. Used for
+    // Q8_0 multi-row zmm GEMV: pack y once per (column, chunk) instead of once per 16 rows. Used for
     // single-column chunks (decode) and whenever rowexact batching is on, so every column of a
     // small batch goes through the identical kernel (bit-equal to n=1 decode).
-    if (type == GGML_TYPE_Q8_0 && num_rows_per_vec_dot == 1 && !params->use_ref &&
-        ggml_cpu_q8_0_4row_zmm_enabled(params->nth) &&
-        (ir1_end - ir1_start == 1 || ggml_cpu_rowexact_batch(params, ne11))) {
+    const int q8_zmm_rows = (type == GGML_TYPE_Q8_0 && num_rows_per_vec_dot == 1 && !params->use_ref &&
+        (ir1_end - ir1_start == 1 || ggml_cpu_rowexact_batch(params, ne11)))
+        ? ggml_cpu_q8_0_zmm_rows(params->nth) : 0;
+    if (q8_zmm_rows > 0) {
         for (int64_t ir1 = ir1_start; ir1 < ir1_end; ++ir1) {
             const int64_t i13 = (ir1 / (ne12 * ne1));
             const int64_t i12 = (ir1 - i13 * ne12 * ne1) / ne1;
@@ -1441,8 +1445,13 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                     ? (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size
                     : (i11 * nb11 + i12 * nb12 + i13 * nb13));
             float * dst_col = (float *) ((char *) dst->data + (i11 * nb1 + i12 * nb2 + i13 * nb3));
-            ggml_gemv_q8_0_q8_0_avx512(ne00, (int) (ir0_end - ir0_start), &dst_col[ir0_start],
-                    src0_row + ir0_start * nb01, nb01, src1_col);
+            if (q8_zmm_rows == 2) {
+                ggml_gemv_q8_0_q8_0_2row_avx512(ne00, (int) (ir0_end - ir0_start), &dst_col[ir0_start],
+                        src0_row + ir0_start * nb01, nb01, src1_col);
+            } else {
+                ggml_gemv_q8_0_q8_0_avx512(ne00, (int) (ir0_end - ir0_start), &dst_col[ir0_start],
+                        src0_row + ir0_start * nb01, nb01, src1_col);
+            }
         }
         return;
     }
@@ -2030,7 +2039,7 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     const size_t row_size,
     const bool src1_cont,
     const void * wdata,
-    const bool allow_q8_fast) {
+    const int q8_zmm_rows) {
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -2043,7 +2052,7 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     const int64_t blck_1 = 16;
 
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512F__) && defined(__F16C__)
-    if (type == GGML_TYPE_Q8_0 && allow_q8_fast &&
+    if (type == GGML_TYPE_Q8_0 && q8_zmm_rows > 0 &&
         (ir1_end - ir1_start == 1 || ggml_cpu_rowexact_n() > 0)) {
         for (int64_t ir1 = ir1_start; ir1 < ir1_end; ++ir1) {
             struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1);
@@ -2055,8 +2064,13 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
                 ? (i11      + i12*ne11)*row_size
                 : (i11*nb11 + i12*nb12));
             float * dst_col = (float *) ((char *) dst->data + (id*nb1 + i12*nb2));
-            ggml_gemv_q8_0_q8_0_avx512(ne00, (int) (ir0_end - ir0_start), &dst_col[ir0_start],
-                    src0_cur + ir0_start*nb01, nb01, src1_col);
+            if (q8_zmm_rows == 2) {
+                ggml_gemv_q8_0_q8_0_2row_avx512(ne00, (int) (ir0_end - ir0_start), &dst_col[ir0_start],
+                        src0_cur + ir0_start*nb01, nb01, src1_col);
+            } else {
+                ggml_gemv_q8_0_q8_0_avx512(ne00, (int) (ir0_end - ir0_start), &dst_col[ir0_start],
+                        src0_cur + ir0_start*nb01, nb01, src1_col);
+            }
         }
         return;
     }
@@ -2288,7 +2302,7 @@ static void ggml_compute_forward_mul_mat_id(
                         dst, src0, src1, ids, /*cur_a =*/ 0,
                         r - g0, re - g0, /*ir1_start =*/ 0, /*ir1_end =*/ 1,
                         src0_cur, b1_row + grp_start[g], row_size, src1_cont, wdata_used,
-                        !params->use_ref && ggml_cpu_q8_0_4row_zmm_enabled(params->nth)
+                        !params->use_ref ? ggml_cpu_q8_0_zmm_rows(params->nth) : 0
                     );
 
                     r = re;
@@ -2332,7 +2346,7 @@ static void ggml_compute_forward_mul_mat_id(
                     dst, src0, src1, ids, /*cur_a =*/ 0,
                     ir0_start, ir0_end, ir1_start, ir1_end,
                     src0_cur, b1_row + i, row_size, src1_cont, wdata_used,
-                    !params->use_ref && ggml_cpu_q8_0_4row_zmm_enabled(params->nth)
+                    !params->use_ref ? ggml_cpu_q8_0_zmm_rows(params->nth) : 0
                 );
             }
 
@@ -2489,7 +2503,7 @@ static void ggml_compute_forward_mul_mat_id(
                 dst, src0, src1, ids, cur_a,
                 ir0_start, ir0_end, ir1_start, ir1_end,
                 src0_cur, matrix_rows, row_size, src1_cont, wdata,
-                !params->use_ref && ggml_cpu_q8_0_4row_zmm_enabled(params->nth)
+                !params->use_ref ? ggml_cpu_q8_0_zmm_rows(params->nth) : 0
             );
 
             if (nth >= nchunk0 * nchunk1) {
@@ -4228,8 +4242,10 @@ struct ggml_cplan ggml_graph_plan(
                         // Per-thread: VKQ accmulator (DV), partial M, partial S + intra-thread scratch for V, Q and VKQ
                         // AKX-ALL-24: under GGML_CPU_FA_SPLIT_KV=1 the split path also takes verify batches of up to
                         // GGML_CPU_FA_SPLIT_KV_MAX_N rows, one partial per (head, row, chunk); sized unconditionally.
-                        const int64_t neq1  = node->src[0]->ne[1];
-                        const int64_t nrows = neq2 * ((neq1 >= 1 && neq1 <= GGML_CPU_FA_SPLIT_KV_MAX_N) ? neq1 : 1);
+                        const int64_t neq1   = node->src[0]->ne[1];
+                        const int64_t neq3   = node->src[0]->ne[3];
+                        const int64_t nq_tot = neq1 * neq3;
+                        const int64_t nrows  = neq2 * ((nq_tot >= 1 && nq_tot <= GGML_CPU_FA_SPLIT_KV_MAX_N) ? nq_tot : 1);
                         size_t n_chunks = n_tasks;
                         size_t decode   = sizeof(float)*(nrows*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
 
