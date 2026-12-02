@@ -226,6 +226,19 @@ static void ggml_compute_forward_dup_flt(
                         return;
                     }
                 }
+                if constexpr (std::is_same_v<src_t, float> && std::is_same_v<dst_t, ggml_fp16_t>) {
+                    // Wave11: Multi-threaded AVX-512 F32->F16 cast regardless of ne01 (e.g. DS41 comp_k/k_cand)
+                    if (ggml_is_contiguous(src0)) {
+                        const int64_t ne  = ggml_nelements(src0);
+                        const int64_t n16 = (ne + 15) / 16;
+                        const int64_t c0  = MIN(ne, ((n16 * ith) / nth) * 16);
+                        const int64_t c1  = MIN(ne, ((n16 * (ith + 1)) / nth) * 16);
+                        if (c0 < c1) {
+                            ggml_cpu_fp32_to_fp16((const float *) src0->data + c0, (ggml_fp16_t *) dst->data + c0, c1 - c0);
+                        }
+                        return;
+                    }
+                }
                 size_t id = 0;
                 dst_t * dst_ptr = (dst_t *) dst->data;
 
@@ -11588,6 +11601,9 @@ static inline void fa_sp_vacc_q8(float * VKQ, int64_t DV, const char * const * v
             a1[h] = _mm512_mul_ps(_mm512_loadu_ps(VKQ + h*DV + b*32 + 16), sc);
         }
         for (int m = 0; m < nv; ++m) {
+            if (m + 2 < nv) {
+                __builtin_prefetch((const fa_sp_q8blk *) vrows[m + 2] + b, 0, 1);
+            }
             const fa_sp_q8blk * vb = (const fa_sp_q8blk *) vrows[m] + b;
             const float dv = GGML_CPU_FP16_TO_FP32(vb->d);
             const __m512 i0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *) vb->qs)));
@@ -12290,11 +12306,29 @@ static bool ggml_cpu_try_flash_attn_ext_mqa512_f16(
         float        weights[8][BLK];
 
 #if defined(FA_SP_HAVE_Q8_SCORES)
-        alignas(64) fa_sp_q8blk qq_q8[8][16];
+        // Wave11: pre-pack 8 Q8_0 query heads once per group into 64B-aligned qs + pre-decoded FP32
+        // scales + int32 -16*sum(q) seeds for 512-bit ZMM paired-block XOR-0x80 vpdpbusd (eliminates
+        // 128x redundant FP16->FP32 decodes per K row and doubles SIMD width from 256-bit to 512-bit).
+        alignas(64) int8_t  qq_qs[8][512];
+        alignas(64) float   qq_d[8][16];
+        alignas(64) int32_t qq_seed[8][16];
         if (is_q8) {
+            alignas(64) fa_sp_q8blk qq_tmp[16];
             const auto from_float = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
+            const __m256i ones256 = _mm256_set1_epi8(1);
+            const __m256i zero256 = _mm256_setzero_si256();
             for (int h = 0; h < 8; ++h) {
-                from_float(pq[h], qq_q8[h], 512);
+                from_float(pq[h], qq_tmp, 512);
+                for (int b = 0; b < 16; ++b) {
+                    const __m256i qv = _mm256_loadu_si256((const __m256i *) qq_tmp[b].qs);
+                    _mm256_store_si256((__m256i *) (qq_qs[h] + b * 32), qv);
+                    qq_d[h][b] = GGML_CPU_FP16_TO_FP32(qq_tmp[b].d);
+                    const __m256i s8 = _mm256_dpbusd_epi32(zero256, ones256, qv);
+                    const __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(s8), _mm256_extracti128_si256(s8, 1));
+                    const __m128i s2 = _mm_add_epi32(s4, _mm_unpackhi_epi64(s4, s4));
+                    const int sum = _mm_cvtsi128_si32(s2) + _mm_extract_epi32(s2, 1);
+                    qq_seed[h][b] = -16 * sum;
+                }
             }
         }
 #endif
@@ -12333,17 +12367,55 @@ static bool ggml_cpu_try_flash_attn_ext_mqa512_f16(
                 continue;
             }
 
-            // 1) Shared K load across all 8 query heads (F16 or Q8_0 AVX-512 VNNI)
+            // 1) Shared K load across all 8 query heads (F16 or Q8_0 512-bit AVX-512 VNNI)
             for (int m = 0; m < nv; ++m) {
                 if (m + 2 < nv) {
                     __builtin_prefetch(krows[m + 2], 0, 1);
                     __builtin_prefetch(krows[m + 2] + 256, 0, 1);
                     __builtin_prefetch(krows[m + 2] + 512, 0, 1);
+                    if (!is_q8) {
+                        __builtin_prefetch(krows[m + 2] + 768, 0, 1);
+                    }
                 }
                 float dots[8];
 #if defined(FA_SP_HAVE_Q8_SCORES)
                 if (is_q8) {
-                    fa_sp_scores_q8<8>(krows[m], (const char *) qq_q8, sizeof(qq_q8[0]), 512, dots);
+                    const fa_sp_q8blk * kb = (const fa_sp_q8blk *) krows[m];
+                    const __m512i v128 = _mm512_set1_epi8((char) 0x80);
+                    __m512 s[8];
+                    for (int h = 0; h < 8; ++h) {
+                        s[h] = _mm512_setzero_ps();
+                    }
+                    for (int b = 0; b < 16; b += 2) {
+                        const __m512i k01 = _mm512_inserti32x8(
+                            _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *) kb[b + 0].qs)),
+                            _mm256_loadu_si256((const __m256i *) kb[b + 1].qs), 1);
+                        const __m512i uk01 = _mm512_xor_si512(k01, v128);
+                        const float dk0 = GGML_CPU_FP16_TO_FP32(kb[b + 0].d);
+                        const float dk1 = GGML_CPU_FP16_TO_FP32(kb[b + 1].d);
+                        for (int h = 0; h < 8; ++h) {
+                            const __m512i q01 = _mm512_load_si512((const void *) (qq_qs[h] + b * 32));
+                            const __m512i seed01 = _mm512_inserti32x8(
+                                _mm512_castsi256_si512(_mm256_set1_epi32(qq_seed[h][b + 0])),
+                                _mm256_set1_epi32(qq_seed[h][b + 1]), 1);
+                            const __m512i dot01 = _mm512_dpbusd_epi32(seed01, uk01, q01);
+                            const __m512 sc01 = _mm512_mask_blend_ps(
+                                0xFF00, _mm512_set1_ps(dk0 * qq_d[h][b + 0]), _mm512_set1_ps(dk1 * qq_d[h][b + 1]));
+                            s[h] = _mm512_fmadd_ps(sc01, _mm512_cvtepi32_ps(dot01), s[h]);
+                        }
+                    }
+                    const __m256 a0 = _mm256_add_ps(_mm512_castps512_ps256(s[0]), _mm512_extractf32x8_ps(s[0], 1));
+                    const __m256 a1 = _mm256_add_ps(_mm512_castps512_ps256(s[1]), _mm512_extractf32x8_ps(s[1], 1));
+                    const __m256 a2 = _mm256_add_ps(_mm512_castps512_ps256(s[2]), _mm512_extractf32x8_ps(s[2], 1));
+                    const __m256 a3 = _mm256_add_ps(_mm512_castps512_ps256(s[3]), _mm512_extractf32x8_ps(s[3], 1));
+                    const __m256 a4 = _mm256_add_ps(_mm512_castps512_ps256(s[4]), _mm512_extractf32x8_ps(s[4], 1));
+                    const __m256 a5 = _mm256_add_ps(_mm512_castps512_ps256(s[5]), _mm512_extractf32x8_ps(s[5], 1));
+                    const __m256 a6 = _mm256_add_ps(_mm512_castps512_ps256(s[6]), _mm512_extractf32x8_ps(s[6], 1));
+                    const __m256 a7 = _mm256_add_ps(_mm512_castps512_ps256(s[7]), _mm512_extractf32x8_ps(s[7], 1));
+                    const __m256 q0123 = _mm256_hadd_ps(_mm256_hadd_ps(a0, a1), _mm256_hadd_ps(a2, a3));
+                    const __m256 q4567 = _mm256_hadd_ps(_mm256_hadd_ps(a4, a5), _mm256_hadd_ps(a6, a7));
+                    _mm_storeu_ps(dots,     _mm_add_ps(_mm256_castps256_ps128(q0123), _mm256_extractf128_ps(q0123, 1)));
+                    _mm_storeu_ps(dots + 4, _mm_add_ps(_mm256_castps256_ps128(q4567), _mm256_extractf128_ps(q4567, 1)));
                 } else
 #endif
                 {
@@ -14742,8 +14814,11 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
 
 #if defined(__AVX512F__)
             if (gdn_fused_avx512) {
-                // Fused 2-pass AVX-512 state update (cuts 64 KiB/head L2/DRAM traffic 2.0-2.5x):
-                // Pass 1+2: s_out = s_src * decay  AND  delta[j] = (v[j] - dot(s_out[j], k)) * beta
+                // Wave11 fused 2-pass AVX-512 state update:
+                // Pass 1 (READ-ONLY): delta[j] = (v[j] - dot(s_src[j] * decay, k)) * beta
+                //   Avoids 108 MiB/tok (540 MiB/step MTP) of overwritten intermediate s_out stores.
+                // Pass 2: s_new = s_src * decay + delta[j] * k (stored once to s_out + optional NT-stream to curr_state_o)
+                //   AND attn_out[j] = dot(s_new, q) * scale. Bit-exact with Pass1->Pass2 store/reload.
                 const float * s_src = (skip_init_copy && t == 0) ? s_in : s_out;
                 const __m512 vdecay = _mm512_set1_ps(expf(g_d[0]));
                 for (int64_t j = 0; j < S_v; j += 4) {
@@ -14755,20 +14830,12 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                     const float * sr1 = s_src + (j + 1) * S_v;
                     const float * sr2 = s_src + (j + 2) * S_v;
                     const float * sr3 = s_src + (j + 3) * S_v;
-                    float *       so0 = s_out + (j + 0) * S_v;
-                    float *       so1 = s_out + (j + 1) * S_v;
-                    float *       so2 = s_out + (j + 2) * S_v;
-                    float *       so3 = s_out + (j + 3) * S_v;
                     for (int64_t i = 0; i < S_v; i += 16) {
                         const __m512 vk = _mm512_loadu_ps(k_d + i);
                         const __m512 s0 = _mm512_mul_ps(_mm512_loadu_ps(sr0 + i), vdecay);
                         const __m512 s1 = _mm512_mul_ps(_mm512_loadu_ps(sr1 + i), vdecay);
                         const __m512 s2 = _mm512_mul_ps(_mm512_loadu_ps(sr2 + i), vdecay);
                         const __m512 s3 = _mm512_mul_ps(_mm512_loadu_ps(sr3 + i), vdecay);
-                        _mm512_storeu_ps(so0 + i, s0);
-                        _mm512_storeu_ps(so1 + i, s1);
-                        _mm512_storeu_ps(so2 + i, s2);
-                        _mm512_storeu_ps(so3 + i, s3);
                         a0 = _mm512_fmadd_ps(s0, vk, a0);
                         a1 = _mm512_fmadd_ps(s1, vk, a1);
                         a2 = _mm512_fmadd_ps(s2, vk, a2);
@@ -14786,7 +14853,11 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                     }
                 }
 
-                // Pass 3+4: s_out += delta[j]*k (+ optional dual-store curr_state_o) AND attn_out[j] = dot(s_out[j], q)*scale
+                // Non-temporal streaming stores for write-only linear MTP snapshot buffers (par_d == nullptr)
+                // eliminate 540 MiB/step of RFO DRAM reads and preserve L3 residency for weights.
+                const bool do_snap = (curr_state_o != nullptr && curr_state_o != s_out);
+                const bool use_nt  = (do_snap && par_d == nullptr && (((uintptr_t) curr_state_o & 63u) == 0));
+
                 for (int64_t j = 0; j < S_v; j += 4) {
                     const __m512 d0 = _mm512_set1_ps(delta[j + 0]);
                     const __m512 d1 = _mm512_set1_ps(delta[j + 1]);
@@ -14796,11 +14867,15 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                     __m512 a1 = _mm512_setzero_ps();
                     __m512 a2 = _mm512_setzero_ps();
                     __m512 a3 = _mm512_setzero_ps();
-                    float * so0 = s_out + (j + 0) * S_v;
-                    float * so1 = s_out + (j + 1) * S_v;
-                    float * so2 = s_out + (j + 2) * S_v;
-                    float * so3 = s_out + (j + 3) * S_v;
-                    if (curr_state_o) {
+                    const float * sr0 = s_src + (j + 0) * S_v;
+                    const float * sr1 = s_src + (j + 1) * S_v;
+                    const float * sr2 = s_src + (j + 2) * S_v;
+                    const float * sr3 = s_src + (j + 3) * S_v;
+                    float *       so0 = s_out + (j + 0) * S_v;
+                    float *       so1 = s_out + (j + 1) * S_v;
+                    float *       so2 = s_out + (j + 2) * S_v;
+                    float *       so3 = s_out + (j + 3) * S_v;
+                    if (use_nt) {
                         float * co0 = curr_state_o + (j + 0) * S_v;
                         float * co1 = curr_state_o + (j + 1) * S_v;
                         float * co2 = curr_state_o + (j + 2) * S_v;
@@ -14808,10 +14883,31 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                         for (int64_t i = 0; i < S_v; i += 16) {
                             const __m512 vk = _mm512_loadu_ps(k_d + i);
                             const __m512 vq = _mm512_loadu_ps(q_d + i);
-                            const __m512 s0 = _mm512_fmadd_ps(vk, d0, _mm512_loadu_ps(so0 + i));
-                            const __m512 s1 = _mm512_fmadd_ps(vk, d1, _mm512_loadu_ps(so1 + i));
-                            const __m512 s2 = _mm512_fmadd_ps(vk, d2, _mm512_loadu_ps(so2 + i));
-                            const __m512 s3 = _mm512_fmadd_ps(vk, d3, _mm512_loadu_ps(so3 + i));
+                            const __m512 s0 = _mm512_fmadd_ps(vk, d0, _mm512_mul_ps(_mm512_loadu_ps(sr0 + i), vdecay));
+                            const __m512 s1 = _mm512_fmadd_ps(vk, d1, _mm512_mul_ps(_mm512_loadu_ps(sr1 + i), vdecay));
+                            const __m512 s2 = _mm512_fmadd_ps(vk, d2, _mm512_mul_ps(_mm512_loadu_ps(sr2 + i), vdecay));
+                            const __m512 s3 = _mm512_fmadd_ps(vk, d3, _mm512_mul_ps(_mm512_loadu_ps(sr3 + i), vdecay));
+                            _mm512_storeu_ps(so0 + i, s0); _mm512_stream_ps(co0 + i, s0);
+                            _mm512_storeu_ps(so1 + i, s1); _mm512_stream_ps(co1 + i, s1);
+                            _mm512_storeu_ps(so2 + i, s2); _mm512_stream_ps(co2 + i, s2);
+                            _mm512_storeu_ps(so3 + i, s3); _mm512_stream_ps(co3 + i, s3);
+                            a0 = _mm512_fmadd_ps(s0, vq, a0);
+                            a1 = _mm512_fmadd_ps(s1, vq, a1);
+                            a2 = _mm512_fmadd_ps(s2, vq, a2);
+                            a3 = _mm512_fmadd_ps(s3, vq, a3);
+                        }
+                    } else if (do_snap) {
+                        float * co0 = curr_state_o + (j + 0) * S_v;
+                        float * co1 = curr_state_o + (j + 1) * S_v;
+                        float * co2 = curr_state_o + (j + 2) * S_v;
+                        float * co3 = curr_state_o + (j + 3) * S_v;
+                        for (int64_t i = 0; i < S_v; i += 16) {
+                            const __m512 vk = _mm512_loadu_ps(k_d + i);
+                            const __m512 vq = _mm512_loadu_ps(q_d + i);
+                            const __m512 s0 = _mm512_fmadd_ps(vk, d0, _mm512_mul_ps(_mm512_loadu_ps(sr0 + i), vdecay));
+                            const __m512 s1 = _mm512_fmadd_ps(vk, d1, _mm512_mul_ps(_mm512_loadu_ps(sr1 + i), vdecay));
+                            const __m512 s2 = _mm512_fmadd_ps(vk, d2, _mm512_mul_ps(_mm512_loadu_ps(sr2 + i), vdecay));
+                            const __m512 s3 = _mm512_fmadd_ps(vk, d3, _mm512_mul_ps(_mm512_loadu_ps(sr3 + i), vdecay));
                             _mm512_storeu_ps(so0 + i, s0); _mm512_storeu_ps(co0 + i, s0);
                             _mm512_storeu_ps(so1 + i, s1); _mm512_storeu_ps(co1 + i, s1);
                             _mm512_storeu_ps(so2 + i, s2); _mm512_storeu_ps(co2 + i, s2);
@@ -14825,10 +14921,10 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                         for (int64_t i = 0; i < S_v; i += 16) {
                             const __m512 vk = _mm512_loadu_ps(k_d + i);
                             const __m512 vq = _mm512_loadu_ps(q_d + i);
-                            const __m512 s0 = _mm512_fmadd_ps(vk, d0, _mm512_loadu_ps(so0 + i));
-                            const __m512 s1 = _mm512_fmadd_ps(vk, d1, _mm512_loadu_ps(so1 + i));
-                            const __m512 s2 = _mm512_fmadd_ps(vk, d2, _mm512_loadu_ps(so2 + i));
-                            const __m512 s3 = _mm512_fmadd_ps(vk, d3, _mm512_loadu_ps(so3 + i));
+                            const __m512 s0 = _mm512_fmadd_ps(vk, d0, _mm512_mul_ps(_mm512_loadu_ps(sr0 + i), vdecay));
+                            const __m512 s1 = _mm512_fmadd_ps(vk, d1, _mm512_mul_ps(_mm512_loadu_ps(sr1 + i), vdecay));
+                            const __m512 s2 = _mm512_fmadd_ps(vk, d2, _mm512_mul_ps(_mm512_loadu_ps(sr2 + i), vdecay));
+                            const __m512 s3 = _mm512_fmadd_ps(vk, d3, _mm512_mul_ps(_mm512_loadu_ps(sr3 + i), vdecay));
                             _mm512_storeu_ps(so0 + i, s0);
                             _mm512_storeu_ps(so1 + i, s1);
                             _mm512_storeu_ps(so2 + i, s2);
@@ -14849,6 +14945,9 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                     for (int r = 0; r < 4; ++r) {
                         attn_data[j + r] = sum[r] * scale;
                     }
+                }
+                if (use_nt) {
+                    _mm_sfence();
                 }
                 attn_data += S_v * H; // advance to next token
                 continue;
@@ -16218,7 +16317,7 @@ void ggml_compute_forward_lightning_indexer(
         // - Early-exit on -inf mask (0xFC00) without touching K
         // - Block up to 4 tokens (ik outer, t inner) to reuse K across batched tokens
         if (n_embd == 128 && (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_F32)) {
-            constexpr int TBLK = 4;
+            constexpr int TBLK = 8;
             for (int t0 = 0; t0 < n_tokens; t0 += TBLK) {
                 const int tn = MIN(TBLK, n_tokens - t0);
                 const float       * w_rows[TBLK];
@@ -16382,6 +16481,63 @@ void ggml_compute_forward_lightning_indexer(
     }
 }
 
+#if defined(__AVX512F__)
+// Wave11: Compile-time NC tile with BR=16-row L1D staging + 4-way SIMD horizontal reduce +
+// full 64B cache-line flush. Eliminates 3x pooled re-read at ne11=20 (Q38FN MTP D5 indexer)
+// AND avoids 64 KiB 20-way L1D set-aliasing conflicts on dst_stride=16384*4.
+template <int NC>
+static inline void mul_mat_f32_avx512_tile(
+        const float * w_base, const float * x_col0, float * y_col0,
+        int64_t ne00, size_t dst_stride, int64_t r0, int64_t r1) {
+    static_assert(NC >= 4 && NC <= 20 && (NC % 4) == 0);
+    alignas(64) float tmp[NC][16];
+    const size_t x_stride = (size_t) ne00;
+    for (int64_t rb = r0; rb < r1; rb += 16) {
+        const int64_t br = (r1 - rb) < 16 ? (r1 - rb) : 16;
+        for (int64_t ri = 0; ri < br; ++ri) {
+            const float * wr = w_base + (size_t) (rb + ri) * x_stride;
+            __m512 acc[NC];
+            for (int c = 0; c < NC; ++c) {
+                acc[c] = _mm512_setzero_ps();
+            }
+            for (int64_t k = 0; k < ne00; k += 16) {
+                const __m512 vw = _mm512_loadu_ps(wr + k);
+                const float * xk = x_col0 + k;
+                for (int c = 0; c < NC; c += 4) {
+                    acc[c + 0] = _mm512_fmadd_ps(vw, _mm512_loadu_ps(xk + 0 * x_stride), acc[c + 0]);
+                    acc[c + 1] = _mm512_fmadd_ps(vw, _mm512_loadu_ps(xk + 1 * x_stride), acc[c + 1]);
+                    acc[c + 2] = _mm512_fmadd_ps(vw, _mm512_loadu_ps(xk + 2 * x_stride), acc[c + 2]);
+                    acc[c + 3] = _mm512_fmadd_ps(vw, _mm512_loadu_ps(xk + 3 * x_stride), acc[c + 3]);
+                    xk += 4 * x_stride;
+                }
+            }
+            for (int c = 0; c < NC; c += 4) {
+                const __m256 h0 = _mm256_add_ps(_mm512_castps512_ps256(acc[c + 0]), _mm512_extractf32x8_ps(acc[c + 0], 1));
+                const __m256 h1 = _mm256_add_ps(_mm512_castps512_ps256(acc[c + 1]), _mm512_extractf32x8_ps(acc[c + 1], 1));
+                const __m256 h2 = _mm256_add_ps(_mm512_castps512_ps256(acc[c + 2]), _mm512_extractf32x8_ps(acc[c + 2], 1));
+                const __m256 h3 = _mm256_add_ps(_mm512_castps512_ps256(acc[c + 3]), _mm512_extractf32x8_ps(acc[c + 3], 1));
+                const __m256 q0123 = _mm256_hadd_ps(_mm256_hadd_ps(h0, h1), _mm256_hadd_ps(h2, h3));
+                float s4[4];
+                _mm_storeu_ps(s4, _mm_add_ps(_mm256_castps256_ps128(q0123), _mm256_extractf128_ps(q0123, 1)));
+                tmp[c + 0][ri] = s4[0];
+                tmp[c + 1][ri] = s4[1];
+                tmp[c + 2][ri] = s4[2];
+                tmp[c + 3][ri] = s4[3];
+            }
+        }
+        if (br == 16) {
+            for (int c = 0; c < NC; ++c) {
+                _mm512_storeu_ps(y_col0 + (size_t) c * dst_stride + rb, _mm512_load_ps(tmp[c]));
+            }
+        } else {
+            for (int c = 0; c < NC; ++c) {
+                memcpy(y_col0 + (size_t) c * dst_stride + rb, tmp[c], (size_t) br * sizeof(float));
+            }
+        }
+    }
+}
+#endif
+
 extern "C" bool ggml_cpu_try_mul_mat_float_avx512(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
 #if defined(__AVX512F__)
     const struct ggml_tensor * src0 = dst->src[0];
@@ -16407,7 +16563,7 @@ extern "C" bool ggml_cpu_try_mul_mat_float_avx512(const struct ggml_compute_para
     const int nth = params->nth;
     const size_t dst_stride = dst->nb[1] / sizeof(float);
 
-    // Case 1: F32 x F32 multi-column shared weight streaming (e.g. DS41F ffn_moe_logits 5120x384 at np=4..16).
+    // Case 1: F32 x F32 multi-column shared weight streaming (Q38FN QSA indexer ne11=4/20, DS41F routers).
     if (src0->type == GGML_TYPE_F32 && ne11 >= 2) {
         const int64_t r0 = (ne01 * ith) / nth;
         const int64_t r1 = (ne01 * (ith + 1)) / nth;
@@ -16415,27 +16571,48 @@ extern "C" bool ggml_cpu_try_mul_mat_float_avx512(const struct ggml_compute_para
         const float * x_base = (const float *) src1->data;
         float       * y_base = (float *)       dst->data;
 
-        for (int64_t ic = 0; ic < ne11; ic += 8) {
-            const int64_t nc = (ne11 - ic) > 8 ? 8 : (ne11 - ic);
-            const float * xp[8];
-            for (int64_t c = 0; c < nc; ++c) {
-                xp[c] = x_base + (size_t) (ic + c) * ne00;
-            }
-            for (int64_t r = r0; r < r1; ++r) {
-                const float * wr = w_base + (size_t) r * ne00;
-                __m512 acc[8];
-                for (int64_t c = 0; c < nc; ++c) {
-                    acc[c] = _mm512_setzero_ps();
+        int64_t ic = 0;
+        while (ic < ne11) {
+            const int64_t rem = ne11 - ic;
+            const float * xc = x_base + (size_t) ic * (size_t) ne00;
+            float       * yc = y_base + (size_t) ic * dst_stride;
+            if (rem == 20) {
+                mul_mat_f32_avx512_tile<20>(w_base, xc, yc, ne00, dst_stride, r0, r1);
+                ic += 20;
+            } else if (rem >= 16) {
+                mul_mat_f32_avx512_tile<16>(w_base, xc, yc, ne00, dst_stride, r0, r1);
+                ic += 16;
+            } else if (rem >= 12) {
+                mul_mat_f32_avx512_tile<12>(w_base, xc, yc, ne00, dst_stride, r0, r1);
+                ic += 12;
+            } else if (rem >= 8) {
+                mul_mat_f32_avx512_tile<8>(w_base, xc, yc, ne00, dst_stride, r0, r1);
+                ic += 8;
+            } else if (rem >= 4) {
+                mul_mat_f32_avx512_tile<4>(w_base, xc, yc, ne00, dst_stride, r0, r1);
+                ic += 4;
+            } else {
+                const float * xp[3];
+                for (int64_t c = 0; c < rem; ++c) {
+                    xp[c] = xc + (size_t) c * (size_t) ne00;
                 }
-                for (int64_t k = 0; k < ne00; k += 16) {
-                    const __m512 vw = _mm512_loadu_ps(wr + k);
-                    for (int64_t c = 0; c < nc; ++c) {
-                        acc[c] = _mm512_fmadd_ps(vw, _mm512_loadu_ps(xp[c] + k), acc[c]);
+                for (int64_t r = r0; r < r1; ++r) {
+                    const float * wr = w_base + (size_t) r * (size_t) ne00;
+                    __m512 acc[3];
+                    for (int64_t c = 0; c < rem; ++c) {
+                        acc[c] = _mm512_setzero_ps();
+                    }
+                    for (int64_t k = 0; k < ne00; k += 16) {
+                        const __m512 vw = _mm512_loadu_ps(wr + k);
+                        for (int64_t c = 0; c < rem; ++c) {
+                            acc[c] = _mm512_fmadd_ps(vw, _mm512_loadu_ps(xp[c] + k), acc[c]);
+                        }
+                    }
+                    for (int64_t c = 0; c < rem; ++c) {
+                        yc[(size_t) c * dst_stride + r] = _mm512_reduce_add_ps(acc[c]);
                     }
                 }
-                for (int64_t c = 0; c < nc; ++c) {
-                    y_base[(size_t) (ic + c) * dst_stride + r] = _mm512_reduce_add_ps(acc[c]);
-                }
+                ic += rem;
             }
         }
         return true;

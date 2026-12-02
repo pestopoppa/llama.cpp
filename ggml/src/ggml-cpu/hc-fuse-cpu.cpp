@@ -102,13 +102,16 @@ struct ggml_cpu_hc_entry {
                n_nodes == g->n_nodes && n_leafs == g->n_leafs && topo_hash == th;
     }
 
-    void build_from(const ggml_cgraph * g, uint64_t th, const ggml_cuda_hc_plan & plan) {
+    void build_from_fast(
+            const ggml_cgraph * g, uint64_t th, int n_unsafe_in,
+            const std::vector<int> & skip_idxs,
+            const std::vector<std::pair<int, ggml_cuda_hc_anchor>> & live_anchors) {
         cgraph    = g;
         nodes_ptr = g->nodes;
         n_nodes   = g->n_nodes;
         n_leafs   = g->n_leafs;
         topo_hash = th;
-        n_unsafe  = plan.n_unsafe;
+        n_unsafe  = n_unsafe_in;
         valid     = true;
 
         skip_nodes.clear();
@@ -117,16 +120,16 @@ struct ggml_cpu_hc_entry {
         ht.clear();
         ht_mask = 0;
 
-        if (plan.anchors.empty()) {
+        if (live_anchors.empty()) {
             return;
         }
 
-        skip_nodes.reserve(plan.skip.size());
-        for (const ggml_tensor * t : plan.skip) {
-            skip_nodes.push_back(const_cast<ggml_tensor *>(t));
+        skip_nodes.reserve(skip_idxs.size());
+        for (int idx : skip_idxs) {
+            skip_nodes.push_back(g->nodes[idx]);
         }
 
-        const size_t na = plan.anchors.size();
+        const size_t na = live_anchors.size();
         anchor_nodes.reserve(na);
         anchors.reserve(na);
         size_t cap = 16;
@@ -136,15 +139,16 @@ struct ggml_cpu_hc_entry {
         ht.assign(cap, AnchorSlot{nullptr, -1});
         ht_mask = cap - 1;
 
-        for (const auto & kv : plan.anchors) {
+        for (const auto & kv : live_anchors) {
+            ggml_tensor * node = g->nodes[kv.first];
             const int32_t idx = (int32_t) anchors.size();
-            anchor_nodes.push_back(const_cast<ggml_tensor *>(kv.first));
+            anchor_nodes.push_back(node);
             anchors.push_back(kv.second);
-            size_t slot = (((uint64_t) (uintptr_t) kv.first * 0x9e3779b97f4a7c15ULL) >> 32) & ht_mask;
+            size_t slot = (((uint64_t) (uintptr_t) node * 0x9e3779b97f4a7c15ULL) >> 32) & ht_mask;
             while (ht[slot].key != nullptr) {
                 slot = (slot + 1) & ht_mask;
             }
-            ht[slot] = AnchorSlot{kv.first, idx};
+            ht[slot] = AnchorSlot{node, idx};
         }
     }
 
@@ -184,17 +188,295 @@ struct ggml_cpu_hc_entry {
     }
 };
 
+// Wave11 HC_FUSE V2.2: zero-heap-allocation flat-array CPU planner (exact C7R rule-1/rule-2 semantics
+// of hc-fuse-plan.h, but replaces std::unordered_map/set + per-anchor std::vector with flat reusable
+// arrays + generation-stamped open-addressing hash table -> <0.08 ms on d64k per-token cache misses).
+struct hc_fast_planner {
+    struct PosSlot {
+        const ggml_tensor * key = nullptr;
+        int32_t             idx = -1;
+        uint32_t            gen = 0;
+    };
+    struct FastAnchor {
+        int                 dst_idx     = -1;
+        int                 chain_start = 0;
+        int                 n_chain     = 0;
+        int                 chain[6]    = {};
+        bool                alive       = false;
+        ggml_cuda_hc_anchor an;
+    };
+
+    std::vector<PosSlot>                               pos_ht;
+    size_t                                             pos_mask = 0;
+    uint32_t                                           gen      = 0;
+    std::vector<int>                                   uses;
+    std::vector<uint8_t>                               skip;
+    std::vector<FastAnchor>                            f_anchors;
+    std::vector<int>                                   out_skips;
+    std::vector<std::pair<int, ggml_cuda_hc_anchor>>   out_anchors;
+
+    inline int find_pos(const ggml_tensor * t) const {
+        if (!t || pos_ht.empty()) return -1;
+        size_t slot = (((uint64_t) (uintptr_t) t * 0x9e3779b97f4a7c15ULL) >> 32) & pos_mask;
+        for (;;) {
+            const PosSlot & s = pos_ht[slot];
+            if (s.gen != gen) return -1;
+            if (s.key == t) return s.idx;
+            slot = (slot + 1) & pos_mask;
+        }
+    }
+
+    inline bool inner(const ggml_cgraph * g, const ggml_tensor * t, int & out_idx) const {
+        if (!t || (t->flags & GGML_TENSOR_FLAG_OUTPUT)) return false;
+        const int idx = find_pos(t);
+        if (idx < 0 || uses[idx] != 1) return false;
+        if (ggml_hc_plan_detail::global_uses(g, t) != 1) return false;
+        out_idx = idx;
+        return true;
+    }
+
+    void build(const ggml_cgraph * g, bool rms_enabled, int & n_unsafe_out) {
+        using namespace ggml_hc_plan_detail;
+        out_skips.clear();
+        out_anchors.clear();
+        n_unsafe_out = 0;
+
+        const int nn = g->n_nodes;
+        if (nn <= 0) return;
+
+        bool any_mean_d1 = false;
+        for (int i = 0; i < nn; ++i) {
+            if (g->nodes[i]->op == GGML_OP_MEAN_D1) {
+                any_mean_d1 = true;
+                break;
+            }
+        }
+        if (!any_mean_d1) return;
+
+        size_t need_cap = 64;
+        while (need_cap < (size_t) nn * 2) need_cap <<= 1;
+        if (pos_ht.size() < need_cap) {
+            pos_ht.assign(need_cap, PosSlot{});
+            pos_mask = need_cap - 1;
+            gen = 1;
+        } else {
+            if (++gen == 0) {
+                std::fill(pos_ht.begin(), pos_ht.end(), PosSlot{});
+                gen = 1;
+            }
+        }
+
+        uses.assign((size_t) nn, 0);
+        skip.assign((size_t) nn, 0);
+        f_anchors.clear();
+
+        for (int i = 0; i < nn; ++i) {
+            const ggml_tensor * n = g->nodes[i];
+            size_t slot = (((uint64_t) (uintptr_t) n * 0x9e3779b97f4a7c15ULL) >> 32) & pos_mask;
+            while (pos_ht[slot].gen == gen && pos_ht[slot].key != n) {
+                slot = (slot + 1) & pos_mask;
+            }
+            pos_ht[slot] = PosSlot{n, i, gen};
+        }
+
+        for (int i = 0; i < nn; ++i) {
+            const ggml_tensor * n = g->nodes[i];
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                if (n->src[j]) {
+                    const int idx = find_pos(n->src[j]);
+                    if (idx >= 0) uses[idx]++;
+                }
+            }
+        }
+
+        auto add_anchor = [&](int dst_idx, const ggml_cuda_hc_anchor & an, const int * ch, int nch) {
+            FastAnchor fa;
+            fa.dst_idx = dst_idx;
+            fa.an = an;
+            fa.n_chain = nch;
+            fa.alive = true;
+            int cs = dst_idx;
+            for (int k = 0; k < nch; ++k) {
+                fa.chain[k] = ch[k];
+                skip[ch[k]] = 1;
+                if (ch[k] < cs) cs = ch[k];
+            }
+            fa.chain_start = cs;
+            f_anchors.push_back(fa);
+        };
+
+        for (int i = 0; i < nn; ++i) {
+            if (skip[i]) continue;
+            const ggml_tensor * n = g->nodes[i];
+
+            // 1) try_combine
+            if (n->op == GGML_OP_ADD && f32c(n)) {
+                bool matched = false;
+                for (int ri = 0; ri < 2 && !matched; ++ri) {
+                    const ggml_tensor * res = n->src[ri];
+                    const ggml_tensor * m   = n->src[1 - ri];
+                    int i_m = -1, i_rep = -1, i_wr = -1, i_s2 = -1, i_sg = -1, i_s1 = -1;
+                    if (!m || m->op != GGML_OP_MUL || !inner(g, m, i_m) || !f32c(res) || !ggml_are_same_shape(res, n)) continue;
+                    const ggml_tensor * rep = m->src[0];
+                    const ggml_tensor * wr  = m->src[1];
+                    if (!rep || rep->op != GGML_OP_REPEAT || !inner(g, rep, i_rep) || !is_reshape(wr) || !inner(g, wr, i_wr)) continue;
+                    const ggml_tensor * s2 = wr->src[0];
+                    if (!s2 || s2->op != GGML_OP_SCALE || !inner(g, s2, i_s2)) continue;
+                    const ggml_tensor * sg = s2->src[0];
+                    if (!is_unary(sg, GGML_UNARY_OP_SIGMOID) || !inner(g, sg, i_sg)) continue;
+                    const ggml_tensor * s1 = sg->src[0];
+                    if (!s1 || s1->op != GGML_OP_SCALE || !inner(g, s1, i_s1)) continue;
+                    const ggml_tensor * inj = s1->src[0];
+                    const ggml_tensor * bo  = rep->src[0];
+                    const int64_t E = n->ne[0], H = n->ne[1], T = n->ne[2];
+                    if (n->ne[3] != 1 || !f32c(inj) || !f32c(bo) || !f32c(s1) || !f32c(sg) || !f32c(s2)) continue;
+                    if (ggml_nelements(inj) != H * T || ggml_nelements(bo) != E * T || bo->ne[0] != E || inj->ne[0] != H) continue;
+                    if (wr->ne[0] != 1 || wr->ne[1] != H || wr->ne[2] != T || !ggml_are_same_shape(rep, n)) continue;
+                    ggml_cuda_hc_anchor an{HC_FUSE_COMBINE};
+                    an.a = res; an.b = bo; an.c = inj;
+                    scale_params(s1, an.s1, an.b1);
+                    scale_params(s2, an.s2, an.b2);
+                    const int ch[6] = { i_m, i_rep, i_wr, i_s2, i_sg, i_s1 };
+                    add_anchor(i, an, ch, 6);
+                    matched = true;
+                }
+                if (matched) continue;
+            }
+
+            // 2) try_mix_tail
+            if (n->op == GGML_OP_MEAN_D1 && f32c(n) && n->ne[3] == 1) {
+                const ggml_tensor * rg = n->src[0];
+                int i_rg = -1, i_g = -1, i_sig = -1;
+                if (is_reshape(rg) && inner(g, rg, i_rg) && ggml_is_contiguous(rg)) {
+                    const ggml_tensor * gn = rg->src[0];
+                    if (gn && gn->op == GGML_OP_MUL && inner(g, gn, i_g) && f32c(gn)) {
+                        const ggml_tensor * xn  = gn->src[0];
+                        const ggml_tensor * sig = gn->src[1];
+                        if (is_unary(sig, GGML_UNARY_OP_SIGMOID) && inner(g, sig, i_sig) && f32c(sig) && f32c(xn)) {
+                            const ggml_tensor * u = sig->src[0];
+                            if (f32c(u) && ggml_are_same_shape(xn, gn) && ggml_are_same_shape(u, gn) &&
+                                rg->ne[0] == n->ne[0] && rg->ne[2] == n->ne[2] &&
+                                ggml_nelements(gn) == rg->ne[0] * rg->ne[1] * rg->ne[2]) {
+                                ggml_cuda_hc_anchor an{HC_FUSE_MIX_TAIL};
+                                an.a = xn; an.b = u;
+                                const int ch[3] = { i_rg, i_g, i_sig };
+                                add_anchor(i, an, ch, 3);
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3) try_rms_gamma
+            if (rms_enabled && n->op == GGML_OP_MUL && f32c(n)) {
+                bool matched = false;
+                for (int ri = 0; ri < 2 && !matched; ++ri) {
+                    const ggml_tensor * rs  = n->src[ri];
+                    const ggml_tensor * gam = n->src[1 - ri];
+                    int i_rs = -1, i_rms = -1;
+                    if (!is_reshape(rs) || !inner(g, rs, i_rs) || !ggml_is_contiguous(rs)) continue;
+                    const ggml_tensor * rms = rs->src[0];
+                    if (!rms || rms->op != GGML_OP_RMS_NORM || !inner(g, rms, i_rms) || !f32c(rms) || !f32c(rms->src[0])) continue;
+                    if (rms->ne[3] != 1 || !ggml_are_same_shape(rs, n)) continue;
+                    if (!f32c(gam) || gam->ne[0] != n->ne[0] || ggml_nelements(gam) != n->ne[0]) continue;
+                    if (n->ne[0] != rms->ne[0] * rms->ne[1] || ggml_nelements(rms) != ggml_nelements(n)) continue;
+                    ggml_cuda_hc_anchor an{HC_FUSE_RMS_GAMMA};
+                    an.b = gam; an.c = rms;
+                    const int ch[2] = { i_rs, i_rms };
+                    add_anchor(i, an, ch, 2);
+                    matched = true;
+                }
+                if (matched) continue;
+            }
+
+            // 4) try_scale_silu
+            if (is_unary(n, GGML_UNARY_OP_SILU) && f32c(n)) {
+                const ggml_tensor * s = n->src[0];
+                int i_s = -1;
+                if (s && s->op == GGML_OP_SCALE && inner(g, s, i_s) && f32c(s) && f32c(s->src[0]) &&
+                    ggml_nelements(s->src[0]) == ggml_nelements(n)) {
+                    ggml_cuda_hc_anchor an{HC_FUSE_SCALE_SILU};
+                    an.a = s->src[0];
+                    scale_params(s, an.s1, an.b1);
+                    const int ch[1] = { i_s };
+                    add_anchor(i, an, ch, 1);
+                }
+            }
+        }
+
+        // Sanity guard: an anchor must never also be elided
+        for (const FastAnchor & fa : f_anchors) {
+            if (skip[fa.dst_idx]) {
+                return;
+            }
+        }
+
+        // Rule-2 fixed-point safety check (f_anchors is already sorted by dst_idx!)
+        auto is_safe = [&](const FastAnchor & fa) -> bool {
+            const ggml_tensor * dst = g->nodes[fa.dst_idx];
+            if (!dst->data) return false;
+            const ggml_cuda_hc_anchor & an = fa.an;
+            const ggml_tensor * ins[3] = { an.a, an.b, an.kind == HC_FUSE_RMS_GAMMA ? an.c->src[0] : an.c };
+            const ggml_tensor * same_index_ok =
+                an.kind == HC_FUSE_COMBINE    ? an.a :
+                an.kind == HC_FUSE_SCALE_SILU ? an.a :
+                an.kind == HC_FUSE_RMS_GAMMA  ? an.c->src[0] : nullptr;
+            for (const ggml_tensor * x : ins) {
+                if (!x) continue;
+                if (!x->data) return false;
+                if (overlaps(dst, x) && !(x == same_index_ok && dst->data == x->data && ggml_nbytes(dst) == ggml_nbytes(x))) {
+                    return false;
+                }
+                const ggml_tensor * r = root_of(x);
+                const int ip = find_pos(r);
+                const int i0 = std::max(fa.chain_start + 1, ip < 0 ? 0 : ip + 1);
+                for (int i = i0; i < fa.dst_idx; ++i) {
+                    if (skip[i]) continue;
+                    const ggml_tensor * w = g->nodes[i];
+                    if (w == r || is_noop(w) || !w->data) continue;
+                    if (overlaps(w, x)) return false;
+                }
+            }
+            return true;
+        };
+
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (FastAnchor & fa : f_anchors) {
+                if (!fa.alive) continue;
+                if (is_safe(fa)) continue;
+                for (int k = 0; k < fa.n_chain; ++k) {
+                    skip[fa.chain[k]] = 0;
+                }
+                fa.alive = false;
+                n_unsafe_out++;
+                changed = true;
+            }
+        }
+
+        out_anchors.reserve(f_anchors.size());
+        for (const FastAnchor & fa : f_anchors) {
+            if (!fa.alive) continue;
+            out_anchors.emplace_back(fa.dst_idx, fa.an);
+            for (int k = 0; k < fa.n_chain; ++k) {
+                out_skips.push_back(fa.chain[k]);
+            }
+        }
+    }
+};
+
 struct ggml_cpu_hc_cache {
     static constexpr int MAX_ENTRIES = 8;
     ggml_cpu_hc_entry   entries[MAX_ENTRIES];
     uint64_t            last_use[MAX_ENTRIES]    = {};
     int                 active_refs[MAX_ENTRIES] = {};
     uint64_t            tick = 0;
-    ggml_cuda_hc_plan   scratch;
+    hc_fast_planner     planner;
 };
 
-// Wave10 HC_FUSE V2.1: process-wide 8-entry LRU plan cache so disposable threadpools
-// (e.g. llama-server without llama_attach_threadpool) reuse planned graphs across decode steps.
+// Wave10/11 HC_FUSE V2.2: process-wide 8-entry LRU plan cache + zero-alloc flat-array planner
+// so both disposable threadpools (llama-server) AND per-token rebuilt graphs (d64k) stay <0.08 ms.
 static std::mutex        g_hc_cache_mu;
 static ggml_cpu_hc_cache g_hc_cache;
 
@@ -232,11 +514,9 @@ extern "C" void ggml_cpu_hc_fuse_setup(void ** plan_slot, struct ggml_cgraph * g
             return; // all 8 slots actively executing concurrently; run unfused safely
         }
         hit_idx = victim;
-        ggml_hc_fuse_plan_build(g, /*rms_enabled=*/true, cache->scratch);
-        cache->entries[hit_idx].build_from(g, th, cache->scratch);
-        cache->scratch.skip.clear();
-        cache->scratch.anchors.clear();
-        cache->scratch.chains.clear();
+        int n_unsafe = 0;
+        cache->planner.build(g, /*rms_enabled=*/true, n_unsafe);
+        cache->entries[hit_idx].build_from_fast(g, th, n_unsafe, cache->planner.out_skips, cache->planner.out_anchors);
     }
     cache->last_use[hit_idx] = ++cache->tick;
     ggml_cpu_hc_entry * entry = &cache->entries[hit_idx];

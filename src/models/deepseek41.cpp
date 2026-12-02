@@ -1249,10 +1249,12 @@ ggml_tensor * llama_model_deepseek41::graph::build_compressed_attention(
                         comp_k_full->nb[2], comp_k_full->nb[3], 0);
                 comp_k = ggml_get_rows(ctx0, src_rows, sel);
             }
-            comp_k = ggml_reshape_4d(ctx0, comp_k, n_embd_head, 1, k_sel, nt); // F32 (already rotated if inp_comp.k_rot)
+            // Wave11: cast BEFORE reshape_4d so ne01 = k_sel * nt (512 on decode instead of 1),
+            // allowing ggml_compute_forward_dup to parallelize across all 48T for both F16 and Q8_0 KV.
             if (comp_k->type != raw_k->type) {
                 comp_k = ggml_cast(ctx0, comp_k, raw_k->type);
             }
+            comp_k = ggml_reshape_4d(ctx0, comp_k, n_embd_head, 1, k_sel, nt); // (already rotated if inp_comp.k_rot)
             cb(comp_k, "v41_comp_k_sel", il);
         }
 
