@@ -33,9 +33,10 @@ static std::atomic<int>      g_gdn_sublayer_unsafe_logged{0};
 
 bool ggml_cuda_gdn_sublayer_enabled() {
 #if defined(GGML_USE_HIP)
-    // Literal env name so strings(1) verifies presence in libggml-hip.so
+    // Literal env name so strings(1) verifies presence in libggml-hip.so.
+    // WAVE 20A: default ON on HIP (GGML_HIP_GDN_SUBLAYER=0 disables; read dynamically for parity tests).
     const char * s = getenv("GGML_HIP_GDN_SUBLAYER");
-    return s != nullptr && s[0] == '1';
+    return s == nullptr || atoi(s) != 0;
 #else
     return false;
 #endif
