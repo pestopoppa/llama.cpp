@@ -5854,6 +5854,138 @@ static int ggml_cpu_try_fuse_ops(
         return 0;
     }
 
+    // Wave17B: Inkling-2-Mini pure-CPU clip() & LLM_FFN_SITU fusions (GGML_CPU_INK2_FUSE=1 default ON, =0 disables)
+    {
+        static int ink2_fuse_cached = -1;
+        if (ink2_fuse_cached < 0) {
+            const char * env = getenv("GGML_CPU_INK2_FUSE");
+            ink2_fuse_cached = (!env || atoi(env) != 0) ? 1 : 0;
+        }
+        if (ink2_fuse_cached && !cplan->use_ref) {
+            // (1) clip(): [MUL(x, scale)] -> SQR -> SUM_ROWS -> SQRT -> SCALE(s,b) -> FILL(thr) -> DIV -> CLAMP -> MUL(cur, clamp)
+            const bool clip_with_scale = (node->op == GGML_OP_MUL && node_n + 8 < cgraph->n_nodes &&
+                                          cgraph->nodes[node_n + 1]->op == GGML_OP_SQR &&
+                                          cgraph->nodes[node_n + 1]->src[0] == node);
+            const bool clip_no_scale   = (node->op == GGML_OP_SQR && node_n + 7 < cgraph->n_nodes);
+            if (clip_with_scale || clip_no_scale) {
+                const int off = clip_with_scale ? 1 : 0;
+                struct ggml_tensor * cur_t  = clip_with_scale ? node : node->src[0];
+                struct ggml_tensor * sqr_t  = cgraph->nodes[node_n + off + 0];
+                struct ggml_tensor * sum_t  = cgraph->nodes[node_n + off + 1];
+                struct ggml_tensor * sqrt_t = cgraph->nodes[node_n + off + 2];
+                struct ggml_tensor * sc_t   = cgraph->nodes[node_n + off + 3];
+                struct ggml_tensor * fill_t = cgraph->nodes[node_n + off + 4];
+                struct ggml_tensor * div_t  = cgraph->nodes[node_n + off + 5];
+                struct ggml_tensor * clp_t  = cgraph->nodes[node_n + off + 6];
+                struct ggml_tensor * out_t  = cgraph->nodes[node_n + off + 7];
+                const bool use_ok =
+                    (!clip_with_scale || (ggml_node_get_use_count(cgraph, node_n) == 2 && (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0)) &&
+                    ggml_node_get_use_count(cgraph, node_n + off + 0) == 1 && (sqr_t->flags  & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                    ggml_node_get_use_count(cgraph, node_n + off + 1) == 1 && (sum_t->flags  & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                    ggml_node_get_use_count(cgraph, node_n + off + 2) == 1 && (sqrt_t->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                    ggml_node_get_use_count(cgraph, node_n + off + 3) == 2 && (sc_t->flags   & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                    ggml_node_get_use_count(cgraph, node_n + off + 4) == 1 && (fill_t->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                    ggml_node_get_use_count(cgraph, node_n + off + 5) == 1 && (div_t->flags  & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                    ggml_node_get_use_count(cgraph, node_n + off + 6) == 1 && (clp_t->flags  & GGML_TENSOR_FLAG_OUTPUT) == 0;
+                if (use_ok && cur_t &&
+                    sqr_t->op  == GGML_OP_SQR      && sqr_t->src[0]  == cur_t  &&
+                    sum_t->op  == GGML_OP_SUM_ROWS && sum_t->src[0]  == sqr_t  &&
+                    sqrt_t->op == GGML_OP_SQRT     && sqrt_t->src[0] == sum_t  &&
+                    sc_t->op   == GGML_OP_SCALE    && sc_t->src[0]   == sqrt_t &&
+                    fill_t->op == GGML_OP_FILL     && fill_t->src[0] == sc_t   &&
+                    div_t->op  == GGML_OP_DIV      && div_t->src[0]  == fill_t && div_t->src[1] == sc_t &&
+                    clp_t->op  == GGML_OP_CLAMP    && clp_t->src[0]  == div_t  &&
+                    out_t->op  == GGML_OP_MUL      &&
+                    ((out_t->src[0] == cur_t && out_t->src[1] == clp_t) ||
+                     (out_t->src[0] == clp_t && out_t->src[1] == cur_t))) {
+                    const struct ggml_tensor * src_x  = clip_with_scale ? node->src[0] : cur_t;
+                    const struct ggml_tensor * src_sc = clip_with_scale ? node->src[1] : NULL;
+                    if (src_x && src_x->type == GGML_TYPE_F32 && out_t->type == GGML_TYPE_F32 &&
+                        src_x->nb[0] == sizeof(float) && out_t->nb[0] == sizeof(float) &&
+                        ggml_are_same_shape(src_x, out_t) &&
+                        (!src_sc || (src_sc->type == GGML_TYPE_F32 && src_sc->nb[0] == sizeof(float) &&
+                                     src_sc->ne[0] == src_x->ne[0] &&
+                                     (src_x->ne[1] % src_sc->ne[1]) == 0 &&
+                                     (src_x->ne[2] % src_sc->ne[2]) == 0 &&
+                                     (src_x->ne[3] % src_sc->ne[3]) == 0 &&
+                                     !ggml_cpu_mm_ranges_overlap(out_t, src_sc))) &&
+                        (!ggml_cpu_mm_ranges_overlap(out_t, src_x) ||
+                         (out_t->data == src_x->data && ggml_are_same_stride(out_t, src_x)))) {
+                        float scale_s = 1.0f, scale_b = 0.0f, thr = 1.0f, cmin = 0.0f, cmax = 1.0f;
+                        memcpy(&scale_s, (const float *) sc_t->op_params + 0, sizeof(float));
+                        memcpy(&scale_b, (const float *) sc_t->op_params + 1, sizeof(float));
+                        memcpy(&thr,     (const float *) fill_t->op_params + 0, sizeof(float));
+                        memcpy(&cmin,    (const float *) clp_t->op_params + 0, sizeof(float));
+                        memcpy(&cmax,    (const float *) clp_t->op_params + 1, sizeof(float));
+                        ggml_compute_forward_ink2_clip_fused(params, src_x, src_sc, out_t, scale_s, scale_b, thr, cmin, cmax);
+                        return 7 + off;
+                    }
+                }
+            }
+
+            // (2) LLM_FFN_SITU: CONT(view_g) -> SCALE(1/b) -> TANH -> SCALE(b) -> SIGMOID(cont_g) -> MUL
+            //                   -> [0..1 empty VIEW(view_u)] -> CONT(view_u) -> SCALE(1/lb) -> TANH -> SCALE(lb) -> MUL
+            if (node->op == GGML_OP_CONT && node_n + 10 < cgraph->n_nodes &&
+                ggml_node_get_use_count(cgraph, node_n) == 2 && (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                struct ggml_tensor * g_sc1 = cgraph->nodes[node_n + 1];
+                struct ggml_tensor * g_th  = cgraph->nodes[node_n + 2];
+                struct ggml_tensor * g_sc2 = cgraph->nodes[node_n + 3];
+                struct ggml_tensor * g_sig = cgraph->nodes[node_n + 4];
+                struct ggml_tensor * act_t = cgraph->nodes[node_n + 5];
+                const int skip_v = (node_n + 11 < cgraph->n_nodes && ggml_op_is_empty(cgraph->nodes[node_n + 6]->op)) ? 1 : 0;
+                if (node_n + 10 + skip_v < cgraph->n_nodes) {
+                    struct ggml_tensor * u_cnt = cgraph->nodes[node_n + 6 + skip_v];
+                    struct ggml_tensor * u_sc1 = cgraph->nodes[node_n + 7 + skip_v];
+                    struct ggml_tensor * u_th  = cgraph->nodes[node_n + 8 + skip_v];
+                    struct ggml_tensor * u_sc2 = cgraph->nodes[node_n + 9 + skip_v];
+                    struct ggml_tensor * out_t = cgraph->nodes[node_n + 10 + skip_v];
+                    const bool situ_use_ok =
+                        ggml_node_get_use_count(cgraph, node_n + 1) == 1 && (g_sc1->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                        ggml_node_get_use_count(cgraph, node_n + 2) == 1 && (g_th->flags  & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                        ggml_node_get_use_count(cgraph, node_n + 3) == 1 && (g_sc2->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                        ggml_node_get_use_count(cgraph, node_n + 4) == 1 && (g_sig->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                        ggml_node_get_use_count(cgraph, node_n + 5) == 1 && (act_t->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                        ggml_node_get_use_count(cgraph, node_n + 6 + skip_v) == 1 && (u_cnt->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                        ggml_node_get_use_count(cgraph, node_n + 7 + skip_v) == 1 && (u_sc1->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                        ggml_node_get_use_count(cgraph, node_n + 8 + skip_v) == 1 && (u_th->flags  & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                        ggml_node_get_use_count(cgraph, node_n + 9 + skip_v) == 1 && (u_sc2->flags & GGML_TENSOR_FLAG_OUTPUT) == 0;
+                    if (situ_use_ok &&
+                        g_sc1->op == GGML_OP_SCALE && g_sc1->src[0] == node &&
+                        g_th->op  == GGML_OP_UNARY && ggml_get_unary_op(g_th) == GGML_UNARY_OP_TANH && g_th->src[0] == g_sc1 &&
+                        g_sc2->op == GGML_OP_SCALE && g_sc2->src[0] == g_th &&
+                        g_sig->op == GGML_OP_UNARY && ggml_get_unary_op(g_sig) == GGML_UNARY_OP_SIGMOID && g_sig->src[0] == node &&
+                        act_t->op == GGML_OP_MUL   && ((act_t->src[0] == g_sc2 && act_t->src[1] == g_sig) || (act_t->src[0] == g_sig && act_t->src[1] == g_sc2)) &&
+                        u_cnt->op == GGML_OP_CONT  &&
+                        u_sc1->op == GGML_OP_SCALE && u_sc1->src[0] == u_cnt &&
+                        u_th->op  == GGML_OP_UNARY && ggml_get_unary_op(u_th) == GGML_UNARY_OP_TANH && u_th->src[0] == u_sc1 &&
+                        u_sc2->op == GGML_OP_SCALE && u_sc2->src[0] == u_th &&
+                        out_t->op == GGML_OP_MUL   && ((out_t->src[0] == act_t && out_t->src[1] == u_sc2) || (out_t->src[0] == u_sc2 && out_t->src[1] == act_t))) {
+                        const struct ggml_tensor * vg = node->src[0];
+                        const struct ggml_tensor * vu = u_cnt->src[0];
+                        float inv_b = 1.0f, b_bias = 0.0f, b = 1.0f, b2_bias = 0.0f;
+                        float inv_lb = 1.0f, lb_bias = 0.0f, lb = 1.0f, lb2_bias = 0.0f;
+                        memcpy(&inv_b,    (const float *) g_sc1->op_params + 0, sizeof(float));
+                        memcpy(&b_bias,   (const float *) g_sc1->op_params + 1, sizeof(float));
+                        memcpy(&b,        (const float *) g_sc2->op_params + 0, sizeof(float));
+                        memcpy(&b2_bias,  (const float *) g_sc2->op_params + 1, sizeof(float));
+                        memcpy(&inv_lb,   (const float *) u_sc1->op_params + 0, sizeof(float));
+                        memcpy(&lb_bias,  (const float *) u_sc1->op_params + 1, sizeof(float));
+                        memcpy(&lb,       (const float *) u_sc2->op_params + 0, sizeof(float));
+                        memcpy(&lb2_bias, (const float *) u_sc2->op_params + 1, sizeof(float));
+                        if (vg && vu && b_bias == 0.0f && b2_bias == 0.0f && lb_bias == 0.0f && lb2_bias == 0.0f &&
+                            vg->type == GGML_TYPE_F32 && vu->type == GGML_TYPE_F32 && out_t->type == GGML_TYPE_F32 &&
+                            vg->nb[0] == sizeof(float) && vu->nb[0] == sizeof(float) && out_t->nb[0] == sizeof(float) &&
+                            ggml_are_same_shape(vg, out_t) && ggml_are_same_shape(vu, out_t) &&
+                            !ggml_cpu_mm_ranges_overlap(out_t, vg) && !ggml_cpu_mm_ranges_overlap(out_t, vu)) {
+                            ggml_compute_forward_ink2_situ_fused(params, vg, vu, out_t, inv_b, b, inv_lb, lb);
+                            return 10 + skip_v;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // GGML_CPU_SIGMOID_MUL_FUSE (default ON, =0 disables): UNARY(SIGMOID, z) -> MUL(a, sig), elementwise,
     // bit-identical to scalar 1/(1+expf(-z)) * a (skipped when GGML_VEC_SIGMOID selects the SIMD approximation)
     if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID &&
@@ -6260,6 +6392,40 @@ static int ggml_cpu_try_fuse_ops(
     }
 
     if (node->op == GGML_OP_RMS_NORM) {
+        // Wave17B: Inkling-2-Mini control() RMS_NORM(cur) -> RMS_NORM(msg) -> CONCAT(dim=0) fusion
+        // Eliminates 2 barriers/call (~192 barriers/tok on Inkling-2-Mini, GGML_CPU_INK2_FUSE=0 disables).
+        static int ink2_fuse_cached_rms = -1;
+        if (ink2_fuse_cached_rms < 0) {
+            const char * env = getenv("GGML_CPU_INK2_FUSE");
+            ink2_fuse_cached_rms = (!env || atoi(env) != 0) ? 1 : 0;
+        }
+        if (ink2_fuse_cached_rms && !cplan->use_ref && node_n + 2 < cgraph->n_nodes) {
+            struct ggml_tensor * rms1 = cgraph->nodes[node_n + 1];
+            struct ggml_tensor * cat  = cgraph->nodes[node_n + 2];
+            int32_t cat_dim = -1;
+            if (cat->op == GGML_OP_CONCAT) {
+                memcpy(&cat_dim, cat->op_params, sizeof(int32_t));
+            }
+            if (rms1->op == GGML_OP_RMS_NORM && cat->op == GGML_OP_CONCAT && cat_dim == 0 &&
+                cat->src[0] == node && cat->src[1] == rms1 &&
+                ggml_node_get_use_count(cgraph, node_n)     == 1 &&
+                ggml_node_get_use_count(cgraph, node_n + 1) == 1 &&
+                (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                (rms1->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                node->src[0] && rms1->src[0] &&
+                node->src[0]->type == GGML_TYPE_F32 && rms1->src[0]->type == GGML_TYPE_F32 &&
+                cat->type == GGML_TYPE_F32 &&
+                node->src[0]->nb[0] == sizeof(float) && rms1->src[0]->nb[0] == sizeof(float) &&
+                cat->nb[0] == sizeof(float) &&
+                node->ne[1] == rms1->ne[1] && node->ne[2] == rms1->ne[2] && node->ne[3] == rms1->ne[3] &&
+                cat->ne[0] == node->ne[0] + rms1->ne[0] &&
+                !ggml_cpu_mm_ranges_overlap(cat, node->src[0]) &&
+                !ggml_cpu_mm_ranges_overlap(cat, rms1->src[0])) {
+                ggml_compute_forward_rms_norm_concat2_fused(params, node, rms1, cat);
+                return 2;
+            }
+        }
+
         // Wave15C: 4-op GDN build_norm_gated fusion:
         //   RMS_NORM(x) -> MUL(rms, w) -> [0..1 empty RESHAPE/VIEW] -> UNARY(SIGMOID, z) -> MUL(norm_w, sig_z)
         // Strictly O(1) via ggml_node_get_use_count; 100% bit-exact to RMS_NORM+MUL followed by SIGMOID+MUL.

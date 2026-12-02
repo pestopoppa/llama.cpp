@@ -4867,6 +4867,256 @@ void ggml_compute_forward_rms_norm_mul_sigmoid_mul_fused(
     }
 }
 
+// Wave 17B: Pure-CPU Inkling-2-Mini clip() fusion:
+//   [MUL(x, scale)] -> SQR -> SUM_ROWS -> SQRT -> SCALE(s, b) -> FILL(thr) -> DIV -> CLAMP(cmin, cmax) -> MUL(cur, clamp)
+// Eliminates 7-8 OMP barriers per call (~960 barriers/tok across 48 looped layer visits).
+void ggml_compute_forward_ink2_clip_fused(
+        const ggml_compute_params * params,
+        const ggml_tensor * src_x,
+        const ggml_tensor * src_scale,
+        ggml_tensor * dst,
+        float scale_s,
+        float scale_b,
+        float thr,
+        float cmin,
+        float cmax) {
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t ne0 = dst->ne[0];
+    const int64_t ne1 = dst->ne[1];
+    const int64_t ne2 = dst->ne[2];
+    const int64_t ne3 = dst->ne[3];
+    const int64_t nrows = ne1 * ne2 * ne3;
+
+    const size_t nb01 = src_x->nb[1], nb02 = src_x->nb[2], nb03 = src_x->nb[3];
+    const size_t nb1  = dst->nb[1],   nb2  = dst->nb[2],   nb3  = dst->nb[3];
+
+    for (int64_t r = ith; r < nrows; r += nth) {
+        const int64_t i3  = r / (ne2 * ne1);
+        const int64_t rem = r - i3 * ne2 * ne1;
+        const int64_t i2  = rem / ne1;
+        const int64_t i1  = rem - i2 * ne1;
+
+        const float * x_ptr = (const float *) ((const char *) src_x->data + i3 * nb03 + i2 * nb02 + i1 * nb01);
+        float       * y_ptr = (float *)       ((char *)       dst->data   + i3 * nb3  + i2 * nb2  + i1 * nb1);
+        const float * s_ptr = nullptr;
+        if (src_scale != nullptr) {
+            const int64_t s3 = i3 % src_scale->ne[3];
+            const int64_t s2 = i2 % src_scale->ne[2];
+            const int64_t s1 = i1 % src_scale->ne[1];
+            s_ptr = (const float *) ((const char *) src_scale->data + s3 * src_scale->nb[3] + s2 * src_scale->nb[2] + s1 * src_scale->nb[1]);
+        }
+
+        float sum_sq = 0.0f;
+#if defined(__AVX512F__)
+        if (ne0 <= 128 && (ne0 & 15) == 0) {
+            const int nvec = (int) (ne0 >> 4);
+            __m512 tv[8];
+            __m512 vsum = _mm512_setzero_ps();
+            if (s_ptr != nullptr) {
+                for (int v = 0; v < nvec; ++v) {
+                    __m512 t = _mm512_mul_ps(_mm512_loadu_ps(x_ptr + v * 16), _mm512_loadu_ps(s_ptr + v * 16));
+                    tv[v] = t;
+                    vsum = _mm512_fmadd_ps(t, t, vsum);
+                }
+            } else {
+                for (int v = 0; v < nvec; ++v) {
+                    __m512 t = _mm512_loadu_ps(x_ptr + v * 16);
+                    tv[v] = t;
+                    vsum = _mm512_fmadd_ps(t, t, vsum);
+                }
+            }
+            sum_sq = _mm512_reduce_add_ps(vsum);
+            float f = thr / (sqrtf(sum_sq) * scale_s + scale_b);
+            if (f > cmax) f = cmax;
+            if (f < cmin) f = cmin;
+            const __m512 vf = _mm512_set1_ps(f);
+            for (int v = 0; v < nvec; ++v) {
+                _mm512_storeu_ps(y_ptr + v * 16, _mm512_mul_ps(tv[v], vf));
+            }
+            continue;
+        }
+        {
+            __m512 vsum = _mm512_setzero_ps();
+            int64_t i = 0;
+            if (s_ptr != nullptr) {
+                for (; i + 15 < ne0; i += 16) {
+                    __m512 t = _mm512_mul_ps(_mm512_loadu_ps(x_ptr + i), _mm512_loadu_ps(s_ptr + i));
+                    vsum = _mm512_fmadd_ps(t, t, vsum);
+                }
+                sum_sq = _mm512_reduce_add_ps(vsum);
+                for (; i < ne0; ++i) {
+                    const float t = x_ptr[i] * s_ptr[i];
+                    sum_sq += t * t;
+                }
+            } else {
+                for (; i + 15 < ne0; i += 16) {
+                    __m512 t = _mm512_loadu_ps(x_ptr + i);
+                    vsum = _mm512_fmadd_ps(t, t, vsum);
+                }
+                sum_sq = _mm512_reduce_add_ps(vsum);
+                for (; i < ne0; ++i) {
+                    const float t = x_ptr[i];
+                    sum_sq += t * t;
+                }
+            }
+            float f = thr / (sqrtf(sum_sq) * scale_s + scale_b);
+            if (f > cmax) f = cmax;
+            if (f < cmin) f = cmin;
+            const __m512 vf = _mm512_set1_ps(f);
+            i = 0;
+            if (s_ptr != nullptr) {
+                for (; i + 15 < ne0; i += 16) {
+                    __m512 t = _mm512_mul_ps(_mm512_loadu_ps(x_ptr + i), _mm512_loadu_ps(s_ptr + i));
+                    _mm512_storeu_ps(y_ptr + i, _mm512_mul_ps(t, vf));
+                }
+                for (; i < ne0; ++i) y_ptr[i] = (x_ptr[i] * s_ptr[i]) * f;
+            } else {
+                for (; i + 15 < ne0; i += 16) {
+                    _mm512_storeu_ps(y_ptr + i, _mm512_mul_ps(_mm512_loadu_ps(x_ptr + i), vf));
+                }
+                for (; i < ne0; ++i) y_ptr[i] = x_ptr[i] * f;
+            }
+        }
+#else
+        if (s_ptr != nullptr) {
+            for (int64_t i = 0; i < ne0; ++i) { const float t = x_ptr[i] * s_ptr[i]; sum_sq += t * t; }
+        } else {
+            for (int64_t i = 0; i < ne0; ++i) { const float t = x_ptr[i]; sum_sq += t * t; }
+        }
+        float f = thr / (sqrtf(sum_sq) * scale_s + scale_b);
+        if (f > cmax) f = cmax;
+        if (f < cmin) f = cmin;
+        if (s_ptr != nullptr) {
+            for (int64_t i = 0; i < ne0; ++i) y_ptr[i] = (x_ptr[i] * s_ptr[i]) * f;
+        } else {
+            for (int64_t i = 0; i < ne0; ++i) y_ptr[i] = x_ptr[i] * f;
+        }
+#endif
+    }
+}
+
+// Wave 17B: Pure-CPU Inkling-2-Mini LLM_FFN_SITU fusion:
+//   CONT(view_g) -> SCALE(1/b) -> TANH -> SCALE(b) -> SIGMOID -> MUL -> [VIEW] -> CONT(view_u) -> SCALE(1/lb) -> TANH -> SCALE(lb) -> MUL
+// Reads strided gate/up views directly (eliminating 2 CONT copies + 10 OMP barriers per layer = 480 barriers/tok).
+void ggml_compute_forward_ink2_situ_fused(
+        const ggml_compute_params * params,
+        const ggml_tensor * view_g,
+        const ggml_tensor * view_u,
+        ggml_tensor * dst,
+        float inv_b,
+        float b,
+        float inv_lb,
+        float lb) {
+
+    const int64_t ne0 = dst->ne[0];
+    const int64_t ne1 = dst->ne[1];
+    const int64_t ne2 = dst->ne[2];
+    const int64_t nrows = ggml_nrows(dst);
+    const ggml_rowcol_split split = get_rowcol_split(params, nrows, ne0, sizeof(float));
+
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    const __m512 v_inv_b  = _mm512_set1_ps(inv_b);
+    const __m512 v_b      = _mm512_set1_ps(b);
+    const __m512 v_inv_lb = _mm512_set1_ps(inv_lb);
+    const __m512 v_lb     = _mm512_set1_ps(lb);
+#endif
+    for (int64_t t = split.t0; t < split.t1; ++t) {
+        int64_t ir, c0, c1;
+        split.unpack(t, ne0, ir, c0, c1);
+        if (c0 >= c1) continue;
+
+        const int64_t i3  = ir / (ne2 * ne1);
+        const int64_t rem = ir - i3 * ne2 * ne1;
+        const int64_t i2  = rem / ne1;
+        const int64_t i1  = rem - i2 * ne1;
+
+        const float * g_ptr = (const float *) ((const char *) view_g->data + i3 * view_g->nb[3] + i2 * view_g->nb[2] + i1 * view_g->nb[1]);
+        const float * u_ptr = (const float *) ((const char *) view_u->data + i3 * view_u->nb[3] + i2 * view_u->nb[2] + i1 * view_u->nb[1]);
+        float       * y_ptr = (float *)       ((char *)       dst->data    + i3 * dst->nb[3]    + i2 * dst->nb[2]    + i1 * dst->nb[1]);
+
+        int64_t i = c0;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+        for (; i + 15 < c1; i += 16) {
+            const __m512 g   = _mm512_loadu_ps(g_ptr + i);
+            const __m512 u   = _mm512_loadu_ps(u_ptr + i);
+            const __m512 act = _mm512_mul_ps(_mm512_mul_ps(ggml_v_tanh(_mm512_mul_ps(g, v_inv_b)), v_b), ggml_v_sigmoid(g));
+            const __m512 upv = _mm512_mul_ps(ggml_v_tanh(_mm512_mul_ps(u, v_inv_lb)), v_lb);
+            _mm512_storeu_ps(y_ptr + i, _mm512_mul_ps(act, upv));
+        }
+#endif
+        for (; i < c1; ++i) {
+            const float g   = g_ptr[i];
+            const float u   = u_ptr[i];
+            const float act = (tanhf(g * inv_b) * b) * (1.0f / (1.0f + expf(-g)));
+            const float upv = tanhf(u * inv_lb) * lb;
+            y_ptr[i] = act * upv;
+        }
+    }
+}
+
+// Wave 17B: Pure-CPU Inkling-2-Mini control() RMS_NORM(cur) + RMS_NORM(msg) + CONCAT(dim=0) fusion.
+// Parallelizes across 2*nrows half-rows so even nt=1 runs both RMS norms concurrently on 2 threads (-192 barriers/tok).
+void ggml_compute_forward_rms_norm_concat2_fused(
+        const ggml_compute_params * params,
+        const ggml_tensor * rms0,
+        const ggml_tensor * rms1,
+        ggml_tensor * dst) {
+
+    const ggml_tensor * x0 = rms0->src[0];
+    const ggml_tensor * x1 = rms1->src[0];
+
+    float eps0 = 0.0f, eps1 = 0.0f;
+    memcpy(&eps0, rms0->op_params, sizeof(float));
+    memcpy(&eps1, rms1->op_params, sizeof(float));
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t ne0_a = x0->ne[0];
+    const int64_t ne0_b = x1->ne[0];
+    const int64_t ne1   = dst->ne[1];
+    const int64_t ne2   = dst->ne[2];
+    const int64_t nrows = ggml_nrows(dst);
+    const int64_t total_tasks = 2 * nrows;
+
+    for (int64_t task = ith; task < total_tasks; task += nth) {
+        const int64_t ir   = task >> 1;
+        const int     half = (int) (task & 1);
+        const int64_t i3   = ir / (ne2 * ne1);
+        const int64_t rem  = ir - i3 * ne2 * ne1;
+        const int64_t i2   = rem / ne1;
+        const int64_t i1   = rem - i2 * ne1;
+
+        const ggml_tensor * x = (half == 0) ? x0 : x1;
+        const int64_t ne0     = (half == 0) ? ne0_a : ne0_b;
+        const float eps       = (half == 0) ? eps0 : eps1;
+        const float * x_ptr   = (const float *) ((const char *) x->data + i3 * x->nb[3] + i2 * x->nb[2] + i1 * x->nb[1]);
+        float       * y_ptr   = (float *)       ((char *) dst->data + i3 * dst->nb[3] + i2 * dst->nb[2] + i1 * dst->nb[1]) + (half == 0 ? 0 : ne0_a);
+
+        ggml_float sum_sq = 0.0;
+        {
+            float s_f32 = 0.0f;
+            ggml_vec_dot_f32((int) ne0, &s_f32, 0, x_ptr, 0, x_ptr, 0, 1);
+            sum_sq = (ggml_float) s_f32;
+        }
+        const float mean  = (float) (sum_sq / ne0);
+        const float scale = 1.0f / sqrtf(mean + eps);
+        int64_t i = 0;
+#if defined(__AVX512F__)
+        const __m512 vscale = _mm512_set1_ps(scale);
+        for (; i + 15 < ne0; i += 16) {
+            _mm512_storeu_ps(y_ptr + i, _mm512_mul_ps(_mm512_loadu_ps(x_ptr + i), vscale));
+        }
+#endif
+        for (; i < ne0; ++i) {
+            y_ptr[i] = x_ptr[i] * scale;
+        }
+    }
+}
+
 static void ggml_compute_forward_rms_norm_back_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -7131,11 +7381,8 @@ static void ggml_compute_forward_clamp_f32(
     memcpy(&min, (float *) dst->op_params + 0, sizeof(float));
     memcpy(&max, (float *) dst->op_params + 1, sizeof(float));
 
-    const int ith = params->ith;
-    const int nth = params->nth;
-
-    const int n  = ggml_nrows(src0);
-    const int nc = src0->ne[0];
+    const int64_t n  = ggml_nrows(src0);
+    const int64_t nc = src0->ne[0];
 
     const size_t nb00 = src0->nb[0];
     const size_t nb01 = src0->nb[1];
@@ -7146,11 +7393,28 @@ static void ggml_compute_forward_clamp_f32(
     GGML_ASSERT( nb0 == sizeof(float));
     GGML_ASSERT(nb00 == sizeof(float));
 
-    for (int j = ith; j < n; j += nth) {
+    // Wave 17A: row+col split + AVX-512 16-wide clamp (fixes 1T scalar bottleneck on DS41 & Ink2).
+    const ggml_rowcol_split split = get_rowcol_split(params, n, nc, sizeof(float));
+#if defined(__AVX512F__)
+    const __m512 vmin = _mm512_set1_ps(min);
+    const __m512 vmax = _mm512_set1_ps(max);
+#endif
+    for (int64_t t = split.t0; t < split.t1; ++t) {
+        int64_t j, c0, c1;
+        split.unpack(t, nc, j, c0, c1);
+        if (c0 >= c1) {
+            continue;
+        }
         float * dst_ptr  = (float *) ((char *)  dst->data + j*nb1);
         float * src0_ptr = (float *) ((char *) src0->data + j*nb01);
-
-        for (int i = 0; i < nc; i++) {
+        int64_t i = c0;
+#if defined(__AVX512F__)
+        for (; i + 15 < c1; i += 16) {
+            const __m512 v = _mm512_loadu_ps(src0_ptr + i);
+            _mm512_storeu_ps(dst_ptr + i, _mm512_max_ps(_mm512_min_ps(v, vmax), vmin));
+        }
+#endif
+        for (; i < c1; i++) {
             dst_ptr[i] = MAX(MIN(src0_ptr[i], max), min);
         }
     }
@@ -13336,7 +13600,67 @@ void ggml_compute_forward_flash_attn_back(
 // and a tree path is bit-identical to the chain op.
 static __attribute__((noinline)) void ggml_ssm_conv_rows_f32(
         const float * s, int ncs, const float * c, int nc, float * x, int ir) {
-    for (int i1 = 0; i1 < ir; ++i1) {
+    int i1 = 0;
+#if defined(__AVX512F__)
+    if (nc == 4 && ir >= 16) {
+        const __m512i idx_unperm = _mm512_set_epi32(
+            15, 11, 7, 3, 14, 10, 6, 2, 13, 9, 5, 1, 12, 8, 4, 0);
+        auto transpose4x4_zmm = [](__m512 z0, __m512 z1, __m512 z2, __m512 z3,
+                                   __m512 & col0, __m512 & col1, __m512 & col2, __m512 & col3) {
+            const __m512 t0 = _mm512_unpacklo_ps(z0, z1);
+            const __m512 t1 = _mm512_unpackhi_ps(z0, z1);
+            const __m512 t2 = _mm512_unpacklo_ps(z2, z3);
+            const __m512 t3 = _mm512_unpackhi_ps(z2, z3);
+            col0 = _mm512_shuffle_ps(t0, t2, 0x44);
+            col1 = _mm512_shuffle_ps(t0, t2, 0xEE);
+            col2 = _mm512_shuffle_ps(t1, t3, 0x44);
+            col3 = _mm512_shuffle_ps(t1, t3, 0xEE);
+        };
+        auto load4_rows_s = [&](int base) -> __m512 {
+            __m512 v = _mm512_castps128_ps512(_mm_loadu_ps(s + (base + 0) * ncs));
+            v = _mm512_insertf32x4(v, _mm_loadu_ps(s + (base + 1) * ncs), 1);
+            v = _mm512_insertf32x4(v, _mm_loadu_ps(s + (base + 2) * ncs), 2);
+            v = _mm512_insertf32x4(v, _mm_loadu_ps(s + (base + 3) * ncs), 3);
+            return v;
+        };
+        if (ncs == 4) {
+            for (; i1 + 15 < ir; i1 += 16) {
+                __m512 c0, c1, c2, c3, s0, s1, s2, s3;
+                transpose4x4_zmm(
+                    _mm512_loadu_ps(c + (i1 +  0) * 4), _mm512_loadu_ps(c + (i1 +  4) * 4),
+                    _mm512_loadu_ps(c + (i1 +  8) * 4), _mm512_loadu_ps(c + (i1 + 12) * 4),
+                    c0, c1, c2, c3);
+                transpose4x4_zmm(
+                    _mm512_loadu_ps(s + (i1 +  0) * 4), _mm512_loadu_ps(s + (i1 +  4) * 4),
+                    _mm512_loadu_ps(s + (i1 +  8) * 4), _mm512_loadu_ps(s + (i1 + 12) * 4),
+                    s0, s1, s2, s3);
+                __m512 acc = _mm512_mul_ps(s0, c0);
+                acc = _mm512_fmadd_ps(s1, c1, acc);
+                acc = _mm512_fmadd_ps(s2, c2, acc);
+                acc = _mm512_fmadd_ps(s3, c3, acc);
+                _mm512_storeu_ps(x + i1, _mm512_permutexvar_ps(idx_unperm, acc));
+            }
+        } else {
+            for (; i1 + 15 < ir; i1 += 16) {
+                __m512 c0, c1, c2, c3, s0, s1, s2, s3;
+                transpose4x4_zmm(
+                    _mm512_loadu_ps(c + (i1 +  0) * 4), _mm512_loadu_ps(c + (i1 +  4) * 4),
+                    _mm512_loadu_ps(c + (i1 +  8) * 4), _mm512_loadu_ps(c + (i1 + 12) * 4),
+                    c0, c1, c2, c3);
+                transpose4x4_zmm(
+                    load4_rows_s(i1 + 0), load4_rows_s(i1 + 4),
+                    load4_rows_s(i1 + 8), load4_rows_s(i1 + 12),
+                    s0, s1, s2, s3);
+                __m512 acc = _mm512_mul_ps(s0, c0);
+                acc = _mm512_fmadd_ps(s1, c1, acc);
+                acc = _mm512_fmadd_ps(s2, c2, acc);
+                acc = _mm512_fmadd_ps(s3, c3, acc);
+                _mm512_storeu_ps(x + i1, _mm512_permutexvar_ps(idx_unperm, acc));
+            }
+        }
+    }
+#endif
+    for (; i1 < ir; ++i1) {
         // NOTE: not using ggml_vec_dot_f32, because its sum is in double precision
         float sumf = 0.0f;
         for (int i0 = 0; i0 < nc; ++i0) {
