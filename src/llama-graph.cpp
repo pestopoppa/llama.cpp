@@ -3263,6 +3263,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             cur->src[5] = fa_sparse_topk;
             cur->src[6] = fa_sparse_mask;
         }
+        if (fa_seg1_k != nullptr && fa_seg1_mask != nullptr && cur->src[7] == nullptr && cur->src[8] == nullptr) {
+            cur->src[7] = fa_seg1_k;
+            cur->src[8] = fa_seg1_mask;
+        }
         ggml_flash_attn_ext_set_prec (cur, GGML_PREC_F32);
         if (fa_split_kv_override != 0) {
             ggml_flash_attn_ext_set_split_kv(cur, fa_split_kv_override); // [TAG_FA_SPLIT_KV_OVERRIDE]

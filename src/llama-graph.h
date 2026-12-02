@@ -1103,6 +1103,11 @@ struct llm_graph_context {
     mutable ggml_tensor * fa_sparse_topk = nullptr;
     mutable ggml_tensor * fa_sparse_mask = nullptr;
 
+    // Two-segment zero-concat FA side edges (src[7] = seg1 K/V [D, n1, H_kv, nt],
+    // src[8] = seg1 F16 mask [n1, nt]) consumed by CPU mqa512 without concatenating raw_k + comp_k.
+    mutable ggml_tensor * fa_seg1_k    = nullptr;
+    mutable ggml_tensor * fa_seg1_mask = nullptr;
+
     // [TAG_FA_SPLIT_KV_OVERRIDE] stamped on every FLASH_ATTN_EXT node this graph builds
     // (0 = follow GGML_FA_SPLIT_KV, 1 = force on, 2 = force off); set by the MTP draft graph only
     int32_t fa_split_kv_override = 0;

@@ -1350,6 +1350,7 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
         mutable std::map<int32_t, ggml_tensor *>                     gather_sel_of;
         mutable std::map<std::pair<int32_t, int32_t>, ggml_tensor *> gather_k_of;
         mutable std::map<int32_t, ggml_tensor *>                     gather_mask_of;
+        mutable std::map<int32_t, ggml_tensor *>                     gather_sel_mask_of;
 
         // Pool `ratio` rows of compressor state into one latent, normalise it, and hand it back
         // BEFORE RoPE -- the indexer key is derived from the unrotated form (SPEC.md 4, 5.1).

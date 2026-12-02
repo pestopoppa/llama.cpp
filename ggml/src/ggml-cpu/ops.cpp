@@ -9878,7 +9878,7 @@ static void ggml_compute_forward_top_k_f32_select(
 extern "C" int ggml_cpu_topk_exact_enabled(void) {
     static const int mode = [] {
         const char * e = getenv("GGML_CPU_TOPK_EXACT");
-        return (e != nullptr && *e != '\0') ? atoi(e) : 0;
+        return (e != nullptr && *e != '\0') ? atoi(e) : 2;
     }();
     return mode;
 }
@@ -11378,6 +11378,10 @@ static bool ggml_iqk_try_flash_attn_ext(const ggml_compute_params * params, ggml
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
 
+    // Two-segment zero-concat FA (src[7]=seg1 K/V, src[8]=seg1 mask) is handled only by mqa512.
+    if (dst->src[7] != nullptr || dst->src[8] != nullptr) {
+        return false;
+    }
     if (q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
         return false;
     }
@@ -12084,6 +12088,8 @@ static bool ggml_cpu_try_flash_attn_ext_mqa512_f16(
     const ggml_tensor * v     = dst->src[2];
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
+    const ggml_tensor * k1    = dst->src[7];
+    const ggml_tensor * m1    = dst->src[8];
 
     const bool is_f16 = (k->type == GGML_TYPE_F16  && v->type == GGML_TYPE_F16);
 #if defined(FA_SP_HAVE_Q8_SCORES)
@@ -12107,6 +12113,18 @@ static bool ggml_cpu_try_flash_attn_ext_mqa512_f16(
     }
     if (sinks != nullptr && (sinks->type != GGML_TYPE_F32 || ggml_nelements(sinks) < q->ne[2])) {
         return false;
+    }
+    if ((k1 != nullptr) != (m1 != nullptr)) {
+        return false;
+    }
+    if (k1 != nullptr) {
+        const int64_t nt_tot = q->ne[1] * q->ne[3];
+        if (k != v || k1->type != k->type || k1->ne[0] != 512 || k1->ne[1] <= 0 ||
+            k1->ne[2] != k->ne[2] || k1->ne[3] != nt_tot || k1->nb[0] != k->nb[0] ||
+            m1->type != GGML_TYPE_F16 || m1->nb[0] != sizeof(ggml_fp16_t) ||
+            m1->ne[0] < k1->ne[1] || m1->ne[1] != nt_tot) {
+            return false;
+        }
     }
 
     float scale = 1.0f, max_bias = 0.0f, logit_softcap = 0.0f;
@@ -12144,10 +12162,12 @@ static bool ggml_cpu_try_flash_attn_ext_mqa512_f16(
     constexpr int64_t DV = 512;
     constexpr int64_t PARTIAL_STRIDE = 2 + DV;
 
+    const int64_t n1    = k1 ? k1->ne[1] : 0;
+    const int64_t n_tot = nek1 + n1;
     int64_t n_splits = 1;
-    if (n_groups < nth && nek1 >= 256) {
+    if (n_groups < nth && n_tot >= 256) {
         // Use ceil(nth / n_groups) so nt = 2..11 on 48T/96T engages all cores (fallback to floor if scratch is tight)
-        const int64_t max_sp = std::min<int64_t>(16, (nek1 + 127) / 128);
+        const int64_t max_sp = std::min<int64_t>(16, (n_tot + 127) / 128);
         int64_t cand = std::min<int64_t>((nth + n_groups - 1) / n_groups, max_sp);
         size_t  need = (size_t) (n_groups * 8 * cand * PARTIAL_STRIDE) * sizeof(float);
         if (cand >= 2 && need > params->wsize) {
@@ -12159,13 +12179,13 @@ static bool ggml_cpu_try_flash_attn_ext_mqa512_f16(
         }
     }
 
-    auto find_active_span = [&](const ggml_fp16_t * mp, int64_t & lo_out, int64_t & hi_out) {
+    auto find_active_span = [&](const ggml_fp16_t * mp, int64_t n_kv, int64_t & lo_out, int64_t & hi_out) {
         if (mp == nullptr) {
             lo_out = 0;
-            hi_out = nek1;
+            hi_out = n_kv;
             return;
         }
-        int64_t hi = nek1;
+        int64_t hi = n_kv;
         while (hi >= 64 && ggml_fa_mask_run_is_neginf(mp + hi - 64, 64)) {
             hi -= 64;
         }
@@ -12205,18 +12225,33 @@ static bool ggml_cpu_try_flash_attn_ext_mqa512_f16(
                 iq1 * mask->nb[1] + (iq3 % mask->ne[3]) * mask->nb[3])
             : nullptr;
 
-        int64_t lo = 0, hi = nek1;
-        find_active_span(mp, lo, hi);
-        const int64_t span     = hi - lo;
-        const int64_t ic_start = lo + (span * sp) / nsp;
-        const int64_t ic_end   = lo + (span * (sp + 1)) / nsp;
+        const int64_t tok_idx = iq3 * neq1 + iq1;
+        const ggml_fp16_t * mp1 = m1
+            ? (const ggml_fp16_t *) ((const char *) m1->data + tok_idx * m1->nb[1])
+            : nullptr;
+
+        int64_t lo0 = 0, hi0 = nek1;
+        find_active_span(mp, nek1, lo0, hi0);
+        int64_t lo1 = 0, hi1 = 0;
+        if (k1 != nullptr) {
+            find_active_span(mp1, n1, lo1, hi1);
+        }
+        const int64_t span0 = hi0 - lo0;
+        const int64_t span1 = hi1 - lo1;
+        const int64_t span  = span0 + span1;
+        const int64_t a_start  = (span * sp) / nsp;
+        const int64_t a_end    = (span * (sp + 1)) / nsp;
+        const int64_t s0_start = lo0 + std::min<int64_t>(a_start, span0);
+        const int64_t s0_end   = lo0 + std::min<int64_t>(a_end,   span0);
+        const int64_t s1_start = lo1 + std::max<int64_t>(0, a_start - span0);
+        const int64_t s1_end   = lo1 + std::max<int64_t>(0, a_end   - span0);
 
         for (int h = 0; h < 8; ++h) {
             M[h] = -INFINITY;
             S[h] = 0.0f;
             memset(acc[h], 0, 512 * sizeof(float));
         }
-        if (ic_start >= ic_end) {
+        if (s0_start >= s0_end && s1_start >= s1_end) {
             return;
         }
 
@@ -12245,21 +12280,25 @@ static bool ggml_cpu_try_flash_attn_ext_mqa512_f16(
         }
 #endif
 
-        for (int64_t ic0 = ic_start; ic0 < ic_end; ic0 += BLK) {
-            const int64_t ic1 = std::min<int64_t>(ic0 + BLK, ic_end);
+        auto run_segment = [&](const char * seg_k_base, const char * seg_v_base,
+                               size_t seg_nbk1, size_t seg_nbv1,
+                               const ggml_fp16_t * seg_mp,
+                               int64_t seg_start, int64_t seg_end) {
+        for (int64_t ic0 = seg_start; ic0 < seg_end; ic0 += BLK) {
+            const int64_t ic1 = std::min<int64_t>(ic0 + BLK, seg_end);
             int nv = 0;
             for (int64_t ic = ic0; ic < ic1; ++ic) {
-                if (mp) {
-                    if (ic + 32 <= ic1 && ggml_fa_mask_run_is_neginf(mp + ic, 32)) {
+                if (seg_mp) {
+                    if (ic + 32 <= ic1 && ggml_fa_mask_run_is_neginf(seg_mp + ic, 32)) {
                         ic += 31;
                         continue;
                     }
                     uint16_t mh;
-                    memcpy(&mh, mp + ic, sizeof(mh));
+                    memcpy(&mh, seg_mp + ic, sizeof(mh));
                     if (mh == 0xFC00u) {
                         continue;
                     }
-                    const float mv = (mh == 0x0000u) ? 0.0f : GGML_CPU_FP16_TO_FP32(mp[ic]);
+                    const float mv = (mh == 0x0000u) ? 0.0f : GGML_CPU_FP16_TO_FP32(seg_mp[ic]);
                     if (mv == -INFINITY) {
                         continue;
                     }
@@ -12267,8 +12306,8 @@ static bool ggml_cpu_try_flash_attn_ext_mqa512_f16(
                 } else {
                     mv_buf[nv] = 0.0f;
                 }
-                krows[nv] = k_base + ic * nbk1;
-                vrows[nv] = v_base + ic * nbv1;
+                krows[nv] = seg_k_base + ic * seg_nbk1;
+                vrows[nv] = seg_v_base + ic * seg_nbv1;
                 ++nv;
             }
             if (nv == 0) {
@@ -12403,6 +12442,15 @@ static bool ggml_cpu_try_flash_attn_ext_mqa512_f16(
                     _mm512_store_ps(acc[h] + d + 16, a_hi[h]);
                 }
             }
+        }
+        };
+
+        if (s0_start < s0_end) {
+            run_segment(k_base, v_base, nbk1, nbv1, mp, s0_start, s0_end);
+        }
+        if (k1 != nullptr && s1_start < s1_end) {
+            const char * k1_base = (const char *) k1->data + ik2 * k1->nb[2] + tok_idx * k1->nb[3];
+            run_segment(k1_base, k1_base, k1->nb[1], k1->nb[1], mp1, s1_start, s1_end);
         }
     };
 
@@ -12553,6 +12601,8 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         return;
     }
 #endif
+    GGML_ASSERT(dst->src[7] == nullptr && dst->src[8] == nullptr &&
+        "two-segment FLASH_ATTN_EXT (src[7]/src[8]) requires CPU mqa512 kernel");
 
     // When use_ref is set, force the vec-only reference implementation (no tiling, no KV-chunking)
     const bool use_ref = params->use_ref;
