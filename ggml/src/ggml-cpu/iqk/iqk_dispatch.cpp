@@ -1509,7 +1509,12 @@ extern "C" bool ggml_iqk_try_moe_up_gate_slab(
     if (n_tok < 2 || n_tok > 32) {
         return false;
     }
-    const bool zmm_mt_native = (tA == GGML_TYPE_MXFP4) || ext_quant_active;
+    static const bool iq34_mt_on = []() {
+        const char * s = getenv("GGML_IQK_FUSE_UPGATE_IQ34_MT");
+        return !s || atoi(s) != 0; // Wave15B: default ON (=0 kill-switch) for IQ3_S & IQ4_XS MTP/multi-slot
+    }();
+    const bool zmm_mt_native = (tA == GGML_TYPE_MXFP4) || ext_quant_active ||
+                               (iq34_mt_on && (tA == GGML_TYPE_IQ3_S || tA == GGML_TYPE_IQ4_XS));
     if (!zmm_mt_native) {
         static const bool all_mt = []() {
             const char * s = getenv("GGML_IQK_FUSE_UPGATE_ALL_MT");

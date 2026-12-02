@@ -1762,6 +1762,14 @@ void ggml_gemv_iq4_nl_8x8_q8_0_zmm(int n, float * GGML_RESTRICT s, size_t bs, co
             __m512 acc_row = _mm512_setzero_ps();
 
             for (int64_t b = 0; b < nb; ++b) {
+                if (b + 4 < nb) {
+                    _mm_prefetch((const char *) (b_ptr0 + b + 4), _MM_HINT_T0);
+                    _mm_prefetch((const char *) (b_ptr1 + b + 4), _MM_HINT_T0);
+                } else if (p + 1 < n_pairs && b + 4 - nb < nb) {
+                    const int64_t nb_off = b + 4 - nb;
+                    _mm_prefetch((const char *) (b_ptr_start + ((p + 1) * 2 + 0) * b_nb + nb_off), _MM_HINT_T0);
+                    _mm_prefetch((const char *) (b_ptr_start + ((p + 1) * 2 + 1) * b_nb + nb_off), _MM_HINT_T0);
+                }
                 int64_t q0, q1, q2, q3;
                 memcpy(&q0, a_ptr[b].qs +  0, 8);
                 memcpy(&q1, a_ptr[b].qs +  8, 8);
@@ -1843,6 +1851,9 @@ void ggml_gemv_iq4_nl_8x8_q8_0_zmm(int n, float * GGML_RESTRICT s, size_t bs, co
             __m256 acc_row = _mm256_setzero_ps();
 
             for (int64_t b = 0; b < nb; ++b) {
+                if (b + 4 < nb) {
+                    _mm_prefetch((const char *) (b_ptr + b + 4), _MM_HINT_T0);
+                }
                 int64_t q0, q1, q2, q3;
                 memcpy(&q0, a_ptr[b].qs +  0, 8);
                 memcpy(&q1, a_ptr[b].qs +  8, 8);
@@ -1903,10 +1914,11 @@ void ggml_gemv_iq4_nl_8x8_q8_0_zmm(int n, float * GGML_RESTRICT s, size_t bs, co
 }
 
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
-// [IQ4NL-MR] Multi-row scattered-pointer GEMV: each weight slab is loaded + dequantized ONCE and dotted against
-// NR activations (scattered vy[r]/dst[r]). Same per-row arithmetic as ggml_gemv_iq4_nl_8x8_q8_0_zmm (bit-exact).
+// [IQ4NL-MR Wave14C+15B] Multi-row scattered-pointer GEMV (NR=2..5): each weight slab is loaded + dequantized
+// ONCE and dotted against NR activations (scattered vy[r]/dst[r]). Stack-caches a_bias & a_scale once per call
+// (eliminates 160x redundant bias/FP16-scale recomputation per expert) + adds T0 prefetch. 100% bit-exact.
 template <int NR>
-static void ggml_gemv_iq4_nl_8x8_q8_0_mr_impl(int n, float * const dst[4], const void * const vy[4], const void * vx, int nc) {
+static void ggml_gemv_iq4_nl_8x8_q8_0_mr_impl(int n, float * const dst[5], const void * const vy[5], const void * vx, int nc) {
     const int     nb   = n / QK8_0;
     const int64_t b_nb = nb;
     const block_iq4_nlx8 * b_ptr_start = (const block_iq4_nlx8 *) vx;
@@ -1937,6 +1949,25 @@ static void ggml_gemv_iq4_nl_8x8_q8_0_mr_impl(int n, float * const dst[4], const
 #else
     const __m512i lut = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *) kvalues_iq4nl));
 #endif
+
+    // Stack-cache per-block a_scale (and a_bias under VNNI) once per call (Q38FN nb=20 -> <=800 B L1d).
+    constexpr int MAX_STACK_NB = 512;
+    const bool use_cache = (nb <= MAX_STACK_NB);
+    alignas(64) float a_scale_cache[NR][MAX_STACK_NB];
+#if defined(__AVX512VNNI__)
+    alignas(64) int32_t a_bias_cache[NR][MAX_STACK_NB];
+#endif
+    if (use_cache) {
+        for (int r = 0; r < NR; ++r) {
+            for (int b = 0; b < nb; ++b) {
+                const block_q8_0 & ab = a_ptr[r][b];
+                a_scale_cache[r][b] = GGML_CPU_FP16_TO_FP32(ab.d);
+#if defined(__AVX512VNNI__)
+                a_bias_cache[r][b] = compute_a_bias(ab);
+#endif
+            }
+        }
+    }
 
     auto dot4 = [&](const __m512i & raw0, const __m512i & raw1, const __m512i (&a)[4], const __m512i (&w)[4]) -> __m512i {
         (void) raw0; (void) raw1;
@@ -1975,6 +2006,14 @@ static void ggml_gemv_iq4_nl_8x8_q8_0_mr_impl(int n, float * const dst[4], const
             acc_row[r] = _mm512_setzero_ps();
         }
         for (int64_t b = 0; b < nb; ++b) {
+            if (b + 4 < nb) {
+                _mm_prefetch((const char *) (b_ptr0 + b + 4), _MM_HINT_T0);
+                _mm_prefetch((const char *) (b_ptr1 + b + 4), _MM_HINT_T0);
+            } else if (p + 1 < n_pairs && b + 4 - nb < nb) {
+                const int64_t nb_off = b + 4 - nb;
+                _mm_prefetch((const char *) (b_ptr_start + ((p + 1) * 2 + 0) * b_nb + nb_off), _MM_HINT_T0);
+                _mm_prefetch((const char *) (b_ptr_start + ((p + 1) * 2 + 1) * b_nb + nb_off), _MM_HINT_T0);
+            }
             __m512i w0[4], w1[4];
             unpack(b_ptr0[b], w0);
             unpack(b_ptr1[b], w1);
@@ -1994,9 +2033,10 @@ static void ggml_gemv_iq4_nl_8x8_q8_0_mr_impl(int n, float * const dst[4], const
                 const __m512i odds  = _mm512_permutex2var_epi32(iacc0, idx_odd,  iacc1);
                 __m512i iacc16 = _mm512_add_epi32(evens, odds);
 #if defined(__AVX512VNNI__)
-                iacc16 = _mm512_sub_epi32(iacc16, _mm512_set1_epi32(compute_a_bias(ab)));
+                const int32_t abias = use_cache ? a_bias_cache[r][b] : compute_a_bias(ab);
+                iacc16 = _mm512_sub_epi32(iacc16, _mm512_set1_epi32(abias));
 #endif
-                const __m512 row_scale_f32 = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(ab.d));
+                const __m512 row_scale_f32 = _mm512_set1_ps(use_cache ? a_scale_cache[r][b] : GGML_CPU_FP16_TO_FP32(ab.d));
                 acc_row[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(iacc16), _mm512_mul_ps(col_scale_f32, row_scale_f32), acc_row[r]);
             }
         }
@@ -2030,9 +2070,10 @@ static void ggml_gemv_iq4_nl_8x8_q8_0_mr_impl(int n, float * const dst[4], const
                 const __m256i odds8  = _mm512_castsi512_si256(_mm512_permutexvar_epi32(idx_odd,  iacc0));
                 __m256i iacc8 = _mm256_add_epi32(evens8, odds8);
 #if defined(__AVX512VNNI__)
-                iacc8 = _mm256_sub_epi32(iacc8, _mm256_set1_epi32(compute_a_bias(ab)));
+                const int32_t abias = use_cache ? a_bias_cache[r][b] : compute_a_bias(ab);
+                iacc8 = _mm256_sub_epi32(iacc8, _mm256_set1_epi32(abias));
 #endif
-                const __m256 row_scale_f32 = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(ab.d));
+                const __m256 row_scale_f32 = _mm256_set1_ps(use_cache ? a_scale_cache[r][b] : GGML_CPU_FP16_TO_FP32(ab.d));
                 acc_row[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc8), _mm256_mul_ps(col_scale_f32, row_scale_f32), acc_row[r]);
             }
         }
@@ -2042,13 +2083,14 @@ static void ggml_gemv_iq4_nl_8x8_q8_0_mr_impl(int n, float * const dst[4], const
     }
 }
 
-void ggml_gemv_iq4_nl_8x8_q8_0_mr(int n, float * const dst[4], const void * const vy[4], const void * vx, int nr, int nc) {
+void ggml_gemv_iq4_nl_8x8_q8_0_mr(int n, float * const dst[5], const void * const vy[5], const void * vx, int nr, int nc) {
     assert(n % QK8_0 == 0);
     assert(nc % 8 == 0);
     switch (nr) {
         case 2:  ggml_gemv_iq4_nl_8x8_q8_0_mr_impl<2>(n, dst, vy, vx, nc); break;
         case 3:  ggml_gemv_iq4_nl_8x8_q8_0_mr_impl<3>(n, dst, vy, vx, nc); break;
         case 4:  ggml_gemv_iq4_nl_8x8_q8_0_mr_impl<4>(n, dst, vy, vx, nc); break;
+        case 5:  ggml_gemv_iq4_nl_8x8_q8_0_mr_impl<5>(n, dst, vy, vx, nc); break;
         default:
             for (int r = 0; r < nr; ++r) {
                 ggml_gemv_iq4_nl_8x8_q8_0_zmm(n, dst[r], 0, vx, vy[r], 1, nc);

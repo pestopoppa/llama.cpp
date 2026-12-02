@@ -1722,6 +1722,12 @@ static void mul_mat_iq3_s_q8_K_vbmi(int n, const void * vx, size_t bx, const Dat
         const block_iq3_s * x = (const block_iq3_s *)((const char *) vx + (size_t) ix * bx);
 
         for (int i = 0; i < nb; ++i) {
+            if (i + 4 < nb) {
+                _mm_prefetch((const char *) (x + i + 4), _MM_HINT_T0);
+            } else if (ix + 1 < nrc_x && i + 4 - nb < nb) {
+                const block_iq3_s * x_next = (const block_iq3_s *)((const char *) vx + (size_t) (ix + 1) * bx);
+                _mm_prefetch((const char *) (x_next + (i + 4 - nb)), _MM_HINT_T0);
+            }
             const float dx = GGML_FP16_TO_FP32(x[i].d);
 
             uint64_t qh64;
@@ -1773,7 +1779,9 @@ static void mul_mat_iq3_s_q8_K_vbmi(int n, const void * vx, size_t bx, const Dat
                 const int32_t s1 = (2 * ((int32_t)((s32 >> (8*p + 4)) & 0xf)) + 1) * 0x00010001;
                 sv[p] = _mm512_mask_mov_epi32(_mm512_set1_epi32(s0), (__mmask16) 0xff00, _mm512_set1_epi32(s1));
             }
-            IQK_IQ512_KEEP_IN_MEMORY(sv);
+            if constexpr (nrc_y > 1) {
+                IQK_IQ512_KEEP_IN_MEMORY(sv);
+            }
 
             for (int iy = 0; iy < nrc_y; ++iy) {
                 __m512i q8_0 = q8.load_quants64(iy, i, 0);

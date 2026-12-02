@@ -155,7 +155,7 @@ void ggml_gemv_iq4_nl_4x4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const 
 void ggml_gemv_iq4_nl_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
 GGML_BACKEND_API void ggml_gemv_iq4_nl_8x8_q8_0_zmm(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
 // [IQ4NL-MR] x86 AVX-512 only (arch/x86/repack.cpp): nr in {2,3,4} scattered activations/dsts, weight slab read once.
-void ggml_gemv_iq4_nl_8x8_q8_0_mr(int n, float * const dst[4], const void * const vy[4], const void * vx, int nr, int nc);
+void ggml_gemv_iq4_nl_8x8_q8_0_mr(int n, float * const dst[5], const void * const vy[5], const void * vx, int nr, int nc);
 int  ggml_cpu_get_iq4nl_mr(void);
 void ggml_gemv_mxfp4_4x4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
 void ggml_gemv_mxfp4_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
