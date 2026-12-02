@@ -15,3 +15,4 @@ bool ggml_cuda_should_use_mmvf(enum ggml_type type, int cc, const int64_t * src0
 
 bool ggml_cuda_should_use_mmvf_tiny_k(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc);
 void ggml_cuda_mul_mat_f32_tiny_k(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+void ggml_cuda_mul_mat_vec_f_cdna_m16(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);

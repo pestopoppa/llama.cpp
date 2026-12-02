@@ -168,7 +168,6 @@ q8sk_mul_mat(const char * __restrict__ W, const int64_t nb01, const int nblk, co
              float * __restrict__ part, uint32_t * __restrict__ tickets) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
     __shared__ uint32_t slab[2][Q8SK_ITEM_DW];
-    __shared__ uint32_t s_last;
 
     const int lane = threadIdx.x;
     const int r    = lane % 16;   // srcA row / srcB column
@@ -291,15 +290,19 @@ q8sk_mul_mat(const char * __restrict__ W, const int64_t nb01, const int nblk, co
                             __hip_atomic_store(&my_part[v], f[v], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
                         }
                     }
-                    __syncthreads();
+                    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+                    uint32_t last_flag = 0u;
                     if (lane == 0) {
                         const uint32_t prev = __hip_atomic_fetch_add(
                             &tickets[tile], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-                        s_last = (prev == (uint32_t) (g1 - g0)) ? 1u : 0u;
+                        if (prev == (uint32_t) (g1 - g0)) {
+                            last_flag = 1u;
+                            __hip_atomic_store(&tickets[tile], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                        }
                     }
-                    __syncthreads();
-                    if (s_last) {
+                    if (__shfl(last_flag, 0)) {
                         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+                        asm volatile("buffer_wbinvl1_vol" ::: "memory");
                         if (r < M) {
                             float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                             for (int gg = g0; gg <= g1; ++gg) {
@@ -317,10 +320,6 @@ q8sk_mul_mat(const char * __restrict__ W, const int64_t nb01, const int nblk, co
                                     dst[(int64_t) r * dst_s1 + row] = sum[v];
                                 }
                             }
-                        }
-                        __syncthreads();
-                        if (lane == 0) {
-                            __hip_atomic_store(&tickets[tile], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
                         }
                     }
                 }
@@ -350,7 +349,6 @@ q8sk_mul_mat_m32(const char * __restrict__ W, const int64_t nb01, const int nblk
                  float * __restrict__ part, uint32_t * __restrict__ tickets) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
     __shared__ uint32_t slab[2][Q8SK_ITEM_DW];
-    __shared__ uint32_t s_last;
 
     const int lane = threadIdx.x;
     const int r    = lane % 16;   // srcA row / srcB column within 16-col half
@@ -482,15 +480,19 @@ q8sk_mul_mat_m32(const char * __restrict__ W, const int64_t nb01, const int nblk
                             __hip_atomic_store(&my_part[256 + v], f1[v], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
                         }
                     }
-                    __syncthreads();
+                    asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+                    uint32_t last_flag = 0u;
                     if (lane == 0) {
                         const uint32_t prev = __hip_atomic_fetch_add(
                             &tickets[tile], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-                        s_last = (prev == (uint32_t) (g1 - g0)) ? 1u : 0u;
+                        if (prev == (uint32_t) (g1 - g0)) {
+                            last_flag = 1u;
+                            __hip_atomic_store(&tickets[tile], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                        }
                     }
-                    __syncthreads();
-                    if (s_last) {
+                    if (__shfl(last_flag, 0)) {
                         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+                        asm volatile("buffer_wbinvl1_vol" ::: "memory");
                         const bool ok0 = r < M;
                         const bool ok1 = (r + Q8SK_MAXM) < M;
                         if (ok0 || ok1) {
@@ -513,10 +515,6 @@ q8sk_mul_mat_m32(const char * __restrict__ W, const int64_t nb01, const int nblk
                                     if (ok1) { dst[(int64_t) (r + Q8SK_MAXM) * dst_s1 + row] = sum1[v]; }
                                 }
                             }
-                        }
-                        __syncthreads();
-                        if (lane == 0) {
-                            __hip_atomic_store(&tickets[tile], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
                         }
                     }
                 }

@@ -2230,6 +2230,15 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             ggml_cuda_should_use_mmvf(src0->type, cc, src0->ne, src0->nb, chunk_n) &&
             ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 && ggml_nbytes(src0) <= (4u << 20) &&
             !bad_padding_clear && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+            // WAVE 17D: on CDNA2 when ne11 is in 9..16 and chunk_n == 8, run single-launch
+            // mul_mat_vec_f_cdna_m16 (reads src0 once, 1 barrier instead of 2 launches x 17 barriers).
+            if (chunk_n == MMVF_MAX_BATCH_SIZE && GGML_CUDA_CC_IS_CDNA2(cc) &&
+                ne11 > MMVF_MAX_BATCH_SIZE && ne11 <= 2 * MMVF_MAX_BATCH_SIZE &&
+                (src1->nb[1] / sizeof(float)) % 2 == 0) {
+                ggml_cuda_log_mul_mat_route("MMVF_CDNA_M16", src0, src1, dst, cc, ne11);
+                ggml_cuda_mul_mat_vec_f_cdna_m16(ctx, src0, src1, dst);
+                return;
+            }
             ggml_cuda_log_mul_mat_route("MMVF_CHUNK", src0, src1, dst, cc, ne11);
             for (int64_t i1 = 0; i1 < ne11; i1 += chunk_n) {
                 const int64_t n1 = std::min<int64_t>(chunk_n, ne11 - i1);

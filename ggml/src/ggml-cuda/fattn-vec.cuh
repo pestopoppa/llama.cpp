@@ -271,6 +271,32 @@ static __global__ void flash_attn_ext_vec(
             continue;
         }
 
+        // WAVE 17B: Per-warp inline -INF mask skip for ncols==1, D<=128 (covers per-head masks like Inkling-2
+        // where mask->ne[2] > 1 bypasses KV_max/KV_live, plus SWA/padded KV tails). Zero __syncthreads() in loop.
+        [[maybe_unused]] uint32_t warp_live_bits = 0xFFFFFFFFu;
+        [[maybe_unused]] bool     wave_all_live  = true;
+        if constexpr (ncols == 1 && D <= 128) {
+            if (mask) {
+                const uint16_t m_bits = __half_as_ushort(maskh[threadIdx.y*WARP_SIZE + threadIdx.x]);
+#if defined(GGML_USE_HIP) && defined(CDNA2)
+                const uint64_t live_mask64 = __ballot(m_bits != 0xFC00u);
+                if (live_mask64 == 0ULL) {
+                    continue;
+                }
+                wave_all_live  = (live_mask64 == ~0ULL);
+                warp_live_bits = (threadIdx.y & 1) ? static_cast<uint32_t>(live_mask64 >> 32)
+                                                   : static_cast<uint32_t>(live_mask64);
+                if (warp_live_bits == 0u) {
+                    continue;
+                }
+#else
+                if (!warp_reduce_any<WARP_SIZE>(m_bits != 0xFC00u)) {
+                    continue;
+                }
+#endif
+            }
+        }
+
         // Calculate KQ tile and keep track of new maximum KQ values:
         float KQ_reg[ncols]; // KQ in registers.
 
@@ -336,6 +362,53 @@ static __global__ void flash_attn_ext_vec(
 #ifndef GGML_USE_HIP
         __syncwarp();
 #endif // GGML_USE_HIP
+
+#if defined(GGML_USE_HIP) && defined(CDNA2)
+        if constexpr (ncols == 1 && D <= 128 && V_cols_per_iter == 1) {
+            if (mask && !wave_all_live) {
+                uint32_t live_it = warp_live_bits;
+                while (live_it != 0u) {
+                    const int k0 = __ffs(live_it) - 1;
+                    live_it &= live_it - 1u;
+                    const int k = threadIdx.y*WARP_SIZE + k0;
+#ifdef V_DOT2_F32_F16_AVAILABLE
+                    const half2 KQ_k0 = __half2half2(KQ[k]);
+#pragma unroll
+                    for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
+                        half2 tmp[V_rows_per_thread/2];
+                        if constexpr (type_V == GGML_TYPE_BF16) {
+                            float2 tmp_f[V_rows_per_thread/2];
+                            dequantize_V(V + k*nb21, tmp_f, 2*i_VKQ_0 + threadIdx.x*V_rows_per_thread);
+#pragma unroll
+                            for (int i_VKQ_1 = 0; i_VKQ_1 < V_rows_per_thread/2; ++i_VKQ_1) {
+                                tmp[i_VKQ_1] = __float22half2_rn(tmp_f[i_VKQ_1]);
+                            }
+                        } else {
+                            dequantize_V(V + k*nb21, tmp, 2*i_VKQ_0 + threadIdx.x*V_rows_per_thread);
+                        }
+#pragma unroll
+                        for (int i_VKQ_1 = 0; i_VKQ_1 < V_rows_per_thread/2; ++i_VKQ_1) {
+                            VKQ[0][i_VKQ_0/nthreads_V + i_VKQ_1] += tmp[i_VKQ_1]*KQ_k0;
+                        }
+                    }
+#else
+                    const float KQ_k0 = KQ[k];
+#pragma unroll
+                    for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
+                        float2 tmp[V_rows_per_thread/2];
+                        dequantize_V(V + k*nb21, tmp, 2*i_VKQ_0 + threadIdx.x*V_rows_per_thread);
+#pragma unroll
+                        for (int i_VKQ_1 = 0; i_VKQ_1 < V_rows_per_thread/2; ++i_VKQ_1) {
+                            VKQ[0][i_VKQ_0/nthreads_V + i_VKQ_1].x += tmp[i_VKQ_1].x*KQ_k0;
+                            VKQ[0][i_VKQ_0/nthreads_V + i_VKQ_1].y += tmp[i_VKQ_1].y*KQ_k0;
+                        }
+                    }
+#endif // V_DOT2_F32_F16_AVAILABLE
+                }
+                continue;
+            }
+        }
+#endif // defined(GGML_USE_HIP) && defined(CDNA2)
 
 #pragma unroll
         for (int k0 = 0; k0 < WARP_SIZE; k0 += V_cols_per_iter) {
