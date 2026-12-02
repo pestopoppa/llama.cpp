@@ -346,6 +346,7 @@ struct MulMat {
             case GGML_TYPE_IQ4_NL : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
             case GGML_TYPE_MXFP4  : return (iqk_mxfp4_zmm_enabled() && nrc_y >= 32) ? GGML_TYPE_Q8_0_R16U
                                            : (nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type);
+            case GGML_TYPE_NVFP4  : return type; // Wave16: 16-elem UE4M3 sub-blocks stay direct (zero-spill ZMM nyN<8>)
             case GGML_TYPE_Q8_0   : return iqk_q8_0_zmm_enabled()
                                                ? (nrc_y >= iqk_q8_0_zmm_repack_min_ny() ? GGML_TYPE_Q8_0_R16U : type)
                                                : (nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type);
@@ -384,6 +385,7 @@ struct MulMat {
             case GGML_TYPE_IQ4_NL : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
             case GGML_TYPE_MXFP4  : return (iqk_mxfp4_zmm_enabled() && nrc_y >= 32) ? GGML_TYPE_Q8_0_R16U
                                            : (nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type);
+            case GGML_TYPE_NVFP4  : return type; // Wave16: 16-elem UE4M3 sub-blocks stay direct (zero-spill ZMM nyN<8>)
             case GGML_TYPE_IQ1_KT : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
             case GGML_TYPE_IQ2_KT : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
             case GGML_TYPE_IQ3_KT : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
@@ -1091,6 +1093,14 @@ extern "C" IQK_API bool iqk_mxfp4_zmm_up_gate_rows(
         const void * vrow_mapping, float limit,
         long first_x, long nrc_x);
 
+extern "C" IQK_API bool iqk_nvfp4_zmm_up_gate_rows(
+        long Nx, long Ny, long ne00, int ne11,
+        const void * Aup, const void * Agate, long strideA,
+        const void * B, long strideB,
+        float * C, long nb1, long nb2,
+        const void * vrow_mapping, float limit,
+        long first_x, long nrc_x);
+
 extern "C" IQK_API bool iqk_q8_0_zmm_up_gate_rows(
         long Nx, long Ny, long ne00, int ne11,
         const void * Aup, const void * Agate, long strideA,
@@ -1132,6 +1142,11 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate_rows(
         const int  fused_mode = iqk_cpu_fused_upgate_quants_mode();
         if (typeA == GGML_TYPE_MXFP4 && typeB == GGML_TYPE_Q8_2_X4_H && iqk_mxfp4_zmm_enabled()) {
             if (iqk_mxfp4_zmm_up_gate_rows(Nx, Ny, ne00, ne11, Aup, Agate, strideA,
+                    B, strideB, C, nb1, nb2, vrow_mapping, limit, first_x, nrc_x)) {
+                return true;
+            }
+        } else if (typeA == GGML_TYPE_NVFP4 && typeB == GGML_TYPE_Q8_2_X4_H && iqk_nvfp4_enabled()) {
+            if (iqk_nvfp4_zmm_up_gate_rows(Nx, Ny, ne00, ne11, Aup, Agate, strideA,
                     B, strideB, C, nb1, nb2, vrow_mapping, limit, first_x, nrc_x)) {
                 return true;
             }
@@ -1269,6 +1284,7 @@ bool MulMat::prepare(int typeA, int typeB, int ne00, MulMat& mm, int Ny) {
         case GGML_TYPE_Q8_0_R16U:
         case GGML_TYPE_IQ4_NL_R4:
         case GGML_TYPE_MXFP4:
+        case GGML_TYPE_NVFP4:
             return iqk_set_kernels_legacy_quants(ne00, typeA, typeB, mm.funcs, mm.func16);
         case GGML_TYPE_IQ1_S:
         case GGML_TYPE_IQ1_M:

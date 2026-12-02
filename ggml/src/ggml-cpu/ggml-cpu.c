@@ -4205,6 +4205,21 @@ struct ggml_cplan ggml_graph_plan(
                                 cur = MAX(cur, iqk_act);
                             }
                         }
+                        if (node->src[0]->type == GGML_TYPE_NVFP4 && node->src[1]->type == GGML_TYPE_F32 &&
+                                node->src[1]->ne[0] % 64 == 0) {
+                            const char * e = getenv("GGML_IQK_NVFP4");
+                            if (e == NULL || e[0] == '\0' || atoi(e) != 0) {
+                                size_t iqk_act = (size_t) (node->src[1]->ne[0]/32) * 36 *
+                                    (size_t) (node->src[1]->ne[1]*node->src[1]->ne[2]*node->src[1]->ne[3]);
+                                if (node->src[1]->ne[1]*node->src[1]->ne[2]*node->src[1]->ne[3] == 1 ||
+                                        (node->src[1]->ne[2] == 1 && node->src[1]->ne[3] == 1 &&
+                                         node->src[1]->ne[1] <= 4 &&
+                                         node->src[1]->ne[0] * node->src[1]->ne[1] <= 32768)) {
+                                    iqk_act *= (size_t) n_tasks;
+                                }
+                                cur = MAX(cur, iqk_act);
+                            }
+                        }
                         if (node->src[0]->type == GGML_TYPE_IQ4_NL && node->src[1]->type == GGML_TYPE_F32 &&
                                 node->src[1]->ne[0] % 32 == 0) {
                             const char * e = getenv("GGML_IQK_IQ4_NL");
@@ -4278,6 +4293,18 @@ struct ggml_cplan ggml_graph_plan(
                         if (src0->type == GGML_TYPE_MXFP4 && src1->type == GGML_TYPE_F32) {
                             const char * e = getenv("GGML_IQK_MXFP4");
                             if (e && atoi(e) != 0) {
+                                const size_t q8k_act = ggml_type_size(GGML_TYPE_Q8_K) * (size_t) ggml_nelements(src1) /
+                                                       (size_t) ggml_blck_size(GGML_TYPE_Q8_K);
+                                const size_t n_act = ids->ne[1] == 1 ? (size_t) n_tasks : 1;
+                                const size_t iqk_carve = n_act * GGML_PAD(q8k_act, sizeof(int64_t)) +
+                                    GGML_PAD((size_t) n_as * sizeof(int64_t), sizeof(int64_t)) +
+                                    (size_t) n_as * ids->ne[0] * ids->ne[1] * sizeof(struct mmid_row_mapping);
+                                cur = MAX(cur, iqk_carve);
+                            }
+                        }
+                        if (src0->type == GGML_TYPE_NVFP4 && src1->type == GGML_TYPE_F32 && src1->ne[0] % 64 == 0) {
+                            const char * e = getenv("GGML_IQK_NVFP4");
+                            if (e == NULL || e[0] == '\0' || atoi(e) != 0) {
                                 const size_t q8k_act = ggml_type_size(GGML_TYPE_Q8_K) * (size_t) ggml_nelements(src1) /
                                                        (size_t) ggml_blck_size(GGML_TYPE_Q8_K);
                                 const size_t n_act = ids->ne[1] == 1 ? (size_t) n_tasks : 1;
@@ -5891,6 +5918,7 @@ static int ggml_cpu_try_fuse_ops(
                 up->src[0]->extra == NULL && gate->src[0]->extra == NULL &&
                 glu->data != NULL && up->src[1]->data != NULL && up->src[2]->data != NULL &&
                 (up->src[0]->type == GGML_TYPE_MXFP4  ||
+                 up->src[0]->type == GGML_TYPE_NVFP4  ||
                  up->src[0]->type == GGML_TYPE_IQ4_NL ||
                  up->src[0]->type == GGML_TYPE_IQ3_S  ||
                  up->src[0]->type == GGML_TYPE_IQ4_XS ||
