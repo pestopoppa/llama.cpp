@@ -472,6 +472,134 @@ static __global__ void mmid_compact_pairs_kernel(
 #endif
 }
 
+// WAVE11-MMID-COMPACT-FAST: 256-thread zero-rescan variant. Phase 1 records slot per (tok, expert) in LDS so Phase 2
+// never re-reads `ids` (unless duplicate expert ids within a token row are detected -> legacy first-match rescan).
+__launch_bounds__(256, 1)
+static __global__ void mmid_compact_pairs_kernel_v2(
+        const int32_t * __restrict__ ids,
+        mmid_compact_pair * __restrict__ pairs,
+        uint32_t * __restrict__ n_pairs_out,
+        const int n_experts,
+        const int n_tokens,
+        const int n_expert_used,
+        const int ids_stride,
+        const int max_pairs) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+    constexpr int warp_size = 64;
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int lane = tid & (warp_size - 1);
+    const int wave = tid >> 6;
+    __shared__ uint32_t expert_mask[MMID_COMPACT_MAX_EXPERTS];
+    __shared__ uint8_t  slot_lut[MMID_COMPACT_MAX_TOKENS][MMID_COMPACT_MAX_EXPERTS];
+    __shared__ uint32_t wave_tot[4];
+    __shared__ uint32_t has_dup;
+
+    for (int e = tid; e < n_experts; e += 256) {
+        expert_mask[e] = 0u;
+    }
+    if (tid == 0) {
+        has_dup = 0u;
+    }
+    __syncthreads();
+
+    const int n_entries = n_tokens * n_expert_used;
+    for (int p = tid; p < n_entries; p += 256) {
+        const int tok  = p / n_expert_used;
+        const int slot = p - tok * n_expert_used;
+        const int e    = ids[tok * ids_stride + slot];
+        if (static_cast<uint32_t>(e) < static_cast<uint32_t>(n_experts)) {
+            const uint32_t bit = 1u << static_cast<uint32_t>(tok);
+            const uint32_t old = atomicOr(&expert_mask[e], bit);
+            if (old & bit) {
+                has_dup = 1u;
+            }
+            slot_lut[tok][e] = static_cast<uint8_t>(slot);
+        }
+    }
+    __syncthreads();
+    const bool dup = has_dup != 0u;
+
+    uint32_t pair_base = 0u;
+    for (int e0 = 0; e0 < n_experts; e0 += 256) {
+        const int      e    = e0 + tid;
+        const uint32_t mask = (e < n_experts) ? expert_mask[e] : 0u;
+        const uint32_t cnt  = static_cast<uint32_t>(__popc(mask));
+        const uint32_t np   = (cnt + MMID_COMPACT_GROUP_MAX - 1u) / MMID_COMPACT_GROUP_MAX;
+        const uint32_t inc  = warp_prefix_inclusive_sum<uint32_t, warp_size>(np);
+        if (lane == warp_size - 1) {
+            wave_tot[wave] = inc;
+        }
+        __syncthreads();
+        uint32_t woff = 0u;
+        uint32_t chunk_total = 0u;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const uint32_t t = wave_tot[w];
+            woff        += (w < wave) ? t : 0u;
+            chunk_total += t;
+        }
+
+        if (mask != 0u) {
+            uint32_t pair_idx = pair_base + woff + (inc - np);
+            uint32_t rem      = mask;
+            while (rem != 0u) {
+                mmid_compact_pair out_pair;
+                out_pair.expert_id  = e;
+                out_pair.token_mask = 0u;
+                out_pair._pad       = 0u;
+                uint32_t c = 0u;
+#pragma unroll
+                for (int k = 0; k < MMID_COMPACT_GROUP_MAX; ++k) {
+                    if (rem != 0u) {
+                        const uint32_t tok = static_cast<uint32_t>(__ffs(static_cast<int>(rem)) - 1);
+                        rem &= rem - 1u;
+                        out_pair.token_mask |= (1u << tok);
+                        uint32_t matched_slot = 0u;
+                        if (!dup) {
+                            matched_slot = slot_lut[tok][e];
+                        } else {
+                            const int32_t * row_ids = ids + tok * ids_stride;
+                            for (int s = 0; s < n_expert_used; ++s) {
+                                if (row_ids[s] == e) {
+                                    matched_slot = static_cast<uint32_t>(s);
+                                    break;
+                                }
+                            }
+                        }
+                        out_pair.entries[k] = mmid_compact_pack_entry(tok, matched_slot);
+                        ++c;
+                    } else {
+                        out_pair.entries[k] = 0u;
+                    }
+                }
+                out_pair.count = c;
+                if (pair_idx < static_cast<uint32_t>(max_pairs)) {
+                    pairs[pair_idx] = out_pair;
+                }
+                ++pair_idx;
+            }
+        }
+        pair_base += chunk_total;
+        __syncthreads(); // protect wave_tot before next chunk overwrites it
+    }
+
+    if (tid == 0) {
+        *n_pairs_out = pair_base;
+    }
+#else
+    GGML_UNUSED_VARS(ids, pairs, n_pairs_out, n_experts, n_tokens, n_expert_used, ids_stride, max_pairs);
+    NO_DEVICE_CODE;
+#endif
+}
+
+static bool ggml_cuda_mmid_compact_fast_enabled() {
+    static const bool v = [] {
+        const char * s = std::getenv("GGML_HIP_MMID_COMPACT_FAST");
+        return s == nullptr || std::atoi(s) != 0;
+    }();
+    return v;
+}
+
 void ggml_cuda_launch_mmid_compact_pairs(
         const int32_t * ids, mmid_compact_pair * pairs, uint32_t * n_pairs,
         const int n_experts, const int n_tokens, const int n_expert_used, const int ids_stride, const int max_pairs,
@@ -481,6 +609,11 @@ void ggml_cuda_launch_mmid_compact_pairs(
     GGML_ASSERT(n_expert_used > 0 && n_expert_used <= 65535);
     GGML_ASSERT(max_pairs > 0 && max_pairs <= MMID_COMPACT_HARD_MAX_PAIRS);
     const dim3 grid(1, 1, 1);
+    if (ggml_cuda_mmid_compact_fast_enabled() && n_experts <= 512 && n_tokens <= 32 && n_expert_used <= 255) {
+        mmid_compact_pairs_kernel_v2<<<grid, dim3(256, 1, 1), 0, stream>>>(
+            ids, pairs, n_pairs, n_experts, n_tokens, n_expert_used, ids_stride, max_pairs);
+        return;
+    }
     const dim3 block(64, 1, 1);
     mmid_compact_pairs_kernel<<<grid, block, 0, stream>>>(
         ids, pairs, n_pairs, n_experts, n_tokens, n_expert_used, ids_stride, max_pairs);
