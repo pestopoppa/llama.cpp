@@ -2267,10 +2267,132 @@ static void mul_mat_q6_k_r4_q8_k(int n, const void * vx, size_t bx, const DataIn
     }
 }
 
+#ifdef HAVE_FANCY_SIMD
+// Wave9A: Zero-spill L1d-prepared AVX-512 VNNI IQ4_XS kernel (ny=1..8, R_ROWS=1).
+// Pre-deinterleaves Q8_K once into L1d (2.92 KB/tok @ K=2560), eliminating 4x cross-lane
+// permutex2var_epi64, 4x 512-bit scale shuffles, 4x ZMM vpmulld, and separate accum_mins.
+// Live SIMD regs: 15..22 across ny=1..8 (0 spills vs 28..42 in DequantizerIQ4XS).
+static inline bool iqk_iq4_xs_zmm_enabled() {
+    static const bool on = []() {
+        const char * s = getenv("GGML_IQK_IQ4XS_ZMM");
+        const bool e = (s == nullptr || s[0] == '\0') ? true : (atoi(s) != 0);
+        fprintf(stderr, "[iqk] INFO: GGML_IQK_IQ4XS_ZMM=%d (Wave9A: zero-spill L1d-prepared AVX-512 VNNI IQ4_XS ny=1..8)\n", e ? 1 : 0);
+        return e;
+    }();
+    return on;
+}
+
+struct alignas(64) IQ4XSPreparedBlk {
+    __m512i y_lo0;        // [sb0_lo, sb1_lo, sb2_lo, sb3_lo]
+    __m512i y_hi0;        // [sb0_hi, sb1_hi, sb2_hi, sb3_hi]
+    __m512i y_lo1;        // [sb4_lo, sb5_lo, sb6_lo, sb7_lo]
+    __m512i y_hi1;        // [sb4_hi, sb5_hi, sb6_hi, sb7_hi]
+    __m256i neg128_bsums; // 8 x int32: -128 * (bsums[2b] + bsums[2b+1])
+    float   d;
+};
+
+static constexpr int IQ4XS_STACK_PREP_MAX = 192;
+
+template <int nrc_y>
+static inline void iq4_xs_prepare_q8k(const Q8<nrc_y> & q8, int nb, IQ4XSPreparedBlk * dst) {
+    const __m512i p_lo   = _mm512_setr_epi64(0, 1, 4, 5, 8, 9, 12, 13);
+    const __m512i p_hi   = _mm512_setr_epi64(2, 3, 6, 7, 10, 11, 14, 15);
+    const __m256i m_n128 = _mm256_set1_epi16(-128);
+    for (int i = 0; i < nb; ++i) {
+        for (int iy = 0; iy < nrc_y; ++iy) {
+            auto & p = dst[i * nrc_y + iy];
+            const __m512i a0 = q8.load_quants64(iy, i, 0);
+            const __m512i a1 = q8.load_quants64(iy, i, 1);
+            const __m512i a2 = q8.load_quants64(iy, i, 2);
+            const __m512i a3 = q8.load_quants64(iy, i, 3);
+            p.y_lo0        = _mm512_permutex2var_epi64(a0, p_lo, a1);
+            p.y_hi0        = _mm512_permutex2var_epi64(a0, p_hi, a1);
+            p.y_lo1        = _mm512_permutex2var_epi64(a2, p_lo, a3);
+            p.y_hi1        = _mm512_permutex2var_epi64(a2, p_hi, a3);
+            p.neg128_bsums = _mm256_madd_epi16(q8.load_bsums(iy, i), m_n128);
+            p.d            = q8.scale(iy, i);
+        }
+    }
+}
+
+template <int nrc_y>
+static inline void iq4_xs_eval_row_prepared(
+        const block_iq4_xs * x, int nb, const IQ4XSPreparedBlk * prep,
+        const __m512i & lut, const __m512i & m0f, const __m512i & perm_8,
+        ScaleIQ4XS & siq4, float * out_vals) {
+    __m256 acc[nrc_y];
+    for (int iy = 0; iy < nrc_y; ++iy) acc[iy] = _mm256_setzero_ps();
+
+    for (int i = 0; i < nb; ++i) {
+        const float dx = GGML_FP16_TO_FP32(x[i].d);
+        uint32_t scales_l32;
+        std::memcpy(&scales_l32, x[i].scales_l, sizeof(scales_l32));
+        const __m256i sc32 = _mm256_cvtepi16_epi32(siq4.make_scales(scales_l32, x[i].scales_h));
+
+        const __m512i q0    = _mm512_loadu_si512((const __m512i *)(x[i].qs +  0));
+        const __m512i w0_lo = _mm512_shuffle_epi8(lut, _mm512_and_si512(q0, m0f));
+        const __m512i w0_hi = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(q0, 4), m0f));
+
+        const __m512i q1    = _mm512_loadu_si512((const __m512i *)(x[i].qs + 64));
+        const __m512i w1_lo = _mm512_shuffle_epi8(lut, _mm512_and_si512(q1, m0f));
+        const __m512i w1_hi = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(q1, 4), m0f));
+
+        const IQ4XSPreparedBlk * pb = prep + i * nrc_y;
+        for (int iy = 0; iy < nrc_y; ++iy) {
+            __m512i p0 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w0_lo, pb[iy].y_lo0);
+            p0         = _mm512_dpbusd_epi32(p0,                     w0_hi, pb[iy].y_hi0);
+            __m512i p1 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w1_lo, pb[iy].y_lo1);
+            p1         = _mm512_dpbusd_epi32(p1,                     w1_hi, pb[iy].y_hi1);
+
+            const __m512i u   = _mm512_add_epi32(_mm512_unpacklo_epi32(p0, p1), _mm512_unpackhi_epi32(p0, p1));
+            const __m512i v   = _mm512_add_epi32(u, _mm512_shuffle_epi32(u, _MM_PERM_ENUM(0x4E)));
+            const __m256i sb8 = _mm512_castsi512_si256(_mm512_permutexvar_epi32(perm_8, v));
+
+            const __m256i s_sb8  = _mm256_add_epi32(sb8, pb[iy].neg128_bsums);
+            const __m256i scaled = _mm256_mullo_epi32(s_sb8, sc32);
+            acc[iy] = _mm256_fmadd_ps(_mm256_set1_ps(dx * pb[iy].d), _mm256_cvtepi32_ps(scaled), acc[iy]);
+        }
+    }
+    for (int iy = 0; iy < nrc_y; ++iy) {
+        out_vals[iy] = hsum_float_8(acc[iy]);
+    }
+}
+
+template <int nrc_y>
+static void mul_mat_iq4_xs_q8_K_zmm_fast(int n, const void * vx, size_t bx, const DataInfo & info, int nrc_x) {
+    assert(n % QK_K == 0);
+    if (nrc_x <= 0) return;
+    const int nb = n / QK_K;
+    if (nb * nrc_y > IQ4XS_STACK_PREP_MAX) {
+        mul_mat_iqX_k_q8_K_AVX512<DequantizerIQ4XS, nrc_y>(n, vx, bx, info, nrc_x);
+        return;
+    }
+    Q8<nrc_y> q8(info);
+    alignas(64) IQ4XSPreparedBlk prep[IQ4XS_STACK_PREP_MAX];
+    iq4_xs_prepare_q8k<nrc_y>(q8, nb, prep);
+
+    const __m512i lut    = load_iq4nl_values_512();
+    const __m512i m0f    = _mm512_set1_epi8(0x0f);
+    const __m512i perm_8 = _mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 0, 0, 0, 0, 0, 0, 0, 0);
+    ScaleIQ4XS siq4;
+
+    float vals[nrc_y];
+    for (int ix = 0; ix < nrc_x; ++ix) {
+        const auto * x = (const block_iq4_xs *)((const char *) vx + (size_t) ix * bx);
+        iq4_xs_eval_row_prepared<nrc_y>(x, nb, prep, lut, m0f, perm_8, siq4, vals);
+        for (int iy = 0; iy < nrc_y; ++iy) info.store(ix, iy, vals[iy]);
+    }
+}
+#endif
+
 template <typename Dequantizer> void set_functions(std::array<mul_mat_t, IQK_MAX_NY>& funcs) {
 #ifdef HAVE_FANCY_SIMD
     if constexpr (std::is_same_v<Dequantizer, DequantizerIQ4XS>) {
-        IQK_SET_MUL_MAT_FUNCTIONS_T(mul_mat_iqX_k_q8_K_AVX512, Dequantizer, funcs)
+        if (iqk_iq4_xs_zmm_enabled()) {
+            IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_iq4_xs_q8_K_zmm_fast, funcs)
+        } else {
+            IQK_SET_MUL_MAT_FUNCTIONS_T(mul_mat_iqX_k_q8_K_AVX512, Dequantizer, funcs)
+        }
     } else {
         IQK_SET_MUL_MAT_FUNCTIONS_T(mul_mat_qX_K_q8_K_AVX512, Dequantizer, funcs)
         funcs[0] = mul_mat_qX_K_q8_K_AVX512_1<Dequantizer>;
@@ -2370,11 +2492,10 @@ static void mul_mat_q8_k_r16_q8_k(int n, const void * vx, size_t bx, const DataI
                     isum[iy] = _mm512_dpbusd_epi32(isum[iy], qx[3], _mm512_shuffle_epi32(y, _MM_PERM_ENUM(0xff)));
                 }
             }
-            auto m4 = _mm512_mul_ps(d4, _mm512_set1_ps(-128.f));
             for (int iy = 0; iy < nrc_y; ++iy) {
-                auto d4y = _mm512_mul_ps(d4, _mm512_set1_ps(q8.scale(iy, ibl)));
-                acc[iy] = _mm512_fmadd_ps(d4y, _mm512_cvtepi32_ps(isum[iy]), acc[iy]);
-                acc[iy] = _mm512_fmadd_ps(m4,  _mm512_set1_ps(iqk_block_q8_K_sum(q8.y[iy][ibl])), acc[iy]); // iqk port: v6 block_q8_K has no .sum
+                const auto d4y  = _mm512_mul_ps(d4, _mm512_set1_ps(q8.scale(iy, ibl)));
+                const auto corr = _mm512_set1_epi32(-128 * iqk_block_q8_K_isum(q8.y[iy][ibl]));
+                acc[iy] = _mm512_fmadd_ps(d4y, _mm512_cvtepi32_ps(_mm512_add_epi32(isum[iy], corr)), acc[iy]);
                 isum[iy] = _mm512_setzero_si512();
             }
         }
@@ -3199,6 +3320,45 @@ static inline void iqk_kquants_clamp_swiglu_store(
     }
 }
 
+// Wave9A: 2-pass L1d-tiled fused IQ4_XS up+gate+SwiGLU (1 DRAM stream/thread — obeys Zen 5 stream-count law!)
+template <int nrc_y>
+static void mul_mat_iq4_xs_q8_K_zmm_up_gate_tiled(
+        int n, const void * vx_up, const void * vx_gate, size_t bx,
+        const DataInfo & info, int nrc_x, float limit) {
+    assert(n % QK_K == 0);
+    if (nrc_x <= 0) return;
+    const int nb = n / QK_K;
+    Q8<nrc_y> q8(info);
+    alignas(64) IQ4XSPreparedBlk stack_prep[IQ4XS_STACK_PREP_MAX];
+    std::vector<IQ4XSPreparedBlk> heap_prep;
+    IQ4XSPreparedBlk * prep = stack_prep;
+    if (nb * nrc_y > IQ4XS_STACK_PREP_MAX) {
+        heap_prep.resize((size_t) nb * nrc_y);
+        prep = heap_prep.data();
+    }
+    iq4_xs_prepare_q8k<nrc_y>(q8, nb, prep);
+
+    const __m512i lut    = load_iq4nl_values_512();
+    const __m512i m0f    = _mm512_set1_epi8(0x0f);
+    const __m512i perm_8 = _mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 0, 0, 0, 0, 0, 0, 0, 0);
+    ScaleIQ4XS siq4;
+
+    constexpr int TILE_R = (nrc_y == 1) ? 16 : (16 / nrc_y);
+    float g_buf[16], u_buf[16];
+    for (int ix0 = 0; ix0 < nrc_x; ix0 += TILE_R) {
+        const int nr = std::min(TILE_R, nrc_x - ix0);
+        for (int r = 0; r < nr; ++r) {
+            const auto * xg = (const block_iq4_xs *)((const char *) vx_gate + (size_t)(ix0 + r) * bx);
+            iq4_xs_eval_row_prepared<nrc_y>(xg, nb, prep, lut, m0f, perm_8, siq4, g_buf + r * nrc_y);
+        }
+        for (int r = 0; r < nr; ++r) {
+            const auto * xu = (const block_iq4_xs *)((const char *) vx_up + (size_t)(ix0 + r) * bx);
+            iq4_xs_eval_row_prepared<nrc_y>(xu, nb, prep, lut, m0f, perm_8, siq4, u_buf + r * nrc_y);
+        }
+        iqk_kquants_clamp_swiglu_store(g_buf, u_buf, nr, nrc_y, info, ix0, limit);
+    }
+}
+
 static void mul_mat_iq4_xs_q8_K_zmm_up_gate_ny1(
         int n, const void * vx_up, const void * vx_gate, size_t bx,
         const DataInfo & info, int nrc_x, float limit) {
@@ -3721,6 +3881,19 @@ extern "C" IQK_API bool iqk_iq4_xs_zmm_up_gate_rows(
             0, ne11, (const mmid_row_mapping *) vrow_mapping, (size_t) nb2 / sizeof(float)};
     const char * pu = (const char *) Aup   + (size_t) first_x * (size_t) strideA;
     const char * pg = (const char *) Agate + (size_t) first_x * (size_t) strideA;
+    if (iqk_iq4_xs_zmm_enabled()) {
+        switch (Ny) {
+            case 1: mul_mat_iq4_xs_q8_K_zmm_up_gate_tiled<1>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+            case 2: mul_mat_iq4_xs_q8_K_zmm_up_gate_tiled<2>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+            case 3: mul_mat_iq4_xs_q8_K_zmm_up_gate_tiled<3>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+            case 4: mul_mat_iq4_xs_q8_K_zmm_up_gate_tiled<4>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+            case 5: mul_mat_iq4_xs_q8_K_zmm_up_gate_tiled<5>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+            case 6: mul_mat_iq4_xs_q8_K_zmm_up_gate_tiled<6>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+            case 7: mul_mat_iq4_xs_q8_K_zmm_up_gate_tiled<7>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+            case 8: mul_mat_iq4_xs_q8_K_zmm_up_gate_tiled<8>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
+            default: return false;
+        }
+    }
     switch (Ny) {
         case 1: mul_mat_iq4_xs_q8_K_zmm_up_gate_ny1   ((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;
         case 2: mul_mat_iq4_xs_q8_K_zmm_up_gate_nyN<2>((int) ne00, pu, pg, (size_t) strideA, info, (int) nrc_x, limit); return true;

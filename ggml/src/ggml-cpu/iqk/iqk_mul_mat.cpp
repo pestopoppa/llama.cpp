@@ -303,11 +303,19 @@ struct MulMat {
             // returns garbage (attn_gate/ssm_out on qwen4exp: max abs error ~1e3 on
             // every element; prompts >= ~32 tokens degenerate to token salad).
             case GGML_TYPE_IQ4_XS:
+            case GGML_TYPE_IQ3_S: {
+                // Wave9A: fixed iqk_block_q8_K_sum missing * b.d bug (iqk_ext_blocks.h:238) that caused ~1e3 error.
+                // Opt-in via GGML_IQK_IQ4XS_REPACK=1 for KLD + pp512/pp2048 A/B verification before default promotion.
+                static const bool repack_on = []() {
+                    const char * s = std::getenv("GGML_IQK_IQ4XS_REPACK");
+                    return (s != nullptr && s[0] != '\0' && std::atoi(s) != 0);
+                }();
+                return (repack_on && nrc_y >= 32) ? q8_k_type : type;
+            }
             case GGML_TYPE_IQ2_XXS:
             case GGML_TYPE_IQ2_XS:
             case GGML_TYPE_IQ2_S:
             case GGML_TYPE_IQ3_XXS:
-            case GGML_TYPE_IQ3_S:
                 return type;
             case GGML_TYPE_IQ1_S  : return nrc_y >= 32 ? q8_k_type : type;
             case GGML_TYPE_IQ1_M  : return nrc_y >= 32 ? q8_k_type : type;

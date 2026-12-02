@@ -233,12 +233,14 @@ static_assert(sizeof(block_q8_k_r8) == 8*sizeof(ggml_half) + 8*QK_K, "wrong q8_k
 #endif
 
 // iqk port: v6's block_q8_K lacks ik's precomputed `.sum` field (ik = {d, sum, qs, bsums};
-// v6 = {d, qs, bsums}). Compute it from bsums for the (dead-for-us, Q8_K-activation)
-// kernel paths. Σ bsums == Σ qs == ik's .sum.
-static inline float iqk_block_q8_K_sum(const block_q8_K & b) {
-    int s = 0;
+// v6 = {d, qs, bsums}). In ik_llama, block_q8_K.sum = d * sum(bsums) (scaled by b.d).
+static inline int32_t iqk_block_q8_K_isum(const block_q8_K & b) {
+    int32_t s = 0;
     for (int i = 0; i < QK_K/16; ++i) s += b.bsums[i];
-    return (float) s;
+    return s;
+}
+static inline float iqk_block_q8_K_sum(const block_q8_K & b) {
+    return b.d * (float) iqk_block_q8_K_isum(b);
 }
 
 // iqk port: IQ4 nonlinear lookup table (used only by dead IQ4_K/trellis paths).
