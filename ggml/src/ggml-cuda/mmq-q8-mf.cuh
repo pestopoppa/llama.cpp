@@ -40,3 +40,8 @@ void ggml_cuda_q8ip_prepare_graph(const ggml_cgraph * cgraph, cudaStream_t strea
 // AK-RF-27B-TAIL-FUSE-2 G2 (GGML_CUDA_AK_TF2_G2=1): GLU(SWIGLU, a, b) -> MUL_MAT(packed Q8_0) with the SwiGLU in the pre-pass
 bool ggml_cuda_q8_mf6_glu_supported(const ggml_tensor * glu, const ggml_tensor * mm);
 void ggml_cuda_q8_mf6_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * glu, ggml_tensor * mm);
+
+// WAVE 12B (GGML_HIP_Q8_MF6_GLU_M1=1): zero-split-K fused stage-packed Q8_0 gate+up+SwiGLU for M == 1
+bool ggml_cuda_q8_mf6_gate_up_glu_supported(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu);
+void ggml_cuda_q8_mf6_gate_up_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * w_up, const ggml_tensor * w_gate,
+                                  const ggml_tensor * src1, ggml_tensor * dst);

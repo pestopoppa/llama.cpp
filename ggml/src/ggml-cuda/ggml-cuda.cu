@@ -4210,6 +4210,24 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+    // WAVE 12B (GGML_HIP_Q8_MF6_GLU_M1=1): zero-split-K fused stage-packed Q8_0 gate+up+SwiGLU for M == 1.
+    // Handles both (gate, up) and (up, gate) topological orders; graph_optimize adds add_alloc_dep(src1, glu)
+    // so glu never aliases src1.
+    if (node->op == GGML_OP_MUL_MAT && i + 2 < cgraph->n_nodes &&
+        ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, { i + 2 })) {
+        ggml_tensor * glu  = cgraph->nodes[i + 2];
+        ggml_tensor * gate = glu->src[0];
+        ggml_tensor * up   = glu->src[1];
+        const bool order_ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) ||
+                              (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
+        const int out_idx = i + 2;
+        if (order_ok && ggml_cuda_q8_mf6_gate_up_glu_supported(up, gate, glu) &&
+            ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, &out_idx, 1)) {
+            ggml_cuda_q8_mf6_gate_up_glu(*cuda_ctx, up->src[0], gate->src[0], up->src[1], glu);
+            return 2;
+        }
+    }
+
     // AK-RF-27B-TAIL-FUSE-2 G2: FFN SwiGLU folded into the down-proj q8mf6 pre-pass (GGML_CUDA_AK_TF2_G2=1, default off)
     if (node->op == GGML_OP_GLU && ggml_cuda_ak_tf2_enabled(2) && i + 1 < cgraph->n_nodes &&
         ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_GLU, GGML_OP_MUL_MAT }, { i + 1 }) &&
@@ -5690,6 +5708,25 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                     params->add_alloc_dep(params->user_data, node->src[1], next);
                 }
                 ++i;
+            }
+        }
+    }
+
+    // WAVE 12B (GGML_HIP_Q8_MF6_GLU_M1=1): keep src1 alive through glu so gallocr never aliases glu onto src1
+    // when fusing { MUL_MAT(gate), MUL_MAT(up), GLU(SWIGLU) } into q8mf6_direct_m1_glu.
+    if (params != nullptr && params->add_alloc_dep != nullptr && ggml_cuda_q8ip_any()) {
+        for (int i = 0; i + 2 < cgraph->n_nodes; ++i) {
+            if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT &&
+                ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, { i + 2 })) {
+                ggml_tensor * glu  = cgraph->nodes[i + 2];
+                ggml_tensor * gate = glu->src[0];
+                ggml_tensor * up   = glu->src[1];
+                const bool order_ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) ||
+                                      (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
+                if (order_ok && ggml_cuda_q8_mf6_gate_up_glu_supported(up, gate, glu)) {
+                    params->add_alloc_dep(params->user_data, up->src[1], glu);
+                    i += 2;
+                }
             }
         }
     }
