@@ -590,6 +590,10 @@ size_t ggml_cpu_fused_moe_upgate_q8_work_size(const struct ggml_cgraph * cgraph,
 size_t iqk_fa_work_buffer_size(const struct ggml_tensor * dst, int nthread);
 #endif
 
+// W13-A: BF16 router shadow for the multi-column AVX512 tile (NULL unless GGML_ROUTER_BF16=1 and W is exact BF16)
+const ggml_bf16_t * ggml_cpu_router_bf16_lookup(const struct ggml_tensor * src0);
+void                ggml_cpu_router_bf16_record_hit(void);
+
 void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value);
 int  ggml_threadpool_chunk_add(struct ggml_threadpool * tp, int value);
 

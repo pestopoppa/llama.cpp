@@ -1,7 +1,7 @@
 // test-router-bf16 (AK-CPU-ROUTER-BF16): GGML_ROUTER_BF16=1 must be BIT-IDENTICAL to =0.
 // Graph = MUL_MAT(W, x) with W an F32 *weight* (buffer usage WEIGHTS) and x one F32 column, the shape of
 // the MoE router ffn_gate_inp at decode. Exact-BF16 W must be served from the BF16 shadow; a W with any
-// non-BF16 value and a 3-column x must keep the stock F32 path. The knob is read once per process, so
+// non-BF16 value and multi-column x (2..20, W13-A) is also served by the tile kernel. The knob is read once per process, so
 // the parent re-executes itself as a child under each env arm and compares FNV-1a hashes of the output.
 // Cases: K 2048 (served), 2050 and 100 (scalar leftovers: must NOT be served), N 256 / 7, threads 1, 4, 24.
 // Usage: test-router-bf16          (parent; rc 0 iff all hashes equal and the shadow engaged as expected)
@@ -36,9 +36,25 @@ static const tcase CASES[] = {
     { "k2050_n7",          2050,   7,  1, true,  false },
     { "k100_n256",          100, 256,  1, true,  false },
     { "k2048_n256_inexact",2048, 256,  1, false, false },
-    { "k2048_n256_3col",   2048, 256,  3, true,  false },
-    { "k2048_n256_5col",   2048, 256,  5, true,  false },
-    { "k2048_n256_16col",  2048, 256, 16, true,  false },
+    // W13-A multi-column (tile kernel, incl. single-pass NC=5): exact-BF16 W served + bit-exact vs knob off;
+    // inexact W (one non-BF16 value) must stay on F32 and stay bit-exact too
+    { "k2560_n512_2col", 2560, 512, 2, true, true },
+    { "k2560_n512_3col", 2560, 512, 3, true, true },
+    { "k2560_n512_4col", 2560, 512, 4, true, true },
+    { "k2560_n512_5col", 2560, 512, 5, true, true },
+    { "k2560_n512_8col", 2560, 512, 8, true, true },
+    { "k2560_n512_16col", 2560, 512, 16, true, true },
+    { "k2560_n512_20col", 2560, 512, 20, true, true },
+    { "k256_n64_2col", 256, 64, 2, true, true },
+    { "k256_n64_3col", 256, 64, 3, true, true },
+    { "k256_n64_4col", 256, 64, 4, true, true },
+    { "k256_n64_5col", 256, 64, 5, true, true },
+    { "k256_n64_8col", 256, 64, 8, true, true },
+    { "k256_n64_16col", 256, 64, 16, true, true },
+    { "k256_n64_20col", 256, 64, 20, true, true },
+    { "k2560_n512_2col_inexact", 2560, 512, 2, false, false },
+    { "k2560_n512_5col_inexact", 2560, 512, 5, false, false },
+    { "k2560_n512_16col_inexact", 2560, 512, 16, false, false },
 };
 
 static int child() {

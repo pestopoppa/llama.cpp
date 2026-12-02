@@ -17,6 +17,7 @@
 #include "ops.h"
 #include "ggml.h"
 #include "ggml-c27r6-defaults.h"
+#include "gdn-conv-l2-fuse.h"
 #include "common.h"
 
 static const char k_c27r6_wave8_cpu_defaults_marker[] __attribute__((used)) =
@@ -1579,7 +1580,7 @@ static bool ggml_cpu_router_bf16_eligible(const struct ggml_tensor * node) {
            ggml_is_contiguous(node) && src0->ne[2] == 1 && src0->ne[3] == 1 &&
            src0->data != NULL && src0->buffer != NULL &&
            ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
-           src1->ne[1] >= 1 && src1->ne[1] <= 8 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+           src1->ne[1] >= 1 && src1->ne[1] <= 32 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
            // no scalar leftovers: a K = 100 case differed from ggml_vec_dot_f32 in its leftover loop (FP
            // contraction is decided per loop by the compiler), so only whole GGML_F32_STEP rows are served
            src0->ne[0] % 64 == 0;
@@ -1692,6 +1693,20 @@ static bool ggml_cpu_router_bf16_mul_mat(const struct ggml_compute_params * para
         ggml_cpu_lever_witness("router-bf16", "GGML_ROUTER_BF16_QUIET", n);
     }
     return true;
+}
+
+// W13-A: BF16 shadow lookup for the multi-column AVX512 tile kernel (NULL when knob off / not exact / not shadowed)
+const ggml_bf16_t * ggml_cpu_router_bf16_lookup(const struct ggml_tensor * src0) {
+    if (!ggml_cpu_router_bf16) {
+        return NULL;
+    }
+    bool found = false;
+    return ggml_cpu_router_bf16_find(src0, &found);
+}
+
+void ggml_cpu_router_bf16_record_hit(void) {
+    const long long n = atomic_fetch_add_explicit(&ggml_cpu_router_bf16_hits, 1, memory_order_relaxed) + 1;
+    ggml_cpu_lever_witness("router-bf16", "GGML_ROUTER_BF16_QUIET", n);
 }
 
 long long ggml_cpu_router_bf16_count(void) {
@@ -6063,6 +6078,19 @@ static int ggml_cpu_try_fuse_ops(
         if (k >= 2) {
             ggml_compute_forward_mul_mat_siblings(params, cgraph, node_n, k);
             return k - 1;
+        }
+    }
+
+    // [Wave13 GDN-CONV-L2-FUSE]: fuse SSM_CONV -> SILU -> VIEW(q) -> L2_NORM(q) -> VIEW(k) -> L2_NORM(k)
+    if (node->op == GGML_OP_SSM_CONV && !cplan->use_ref && node_n + 5 < cgraph->n_nodes) {
+        const int n = ggml_cpu_try_fuse_gdn_conv_l2(
+            params, cgraph, node_n,
+            ggml_node_get_use_count(cgraph, node_n + 0),
+            ggml_node_get_use_count(cgraph, node_n + 1),
+            ggml_node_get_use_count(cgraph, node_n + 2),
+            ggml_node_get_use_count(cgraph, node_n + 4));
+        if (n > 0) {
+            return n;
         }
     }
 
