@@ -1,5 +1,6 @@
 #include "norm.cuh"
 #include "mmvq.cuh"
+#include "mmq-q8-m1.cuh"
 #include "ak-tf2.cuh"
 #include <atomic>
 #include <cstdint>
@@ -844,10 +845,43 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
 // else 1024) and the expression order are those of rms_norm_f32<block_size, true> fed by k_bin_bcast's fp32 a + b, so
 // the fused outputs are bit-identical to the unfused ADD -> rms_norm+mul pair. ncols == 1536 (the 384-thread float4
 // variant) is not fused.
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+static __device__ __forceinline__ void q8_preq_emit_32lane(
+        const float val, const int bl, const int tid,
+        int32_t * __restrict__ aq, float * __restrict__ ad) {
+    float amax = fabsf(val);
+    asm volatile(
+        "s_nop 2\n\t"
+        "v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+        "s_nop 2\n\t"
+        "v_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+        "s_nop 2\n\t"
+        "v_max_f32_dpp %0, %0, %0 row_half_mirror row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+        "s_nop 2\n\t"
+        "v_max_f32_dpp %0, %0, %0 row_mirror row_mask:0xf bank_mask:0xf bound_ctrl:0"
+        : "+v"(amax));
+    amax = fmaxf(amax, __shfl_xor(amax, 16));
+    const float d     = amax * (1.0f / 127.0f);
+    const float d_inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    const bool  ok_d  = (d > 0.0f) && isfinite(d) && isfinite(d_inv);
+    const uint32_t qb = ok_d ? ((uint32_t) (int8_t) (int) rintf(val * d_inv) & 0xffu) : 0u;
+    const uint32_t b1 = (uint32_t) __builtin_amdgcn_mov_dpp((int) qb, 0x55, 0xf, 0xf, true);
+    const uint32_t b2 = (uint32_t) __builtin_amdgcn_mov_dpp((int) qb, 0xaa, 0xf, 0xf, true);
+    const uint32_t b3 = (uint32_t) __builtin_amdgcn_mov_dpp((int) qb, 0xff, 0xf, 0xf, true);
+    if ((tid & 3) == 0) {
+        aq[bl * 8 + ((tid & 31) >> 2)] = (int32_t) (qb | (b1 << 8) | (b2 << 16) | (b3 << 24));
+    }
+    if ((tid & 31) == 0) {
+        ad[bl] = ok_d ? d : 0.0f;
+    }
+}
+#endif
+
 template <int block_size>
 static __global__ void ak_add_rms_norm_mul_f32(const float * __restrict__ a, const float * __restrict__ b,
                                                float * sum, float * dst, const float * __restrict__ w,
-                                               const int ncols, const float eps) {
+                                               const int ncols, const float eps,
+                                               int32_t * __restrict__ aq = nullptr, float * __restrict__ ad = nullptr) {
     const int64_t row = (int64_t) blockIdx.x * ncols;
     const int     tid = threadIdx.x;
 
@@ -871,16 +905,29 @@ static __global__ void ak_add_rms_norm_mul_f32(const float * __restrict__ a, con
 
     // sum[col] was written by this same thread above (and may alias a or b element-for-element)
     for (int col = tid; col < ncols; col += block_size) {
-        dst[col] = scale * sum[col] * w[col];
+        const float y = scale * sum[col] * w[col];
+        dst[col] = y;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+        if constexpr (block_size == 1024) {
+            if (aq != nullptr && blockIdx.x == 0) {
+                q8_preq_emit_32lane(y, col >> 5, tid, aq, ad);
+            }
+        }
+#endif
     }
+#if !(defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2))
+    GGML_UNUSED_VARS(aq, ad);
+#endif
 }
 
 // WAVE 24A: Compile-time unrolled 5-register variant for 27B ncols=5120 (exact bit-for-bit order of <1024>,
 // zero dynamic VGPR indexing, zero global sum[col] re-read).
+// WAVE 26A: Optional inline {aq, ad} emission for nrows==1 (0 extra launch cost).
 static __global__ void __launch_bounds__(1024, 1)
 ak_add_rms_norm_mul_f32_5120(const float * __restrict__ a, const float * __restrict__ b,
                              float * sum, float * dst, const float * __restrict__ w,
-                             const float eps) {
+                             const float eps,
+                             int32_t * __restrict__ aq = nullptr, float * __restrict__ ad = nullptr) {
     const int64_t row = (int64_t) blockIdx.x * 5120;
     const int     tid = threadIdx.x;
 
@@ -906,11 +953,23 @@ ak_add_rms_norm_mul_f32_5120(const float * __restrict__ a, const float * __restr
 
     const float scale = rsqrtf(tmp / 5120.0f + eps);
 
-    dst[tid +    0] = scale * r0 * w[tid +    0];
-    dst[tid + 1024] = scale * r1 * w[tid + 1024];
-    dst[tid + 2048] = scale * r2 * w[tid + 2048];
-    dst[tid + 3072] = scale * r3 * w[tid + 3072];
-    dst[tid + 4096] = scale * r4 * w[tid + 4096];
+    const float y0 = scale * r0 * w[tid +    0]; dst[tid +    0] = y0;
+    const float y1 = scale * r1 * w[tid + 1024]; dst[tid + 1024] = y1;
+    const float y2 = scale * r2 * w[tid + 2048]; dst[tid + 2048] = y2;
+    const float y3 = scale * r3 * w[tid + 3072]; dst[tid + 3072] = y3;
+    const float y4 = scale * r4 * w[tid + 4096]; dst[tid + 4096] = y4;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+    if (aq != nullptr && blockIdx.x == 0) {
+        const int bl0 = tid >> 5;
+        q8_preq_emit_32lane(y0, bl0 +   0, tid, aq, ad);
+        q8_preq_emit_32lane(y1, bl0 +  32, tid, aq, ad);
+        q8_preq_emit_32lane(y2, bl0 +  64, tid, aq, ad);
+        q8_preq_emit_32lane(y3, bl0 +  96, tid, aq, ad);
+        q8_preq_emit_32lane(y4, bl0 + 128, tid, aq, ad);
+    }
+#else
+    GGML_UNUSED_VARS(aq, ad);
+#endif
 }
 
 static std::atomic<uint64_t> g_ak_add_rms_norm_n_calls{0};
@@ -1001,9 +1060,19 @@ void ggml_cuda_op_ak_add_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_te
     if (ncols < 1024) {
         ak_add_rms_norm_mul_f32<256><<<nrows, 256, 32 * sizeof(float), stream>>>(a_d, b_d, sum_d, dst_d, w_d, ncols, eps);
     } else if (ncols == 5120) {
-        ak_add_rms_norm_mul_f32_5120<<<nrows, 1024, 32 * sizeof(float), stream>>>(a_d, b_d, sum_d, dst_d, w_d, eps);
+        int32_t * aq = nullptr;
+        float   * ad = nullptr;
+        if (nrows == 1) {
+            ggml_cuda_q8_m1_preq_claim(ctx, dst_d, 5120 / 32, &aq, &ad);
+        }
+        ak_add_rms_norm_mul_f32_5120<<<nrows, 1024, 32 * sizeof(float), stream>>>(a_d, b_d, sum_d, dst_d, w_d, eps, aq, ad);
     } else {
-        ak_add_rms_norm_mul_f32<1024><<<nrows, 1024, 32 * sizeof(float), stream>>>(a_d, b_d, sum_d, dst_d, w_d, ncols, eps);
+        int32_t * aq = nullptr;
+        float   * ad = nullptr;
+        if (nrows == 1 && (ncols & 1023) == 0) {
+            ggml_cuda_q8_m1_preq_claim(ctx, dst_d, ncols / 32, &aq, &ad);
+        }
+        ak_add_rms_norm_mul_f32<1024><<<nrows, 1024, 32 * sizeof(float), stream>>>(a_d, b_d, sum_d, dst_d, w_d, ncols, eps, aq, ad);
     }
     CUDA_CHECK(cudaGetLastError());
 }

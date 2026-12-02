@@ -87,6 +87,7 @@
 //  MFMA load per CU per 2 stages (one per WG): 2 x 4 waves x 16 MFMA x 32 clk on 4 SIMDs = 1024 clk per 34.8 KB -> cap
 //  ~58 GB/s/CU (5x the HBM share); LDS ~3 B per weight byte (cap ~40 GB/s/CU at 128 B/clk).
 #include "mmq-q8-mf.cuh"
+#include "mmq-q8-m1.cuh"
 #include "mmq-q8-w8.cuh"
 #include "ak-tf2.cuh"
 
@@ -3905,6 +3906,88 @@ q8mf6_direct_m1_glu(const char * __restrict__ W_up, const char * __restrict__ W_
 #endif // defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
 }
 
+// WAVE 26A (GGML_HIP_Q8_MF6_NOSK_PREQ=1): 1-wave64 (64-thread, 4 rows/WG), ZERO-LDS, ZERO-BARRIER,
+// ZERO-QUANT fused stage-packed Q8_0 gate+up+SwiGLU for M == 1 reading L2-hot pre-quantized {aq, ad}.
+template <int AUX>
+static __global__ void __launch_bounds__(64, 8)
+q8mf6_direct_m1_glu_preq(const char * __restrict__ W_up, const char * __restrict__ W_gate, const uint32_t wbytes,
+                         const int32_t * __restrict__ aq, const float * __restrict__ ad, const int S,
+                         float * __restrict__ out) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+    const int lane    = threadIdx.x;
+    const int b       = blockIdx.x;        // 4-row chunk index (0 .. N/4 - 1)
+    const int rt      = b >> 4;            // 64-row Q8MF_WSTAGE tile index
+    const int c16     = b & 15;            // 4-row chunk inside 64-row tile (0..15)
+
+    constexpr uint32_t OOB = 0x80000000u;
+    const int      q       = lane & 3;
+    const bool     is_q1   = (q == 1);
+    const uint32_t sh      = (q & 2) ? 0u : 2u;
+    const int      bl      = (lane >> 1) & 7;
+    const int      hb      = lane & 1;
+    const int      sub_row = lane >> 4;
+    const uint32_t x4_off  = (uint32_t) (lane >> 2) * 68u + (uint32_t) q * 16u + ((q & 2) ? 4u : 0u);
+    const int      voff0   = (int) ((uint32_t) c16 * 1088u + x4_off);
+    const int      voff1   = is_q1 ? (voff0 + 16) : (int) OOB;
+
+    const q8mf_v4i rsrc_up   = q8mf_make_rsrc(W_up,   wbytes);
+    const q8mf_v4i rsrc_gate = q8mf_make_rsrc(W_gate, wbytes);
+
+    struct regs {
+        q8mf_v4i wg;
+        int      wg4;
+        q8mf_v4i wu;
+        int      wu4;
+    };
+
+    const uint32_t rt_base = (uint32_t) (rt * S) * Q8MF_WSTAGE;
+    int iks = 0;
+    auto issue_next = [&](regs & R) __attribute__((always_inline)) {
+        const bool live = iks < S;
+        const int soff = live ? (int) (rt_base + (uint32_t) iks * Q8MF_WSTAGE) : 0;
+        const int vo   = live ? voff0 : (int) OOB;
+        const int vo1  = live ? voff1 : (int) OOB;
+        R.wg  = q8mf_buf_x4(rsrc_gate, vo,  soff, AUX);
+        R.wg4 = q8mf_buf_x1(rsrc_gate, vo1, soff, AUX);
+        R.wu  = q8mf_buf_x4(rsrc_up,   vo,  soff, AUX);
+        R.wu4 = q8mf_buf_x1(rsrc_up,   vo1, soff, AUX);
+        ++iks;
+    };
+
+    float acc_g = 0.0f, acc_u = 0.0f;
+    auto step = [&](const regs & R, const int ks) __attribute__((always_inline)) {
+        const int blk = ks * 8 + bl;
+        const q8mf_v4i a  = *(const q8mf_v4i *) (aq + blk * 8 + hb * 4);
+        const float    da = ad[blk];
+        q8mf6_dpp_dot_pair(R.wg, R.wg4, q, sh, a, da, acc_g);
+        q8mf6_dpp_dot_pair(R.wu, R.wu4, q, sh, a, da, acc_u);
+    };
+
+    regs R[2];
+    issue_next(R[0]);
+    asm volatile("" ::: "memory");
+    issue_next(R[1]);
+    asm volatile("" ::: "memory");
+
+    for (int ks = 0; ks < S; ks += 2) {
+        step(R[0], ks);
+        issue_next(R[0]);
+        if (ks + 1 < S) {
+            step(R[1], ks + 1);
+            issue_next(R[1]);
+        }
+    }
+
+    q8mf6_dpp_reduce16_2(acc_g, acc_u);
+    if ((lane & 15) == 15) {
+        out[4 * b + sub_row] = (acc_g / (1.0f + expf(-acc_g))) * acc_u;
+    }
+#else
+    GGML_UNUSED_VARS(W_up, W_gate, wbytes, aq, ad, S, out);
+    NO_DEVICE_CODE;
+#endif
+}
+
 // WAVE 12H (GGML_HIP_Q8_MF6_NOSK_M1, default 1): 1-wave (64-thread, 4 rows/WG), ZERO-BARRIER, ZERO-SPLIT-K
 // direct-register M == 1 stage-packed Q8_0 GEMV for N >= 4096. Single wave = hardware lockstep (zero __syncthreads,
 // zero ds_swizzle via float4 3-DPP amax, 288 B LDS, zero part/tickets/det_epilogue).
@@ -4258,6 +4341,268 @@ q8mf6_direct_m1_nosk_ksplit(const char * __restrict__ W, const uint32_t wbytes, 
 #endif // defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
 }
 
+// WAVE 26A (GGML_HIP_Q8_MF6_NOSK_PREQ=1): Zero-LDS, zero-quant pre-quantized variants of
+// q8mf6_direct_m1_nosk / r8 / ksplit reading L2-hot {int32_t aq, float ad}. Eliminates all per-WG
+// float4 loads, 3-DPP amax, 127/amax rcp, 4x rintf, and LDS traffic inside the K-loop (100% bit-exact).
+template <int AUX>
+static __global__ void __launch_bounds__(64, 8)
+q8mf6_direct_m1_nosk_preq(const char * __restrict__ W, const uint32_t wbytes,
+                          const int32_t * __restrict__ aq, const float * __restrict__ ad,
+                          const int S, float * __restrict__ out) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+    const int lane    = threadIdx.x;
+    const int b       = blockIdx.x;
+    const int rt      = b >> 4;
+    const int c16     = b & 15;
+
+    constexpr uint32_t OOB = 0x80000000u;
+    const int      q       = lane & 3;
+    const bool     is_q1   = (q == 1);
+    const uint32_t sh      = (q & 2) ? 0u : 2u;
+    const int      bl      = (lane >> 1) & 7;
+    const int      hb      = lane & 1;
+    const int      sub_row = lane >> 4;
+    const uint32_t x4_off  = (uint32_t) (lane >> 2) * 68u + (uint32_t) q * 16u + ((q & 2) ? 4u : 0u);
+    const int      voff0   = (int) ((uint32_t) c16 * 1088u + x4_off);
+    const int      voff1   = is_q1 ? (voff0 + 16) : (int) OOB;
+
+    const q8mf_v4i wrsrc = q8mf_make_rsrc(W, wbytes);
+
+    struct regs {
+        q8mf_v4i w;
+        int      w4;
+    };
+
+    const uint32_t rt_base = (uint32_t) (rt * S) * Q8MF_WSTAGE;
+    int iks = 0;
+    auto issue_next = [&](regs & R) __attribute__((always_inline)) {
+        const bool live = iks < S;
+        const int soff = live ? (int) (rt_base + (uint32_t) iks * Q8MF_WSTAGE) : 0;
+        R.w  = q8mf_buf_x4(wrsrc, live ? voff0 : (int) OOB, soff, AUX);
+        R.w4 = q8mf_buf_x1(wrsrc, live ? voff1 : (int) OOB, soff, AUX);
+        ++iks;
+    };
+
+    float acc = 0.0f;
+    auto step = [&](const regs & R, const int ks) __attribute__((always_inline)) {
+        const int blk = ks * 8 + bl;
+        const q8mf_v4i a  = *(const q8mf_v4i *) (aq + blk * 8 + hb * 4);
+        const float    da = ad[blk];
+        q8mf6_dpp_dot_pair(R.w, R.w4, q, sh, a, da, acc);
+    };
+
+    regs R[2];
+    issue_next(R[0]);
+    asm volatile("" ::: "memory");
+    issue_next(R[1]);
+    asm volatile("" ::: "memory");
+
+    for (int ks = 0; ks < S; ks += 2) {
+        step(R[0], ks);
+        issue_next(R[0]);
+        if (ks + 1 < S) {
+            step(R[1], ks + 1);
+            issue_next(R[1]);
+        }
+    }
+
+    asm volatile(
+        "s_nop 1\n\t"
+        "v_add_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+        "s_nop 1\n\t"
+        "v_add_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+        "s_nop 1\n\t"
+        "v_add_f32_dpp %0, %0, %0 row_shr:4 row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+        "s_nop 1\n\t"
+        "v_add_f32_dpp %0, %0, %0 row_shr:8 row_mask:0xf bank_mask:0xf bound_ctrl:0"
+        : "+v"(acc));
+    if ((lane & 15) == 15) {
+        out[4 * b + sub_row] = acc;
+    }
+#else
+    GGML_UNUSED_VARS(W, wbytes, aq, ad, S, out);
+    NO_DEVICE_CODE;
+#endif
+}
+
+template <int AUX>
+static __global__ void __launch_bounds__(64, 8)
+q8mf6_direct_m1_nosk_r8_preq(const char * __restrict__ W, const uint32_t wbytes,
+                             const int32_t * __restrict__ aq, const float * __restrict__ ad,
+                             const int S, float * __restrict__ out) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+    const int lane    = threadIdx.x;
+    const int b       = blockIdx.x;
+    const int rt      = b >> 3;
+    const int c8      = b & 7;
+
+    constexpr uint32_t OOB = 0x80000000u;
+    const int      q       = lane & 3;
+    const bool     is_q1   = (q == 1);
+    const uint32_t sh      = (q & 2) ? 0u : 2u;
+    const int      bl      = (lane >> 1) & 7;
+    const int      hb      = lane & 1;
+    const int      sub_row = lane >> 4;
+    const uint32_t x4_off  = (uint32_t) (lane >> 2) * 68u + (uint32_t) q * 16u + ((q & 2) ? 4u : 0u);
+    const int      voff0_a = (int) ((uint32_t) c8 * 2176u + x4_off);
+    const int      voff1_a = is_q1 ? (voff0_a + 16) : (int) OOB;
+    const int      voff0_b = voff0_a + 1088;
+    const int      voff1_b = is_q1 ? (voff0_b + 16) : (int) OOB;
+
+    const q8mf_v4i wrsrc = q8mf_make_rsrc(W, wbytes);
+
+    struct regs {
+        q8mf_v4i wa;
+        int      wa4;
+        q8mf_v4i wb;
+        int      wb4;
+    };
+
+    const uint32_t rt_base = (uint32_t) (rt * S) * Q8MF_WSTAGE;
+    int iks = 0;
+    auto issue_next = [&](regs & R) __attribute__((always_inline)) {
+        const bool live = iks < S;
+        const int soff = live ? (int) (rt_base + (uint32_t) iks * Q8MF_WSTAGE) : 0;
+        R.wa  = q8mf_buf_x4(wrsrc, live ? voff0_a : (int) OOB, soff, AUX);
+        R.wa4 = q8mf_buf_x1(wrsrc, live ? voff1_a : (int) OOB, soff, AUX);
+        R.wb  = q8mf_buf_x4(wrsrc, live ? voff0_b : (int) OOB, soff, AUX);
+        R.wb4 = q8mf_buf_x1(wrsrc, live ? voff1_b : (int) OOB, soff, AUX);
+        ++iks;
+    };
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    auto step = [&](const regs & R, const int ks) __attribute__((always_inline)) {
+        const int blk = ks * 8 + bl;
+        const q8mf_v4i a  = *(const q8mf_v4i *) (aq + blk * 8 + hb * 4);
+        const float    da = ad[blk];
+        q8mf6_dpp_dot_pair(R.wa, R.wa4, q, sh, a, da, acc0);
+        q8mf6_dpp_dot_pair(R.wb, R.wb4, q, sh, a, da, acc1);
+    };
+
+    regs R[2];
+    issue_next(R[0]);
+    asm volatile("" ::: "memory");
+    issue_next(R[1]);
+    asm volatile("" ::: "memory");
+
+    for (int ks = 0; ks < S; ks += 2) {
+        step(R[0], ks);
+        issue_next(R[0]);
+        if (ks + 1 < S) {
+            step(R[1], ks + 1);
+            issue_next(R[1]);
+        }
+    }
+
+    q8mf6_dpp_reduce16_2(acc0, acc1);
+    if ((lane & 15) == 15) {
+        out[8 * b + sub_row]     = acc0;
+        out[8 * b + 4 + sub_row] = acc1;
+    }
+#else
+    GGML_UNUSED_VARS(W, wbytes, aq, ad, S, out);
+    NO_DEVICE_CODE;
+#endif
+}
+
+template <int KW, int AUX>
+static __global__ void __launch_bounds__(KW * 64, 8)
+q8mf6_direct_m1_nosk_ksplit_preq(const char * __restrict__ W, const uint32_t wbytes,
+                                 const int32_t * __restrict__ aq, const float * __restrict__ ad,
+                                 const int S, float * __restrict__ out) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+    static_assert(KW == 2 || KW == 4, "KW must be 2 or 4");
+    __shared__ __attribute__((aligned(16))) float s_red[KW][4];
+
+    const int tid     = threadIdx.x;
+    const int w       = __builtin_amdgcn_readfirstlane(tid >> 6);
+    const int lane    = tid & 63;
+    const int b       = blockIdx.x;
+    const int rt      = b >> 4;
+    const int c16     = b & 15;
+
+    const int ks0     = (w * S) / KW;
+    const int ks1     = ((w + 1) * S) / KW;
+
+    constexpr uint32_t OOB = 0x80000000u;
+    const int      q       = lane & 3;
+    const bool     is_q1   = (q == 1);
+    const uint32_t sh      = (q & 2) ? 0u : 2u;
+    const int      bl      = (lane >> 1) & 7;
+    const int      hb      = lane & 1;
+    const int      sub_row = lane >> 4;
+    const uint32_t x4_off  = (uint32_t) (lane >> 2) * 68u + (uint32_t) q * 16u + ((q & 2) ? 4u : 0u);
+    const int      voff0   = (int) ((uint32_t) c16 * 1088u + x4_off);
+    const int      voff1   = is_q1 ? (voff0 + 16) : (int) OOB;
+
+    const q8mf_v4i wrsrc = q8mf_make_rsrc(W, wbytes);
+
+    struct regs {
+        q8mf_v4i w;
+        int      w4;
+    };
+
+    const uint32_t rt_base = (uint32_t) (rt * S) * Q8MF_WSTAGE;
+    int iks = ks0;
+    auto issue_next = [&](regs & R) __attribute__((always_inline)) {
+        const bool live = iks < ks1;
+        const int soff = live ? (int) (rt_base + (uint32_t) iks * Q8MF_WSTAGE) : 0;
+        R.w  = q8mf_buf_x4(wrsrc, live ? voff0 : (int) OOB, soff, AUX);
+        R.w4 = q8mf_buf_x1(wrsrc, live ? voff1 : (int) OOB, soff, AUX);
+        ++iks;
+    };
+
+    float acc = 0.0f;
+    auto step = [&](const regs & R, const int ks) __attribute__((always_inline)) {
+        const int blk = ks * 8 + bl;
+        const q8mf_v4i a  = *(const q8mf_v4i *) (aq + blk * 8 + hb * 4);
+        const float    da = ad[blk];
+        q8mf6_dpp_dot_pair(R.w, R.w4, q, sh, a, da, acc);
+    };
+
+    regs R[2];
+    issue_next(R[0]);
+    asm volatile("" ::: "memory");
+    issue_next(R[1]);
+    asm volatile("" ::: "memory");
+
+    for (int ks = ks0; ks < ks1; ks += 2) {
+        step(R[0], ks);
+        issue_next(R[0]);
+        if (ks + 1 < ks1) {
+            step(R[1], ks + 1);
+            issue_next(R[1]);
+        }
+    }
+
+    asm volatile(
+        "s_nop 1\n\t"
+        "v_add_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+        "s_nop 1\n\t"
+        "v_add_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+        "s_nop 1\n\t"
+        "v_add_f32_dpp %0, %0, %0 row_shr:4 row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+        "s_nop 1\n\t"
+        "v_add_f32_dpp %0, %0, %0 row_shr:8 row_mask:0xf bank_mask:0xf bound_ctrl:0"
+        : "+v"(acc));
+    if ((lane & 15) == 15) {
+        s_red[w][sub_row] = acc;
+    }
+    __syncthreads();
+    if (tid < 4) {
+        float tot = s_red[0][tid];
+#pragma unroll
+        for (int ww = 1; ww < KW; ++ww) {
+            tot += s_red[ww][tid];
+        }
+        out[4 * b + tid] = tot;
+    }
+#else
+    GGML_UNUSED_VARS(W, wbytes, aq, ad, S, out);
+    NO_DEVICE_CODE;
+#endif
+}
+
 // GGML_HIP_Q8_MF6_NOSK_M1 (default 1; 0 = fall back to Stream-K q8mf6_direct_m1 for ABBA)
 static bool q8mf6_nosk_m1_on() {
     static const bool on = q8mf_env_int("GGML_HIP_Q8_MF6_NOSK_M1", 1) != 0;
@@ -4344,6 +4689,39 @@ static void ggml_cuda_mul_mat_q8_mf6(ggml_backend_cuda_context & ctx, const ggml
         const char *   W_d    = (const char *) src0->data;
         const uint32_t wbytes = (uint32_t) ggml_nbytes(src0);
         const int      kw     = q8mf6_nosk_ksplit();
+
+        static const bool nosk_preq_en = q8mf_env_int("GGML_HIP_Q8_MF6_NOSK_PREQ", 1) != 0;
+        static const int  preq_kw_2048 = q8mf_env_int("GGML_HIP_Q8_MF6_PREQ_KSPLIT", 2);
+        static const int64_t preq_min_bytes = (int64_t) q8mf_env_int("GGML_HIP_Q8_M1_PREQ_MIN_MB", 24) * (1024ll * 1024ll);
+        const bool allow_launch = (int64_t) ggml_nbytes(src0) >= preq_min_bytes;
+        const int32_t * aq = nullptr;
+        const float   * ad = nullptr;
+        if (nosk_preq_en && ggml_cuda_q8_m1_preq_ensure(ctx, src1->data, nblk, 1, 0u, &aq, &ad, nullptr, allow_launch)) {
+            if (q8mf6_nosk_r8_on() && ((N >= q8mf6_nosk_r8_min_n() && S >= q8mf6_nosk_r8_min_s()) || N >= 65536)) {
+                const dim3 grid(N / 8, 1, 1);
+                if (cfg.slc) {
+                    q8mf6_direct_m1_nosk_r8_preq<2><<<grid, 64, 0, stream>>>(W_d, wbytes, aq, ad, S, (float *) dst->data);
+                } else {
+                    q8mf6_direct_m1_nosk_r8_preq<0><<<grid, 64, 0, stream>>>(W_d, wbytes, aq, ad, S, (float *) dst->data);
+                }
+            } else if (N <= 2048 && S >= 8 && preq_kw_2048 == 2) {
+                const dim3 grid(N / 4, 1, 1);
+                if (cfg.slc) {
+                    q8mf6_direct_m1_nosk_ksplit_preq<2, 2><<<grid, 128, 0, stream>>>(W_d, wbytes, aq, ad, S, (float *) dst->data);
+                } else {
+                    q8mf6_direct_m1_nosk_ksplit_preq<2, 0><<<grid, 128, 0, stream>>>(W_d, wbytes, aq, ad, S, (float *) dst->data);
+                }
+            } else {
+                const dim3 grid(N / 4, 1, 1);
+                if (cfg.slc) {
+                    q8mf6_direct_m1_nosk_preq<2><<<grid, 64, 0, stream>>>(W_d, wbytes, aq, ad, S, (float *) dst->data);
+                } else {
+                    q8mf6_direct_m1_nosk_preq<0><<<grid, 64, 0, stream>>>(W_d, wbytes, aq, ad, S, (float *) dst->data);
+                }
+            }
+            return;
+        }
+
         if (q8mf6_nosk_r8_on() && ((N >= q8mf6_nosk_r8_min_n() && S >= q8mf6_nosk_r8_min_s()) || N >= 65536)) {
             const dim3 grid(N / 8, 1, 1);
             if (cfg.slc) {
@@ -6816,6 +7194,25 @@ void ggml_cuda_q8_mf6_gate_up_glu(ggml_backend_cuda_context & ctx, const ggml_te
             }
             CUDA_CHECK(cudaGetLastError());
             return;
+        }
+        static const bool glu_preq_en = q8mf_env_int("GGML_HIP_Q8_MF6_NOSK_PREQ", 1) != 0;
+        static const int64_t glu_preq_min_bytes = (int64_t) q8mf_env_int("GGML_HIP_Q8_M1_PREQ_MIN_MB", 24) * (1024ll * 1024ll);
+        if (glu_preq_en && (((uintptr_t) src1->data) & 15u) == 0) {
+            const int32_t * aq = nullptr;
+            const float   * ad = nullptr;
+            const bool allow_launch = (int64_t) ggml_nbytes(w_up) >= glu_preq_min_bytes;
+            if (ggml_cuda_q8_m1_preq_ensure(ctx, src1->data, (int) (w_up->ne[0] / 32), 1, 0u, &aq, &ad, nullptr, allow_launch)) {
+                const dim3 grid_preq(N / 4, 1, 1);
+                if (cfg.slc) {
+                    q8mf6_direct_m1_glu_preq<2><<<grid_preq, 64, 0, stream>>>(
+                        (const char *) w_up->data, (const char *) w_gate->data, wbytes, aq, ad, S, (float *) dst->data);
+                } else {
+                    q8mf6_direct_m1_glu_preq<0><<<grid_preq, 64, 0, stream>>>(
+                        (const char *) w_up->data, (const char *) w_gate->data, wbytes, aq, ad, S, (float *) dst->data);
+                }
+                CUDA_CHECK(cudaGetLastError());
+                return;
+            }
         }
         const dim3 grid(N / 16, 1, 1);
         {

@@ -1528,6 +1528,38 @@ struct ggml_backend_cuda_context {
     // ffn_down_exps reuses ffn_gate_up_exps's compacted pairs with zero duplicate compaction launches.
     void *              mmid_compact_buf        = nullptr;
     const ggml_tensor * mmid_compact_key        = nullptr;
+
+    // WAVE 26A (GGML_HIP_Q8_M1_PREQUANT=1): persistent 128 KiB device scratch buffer holding L2-hot pre-quantized
+    // {int32_t aq[n_vecs * nblk_pad * 8], float ad[n_vecs * nblk_pad]} for zero-LDS 1-wave64 Q8_0 MoE and MF6 M=1 GEMVs.
+    // Allocated outside HIP graph capture in ggml_cuda_q8_m1_preq_prepare, freed in ~ggml_backend_cuda_context.
+    void *              q8_m1_preq_buf          = nullptr;
+    const void *        q8_m1_preq_src_data     = nullptr;
+    size_t              q8_m1_preq_src_bytes    = 0;
+    int                 q8_m1_preq_nblk         = 0;
+    int                 q8_m1_preq_nblk_pad     = 0;
+    int                 q8_m1_preq_nvec         = 0;
+    uint32_t            q8_m1_preq_vstride      = 0;
+    cudaStream_t        q8_m1_preq_stream       = nullptr;
+    uint64_t            q8_m1_preq_epoch        = UINT64_MAX;
+
+    void q8_m1_preq_invalidate() {
+        q8_m1_preq_src_data  = nullptr;
+        q8_m1_preq_src_bytes = 0;
+    }
+
+    void q8_m1_preq_invalidate_if_overlap(const void * ptr, size_t nbytes) {
+        if (q8_m1_preq_src_data == nullptr || ptr == nullptr || nbytes == 0) {
+            return;
+        }
+        const uintptr_t a0 = (uintptr_t) q8_m1_preq_src_data;
+        const uintptr_t a1 = a0 + q8_m1_preq_src_bytes;
+        const uintptr_t b0 = (uintptr_t) ptr;
+        const uintptr_t b1 = b0 + nbytes;
+        if (b0 < a1 && a0 < b1) {
+            q8_m1_preq_src_data  = nullptr;
+            q8_m1_preq_src_bytes = 0;
+        }
+    }
     const void *        mmid_compact_data       = nullptr;
     cudaStream_t        mmid_compact_strm       = nullptr;
     uint64_t            mmid_compact_epoch      = UINT64_MAX;

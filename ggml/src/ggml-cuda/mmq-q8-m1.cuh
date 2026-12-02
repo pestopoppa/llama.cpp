@@ -49,3 +49,26 @@ bool ggml_cuda_q8_moe_pair_try(
     const ggml_tensor * ids,
     ggml_tensor * dst,
     const ggml_cuda_mm_fusion_args_host * fusion);
+
+// WAVE 26A (GGML_HIP_Q8_M1_PREQUANT=1, default ON): L2-hot pre-quantized {int32_t aq, float ad} activation cache
+// shared by 1-wave64 zero-LDS Q8_0 MoE (q8_moe_m1_w64_preq / q8_moe_m1_hw16_w64_preq) and Q8_MF6 M=1 GEMVs.
+bool ggml_cuda_q8_m1_preq_enabled();
+void ggml_cuda_q8_m1_preq_prepare(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph);
+// Claim the persistent L2-hot preq buffer for a fused producer (e.g. ak_add_rms_norm_mul / k_moe_red_shexp)
+// that writes {aq, ad} inline at 0 extra launch cost. Requires nblk % 32 == 0 and n_vecs == 1.
+bool ggml_cuda_q8_m1_preq_claim(
+    ggml_backend_cuda_context & ctx,
+    const void * dst_data,
+    int nblk,
+    int32_t ** out_aq,
+    float ** out_ad);
+bool ggml_cuda_q8_m1_preq_ensure(
+    ggml_backend_cuda_context & ctx,
+    const void * src_data,
+    int nblk,
+    int n_vecs,
+    uint32_t vec_stride_bytes,
+    const int32_t ** out_aq,
+    const float ** out_ad,
+    int * out_nblk_pad,
+    bool allow_launch = true);

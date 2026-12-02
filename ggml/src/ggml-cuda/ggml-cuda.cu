@@ -817,6 +817,12 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         CUDA_CHECK(cudaFree(mmid_compact_buf));
         mmid_compact_buf = nullptr;
     }
+    if (q8_m1_preq_buf != nullptr) {
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaFree(q8_m1_preq_buf));
+        q8_m1_preq_buf = nullptr;
+    }
     if (gdn_sublayer_conv_counts != nullptr || gdn_sublayer_rms_counts != nullptr || gdn_sublayer_rms_ss != nullptr) {
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaDeviceSynchronize());
@@ -3980,7 +3986,9 @@ static __global__ void k_moe_red_shexp_add_rms_norm_mul_f32(
         float * __restrict__       dst_norm,
         const int                  E,
         const int                  n_expert_used,
-        const float                eps) {
+        const float                eps,
+        int32_t * __restrict__     aq = nullptr,
+        float * __restrict__       ad = nullptr) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
     __shared__ float s_w[8];
     const int     t    = (int) blockIdx.x;
@@ -4060,7 +4068,36 @@ static __global__ void k_moe_red_shexp_add_rms_norm_mul_f32(
         const float sum_sq = (s_w[0] + s_w[1]) + (s_w[2] + s_w[3]) + (s_w[4] + s_w[5]) + (s_w[6] + s_w[7]);
         const float scale  = rsqrtf(sum_sq / (float) E + eps);
         if (tid < E4) {
-            dn4[tid] = make_float4(scale * reg.x * nw.x, scale * reg.y * nw.y, scale * reg.z * nw.z, scale * reg.w * nw.w);
+            const float4 yv = make_float4(scale * reg.x * nw.x, scale * reg.y * nw.y, scale * reg.z * nw.z, scale * reg.w * nw.w);
+            dn4[tid] = yv;
+            if (aq != nullptr && t == 0) {
+                float amax = fmaxf(fmaxf(fabsf(yv.x), fabsf(yv.y)), fmaxf(fabsf(yv.z), fabsf(yv.w)));
+                asm volatile(
+                    "s_nop 2\n\t"
+                    "v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+                    "s_nop 2\n\t"
+                    "v_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+                    "s_nop 2\n\t"
+                    "v_max_f32_dpp %0, %0, %0 row_half_mirror row_mask:0xf bank_mask:0xf bound_ctrl:0"
+                    : "+v"(amax));
+                const float d     = amax * (1.0f / 127.0f);
+                const float d_inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                const bool  ok_d  = (d > 0.0f) && isfinite(d) && isfinite(d_inv);
+                int32_t q4 = 0;
+                if (ok_d) {
+                    const uint32_t b0 = (uint32_t) (int8_t) (int) rintf(yv.x * d_inv) & 0xffu;
+                    const uint32_t b1 = (uint32_t) (int8_t) (int) rintf(yv.y * d_inv) & 0xffu;
+                    const uint32_t b2 = (uint32_t) (int8_t) (int) rintf(yv.z * d_inv) & 0xffu;
+                    const uint32_t b3 = (uint32_t) (int8_t) (int) rintf(yv.w * d_inv) & 0xffu;
+                    q4 = (int32_t) (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+                }
+                const int bl = tid >> 3;
+                const int i4 = tid & 7;
+                aq[bl * 8 + i4] = q4;
+                if (i4 == 0) {
+                    ad[bl] = ok_d ? d : 0.0f;
+                }
+            }
         }
     } else {
         float acc = 0.0f;
@@ -4118,7 +4155,7 @@ static __global__ void k_moe_red_shexp_add_rms_norm_mul_f32(
         }
     }
 #else
-    GGML_UNUSED_VARS(experts, expert_scale, weights, w, x, shexp_out, residual, norm_w, dst_res, dst_norm, E, n_expert_used, eps);
+    GGML_UNUSED_VARS(experts, expert_scale, weights, w, x, shexp_out, residual, norm_w, dst_res, dst_norm, E, n_expert_used, eps, aq, ad);
     NO_DEVICE_CODE;
 #endif
 }
@@ -4773,6 +4810,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                     (((uintptr_t) snm.dst_norm->data) & 15u) == 0 &&
                     snm.dst_res->data != snm.dst_norm->data &&
                     ggml_cuda_check_fusion_memory_ranges(cgraph, i, total_nodes, out_idxs, 2)) {
+                    int32_t * aq = nullptr;
+                    float   * ad = nullptr;
+                    if (snm.x->ne[1] == 1 && snm.w->ne[0] <= 2048 && (snm.w->ne[0] & 1023) == 0) {
+                        ggml_cuda_q8_m1_preq_claim(*cuda_ctx, snm.dst_norm->data, (int) (snm.w->ne[0] / 32), &aq, &ad);
+                    }
                     k_moe_red_shexp_add_rms_norm_mul_f32<<<(unsigned) snm.x->ne[1], 512, 0, cuda_ctx->stream()>>>(
                         (const float *) match.experts->data,
                         match.expert_scale ? (const float *) match.expert_scale->data : nullptr,
@@ -4781,7 +4823,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                         (const float *) snm.shexp_out->data, (const float *) snm.residual->data,
                         (const float *) snm.norm_w->data,
                         (float *) snm.dst_res->data, (float *) snm.dst_norm->data,
-                        (int) snm.w->ne[0], (int) match.experts->ne[1], snm.eps);
+                        (int) snm.w->ne[0], (int) match.experts->ne[1], snm.eps, aq, ad);
                     return total_nodes - 1;
                 }
             }
@@ -6181,6 +6223,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     }
                     const auto hc_it = hc_plan.anchors.find(node);
                     if (hc_it != hc_plan.anchors.end()) {
+                        cuda_ctx->q8_m1_preq_invalidate();
                         ggml_cuda_hc_fuse_run(*cuda_ctx, node, hc_it->second);
                         continue;
                     }
@@ -6192,6 +6235,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     }
                     const auto gdn_it = gdn_sl_plan.anchors.find(node);
                     if (gdn_it != gdn_sl_plan.anchors.end()) {
+                        cuda_ctx->q8_m1_preq_invalidate();
                         ggml_cuda_gdn_sublayer_run(*cuda_ctx, gdn_it->second);
                         continue;
                     }
@@ -6203,11 +6247,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     }
                     const auto ink2_it = ink2_plan.anchors.find(node);
                     if (ink2_it != ink2_plan.anchors.end()) {
+                        cuda_ctx->q8_m1_preq_invalidate();
                         ggml_cuda_ink2_fuse_run(*cuda_ctx, ink2_it->second);
                         continue;
                     }
                 }
 
+                const void * pre_q8_src = cuda_ctx->q8_m1_preq_src_data;
                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i, nodes_fused);
 
                 if (nodes_fused[i]) {
@@ -6215,6 +6261,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 if (nodes_to_skip != 0) {
+                    if (cuda_ctx->q8_m1_preq_src_data == pre_q8_src) {
+                        for (int k = i; k <= i + nodes_to_skip; ++k) {
+                            const ggml_tensor * fn = cgraph->nodes[k];
+                            if (!ggml_cuda_is_view_or_noop(fn)) {
+                                cuda_ctx->q8_m1_preq_invalidate_if_overlap(fn->data, ggml_nbytes(fn));
+                            }
+                        }
+                    }
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
@@ -6238,6 +6292,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #endif  // NDEBUG
 
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                cuda_ctx->q8_m1_preq_invalidate_if_overlap(node->data, ggml_nbytes(node));
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
@@ -6421,6 +6476,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     if (!use_cuda_graph || cuda_graph_update_required) {
         ggml_cuda_gdn_sublayer_prepare(*cuda_ctx, cgraph);
         ggml_cuda_mmid_compact_prepare(*cuda_ctx, cgraph);
+        ggml_cuda_q8_m1_preq_prepare(*cuda_ctx, cgraph);
     }
 
     if (use_cuda_graph && cuda_graph_update_required) {
