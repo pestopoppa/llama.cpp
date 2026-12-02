@@ -3183,6 +3183,67 @@ static IQK_Q8_ZMM_NOINLINE void mul_mat_mxfp4_q8_2H_zmm_up_gate_ny1(
                         _mm512_reduce_add_ps(acc_u[r]) + u2[r], limit));
             }
         }
+    } else if (r_mode == 1) {
+        // 1-stream TILE_R=16: stream 16 W_gate rows sequentially, then 16 W_up rows (1 DRAM stream/thread),
+        // then ONE vectorized clamp + v_silu + store. Per-row arithmetic identical to the scalar tail loop below.
+        constexpr int TILE_R = 16;
+        auto dot_row = [&](const block_mxfp4 * x) -> float {
+            __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
+            for (int i4 = 0; i4 < nb4; ++i4) {
+                const int b0 = 4 * i4;
+                _mm_prefetch((const char *) (x + b0 + 16), _MM_HINT_T0);
+                const __m128  da128    = _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *) y4[i4].d));
+                const __m512  vda01    = iqk_mxfp4_vda01(da128);
+                const __m512  vda23    = iqk_mxfp4_vda23(da128);
+                const __m512i ay01     = _mm512_loadu_si512((const __m512i *) (y4[i4].qs +  0));
+                const __m512i ay23     = _mm512_loadu_si512((const __m512i *) (y4[i4].qs + 64));
+                const __m512i ay01_neg = _mm512_sub_epi8(z_zero, ay01);
+                const __m512i ay23_neg = _mm512_sub_epi8(z_zero, ay23);
+                __m512i   mag01, mag23;
+                __mmask64 neg01, neg23;
+                iqk_mxfp4_unpack2_sign(x + b0 + 0, z_m0f, z_mag_lut, z_sign8, mag01, neg01);
+                const __m512i d01 = _mm512_dpbusd_epi32(z_zero, mag01, _mm512_mask_blend_epi8(neg01, ay01, ay01_neg));
+                acc0 = _mm512_fmadd_ps(_mm512_mul_ps(iqk_mxfp4_wscale2(x[b0 + 0].e, x[b0 + 1].e), vda01),
+                                       _mm512_cvtepi32_ps(d01), acc0);
+                iqk_mxfp4_unpack2_sign(x + b0 + 2, z_m0f, z_mag_lut, z_sign8, mag23, neg23);
+                const __m512i d23 = _mm512_dpbusd_epi32(z_zero, mag23, _mm512_mask_blend_epi8(neg23, ay23, ay23_neg));
+                acc1 = _mm512_fmadd_ps(_mm512_mul_ps(iqk_mxfp4_wscale2(x[b0 + 2].e, x[b0 + 3].e), vda23),
+                                       _mm512_cvtepi32_ps(d23), acc1);
+            }
+            float tail = 0.0f;
+            for (int ib = 4 * nb4; ib < nb; ++ib) {
+                const float   da = GGML_FP16_TO_FP32(qy[ib].d);
+                const __m256i ay = _mm256_loadu_si256((const __m256i *) qy[ib].qs);
+                __m256i   mag;
+                __mmask32 neg;
+                iqk_mxfp4_unpack1_sign(x + ib, m0f_256, mag_lut_256, sign8_256, mag, neg);
+                const __m256i a_s = _mm256_mask_sub_epi8(ay, neg, zero_256, ay);
+                tail += k_e8m0_half_lut[x[ib].e] * da * (float) hsum_i32_8(_mm256_dpbusd_epi32(zero_256, mag, a_s));
+            }
+            return _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1)) + tail;
+        };
+        for (; ix + TILE_R - 1 < nrc_x; ix += TILE_R) {
+            alignas(64) float g_buf[TILE_R];
+            alignas(64) float u_buf[TILE_R];
+            for (int r = 0; r < TILE_R; ++r) {
+                g_buf[r] = dot_row((const block_mxfp4 *) ((const char *) vx_gate + (size_t)(ix + r) * bx));
+            }
+            for (int r = 0; r < TILE_R; ++r) {
+                u_buf[r] = dot_row((const block_mxfp4 *) ((const char *) vx_up + (size_t)(ix + r) * bx));
+            }
+            __m512 vg = _mm512_load_ps(g_buf);
+            __m512 vu = _mm512_load_ps(u_buf);
+            if (limit > 1e-6f) {
+                const __m512 vlim  = _mm512_set1_ps(limit);
+                const __m512 vnlim = _mm512_set1_ps(-limit);
+                vg = _mm512_min_ps(vg, vlim);
+                vu = _mm512_max_ps(vnlim, _mm512_min_ps(vu, vlim));
+            }
+            _mm512_store_ps(g_buf, _mm512_mul_ps(v_silu(vg), vu));
+            for (int r = 0; r < TILE_R; ++r) {
+                info.store(ix + r, 0, g_buf[r]);
+            }
+        }
     }
     for (; ix < nrc_x; ++ix) {
         const block_mxfp4 * xg = (const block_mxfp4 *) ((const char *) vx_gate + (size_t) ix * bx);

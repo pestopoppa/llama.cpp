@@ -13,7 +13,9 @@
 
 #include "arch-fallback.h"
 
+#include <algorithm>
 #include <atomic>
+#include <type_traits>
 #include <cmath>
 #include <cstring>
 #include <cassert>
@@ -4582,7 +4584,27 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                 const int64_t r_end   = lb1 * NB_COLS;
                 const char * src0_cur = (const char *) src0->data + cur_a * nb02;
 
-                for (int64_t ir1 = 0; ir1 < cne1; ir1++) {
+                int64_t ir1 = 0;
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+                if constexpr (std::is_same<BLOC_TYPE, block_iq4_nl>::value && INTER_SIZE == 8 && NB_COLS == 8 &&
+                              PARAM_TYPE == GGML_TYPE_Q8_0) {
+                    if (cne1 >= 2 && ggml_cpu_get_iq4nl_mr() != 0) {
+                        while (cne1 - ir1 >= 2) {
+                            const int nrm = (int) std::min<int64_t>(4, cne1 - ir1);
+                            const void * vy4[4] = { nullptr, nullptr, nullptr, nullptr };
+                            float *      d4[4]  = { nullptr, nullptr, nullptr, nullptr };
+                            for (int k = 0; k < nrm; ++k) {
+                                const struct mmid_row_mapping rm = MMID_MATRIX_ROW(cur_a, ir1 + k);
+                                vy4[k] = (const char *) wdata + ((rm.i1 % ne11) * nbw1 + rm.i2 * nbw2);
+                                d4[k]  = (float *) ((char *) dst->data + (rm.i1 * nb1 + rm.i2 * nb2)) + r_start;
+                            }
+                            ggml_gemv_iq4_nl_8x8_q8_0_mr(ne00, d4, vy4, src0_cur + r_start * nb01, nrm, (int) (r_end - r_start));
+                            ir1 += nrm;
+                        }
+                    }
+                }
+#endif
+                for (; ir1 < cne1; ir1++) {
                     const struct mmid_row_mapping rm = MMID_MATRIX_ROW(cur_a, ir1);
                     const int64_t id  = rm.i1;
                     const int64_t i11 = id % ne11;
@@ -4623,7 +4645,28 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                 return;
             }
 
-            for (int ir1 = 0; ir1 < nr1; ir1++) {
+            int ir1 = 0;
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+            if constexpr (std::is_same<BLOC_TYPE, block_iq4_nl>::value && INTER_SIZE == 8 && NB_COLS == 8 &&
+                          PARAM_TYPE == GGML_TYPE_Q8_0) {
+                if (nr1 >= 2 && ggml_cpu_get_iq4nl_mr() != 0) {
+                    while (nr1 - ir1 >= 2) {
+                        const int nrm = (int) std::min<int64_t>(4, nr1 - ir1);
+                        const void * vy4[4] = { nullptr, nullptr, nullptr, nullptr };
+                        float *      d4[4]  = { nullptr, nullptr, nullptr, nullptr };
+                        for (int k = 0; k < nrm; ++k) {
+                            const struct mmid_row_mapping rm = MMID_MATRIX_ROW(cur_a, ir1 + k);
+                            vy4[k] = (const char *) wdata + ((rm.i1 % ne11) * nbw1 + rm.i2 * nbw2);
+                            d4[k]  = (float *) ((char *) dst->data + (rm.i1 * nb1 + rm.i2 * nb2)) + src0_cur_start;
+                        }
+                        ggml_gemv_iq4_nl_8x8_q8_0_mr(ne00, d4, vy4, src0_cur + src0_cur_start * nb01, nrm,
+                                                     (int) (src0_cur_end - src0_cur_start));
+                        ir1 += nrm;
+                    }
+                }
+            }
+#endif
+            for (; ir1 < nr1; ir1++) {
                 struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1);
 
                 const int id = row_mapping.i1;  // selected expert index
@@ -4993,6 +5036,15 @@ static int ggml_cpu_iq4nl_zmm_read_env(void) {
 
 void ggml_cpu_set_iq4nl_zmm(int mode) {
     g_iq4nl_zmm_mode.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+// [IQ4NL-MR] kill-switch for multi-row repacked IQ4_NL MUL_MAT_ID; default ON, GGML_CPU_REPACK_IQ4NL_MR=0 disables.
+int ggml_cpu_get_iq4nl_mr(void) {
+    static const int v = []() {
+        const char * e = std::getenv("GGML_CPU_REPACK_IQ4NL_MR");
+        return (e && e[0] == '0') ? 0 : 1;
+    }();
+    return v;
 }
 
 int ggml_cpu_get_iq4nl_zmm(void) {
