@@ -168,6 +168,19 @@ static inline bool ggml_c27r6_default_iqk_fa(const char * e) {
     return ggml_c27r6_env_bool_default_on(e);
 }
 
+// Wave 10-11 bit-exact CPU wins (default ON, explicit =0 disables)
+static inline bool ggml_c27r6_default_cpu_hc_fuse(const char * e) {
+    return ggml_c27r6_env_bool_default_on(e);
+}
+
+static inline bool ggml_c27r6_default_llama_kv_prev_fast(const char * e) {
+    return ggml_c27r6_env_bool_default_on(e);
+}
+
+static inline bool ggml_c27r6_default_llama_qsa_idxk_cache(const char * e) {
+    return ggml_c27r6_env_bool_default_on(e);
+}
+
 // ---------------------------------------------------------------------------
 // Regressed / experimental guards — MUST STAY DEFAULT-OFF (=0)
 // ---------------------------------------------------------------------------

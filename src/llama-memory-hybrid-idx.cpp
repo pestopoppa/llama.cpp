@@ -62,9 +62,10 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             kv_size, n_seq_max, n_pad, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, "idx_");
     }()) {
-    // [TAG_QSA_IDXK_CACHE] default off: unset builds nothing, so every graph stays as it was
+    // [TAG_QSA_IDXK_CACHE] default ON; LLAMA_QSA_IDXK_CACHE=0 disables
     const char * e = getenv("LLAMA_QSA_IDXK_CACHE");
-    if (mem_idx && e != nullptr && atoi(e) != 0) {
+    const bool on = (e == nullptr || e[0] == 0) ? true : (atoi(e) != 0);
+    if (mem_idx && on) {
         idxk_init(model, unified, n_seq_max);
     }
 }
@@ -76,7 +77,7 @@ void llama_memory_hybrid_idx::idxk_init(const llama_model & model, bool unified,
     const auto & hp = model.hparams;
 
     auto fail = [](const char * why) {
-        LLAMA_LOG_WARN("%s: LLAMA_QSA_IDXK_CACHE=1 ignored (%s); full indexer-key recompute\n", "idxk_init", why);
+        LLAMA_LOG_DEBUG("%s: LLAMA_QSA_IDXK_CACHE ignored (%s); full indexer-key recompute\n", "idxk_init", why);
     };
 
     if (model.n_devices() > 0) {

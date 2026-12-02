@@ -30,9 +30,9 @@ static bool ggml_cpu_hc_fuse_enabled(void) {
     int v = g_cpu_hc_fuse_flag.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_HC_FUSE");
-        v = (e != nullptr && atoi(e) != 0) ? 1 : 0;
+        v = (e == nullptr || e[0] == 0) ? 1 : (atoi(e) != 0);
         g_cpu_hc_fuse_flag.store(v, std::memory_order_relaxed);
-        if (v != 0 && getenv("GGML_CPU_HC_FUSE_QUIET") == nullptr) {
+        if (v != 0 && getenv("GGML_CPU_HC_FUSE_VERBOSE") != nullptr && getenv("GGML_CPU_HC_FUSE_QUIET") == nullptr) {
             fprintf(stderr, "[hc-fuse-cpu] GGML_CPU_HC_FUSE enabled\n");
         }
     }
@@ -528,7 +528,7 @@ extern "C" void ggml_cpu_hc_fuse_setup(void ** plan_slot, struct ggml_cgraph * g
     *plan_slot = entry;
 
     static std::atomic<int> logged{0};
-    if (logged.fetch_add(1, std::memory_order_relaxed) == 0 && getenv("GGML_CPU_HC_FUSE_QUIET") == nullptr) {
+    if (logged.fetch_add(1, std::memory_order_relaxed) == 0 && getenv("GGML_CPU_HC_FUSE_VERBOSE") != nullptr && getenv("GGML_CPU_HC_FUSE_QUIET") == nullptr) {
         fprintf(stderr, "[hc-fuse-cpu] engaged: %zu anchors, %zu elided ops (unsafe_dropped=%d)\n",
                 entry->anchor_nodes.size(), entry->skip_nodes.size(), entry->n_unsafe);
     }
