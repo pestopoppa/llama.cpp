@@ -277,7 +277,7 @@ static bool test_softmax_boundaries_and_guards() {
         setenv("GGML_HIP_SHORTROW_OPT", "1", 1);
         CHECK(ggml_hip_shortrow_env_enabled(), "env OPT=1 should enable");
         unsetenv("GGML_HIP_SHORTROW_MAX_COLS");
-        CHECK(ggml_hip_shortrow_env_max_cols() == 8, "default max_cols should be 8");
+        CHECK(ggml_hip_shortrow_env_max_cols() == 16, "default max_cols should be 16");
         setenv("GGML_HIP_SHORTROW_MAX_COLS", "16", 1);
         CHECK(ggml_hip_shortrow_env_max_cols() == 16, "env MAX_COLS=16 should yield 16");
         setenv("GGML_HIP_SHORTROW_MAX_COLS", "64", 1);

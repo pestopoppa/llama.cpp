@@ -11,7 +11,7 @@
 #include <cstdint>
 #include <cstdlib>
 
-static constexpr int GGML_HIP_SHORTROW_DEFAULT_MAX_COLS = 8;
+static constexpr int GGML_HIP_SHORTROW_DEFAULT_MAX_COLS = 16;
 static constexpr int GGML_HIP_SHORTROW_HARD_MAX_COLS    = 16;
 
 // Host-side mirror of common.cuh init_fastdiv_values / fastdiv / fastmodulo / fast_div_modulo

@@ -369,6 +369,66 @@ static __global__ void soft_max_f32_short_nomask_c4(
     dr[3] = e3 * inv_sum;
 }
 
+__launch_bounds__(256, 4)
+static __global__ void soft_max_f32_short_nomask_c8_vec4(
+        const float4 * __restrict__ x4,
+        float4       * __restrict__ dst4,
+        const int64_t               nrows,
+        const float                 scale) {
+    const int64_t row = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (row >= nrows) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+    const float4 a = x4[row * 2 + 0];
+    const float4 b = x4[row * 2 + 1];
+    const float v0 = a.x * scale, v1 = a.y * scale, v2 = a.z * scale, v3 = a.w * scale;
+    const float v4 = b.x * scale, v5 = b.y * scale, v6 = b.z * scale, v7 = b.w * scale;
+    const float m0 = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
+    const float m1 = fmaxf(fmaxf(v4, v5), fmaxf(v6, v7));
+    const float mx = fmaxf(m0, m1);
+    const float e0 = expf(v0 - mx), e1 = expf(v1 - mx), e2 = expf(v2 - mx), e3 = expf(v3 - mx);
+    const float e4 = expf(v4 - mx), e5 = expf(v5 - mx), e6 = expf(v6 - mx), e7 = expf(v7 - mx);
+    const float inv = 1.0f / (((e0 + e1) + (e2 + e3)) + ((e4 + e5) + (e6 + e7)));
+    dst4[row * 2 + 0] = make_float4(e0 * inv, e1 * inv, e2 * inv, e3 * inv);
+    dst4[row * 2 + 1] = make_float4(e4 * inv, e5 * inv, e6 * inv, e7 * inv);
+}
+
+__launch_bounds__(256, 4)
+static __global__ void soft_max_f32_short_nomask_c16_vec4(
+        const float4 * __restrict__ x4,
+        float4       * __restrict__ dst4,
+        const int64_t               nrows,
+        const float                 scale) {
+    const int64_t row = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (row >= nrows) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+    float4 q[4];
+    float mx = -INFINITY;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const float4 v = x4[row * 4 + k];
+        q[k] = make_float4(v.x * scale, v.y * scale, v.z * scale, v.w * scale);
+        mx = fmaxf(mx, fmaxf(fmaxf(q[k].x, q[k].y), fmaxf(q[k].z, q[k].w)));
+    }
+    float sum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        q[k].x = expf(q[k].x - mx);
+        q[k].y = expf(q[k].y - mx);
+        q[k].z = expf(q[k].z - mx);
+        q[k].w = expf(q[k].w - mx);
+        sum += (q[k].x + q[k].y) + (q[k].z + q[k].w);
+    }
+    const float inv = 1.0f / sum;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        dst4[row * 4 + k] = make_float4(q[k].x * inv, q[k].y * inv, q[k].z * inv, q[k].w * inv);
+    }
+}
+
 template <int MAX_COLS>
 __launch_bounds__(256, 4)
 static __global__ void soft_max_f32_short_nomask(
@@ -526,8 +586,13 @@ static void soft_max_f32_cuda(const float *                                x,
             const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(s_blocks, s_threads, 0, stream);
 
             if (plan.route == GGML_HIP_SHORTROW_SOFTMAX_NOMASK) {
+                const bool aligned16 = ((uintptr_t) x % 16 == 0) && ((uintptr_t) dst % 16 == 0);
                 if (params.ncols == 4) {
                     ggml_cuda_kernel_launch(soft_max_f32_short_nomask_c4, lp, x, dst, plan.nrows, params.scale);
+                } else if (params.ncols == 8 && aligned16) {
+                    ggml_cuda_kernel_launch(soft_max_f32_short_nomask_c8_vec4, lp, (const float4 *) x, (float4 *) dst, plan.nrows, params.scale);
+                } else if (params.ncols == 16 && aligned16) {
+                    ggml_cuda_kernel_launch(soft_max_f32_short_nomask_c16_vec4, lp, (const float4 *) x, (float4 *) dst, plan.nrows, params.scale);
                 } else if (params.ncols <= 8) {
                     ggml_cuda_kernel_launch(soft_max_f32_short_nomask<8>, lp, x, dst, (int) params.ncols, plan.nrows, params.scale);
                 } else {

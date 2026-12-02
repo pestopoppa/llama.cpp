@@ -82,6 +82,25 @@ static __global__ void sum_rows_f32_short_vec8(
     dst[row] = ((v0.x + v0.y) + (v0.z + v0.w)) + ((v1.x + v1.y) + (v1.z + v1.w));
 }
 
+__launch_bounds__(256, 4)
+static __global__ void sum_rows_f32_short_vec16(
+        const float4 * __restrict__ x4,
+        float        * __restrict__ dst,
+        const int64_t               nrows) {
+    const int64_t row = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (row >= nrows) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+    const float4 v0 = x4[row * 4 + 0];
+    const float4 v1 = x4[row * 4 + 1];
+    const float4 v2 = x4[row * 4 + 2];
+    const float4 v3 = x4[row * 4 + 3];
+    const float s01 = ((v0.x + v0.y) + (v0.z + v0.w)) + ((v1.x + v1.y) + (v1.z + v1.w));
+    const float s23 = ((v2.x + v2.y) + (v2.z + v2.w)) + ((v3.x + v3.y) + (v3.z + v3.w));
+    dst[row] = s01 + s23;
+}
+
 static void sum_rows_f32_cuda_i64(
         const float * x, float * dst, const int64_t ncols, const int64_t nrows, cudaStream_t stream) {
     ggml_hip_shortrow_sum_plan_input plan_in;
@@ -108,6 +127,8 @@ static void sum_rows_f32_cuda_i64(
             ggml_cuda_kernel_launch(sum_rows_f32_short_vec4, launch_params, (const float4 *) x, dst, nrows);
         } else if (ncols == 8 && aligned16) {
             ggml_cuda_kernel_launch(sum_rows_f32_short_vec8, launch_params, (const float4 *) x, dst, nrows);
+        } else if (ncols == 16 && aligned16) {
+            ggml_cuda_kernel_launch(sum_rows_f32_short_vec16, launch_params, (const float4 *) x, dst, nrows);
         } else if (ncols == 4) {
             ggml_cuda_kernel_launch(sum_rows_f32_short<4>, launch_params, x, dst, 4, nrows);
         } else if (ncols == 8) {
