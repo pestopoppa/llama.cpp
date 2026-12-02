@@ -779,7 +779,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_v41_candidate_mask(
     // nt=512..2048 where nt * 16384 * 128 * 2 B would bloat VRAM).
     const int64_t n_cand = n_keep * block;
     const bool can_compact = dsv41_cand_compact_enabled() &&
-            ns == 1 && nt <= 8 &&
+            ns == 1 && nt <= 32 &&
             n_comp % block == 0 &&
             n_cand < n_comp &&
             n_cand >= (int64_t) hparams.indexer_top_k &&
