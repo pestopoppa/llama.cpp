@@ -1305,7 +1305,8 @@ static void mul_mat_q6_K_q8_2_X4_zmm(int n, const void * vx, size_t bx, const Da
     assert(n % QK_K == 0);
     if (nrc_x <= 0) return;
     const int nb = n / QK_K;
-    constexpr int R_ROWS = (nrc_y <= 4) ? 4 : 2;
+    // 1-row for ny<=2 (avoids 384-stream DDR5-5600 thrash at 96T), 2-row for ny=3..6 (wins +9.9% on MTP n=5), 1-row for ny=7..8 (avoids ZMM spill)
+    constexpr int R_ROWS = (nrc_y >= 3 && nrc_y <= 6) ? 2 : 1;
 
     Q8<nrc_y, block_q8_2_x4> q8(info);
 
@@ -1357,18 +1358,19 @@ static void mul_mat_q6_K_q8_2_X4_zmm(int n, const void * vx, size_t bx, const Da
             for (int iy = 0; iy < nrc_y; ++iy) acc[r][iy] = _mm512_setzero_ps();
         }
         for (int i = 0; i < nb; ++i) {
-            for (int r = 0; r < R_ROWS; ++r) {
-                const char * pf = nullptr;
-                if (i + kPfDist < nb) {
-                    pf = (const char *) (x[r] + i + kPfDist);
-                } else if (ix + R_ROWS + r < nrc_x) {
-                    pf = ((const char *) vx + (size_t) (ix + R_ROWS + r) * bx) + (size_t) (i + kPfDist - nb) * sizeof(block_q6_K);
-                }
-                if (pf) {
-                    _mm_prefetch(pf +   0, _MM_HINT_T0);
-                    _mm_prefetch(pf +  64, _MM_HINT_T0);
-                    _mm_prefetch(pf + 128, _MM_HINT_T0);
-                    _mm_prefetch(pf + 192, _MM_HINT_T0);
+            if constexpr (R_ROWS >= 2) {
+                for (int r = 0; r < R_ROWS; ++r) {
+                    const char * pf = nullptr;
+                    if (i + kPfDist < nb) {
+                        pf = (const char *) (x[r] + i + kPfDist);
+                    } else if (ix + R_ROWS + r < nrc_x) {
+                        pf = ((const char *) vx + (size_t) (ix + R_ROWS + r) * bx) + (size_t) (i + kPfDist - nb) * sizeof(block_q6_K);
+                    }
+                    if (pf) {
+                        _mm_prefetch(pf +   0, _MM_HINT_T0);
+                        _mm_prefetch(pf +  64, _MM_HINT_T0);
+                        _mm_prefetch(pf + 128, _MM_HINT_T0);
+                    }
                 }
             }
             if constexpr (nrc_y == 1) {

@@ -11592,12 +11592,34 @@ static bool ggml_cpu_try_flash_attn_ext_sparse_topk(
             const int32_t * raw = row_ptr[r];
             int32_t * buf = tail + r * n_top_k;
             int64_t cnt = 0;
-            for (int64_t t = 0; t < n_top_k; ++t) {
-                const int32_t ic = raw[t];
-                if ((uint32_t) ic < (uint32_t) nek1) buf[cnt++] = ic;
+            if (nek1 <= 131072) {
+                // L1-resident bitset sort + deduplicate (~20x faster than std::sort + std::unique at d32k/d64k)
+                constexpr int64_t MAX_WORDS = 131072 / 64;
+                const int64_t nwords = (nek1 + 63) >> 6;
+                uint64_t bits[MAX_WORDS];
+                memset(bits, 0, (size_t) nwords * sizeof(uint64_t));
+                for (int64_t t = 0; t < n_top_k; ++t) {
+                    const uint32_t ic = (uint32_t) raw[t];
+                    if (ic < (uint32_t) nek1) {
+                        bits[ic >> 6] |= (UINT64_C(1) << (ic & 63));
+                    }
+                }
+                for (int64_t w = 0; w < nwords; ++w) {
+                    uint64_t mask = bits[w];
+                    const int32_t base = (int32_t) (w << 6);
+                    while (mask) {
+                        buf[cnt++] = base + __builtin_ctzll(mask);
+                        mask &= mask - 1;
+                    }
+                }
+            } else {
+                for (int64_t t = 0; t < n_top_k; ++t) {
+                    const int32_t ic = raw[t];
+                    if ((uint32_t) ic < (uint32_t) nek1) buf[cnt++] = ic;
+                }
+                std::sort(buf, buf + cnt);
+                cnt = std::unique(buf, buf + cnt) - buf;
             }
-            std::sort(buf, buf + cnt);
-            cnt = std::unique(buf, buf + cnt) - buf;
             lens[r] = (int32_t) cnt;
         }
         ggml_barrier(params->threadpool);
