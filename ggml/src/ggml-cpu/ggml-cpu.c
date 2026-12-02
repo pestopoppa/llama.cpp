@@ -642,7 +642,7 @@ struct ggml_threadpool {
     // AK-CPU-CONV-STATE-FWD: forwarded (CONCAT, GET_ROWS) pairs for the graph being computed
     int n_conv_fwd;
     struct { const struct ggml_tensor * concat, * R; } conv_fwd[GGML_CONV_FWD_MAX];
-    // C25-CPU-HC-FUSE: opaque ggml_cuda_hc_plan* reused across graph evaluations
+    // C25-CPU-HC-FUSE: opaque ggml_cpu_hc_cache* reused across graph evaluations
     void * hc_plan;
 };
 
@@ -3138,6 +3138,9 @@ static bool ggml_cpu_node_is_solo(const struct ggml_tensor * node) {
     // a node with no elements writes nothing: no publication, no barrier needed
     if (ggml_nelements(node) == 0) {
         return true;
+    }
+    if ((node->flags & GGML_CPU_TFLAG_HC_ANCHOR) != 0) {
+        return false;
     }
 
     if (node->type != GGML_TYPE_F32) {
