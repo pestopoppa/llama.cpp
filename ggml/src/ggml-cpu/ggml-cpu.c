@@ -4908,6 +4908,10 @@ struct ggml_cpu_prof_meta {
 };
 static struct ggml_cpu_prof_meta * ggml_cpu_prof_meta = NULL;
 static int                         ggml_cpu_prof_meta_n = 0;
+// Wave26 P1: per-node rows are only meaningful for graphs shaped like the snapshot graph.
+// Without this, node index i of EVERY graph (main + MTP) was summed under the snapshot's
+// node-i label (e.g. a 35-node MTP RESHAPE reported 26 us). GGML_CPU_PROF_NODE_ALIAS=1 restores old behavior.
+static int                         ggml_cpu_prof_node_match = 1;
 
 static uint64_t ggml_cpu_prof_graph_idx     = 0; static void ggml_cpu_prof_eval_open(const struct ggml_cgraph * cgraph, uint64_t gi, int nth, int acc); static int64_t ggml_cpu_prof_eval_t_last = 0;   // graph evaluations seen; AKX-ALL-LB3.2a per-eval record: see end of file
 static uint64_t ggml_cpu_prof_graphs_acc    = 0;   // graph evaluations accumulated
@@ -7517,6 +7521,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
                 }
             }
             ggml_cpu_prof_ensure_nodes(cgraph->n_nodes);
+            ggml_cpu_prof_node_match = (cgraph->n_nodes == ggml_cpu_prof_meta_n) ||
+                                       getenv("GGML_CPU_PROF_NODE_ALIAS") != NULL;
             ggml_cpu_prof_ensure_nt(cgraph->n_nodes, params.nth);
             ggml_cpu_prof_graphs_acc++;
             ggml_cpu_prof_last_nnodes = cgraph->n_nodes;
@@ -7687,7 +7693,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             const uint64_t wall = (uint64_t)(ggml_time_us() - t0); ggml_cpu_prof_eval_t_last = t0 + (int64_t) wall;
             ggml_cpu_prof_total_ns      += dt;
             ggml_cpu_prof_total_wall_ns += wall;
-            if (prof_node_idx < ggml_cpu_prof_node_cap) {
+            if (ggml_cpu_prof_node_match && prof_node_idx < ggml_cpu_prof_node_cap) {
                 ggml_cpu_prof_node_ns[prof_node_idx]      += dt;
                 ggml_cpu_prof_node_wall_ns[prof_node_idx] += wall;
                 ggml_cpu_prof_node_cnt[prof_node_idx]     += 1;

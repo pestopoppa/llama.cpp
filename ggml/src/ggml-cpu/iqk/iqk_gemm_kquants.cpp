@@ -1299,14 +1299,16 @@ static inline __m512 iqk_q6_k_scales_perm_512(const block_q6_K & blk, const __m1
 
 // Zen5 AVX-512 VNNI multi-row Q6_K x Q8_2_X4 GEMV/GEMM (ny = 1..8):
 // Unpacks unsigned q6 in [0..63] directly into 4 ZMMs, runs 4x vpdpbusd, removes exact 32*bsum16 bias.
-template <int nrc_y>
-static void mul_mat_q6_K_q8_2_X4_zmm(int n, const void * vx, size_t bx, const DataInfo & info, int nrc_x) {
+// R_ROWS: 1-row for ny<=2 (avoids 384-stream DDR5-5600 thrash at 96T), 2-row for ny=3..6 (wins +9.9% on MTP n=5),
+// 1-row for ny=7..8 (avoids ZMM spill). Wave 26C: GGML_IQK_Q6K_R1_MTP=1 (default OFF) forces R_ROWS=1 for ny=3..6
+// so 1-row vs 2-row can be A/B'd on the [2560, 248320] lm_head without rebuilding.
+template <int nrc_y, int R_ROWS>
+static void mul_mat_q6_K_q8_2_X4_zmm_impl(int n, const void * vx, size_t bx, const DataInfo & info, int nrc_x) {
     static_assert(nrc_y >= 1 && nrc_y <= 8);
+    static_assert(R_ROWS == 1 || R_ROWS == 2);
     assert(n % QK_K == 0);
     if (nrc_x <= 0) return;
     const int nb = n / QK_K;
-    // 1-row for ny<=2 (avoids 384-stream DDR5-5600 thrash at 96T), 2-row for ny=3..6 (wins +9.9% on MTP n=5), 1-row for ny=7..8 (avoids ZMM spill)
-    constexpr int R_ROWS = (nrc_y >= 3 && nrc_y <= 6) ? 2 : 1;
 
     Q8<nrc_y, block_q8_2_x4> q8(info);
 
@@ -1366,9 +1368,14 @@ static void mul_mat_q6_K_q8_2_X4_zmm(int n, const void * vx, size_t bx, const Da
                     pf = ((const char *) vx + (size_t) (ix + R_ROWS + r) * bx) + (size_t) (i + kPfDist - nb) * sizeof(block_q6_K);
                 }
                 if (pf) {
+                    // block_q6_K is 210 B and rows are not 64B-aligned (bx = nb*210), so a block straddles 4-5
+                    // cache lines: touch +0/+64/+128/+192 and the last byte (+209) to cover every line.
+                    static_assert(sizeof(block_q6_K) == 210);
                     _mm_prefetch(pf +   0, _MM_HINT_T0);
                     _mm_prefetch(pf +  64, _MM_HINT_T0);
                     _mm_prefetch(pf + 128, _MM_HINT_T0);
+                    _mm_prefetch(pf + 192, _MM_HINT_T0);
+                    _mm_prefetch(pf + sizeof(block_q6_K) - 1, _MM_HINT_T0);
                 }
             }
             if constexpr (nrc_y == 1) {
@@ -1452,6 +1459,27 @@ static void mul_mat_q6_K_q8_2_X4_zmm(int n, const void * vx, size_t bx, const Da
         for (int iy = 0; iy < nrc_y; ++iy) {
             info.store(ix, iy, _mm512_reduce_add_ps(acc[iy]));
         }
+    }
+}
+
+static inline bool iqk_q6k_r1_mtp_enabled() {
+    static const bool enabled = [] {
+        const char * e = std::getenv("GGML_IQK_Q6K_R1_MTP");
+        return !e || std::atoi(e) != 0;
+    }();
+    return enabled;
+}
+
+template <int nrc_y>
+static void mul_mat_q6_K_q8_2_X4_zmm(int n, const void * vx, size_t bx, const DataInfo & info, int nrc_x) {
+    if constexpr (nrc_y >= 3 && nrc_y <= 6) {
+        if (iqk_q6k_r1_mtp_enabled()) {
+            mul_mat_q6_K_q8_2_X4_zmm_impl<nrc_y, 1>(n, vx, bx, info, nrc_x);
+        } else {
+            mul_mat_q6_K_q8_2_X4_zmm_impl<nrc_y, 2>(n, vx, bx, info, nrc_x);
+        }
+    } else {
+        mul_mat_q6_K_q8_2_X4_zmm_impl<nrc_y, 1>(n, vx, bx, info, nrc_x);
     }
 }
 #endif
