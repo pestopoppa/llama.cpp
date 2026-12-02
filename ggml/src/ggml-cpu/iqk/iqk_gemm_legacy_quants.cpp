@@ -4279,12 +4279,38 @@ bool iqk_set_kernels_legacy_quants(int ne00, int typeA, int typeB, std::array<mu
         func16 = nullptr;
         if (typeA == GGML_TYPE_Q8_0) {
             if (iqk_q8_0_zmm_enabled()) {
-                static const bool use_kpaired = []() {
+                // Wave11: default ny=2..8 to K-paired 2-row (R<=6) / 1-row (R=7..8) instead of
+                // 16-row zmm_fused (which opens 768 concurrent DRAM streams at 48T and thrashes DDR5-5600).
+                // GGML_IQK_Q8_0_ZMM_ROWS: 2 (default: NR=2 R<=6 / NR=1 R>=7), 1 (NR=1 all), 4 (NR=4 R<=4 / NR=2 R>=5), 16 (legacy 16-row).
+                static const int q8_zmm_mode = []() {
+                    const char * r = getenv("GGML_IQK_Q8_0_ZMM_ROWS");
+                    if (r != nullptr && r[0] != '\0') {
+                        return atoi(r);
+                    }
                     const char * s = getenv("GGML_IQK_Q8_0_ZMM_4ROW");
-                    return (s != nullptr && s[0] != '\0') ? (atoi(s) != 0) : false;
+                    if (s != nullptr && s[0] != '\0') {
+                        return (atoi(s) != 0) ? 4 : 16;
+                    }
+                    return 2;
                 }();
                 kernels[0] = mul_mat_q8_0_q8_2H_zmm_ny1;
-                if (use_kpaired) {
+                if (q8_zmm_mode == 1) {
+                    kernels[1] = mul_mat_q8_0_q8_2H_zmm_kpaired<1, 2>;
+                    kernels[2] = mul_mat_q8_0_q8_2H_zmm_kpaired<1, 3>;
+                    kernels[3] = mul_mat_q8_0_q8_2H_zmm_kpaired<1, 4>;
+                    kernels[4] = mul_mat_q8_0_q8_2H_zmm_kpaired<1, 5>;
+                    kernels[5] = mul_mat_q8_0_q8_2H_zmm_kpaired<1, 6>;
+                    kernels[6] = mul_mat_q8_0_q8_2H_zmm_kpaired<1, 7>;
+                    kernels[7] = mul_mat_q8_0_q8_2H_zmm_kpaired<1, 8>;
+                } else if (q8_zmm_mode == 2) {
+                    kernels[1] = mul_mat_q8_0_q8_2H_zmm_kpaired<2, 2>;
+                    kernels[2] = mul_mat_q8_0_q8_2H_zmm_kpaired<2, 3>;
+                    kernels[3] = mul_mat_q8_0_q8_2H_zmm_kpaired<2, 4>;
+                    kernels[4] = mul_mat_q8_0_q8_2H_zmm_kpaired<2, 5>;
+                    kernels[5] = mul_mat_q8_0_q8_2H_zmm_kpaired<2, 6>;
+                    kernels[6] = mul_mat_q8_0_q8_2H_zmm_kpaired<1, 7>;
+                    kernels[7] = mul_mat_q8_0_q8_2H_zmm_kpaired<1, 8>;
+                } else if (q8_zmm_mode == 4) {
                     kernels[1] = mul_mat_q8_0_q8_2H_zmm_kpaired<4, 2>;
                     kernels[2] = mul_mat_q8_0_q8_2H_zmm_kpaired<4, 3>;
                     kernels[3] = mul_mat_q8_0_q8_2H_zmm_kpaired<4, 4>;

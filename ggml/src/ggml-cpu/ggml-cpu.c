@@ -1349,11 +1349,12 @@ static inline void ggml_mul_mat_chunk_plan(
 
 static inline bool ggml_cpu_rowexact_batch(const struct ggml_compute_params * params, int64_t ne11);
 
-// Zen5 AVX-512 VNNI multi-row Q8_0 GEMV gate:
-//   default / 1 = auto (4-row for nth <= 32; defers at 48T/96T until 2-row ABBA proves win)
+// Zen5 AVX-512 VNNI Q8_0 GEMV gate:
+//   default / 1 = auto (4-row for nth <= 32, 1-row streaming ZMM for nth > 32)
 //   2           = force 4-row for any thread count
-//   3           = force 2-row for any thread count (96 streams at 48T instead of 192)
-//   0           = disabled everywhere
+//   3           = force 2-row for any thread count (96 streams at 48T)
+//   4           = force 1-row for any thread count (48 streams at 48T)
+//   0           = disabled everywhere (stock ggml_vec_dot_q8_0_q8_0)
 static inline int ggml_cpu_q8_0_zmm_rows(int nth) {
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512F__) && defined(__F16C__)
     static int mode = -1;
@@ -1365,13 +1366,19 @@ static inline int ggml_cpu_q8_0_zmm_rows(int nth) {
             mode = atoi(e);
         }
     }
+    if (mode == 4) {
+        return 1;
+    }
     if (mode == 3) {
         return 2;
     }
     if (mode == 2) {
         return 4;
     }
-    return (mode == 1 && nth <= 32) ? 4 : 0;
+    if (mode == 1) {
+        return (nth <= 32) ? 4 : 1;
+    }
+    return 0;
 #else
     GGML_UNUSED(nth);
     return 0;
@@ -1448,7 +1455,10 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                     ? (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size
                     : (i11 * nb11 + i12 * nb12 + i13 * nb13));
             float * dst_col = (float *) ((char *) dst->data + (i11 * nb1 + i12 * nb2 + i13 * nb3));
-            if (q8_zmm_rows == 2) {
+            if (q8_zmm_rows == 1) {
+                ggml_gemv_q8_0_q8_0_1row_avx512(ne00, (int) (ir0_end - ir0_start), &dst_col[ir0_start],
+                        src0_row + ir0_start * nb01, nb01, src1_col);
+            } else if (q8_zmm_rows == 2) {
                 ggml_gemv_q8_0_q8_0_2row_avx512(ne00, (int) (ir0_end - ir0_start), &dst_col[ir0_start],
                         src0_row + ir0_start * nb01, nb01, src1_col);
             } else {
@@ -2067,7 +2077,10 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
                 ? (i11      + i12*ne11)*row_size
                 : (i11*nb11 + i12*nb12));
             float * dst_col = (float *) ((char *) dst->data + (id*nb1 + i12*nb2));
-            if (q8_zmm_rows == 2) {
+            if (q8_zmm_rows == 1) {
+                ggml_gemv_q8_0_q8_0_1row_avx512(ne00, (int) (ir0_end - ir0_start), &dst_col[ir0_start],
+                        src0_cur + ir0_start*nb01, nb01, src1_col);
+            } else if (q8_zmm_rows == 2) {
                 ggml_gemv_q8_0_q8_0_2row_avx512(ne00, (int) (ir0_end - ir0_start), &dst_col[ir0_start],
                         src0_cur + ir0_start*nb01, nb01, src1_col);
             } else {
