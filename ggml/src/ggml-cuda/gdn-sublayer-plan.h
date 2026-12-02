@@ -34,16 +34,26 @@
 
 struct ggml_cuda_gdn_sublayer_anchor {
     // External inputs read by the fused kernel
-    const ggml_tensor * conv_st  = nullptr; // [3, C, B] F32
-    const ggml_tensor * qkv_t    = nullptr; // [T, C, B] F32 (transposed qkv_mixed)
-    const ggml_tensor * conv_w   = nullptr; // [4, C] F32
-    const ggml_tensor * alpha    = nullptr; // [H_v, T, B] F32 (contiguous)
-    const ggml_tensor * dt       = nullptr; // [H_v] F32
-    const ggml_tensor * a        = nullptr; // [H_v] F32
-    const ggml_tensor * beta     = nullptr; // [1, H_v, T, B] F32 (contiguous)
-    const ggml_tensor * state_in = nullptr; // [S_v, S_v, H_v, B] F32 or BF16 (contiguous)
-    const ggml_tensor * norm_w   = nullptr; // [S_v] F32
-    const ggml_tensor * z_in     = nullptr; // [S_v, H_v, T, B] F32
+    const ggml_tensor * conv_st   = nullptr; // [3, C, B] F32 (or [3*C, N_slots] when conv_idx != nullptr)
+    const ggml_tensor * conv_idx  = nullptr; // optional I32[B] row index when read-side conv GET_ROWS is elided
+    const ggml_tensor * qkv_t     = nullptr; // [T, C, B] F32 (transposed qkv_mixed)
+    const ggml_tensor * conv_w    = nullptr; // [4, C] F32
+    const ggml_tensor * alpha     = nullptr; // [H_v, T, B] F32 (contiguous)
+    const ggml_tensor * dt        = nullptr; // [H_v] F32
+    const ggml_tensor * a         = nullptr; // [H_v] F32
+    const ggml_tensor * beta      = nullptr; // [1, H_v, T, B] F32 (contiguous)
+    const ggml_tensor * state_in  = nullptr; // [S_v, S_v, H_v, B] (or [D, N_slots] when state_idx != nullptr)
+    const ggml_tensor * state_idx = nullptr; // optional I32[B] row index when read-side state GET_ROWS is elided
+    const ggml_tensor * norm_w    = nullptr; // [S_v] F32
+    const ggml_tensor * z_in      = nullptr; // [S_v, H_v, T, B] F32
+
+    // Original un-elided conv_st / state_in and GET_ROWS nodes (for safe fallback if cache has intervening writes)
+    const ggml_tensor * conv_st_orig  = nullptr;
+    const ggml_tensor * conv_gr_node  = nullptr;
+    int                 conv_gr_pos   = -1;
+    const ggml_tensor * state_in_orig = nullptr;
+    const ggml_tensor * state_gr_node = nullptr;
+    int                 state_gr_pos  = -1;
 
     // Anchor output (final MUL of build_norm_gated)
     ggml_tensor * dst = nullptr; // [S_v, H_v, T, B] F32 (contiguous)
@@ -672,7 +682,72 @@ inline bool match_anchor(const plan_ctx & c, ggml_tensor * anchor, ggml_cuda_gdn
         return true;
     };
 
+    const int i_anchor = c.pos.at(anchor);
+
+    // Wave 21A (S1-GDN-READ-GETROWS-ELIDE): for B == 1, elide single-consumer read-side GET_ROWS
+    // feeding conv_st and/or state_in so the fused kernel indexes conv_states_all / ssm_states_all
+    // directly using uniform SGPR row loads (zero extra VGPRs, zero spills). For B == 1 every WG
+    // loads its disjoint slice into registers before writing conv_dst/state_dst (conv Q/K protected
+    // by atomicInc), so in-place overlap with the state cache is race-free for all K_state/K_conv.
+    const char * e_gr = getenv("GGML_HIP_GDN_ELIDE_GETROWS");
+    const bool elide_gr_en = (e_gr == nullptr || atoi(e_gr) != 0);
+    const ggml_tensor * elided_conv_rs  = nullptr;
+    const ggml_tensor * elided_conv_gr  = nullptr;
+    const ggml_tensor * elided_state_rs = nullptr;
+    const ggml_tensor * elided_state_gr = nullptr;
+    if (elide_gr_en && B == 1) {
+        if (conv_st->op == GGML_OP_RESHAPE && inner_uses(c, conv_st, 1) &&
+            conv_st->src[0] && conv_st->src[0]->op == GGML_OP_GET_ROWS) {
+            const ggml_tensor * cgr = conv_st->src[0];
+            const ggml_tensor * csrc = cgr->src[0];
+            const ggml_tensor * cidx = cgr->src[1];
+            if (inner_uses(c, cgr, 1) && cgr->type == GGML_TYPE_F32 &&
+                !plan.skip.count(conv_st) && !plan.anchors.count(conv_st) &&
+                !plan.skip.count(cgr) && !plan.anchors.count(cgr) &&
+                csrc && cidx && csrc->type == GGML_TYPE_F32 &&
+                csrc->ne[0] == nk * C && csrc->ne[1] >= 1 && csrc->ne[2] == 1 && csrc->ne[3] == 1 &&
+                csrc->nb[0] == sizeof(float) && csrc->nb[1] % sizeof(float) == 0 &&
+                cidx->type == GGML_TYPE_I32 && cidx->ne[0] == B &&
+                cidx->ne[1] == 1 && cidx->ne[2] == 1 && cidx->ne[3] == 1 && cidx->nb[0] == sizeof(int32_t) &&
+                prod_pos(c, csrc) < i_anchor && prod_pos(c, cidx) < i_anchor &&
+                c.pos.at(cgr) < i_anchor && c.pos.at(conv_st) < i_anchor) {
+                an.conv_st_orig = conv_st;
+                an.conv_gr_node = cgr;
+                an.conv_gr_pos  = c.pos.at(cgr);
+                an.conv_st      = csrc;
+                an.conv_idx     = cidx;
+                elided_conv_rs  = conv_st;
+                elided_conv_gr  = cgr;
+            }
+        }
+        if (state_in->op == GGML_OP_RESHAPE && inner_uses(c, state_in, 1) &&
+            state_in->src[0] && state_in->src[0]->op == GGML_OP_GET_ROWS) {
+            const ggml_tensor * sgr  = state_in->src[0];
+            const ggml_tensor * ssrc = sgr->src[0];
+            const ggml_tensor * sidx = sgr->src[1];
+            if (inner_uses(c, sgr, 1) && sgr->type == gdn->type &&
+                !plan.skip.count(state_in) && !plan.anchors.count(state_in) &&
+                !plan.skip.count(sgr) && !plan.anchors.count(sgr) &&
+                ssrc && sidx && ssrc->type == gdn->type &&
+                ssrc->ne[0] == D && ssrc->ne[1] >= 1 && ssrc->ne[2] == 1 && ssrc->ne[3] == 1 &&
+                ssrc->nb[0] == esz && ssrc->nb[1] % (4 * esz) == 0 &&
+                sidx->type == GGML_TYPE_I32 && sidx->ne[0] == B &&
+                sidx->ne[1] == 1 && sidx->ne[2] == 1 && sidx->ne[3] == 1 && sidx->nb[0] == sizeof(int32_t) &&
+                prod_pos(c, ssrc) < i_anchor && prod_pos(c, sidx) < i_anchor &&
+                c.pos.at(sgr) < i_anchor && c.pos.at(state_in) < i_anchor) {
+                an.state_in_orig = state_in;
+                an.state_gr_node = sgr;
+                an.state_gr_pos  = c.pos.at(sgr);
+                an.state_in      = ssrc;
+                an.state_idx     = sidx;
+                elided_state_rs  = state_in;
+                elided_state_gr  = sgr;
+            }
+        }
+    }
+
     const ggml_tensor * core_nodes[] = {
+        elided_conv_gr, elided_conv_rs, elided_state_gr, elided_state_rs,
         conv_input, conv_raw, conv_silu, vq, vk, vv, l2q, l2k,
         alpha_add, alpha_sp, gate_mul, gate_rs, beta_sig,
         gdn, state_src_view, state_cpy, gdn_outv, cast_out,
@@ -692,15 +767,17 @@ inline bool match_anchor(const plan_ctx & c, ggml_tensor * anchor, ggml_cuda_gdn
     // Count real compute ops fused (including anchor itself):
     // concat(1) + K_conv*cpy + ssm_conv(1) + silu(1) + l2q(1) + l2k(1) + add(1) + softplus(1) + mul(1)
     // + sigmoid(1) + gdn(1) + state_cpy(0|1) + cast_out(0|1) + rms(1) + mul_w(1) + silu_z(1) + anchor_mul(1)
-    an.ops_fused = 14 + an.K_conv + (state_cpy ? 1 : 0) + (cast_out ? 1 : 0);
+    // + elided read-side GET_ROWS (0..2)
+    an.ops_fused = 14 + an.K_conv + (state_cpy ? 1 : 0) + (cast_out ? 1 : 0) +
+                   (elided_conv_gr ? 1 : 0) + (elided_state_gr ? 1 : 0);
 
     // Ensure every external input is produced strictly BEFORE anchor
-    const int i_anchor = c.pos.at(anchor);
     const ggml_tensor * all_inputs[] = {
-        an.conv_st, an.qkv_t, an.conv_w, an.alpha, an.dt, an.a, an.beta, an.state_in, an.norm_w, an.z_in
+        an.conv_st, an.qkv_t, an.conv_w, an.alpha, an.dt, an.a, an.beta, an.state_in, an.norm_w, an.z_in,
+        an.conv_idx, an.state_idx
     };
     for (const ggml_tensor * inp : all_inputs) {
-        if (prod_pos(c, inp) >= i_anchor) {
+        if (inp && prod_pos(c, inp) >= i_anchor) {
             return false;
         }
     }
@@ -724,10 +801,14 @@ inline bool match_anchor(const plan_ctx & c, ggml_tensor * anchor, ggml_cuda_gdn
         }
     };
     add_keep(an.conv_st);
+    add_keep(an.conv_st_orig);
+    add_keep(an.conv_idx);
     add_keep(an.qkv_t);
     add_keep(an.alpha);
     add_keep(an.beta);
     add_keep(an.state_in);
+    add_keep(an.state_in_orig);
+    add_keep(an.state_idx);
     add_keep(an.z_in);
     if (an.state_dst == gdn) {
         add_keep(gdn);
@@ -755,15 +836,36 @@ inline int check_anchor_safe(const plan_ctx & c, const ggml_cuda_gdn_sublayer_an
     if (sin_ptr % (4 * esz) != 0 || sdst_ptr % (4 * esz) != 0 || an.state_slot_stride % 4 != 0) {
         return 2;
     }
+    if (an.state_idx != nullptr && (!an.state_idx->data || an.state_in->nb[1] % (4 * esz) != 0)) {
+        return 2;
+    }
+    if (an.conv_idx != nullptr && !an.conv_idx->data) {
+        return 2;
+    }
 
-    const ggml_tensor * inputs[10] = {
-        an.conv_st, an.qkv_t, an.conv_w, an.alpha, an.dt, an.a, an.beta, an.state_in, an.norm_w, an.z_in
+    const ggml_tensor * inputs[12] = {
+        an.conv_st, an.qkv_t, an.conv_w, an.alpha, an.dt, an.a, an.beta, an.state_in, an.norm_w, an.z_in,
+        an.conv_idx, an.state_idx
     };
-    byte_range in_r[10];
-    int        in_prod[10];
-    for (int k = 0; k < 10; ++k) {
+    const int n_inputs = 12;
+    byte_range in_r[12];
+    int        in_prod[12];
+    for (int k = 0; k < n_inputs; ++k) {
+        if (!inputs[k]) {
+            in_r[k]    = {};
+            in_prod[k] = -1;
+            continue;
+        }
         in_r[k]    = tensor_range(inputs[k]);
         in_prod[k] = prod_pos(c, inputs[k]);
+        // For elided read-side GET_ROWS on persistent state caches, the logical read point is
+        // the elided GET_ROWS node (after build_rs state_zero, before states_extra / anchor).
+        if (k == 0 && an.conv_gr_pos >= 0 && an.conv_gr_pos > in_prod[k]) {
+            in_prod[k] = an.conv_gr_pos;
+        }
+        if (k == 7 && an.state_gr_pos >= 0 && an.state_gr_pos > in_prod[k]) {
+            in_prod[k] = an.state_gr_pos;
+        }
         if (!in_r[k].valid()) {
             return 3;
         }
@@ -796,7 +898,7 @@ inline int check_anchor_safe(const plan_ctx & c, const ggml_cuda_gdn_sublayer_an
 
     // Invariant 1: Output-vs-input intra-kernel aliasing
     // dst must not overlap ANY input, state_dst, or conv_dst
-    for (int k = 0; k < 10; ++k) {
+    for (int k = 0; k < n_inputs; ++k) {
         if (ranges_overlap(dst_r, in_r[k])) {
             return 10 + k;
         }
@@ -810,12 +912,19 @@ inline int check_anchor_safe(const plan_ctx & c, const ggml_cuda_gdn_sublayer_an
         }
     }
 
-    // state_dst must not overlap any input EXCEPT exact same-address state_in when K_state == 1
-    for (int k = 0; k < 10; ++k) {
+    // state_dst must not overlap any input EXCEPT:
+    //  - exact same-address state_in when K_state == 1, OR
+    //  - state_in cache when B == 1 and read-side GET_ROWS is elided (each WG reads its disjoint
+    //    (h_idx, col) slice into registers before writing any slot of state_dst).
+    for (int k = 0; k < n_inputs; ++k) {
         if (ranges_overlap(state_dst_r, in_r[k])) {
-            if (inputs[k] == an.state_in && an.K_state == 1 &&
-                state_dst_r.lo == in_r[k].lo && state_dst_r.hi == in_r[k].hi) {
-                continue;
+            if (inputs[k] == an.state_in) {
+                if (an.K_state == 1 && state_dst_r.lo == in_r[k].lo && state_dst_r.hi == in_r[k].hi) {
+                    continue;
+                }
+                if (an.state_idx != nullptr && an.B == 1) {
+                    continue;
+                }
             }
             return 30 + k;
         }
@@ -828,7 +937,7 @@ inline int check_anchor_safe(const plan_ctx & c, const ggml_cuda_gdn_sublayer_an
 
     // conv_dst[k] must not overlap any input EXCEPT conv_st (protected by atomicInc + register h_init!)
     for (int k = 0; k < an.K_conv; ++k) {
-        for (int j = 0; j < 10; ++j) {
+        for (int j = 0; j < n_inputs; ++j) {
             if (inputs[j] == an.conv_st) {
                 continue;
             }
@@ -840,8 +949,8 @@ inline int check_anchor_safe(const plan_ctx & c, const ggml_cuda_gdn_sublayer_an
 
     // Invariant 2: No non-skipped compute node q in (prod_pos(input), i_anchor) may overwrite input
     int min_scan = i_anchor;
-    for (int k = 0; k < 10; ++k) {
-        if (in_prod[k] >= 0 && in_prod[k] + 1 < min_scan) {
+    for (int k = 0; k < n_inputs; ++k) {
+        if (inputs[k] && in_prod[k] >= 0 && in_prod[k] + 1 < min_scan) {
             min_scan = in_prod[k] + 1;
         }
     }
@@ -859,16 +968,18 @@ inline int check_anchor_safe(const plan_ctx & c, const ggml_cuda_gdn_sublayer_an
         if (!n || skip.count(n) || is_noop(n)) {
             continue;
         }
-        const byte_range nr = tensor_range(n);
+        const byte_range nr  = tensor_range(n);
+        const byte_range nr2 = (n->op == GGML_OP_CPY && n->src[1]) ? tensor_range(n->src[1]) : byte_range{};
         // Check input overwrite (WAR/WAW)
-        for (int k = 0; k < 10; ++k) {
-            if (q > in_prod[k] && ranges_overlap(nr, in_r[k])) {
+        for (int k = 0; k < n_inputs; ++k) {
+            if (inputs[k] && q > in_prod[k] &&
+                (ranges_overlap(nr, in_r[k]) || ranges_overlap(nr2, in_r[k]))) {
                 return 70 + k;
             }
         }
         // Check delayed state_dst read/write after state_write_pos
         if (an.state_write_pos >= 0 && q > an.state_write_pos) {
-            if (ranges_overlap(nr, state_dst_r)) {
+            if (ranges_overlap(nr, state_dst_r) || ranges_overlap(nr2, state_dst_r)) {
                 return 80;
             }
             for (int si = 0; si < GGML_MAX_SRC; ++si) {
@@ -880,7 +991,7 @@ inline int check_anchor_safe(const plan_ctx & c, const ggml_cuda_gdn_sublayer_an
         // Check delayed conv_dst[k] read/write after conv_cpy_pos[k]
         for (int k = 0; k < an.K_conv; ++k) {
             if (an.conv_cpy_pos[k] >= 0 && q > an.conv_cpy_pos[k]) {
-                if (ranges_overlap(nr, conv_dst_r[k])) {
+                if (ranges_overlap(nr, conv_dst_r[k]) || ranges_overlap(nr2, conv_dst_r[k])) {
                     return 82;
                 }
                 for (int si = 0; si < GGML_MAX_SRC; ++si) {
@@ -893,6 +1004,43 @@ inline int check_anchor_safe(const plan_ctx & c, const ggml_cuda_gdn_sublayer_an
     }
 
     return 0;
+}
+
+// Safely roll back read-side GET_ROWS elision on a single anchor while keeping the 10-op sublayer fused.
+inline bool unelide_getrows_on_anchor(ggml_cuda_gdn_sublayer_anchor & an,
+                                      std::unordered_set<const ggml_tensor *> & skip,
+                                      bool unelide_conv, bool unelide_state) {
+    bool did = false;
+    auto erase_elided = [&](const ggml_tensor * t) {
+        if (!t) {
+            return;
+        }
+        skip.erase(t);
+        an.elided.erase(std::remove(an.elided.begin(), an.elided.end(), t), an.elided.end());
+    };
+    if (unelide_conv && an.conv_idx != nullptr) {
+        erase_elided(an.conv_gr_node);
+        erase_elided(an.conv_st_orig);
+        an.conv_st      = an.conv_st_orig;
+        an.conv_idx     = nullptr;
+        an.conv_st_orig = nullptr;
+        an.conv_gr_node = nullptr;
+        an.conv_gr_pos  = -1;
+        an.ops_fused--;
+        did = true;
+    }
+    if (unelide_state && an.state_idx != nullptr) {
+        erase_elided(an.state_gr_node);
+        erase_elided(an.state_in_orig);
+        an.state_in      = an.state_in_orig;
+        an.state_idx     = nullptr;
+        an.state_in_orig = nullptr;
+        an.state_gr_node = nullptr;
+        an.state_gr_pos  = -1;
+        an.ops_fused--;
+        did = true;
+    }
+    return did;
 }
 
 } // namespace ggml_gdn_sublayer_plan_detail
@@ -953,14 +1101,26 @@ inline void ggml_gdn_sublayer_plan_build(const ggml_cgraph * cgraph, ggml_cuda_g
         return;
     }
 
-    // Fixed-point C7R buffer-lifetime guard (un-elided nodes become active writers/readers)
+    // Fixed-point C7R buffer-lifetime guard (un-elided nodes become active writers/readers).
+    // If an anchor fails solely due to read-side GET_ROWS elision (e.g. states_extra writes into the
+    // persistent cache between GET_ROWS and anchor), roll back ONLY the GET_ROWS elision first so
+    // the 10-op sublayer itself remains fused.
     bool changed = true;
     while (changed && !plan.anchors.empty()) {
         changed = false;
         std::vector<const ggml_tensor *> to_drop;
-        for (const auto & kv : plan.anchors) {
+        for (auto & kv : plan.anchors) {
             const int rc = check_anchor_safe(ctx, kv.second, plan.skip);
             if (rc != 0) {
+                const bool conv_fail  = (rc == 10 || rc == 20 || rc == 30 || rc == 70 || rc == 80 || rc == 81 || rc == 2);
+                const bool state_fail = (rc == 17 || rc == 37 || rc == 57 || rc == 77 || rc == 2);
+                if ((kv.second.conv_idx != nullptr || kv.second.state_idx != nullptr) &&
+                    unelide_getrows_on_anchor(kv.second, plan.skip,
+                        conv_fail || rc == 70 || rc == 80 || !state_fail,
+                        state_fail || rc == 77 || !conv_fail)) {
+                    changed = true;
+                    continue;
+                }
                 plan.last_fail = rc;
                 to_drop.push_back(kv.first);
             }

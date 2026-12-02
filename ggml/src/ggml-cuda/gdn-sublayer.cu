@@ -169,9 +169,10 @@ static __device__ __forceinline__ float gdn_sl_agent_load_f32(const float * addr
 
 template <typename state_t>
 struct gdn_sublayer_params {
-    const float *   conv_st;   // [3, C, B]
+    const float *   conv_st;   // [3, C, B] (or [3*C, N_slots] when conv_idx != nullptr)
+    const int32_t * conv_idx;  // optional I32[B] row index into conv_st
     int64_t         st_s1;     // channel stride (floats)
-    int64_t         st_s2;     // seq stride (floats)
+    int64_t         st_s2;     // seq/slot stride (floats)
     const float *   qkv;       // [T, C, B] transposed view of qkv_mixed
     int64_t         qkv_s0;    // token stride (floats)
     int64_t         qkv_s1;    // channel stride (floats, 1 when coalesced)
@@ -182,7 +183,9 @@ struct gdn_sublayer_params {
     const float *   dt;        // [H_v]
     const float *   a;         // [H_v]
     const float *   beta;      // [1, H_v, T, B] contiguous
-    const state_t * state_in;  // [S_v, S_v, H_v, B] contiguous
+    const state_t * state_in;  // [S_v, S_v, H_v, B] (or [D, N_slots] when state_idx != nullptr)
+    const int32_t * state_idx; // optional I32[B] row index into state_in
+    int64_t         state_in_s3; // elements of state_t per sequence/slot in state_in
     state_t *       state_dst; // destination slot 0
     int64_t         state_slot_stride; // elements of state_t between rollback slots
     const float *   norm_w;    // [S_v]
@@ -264,7 +267,8 @@ gdn_sublayer_cuda(const gdn_sublayer_params<state_t> p) {
     const int      n_tokens = p.n_tokens;
 
     const float * qkv_seq = p.qkv + (int64_t) sequence * p.qkv_s2;
-    const float * st_seq  = p.conv_st + (int64_t) sequence * p.st_s2;
+    const int64_t conv_row = p.conv_idx ? (int64_t) p.conv_idx[sequence] : (int64_t) sequence;
+    const float * st_seq  = p.conv_st + conv_row * p.st_s2;
 
     // -------------------------------------------------------------------------
     // Phase 0.0: Per-token gate (exp(softplus(alpha + dt) * a)) & beta (sigmoid)
@@ -443,9 +447,11 @@ gdn_sublayer_cuda(const gdn_sublayer_params<state_t> p) {
     // -------------------------------------------------------------------------
     // Phase 1: Load recurrent state S into registers & run chunked recurrence
     // -------------------------------------------------------------------------
-    const int64_t state_head = ((int64_t) sequence * p.H_v + h_idx) * S_v * S_v;
-    const state_t * curr_state = p.state_in  + state_head + (int64_t) col * S_v;
-    state_t       * state_out  = p.state_dst + state_head + (int64_t) col * S_v;
+    const int64_t state_row  = p.state_idx ? (int64_t) p.state_idx[sequence] : (int64_t) sequence;
+    const int64_t state_in_head  = state_row * p.state_in_s3 + (int64_t) h_idx * S_v * S_v;
+    const int64_t state_dst_head = ((int64_t) sequence * p.H_v + h_idx) * S_v * S_v;
+    const state_t * curr_state = p.state_in  + state_in_head  + (int64_t) col * S_v;
+    state_t       * state_out  = p.state_dst + state_dst_head + (int64_t) col * S_v;
 
     float s[C * RPL];
 #pragma unroll
@@ -824,8 +830,9 @@ template <typename state_t>
 static void gdn_sublayer_launch_typed(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_sublayer_anchor & an, int ctas) {
     gdn_sublayer_params<state_t> p{};
     p.conv_st           = (const float *) an.conv_st->data;
-    p.st_s1             = (int64_t) (an.conv_st->nb[1] / sizeof(float));
-    p.st_s2             = (int64_t) (an.conv_st->nb[2] / sizeof(float));
+    p.conv_idx          = an.conv_idx ? (const int32_t *) an.conv_idx->data : nullptr;
+    p.st_s1             = an.conv_idx ? (int64_t) (GDN_SUBLAYER_DCONV - 1) : (int64_t) (an.conv_st->nb[1] / sizeof(float));
+    p.st_s2             = an.conv_idx ? (int64_t) (an.conv_st->nb[1] / sizeof(float)) : (int64_t) (an.conv_st->nb[2] / sizeof(float));
     p.qkv               = (const float *) an.qkv_t->data;
     p.qkv_s0            = (int64_t) (an.qkv_t->nb[0] / sizeof(float));
     p.qkv_s1            = (int64_t) (an.qkv_t->nb[1] / sizeof(float));
@@ -837,6 +844,9 @@ static void gdn_sublayer_launch_typed(ggml_backend_cuda_context & ctx, const ggm
     p.a                 = (const float *) an.a->data;
     p.beta              = (const float *) an.beta->data;
     p.state_in          = (const state_t *) an.state_in->data;
+    p.state_idx         = an.state_idx ? (const int32_t *) an.state_idx->data : nullptr;
+    p.state_in_s3       = an.state_idx ? (int64_t) (an.state_in->nb[1] / sizeof(state_t))
+                                       : (int64_t) (an.H_v * an.S_v * an.S_v);
     p.state_dst         = (state_t *) ((char *) an.state_dst->data + an.state_dst_off);
     p.state_slot_stride = an.state_slot_stride;
     p.norm_w            = (const float *) an.norm_w->data;

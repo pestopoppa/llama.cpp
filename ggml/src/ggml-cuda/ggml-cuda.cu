@@ -237,14 +237,30 @@ static int ggml_cuda_parse_id(char devName[]) {
 #include <sys/mman.h>
 #include <unistd.h>
 
-// AITER-PORT-1 step (a): rocBLAS 6.2 (CU104 gfx90a Tensile library) picks MT64x64x64 for the 27B Q8_0 `down` GEMM
-// (T,N m=5120 n=2048 k=17408, f16 A/B, f32 C, full ubatch) by Euclidean-nearest table key; MT160x256x64 is 2.03x faster and
-// bit-identical on it (c9-gemm-tile-select-20261109). The override is an exact per-problem key, so no other shape can change,
-// and Tensile still calls canSolve() on the forced solution (a library mismatch falls back to normal selection). Must run
-// before the first GEMM: rocBLAS reads the variable once, when TensileHost is constructed. Solution index is 1-based and
-// specific to this rocBLAS library. GGML_HIP_GEMM_DOWN_TILE=0 disables; a user-set override path is never replaced.
+// AITER-PORT-1 + S1 Wave 21B: rocBLAS 6.2 (CU104 gfx90a Tensile library) picks suboptimal small tiles (e.g.
+// MT64x64x64 / MT64x32x64) by Euclidean-nearest table key for 27B/35B/Ink2 prefill GEMMs (n=512 and n=2048).
+// Each override is an exact per-problem key (T,N,m,n,1,k,1,0,k,k,m,f16_r,f32_r,f32_r,sol_1based), verified
+// <=1.0e-6 rel_l2 vs default on MI210 (1.04x-3.89x op speedups). Tensile still calls canSolve() on each forced
+// solution (any library mismatch falls back cleanly). GGML_HIP_GEMM_DOWN_TILE=0 disables; a user-set
+// ROCBLAS_TENSILE_GEMM_OVERRIDE_PATH is never replaced.
 static void ggml_cuda_install_gemm_down_override(int cc) {
-    static const char csv[] = "T,N,5120,2048,1,17408,1,0,17408,17408,5120,f16_r,f32_r,f32_r,606603521\n";
+    static const char csv[] =
+        // 27B pp512 (1.18x - 3.02x)
+        "T,N,5120,512,1,17408,1,0,17408,17408,5120,f16_r,f32_r,f32_r,606625619\n"
+        "T,N,5120,512,1,6144,1,0,6144,6144,5120,f16_r,f32_r,f32_r,606625619\n"
+        "T,N,10240,512,1,5120,1,0,5120,5120,10240,f16_r,f32_r,f32_r,606625553\n"
+        "T,N,6144,512,1,5120,1,0,5120,5120,6144,f16_r,f32_r,f32_r,606603516\n"
+        // 27B pp2048 (1.04x - 3.89x)
+        "T,N,5120,2048,1,17408,1,0,17408,17408,5120,f16_r,f32_r,f32_r,606603466\n"
+        "T,N,17408,2048,1,5120,1,0,5120,5120,17408,f16_r,f32_r,f32_r,606603455\n"
+        "T,N,5120,2048,1,6144,1,0,6144,6144,5120,f16_r,f32_r,f32_r,606625557\n"
+        "T,N,10240,2048,1,5120,1,0,5120,5120,10240,f16_r,f32_r,f32_r,606603520\n"
+        "T,N,6144,2048,1,5120,1,0,5120,5120,6144,f16_r,f32_r,f32_r,606603520\n"
+        // 35B-A3B pp512 (1.06x - 1.59x)
+        "T,N,8192,512,1,2048,1,0,2048,2048,8192,f16_r,f32_r,f32_r,606603521\n"
+        "T,N,2048,512,1,4096,1,0,4096,4096,2048,f16_r,f32_r,f32_r,606603451\n"
+        "T,N,4096,512,1,2048,1,0,2048,2048,4096,f16_r,f32_r,f32_r,606603512\n"
+        "T,N,512,512,1,2048,1,0,2048,2048,512,f16_r,f32_r,f32_r,606603518\n";
     const char * e = getenv("GGML_HIP_GEMM_DOWN_TILE");
     if ((e != nullptr && atoi(e) == 0) || getenv("ROCBLAS_TENSILE_GEMM_OVERRIDE_PATH") != nullptr || !GGML_CUDA_CC_IS_CDNA2(cc)) {
         return;
@@ -258,7 +274,7 @@ static void ggml_cuda_install_gemm_down_override(int cc) {
     char path[64];
     snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);  // fd stays open for the process: rocBLAS opens it lazily
     setenv("ROCBLAS_TENSILE_GEMM_OVERRIDE_PATH", path, 0);
-    GGML_LOG_INFO("%s: GGML_HIP_GEMM_DOWN_TILE rocBLAS override installed (27B down MT160x256x64)\n", __func__);
+    GGML_LOG_INFO("%s: GGML_HIP_GEMM_DOWN_TILE rocBLAS override installed (13 CDNA2 prefill shapes)\n", __func__);
 }
 #endif
 
@@ -5692,7 +5708,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         const bool   sl_on  = ggml_cuda_gdn_sublayer_enabled();
         const char * ce     = sl_on ? getenv("GGML_HIP_GDN_SUBLAYER_CTAS") : nullptr;
         const int    c_env  = (ce != nullptr && (ce[0] == '1' || ce[0] == '2')) ? (ce[0] - '0') : 0;
-        const int    sl_m   = sl_on ? (1 | (c_env << 1)) : 0;
+        const char * ge     = sl_on ? getenv("GGML_HIP_GDN_ELIDE_GETROWS") : nullptr;
+        const int    gr_env = (ge == nullptr || atoi(ge) != 0) ? 1 : 0;
+        const int    sl_m   = sl_on ? (1 | (c_env << 1) | (gr_env << 3)) : 0;
         const int    ink2_m = ggml_cuda_ink2_fuse_enabled() ? 1 : 0;
 
         if (fast_reuse_en && graph->warmup_complete && graph->instance != nullptr &&

@@ -537,6 +537,136 @@ static bool test_hazards() {
     return true;
 }
 
+// Wave 21A (S1-GDN-READ-GETROWS-ELIDE): verify read-side GET_ROWS elision for B == 1,
+// non-elision for B > 1, and graceful rollback of ONLY GET_ROWS elision when an intervening
+// states_extra CPY writes into the state cache between GET_ROWS and anchor.
+static bool test_read_getrows_elision() {
+    auto run_gr_case = [](const char * name, int64_t B, int K_state, int K_conv,
+                          bool with_extra_write, bool expect_conv_elided, bool expect_state_elided) -> bool {
+        const int64_t S_v = 64, H_k = 2, H_v = 4, T = 4;
+        const int64_t d_conv = 4, nk = 3;
+        const int64_t C = 2 * H_k * S_v + H_v * S_v;
+        const int64_t D = S_v * S_v * H_v;
+        const int64_t mem_size = std::max<int64_t>(B + 4, 6);
+
+        const size_t ctx_size = 256 * ggml_tensor_overhead() + ggml_graph_overhead();
+        ggml_init_params ip = { ctx_size, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_cgraph  * gf  = ggml_new_graph(ctx);
+
+        ggml_tensor * leaf_qkv   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, T * B);
+        ggml_tensor * leaf_alpha = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H_v, T * B);
+        ggml_tensor * leaf_beta  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H_v, T * B);
+        ggml_tensor * leaf_z     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, S_v * H_v, T * B);
+        ggml_tensor * conv_w     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_conv, C);
+        ggml_tensor * dt         = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H_v);
+        ggml_tensor * a          = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H_v);
+        ggml_tensor * norm_w     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, S_v);
+        ggml_tensor * conv_cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nk * C, mem_size * K_conv);
+        ggml_tensor * ssm_cache  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, mem_size * K_state);
+        ggml_tensor * s_copy     = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, B + 1);
+        ggml_tensor * s_copy_m   = ggml_view_1d(ctx, s_copy, B, 0);
+        ggml_tensor * s_copy_e   = ggml_view_1d(ctx, s_copy, 1, (size_t) B * sizeof(int32_t));
+
+        ggml_tensor * qkv_mixed = ggml_scale(ctx, leaf_qkv, 1.0f);
+        ggml_tensor * qkv_3d    = ggml_reshape_3d(ctx, qkv_mixed, C, T, B);
+        ggml_tensor * z_in      = ggml_scale(ctx, leaf_z, 1.0f);
+        ggml_build_forward_expand(gf, z_in);
+
+        ggml_tensor * beta_sig  = ggml_sigmoid(ctx, ggml_reshape_4d(ctx, ggml_scale(ctx, leaf_beta, 1.0f), 1, H_v, T, B));
+        ggml_tensor * gate      = ggml_reshape_4d(ctx, ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, ggml_reshape_3d(ctx, ggml_scale(ctx, leaf_alpha, 1.0f), H_v, T, B), dt)), a), 1, H_v, T, B);
+
+        // Read-side GET_ROWS exactly as build_rs() constructs them
+        ggml_tensor * conv_2d = ggml_reshape_2d(ctx, conv_cache, nk * C, conv_cache->ne[1]);
+        ggml_tensor * conv_gr = ggml_get_rows(ctx, conv_2d, s_copy_m);
+        ggml_build_forward_expand(gf, conv_gr);
+        if (with_extra_write) {
+            ggml_tensor * extra = ggml_get_rows(ctx, conv_2d, s_copy_e);
+            ggml_tensor * edst  = ggml_view_2d(ctx, conv_cache, nk * C, 1, conv_cache->nb[1], (size_t) (B + 1) * conv_cache->nb[1]);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, extra, edst));
+        }
+        ggml_tensor * conv_st = ggml_reshape_3d(ctx, conv_gr, nk, C, B);
+        ggml_tensor * conv_in = ggml_concat(ctx, conv_st, ggml_transpose(ctx, qkv_3d), 0);
+
+        const size_t conv_row_sz = ggml_row_size(GGML_TYPE_F32, nk * C);
+        for (int t = 1; t <= K_conv; ++t) {
+            const int64_t s_idx  = std::max<int64_t>(0, conv_in->ne[0] - nk - K_conv + t);
+            const int64_t s_slot = K_conv - t;
+            ggml_tensor * last = ggml_view_3d(ctx, conv_in, nk, C, B,
+                    conv_in->nb[1], conv_in->nb[2], ggml_row_size(GGML_TYPE_F32, s_idx));
+            ggml_tensor * upd = ggml_view_2d(ctx, conv_cache, nk * C, B,
+                    conv_cache->nb[1], (size_t) (s_slot * mem_size) * conv_row_sz);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, last, upd));
+        }
+
+        ggml_tensor * ssm_2d   = ggml_reshape_2d(ctx, ssm_cache, D, ssm_cache->ne[1]);
+        ggml_tensor * state_gr = ggml_get_rows(ctx, ssm_2d, s_copy_m);
+        ggml_build_forward_expand(gf, state_gr);
+        ggml_tensor * state_in = ggml_reshape_4d(ctx, state_gr, S_v, S_v, H_v, B);
+
+        ggml_tensor * conv_silu = ggml_silu(ctx, ggml_ssm_conv(ctx, conv_in, conv_w));
+        const size_t nb1_qkv = ggml_row_size(GGML_TYPE_F32, C);
+        ggml_tensor * q_conv = ggml_l2_norm(ctx, ggml_view_4d(ctx, conv_silu, S_v, H_k, T, B, ggml_row_size(GGML_TYPE_F32, S_v), nb1_qkv, nb1_qkv * T, 0), 1e-6f);
+        ggml_tensor * k_conv = ggml_l2_norm(ctx, ggml_view_4d(ctx, conv_silu, S_v, H_k, T, B, ggml_row_size(GGML_TYPE_F32, S_v), nb1_qkv, nb1_qkv * T, ggml_row_size(GGML_TYPE_F32, S_v * H_k)), 1e-6f);
+        ggml_tensor * v_conv = ggml_view_4d(ctx, conv_silu, S_v, H_v, T, B, ggml_row_size(GGML_TYPE_F32, S_v), nb1_qkv, nb1_qkv * T, ggml_row_size(GGML_TYPE_F32, 2 * S_v * H_k));
+
+        ggml_tensor * gdn_out = ggml_gated_delta_net(ctx, q_conv, k_conv, v_conv, gate, beta_sig, state_in, K_state);
+        ggml_tensor * output  = ggml_view_4d(ctx, gdn_out, S_v, H_v, T, B,
+                ggml_row_size(GGML_TYPE_F32, S_v), ggml_row_size(GGML_TYPE_F32, S_v * H_v), ggml_row_size(GGML_TYPE_F32, S_v * H_v * T), 0);
+        const size_t out_bytes = ggml_row_size(GGML_TYPE_F32, S_v * H_v * T * B);
+        const int64_t n_written = std::min<int64_t>(T, K_state);
+        ggml_tensor * sv = (K_state > 1)
+            ? ggml_view_3d(ctx, gdn_out, D, B, n_written, ggml_row_size(GGML_TYPE_F32, D), ggml_row_size(GGML_TYPE_F32, D * B), out_bytes)
+            : ggml_view_2d(ctx, gdn_out, D, B, ggml_row_size(GGML_TYPE_F32, D), out_bytes);
+        ggml_tensor * sd = (K_state > 1)
+            ? ggml_view_3d(ctx, ssm_cache, D, B, n_written, ssm_cache->nb[1], (size_t) mem_size * ssm_cache->nb[1], 0)
+            : ggml_view_2d(ctx, ssm_cache, D, B, ssm_cache->nb[1], 0);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx, sv, sd));
+
+        ggml_tensor * rms    = ggml_rms_norm(ctx, output, 1e-6f);
+        ggml_tensor * nw     = ggml_mul(ctx, rms, norm_w);
+        ggml_tensor * z_4d   = ggml_reshape_4d(ctx, z_in, S_v, H_v, T, B);
+        ggml_tensor * anchor = ggml_mul(ctx, nw, ggml_silu(ctx, z_4d));
+        ggml_build_forward_expand(gf, anchor);
+
+        ggml_backend_t cpu = ggml_backend_cpu_init();
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
+
+        ggml_cuda_gdn_sublayer_plan plan;
+        ggml_gdn_sublayer_plan_build(gf, plan, /*check_addresses=*/true);
+
+        bool ok = (plan.anchors.size() == 1 && plan.anchors.count(anchor) == 1 && plan.n_unsafe == 0);
+        if (ok) {
+            const auto & an = plan.anchors.at(anchor);
+            const bool got_conv  = (an.conv_idx != nullptr && plan.skip.count(conv_gr) == 1);
+            const bool got_state = (an.state_idx != nullptr && plan.skip.count(state_gr) == 1);
+            if (got_conv != expect_conv_elided || got_state != expect_state_elided) {
+                fprintf(stderr, "FAIL [%s]: got_conv=%d (exp %d) got_state=%d (exp %d)\n",
+                        name, got_conv, expect_conv_elided, got_state, expect_state_elided);
+                ok = false;
+            } else {
+                printf("PASS [%s]: anchor fused, conv_gr_elided=%d state_gr_elided=%d ops_fused=%d\n",
+                       name, got_conv, got_state, an.ops_fused);
+            }
+        } else {
+            fprintf(stderr, "FAIL [%s]: anchors=%zu n_unsafe=%d last_fail=%d\n",
+                    name, plan.anchors.size(), plan.n_unsafe, plan.last_fail);
+        }
+
+        ggml_backend_buffer_free(buf);
+        ggml_backend_free(cpu);
+        ggml_free(ctx);
+        return ok;
+    };
+
+    bool ok = true;
+    ok &= run_gr_case("W21A B1_K1_elide_both",       1, 1, 1, false, true,  true);
+    ok &= run_gr_case("W21A B1_K4_elide_both",       1, 4, 4, false, true,  true);
+    ok &= run_gr_case("W21A B2_no_elide_safe",       2, 1, 1, false, false, false);
+    ok &= run_gr_case("W21A B1_extra_write_rollback",1, 1, 1, true,  false, true);
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -592,8 +722,9 @@ int main() {
         c.state_type = GGML_TYPE_BF16;
         ok &= test_case_equivalence("27B_dflash2_T8_K8_BF16", c, 24);
     }
-    // 7. Hazards
+    // 7. Hazards + Wave 21A read-side GET_ROWS elision
     ok &= test_hazards();
+    ok &= test_read_getrows_elision();
 
     if (!ok) {
         fprintf(stderr, "test-gdn-sublayer-plan: FAILED\n");
