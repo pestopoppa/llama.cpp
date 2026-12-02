@@ -3532,6 +3532,107 @@ static IQK_Q8_ZMM_NOINLINE void mul_mat_q8_0_q8_2H_zmm_up_gate_kpaired(
     // 1-stream sequential gate-tile then up-tile obeys Zen 5 DDR5-5600 stream-count law (48 streams @ 48T).
     constexpr int TILE_R = 16 / R;
     static_assert(TILE_R >= 1 && TILE_R * R <= 16);
+
+    if constexpr (R == 1) {
+        if (nb <= 1024) {
+            // Pre-unpack y ONCE per call: contiguous quants, FP32 scales, exact int32 -16*isum seeds.
+            alignas(64) int8_t  y_qs[1024 * QK8_0];
+            alignas(64) float   y_d[1024];
+            alignas(64) int32_t y_seed[1024];
+            for (int i4 = 0; i4 < nb4; ++i4) {
+                const auto & yb = q8.y[0][i4];
+                for (int k = 0; k < 4; ++k) {
+                    y_d[4 * i4 + k]    = GGML_FP16_TO_FP32(yb.d[k]);
+                    y_seed[4 * i4 + k] = -16 * (int32_t)(int16_t) yb.d[4 + k];
+                }
+                for (int k = 0; k < 4; ++k) {
+                    _mm256_store_si256((__m256i *) (y_qs + (4 * i4 + k) * QK8_0),
+                        _mm256_loadu_si256((const __m256i *) (yb.qs + 32 * k)));
+                }
+            }
+            const block_q8_2 * qy = (const block_q8_2 *) q8.y[0];
+            for (int ib = 4 * nb4; ib < nb; ++ib) {
+                _mm256_store_si256((__m256i *) (y_qs + ib * QK8_0), _mm256_loadu_si256((const __m256i *) qy[ib].qs));
+                y_d[ib]    = GGML_FP16_TO_FP32(qy[ib].d);
+                y_seed[ib] = -16 * (int32_t)(int16_t) qy[ib].s;
+            }
+
+            auto dot1 = [&](const block_q8_0 * x) -> float {
+                __m512 acc0 = _mm512_setzero_ps();
+                __m512 acc1 = _mm512_setzero_ps();
+                int ib = 0;
+                for (; ib + 3 < nb; ib += 4) {
+                    if (ib + 16 < nb) {
+                        _mm_prefetch((const char *) (x + ib + 16), _MM_HINT_T0);
+                        _mm_prefetch((const char *) (x + ib + 18), _MM_HINT_T0);
+                    }
+                    const __m512i qy01 = _mm512_load_si512((const void *) (y_qs + ib * QK8_0));
+                    const __m512i qy23 = _mm512_load_si512((const void *) (y_qs + (ib + 2) * QK8_0));
+                    const __m512i ux01 = _mm512_xor_si512(_mm512_inserti64x4(
+                        _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *) x[ib + 0].qs)),
+                        _mm256_loadu_si256((const __m256i *) x[ib + 1].qs), 1), off8);
+                    const __m512i ux23 = _mm512_xor_si512(_mm512_inserti64x4(
+                        _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *) x[ib + 2].qs)),
+                        _mm256_loadu_si256((const __m256i *) x[ib + 3].qs), 1), off8);
+                    const __m512i seed01 = _mm512_mask_blend_epi32(0xFF00, _mm512_set1_epi32(y_seed[ib + 0]), _mm512_set1_epi32(y_seed[ib + 1]));
+                    const __m512i seed23 = _mm512_mask_blend_epi32(0xFF00, _mm512_set1_epi32(y_seed[ib + 2]), _mm512_set1_epi32(y_seed[ib + 3]));
+                    const __m512i d01 = _mm512_dpbusd_epi32(seed01, ux01, qy01);
+                    const __m512i d23 = _mm512_dpbusd_epi32(seed23, ux23, qy23);
+                    const float s0 = GGML_FP16_TO_FP32(x[ib + 0].d) * y_d[ib + 0];
+                    const float s1 = GGML_FP16_TO_FP32(x[ib + 1].d) * y_d[ib + 1];
+                    const float s2 = GGML_FP16_TO_FP32(x[ib + 2].d) * y_d[ib + 2];
+                    const float s3 = GGML_FP16_TO_FP32(x[ib + 3].d) * y_d[ib + 3];
+                    const __m512 sc01 = _mm512_mask_blend_ps(0xFF00, _mm512_set1_ps(s0), _mm512_set1_ps(s1));
+                    const __m512 sc23 = _mm512_mask_blend_ps(0xFF00, _mm512_set1_ps(s2), _mm512_set1_ps(s3));
+                    acc0 = _mm512_fmadd_ps(sc01, _mm512_cvtepi32_ps(d01), acc0);
+                    acc1 = _mm512_fmadd_ps(sc23, _mm512_cvtepi32_ps(d23), acc1);
+                }
+                for (; ib + 1 < nb; ib += 2) {
+                    const __m512i qy01 = _mm512_load_si512((const void *) (y_qs + ib * QK8_0));
+                    const __m512i ux01 = _mm512_xor_si512(_mm512_inserti64x4(
+                        _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *) x[ib + 0].qs)),
+                        _mm256_loadu_si256((const __m256i *) x[ib + 1].qs), 1), off8);
+                    const __m512i seed01 = _mm512_mask_blend_epi32(0xFF00, _mm512_set1_epi32(y_seed[ib + 0]), _mm512_set1_epi32(y_seed[ib + 1]));
+                    const __m512i d01 = _mm512_dpbusd_epi32(seed01, ux01, qy01);
+                    const float s0 = GGML_FP16_TO_FP32(x[ib + 0].d) * y_d[ib + 0];
+                    const float s1 = GGML_FP16_TO_FP32(x[ib + 1].d) * y_d[ib + 1];
+                    const __m512 sc01 = _mm512_mask_blend_ps(0xFF00, _mm512_set1_ps(s0), _mm512_set1_ps(s1));
+                    acc0 = _mm512_fmadd_ps(sc01, _mm512_cvtepi32_ps(d01), acc0);
+                }
+                float tail = 0.0f;
+                if (ib < nb) {
+                    const __m256i ay = _mm256_load_si256((const __m256i *) (y_qs + ib * QK8_0));
+                    const __m256i ux = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *) x[ib].qs), off8h);
+                    const __m256i di = _mm256_dpbusd_epi32(_mm256_set1_epi32(y_seed[ib]), ux, ay);
+                    tail = GGML_FP16_TO_FP32(x[ib].d) * y_d[ib] * (float) hsum_i32_8(di);
+                }
+                return _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1)) + tail;
+            };
+
+            for (int ix0 = 0; ix0 < nrc_x; ix0 += TILE_R) {
+                const int nr = std::min(TILE_R, nrc_x - ix0);
+                alignas(64) float g16[16] = {};
+                alignas(64) float u16[16] = {};
+                for (int r = 0; r < nr; ++r)
+                    g16[r] = dot1((const block_q8_0 *) ((const char *) vx_gate + (size_t) (ix0 + r) * bx));
+                for (int r = 0; r < nr; ++r)
+                    u16[r] = dot1((const block_q8_0 *) ((const char *) vx_up + (size_t) (ix0 + r) * bx));
+                __m512 vg = _mm512_load_ps(g16);
+                __m512 vu = _mm512_load_ps(u16);
+                if (limit > 1e-6f) {
+                    const __m512 vlim  = _mm512_set1_ps(limit);
+                    const __m512 vnlim = _mm512_set1_ps(-limit);
+                    vg = _mm512_min_ps(vg, vlim);
+                    vu = _mm512_max_ps(vnlim, _mm512_min_ps(vu, vlim));
+                }
+                alignas(64) float out16[16];
+                _mm512_store_ps(out16, _mm512_mul_ps(v_silu(vg), vu));
+                for (int r = 0; r < nr; ++r) info.store(ix0 + r, 0, out16[r]);
+            }
+            return;
+        }
+    }
+
     for (int ix0 = 0; ix0 < nrc_x; ix0 += TILE_R) {
         const int nr = std::min(TILE_R, nrc_x - ix0);
         alignas(64) float g16[16] = {};

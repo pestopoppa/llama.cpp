@@ -371,12 +371,19 @@ extern "C" IQK_API bool iqk_cpu_fused_upgate_quants_enabled(void) {
     return iqk_cpu_fused_upgate_quants_mode() != 0;
 }
 
-extern "C" IQK_API bool iqk_cpu_q8_0_dense_upgate_enabled(void) {
-    static const bool e = []() {
+static inline int iqk_cpu_q8_0_dense_upgate_mode(void) {
+    static const int m = []() {
         const char * s = getenv("GGML_CPU_Q8_0_DENSE_UPGATE");
-        return !(s != nullptr && s[0] == '0');
+        if (s == nullptr || s[0] == '\0') {
+            return 1; // default: multi-token only (ne11 >= 2); ne11==1 uses faster 1-row/4-row quants.c
+        }
+        return atoi(s);
     }();
-    return e && iqk_q8_0_zmm_enabled() && iqk_cpu_fused_upgate_quants_mode() != 0;
+    return (iqk_q8_0_zmm_enabled() && iqk_cpu_fused_upgate_quants_mode() != 0) ? m : 0;
+}
+
+extern "C" IQK_API bool iqk_cpu_q8_0_dense_upgate_enabled(void) {
+    return iqk_cpu_q8_0_dense_upgate_mode() != 0;
 }
 inline bool iqk_slab_weighted_all_enabled() {
     static const bool e = []() {
@@ -1716,8 +1723,12 @@ extern "C" bool ggml_iqk_try_dense_up_gate_slab(
     }
 
     const int tA = (int) Wu->type;
-    if (!iqk_cpu_fused_upgate_allows(iqk_cpu_fused_upgate_quants_mode(), /*is_moe=*/false, tA) &&
-            !(tA == GGML_TYPE_Q8_0 && iqk_cpu_q8_0_dense_upgate_enabled())) {
+    const int q8_du_mode = iqk_cpu_q8_0_dense_upgate_mode();
+    // Auto mode (=1): engage on multi-token (ne11 >= 2, e.g. MTP D5) OR tall dense layers (ne01 >= 2048, e.g. DS41 shexp).
+    // Skinny single-token layers (Q38FN shexp ne01=512) stay on faster stock 1-row quants.c; =2 forces all ne11>=1.
+    const bool q8_du_ok = (tA == GGML_TYPE_Q8_0) &&
+            (q8_du_mode >= 2 || (q8_du_mode == 1 && (src1->ne[1] >= 2 || Wu->ne[1] >= 2048)));
+    if (!iqk_cpu_fused_upgate_allows(iqk_cpu_fused_upgate_quants_mode(), /*is_moe=*/false, tA) && !q8_du_ok) {
         return false;
     }
     if (!iqk_typeA_supported_rt(tA) || !iqk_shape_supported(tA, Wu->ne[1])) {
