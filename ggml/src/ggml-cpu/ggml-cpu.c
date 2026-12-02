@@ -5983,6 +5983,113 @@ static int ggml_cpu_try_fuse_ops(
                     }
                 }
             }
+
+            // (3) Wave18B control() tails: UNARY(TANH, raw) -> MUL(tanh, x) -> SUB(acc, mul) or ADD(acc, mul)
+            // Eliminates 2 barriers/call (~384 barriers/tok on Inkling-2-Mini).
+            if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_TANH &&
+                node_n + 2 < cgraph->n_nodes &&
+                ggml_node_get_use_count(cgraph, node_n)     == 1 && (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                ggml_node_get_use_count(cgraph, node_n + 1) == 1 && (cgraph->nodes[node_n + 1]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                struct ggml_tensor * mul_t = cgraph->nodes[node_n + 1];
+                struct ggml_tensor * fin_t = cgraph->nodes[node_n + 2];
+                if (mul_t->op == GGML_OP_MUL && (mul_t->src[0] == node || mul_t->src[1] == node) &&
+                    mul_t->src[0] != mul_t->src[1] &&
+                    ((fin_t->op == GGML_OP_SUB && fin_t->src[1] == mul_t && fin_t->src[0] != mul_t) ||
+                     (fin_t->op == GGML_OP_ADD && (fin_t->src[0] == mul_t || fin_t->src[1] == mul_t) && fin_t->src[0] != fin_t->src[1]))) {
+                    const struct ggml_tensor * raw_t = node->src[0];
+                    const struct ggml_tensor * x_t   = (mul_t->src[0] == node) ? mul_t->src[1] : mul_t->src[0];
+                    const struct ggml_tensor * acc_t = (fin_t->src[0] == mul_t) ? fin_t->src[1] : fin_t->src[0];
+                    if (raw_t && x_t && acc_t &&
+                        raw_t->type == GGML_TYPE_F32 && x_t->type == GGML_TYPE_F32 &&
+                        acc_t->type == GGML_TYPE_F32 && fin_t->type == GGML_TYPE_F32 &&
+                        ggml_is_contiguous(raw_t) && ggml_is_contiguous(x_t) &&
+                        ggml_is_contiguous(acc_t) && ggml_is_contiguous(fin_t) &&
+                        ggml_are_same_shape(raw_t, fin_t) && ggml_are_same_shape(x_t, fin_t) && ggml_are_same_shape(acc_t, fin_t) &&
+                        (fin_t->data == raw_t->data || !ggml_cpu_mm_ranges_overlap(fin_t, raw_t)) &&
+                        (fin_t->data == x_t->data   || !ggml_cpu_mm_ranges_overlap(fin_t, x_t)) &&
+                        (fin_t->data == acc_t->data || !ggml_cpu_mm_ranges_overlap(fin_t, acc_t))) {
+                        ggml_compute_forward_ink2_tanh_mul_addsub_fused(params, raw_t, x_t, acc_t, fin_t, fin_t->op == GGML_OP_SUB ? 1 : 0);
+                        return 2;
+                    }
+                }
+            }
+
+            // (4) Wave18B convolve() tail: ADD(a, b) -> SCALE(add, s, bias) (-192 barriers/tok on Inkling-2-Mini).
+            if (node->op == GGML_OP_ADD && node_n + 1 < cgraph->n_nodes &&
+                ggml_node_get_use_count(cgraph, node_n) == 1 && (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                struct ggml_tensor * sc_t = cgraph->nodes[node_n + 1];
+                if (sc_t->op == GGML_OP_SCALE && sc_t->src[0] == node &&
+                    node->src[0] && node->src[1] &&
+                    node->src[0]->type == GGML_TYPE_F32 && node->src[1]->type == GGML_TYPE_F32 && sc_t->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous(node->src[0]) && ggml_is_contiguous(node->src[1]) && ggml_is_contiguous(sc_t) &&
+                    ggml_are_same_shape(node->src[0], sc_t) && ggml_are_same_shape(node->src[1], sc_t) &&
+                    (sc_t->data == node->src[0]->data || !ggml_cpu_mm_ranges_overlap(sc_t, node->src[0])) &&
+                    (sc_t->data == node->src[1]->data || !ggml_cpu_mm_ranges_overlap(sc_t, node->src[1]))) {
+                    float s = 1.0f, bias = 0.0f;
+                    memcpy(&s,    (const float *) sc_t->op_params + 0, sizeof(float));
+                    memcpy(&bias, (const float *) sc_t->op_params + 1, sizeof(float));
+                    ggml_compute_forward_add_scale_fused(params, node->src[0], node->src[1], sc_t, s, bias);
+                    return 1;
+                }
+            }
+
+            // (5) Wave18B mix() CONCAT(dim=1) chain -> RMS_NORM fusion (~700-1000 barriers/tok + zero concat copies).
+            if (node->op == GGML_OP_CONCAT && node_n + 1 < cgraph->n_nodes) {
+                int32_t dim0 = -1;
+                memcpy(&dim0, node->op_params, sizeof(int32_t));
+                if (dim0 == 1 && node->src[0] && node->src[1] &&
+                    node->src[0]->ne[1] == 1 && node->src[1]->ne[1] == 1 &&
+                    ggml_node_get_use_count(cgraph, node_n) == 1 && (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                    const struct ggml_tensor * rev_srcs[16];
+                    int n_cat = 1;
+                    rev_srcs[0] = node->src[1];
+                    rev_srcs[1] = node->src[0];
+                    struct ggml_tensor * prev_cat = node;
+                    bool chain_ok = true;
+                    while (n_cat < 15 && node_n + n_cat < cgraph->n_nodes) {
+                        struct ggml_tensor * nxt = cgraph->nodes[node_n + n_cat];
+                        if (nxt->op != GGML_OP_CONCAT) break;
+                        int32_t d = -1;
+                        memcpy(&d, nxt->op_params, sizeof(int32_t));
+                        if (d != 1 || nxt->src[1] != prev_cat || !nxt->src[0] || nxt->src[0]->ne[1] != 1 ||
+                            ggml_node_get_use_count(cgraph, node_n + n_cat) != 1 ||
+                            (nxt->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+                            chain_ok = false;
+                            break;
+                        }
+                        rev_srcs[n_cat + 1] = nxt->src[0];
+                        prev_cat = nxt;
+                        n_cat++;
+                    }
+                    if (chain_ok && node_n + n_cat < cgraph->n_nodes) {
+                        struct ggml_tensor * rms_t = cgraph->nodes[node_n + n_cat];
+                        const int n_srcs = n_cat + 1;
+                        if (rms_t->op == GGML_OP_RMS_NORM && rms_t->src[0] == prev_cat &&
+                            rms_t->type == GGML_TYPE_F32 && rms_t->nb[0] == sizeof(float) &&
+                            rms_t->ne[1] == n_srcs && rms_t->ne[3] == 1) {
+                            const struct ggml_tensor * srcs[16];
+                            bool all_ok = true;
+                            for (int k = 0; k < n_srcs; ++k) {
+                                const struct ggml_tensor * s = rev_srcs[n_srcs - 1 - k];
+                                if (!s || s->type != GGML_TYPE_F32 || s->nb[0] != sizeof(float) ||
+                                    s->ne[0] != rms_t->ne[0] || s->ne[1] != 1 ||
+                                    s->ne[2] != rms_t->ne[2] || s->ne[3] != 1 ||
+                                    ggml_cpu_mm_ranges_overlap(rms_t, s)) {
+                                    all_ok = false;
+                                    break;
+                                }
+                                srcs[k] = s;
+                            }
+                            if (all_ok) {
+                                float eps = 0.0f;
+                                memcpy(&eps, rms_t->op_params, sizeof(float));
+                                ggml_compute_forward_concat_dim1_rms_norm_fused(params, srcs, n_srcs, rms_t, eps);
+                                return n_cat;
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

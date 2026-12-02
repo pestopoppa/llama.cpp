@@ -5117,6 +5117,129 @@ void ggml_compute_forward_rms_norm_concat2_fused(
     }
 }
 
+// Wave 18B: Pure-CPU Inkling-2-Mini control() tail fusion:
+//   UNARY(TANH, raw) -> MUL(tanh, x) -> SUB(acc_src, mul) [is_sub=1] or ADD(acc_src, mul) [is_sub=0]
+void ggml_compute_forward_ink2_tanh_mul_addsub_fused(
+        const ggml_compute_params * params,
+        const ggml_tensor * raw,
+        const ggml_tensor * x,
+        const ggml_tensor * acc_src,
+        ggml_tensor * dst,
+        int is_sub) {
+
+    const int64_t N    = ggml_nelements(dst);
+    const int64_t nchk = (N + 15) / 16;
+    const int64_t per  = (nchk + params->nth - 1) / params->nth;
+    const int64_t i0   = MIN(N, per * params->ith * 16);
+    const int64_t i1   = MIN(N, (per * params->ith + per) * 16);
+
+    const float * rp = (const float *) raw->data;
+    const float * xp = (const float *) x->data;
+    const float * ap = (const float *) acc_src->data;
+    float       * yp = (float *)       dst->data;
+
+    int64_t i = i0;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    if (is_sub) {
+        for (; i + 15 < i1; i += 16) {
+            const __m512 t = ggml_v_tanh(_mm512_loadu_ps(rp + i));
+            const __m512 a = _mm512_loadu_ps(ap + i);
+            const __m512 v = _mm512_loadu_ps(xp + i);
+            _mm512_storeu_ps(yp + i, _mm512_fnmadd_ps(t, v, a));
+        }
+    } else {
+        for (; i + 15 < i1; i += 16) {
+            const __m512 t = ggml_v_tanh(_mm512_loadu_ps(rp + i));
+            const __m512 a = _mm512_loadu_ps(ap + i);
+            const __m512 v = _mm512_loadu_ps(xp + i);
+            _mm512_storeu_ps(yp + i, _mm512_fmadd_ps(t, v, a));
+        }
+    }
+#endif
+    if (is_sub) {
+        for (; i < i1; ++i) yp[i] = ap[i] - tanhf(rp[i]) * xp[i];
+    } else {
+        for (; i < i1; ++i) yp[i] = ap[i] + tanhf(rp[i]) * xp[i];
+    }
+}
+
+// Wave 18B: Pure-CPU ADD(a, b) -> SCALE(s, bias) fusion (-192 barriers/tok on Inkling-2-Mini convolve()).
+void ggml_compute_forward_add_scale_fused(
+        const ggml_compute_params * params,
+        const ggml_tensor * a,
+        const ggml_tensor * b,
+        ggml_tensor * dst,
+        float s,
+        float bias) {
+
+    const int64_t N    = ggml_nelements(dst);
+    const int64_t nchk = (N + 15) / 16;
+    const int64_t per  = (nchk + params->nth - 1) / params->nth;
+    const int64_t i0   = MIN(N, per * params->ith * 16);
+    const int64_t i1   = MIN(N, (per * params->ith + per) * 16);
+
+    const float * ap = (const float *) a->data;
+    const float * bp = (const float *) b->data;
+    float       * yp = (float *)       dst->data;
+
+    int64_t i = i0;
+#if defined(__AVX512F__)
+    const __m512 vs = _mm512_set1_ps(s);
+    if (bias == 0.0f) {
+        for (; i + 15 < i1; i += 16) {
+            _mm512_storeu_ps(yp + i, _mm512_mul_ps(_mm512_add_ps(_mm512_loadu_ps(ap + i), _mm512_loadu_ps(bp + i)), vs));
+        }
+    } else {
+        const __m512 vb = _mm512_set1_ps(bias);
+        for (; i + 15 < i1; i += 16) {
+            _mm512_storeu_ps(yp + i, _mm512_fmadd_ps(_mm512_add_ps(_mm512_loadu_ps(ap + i), _mm512_loadu_ps(bp + i)), vs, vb));
+        }
+    }
+#endif
+    for (; i < i1; ++i) {
+        yp[i] = (ap[i] + bp[i]) * s + bias;
+    }
+}
+
+// Wave 18B: Pure-CPU Inkling-2-Mini mix() CONCAT(dim=1) chain -> RMS_NORM fusion (~700-1000 barriers/tok + zero copies).
+void ggml_compute_forward_concat_dim1_rms_norm_fused(
+        const ggml_compute_params * params,
+        const ggml_tensor * const * srcs,
+        int n_srcs,
+        ggml_tensor * dst,
+        float eps) {
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t ne0   = dst->ne[0];
+    const int64_t ne2   = dst->ne[2];
+    const int64_t total = (int64_t) n_srcs * ne2;
+
+    for (int64_t r = ith; r < total; r += nth) {
+        const int64_t i2 = r / n_srcs;
+        const int     i1 = (int) (r - i2 * n_srcs);
+        const ggml_tensor * s = srcs[i1];
+        const float * x_ptr = (const float *) ((const char *) s->data   + i2 * s->nb[2]);
+        float       * y_ptr = (float *)       ((char *)       dst->data + i2 * dst->nb[2] + (size_t) i1 * dst->nb[1]);
+
+        float s_f32 = 0.0f;
+        ggml_vec_dot_f32((int) ne0, &s_f32, 0, x_ptr, 0, x_ptr, 0, 1);
+        const float mean  = (float) ((ggml_float) s_f32 / ne0);
+        const float scale = 1.0f / sqrtf(mean + eps);
+        int64_t i = 0;
+#if defined(__AVX512F__)
+        const __m512 vscale = _mm512_set1_ps(scale);
+        for (; i + 15 < ne0; i += 16) {
+            _mm512_storeu_ps(y_ptr + i, _mm512_mul_ps(_mm512_loadu_ps(x_ptr + i), vscale));
+        }
+#endif
+        for (; i < ne0; ++i) {
+            y_ptr[i] = x_ptr[i] * scale;
+        }
+    }
+}
+
 static void ggml_compute_forward_rms_norm_back_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -5407,31 +5530,56 @@ static void ggml_compute_forward_l2_norm_f32(
 
     GGML_ASSERT(eps >= 0.0f);
 
-    // TODO: optimize
-    for (int64_t i03 = 0; i03 < ne03; i03++) {
-        for (int64_t i02 = 0; i02 < ne02; i02++) {
-            for (int64_t i01 = ith; i01 < ne01; i01 += nth) {
-                const char * x = (const char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03;
+    // Wave 18A: flatten (ne01*ne02*ne03) across threads + AVX-512 sum-of-squares + 1-pass scale (no memcpy).
+    const int64_t nrows = ne01 * ne02 * ne03;
+    const bool contig_x = (nb00 == sizeof(float) && nb0 == sizeof(float));
+    for (int64_t r = ith; r < nrows; r += nth) {
+        const int64_t i03 = r / (ne02 * ne01);
+        const int64_t rem = r - i03 * ne02 * ne01;
+        const int64_t i02 = rem / ne01;
+        const int64_t i01 = rem - i02 * ne01;
 
-                ggml_float sum = 0.0;
-                for (int64_t i00 = 0; i00 < ne00; i00++) {
-                    const float xi = *(const float *) (x + i00*nb00);
-                    sum += (ggml_float)(xi * xi);
-                }
+        const char * x = (const char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03;
+        char       * y = (char *)       dst->data  + i01*nb1  + i02*nb2  + i03*nb3;
 
-                const float scale = 1.0f/fmaxf(sqrtf(sum), eps);
-
-                char * y = (char *) dst->data + i01*nb1 + i02*nb2 + i03*nb3;
-
-                if (nb00 == sizeof(float) && nb0 == sizeof(float)) {
-                    memcpy(y, x, ne00 * sizeof(float));
-                    ggml_vec_scale_f32(ne00, (float *) y, scale);
-                } else {
-                    for (int64_t i00 = 0; i00 < ne00; i00++) {
-                        const float xi = *(const float *) (x + i00*nb00);
-                        *(float *) (y + i00*nb0) = xi * scale;
-                    }
-                }
+        if (contig_x) {
+            const float * xf = (const float *) x;
+            float       * yf = (float *) y;
+            ggml_float sum = 0.0;
+            int64_t i00 = 0;
+#if defined(__AVX512F__)
+            __m512 vsum = _mm512_setzero_ps();
+            for (; i00 + 15 < ne00; i00 += 16) {
+                const __m512 vx = _mm512_loadu_ps(xf + i00);
+                vsum = _mm512_fmadd_ps(vx, vx, vsum);
+            }
+            sum = (ggml_float) _mm512_reduce_add_ps(vsum);
+#endif
+            for (; i00 < ne00; i00++) {
+                const float xi = xf[i00];
+                sum += (ggml_float)(xi * xi);
+            }
+            const float scale = 1.0f / fmaxf(sqrtf(sum), eps);
+            i00 = 0;
+#if defined(__AVX512F__)
+            const __m512 vscale = _mm512_set1_ps(scale);
+            for (; i00 + 15 < ne00; i00 += 16) {
+                _mm512_storeu_ps(yf + i00, _mm512_mul_ps(_mm512_loadu_ps(xf + i00), vscale));
+            }
+#endif
+            for (; i00 < ne00; i00++) {
+                yf[i00] = xf[i00] * scale;
+            }
+        } else {
+            ggml_float sum = 0.0;
+            for (int64_t i00 = 0; i00 < ne00; i00++) {
+                const float xi = *(const float *) (x + i00*nb00);
+                sum += (ggml_float)(xi * xi);
+            }
+            const float scale = 1.0f / fmaxf(sqrtf(sum), eps);
+            for (int64_t i00 = 0; i00 < ne00; i00++) {
+                const float xi = *(const float *) (x + i00*nb00);
+                *(float *) (y + i00*nb0) = xi * scale;
             }
         }
     }

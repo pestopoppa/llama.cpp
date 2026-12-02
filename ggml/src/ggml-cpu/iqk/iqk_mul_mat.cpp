@@ -305,10 +305,11 @@ struct MulMat {
             case GGML_TYPE_IQ4_XS:
             case GGML_TYPE_IQ3_S: {
                 // Wave9A: fixed iqk_block_q8_K_sum missing * b.d bug (iqk_ext_blocks.h:238) that caused ~1e3 error.
-                // Opt-in via GGML_IQK_IQ4XS_REPACK=1 for KLD + pp512/pp2048 A/B verification before default promotion.
+                // Wave18: promoted to default-ON (=0 kill-switch) after 48T Q38FN A/B verified pp512 +10.27% (458.8->505.9),
+                // pp2048 +6.36% (456.1->485.1), and 4-chunk PPL 2.6054 vs 2.6425.
                 static const bool repack_on = []() {
                     const char * s = std::getenv("GGML_IQK_IQ4XS_REPACK");
-                    return (s != nullptr && s[0] != '\0' && std::atoi(s) != 0);
+                    return (s == nullptr || s[0] == '\0' || std::atoi(s) != 0);
                 }();
                 return (repack_on && nrc_y >= 32) ? q8_k_type : type;
             }

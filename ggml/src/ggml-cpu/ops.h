@@ -51,6 +51,9 @@ void ggml_compute_forward_rms_norm_mul_sigmoid_mul_fused(const struct ggml_compu
 void ggml_compute_forward_ink2_clip_fused(const struct ggml_compute_params * params, const struct ggml_tensor * src_x, const struct ggml_tensor * src_scale, struct ggml_tensor * dst, float scale_s, float scale_b, float thr, float cmin, float cmax);
 void ggml_compute_forward_ink2_situ_fused(const struct ggml_compute_params * params, const struct ggml_tensor * view_g, const struct ggml_tensor * view_u, struct ggml_tensor * dst, float inv_b, float b, float inv_lb, float lb);
 void ggml_compute_forward_rms_norm_concat2_fused(const struct ggml_compute_params * params, const struct ggml_tensor * rms0, const struct ggml_tensor * rms1, struct ggml_tensor * dst);
+void ggml_compute_forward_ink2_tanh_mul_addsub_fused(const struct ggml_compute_params * params, const struct ggml_tensor * raw, const struct ggml_tensor * x, const struct ggml_tensor * acc_src, struct ggml_tensor * dst, int is_sub);
+void ggml_compute_forward_add_scale_fused(const struct ggml_compute_params * params, const struct ggml_tensor * a, const struct ggml_tensor * b, struct ggml_tensor * dst, float s, float bias);
+void ggml_compute_forward_concat_dim1_rms_norm_fused(const struct ggml_compute_params * params, const struct ggml_tensor * const * srcs, int n_srcs, struct ggml_tensor * dst, float eps);
 void ggml_compute_forward_rms_norm_back(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_group_norm(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_l2_norm(const struct ggml_compute_params * params, struct ggml_tensor * dst);
