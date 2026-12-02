@@ -541,6 +541,224 @@ bool ggml_cuda_q8_m1_opt_try(
 #endif
 }
 
+template <int AUX>
+static __global__ void __launch_bounds__(Q8M1_NT, 8)
+q8m1_gemv_pair(const char * __restrict__ W0, const char * __restrict__ W1,
+               const int nb01, const int nblk, const int N, const uint32_t wbytes,
+               const float * __restrict__ y, const int n_wg_tiles, const int n_rnd,
+               float * __restrict__ dst0, float * __restrict__ dst1) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+    const char * W   = (blockIdx.y == 0) ? W0   : W1;
+    float      * dst = (blockIdx.y == 0) ? dst0 : dst1;
+
+    __shared__ __attribute__((aligned(16))) int   s_yq[Q8M1_KPAGE * 8];
+    __shared__ __attribute__((aligned(16))) float s_yd[Q8M1_KPAGE];
+
+    const int tid  = threadIdx.x;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
+    const int lane = tid & 63;
+    const int m    = lane >> 2;
+    const int q    = lane & 3;
+    const bool is_q1 = (q == 1);
+    const int hb   = lane & 1;
+    const int bl_l = lane >> 1;
+    const uint32_t sh = (q & 2) ? 0u : 2u;
+
+    const q8m1_int4 rsrc = q8m1_make_rsrc(W, wbytes);
+
+    struct stage_regs {
+        q8m1_int4 w;
+        int       w4;
+    };
+
+    int cur_page = -1;
+
+    for (int rnd = 0; rnd < n_rnd; ++rnd) {
+        const int wg_tile = rnd * (int) gridDim.x + (int) blockIdx.x;
+        if (wg_tile >= n_wg_tiles) {
+            break;
+        }
+        const int row = wg_tile * Q8M1_NWAVES + wave;
+
+        int lane_r = lane;
+        asm volatile("" : "+v"(lane_r));
+        const uint32_t x4_off  = q8m1_lane_x4_off(lane_r);
+        const uint32_t voff_x4 = (row < N) ? ((uint32_t) row * (uint32_t) nb01 + x4_off) : Q8M1_OOB;
+
+        float acc = 0.0f;
+
+        auto load_step = [&](stage_regs & R, const int k0) {
+            const bool pair_ok = (k0 + 2 * m) < nblk;
+            const bool x1_ok   = pair_ok && is_q1;
+            const int  soff    = k0 * 34;
+            const int  soff_x1 = soff + 16;
+            R.w  = q8m1_buf_x4(rsrc, pair_ok ? (int) voff_x4 : (int) Q8M1_OOB, soff, AUX);
+            R.w4 = q8m1_buf_x1(rsrc, x1_ok   ? (int) voff_x4 : (int) Q8M1_OOB, soff_x1, AUX);
+        };
+
+        auto compute_step = [&](const stage_regs & R, const int rel_k0) {
+            const int bl = rel_k0 + bl_l;
+            const q8m1_int4 a = *(const q8m1_int4 *) &s_yq[bl * 8 + hb * 4];
+            const float    da = s_yd[bl];
+            q8m1_dot_row(R.w, R.w4, q, sh, a, da, acc);
+        };
+
+        for (int page_b0 = 0; page_b0 < nblk; page_b0 += Q8M1_KPAGE) {
+            const int page_blks = min(Q8M1_KPAGE, nblk - page_b0);
+            const int n_steps   = (page_blks + 31) >> 5;
+            stage_regs R[2];
+
+            if (cur_page != page_b0) {
+                if (cur_page >= 0) {
+                    Q8M1_LDS_BARRIER();
+                }
+                q8m1_quantize_page_lds(y, nblk, page_b0, page_blks, s_yq, s_yd, tid);
+                load_step(R[0], page_b0);
+                Q8M1_LDS_BARRIER();
+                cur_page = page_b0;
+            } else {
+                load_step(R[0], page_b0);
+                __builtin_amdgcn_sched_barrier(0);
+            }
+
+            int s = 0;
+            for (; s + 2 < n_steps; s += 2) {
+                load_step(R[1], page_b0 + (s + 1) * 32);
+                __builtin_amdgcn_sched_barrier(0);
+                compute_step(R[0], s * 32);
+                __builtin_amdgcn_sched_barrier(0);
+                load_step(R[0], page_b0 + (s + 2) * 32);
+                __builtin_amdgcn_sched_barrier(0);
+                compute_step(R[1], (s + 1) * 32);
+                __builtin_amdgcn_sched_barrier(0);
+            }
+            if (s + 1 < n_steps) {
+                load_step(R[1], page_b0 + (s + 1) * 32);
+                __builtin_amdgcn_sched_barrier(0);
+                compute_step(R[0], s * 32);
+                __builtin_amdgcn_sched_barrier(0);
+                compute_step(R[1], (s + 1) * 32);
+            } else if (s < n_steps) {
+                compute_step(R[0], s * 32);
+            }
+        }
+
+        float dummy = 0.0f;
+        q8m1_dpp_reduce2(acc, dummy);
+        if (lane == 63 && row < N) {
+            dst[row] = acc;
+        }
+    }
+#else
+    GGML_UNUSED(W0); GGML_UNUSED(W1); GGML_UNUSED(nb01); GGML_UNUSED(nblk); GGML_UNUSED(N);
+    GGML_UNUSED(wbytes); GGML_UNUSED(y); GGML_UNUSED(n_wg_tiles); GGML_UNUSED(n_rnd);
+    GGML_UNUSED(dst0); GGML_UNUSED(dst1);
+    NO_DEVICE_CODE;
+#endif
+}
+
+static bool q8m1_pair_enabled() {
+    static const bool on = []() {
+        const char * v = getenv("GGML_HIP_Q8_M1_PAIR");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    return on;
+}
+
+bool ggml_cuda_q8_m1_pair_supported(const ggml_tensor * mm0, const ggml_tensor * mm1, const int cc) {
+#if defined(GGML_USE_HIP)
+    if (!q8m1_pair_enabled() || !q8m1_get_cfg().enabled || !GGML_CUDA_CC_IS_CDNA2(cc)) {
+        return false;
+    }
+    if (!mm0 || !mm1 || mm0->op != GGML_OP_MUL_MAT || mm1->op != GGML_OP_MUL_MAT) {
+        return false;
+    }
+    const ggml_tensor * w0 = mm0->src[0];
+    const ggml_tensor * x0 = mm0->src[1];
+    const ggml_tensor * w1 = mm1->src[0];
+    const ggml_tensor * x1 = mm1->src[1];
+    if (!w0 || !x0 || !w1 || !x1 || x0 != x1) {
+        return false;
+    }
+    if (w0->type != GGML_TYPE_Q8_0 || w1->type != GGML_TYPE_Q8_0 ||
+        x0->type != GGML_TYPE_F32  || mm0->type != GGML_TYPE_F32 || mm1->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (x0->ne[1] != 1 || x0->ne[2] != 1 || x0->ne[3] != 1 ||
+        w0->ne[2] != 1 || w0->ne[3] != 1 || w1->ne[2] != 1 || w1->ne[3] != 1 ||
+        mm0->ne[1] != 1 || mm0->ne[2] != 1 || mm0->ne[3] != 1 ||
+        mm1->ne[1] != 1 || mm1->ne[2] != 1 || mm1->ne[3] != 1) {
+        return false;
+    }
+    if (w0->ne[0] != w1->ne[0] || w0->ne[1] != w1->ne[1] || w0->ne[1] > 512) {
+        return false;
+    }
+    if (!ggml_is_contiguous(w0) || !ggml_is_contiguous(w1) || !ggml_is_contiguous(x0) ||
+        !ggml_is_contiguous(mm0) || !ggml_is_contiguous(mm1)) {
+        return false;
+    }
+    if (ggml_get_op_params_i32(mm0, 0) != GGML_PREC_DEFAULT || ggml_get_op_params_i32(mm1, 0) != GGML_PREC_DEFAULT) {
+        return false;
+    }
+    const int64_t ne00 = w0->ne[0];
+    if (ne00 < 64 || (ne00 % 64) != 0) {
+        return false;
+    }
+    const int64_t expected_nb01 = (ne00 / 32) * 34;
+    if (w0->nb[1] != expected_nb01 || w1->nb[1] != expected_nb01 || (expected_nb01 & 3) != 0) {
+        return false;
+    }
+    return true;
+#else
+    GGML_UNUSED(mm0); GGML_UNUSED(mm1); GGML_UNUSED(cc);
+    return false;
+#endif
+}
+
+bool ggml_cuda_q8_m1_pair_try(ggml_backend_cuda_context & ctx, ggml_tensor * mm0, ggml_tensor * mm1) {
+#if defined(GGML_USE_HIP)
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!ggml_cuda_q8_m1_pair_supported(mm0, mm1, cc)) {
+        return false;
+    }
+    const ggml_tensor * w0 = mm0->src[0];
+    const ggml_tensor * w1 = mm1->src[0];
+    const ggml_tensor * x  = mm0->src[1];
+    if ((((uintptr_t) w0->data) & 3u) != 0 || (((uintptr_t) w1->data) & 3u) != 0 ||
+        (((uintptr_t) x->data)  & 15u) != 0 || mm0->data == mm1->data) {
+        return false;
+    }
+    const int ncu = ggml_cuda_info().devices[ctx.device].nsm;
+    const q8m1_cfg & cfg = q8m1_get_cfg();
+    const q8m1_launch_plan plan = q8m1_make_plan(
+        w0->ne[0], w0->ne[1], w0->nb[1], (uintptr_t) w0->data,
+        0u, false, (uintptr_t) x->data, ncu, cfg.enabled, 1);
+    if (!plan.eligible || plan.yt != 1) {
+        return false;
+    }
+    cudaStream_t stream = ctx.stream();
+    const dim3 grid((unsigned) plan.G, 2u, 1u);
+    if (cfg.slc != 0) {
+        q8m1_gemv_pair<2><<<grid, Q8M1_NT, 0, stream>>>(
+            (const char *) w0->data, (const char *) w1->data,
+            (int) w0->nb[1], plan.nblk, (int) w0->ne[1], plan.wbytes,
+            (const float *) x->data, plan.n_wg_tiles, plan.n_rnd,
+            (float *) mm0->data, (float *) mm1->data);
+    } else {
+        q8m1_gemv_pair<0><<<grid, Q8M1_NT, 0, stream>>>(
+            (const char *) w0->data, (const char *) w1->data,
+            (int) w0->nb[1], plan.nblk, (int) w0->ne[1], plan.wbytes,
+            (const float *) x->data, plan.n_wg_tiles, plan.n_rnd,
+            (float *) mm0->data, (float *) mm1->data);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+#else
+    GGML_UNUSED(ctx); GGML_UNUSED(mm0); GGML_UNUSED(mm1);
+    return false;
+#endif
+}
+
 // ====================================================================================================
 // MMID-Q8-PAIR: persistent wave64 Q8_0 MoE MUL_MAT_ID, n_tokens <= 16 (GGML_HIP_MMID_Q8_PAIR)
 // ====================================================================================================

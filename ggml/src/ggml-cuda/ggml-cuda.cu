@@ -3957,6 +3957,171 @@ static __global__ void k_shexp_gate_add_rms_norm_mul_f32(
 #endif
 }
 
+static bool ggml_cuda_moe_shexp_norm_fuse_enabled() {
+    static const bool on = []() {
+        const char * v = getenv("GGML_HIP_MOE_SHEXP_NORM_FUSE");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    return on;
+}
+
+__launch_bounds__(512, 2)
+static __global__ void k_moe_red_shexp_add_rms_norm_mul_f32(
+        const float * __restrict__ experts,
+        const float * __restrict__ expert_scale,
+        const float * __restrict__ weights,
+        const float * __restrict__ w,
+        const float * __restrict__ x,
+        const float * __restrict__ shexp_out,
+        const float * __restrict__ residual,
+        const float * __restrict__ norm_w,
+        float * __restrict__       dst_res,
+        float * __restrict__       dst_norm,
+        const int                  E,
+        const int                  n_expert_used,
+        const float                eps) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+    __shared__ float s_w[8];
+    const int     t    = (int) blockIdx.x;
+    const int     tid  = (int) threadIdx.x;
+    const int     warp = tid >> 6;
+    const int     lane = tid & 63;
+    const int     E4   = E >> 2;
+    const int64_t off  = (int64_t) t * E;
+    const uint64_t first_row = (uint64_t) t * (uint64_t) n_expert_used;
+
+    const float4 * exp4 = (const float4 *) experts;
+    const float4 * w4   = (const float4 *) w;
+    const float4 * x4   = (const float4 *) (x + off);
+    const float4 * s4   = (const float4 *) (shexp_out + off);
+    const float4 * r4   = (const float4 *) (residual  + off);
+    const float4 * nw4  = (const float4 *) norm_w;
+    float4       * dr4  = (float4 *)       (dst_res   + off);
+    float4       * dn4  = (float4 *)       (dst_norm  + off);
+
+    if (E4 <= 512) {
+        float  acc = 0.0f;
+        float4 sv  = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 mv  = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 rv  = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 nw  = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (tid < E4) {
+            const float4 wv = w4[tid];
+            const float4 xv = x4[tid];
+            sv = s4[tid];
+            rv = r4[tid];
+            nw = nw4[tid];
+            acc = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, wv.w * xv.w)));
+
+            const float  s0  = expert_scale != nullptr ? expert_scale[first_row] : 1.0f;
+            const float  ew0 = weights[first_row];
+            const float4 e0  = exp4[first_row * (uint64_t) E4 + (uint64_t) tid];
+            mv.x = (e0.x * s0) * ew0;
+            mv.y = (e0.y * s0) * ew0;
+            mv.z = (e0.z * s0) * ew0;
+            mv.w = (e0.w * s0) * ew0;
+            for (int ex = 1; ex < n_expert_used; ++ex) {
+                const uint64_t row = first_row + (uint64_t) ex;
+                const float    sc  = expert_scale != nullptr ? expert_scale[row] : 1.0f;
+                const float    ew  = weights[row];
+                const float4   ev  = exp4[row * (uint64_t) E4 + (uint64_t) tid];
+                mv.x += (ev.x * sc) * ew;
+                mv.y += (ev.y * sc) * ew;
+                mv.z += (ev.z * sc) * ew;
+                mv.w += (ev.w * sc) * ew;
+            }
+        }
+        acc = warp_reduce_sum<64, true>(acc);
+        if (lane == 0) {
+            s_w[warp] = acc;
+        }
+        __syncthreads();
+
+        const float dot  = (s_w[0] + s_w[1]) + (s_w[2] + s_w[3]) + (s_w[4] + s_w[5]) + (s_w[6] + s_w[7]);
+        const float gate = 1.0f / (1.0f + expf(-dot));
+
+        float4 reg = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float  ss  = 0.0f;
+        if (tid < E4) {
+            reg.x = rv.x + fmaf(sv.x, gate, mv.x);
+            reg.y = rv.y + fmaf(sv.y, gate, mv.y);
+            reg.z = rv.z + fmaf(sv.z, gate, mv.z);
+            reg.w = rv.w + fmaf(sv.w, gate, mv.w);
+            dr4[tid] = reg;
+            ss = fmaf(reg.x, reg.x, fmaf(reg.y, reg.y, fmaf(reg.z, reg.z, reg.w * reg.w)));
+        }
+        ss = warp_reduce_sum<64, true>(ss);
+        __syncthreads();
+        if (lane == 0) {
+            s_w[warp] = ss;
+        }
+        __syncthreads();
+        const float sum_sq = (s_w[0] + s_w[1]) + (s_w[2] + s_w[3]) + (s_w[4] + s_w[5]) + (s_w[6] + s_w[7]);
+        const float scale  = rsqrtf(sum_sq / (float) E + eps);
+        if (tid < E4) {
+            dn4[tid] = make_float4(scale * reg.x * nw.x, scale * reg.y * nw.y, scale * reg.z * nw.z, scale * reg.w * nw.w);
+        }
+    } else {
+        float acc = 0.0f;
+        for (int e4 = tid; e4 < E4; e4 += 512) {
+            const float4 wv = w4[e4];
+            const float4 xv = x4[e4];
+            acc = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, acc))));
+        }
+        acc = warp_reduce_sum<64, true>(acc);
+        if (lane == 0) {
+            s_w[warp] = acc;
+        }
+        __syncthreads();
+        const float dot  = (s_w[0] + s_w[1]) + (s_w[2] + s_w[3]) + (s_w[4] + s_w[5]) + (s_w[6] + s_w[7]);
+        const float gate = 1.0f / (1.0f + expf(-dot));
+
+        float ss = 0.0f;
+        for (int e4 = tid; e4 < E4; e4 += 512) {
+            const float  s0  = expert_scale != nullptr ? expert_scale[first_row] : 1.0f;
+            const float  ew0 = weights[first_row];
+            const float4 e0  = exp4[first_row * (uint64_t) E4 + (uint64_t) e4];
+            float4 mv = make_float4((e0.x * s0) * ew0, (e0.y * s0) * ew0, (e0.z * s0) * ew0, (e0.w * s0) * ew0);
+            for (int ex = 1; ex < n_expert_used; ++ex) {
+                const uint64_t row = first_row + (uint64_t) ex;
+                const float    sc  = expert_scale != nullptr ? expert_scale[row] : 1.0f;
+                const float    ew  = weights[row];
+                const float4   ev  = exp4[row * (uint64_t) E4 + (uint64_t) e4];
+                mv.x += (ev.x * sc) * ew;
+                mv.y += (ev.y * sc) * ew;
+                mv.z += (ev.z * sc) * ew;
+                mv.w += (ev.w * sc) * ew;
+            }
+            const float4 sv = s4[e4];
+            const float4 rv = r4[e4];
+            const float4 outv = make_float4(
+                rv.x + fmaf(sv.x, gate, mv.x),
+                rv.y + fmaf(sv.y, gate, mv.y),
+                rv.z + fmaf(sv.z, gate, mv.z),
+                rv.w + fmaf(sv.w, gate, mv.w));
+            dr4[e4] = outv;
+            ss = fmaf(outv.x, outv.x, fmaf(outv.y, outv.y, fmaf(outv.z, outv.z, fmaf(outv.w, outv.w, ss))));
+        }
+        ss = warp_reduce_sum<64, true>(ss);
+        __syncthreads();
+        if (lane == 0) {
+            s_w[warp] = ss;
+        }
+        __syncthreads();
+        const float sum_sq = (s_w[0] + s_w[1]) + (s_w[2] + s_w[3]) + (s_w[4] + s_w[5]) + (s_w[6] + s_w[7]);
+        const float scale  = rsqrtf(sum_sq / (float) E + eps);
+        for (int e4 = tid; e4 < E4; e4 += 512) {
+            const float4 outv = dr4[e4];
+            const float4 nw   = nw4[e4];
+            dn4[e4] = make_float4(scale * outv.x * nw.x, scale * outv.y * nw.y, scale * outv.z * nw.z, scale * outv.w * nw.w);
+        }
+    }
+#else
+    GGML_UNUSED_VARS(experts, expert_scale, weights, w, x, shexp_out, residual, norm_w, dst_res, dst_norm, E, n_expert_used, eps);
+    NO_DEVICE_CODE;
+#endif
+}
+
 struct ggml_cuda_shexp_gate_match {
     ggml_tensor * w         = nullptr;
     ggml_tensor * x         = nullptr;
@@ -4579,10 +4744,47 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     ggml_tensor * node = cgraph->nodes[i];
 
-    // #25952: fuse MoE expert weighting + ordered reduction (mul [+ mul] + views + add chain)
+    // #25952 + WAVE 23A: fuse MoE expert weighting + ordered reduction (+ optional 7-op shexp gate + residual + RMS_NORM + mul)
     if (node->op == GGML_OP_MUL) {
         ggml_cuda_moe_weighted_reduction_match match;
         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
+#if defined(GGML_USE_HIP)
+            const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+            const int s  = i + match.node_count;
+            const int total_nodes = match.node_count + 7;
+            ggml_cuda_shexp_norm_match snm;
+            if (ggml_cuda_moe_shexp_norm_fuse_enabled() && total_nodes <= 31 &&
+                s + 6 < cgraph->n_nodes &&
+                ggml_cuda_match_shexp_norm_fuse(cgraph, s, cc, snm) &&
+                snm.moe_out == match.dst &&
+                match.experts->ne[0] == snm.w->ne[0] &&
+                match.experts->ne[2] * match.experts->ne[3] == snm.x->ne[1]) {
+                std::vector<ggml_op> ops_all(total_nodes);
+                for (int k = 0; k < total_nodes; ++k) {
+                    ops_all[k] = cgraph->nodes[i + k]->op;
+                }
+                const int out_idxs[2] = { s + 4, s + 6 };
+                if (ggml_can_fuse_subgraph(cgraph, i, total_nodes, ops_all.data(), out_idxs, 2) &&
+                    (((uintptr_t) match.experts->data) & 15u) == 0 &&
+                    (((uintptr_t) snm.w->data) & 15u) == 0 && (((uintptr_t) snm.x->data) & 15u) == 0 &&
+                    (((uintptr_t) snm.shexp_out->data) & 15u) == 0 && (((uintptr_t) snm.residual->data) & 15u) == 0 &&
+                    (((uintptr_t) snm.norm_w->data) & 15u) == 0 && (((uintptr_t) snm.dst_res->data) & 15u) == 0 &&
+                    (((uintptr_t) snm.dst_norm->data) & 15u) == 0 &&
+                    snm.dst_res->data != snm.dst_norm->data &&
+                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, total_nodes, out_idxs, 2)) {
+                    k_moe_red_shexp_add_rms_norm_mul_f32<<<(unsigned) snm.x->ne[1], 512, 0, cuda_ctx->stream()>>>(
+                        (const float *) match.experts->data,
+                        match.expert_scale ? (const float *) match.expert_scale->data : nullptr,
+                        (const float *) match.weights->data,
+                        (const float *) snm.w->data, (const float *) snm.x->data,
+                        (const float *) snm.shexp_out->data, (const float *) snm.residual->data,
+                        (const float *) snm.norm_w->data,
+                        (float *) snm.dst_res->data, (float *) snm.dst_norm->data,
+                        (int) snm.w->ne[0], (int) match.experts->ne[1], snm.eps);
+                    return total_nodes - 1;
+                }
+            }
+#endif
             const int output_idx = i + match.node_count - 1;
             if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count, &output_idx, 1)) {
                 ggml_cuda_op_moe_weighted_reduction(
@@ -4763,6 +4965,27 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             return 2;
         }
     }
+
+#if defined(GGML_USE_HIP)
+    // WAVE 23C (GGML_HIP_Q8_M1_PAIR=1): fuse two adjacent small-N (N <= 512) natural-Q8_0 M==1 MUL_MAT ops
+    // sharing the same src1 (e.g. ssm_alpha+ssm_beta on 35B/27B, attn_k+attn_v on 35B) into 1 launch (grid.y=2).
+    if (node->op == GGML_OP_MUL_MAT && i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT) {
+        ggml_tensor * mm0 = cgraph->nodes[i];
+        ggml_tensor * mm1 = cgraph->nodes[i + 1];
+        const bool is_glu_pair = i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU &&
+            ((cgraph->nodes[i + 2]->src[0] == mm0 && cgraph->nodes[i + 2]->src[1] == mm1) ||
+             (cgraph->nodes[i + 2]->src[0] == mm1 && cgraph->nodes[i + 2]->src[1] == mm0));
+        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        const int out_idxs[2] = { i, i + 1 };
+        if (!is_glu_pair &&
+            ggml_cuda_q8_m1_pair_supported(mm0, mm1, cc) &&
+            !ggml_cuda_q8ip_is_packed(mm0->src[0]) && !ggml_cuda_q8ip_is_packed(mm1->src[0]) &&
+            ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, out_idxs, 2) &&
+            ggml_cuda_q8_m1_pair_try(*cuda_ctx, mm0, mm1)) {
+            return 1;
+        }
+    }
+#endif
 
     // AK-RF-27B-TAIL-FUSE-2 G2: FFN SwiGLU folded into the down-proj q8mf6 pre-pass (GGML_CUDA_AK_TF2_G2=1, default off)
     if (node->op == GGML_OP_GLU && ggml_cuda_ak_tf2_enabled(2) && i + 1 < cgraph->n_nodes &&
@@ -6177,6 +6400,42 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             if (!ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
                 continue;
             }
+#if defined(GGML_USE_HIP)
+            {
+                const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+                const int s  = i + match.node_count;
+                const int total_nodes = match.node_count + 7;
+                ggml_cuda_shexp_norm_match snm;
+                if (ggml_cuda_moe_shexp_norm_fuse_enabled() && total_nodes <= 31 &&
+                    s + 6 < cgraph->n_nodes &&
+                    ggml_cuda_match_shexp_norm_fuse(cgraph, s, cc, snm) &&
+                    snm.moe_out == match.dst &&
+                    match.experts->ne[0] == snm.w->ne[0] &&
+                    match.experts->ne[2] * match.experts->ne[3] == snm.x->ne[1]) {
+                    std::vector<ggml_op> ops_all(total_nodes);
+                    for (int k = 0; k < total_nodes; ++k) {
+                        ops_all[k] = cgraph->nodes[i + k]->op;
+                    }
+                    const int out_idxs[2] = { s + 4, s + 6 };
+                    if (ggml_can_fuse_subgraph(cgraph, i, total_nodes, ops_all.data(), out_idxs, 2)) {
+                        for (ggml_tensor * inp : {
+                                const_cast<ggml_tensor *>(match.experts),
+                                const_cast<ggml_tensor *>(match.weights),
+                                snm.w, snm.x, snm.shexp_out, snm.residual, snm.norm_w }) {
+                            params->add_alloc_dep(params->user_data, inp, snm.dst_res);
+                            params->add_alloc_dep(params->user_data, inp, snm.dst_norm);
+                        }
+                        if (match.expert_scale != nullptr) {
+                            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.expert_scale), snm.dst_res);
+                            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.expert_scale), snm.dst_norm);
+                        }
+                        params->add_alloc_dep(params->user_data, snm.dst_res, snm.dst_norm);
+                        i += total_nodes - 1;
+                        continue;
+                    }
+                }
+            }
+#endif
             params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.experts), match.dst);
             params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.weights), match.dst);
             if (match.expert_scale != nullptr) {
@@ -6212,6 +6471,29 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 params->add_alloc_dep(params->user_data, sm.shexp_out, sm.dst);
                 params->add_alloc_dep(params->user_data, sm.moe_out,   sm.dst);
                 i += 3;
+            }
+        }
+
+        // WAVE 23C: keep twin small-N M==1 MUL_MAT inputs and outputs non-overlapping so q8m1_gemv_pair fires safely.
+        {
+            const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+            for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
+                ggml_tensor * mm0 = cgraph->nodes[i];
+                ggml_tensor * mm1 = cgraph->nodes[i + 1];
+                if (mm0->op != GGML_OP_MUL_MAT || mm1->op != GGML_OP_MUL_MAT) {
+                    continue;
+                }
+                const bool is_glu_pair = i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU &&
+                    ((cgraph->nodes[i + 2]->src[0] == mm0 && cgraph->nodes[i + 2]->src[1] == mm1) ||
+                     (cgraph->nodes[i + 2]->src[0] == mm1 && cgraph->nodes[i + 2]->src[1] == mm0));
+                if (is_glu_pair || !ggml_cuda_q8_m1_pair_supported(mm0, mm1, cc) ||
+                    ggml_cuda_q8ip_is_packed(mm0->src[0]) || ggml_cuda_q8ip_is_packed(mm1->src[0])) {
+                    continue;
+                }
+                params->add_alloc_dep(params->user_data, mm0->src[1], mm0);
+                params->add_alloc_dep(params->user_data, mm0->src[1], mm1);
+                params->add_alloc_dep(params->user_data, mm0, mm1);
+                ++i;
             }
         }
 #endif
