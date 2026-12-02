@@ -15,4 +15,6 @@ bool iqk_convert_legacy_quants_q8_r8(int type, int n, const void * vx, size_t bx
 
 void iqk_convert_q80_q80_r16u(int n, const void * vx, size_t bx, void * vy, int nrc_x);
 
+void iqk_convert_mxfp4_q80_r16u(int n, const void * vx, size_t bx, void * vy, int nrc_x);
+
 #endif

@@ -1742,18 +1742,7 @@ static inline int32_t iqk_load_i32_u(const void * p) {
     return v;
 }
 
-static inline void iqk_transpose_16x32_xor80_stage02(
-        const block_q8_0 * const x16[16], const int ib, const __m512i off8, __m512i u[8]) {
-    __m512i z[8];
-    for (int r = 0; r < 4; ++r) {
-        __m256i lo0 = _mm256_loadu_si256((const __m256i *) x16[r    ][ib].qs);
-        __m256i hi0 = _mm256_loadu_si256((const __m256i *) x16[r + 4][ib].qs);
-        z[r] = _mm512_xor_si512(_mm512_inserti64x4(_mm512_castsi256_si512(lo0), hi0, 1), off8);
-
-        __m256i lo1 = _mm256_loadu_si256((const __m256i *) x16[r +  8][ib].qs);
-        __m256i hi1 = _mm256_loadu_si256((const __m256i *) x16[r + 12][ib].qs);
-        z[r + 4] = _mm512_xor_si512(_mm512_inserti64x4(_mm512_castsi256_si512(lo1), hi1, 1), off8);
-    }
+static inline void iqk_transpose_16x32_stage02_from_z(const __m512i z[8], __m512i u[8]) {
     const __m512i t0 = _mm512_unpacklo_epi32(z[0], z[1]);
     const __m512i t1 = _mm512_unpackhi_epi32(z[0], z[1]);
     const __m512i t2 = _mm512_unpacklo_epi32(z[2], z[3]);
@@ -1771,6 +1760,21 @@ static inline void iqk_transpose_16x32_xor80_stage02(
     u[5] = _mm512_unpackhi_epi64(t4, t6);
     u[6] = _mm512_unpacklo_epi64(t5, t7);
     u[7] = _mm512_unpackhi_epi64(t5, t7);
+}
+
+static inline void iqk_transpose_16x32_xor80_stage02(
+        const block_q8_0 * const x16[16], const int ib, const __m512i off8, __m512i u[8]) {
+    __m512i z[8];
+    for (int r = 0; r < 4; ++r) {
+        __m256i lo0 = _mm256_loadu_si256((const __m256i *) x16[r    ][ib].qs);
+        __m256i hi0 = _mm256_loadu_si256((const __m256i *) x16[r + 4][ib].qs);
+        z[r] = _mm512_xor_si512(_mm512_inserti64x4(_mm512_castsi256_si512(lo0), hi0, 1), off8);
+
+        __m256i lo1 = _mm256_loadu_si256((const __m256i *) x16[r +  8][ib].qs);
+        __m256i hi1 = _mm256_loadu_si256((const __m256i *) x16[r + 12][ib].qs);
+        z[r + 4] = _mm512_xor_si512(_mm512_inserti64x4(_mm512_castsi256_si512(lo1), hi1, 1), off8);
+    }
+    iqk_transpose_16x32_stage02_from_z(z, u);
 }
 
 static IQK_Q8_ZMM_NOINLINE void mul_mat_q8_0_q8_2H_zmm_ny1(
@@ -3835,6 +3839,64 @@ void iqk_convert_q80_q80_r16u(int n, const void * vx, size_t bx, void * vy, int 
 #endif
 }
 
+void iqk_convert_mxfp4_q80_r16u(int n, const void * vx, size_t bx, void * vy, int nrc_x) {
+    GGML_ASSERT(n % QK_MXFP4 == 0);
+    GGML_ASSERT(nrc_x % 16 == 0);
+#ifdef HAVE_FANCY_SIMD
+    // Vectorized AVX-512 MXFP4 -> Q8_0_R16U prefill converter:
+    // Bakes +128 (XOR 0x80) directly into the 16-byte vpshufb LUT and maps E8M0/2 -> FP16 via 256-entry LUT.
+    static const std::array<uint16_t, 256> k_e8m0_half_f16 = []() {
+        std::array<uint16_t, 256> t{};
+        for (int e = 0; e < 256; ++e) {
+            t[e] = GGML_FP32_TO_FP16(GGML_E8M0_TO_FP32_HALF((uint8_t) e));
+        }
+        return t;
+    }();
+    static const uint8_t kvalues_mxfp4_r16u[16] = {
+        128, 129, 130, 131, 132, 134, 136, 140,
+        128, 127, 126, 125, 124, 122, 120, 116,
+    };
+    const __m512i z_lut = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *) kvalues_mxfp4_r16u));
+    const __m512i z_m0f = _mm512_set1_epi8(0x0f);
+    const int nb = n / QK_MXFP4;
+    block_q8_0_r16u * y = (block_q8_0_r16u *) vy;
+    const block_mxfp4 * x16[16];
+    for (int ix = 0; ix < nrc_x; ix += 16) {
+        for (int r = 0; r < 16; ++r) {
+            x16[r] = (const block_mxfp4 *) ((const char *) vx + (size_t) (ix + r) * bx);
+        }
+        for (int ib = 0; ib < nb; ++ib) {
+            for (int r = 0; r < 16; ++r) {
+                y[ib].d[r] = k_e8m0_half_f16[x16[r][ib].e];
+            }
+            __m512i z[8], u[8];
+            for (int r = 0; r < 4; ++r) {
+                const __m256i q0a = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) x16[r     ][ib].qs));
+                const __m256i q0b = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) x16[r +  4][ib].qs));
+                const __m512i q0  = _mm512_inserti64x4(_mm512_castsi256_si512(q0a), q0b, 1);
+                z[r] = _mm512_shuffle_epi8(z_lut, _mm512_and_si512(
+                    _mm512_mask_srli_epi16(q0, (__mmask32) 0xFF00FF00u, q0, 4), z_m0f));
+
+                const __m256i q1a = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) x16[r +  8][ib].qs));
+                const __m256i q1b = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) x16[r + 12][ib].qs));
+                const __m512i q1  = _mm512_inserti64x4(_mm512_castsi256_si512(q1a), q1b, 1);
+                z[r + 4] = _mm512_shuffle_epi8(z_lut, _mm512_and_si512(
+                    _mm512_mask_srli_epi16(q1, (__mmask32) 0xFF00FF00u, q1, 4), z_m0f));
+            }
+            iqk_transpose_16x32_stage02_from_z(z, u);
+            for (int p = 0; p < 4; ++p) {
+                _mm512_storeu_si512((__m512i *) (y[ib].qs + 64 * p),       _mm512_shuffle_i32x4(u[p], u[p + 4], 0x88));
+                _mm512_storeu_si512((__m512i *) (y[ib].qs + 64 * (p + 4)), _mm512_shuffle_i32x4(u[p], u[p + 4], 0xDD));
+            }
+        }
+        y += nb;
+    }
+#else
+    GGML_UNUSED(n); GGML_UNUSED(vx); GGML_UNUSED(bx); GGML_UNUSED(vy); GGML_UNUSED(nrc_x);
+    GGML_ABORT("iqk_convert_mxfp4_q80_r16u requires HAVE_FANCY_SIMD (AVX-512 VNNI)");
+#endif
+}
+
 bool iqk_convert_legacy_quants_q8_r8(int type, int n, const void * vx, size_t bx, void * vy, int nrc_x) {
     switch (type) {
         case GGML_TYPE_Q4_0  : iqk_convert_qX_q80_r8<block_q4_0, Q4_0_Dequantizer>(n, vx, bx, vy, nrc_x); break;
@@ -5224,6 +5286,11 @@ void iqk_convert_qX_1_q8_1_r8(int n, const void * vx, size_t bx, void * vy, int 
 void iqk_convert_q80_q80_r16u(int n, const void * vx, size_t bx, void * vy, int nrc_x) {
     GGML_UNUSED(n); GGML_UNUSED(vx); GGML_UNUSED(bx); GGML_UNUSED(vy); GGML_UNUSED(nrc_x);
     GGML_ABORT("iqk_convert_q80_q80_r16u requires HAVE_FANCY_SIMD (AVX-512 VNNI)");
+}
+
+void iqk_convert_mxfp4_q80_r16u(int n, const void * vx, size_t bx, void * vy, int nrc_x) {
+    GGML_UNUSED(n); GGML_UNUSED(vx); GGML_UNUSED(bx); GGML_UNUSED(vy); GGML_UNUSED(nrc_x);
+    GGML_ABORT("iqk_convert_mxfp4_q80_r16u requires HAVE_FANCY_SIMD (AVX-512 VNNI)");
 }
 
 bool iqk_convert_legacy_quants_q8_r8(int type, int n, const void * vx, size_t bx, void * vy, int nrc_x) {

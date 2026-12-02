@@ -336,7 +336,8 @@ struct MulMat {
             case GGML_TYPE_Q5_1   : return nrc_y >= 32 ? GGML_TYPE_Q8_1    : type;
             case GGML_TYPE_Q6_0   : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
             case GGML_TYPE_IQ4_NL : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
-            case GGML_TYPE_MXFP4  : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
+            case GGML_TYPE_MXFP4  : return (iqk_mxfp4_zmm_enabled() && nrc_y >= 32) ? GGML_TYPE_Q8_0_R16U
+                                           : (nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type);
             case GGML_TYPE_Q8_0   : return iqk_q8_0_zmm_enabled()
                                                ? (nrc_y >= iqk_q8_0_zmm_repack_min_ny() ? GGML_TYPE_Q8_0_R16U : type)
                                                : (nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type);
@@ -373,7 +374,8 @@ struct MulMat {
                                                ? (nrc_y >= iqk_q8_0_zmm_repack_min_ny() ? GGML_TYPE_Q8_0_R16U : type)
                                                : (nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type);
             case GGML_TYPE_IQ4_NL : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
-            case GGML_TYPE_MXFP4  : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
+            case GGML_TYPE_MXFP4  : return (iqk_mxfp4_zmm_enabled() && nrc_y >= 32) ? GGML_TYPE_Q8_0_R16U
+                                           : (nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type);
             case GGML_TYPE_IQ1_KT : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
             case GGML_TYPE_IQ2_KT : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
             case GGML_TYPE_IQ3_KT : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
@@ -497,6 +499,10 @@ static inline size_t iqk_row_size(int t, int64_t ne) {
 bool iqk_convert_repack(int typeA, int dequant_type, int n, const void * vx, size_t bx, void * vy, size_t stride_y, int nrc_x) {
     if (dequant_type == GGML_TYPE_Q8_0_R16U && typeA == GGML_TYPE_Q8_0) {
         iqk_convert_q80_q80_r16u(n, vx, bx, vy, nrc_x);
+        return true;
+    }
+    if (dequant_type == GGML_TYPE_Q8_0_R16U && typeA == GGML_TYPE_MXFP4) {
+        iqk_convert_mxfp4_q80_r16u(n, vx, bx, vy, nrc_x);
         return true;
     }
 
@@ -644,8 +650,11 @@ static bool iqk_mul_mat_impl(long Nx, long Ny, long ne00,
         int ntile_y = (Ny + min_step - 1)/min_step;
         int ntile   = ntile_x * ntile_y;
         MulMat mm_r16u;
-        const bool use_r16u_skinny = !rowexact && typeA == GGML_TYPE_Q8_0 && iqk_q8_0_zmm_enabled() &&
-            Ny >= iqk_q8_0_zmm_repack_min_ny() && MulMat::prepare(GGML_TYPE_Q8_0_R16U, typeB, ne00, mm_r16u, Ny);
+        const bool r16u_q8_ok    = (typeA == GGML_TYPE_Q8_0  && iqk_q8_0_zmm_enabled()  && Ny >= iqk_q8_0_zmm_repack_min_ny());
+        const bool r16u_mxfp4_ok = (typeA == GGML_TYPE_MXFP4 && iqk_mxfp4_zmm_enabled() && Ny >= 32);
+        const bool use_r16u_skinny = !rowexact && (r16u_q8_ok || r16u_mxfp4_ok) &&
+            MulMat::prepare(GGML_TYPE_Q8_0_R16U, typeB, ne00, mm_r16u, Ny);
+        const int    r16u_min_ny = r16u_mxfp4_ok ? 32 : iqk_q8_0_zmm_repack_min_ny();
         const size_t r16u_row_sz = use_r16u_skinny ? iqk_row_size(GGML_TYPE_Q8_0_R16U, ne00) : 0;
         for (int itile = ith; itile < ntile; itile += nth) {
             int iy = (itile / ntile_x) * min_step;
@@ -654,10 +663,14 @@ static bool iqk_mul_mat_impl(long Nx, long Ny, long ne00,
             int nrc_y = std::min<int>(min_step, Ny - iy);
             DataInfo info{C + ix, (const char *)B, (size_t)stride_C, row_size_qy, iy, 1, nullptr, 0};
             info.allow_rowexact = rowexact;
-            if (use_r16u_skinny && (nrc_x & 15) == 0 && nrc_y >= iqk_q8_0_zmm_repack_min_ny()) {
+            if (use_r16u_skinny && (nrc_x & 15) == 0 && nrc_y >= r16u_min_ny) {
                 auto & f = thread_local_work_buffer();
                 if (f.size() < r16u_row_sz * (size_t) nrc_x) f.resize(r16u_row_sz * (size_t) nrc_x);
-                iqk_convert_q80_q80_r16u(ne00, (const char *)A + ix*row_size_qx, row_size_qx, f.data(), nrc_x);
+                if (r16u_mxfp4_ok) {
+                    iqk_convert_mxfp4_q80_r16u(ne00, (const char *)A + ix*row_size_qx, row_size_qx, f.data(), nrc_x);
+                } else {
+                    iqk_convert_q80_q80_r16u(ne00, (const char *)A + ix*row_size_qx, row_size_qx, f.data(), nrc_x);
+                }
                 mm_r16u.mul_mat_NxM(ne00, f.data(), r16u_row_sz, info, nrc_x, iy + nrc_y);
             } else {
                 mm.mul_mat_NxM(ne00, (const char *)A + ix*row_size_qx, row_size_qx, info, nrc_x, iy + nrc_y);

@@ -469,51 +469,64 @@ void quantize_row_q8_2_x4_h(const float * x, void * vy, int64_t k) {
     const int64_t nb = k / QK8_0, nb4 = nb / 4;
     block_q8_2_x4 * y4 = (block_q8_2_x4 *) vy;
     block_q8_2    * y  = (block_q8_2 *) vy;
-    block_q8_0 tmp[4];
-#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
-    const __m256i ones = _mm256_set1_epi8(1);
-    const __m256i zero = _mm256_setzero_si256();
-    auto hsum8 = [](__m256i v) -> int {
-        __m128i lo = _mm256_castsi256_si128(v);
-        __m128i hi = _mm256_extracti128_si256(v, 1);
-        __m128i s  = _mm_add_epi32(lo, hi);
-        s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4e));
-        s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xb1));
-        return _mm_cvtsi128_si32(s);
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__F16C__)
+    // Single-pass direct AVX-512 quantization + in-register isum (eliminates stack tmp[4] bounce and second pass)
+    const __m512i z_abs = _mm512_set1_epi32(0x7fffffff);
+    auto quant_blk32 = [&](const float * xb, int8_t * dst_qs, int16_t & isum_out) -> float {
+        const __m512 v0  = _mm512_loadu_ps(xb +  0);
+        const __m512 v1  = _mm512_loadu_ps(xb + 16);
+        const __m512 m16 = _mm512_max_ps(
+            _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v0), z_abs)),
+            _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v1), z_abs)));
+        const __m256 m8  = _mm256_max_ps(_mm512_castps512_ps256(m16), _mm512_extractf32x8_ps(m16, 1));
+        const __m128 m4  = _mm_max_ps(_mm256_castps256_ps128(m8), _mm256_extractf128_ps(m8, 1));
+        const __m128 m2  = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+        const float amax = _mm_cvtss_f32(_mm_max_ss(m2, _mm_movehdup_ps(m2)));
+        const float d    = amax / 127.0f;
+        const float id   = (amax != 0.0f) ? 127.0f / amax : 0.0f;
+        const __m512 vm  = _mm512_set1_ps(id);
+        const __m512i i0 = _mm512_cvt_roundps_epi32(_mm512_mul_ps(v0, vm), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const __m512i i1 = _mm512_cvt_roundps_epi32(_mm512_mul_ps(v1, vm), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        isum_out = (int16_t) _mm512_reduce_add_epi32(_mm512_add_epi32(i0, i1));
+        _mm256_storeu_si256((__m256i *) dst_qs, _mm256_set_m128i(_mm512_cvtsepi32_epi8(i1), _mm512_cvtsepi32_epi8(i0)));
+        return d;
     };
-#endif
+    for (int64_t i4 = 0; i4 < nb4; ++i4) {
+        alignas(16) float d4[4];
+        for (int j = 0; j < 4; ++j) {
+            int16_t isum = 0;
+            d4[j] = quant_blk32(x + (4 * i4 + j) * QK8_0, y4[i4].qs + QK8_0 * j, isum);
+            y4[i4].d[j + 4] = (uint16_t) isum;
+        }
+        _mm_storel_epi64((__m128i *) y4[i4].d, _mm_cvtps_ph(_mm_load_ps(d4), 0));
+    }
+    for (int64_t i = 4 * nb4; i < nb; ++i) {
+        int16_t isum = 0;
+        const float d = quant_blk32(x + i * QK8_0, y[i].qs, isum);
+        y[i].d = (uint16_t) _cvtss_sh(d, 0);
+        y[i].s = isum;
+    }
+#else
+    block_q8_0 tmp[4];
     for (int64_t i4 = 0; i4 < nb4; ++i4) {
         quantize_row_q8_0(x + 4*QK8_0*i4, tmp, 4*QK8_0);
         for (int j = 0; j < 4; ++j) {
             y4[i4].d[j] = tmp[j].d;
-#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
-            __m256i q = _mm256_loadu_si256((const __m256i *) tmp[j].qs);
-            int isum  = hsum8(_mm256_dpbusd_epi32(zero, ones, q));
-            y4[i4].d[j+4] = (uint16_t) (int16_t) isum;
-            _mm256_storeu_si256((__m256i *) (y4[i4].qs + QK8_0*j), q);
-#else
             int isum = 0;
             for (int l = 0; l < QK8_0; ++l) isum += tmp[j].qs[l];
             y4[i4].d[j+4] = (uint16_t) (int16_t) isum;
             memcpy(y4[i4].qs + QK8_0*j, tmp[j].qs, QK8_0);
-#endif
         }
     }
     for (int64_t i = 4*nb4; i < nb; ++i) {
         quantize_row_q8_0(x + QK8_0*i, tmp, QK8_0);
         y[i].d = tmp[0].d;
-#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
-        __m256i q = _mm256_loadu_si256((const __m256i *) tmp[0].qs);
-        int isum  = hsum8(_mm256_dpbusd_epi32(zero, ones, q));
-        y[i].s    = (int16_t) isum;
-        _mm256_storeu_si256((__m256i *) y[i].qs, q);
-#else
         int isum = 0;
         for (int l = 0; l < QK8_0; ++l) isum += tmp[0].qs[l];
         y[i].s = (int16_t) isum;
         memcpy(y[i].qs, tmp[0].qs, QK8_0);
-#endif
     }
+#endif
 }
 
 inline size_t iqk_activation_row_size(int activation_type, int64_t n) {
