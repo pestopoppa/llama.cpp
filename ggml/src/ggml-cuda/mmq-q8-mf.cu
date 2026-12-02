@@ -3876,6 +3876,135 @@ q8mf6_direct_m1_nosk_r8(const char * __restrict__ W, const uint32_t wbytes, cons
 #endif // defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
 }
 
+// WAVE 16B (GGML_HIP_Q8_MF6_NOSK_KSPLIT, default 4 when N <= 2048 && S >= 8): KW-wave (128/256-thread, 4 rows/WG)
+// split-K-in-LDS zero-atomic zero-ticket deterministic stage-packed Q8_0 M==1 GEMV for medium-N shapes like 35B-A3B
+// [2048, 4096] (512 WGs x 4 waves = 2,048 waves = 19.7 waves/CU instead of 4.92 waves/CU!). Zero barriers inside K-loop;
+// single __syncthreads() at kernel end reduces KW partial sums per row in 64 B LDS.
+template <int KW, int AUX>
+static __global__ void __launch_bounds__(KW * 64, 8 / (KW > 1 ? 1 : 1))
+q8mf6_direct_m1_nosk_ksplit(const char * __restrict__ W, const uint32_t wbytes, const float * __restrict__ src1,
+                            const int S, float * __restrict__ out) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+    static_assert(KW == 2 || KW == 4, "KW must be 2 or 4");
+    __shared__ __attribute__((aligned(16))) int   s_yq[KW][64];
+    __shared__ __attribute__((aligned(16))) float s_yd[KW][8];
+    __shared__ __attribute__((aligned(16))) float s_red[KW][4];
+
+    const int tid     = threadIdx.x;
+    const int w       = __builtin_amdgcn_readfirstlane(tid >> 6);
+    const int lane    = tid & 63;
+    const int b       = blockIdx.x;        // 4-row chunk index (0 .. N/4 - 1)
+    const int rt      = b >> 4;            // 64-row Q8MF_WSTAGE tile index
+    const int c16     = b & 15;            // 4-row chunk inside 64-row tile (0..15)
+
+    const int ks0     = (w * S) / KW;
+    const int ks1     = ((w + 1) * S) / KW;
+
+    constexpr uint32_t OOB = 0x80000000u;
+    const int      q       = lane & 3;
+    const bool     is_q1   = (q == 1);
+    const uint32_t sh      = (q & 2) ? 0u : 2u;
+    const int      bl      = (lane >> 1) & 7;
+    const int      hb      = lane & 1;
+    const int      sub_row = lane >> 4;
+    const uint32_t x4_off  = (uint32_t) (lane >> 2) * 68u + (uint32_t) q * 16u + ((q & 2) ? 4u : 0u);
+    const int      voff0   = (int) ((uint32_t) c16 * 1088u + x4_off);
+    const int      voff1   = is_q1 ? (voff0 + 16) : (int) OOB;
+
+    const q8mf_v4i wrsrc = q8mf_make_rsrc(W, wbytes);
+
+    struct regs {
+        q8mf_v4i w;
+        int      w4;
+        float4   v;
+    };
+
+    const uint32_t rt_base = (uint32_t) (rt * S) * Q8MF_WSTAGE;
+    int iks = ks0;
+    auto issue_next = [&](regs & R) __attribute__((always_inline)) {
+        const bool live = iks < ks1;
+        R.v = live ? *(const float4 *) (src1 + (int64_t) iks * 256 + lane * 4) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const int soff = live ? (int) (rt_base + (uint32_t) iks * Q8MF_WSTAGE) : 0;
+        R.w  = q8mf_buf_x4(wrsrc, live ? voff0 : (int) OOB, soff, AUX);
+        R.w4 = q8mf_buf_x1(wrsrc, live ? voff1 : (int) OOB, soff, AUX);
+        ++iks;
+    };
+
+    float acc = 0.0f;
+    auto step = [&](const regs & R) __attribute__((always_inline)) {
+        const float4 v = R.v;
+        float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+        asm volatile(
+            "s_nop 2\n\t"
+            "v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "s_nop 2\n\t"
+            "v_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+            "s_nop 2\n\t"
+            "v_max_f32_dpp %0, %0, %0 row_half_mirror row_mask:0xf bank_mask:0xf bound_ctrl:0"
+            : "+v"(amax));
+        const float d     = amax * (1.0f / 127.0f);
+        const float d_inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        int32_t q4 = 0;
+        if (amax > 0.0f) {
+            const uint32_t b0 = (uint32_t) (int8_t) (int) rintf(v.x * d_inv) & 0xffu;
+            const uint32_t b1 = (uint32_t) (int8_t) (int) rintf(v.y * d_inv) & 0xffu;
+            const uint32_t b2 = (uint32_t) (int8_t) (int) rintf(v.z * d_inv) & 0xffu;
+            const uint32_t b3 = (uint32_t) (int8_t) (int) rintf(v.w * d_inv) & 0xffu;
+            q4 = (int32_t) (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+        }
+        s_yq[w][lane] = q4;
+        if ((lane & 7) == 0) {
+            s_yd[w][lane >> 3] = d;
+        }
+        __builtin_amdgcn_wave_barrier();
+        const q8mf_v4i a  = *(const q8mf_v4i *) (s_yq[w] + bl * 8 + hb * 4);
+        const float    da = s_yd[w][bl];
+        q8mf6_dpp_dot_pair(R.w, R.w4, q, sh, a, da, acc);
+    };
+
+    regs R[2];
+    issue_next(R[0]);
+    asm volatile("" ::: "memory");
+    issue_next(R[1]);
+    asm volatile("" ::: "memory");
+
+    for (int ks = ks0; ks < ks1; ks += 2) {
+        step(R[0]);
+        issue_next(R[0]);
+        if (ks + 1 < ks1) {
+            step(R[1]);
+            issue_next(R[1]);
+        }
+    }
+
+    asm volatile(
+        "s_nop 1\n\t"
+        "v_add_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+        "s_nop 1\n\t"
+        "v_add_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+        "s_nop 1\n\t"
+        "v_add_f32_dpp %0, %0, %0 row_shr:4 row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+        "s_nop 1\n\t"
+        "v_add_f32_dpp %0, %0, %0 row_shr:8 row_mask:0xf bank_mask:0xf bound_ctrl:0"
+        : "+v"(acc));
+    if ((lane & 15) == 15) {
+        s_red[w][sub_row] = acc;
+    }
+    __syncthreads();
+    if (tid < 4) {
+        float tot = s_red[0][tid];
+#pragma unroll
+        for (int ww = 1; ww < KW; ++ww) {
+            tot += s_red[ww][tid];
+        }
+        out[4 * b + tid] = tot;
+    }
+#else
+    GGML_UNUSED(W); GGML_UNUSED(wbytes); GGML_UNUSED(src1); GGML_UNUSED(S); GGML_UNUSED(out);
+    NO_DEVICE_CODE;
+#endif // defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+}
+
 // GGML_HIP_Q8_MF6_NOSK_M1 (default 1; 0 = fall back to Stream-K q8mf6_direct_m1 for ABBA)
 static bool q8mf6_nosk_m1_on() {
     static const bool on = q8mf_env_int("GGML_HIP_Q8_MF6_NOSK_M1", 1) != 0;
@@ -3901,6 +4030,12 @@ static int q8mf6_nosk_r8_min_n() {
 
 static int q8mf6_nosk_r8_min_s() {
     static const int v = q8mf_env_int("GGML_HIP_Q8_MF6_NOSK_R8_MIN_S", 12);
+    return v;
+}
+
+// GGML_HIP_Q8_MF6_NOSK_KSPLIT (default 2: 2-wave K-split in LDS for N <= 2048 && S >= 8; 0/1 = 1-wave, 4 = 4-wave)
+static int q8mf6_nosk_ksplit() {
+    static const int v = q8mf_env_int("GGML_HIP_Q8_MF6_NOSK_KSPLIT", 2);
     return v;
 }
 
@@ -3951,12 +4086,28 @@ static void ggml_cuda_mul_mat_q8_mf6(ggml_backend_cuda_context & ctx, const ggml
     if (nosk_m1_ok) {
         const char *   W_d    = (const char *) src0->data;
         const uint32_t wbytes = (uint32_t) ggml_nbytes(src0);
-        if (q8mf6_nosk_r8_on() && N >= q8mf6_nosk_r8_min_n() && S >= q8mf6_nosk_r8_min_s()) {
+        const int      kw     = q8mf6_nosk_ksplit();
+        if (q8mf6_nosk_r8_on() && ((N >= q8mf6_nosk_r8_min_n() && S >= q8mf6_nosk_r8_min_s()) || N >= 65536)) {
             const dim3 grid(N / 8, 1, 1);
             if (cfg.slc) {
                 q8mf6_direct_m1_nosk_r8<2><<<grid, 64, 0, stream>>>(W_d, wbytes, (const float *) src1->data, S, (float *) dst->data);
             } else {
                 q8mf6_direct_m1_nosk_r8<0><<<grid, 64, 0, stream>>>(W_d, wbytes, (const float *) src1->data, S, (float *) dst->data);
+            }
+        } else if (N <= 2048 && S >= 8 && (kw == 2 || kw == 4)) {
+            const dim3 grid(N / 4, 1, 1);
+            if (kw == 4) {
+                if (cfg.slc) {
+                    q8mf6_direct_m1_nosk_ksplit<4, 2><<<grid, 256, 0, stream>>>(W_d, wbytes, (const float *) src1->data, S, (float *) dst->data);
+                } else {
+                    q8mf6_direct_m1_nosk_ksplit<4, 0><<<grid, 256, 0, stream>>>(W_d, wbytes, (const float *) src1->data, S, (float *) dst->data);
+                }
+            } else {
+                if (cfg.slc) {
+                    q8mf6_direct_m1_nosk_ksplit<2, 2><<<grid, 128, 0, stream>>>(W_d, wbytes, (const float *) src1->data, S, (float *) dst->data);
+                } else {
+                    q8mf6_direct_m1_nosk_ksplit<2, 0><<<grid, 128, 0, stream>>>(W_d, wbytes, (const float *) src1->data, S, (float *) dst->data);
+                }
             }
         } else {
             const dim3 grid(N / 4, 1, 1);
