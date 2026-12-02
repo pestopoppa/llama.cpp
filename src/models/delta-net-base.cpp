@@ -44,7 +44,9 @@ static bool llama_gdn_snap_inplace_for_layer(const ggml_tensor * ssm_states_all)
         return false;
     }
     ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
-    return dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
+    // Wave 23D: ggml_backend_cpu_buffer_type() has .device == NULL (.is_host == true), whereas GPU pinned host
+    // buffers carry a non-NULL GPU device; accept NULL or explicit CPU device when is_host is true.
+    return dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
 }
 
 std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_net_chunking(

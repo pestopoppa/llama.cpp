@@ -1688,16 +1688,50 @@ inline static void ggml_vec_norm_inv_f32(const int n, float * s, const float * x
     *s = 1.f/(*s);
 }
 
-inline static void ggml_vec_argmax_f32(const int n, int * s, const float * x) {
-    // DTREE-DEVICE-TREE-ACCEPT: first maximum (lowest index on ties), the host greedy rule (std::max_element) and the
-    // CUDA/HIP argmax_f32 rule; the previous MAX/== form returned the LAST maximum, so a CPU device-argmax accept could
-    // pick a different token than the host scan on an exact logit tie
-    float max = -INFINITY;
+inline static void ggml_vec_argmax_f32_val(const int n, float * out_max, int * out_idx, const float * x) {
+    // DTREE-DEVICE-TREE-ACCEPT: first maximum (lowest index on ties), matching std::max_element and CUDA/HIP argmax_f32.
+    float max_v = -INFINITY;
     int idx = 0;
-    for (int i = 0; i < n; ++i) {
-        if (x[i] > max) { max = x[i]; idx = i; }
+    int i = 0;
+#if defined(__AVX512F__)
+    if (n >= 16) {
+        __m512 vmax = _mm512_set1_ps(-INFINITY);
+        __m512i vidx = _mm512_setzero_si512();
+        __m512i vcur = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        const __m512i vstep = _mm512_set1_epi32(16);
+        for (; i + 16 <= n; i += 16) {
+            const __m512 xv = _mm512_loadu_ps(x + i);
+            const __mmask16 m = _mm512_cmp_ps_mask(xv, vmax, _CMP_GT_OQ);
+            if (m) {
+                vmax = _mm512_mask_mov_ps(vmax, m, xv);
+                vidx = _mm512_mask_blend_epi32(m, vidx, vcur);
+            }
+            vcur = _mm512_add_epi32(vcur, vstep);
+        }
+        float max_arr[16];
+        int32_t idx_arr[16];
+        _mm512_storeu_ps(max_arr, vmax);
+        _mm512_storeu_si512((__m512i *) idx_arr, vidx);
+        for (int k = 0; k < 16; ++k) {
+            const float mv = max_arr[k];
+            const int mi = idx_arr[k];
+            if (mv > max_v || (mv == max_v && mv > -INFINITY && mi < idx)) {
+                max_v = mv;
+                idx = mi;
+            }
+        }
     }
-    *s = idx;
+#endif
+    for (; i < n; ++i) {
+        if (x[i] > max_v) { max_v = x[i]; idx = i; }
+    }
+    *out_max = max_v;
+    *out_idx = idx;
+}
+
+inline static void ggml_vec_argmax_f32(const int n, int * s, const float * x) {
+    float max_v;
+    ggml_vec_argmax_f32_val(n, &max_v, s, x);
 }
 
 #ifdef __cplusplus

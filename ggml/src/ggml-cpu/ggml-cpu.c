@@ -3762,7 +3762,16 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
             } break;
         case GGML_OP_ARGMAX:
             {
-                n_tasks = MIN(n_threads, MAX(1, (int) node->src[0]->ne[1]));
+                // Wave 23B: parallel AVX-512 argmax for single-row wide tensors (e.g. 248,320 logits).
+                // Must use n_tasks = n_threads when calling ggml_barrier inside ggml_compute_forward_argmax_f32.
+                const char * env = getenv("GGML_CPU_ARGMAX_FAST");
+                const bool fast_on = (env == NULL || atoi(env) != 0);
+                if (fast_on && node->src[0]->type == GGML_TYPE_F32 &&
+                    node->src[0]->ne[1] == 1 && node->src[0]->ne[0] >= 16384 && n_threads > 1) {
+                    n_tasks = n_threads;
+                } else {
+                    n_tasks = MIN(n_threads, MAX(1, (int) node->src[0]->ne[1]));
+                }
             } break;
         case GGML_OP_MEAN_D1:
             {
@@ -3933,7 +3942,6 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_ROLL:
         case GGML_OP_ARANGE:
         case GGML_OP_TIMESTEP_EMBEDDING:
-        case GGML_OP_ARGSORT:
         case GGML_OP_TOP_K:
         case GGML_OP_FLASH_ATTN_EXT:
         case GGML_OP_FLASH_ATTN_BACK:
@@ -3942,6 +3950,11 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_LIGHTNING_INDEXER:
             {
                 n_tasks = n_threads;
+            } break;
+        case GGML_OP_ARGSORT:
+            {
+                // Wave 23C: ARGSORT splits over rows; avoid waking n_threads-1 idle workers when nr == 1 (decode).
+                n_tasks = MIN(n_threads, MAX(1, (int) ggml_nrows(node->src[0])));
             } break;
         case GGML_OP_RWKV_WKV6:
         case GGML_OP_GATED_LINEAR_ATTN:
@@ -4625,6 +4638,11 @@ struct ggml_cplan ggml_graph_plan(
                         cur += ggml_type_size(node->src[0]->type) * ne00 * ne01 * ne02 * ne03;
                         cur += ggml_type_size(node->src[0]->type) * ne10 * ne11 * ne12;
 
+                    } break;
+                case GGML_OP_ARGMAX:
+                    {
+                        // Wave 23B: per-thread {float val, int32_t idx} reduction slot (64B padded, zero false sharing).
+                        cur += (size_t) 64 * (size_t) n_tasks;
                     } break;
                 case GGML_OP_TOP_K:
                     {

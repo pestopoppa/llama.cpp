@@ -2152,6 +2152,14 @@ void ggml_compute_forward_moe_topk_norm(
 
 // ggml_compute_forward_argmax
 
+static bool ggml_cpu_argmax_fast_enabled(void) {
+    static const bool on = []() {
+        const char * s = getenv("GGML_CPU_ARGMAX_FAST");
+        return s == nullptr || atoi(s) != 0;
+    }();
+    return on;
+}
+
 static void ggml_compute_forward_argmax_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -2166,6 +2174,46 @@ static void ggml_compute_forward_argmax_f32(
 
     const size_t nb01 = src0->nb[1];
     const size_t nb0 = dst->nb[0];
+
+    // Wave 23B: parallel AVX-512 argmax across ne00 for single-row decode (e.g. 248,320 logits).
+    // All params->nth threads participate in the barrier; up to 16 threads scan disjoint slices.
+    if (ne01 == 1 && ne00 >= 16384 && params->nth > 1 &&
+        params->wdata != nullptr && params->wsize >= (size_t) params->nth * 64 &&
+        ggml_cpu_argmax_fast_enabled()) {
+        struct argmax_slot { float val; int32_t idx; };
+        const int ith = params->ith;
+        const int n_active = MIN(params->nth, 16);
+        if (ith < n_active) {
+            const float * src = (const float *) src0->data;
+            const int64_t chunk = (((ne00 + n_active - 1) / n_active + 15) / 16) * 16;
+            const int64_t i0 = MIN((int64_t) ith * chunk, ne00);
+            const int64_t i1 = MIN(i0 + chunk, ne00);
+            float lv = -INFINITY;
+            int li = 0;
+            if (i0 < i1) {
+                ggml_vec_argmax_f32_val((int)(i1 - i0), &lv, &li, src + i0);
+                li += (int) i0;
+            }
+            argmax_slot * slot = (argmax_slot *) ((char *) params->wdata + (size_t) ith * 64);
+            slot->val = lv;
+            slot->idx = (int32_t) li;
+        }
+        ggml_barrier(params->threadpool);
+        if (ith == 0) {
+            float best_v = -INFINITY;
+            int32_t best_i = 0;
+            for (int t = 0; t < n_active; ++t) {
+                const argmax_slot * slot = (const argmax_slot *) ((const char *) params->wdata + (size_t) t * 64);
+                // Slices are strictly increasing in index order, so strict '>' preserves lowest index on ties.
+                if (slot->val > best_v) {
+                    best_v = slot->val;
+                    best_i = slot->idx;
+                }
+            }
+            ((int32_t *) dst->data)[0] = best_i;
+        }
+        return;
+    }
 
     for (int64_t i1 = params->ith; i1 < ne01; i1 += params->nth) {
         float * src = (float *) ((char *) src0->data + i1*nb01);
@@ -10376,6 +10424,81 @@ static void ggml_compute_forward_pad_f32(
     const int32_t lp3 = ggml_get_op_params_i32(dst, 6);
     const int32_t rp3 = ggml_get_op_params_i32(dst, 7);
 
+    // Wave 23A: fast parallel memset/memcpy path for non-circular F32 pad (e.g. 248k-wide t_logits pad).
+    if constexpr (!circular_t) {
+        static const bool pad_fast_on = []() {
+            const char * s = getenv("GGML_CPU_PAD_FAST");
+            return s == nullptr || atoi(s) != 0;
+        }();
+        if (pad_fast_on && nb00 == sizeof(float) &&
+            lp0 >= 0 && rp0 >= 0 && lp1 >= 0 && rp1 >= 0 &&
+            lp2 >= 0 && rp2 >= 0 && lp3 >= 0 && rp3 >= 0 &&
+            ne0 >= lp0 + rp0 && ne1 >= lp1 + rp1 && ne2 >= lp2 + rp2 && ne3 >= lp3 + rp3) {
+            const int64_t nrows = ne1 * ne2 * ne3;
+            const int64_t body0 = lp0;
+            const int64_t body1 = ne0 - rp0;
+            if (nth > 1 && nrows < nth && ne0 >= 4096) {
+                const int64_t ncc_raw = (nth + nrows - 1) / nrows;
+                const int64_t cstep = MAX((int64_t) 64, (((ne0 + ncc_raw - 1) / ncc_raw + 15) / 16) * 16);
+                const int64_t ncc = (ne0 + cstep - 1) / cstep;
+                const int64_t nt = nrows * ncc;
+                const int64_t dt = (nt + nth - 1) / nth;
+                const int64_t t0 = dt * ith;
+                const int64_t t1 = MIN(t0 + dt, nt);
+                for (int64_t t = t0; t < t1; ++t) {
+                    const int64_t r  = t / ncc;
+                    const int64_t cc = t % ncc;
+                    const int64_t c0 = cc * cstep;
+                    const int64_t c1 = MIN(c0 + cstep, ne0);
+                    const int64_t i1 = r % ne1;
+                    const int64_t i2 = (r / ne1) % ne2;
+                    const int64_t i3 = r / (ne1 * ne2);
+                    float * drow = dst_ptr + r * ne0;
+                    if (i1 < lp1 || i1 >= ne1 - rp1 || i2 < lp2 || i2 >= ne2 - rp2 || i3 < lp3 || i3 >= ne3 - rp3) {
+                        memset(drow + c0, 0, (size_t)(c1 - c0) * sizeof(float));
+                    } else {
+                        const char * srow = (const char *) src0->data + (i3 - lp3)*nb03 + (i2 - lp2)*nb02 + (i1 - lp1)*nb01;
+                        if (c0 < body0) {
+                            const int64_t z1 = MIN(c1, body0);
+                            memset(drow + c0, 0, (size_t)(z1 - c0) * sizeof(float));
+                        }
+                        const int64_t b0 = MAX(c0, body0);
+                        const int64_t b1 = MIN(c1, body1);
+                        if (b0 < b1) {
+                            memcpy(drow + b0, srow + (size_t)(b0 - lp0) * sizeof(float), (size_t)(b1 - b0) * sizeof(float));
+                        }
+                        if (c1 > body1) {
+                            const int64_t z0 = MAX(c0, body1);
+                            memset(drow + z0, 0, (size_t)(c1 - z0) * sizeof(float));
+                        }
+                    }
+                }
+                return;
+            }
+            for (int64_t r = ith; r < nrows; r += nth) {
+                const int64_t i1 = r % ne1;
+                const int64_t i2 = (r / ne1) % ne2;
+                const int64_t i3 = r / (ne1 * ne2);
+                float * drow = dst_ptr + r * ne0;
+                if (i1 < lp1 || i1 >= ne1 - rp1 || i2 < lp2 || i2 >= ne2 - rp2 || i3 < lp3 || i3 >= ne3 - rp3) {
+                    memset(drow, 0, (size_t) ne0 * sizeof(float));
+                } else {
+                    const char * srow = (const char *) src0->data + (i3 - lp3)*nb03 + (i2 - lp2)*nb02 + (i1 - lp1)*nb01;
+                    if (lp0 > 0) {
+                        memset(drow, 0, (size_t) lp0 * sizeof(float));
+                    }
+                    if (body1 > body0) {
+                        memcpy(drow + body0, srow, (size_t)(body1 - body0) * sizeof(float));
+                    }
+                    if (rp0 > 0) {
+                        memset(drow + body1, 0, (size_t) rp0 * sizeof(float));
+                    }
+                }
+            }
+            return;
+        }
+    }
+
     // TODO: optimize
 
     for (int64_t i2 = 0; i2 < ne2; ++i2) {
@@ -10663,10 +10786,74 @@ static void ggml_compute_forward_argsort_f32(
 
     ggml_sort_order order = (ggml_sort_order) ggml_get_op_params_i32(dst, 0);
 
+    static const bool argsort_radix_on = []() {
+        const char * s = getenv("GGML_CPU_ARGSORT_RADIX");
+        return s == nullptr || atoi(s) != 0;
+    }();
+
     for (int64_t i = ith; i < nr; i += nth) {
         const float * src_data = (float *)((char *) src0->data + i*nb01);
 
         int32_t * dst_data = (int32_t *)((char *) dst->data + i*nb1);
+
+        // Wave 23C: branchless 8-bit LSB radix sort on (order_preserving_f32_key, idx) for router-sized rows (32..1024).
+        if (argsort_radix_on && ne0 >= 32 && ne0 <= 1024 &&
+            (order == GGML_SORT_ORDER_ASC || order == GGML_SORT_ORDER_DESC)) {
+            uint64_t buf0[1024];
+            uint64_t buf1[1024];
+            bool has_nan = false;
+            uint32_t k_or  = 0u;
+            uint32_t k_and = 0xFFFFFFFFu;
+            const uint32_t desc_mask = (order == GGML_SORT_ORDER_DESC) ? 0xFFFFFFFFu : 0u;
+            for (int64_t j = 0; j < ne0; ++j) {
+                uint32_t u;
+                memcpy(&u, src_data + j, sizeof(uint32_t));
+                if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+                    has_nan = true;
+                    break;
+                }
+                if (u == 0x80000000u) {
+                    u = 0u; // canonicalize -0.0f to +0.0f
+                }
+                const uint32_t flip = (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+                const uint32_t key  = flip ^ desc_mask;
+                k_or  |= key;
+                k_and &= key;
+                buf0[j] = ((uint64_t) key << 32) | (uint32_t) j;
+            }
+            if (!has_nan) {
+                const uint32_t k_diff = k_or ^ k_and;
+                uint64_t * src_buf = buf0;
+                uint64_t * dst_buf = buf1;
+                for (int p = 0; p < 4; ++p) {
+                    const int shift = 32 + p * 8;
+                    if (((k_diff >> (p * 8)) & 0xFFu) == 0u) {
+                        continue;
+                    }
+                    uint16_t cnt[256] = {};
+                    for (int64_t j = 0; j < ne0; ++j) {
+                        cnt[(src_buf[j] >> shift) & 0xFFu]++;
+                    }
+                    uint16_t sum = 0;
+                    for (int b = 0; b < 256; ++b) {
+                        const uint16_t c = cnt[b];
+                        cnt[b] = sum;
+                        sum += c;
+                    }
+                    for (int64_t j = 0; j < ne0; ++j) {
+                        const uint64_t v = src_buf[j];
+                        dst_buf[cnt[(v >> shift) & 0xFFu]++] = v;
+                    }
+                    uint64_t * tmp = src_buf;
+                    src_buf = dst_buf;
+                    dst_buf = tmp;
+                }
+                for (int64_t j = 0; j < ne0; ++j) {
+                    dst_data[j] = (int32_t) (src_buf[j] & 0xFFFFFFFFu);
+                }
+                continue;
+            }
+        }
 
         for (int64_t j = 0; j < ne0; j++) {
             dst_data[j] = j;
