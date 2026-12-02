@@ -17,6 +17,9 @@
 #include "ops.h"
 #include "ggml.h"
 #include "ggml-c27r6-defaults.h"
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 #include "gdn-conv-l2-fuse.h"
 #include "common.h"
 
@@ -1550,23 +1553,24 @@ static void ggml_cpu_lever_witness(const char * tag, const char * quiet_env, lon
 static bool ggml_cpu_router_bf16 = false;            // set once in ggml_cpu_init()
 static atomic_llong ggml_cpu_router_bf16_hits = 0;   // MUL_MATs served from a BF16 shadow
 static atomic_int   ggml_cpu_router_bf16_n    = 0;   // published shadow-table entries
+static size_t       ggml_cpu_router_bf16_min_bytes = (size_t) 1 << 20; // set in ggml_cpu_init(); smaller weights are L3-hot, skipped
+static bool         ggml_cpu_router_bf16_verbose   = false;            // GGML_ROUTER_BF16_VERBOSE=1: per-tensor stderr line
 static struct {
     const struct ggml_tensor * t;
     const void * data;
     size_t       nbytes;
-    uint64_t     fp;      // sampled content fingerprint: a recycled address with new data is a new entry
+    uint32_t     spot[4]; // O(1) spot-check words (w[0], w[n/3], w[2n/3], w[n-1]): a recycled address with new data is a new entry
     ggml_bf16_t * shadow; // NULL: matrix is not exactly BF16, keep F32
 } ggml_cpu_router_bf16_tab[GGML_ROUTER_BF16_MAX];
 
-static uint64_t ggml_cpu_router_bf16_fp(const struct ggml_tensor * t) {
+// 4 loads instead of the former 4097 strided reads per tensor per eval (a single-core DRAM-miss storm)
+static void ggml_cpu_router_bf16_spot(const struct ggml_tensor * t, uint32_t out[4]) {
     const uint32_t * w = (const uint32_t *) t->data;
-    const int64_t ne = ggml_nelements(t);
-    uint64_t h = 1469598103934665603ull;
-    for (int64_t k = 0; k < 4097; k++) {
-        const int64_t i = (ne - 1) * k / 4096;
-        h ^= w[i]; h *= 1099511628211ull;
-    }
-    return h;
+    const int64_t n = ggml_nelements(t);
+    out[0] = w[0];
+    out[1] = w[n / 3];
+    out[2] = w[2 * (n / 3)];
+    out[3] = w[n - 1];
 }
 
 static bool ggml_cpu_router_bf16_eligible(const struct ggml_tensor * node) {
@@ -1583,7 +1587,9 @@ static bool ggml_cpu_router_bf16_eligible(const struct ggml_tensor * node) {
            src1->ne[1] >= 1 && src1->ne[1] <= 32 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
            // no scalar leftovers: a K = 100 case differed from ggml_vec_dot_f32 in its leftover loop (FP
            // contraction is decided per loop by the compiler), so only whole GGML_F32_STEP rows are served
-           src0->ne[0] % 64 == 0;
+           src0->ne[0] % 64 == 0 &&
+           // tiny routers ([2560x1], [2560x48]) stay L3-hot in F32: a shadow only adds table/read overhead
+           ggml_nbytes(src0) >= ggml_cpu_router_bf16_min_bytes;
 }
 
 static int ggml_cpu_router_bf16_slot(const struct ggml_tensor * src0, bool * found) {
@@ -1616,15 +1622,16 @@ static void ggml_cpu_router_bf16_setup(const struct ggml_cgraph * g) {
             continue;
         }
         const struct ggml_tensor * src0 = node->src[0];
-        const uint64_t fp = ggml_cpu_router_bf16_fp(src0);
+        uint32_t spot[4];
+        ggml_cpu_router_bf16_spot(src0, spot);
         bool found = false;
         int  slot  = ggml_cpu_router_bf16_slot(src0, &found);
-        if (found && ggml_cpu_router_bf16_tab[slot].fp == fp) {
+        if (found && memcmp(ggml_cpu_router_bf16_tab[slot].spot, spot, sizeof(spot)) == 0) {
             continue;
         }
         ggml_critical_section_start();
         slot = ggml_cpu_router_bf16_slot(src0, &found);
-        if (found && ggml_cpu_router_bf16_tab[slot].fp != fp) {
+        if (found && memcmp(ggml_cpu_router_bf16_tab[slot].spot, spot, sizeof(spot)) != 0) {
             // same address, different contents (freed and reused): retire the entry (its shadow leaks)
             ggml_cpu_router_bf16_tab[slot].t = NULL;
             found = false;
@@ -1639,7 +1646,16 @@ static void ggml_cpu_router_bf16_setup(const struct ggml_cgraph * g) {
             }
             ggml_bf16_t * sh = NULL;
             if (exact) {
-                sh = (ggml_bf16_t *) ggml_aligned_malloc((size_t) ne * sizeof(ggml_bf16_t));
+                const size_t sh_bytes = (size_t) ne * sizeof(ggml_bf16_t);
+#if defined(__linux__)
+                // anonymous mmap inherits the process memory policy (numactl --interleave=all) page by page,
+                // unlike malloc, which would reuse thread 0's local heap arena (single NUMA node)
+                void * mp = mmap(NULL, sh_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                sh = (mp == MAP_FAILED) ? NULL : (ggml_bf16_t *) mp;
+#endif
+                if (sh == NULL) {
+                    sh = (ggml_bf16_t *) ggml_aligned_malloc(sh_bytes);
+                }
                 if (sh != NULL) {
                     for (int64_t k = 0; k < ne; k++) {
                         sh[k].bits = (uint16_t) (w[k] >> 16);
@@ -1649,10 +1665,10 @@ static void ggml_cpu_router_bf16_setup(const struct ggml_cgraph * g) {
             ggml_cpu_router_bf16_tab[n].t      = src0;
             ggml_cpu_router_bf16_tab[n].data   = src0->data;
             ggml_cpu_router_bf16_tab[n].nbytes = ggml_nbytes(src0);
-            ggml_cpu_router_bf16_tab[n].fp     = fp;
+            memcpy(ggml_cpu_router_bf16_tab[n].spot, spot, sizeof(spot));
             ggml_cpu_router_bf16_tab[n].shadow = sh;
             atomic_store_explicit(&ggml_cpu_router_bf16_n, n + 1, memory_order_release);
-            if (getenv("GGML_ROUTER_BF16_QUIET") == NULL) {
+            if (ggml_cpu_router_bf16_verbose && getenv("GGML_ROUTER_BF16_QUIET") == NULL) {
                 fprintf(stderr, "[router-bf16] %s %s [%" PRId64 " x %" PRId64 "]\n", src0->name,
                         sh ? "-> bf16 shadow" : "not exact bf16, keeps f32", src0->ne[0], src0->ne[1]);
             }
@@ -3233,7 +3249,7 @@ static bool ggml_cpu_node_is_solo(const struct ggml_tensor * node) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// AK-CPU-CONV-STATE-FWD (GGML_CONV_STATE_FWD, default OFF). The recurrent conv path is
+// AK-CPU-CONV-STATE-FWD (GGML_CONV_STATE_FWD, default ON, =0 disables). The recurrent conv path is
 //   R = GET_ROWS(conv_states_all, s_copy) -> T = RESHAPE(R) [d_conv-1, ch, n_seqs] ->
 //   C = CONCAT(T, transpose(x), dim 0) -> SSM_CONV ... ; CPY(view(C, last d_conv-1), cache row)
 // R is a pure copy of whole cache rows that only C reads. With the knob on, R is skipped (no compute,
@@ -3242,7 +3258,7 @@ static bool ggml_cpu_node_is_solo(const struct ggml_tensor * node) {
 // index is in range, and no compute node between R and C writes into any indexed cache row (the
 // conv-state CPY write-back depends on C, so it always runs after C has read the rows).
 // ---------------------------------------------------------------------------------------------
-static bool ggml_cpu_conv_state_fwd = false;       // set once in ggml_cpu_init()
+static bool ggml_cpu_conv_state_fwd = true;        // default ON; set once in ggml_cpu_init()
 static atomic_llong ggml_cpu_conv_fwd_total = 0;   // forwarded CONCAT nodes, process lifetime
 
 static inline bool ggml_cpu_node_conv_skipped(const struct ggml_tensor * t) {
@@ -3540,7 +3556,6 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                 case GGML_UNARY_OP_TANH:
                 case GGML_UNARY_OP_ELU:
                 case GGML_UNARY_OP_RELU:
-                case GGML_UNARY_OP_SIGMOID:
                 case GGML_UNARY_OP_HARDSWISH:
                 case GGML_UNARY_OP_HARDSIGMOID:
                 case GGML_UNARY_OP_EXP:
@@ -3552,6 +3567,12 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                 case GGML_UNARY_OP_TRUNC:
                     {
                         n_tasks = 1;
+                    } break;
+
+                case GGML_UNARY_OP_SIGMOID:
+                    {
+                        // apply_unary_op / rowfn split over (row, column-chunk) by ith/nth (INF-70 SYNC-10): safe to thread
+                        n_tasks = (ggml_nrows(node->src[0]) > 1 && ggml_nelements(node) >= 16384) ? n_threads : 1;
                     } break;
 
                 case GGML_UNARY_OP_GELU:
@@ -5782,6 +5803,14 @@ static void ggml_cpu_moe_wsum_compute(const struct ggml_compute_params * params,
     }
 }
 
+static bool ggml_cpu_sigmoid_mul_fuse_enabled(void) {
+    static int v = -1;
+    if (v < 0) {
+        v = ggml_c27r6_env_bool_default_on(getenv("GGML_CPU_SIGMOID_MUL_FUSE")) ? 1 : 0;
+    }
+    return v == 1;
+}
+
 static int ggml_cpu_try_fuse_ops(
         const struct ggml_cgraph * cgraph,
         const int node_n,
@@ -5796,6 +5825,45 @@ static int ggml_cpu_try_fuse_ops(
 
     if ((node->flags & (GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR)) != 0) {
         return 0;
+    }
+
+    // GGML_CPU_SIGMOID_MUL_FUSE (default ON, =0 disables): UNARY(SIGMOID, z) -> MUL(a, sig), elementwise,
+    // bit-identical to scalar 1/(1+expf(-z)) * a (skipped when GGML_VEC_SIGMOID selects the SIMD approximation)
+    if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID &&
+            node_n + 1 < cgraph->n_nodes && ggml_cpu_sigmoid_mul_fuse_enabled()) {
+        struct ggml_tensor * mul = cgraph->nodes[node_n + 1];
+        const struct ggml_tensor * z = node->src[0];
+        const struct ggml_tensor * a = NULL;
+        if (mul->op == GGML_OP_MUL) {
+            a = (mul->src[0] == node) ? mul->src[1] : (mul->src[1] == node ? mul->src[0] : NULL);
+        }
+        if (a && mul->src[0] != mul->src[1] && z->type == GGML_TYPE_F32 && a->type == GGML_TYPE_F32 &&
+                node->type == GGML_TYPE_F32 && mul->type == GGML_TYPE_F32 &&
+                ggml_node_get_use_count(cgraph, node_n) == 1 &&
+                (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && node->data != NULL &&
+                ggml_are_same_shape(a, z) && ggml_are_same_shape(mul, z) &&
+                ggml_is_contiguous(a) && ggml_is_contiguous(z) && ggml_is_contiguous(mul) &&
+                !ggml_cpu_mm_ranges_overlap(node, a) && !ggml_cpu_mm_ranges_overlap(node, mul)) {
+            const bool sole = true;
+            // mul may only alias a or z exactly (in place), never partially
+            const float * zp = (const float *) z->data;
+            const float * ap = (const float *) a->data;
+            float * mp = (float *) mul->data;
+            const bool alias_ok = (mp == ap || !ggml_cpu_mm_ranges_overlap(mul, a)) &&
+                                  (mp == zp || !ggml_cpu_mm_ranges_overlap(mul, z));
+            if (sole && alias_ok) {
+                const int64_t N     = ggml_nelements(mul);
+                const int64_t nchk  = (N + 15) / 16;
+                const int64_t per   = (nchk + params->nth - 1) / params->nth;
+                const int64_t i0    = MIN(N, per * params->ith * 16);
+                const int64_t i1    = MIN(N, (per * params->ith + per) * 16);
+                for (int64_t i = i0; i < i1; i++) {
+                    const float s = 1.f / (1.f + expf(-zp[i]));
+                    mp[i] = ap[i] * s;
+                }
+                return 1;
+            }
+        }
     }
 
     // AK-CPU-MOE-WSUM-FOLD: MUL(experts, weights) + the expert-sum ADD chain -> one pass, one barrier
@@ -7221,20 +7289,30 @@ void ggml_cpu_init(void) {
         }
 
         {
-            // AK-CPU-ROUTER-BF16: default OFF; =1 serves exact-BF16 F32 weight GEMVs from a BF16 shadow
+            // AK-CPU-ROUTER-BF16 (Wave 14A): default ON (O(1) 4-word check, >=1 MiB floor, mmap interleaved; =0 disables)
             const char * env = getenv("GGML_ROUTER_BF16");
-            ggml_cpu_router_bf16 = (env != NULL && atoi(env) != 0);
-            if (ggml_cpu_router_bf16 && getenv("GGML_ROUTER_BF16_QUIET") == NULL) {
+            ggml_cpu_router_bf16 = ggml_c27r6_default_router_bf16(env);
+            // =1: shadow only weights >= 1 MiB; =2, GGML_ROUTER_BF16_ALL=1 or GGML_ROUTER_BF16_MIN_BYTES=<n> lower/remove the floor
+            const char * mb  = getenv("GGML_ROUTER_BF16_MIN_BYTES");
+            const char * all = getenv("GGML_ROUTER_BF16_ALL");
+            if (mb != NULL && mb[0] != '\0') {
+                ggml_cpu_router_bf16_min_bytes = (size_t) strtoull(mb, NULL, 10);
+            } else if ((env != NULL && atoi(env) >= 2) || (all != NULL && atoi(all) != 0)) {
+                ggml_cpu_router_bf16_min_bytes = 0;
+            }
+            const char * vb = getenv("GGML_ROUTER_BF16_VERBOSE");
+            ggml_cpu_router_bf16_verbose = (vb != NULL && atoi(vb) != 0);
+            if (ggml_cpu_router_bf16 && ggml_cpu_router_bf16_verbose && getenv("GGML_ROUTER_BF16_QUIET") == NULL) {
                 fprintf(stderr, "[router-bf16] ROUTER_BF16 enabled\n");
             }
         }
 
         {
-            // AK-CPU-CONV-STATE-FWD: default OFF; =1 lets the conv CONCAT read the conv-state cache rows directly
+            // AK-CPU-CONV-STATE-FWD: default ON (bit-identical); GGML_CONV_STATE_FWD=0 disables
             const char * env = getenv("GGML_CONV_STATE_FWD");
-            ggml_cpu_conv_state_fwd = (env != NULL && atoi(env) != 0);
-            if (ggml_cpu_conv_state_fwd && getenv("GGML_CONV_STATE_FWD_QUIET") == NULL) {
-                fprintf(stderr, "[conv-state-fwd] CONV_STATE_FWD enabled\n");
+            ggml_cpu_conv_state_fwd = ggml_c27r6_default_conv_state_fwd(env);
+            if (ggml_cpu_conv_state_fwd) {
+                GGML_LOG_DEBUG("[conv-state-fwd] CONV_STATE_FWD enabled\n");
             }
         }
 

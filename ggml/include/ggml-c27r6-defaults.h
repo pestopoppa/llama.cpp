@@ -181,6 +181,15 @@ static inline bool ggml_c27r6_default_llama_qsa_idxk_cache(const char * e) {
     return ggml_c27r6_env_bool_default_on(e);
 }
 
+// Wave 14A: conv-state forwarding & BF16 router shadows (O(1) spot-check, >=1 MiB, mmap interleaved; =0 disables)
+static inline bool ggml_c27r6_default_conv_state_fwd(const char * e) {
+    return ggml_c27r6_env_bool_default_on(e);
+}
+
+static inline bool ggml_c27r6_default_router_bf16(const char * e) {
+    return ggml_c27r6_env_bool_default_on(e);
+}
+
 // ---------------------------------------------------------------------------
 // Regressed / experimental guards — MUST STAY DEFAULT-OFF (=0)
 // ---------------------------------------------------------------------------

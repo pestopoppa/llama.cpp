@@ -118,9 +118,10 @@ static int child() {
     return 0;
 }
 
+// extra: additional env assignments, e.g. "GGML_ROUTER_BF16_MIN_BYTES=0" (drops the 1 MiB floor for small shapes)
 static bool run_arm(const char * self, const char * val, std::map<std::string, std::string> & hashes,
-                    std::map<std::string, long long> & served) {
-    std::string cmd = std::string("GGML_ROUTER_BF16=") + val + " GGML_ROUTER_BF16_QUIET=1 '" + self + "' --child";
+                    std::map<std::string, long long> & served, const char * extra = "") {
+    std::string cmd = std::string("GGML_ROUTER_BF16=") + val + " " + extra + " GGML_ROUTER_BF16_QUIET=1 '" + self + "' --child";
     FILE * p = popen(cmd.c_str(), "r");
     if (!p) return false;
     char line[512];
@@ -139,9 +140,10 @@ int main(int argc, char ** argv) {
     if (argc > 1 && strcmp(argv[1], "--child") == 0) {
         return child();
     }
-    std::map<std::string, std::string> h0, h1;
-    std::map<std::string, long long> s0, s1;
-    if (!run_arm(argv[0], "0", h0, s0) || !run_arm(argv[0], "1", h1, s1)) {
+    std::map<std::string, std::string> h0, h1, h2;
+    std::map<std::string, long long> s0, s1, s2;
+    if (!run_arm(argv[0], "0", h0, s0) || !run_arm(argv[0], "1", h1, s1, "GGML_ROUTER_BF16_MIN_BYTES=0") ||
+        !run_arm(argv[0], "1", h2, s2)) {
         fprintf(stderr, "FAIL: child run failed\n");
         return 1;
     }
@@ -166,6 +168,25 @@ int main(int argc, char ** argv) {
             const bool expect = tc.expect_served || (getenv("GGML_ROWEXACT_N") && atoi(getenv("GGML_ROWEXACT_N")) >= tc.ncols && tc.ncols <= 8 && tc.exact && tc.K % 64 == 0);
             if (expect ? n != 2 : n != 0) {
                 fprintf(stderr, "FAIL: %s served %lld times with knob on (expected %d)\n", name.c_str(), n, expect ? 2 : 0);
+                bad++;
+            }
+        }
+    }
+    // default floor (GGML_ROUTER_BF16=1, MIN_BYTES unset): bit-exact, and weights < 1 MiB must be skipped
+    for (const auto & kv : h0) {
+        if (h2[kv.first] != kv.second) {
+            fprintf(stderr, "FAIL: %s off=%s on(default floor)=%s\n", kv.first.c_str(), kv.second.c_str(), h2[kv.first].c_str());
+            bad++;
+        }
+    }
+    for (const tcase & tc : CASES) {
+        for (int th : { 1, 4, 24 }) {
+            const std::string name = std::string(tc.name) + "/t" + std::to_string(th);
+            const bool small = (size_t) tc.K * (size_t) tc.N * sizeof(float) < ((size_t) 1 << 20);
+            const long long n = s2[name];
+            if (small ? n != 0 : n != s1[name]) {
+                fprintf(stderr, "FAIL: %s served %lld times with default 1 MiB floor (%s)\n", name.c_str(), n,
+                        small ? "expected 0: below floor" : "expected same as MIN_BYTES=0");
                 bad++;
             }
         }
