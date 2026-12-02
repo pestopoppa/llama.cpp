@@ -11887,7 +11887,7 @@ static bool ggml_cpu_try_flash_attn_ext_mqa512_f16(
         k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16) {
         return false;
     }
-    if (k->ne[0] != 512 || v->ne[0] != 512 || k->ne[1] <= 0 || q->ne[1] < 1 || q->ne[1] > 8) {
+    if (k->ne[0] != 512 || v->ne[0] != 512 || k->ne[1] <= 0 || q->ne[1] < 1 || q->ne[1] > 32) {
         return false;
     }
     if (q->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float) ||
@@ -12077,12 +12077,20 @@ static bool ggml_cpu_try_flash_attn_ext_mqa512_f16(
                     s6 = _mm512_fmadd_ps(kv, _mm512_loadu_ps(pq[6] + d), s6);
                     s7 = _mm512_fmadd_ps(kv, _mm512_loadu_ps(pq[7] + d), s7);
                 }
-                const float dots[8] = {
-                    _mm512_reduce_add_ps(s0), _mm512_reduce_add_ps(s1),
-                    _mm512_reduce_add_ps(s2), _mm512_reduce_add_ps(s3),
-                    _mm512_reduce_add_ps(s4), _mm512_reduce_add_ps(s5),
-                    _mm512_reduce_add_ps(s6), _mm512_reduce_add_ps(s7),
-                };
+                // 8-way SIMD horizontal reduction (16 vector ops instead of 8x _mm512_reduce_add_ps)
+                const __m256 a0 = _mm256_add_ps(_mm512_castps512_ps256(s0), _mm512_extractf32x8_ps(s0, 1));
+                const __m256 a1 = _mm256_add_ps(_mm512_castps512_ps256(s1), _mm512_extractf32x8_ps(s1, 1));
+                const __m256 a2 = _mm256_add_ps(_mm512_castps512_ps256(s2), _mm512_extractf32x8_ps(s2, 1));
+                const __m256 a3 = _mm256_add_ps(_mm512_castps512_ps256(s3), _mm512_extractf32x8_ps(s3, 1));
+                const __m256 a4 = _mm256_add_ps(_mm512_castps512_ps256(s4), _mm512_extractf32x8_ps(s4, 1));
+                const __m256 a5 = _mm256_add_ps(_mm512_castps512_ps256(s5), _mm512_extractf32x8_ps(s5, 1));
+                const __m256 a6 = _mm256_add_ps(_mm512_castps512_ps256(s6), _mm512_extractf32x8_ps(s6, 1));
+                const __m256 a7 = _mm256_add_ps(_mm512_castps512_ps256(s7), _mm512_extractf32x8_ps(s7, 1));
+                const __m256 q0123 = _mm256_hadd_ps(_mm256_hadd_ps(a0, a1), _mm256_hadd_ps(a2, a3));
+                const __m256 q4567 = _mm256_hadd_ps(_mm256_hadd_ps(a4, a5), _mm256_hadd_ps(a6, a7));
+                float dots[8];
+                _mm_storeu_ps(dots,     _mm_add_ps(_mm256_castps256_ps128(q0123), _mm256_extractf128_ps(q0123, 1)));
+                _mm_storeu_ps(dots + 4, _mm_add_ps(_mm256_castps256_ps128(q4567), _mm256_extractf128_ps(q4567, 1)));
                 const float mv = mv_buf[m];
                 if (logit_softcap != 0.0f) {
                     for (int h = 0; h < 8; ++h) {
@@ -12095,7 +12103,7 @@ static bool ggml_cpu_try_flash_attn_ext_mqa512_f16(
                 }
             }
 
-            // 2) Online block softmax for all 8 heads
+            // 2) Online block softmax for all 8 heads (16-wide AVX-512 fa_sp_exp_ps)
             float ms[8];
             bool any_active = false;
             for (int h = 0; h < 8; ++h) {
@@ -12111,7 +12119,20 @@ static bool ggml_cpu_try_flash_attn_ext_mqa512_f16(
                 }
                 any_active = true;
                 ms[h] = (M[h] == -INFINITY) ? 0.0f : expf(M[h] - Mnew);
-                const float bsum = (float) ggml_vec_soft_max_f32(nv, weights[h], scores[h], Mnew);
+                const __m512 vMnew = _mm512_set1_ps(Mnew);
+                __m512 vsum = _mm512_setzero_ps();
+                int m = 0;
+                for (; m + 16 <= nv; m += 16) {
+                    const __m512 vw = fa_sp_exp_ps(_mm512_sub_ps(_mm512_loadu_ps(scores[h] + m), vMnew));
+                    _mm512_storeu_ps(weights[h] + m, vw);
+                    vsum = _mm512_add_ps(vsum, vw);
+                }
+                float bsum = _mm512_reduce_add_ps(vsum);
+                for (; m < nv; ++m) {
+                    const float w = expf(scores[h][m] - Mnew);
+                    weights[h][m] = w;
+                    bsum += w;
+                }
                 S[h] = S[h] * ms[h] + bsum;
                 M[h] = Mnew;
             }
