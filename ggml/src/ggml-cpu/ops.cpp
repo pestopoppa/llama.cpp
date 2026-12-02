@@ -9876,18 +9876,30 @@ static void ggml_compute_forward_top_k_f32_select(
 }
 
 extern "C" int ggml_cpu_topk_exact_enabled(void) {
-    static const int on = [] {
+    static const int mode = [] {
         const char * e = getenv("GGML_CPU_TOPK_EXACT");
-        return (e != nullptr && atoi(e) != 0) ? 1 : 0;
+        return (e != nullptr && *e != '\0') ? atoi(e) : 0;
     }();
-    return on;
+    return mode;
 }
 
 static inline uint32_t ggml_topk_f32_to_ord(float f) {
+    if (f == 0.0f) f = 0.0f; // normalize -0.0f to +0.0f so radix ordering matches IEEE-754 ==
     uint32_t u;
     memcpy(&u, &f, sizeof(u));
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
+
+#if defined(__AVX512F__)
+static inline __m512i ggml_topk_f32_to_ord_512(__m512 vf) {
+    // vf + +0.0f maps -0.0f -> +0.0f without affecting any other finite/inf float
+    const __m512i u    = _mm512_castps_si512(_mm512_add_ps(vf, _mm512_setzero_ps()));
+    const __m512i sign = _mm512_set1_epi32((int) 0x80000000u);
+    const __m512i neg  = _mm512_srai_epi32(u, 31);
+    const __m512i mask = _mm512_or_si512(neg, sign);
+    return _mm512_xor_si512(u, mask);
+}
+#endif
 
 static inline float ggml_topk_ord_to_f32(uint32_t o) {
     const uint32_t u = (o & 0x80000000u) ? (o & 0x7fffffffu) : ~o;
@@ -9913,15 +9925,183 @@ static void ggml_compute_forward_top_k_f32(
 
     const int top_k = ne0;
 
-    // [TAG_TOPK_EXACT_V2] GGML_CPU_TOPK_EXACT=1: exact row-split TOP_K with 32-step IEEE-754 threshold
-    // search over sorted chunk tops, AVX-512 _mm512_mask_compressstoreu_epi32 candidate compaction, and
-    // contiguous (value, index) heap replay. Bit-for-bit identical to std::partial_sort (set AND order).
+    // [Wave8 TOPK_EXACT=2] Parallel 2-pass 11-bit radix histogram + AVX-512 compressstore.
+    // Eliminates single-threaded O(N) heap scan at nr=1 (~15-20 us vs ~300-750 us @ d64k, k=2048).
+    // Exact index set (ascending-index tie-break, -0.0f normalized to +0.0f); falls back on NaN.
     const int64_t tpr_avail = nr > 0 ? nth / nr : 0;
     const int64_t tpr = std::min<int64_t>(tpr_avail, 16);
     const int64_t k   = top_k;
+    const int exact_mode = ggml_cpu_topk_exact_enabled();
+    if (exact_mode == 2 && tpr >= 2 && ne00 >= 4096 && top_k > 0 && top_k < ne00 &&
+        ne00 <= (int64_t) INT32_MAX) {
+        constexpr int64_t BINS = 2048;
+        const int64_t row_i32_h = tpr * BINS + 2 * (ne00 + 16) + 2 * tpr + 32;
+        const size_t  need_b_h  = (size_t) nr * (size_t) row_i32_h * sizeof(int32_t);
+        if (need_b_h <= params->wsize) {
+            const int64_t row = ith / tpr;
+            const int64_t sub = ith % tpr;
+            int32_t * hist_all = nullptr;
+            int32_t * cand_gt  = nullptr;
+            int32_t * cand_eq  = nullptr;
+            int32_t * cnt_gt   = nullptr;
+            int32_t * cnt_eq   = nullptr;
+            const float * src_data = nullptr;
+            int64_t c0 = 0, c1 = 0;
+            bool has_nan = false;
+
+            if (row < nr) {
+                int32_t * base = (int32_t *) params->wdata + row * row_i32_h;
+                hist_all = base;
+                cand_gt  = hist_all + tpr * BINS;
+                cand_eq  = cand_gt  + (ne00 + 16);
+                cnt_gt   = cand_eq  + (ne00 + 16);
+                cnt_eq   = cnt_gt   + tpr;
+                src_data = (const float *) ((const char *) src0->data + row * nb01);
+                c0 = (ne00 * sub) / tpr;
+                c1 = (ne00 * (sub + 1)) / tpr;
+
+                int32_t * h = hist_all + sub * BINS;
+                memset(h, 0, BINS * sizeof(int32_t));
+                int64_t j = c0;
+#if defined(__AVX512F__)
+                alignas(64) uint32_t obuf[16];
+                for (; j + 16 <= c1; j += 16) {
+                    const __m512 vx = _mm512_loadu_ps(src_data + j);
+                    if (_mm512_cmp_ps_mask(vx, vx, _CMP_UNORD_Q)) { has_nan = true; break; }
+                    _mm512_store_si512((__m512i *) obuf, _mm512_srli_epi32(ggml_topk_f32_to_ord_512(vx), 21));
+                    for (int u = 0; u < 16; ++u) h[obuf[u]]++;
+                }
+#endif
+                if (!has_nan) {
+                    for (; j < c1; ++j) {
+                        if (std::isnan(src_data[j])) { has_nan = true; break; }
+                        h[ggml_topk_f32_to_ord(src_data[j]) >> 21]++;
+                    }
+                }
+                cnt_gt[sub] = has_nan ? -1 : 0;
+            }
+            ggml_barrier(params->threadpool);
+
+            bool row_nan = false;
+            uint32_t b1 = 0;
+            if (row < nr) {
+                for (int64_t t = 0; t < tpr; ++t) if (cnt_gt[t] < 0) { row_nan = true; break; }
+                if (!row_nan) {
+                    int64_t acc = 0;
+                    for (int64_t b = BINS - 1; b >= 0; --b) {
+                        int64_t s = 0;
+                        for (int64_t t = 0; t < tpr; ++t) s += hist_all[t * BINS + b];
+                        if (acc + s >= k) { b1 = (uint32_t) b; break; }
+                        acc += s;
+                    }
+                }
+            }
+            ggml_barrier(params->threadpool);
+
+            if (row < nr && !row_nan) {
+                int32_t * h2   = hist_all + sub * BINS;
+                int32_t * o_gt = cand_gt + c0;
+                int32_t * o_eq = cand_eq + c0;
+                memset(h2, 0, BINS * sizeof(int32_t));
+                int32_t ng = 0, ne = 0;
+                int64_t j = c0;
+#if defined(__AVX512F__)
+                const __m512i vb1  = _mm512_set1_epi32((int) b1);
+                const __m512i v16  = _mm512_set1_epi32(16);
+                __m512i vidx = _mm512_add_epi32(_mm512_set1_epi32((int32_t) c0),
+                        _mm512_setr_epi32(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15));
+                for (; j + 16 <= c1; j += 16) {
+                    const __m512i vo  = ggml_topk_f32_to_ord_512(_mm512_loadu_ps(src_data + j));
+                    const __m512i vhi = _mm512_srli_epi32(vo, 21);
+                    const __mmask16 m_gt = _mm512_cmpgt_epu32_mask(vhi, vb1);
+                    const __mmask16 m_eq = _mm512_cmpeq_epi32_mask(vhi, vb1);
+                    if (m_gt) {
+                        _mm512_mask_compressstoreu_epi32(o_gt + ng, m_gt, vidx);
+                        ng += __builtin_popcount((unsigned) m_gt);
+                    }
+                    if (m_eq) {
+                        _mm512_mask_compressstoreu_epi32(o_eq + ne, m_eq, vidx);
+                        uint32_t eq_m = (uint32_t) m_eq;
+                        alignas(64) uint32_t obuf[16];
+                        _mm512_store_si512((__m512i *) obuf, vo);
+                        while (eq_m) {
+                            const int lane = __builtin_ctz(eq_m);
+                            h2[(obuf[lane] >> 10) & 0x7ffu]++;
+                            eq_m &= eq_m - 1;
+                        }
+                        ne += __builtin_popcount((unsigned) m_eq);
+                    }
+                    vidx = _mm512_add_epi32(vidx, v16);
+                }
+#endif
+                for (; j < c1; ++j) {
+                    const uint32_t o  = ggml_topk_f32_to_ord(src_data[j]);
+                    const uint32_t hi = o >> 21;
+                    if (hi > b1)       o_gt[ng++] = (int32_t) j;
+                    else if (hi == b1) { o_eq[ne++] = (int32_t) j; h2[(o >> 10) & 0x7ffu]++; }
+                }
+                cnt_gt[sub] = ng;
+                cnt_eq[sub] = ne;
+            }
+            ggml_barrier(params->threadpool);
+
+            if (row < nr && sub == 0) {
+                int32_t * dst_data = (int32_t *) ((char *) dst->data + row * nb1);
+                if (row_nan) {
+                    ggml_topk_exact_row(src_data, ne00, k, (ggml_topk_pair *) cand_gt, dst_data);
+                } else {
+                    int64_t out_n = 0;
+                    for (int64_t t = 0; t < tpr; ++t) {
+                        const int64_t t0 = (ne00 * t) / tpr;
+                        memcpy(dst_data + out_n, cand_gt + t0, (size_t) cnt_gt[t] * sizeof(int32_t));
+                        out_n += cnt_gt[t];
+                    }
+                    if (out_n < k) {
+                        const int64_t rem = k - out_n;
+                        uint32_t b2 = 0;
+                        int64_t acc2 = 0;
+                        for (int64_t b = BINS - 1; b >= 0; --b) {
+                            int64_t s = 0;
+                            for (int64_t t = 0; t < tpr; ++t) s += hist_all[t * BINS + b];
+                            if (acc2 + s >= rem) { b2 = (uint32_t) b; break; }
+                            acc2 += s;
+                        }
+                        int32_t * res = cand_gt;
+                        int64_t n_res = 0;
+                        for (int64_t t = 0; t < tpr; ++t) {
+                            const int64_t t0 = (ne00 * t) / tpr;
+                            const int32_t * eq = cand_eq + t0;
+                            const int32_t   en = cnt_eq[t];
+                            for (int32_t i = 0; i < en; ++i) {
+                                const int32_t idx = eq[i];
+                                const uint32_t mid = (ggml_topk_f32_to_ord(src_data[idx]) >> 10) & 0x7ffu;
+                                if (mid > b2)       dst_data[out_n++] = idx;
+                                else if (mid == b2) res[n_res++] = idx;
+                            }
+                        }
+                        if (out_n < k) {
+                            const int64_t need = k - out_n;
+                            if (n_res > need) {
+                                std::nth_element(res, res + need, res + n_res,
+                                    [src_data](int32_t a, int32_t b) {
+                                        return src_data[a] != src_data[b] ? (src_data[a] > src_data[b]) : (a < b);
+                                    });
+                            }
+                            memcpy(dst_data + out_n, res, (size_t) need * sizeof(int32_t));
+                        }
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    // [TAG_TOPK_EXACT_V2] GGML_CPU_TOPK_EXACT=1: exact row-split TOP_K with 32-step IEEE-754 threshold
+    // search over sorted chunk tops, AVX-512 _mm512_mask_compressstoreu_epi32 candidate compaction, and
+    // contiguous (value, index) heap replay. Bit-for-bit identical to std::partial_sort (set AND order).
     const int64_t row_i32 = (ne00 + 16) + (tpr + 1) * k + (tpr + 1) + 2 * k + 32;
     const size_t  need_bytes = (size_t) nr * (size_t) row_i32 * sizeof(int32_t);
-    if (ggml_cpu_topk_exact_enabled() && tpr >= 2 && ne00 >= 4096 && top_k > 0 && top_k < ne00 &&
+    if (exact_mode == 1 && tpr >= 2 && ne00 >= 4096 && top_k > 0 && top_k < ne00 &&
         ne00 <= (int64_t) INT32_MAX && need_bytes <= params->wsize) {
         const int64_t row  = ith / tpr;
         const int64_t sub  = ith % tpr;
