@@ -2082,18 +2082,44 @@ static void ggml_compute_forward_moe_topk_norm_f32(
         const int32_t * ip = (const int32_t *) ((const char *) indices->data + it*nb1_indices);
 
         float maxv = -INFINITY;
-        for (int64_t e = 0; e < n_expert; e++) {
+        int64_t e0 = 0;
+#if defined(__AVX512F__)
+        // max is order-independent => vectorizing it is bit-exact
+        if (n_expert >= 16) {
+            __m512 vm = _mm512_set1_ps(-INFINITY);
+            for (; e0 + 16 <= n_expert; e0 += 16) {
+                vm = _mm512_max_ps(vm, _mm512_loadu_ps(lp + e0));
+            }
+            maxv = _mm512_reduce_max_ps(vm);
+        }
+#endif
+        for (int64_t e = e0; e < n_expert; e++) {
             maxv = MAX(maxv, lp[e]);
         }
 
+        // exp is computed once per expert (same expf, same sequential sum order => bit-identical) and reused
+        // for the selected entries instead of calling expf again.
+        constexpr int64_t EXP_CACHE_MAX = 1024;
+        float exp_cache[EXP_CACHE_MAX];
+        const bool use_cache = n_expert <= EXP_CACHE_MAX;
+
         float sum = 0.0f;
-        for (int64_t e = 0; e < n_expert; e++) {
-            sum += expf(lp[e] - maxv);
+        if (use_cache) {
+            for (int64_t e = 0; e < n_expert; e++) {
+                const float x = expf(lp[e] - maxv);
+                exp_cache[e] = x;
+                sum += x;
+            }
+        } else {
+            for (int64_t e = 0; e < n_expert; e++) {
+                sum += expf(lp[e] - maxv);
+            }
         }
 
         float wsum = 0.0f;
         for (int64_t j = 0; j < n_used; j++) {
-            const float w = expf(lp[ip[j]] - maxv) / sum;
+            const float ex = use_cache ? exp_cache[ip[j]] : expf(lp[ip[j]] - maxv);
+            const float w = ex / sum;
             *(float *) ((char *) dst->data + j*nb1_dst + it*nb2_dst) = w;
             wsum += w;
         }
@@ -14722,7 +14748,18 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
         const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v;
 #if defined(__AVX512F__)
         const bool gdn_fused_avx512 = (!kda && (S_v % 16) == 0);
-        const bool skip_init_copy   = (gdn_fused_avx512 && !src_pk && par_d == nullptr && n_tokens > 0);
+        // [AK-DTREE-2] a linear chain (par_d[t] == t-1 for every t) is the chain code path: treat it like par_d == nullptr
+        bool par_is_chain = (par_d == nullptr);
+        if (!par_is_chain) {
+            par_is_chain = true;
+            for (int64_t t = 0; t < n_tokens; ++t) {
+                if (par_d[iv3 * n_tokens + t] != t - 1) {
+                    par_is_chain = false;
+                    break;
+                }
+            }
+        }
+        const bool skip_init_copy   = (gdn_fused_avx512 && !src_pk && par_is_chain && n_tokens > 0);
 #else
         const bool skip_init_copy   = false;
 #endif
@@ -14857,7 +14894,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                 // Non-temporal streaming stores for write-only linear MTP snapshot buffers (par_d == nullptr)
                 // eliminate 540 MiB/step of RFO DRAM reads and preserve L3 residency for weights.
                 const bool do_snap = (curr_state_o != nullptr && curr_state_o != s_out);
-                const bool use_nt  = (do_snap && par_d == nullptr && (((uintptr_t) curr_state_o & 63u) == 0));
+                const bool use_nt  = (do_snap && par_is_chain && (((uintptr_t) curr_state_o & 63u) == 0));
 
                 for (int64_t j = 0; j < S_v; j += 4) {
                     const __m512 d0 = _mm512_set1_ps(delta[j + 0]);

@@ -26,6 +26,27 @@ bool llama_gdn_snap_inplace_enabled() {
     return on;
 }
 
+// Wave 14B: unset env => default ON for layers resident on the CPU device ONLY (the CUDA/HIP gated_delta_net kernel
+// takes its replay pv from src[7], not snap_dst). LLAMA_GDN_SNAP_INPLACE=0 is an explicit kill-switch; =1 forces on.
+// The layer's recurrent cache tensor lives on the layer's device, so its buffer type identifies CPU residency.
+static bool llama_gdn_snap_inplace_for_layer(const ggml_tensor * ssm_states_all) {
+    if (llama_gdn_snap_inplace_enabled()) {
+        return true;
+    }
+    if (getenv("LLAMA_GDN_SNAP_INPLACE") != nullptr) {
+        return false; // explicit 0 (or non-positive): kill-switch
+    }
+    if (ssm_states_all == nullptr || ssm_states_all->buffer == nullptr) {
+        return false;
+    }
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(ssm_states_all->buffer);
+    if (buft == nullptr || !ggml_backend_buft_is_host(buft)) {
+        return false;
+    }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    return dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
+}
+
 std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_net_chunking(
         ggml_tensor * q,
         ggml_tensor * k,
@@ -856,7 +877,8 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         (size_t) kv_head * row_size);
 
     // chain and tree verify alike: the served MTP verify is the AK-DTREE-2 tree op with chain parents
-    if (gdn_out->type == GGML_TYPE_F32 && ssm_states_all->type == GGML_TYPE_F32 && llama_gdn_snap_inplace_enabled()) {
+    if (gdn_out->type == GGML_TYPE_F32 && ssm_states_all->type == GGML_TYPE_F32 &&
+        llama_gdn_snap_inplace_for_layer(ssm_states_all)) {
         // [Q38FN-GDN-SNAP] the op itself fills dst; expanding gdn_out keeps it in the graph like the cpy did
         ggml_gated_delta_net_set_snap_dst(gdn_out, dst);
         ggml_build_forward_expand(gf, gdn_out);
