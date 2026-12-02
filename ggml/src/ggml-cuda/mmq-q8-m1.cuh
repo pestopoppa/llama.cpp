@@ -16,3 +16,24 @@ bool ggml_cuda_q8_m1_opt_try(
     const ggml_tensor * ids,
     ggml_tensor * dst,
     const ggml_cuda_mm_fusion_args_host * fusion);
+
+// MMID-Q8-PAIR (GGML_HIP_MMID_Q8_PAIR, default ON): persistent wave64 Q8_0 MoE MUL_MAT_ID for n_tokens <= 16 ONLY
+// (src1->ne[2] <= 16; n > 16 / prefill is never touched). n_tokens == 1 reads ids directly (zero compaction launch);
+// n_tokens in [2, 16] reuses the graph-epoch-cached mmid_compact_pairs_kernel output (expert weights streamed once
+// per pair of up to 4 tokens). Supports plain MUL_MAT_ID and fused gate+up+SwiGLU (no bias/scale/other GLU).
+// Pure shape/type/fusion predicate (no side effects). Same predicate gates ggml_cuda_q8_moe_pair_try.
+bool ggml_cuda_q8_moe_pair_fusion_eligible(
+    const ggml_tensor * src0,
+    const ggml_tensor * src1,
+    const ggml_tensor * ids,
+    const ggml_cuda_mm_fusion_args_host * fusion);
+
+// Executes the kernel(s) and returns true, or returns false with zero side effects (caller falls back).
+// `fusion` may be nullptr.
+bool ggml_cuda_q8_moe_pair_try(
+    ggml_backend_cuda_context & ctx,
+    const ggml_tensor * src0,
+    const ggml_tensor * src1,
+    const ggml_tensor * ids,
+    ggml_tensor * dst,
+    const ggml_cuda_mm_fusion_args_host * fusion);

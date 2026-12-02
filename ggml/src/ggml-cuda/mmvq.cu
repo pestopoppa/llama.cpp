@@ -4973,6 +4973,7 @@ void ggml_cuda_mul_mat_vec_q(
 #if defined(GGML_USE_HIP)
         const int dev_fuse = ggml_cuda_get_device();
         GGML_ASSERT( !ids || dst->ne[2] == 1 ||
+            ggml_cuda_q8_moe_pair_fusion_eligible(src0, src1, ids, fusion) ||
             ggml_cuda_mmid_compact_wpr_fusion_applies(
                 src0, src1, dst, fusion,
                 ggml_cuda_info().devices[dev_fuse].cc,
@@ -5040,6 +5041,10 @@ void ggml_cuda_mul_mat_vec_q(
     // Q8-BW-ROOFLINE-M1: fused-quantize full-coalesced M=1 Q8_0 GEMV (+ optional SwiGLU) on CDNA2.
     // Bypasses quantize_q8_1_1d launch + unaligned MMVQ path; GGML_HIP_Q8_M1_OPT=0 reverts cleanly below.
     if (ggml_cuda_q8_m1_opt_try(ctx, src0, src1, ids, dst, fusion)) {
+        return;
+    }
+    // MMID-Q8-PAIR: persistent wave64 Q8_0 MoE MUL_MAT_ID (+ fused gate+up+SwiGLU) for n_tokens <= 16 ONLY.
+    if (ggml_cuda_q8_moe_pair_try(ctx, src0, src1, ids, dst, fusion)) {
         return;
     }
 

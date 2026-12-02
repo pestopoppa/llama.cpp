@@ -485,3 +485,77 @@ void ggml_cuda_launch_mmid_compact_pairs(
     mmid_compact_pairs_kernel<<<grid, block, 0, stream>>>(
         ids, pairs, n_pairs, n_experts, n_tokens, n_expert_used, ids_stride, max_pairs);
 }
+
+bool ggml_cuda_mmid_compact_get_pairs(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * ids,
+        const int n_experts, const int n_tokens, const int n_expert_used, const int ids_stride,
+        ggml_cuda_pool_alloc<char> & fallback, cudaStream_t stream,
+        const mmid_compact_pair ** pairs_out, const uint32_t ** n_pairs_out, int * max_pairs_out) {
+    if (n_experts <= 0 || n_experts > MMID_COMPACT_MAX_EXPERTS || n_tokens <= 0 || n_tokens > MMID_COMPACT_MAX_TOKENS ||
+            n_expert_used <= 0 || n_expert_used > 65535) {
+        return false;
+    }
+    const int max_pairs = mmid_compact_max_pairs(n_experts, n_tokens, n_expert_used);
+    if (max_pairs <= 0 || max_pairs > MMID_COMPACT_HARD_MAX_PAIRS) {
+        return false;
+    }
+
+    void * buf = ctx.mmid_compact_buf;
+    bool using_persistent = (buf != nullptr);
+    if (!using_persistent) {
+        bool capturing = false;
+#ifdef USE_CUDA_GRAPH
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(stream, &cap));
+        capturing = cap != cudaStreamCaptureStatusNone;
+#endif
+        if (!capturing) {
+            if (cudaMalloc(&ctx.mmid_compact_buf, MMID_COMPACT_PERSISTENT_BYTES) == cudaSuccess) {
+                buf = ctx.mmid_compact_buf;
+                using_persistent = true;
+            } else {
+                (void) cudaGetLastError();
+                ctx.mmid_compact_buf = nullptr;
+            }
+        }
+        if (buf == nullptr) {
+            buf = fallback.alloc(MMID_COMPACT_PERSISTENT_BYTES);
+        }
+    }
+
+    mmid_compact_pair * pairs_ptr   = reinterpret_cast<mmid_compact_pair *>(buf);
+    uint32_t          * n_pairs_ptr = reinterpret_cast<uint32_t *>(
+        reinterpret_cast<char *>(buf) + static_cast<size_t>(MMID_COMPACT_HARD_MAX_PAIRS) * sizeof(mmid_compact_pair));
+
+    const bool cache_hit = using_persistent &&
+        ctx.mmid_compact_key        == ids &&
+        ctx.mmid_compact_data       == ids->data &&
+        ctx.mmid_compact_strm       == stream &&
+        ctx.mmid_compact_epoch      == ctx.graph_compute_epoch &&
+        ctx.mmid_compact_n_experts  == n_experts &&
+        ctx.mmid_compact_n_tokens   == n_tokens &&
+        ctx.mmid_compact_n_used     == n_expert_used &&
+        ctx.mmid_compact_ids_stride == ids_stride &&
+        ctx.mmid_compact_max_pairs  == max_pairs;
+
+    if (!cache_hit) {
+        ggml_cuda_launch_mmid_compact_pairs(
+            (const int32_t *) ids->data, pairs_ptr, n_pairs_ptr,
+            n_experts, n_tokens, n_expert_used, ids_stride, max_pairs, stream);
+        if (using_persistent) {
+            ctx.mmid_compact_key        = ids;
+            ctx.mmid_compact_data       = ids->data;
+            ctx.mmid_compact_strm       = stream;
+            ctx.mmid_compact_epoch      = ctx.graph_compute_epoch;
+            ctx.mmid_compact_n_experts  = n_experts;
+            ctx.mmid_compact_n_tokens   = n_tokens;
+            ctx.mmid_compact_n_used     = n_expert_used;
+            ctx.mmid_compact_ids_stride = ids_stride;
+            ctx.mmid_compact_max_pairs  = max_pairs;
+        }
+    }
+    *pairs_out     = pairs_ptr;
+    *n_pairs_out   = n_pairs_ptr;
+    *max_pairs_out = max_pairs;
+    return true;
+}

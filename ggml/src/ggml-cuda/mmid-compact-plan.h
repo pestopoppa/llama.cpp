@@ -80,6 +80,16 @@ MMID_COMPACT_HD uint32_t mmid_compact_entry_slot(const uint32_t packed) {
 //   npairs = sum_{e in active} ceil(c_e / G) = k + sum floor((c_e - 1) / G)
 //          <= k_max + floor((n_entries - k_max) / G),  where k_max = min(n_experts, n_entries)
 //   and simultaneously npairs <= n_experts * ceil(n_tokens / G).
+static inline bool ggml_mmid_compact_detail_default_on(const char * e) {
+    return e == nullptr || e[0] == '\0' || std::atoi(e) != 0;
+}
+
+// GGML_HIP_MMID_Q8_PAIR (default 1): persistent wave64 Q8_0 MoE MUL_MAT_ID for n_tokens <= 16 (mmq-q8-m1.cu).
+static inline bool ggml_cuda_mmid_q8_pair_enabled() {
+    static const bool v = ggml_mmid_compact_detail_default_on(std::getenv("GGML_HIP_MMID_Q8_PAIR"));
+    return v;
+}
+
 MMID_COMPACT_HD int mmid_compact_max_pairs(const int n_experts, const int n_tokens, const int n_expert_used) {
     if (n_experts <= 0 || n_tokens <= 0 || n_expert_used <= 0) {
         return 0;

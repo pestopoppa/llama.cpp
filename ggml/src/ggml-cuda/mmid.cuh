@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common.cuh"
 #include "mmid-compact-plan.h"
 
 void ggml_cuda_launch_mm_ids_helper(
@@ -25,3 +26,13 @@ void ggml_cuda_launch_mmid_compact_pairs(
         const int32_t * ids, mmid_compact_pair * pairs, uint32_t * n_pairs,
         int n_experts, int n_tokens, int n_expert_used, int ids_stride, int max_pairs,
         cudaStream_t stream);
+
+// Q8-PAIR helper: obtains (and graph-epoch caches) the on-device compacted expert-pair list for `ids`
+// (same cache keys as the compact WPR path in mmvq.cu, so gate/up/down nodes sharing one ids tensor
+// run mmid_compact_pairs_kernel exactly once per graph epoch). `fallback` backs the transient buffer
+// only when no persistent buffer exists (e.g. during graph capture). Returns false on invalid shapes.
+bool ggml_cuda_mmid_compact_get_pairs(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * ids,
+        int n_experts, int n_tokens, int n_expert_used, int ids_stride,
+        ggml_cuda_pool_alloc<char> & fallback, cudaStream_t stream,
+        const mmid_compact_pair ** pairs_out, const uint32_t ** n_pairs_out, int * max_pairs_out);

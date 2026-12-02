@@ -2099,7 +2099,8 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, cons
         // (gated by GGML_HIP_MMID_COMPACT_FUSE=1; =0 restores exact 243a429a9 behavior).
         if (fusion != nullptr && !bad_padding_clear && !bad_gate_padding_clear &&
             src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && src1->ne[1] > 0 &&
-            ggml_cuda_mmid_compact_wpr_fusion_applies(src0, src1, dst, fusion, cc, warp_size)) {
+            (ggml_cuda_mmid_compact_wpr_fusion_applies(src0, src1, dst, fusion, cc, warp_size) ||
+             ggml_cuda_q8_moe_pair_fusion_eligible(src0, src1, tensor->src[2], fusion))) {
             return true;
         }
 #else
@@ -2325,6 +2326,11 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
         static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
 #if defined(GGML_USE_HIP)
+        // MMID-Q8-PAIR: persistent wave64 Q8_0 MoE MUL_MAT_ID for n_tokens <= 16 ONLY (n > 16 / prefill untouched).
+        if (ggml_cuda_q8_moe_pair_try(ctx, src0, src1, ids, dst, nullptr)) {
+            ggml_cuda_log_mul_mat_route("Q8_MOE_PAIR", src0, src1, dst, cc, ne2);
+            return;
+        }
         // INK2-V3 CDNA2 Expert-Grouped Packed-Tail Compact WPR MUL_MAT_ID (GGML_HIP_MMID_COMPACT_WPR):
         // Default ON for B in [9, 32] (=2 enables [4, 32], =0 reverts cleanly to V2).
         if (ne03 == 1 && ne13 == 1 && ne3 == 1 &&
