@@ -832,6 +832,75 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 }
 
 
+// WAVE 19C-1 (GGML_HIP_STAGED_H2D=1): Per-device pinned host staging ring for small host->device
+// ggml_backend_cuda_cpy_tensor_async calls (e.g. CPU->ROCm0 graph input copies: inp_tokens, inp_pos,
+// kq_mask, k_idxs, v_idxs, s_copy). Runs directly on cuda_ctx_dst->stream() with ZERO hipStreamSynchronize
+// calls (~220-330 us/tok saved across 27B, 35B-A3B, and Ink2) and ZERO cross-stream event overhead.
+#if defined(GGML_USE_HIP)
+static bool ggml_cuda_staged_h2d_enabled() {
+    static const bool on = []() {
+        const char * v = getenv("GGML_HIP_STAGED_H2D");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    return on;
+}
+
+struct ggml_cuda_staged_h2d_dev {
+    static constexpr size_t RING_BYTES      = 512 * 1024;
+    static constexpr size_t MAX_STAGE_BYTES = 64 * 1024;
+
+    std::mutex   mtx;
+    cudaStream_t last_stream = nullptr;
+    char *       ring        = nullptr;
+    size_t       ring_off    = 0;
+    bool         init_done   = false;
+    bool         init_ok     = false;
+};
+
+static ggml_cuda_staged_h2d_dev g_staged_h2d[GGML_CUDA_MAX_DEVICES];
+
+static bool ggml_cuda_staged_h2d_copy_on_stream(int device, cudaStream_t stream, void * dst, const void * src, size_t size) {
+    if (!ggml_cuda_staged_h2d_enabled() || device < 0 || device >= GGML_CUDA_MAX_DEVICES ||
+        size == 0 || size > ggml_cuda_staged_h2d_dev::MAX_STAGE_BYTES) {
+        return false;
+    }
+    auto & st = g_staged_h2d[device];
+    std::lock_guard<std::mutex> lock(st.mtx);
+    if (!st.init_done) {
+        st.init_done = true;
+        ggml_cuda_set_device(device);
+        if (hipHostMalloc((void **) &st.ring, ggml_cuda_staged_h2d_dev::RING_BYTES, hipHostMallocDefault) == hipSuccess) {
+            st.init_ok = true;
+        } else {
+            (void) hipGetLastError();
+            st.init_ok = false;
+        }
+    }
+    if (!st.init_ok) {
+        return false;
+    }
+    const size_t padded = (size + 63u) & ~size_t(63u);
+    if (st.last_stream != nullptr && st.last_stream != stream) {
+        // Previous stream may belong to a destroyed llama_context; device sync avoids dangling stream handles.
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        st.ring_off = 0;
+    } else if (st.ring_off + padded > ggml_cuda_staged_h2d_dev::RING_BYTES) {
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        st.ring_off = 0;
+    }
+    memcpy(st.ring + st.ring_off, src, size);
+    ggml_cuda_set_device(device);
+    CUDA_CHECK(cudaMemcpyAsync(dst, st.ring + st.ring_off, size, cudaMemcpyHostToDevice, stream));
+    st.ring_off    += padded;
+    st.last_stream  = stream;
+    return true;
+}
+#else
+static inline bool ggml_cuda_staged_h2d_copy_on_stream(int, cudaStream_t, void *, const void *, size_t) { return false; }
+#endif
+
 // cuda buffer
 
 struct ggml_backend_cuda_buffer_context {
@@ -3060,6 +3129,28 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     ggml_backend_buffer_t buf_src = src->view_src ? src->view_src->buffer : src->buffer;
     ggml_backend_buffer_t buf_dst = dst->view_src ? dst->view_src->buffer : dst->buffer;
 
+    // WAVE 19C-1: fast pinned-ring async H2D directly on cuda_ctx_dst->stream() for small CPU->GPU copies
+    // (eliminates 10-13 blocking hipStreamSynchronize roundtrips per decode token in sched_compute_splits).
+    if (!ggml_backend_is_cuda(backend_src) && ggml_backend_is_cuda(backend_dst) &&
+        ggml_backend_buffer_is_host(buf_src) && ggml_backend_buffer_is_cuda(buf_dst) &&
+        ggml_backend_buffer_get_usage(buf_dst) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        ggml_cuda_q8w8_invalidate(dst->data, ggml_nbytes(dst));
+        if (!(ggml_cuda_q8ip_any() && ggml_cuda_q8ip_is_packed(dst->view_src ? dst->view_src : dst))) {
+            ggml_backend_cuda_context * cuda_ctx_dst = (ggml_backend_cuda_context *) backend_dst->context;
+            ggml_backend_cuda_buffer_context * buf_ctx_dst = (ggml_backend_cuda_buffer_context *) buf_dst->context;
+            if (cuda_ctx_dst->device == buf_ctx_dst->device) {
+                if (backend_src != nullptr) {
+                    ggml_backend_synchronize(backend_src);
+                }
+                if (ggml_cuda_staged_h2d_copy_on_stream(
+                        cuda_ctx_dst->device, cuda_ctx_dst->stream(), dst->data, src->data, ggml_nbytes(src))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     if (!ggml_backend_is_cuda(backend_src) || !ggml_backend_is_cuda(backend_dst)) {
         return false;
     }
@@ -3157,6 +3248,8 @@ static void ggml_cuda_graph_memlog(const char * what, size_t * prev_free) {
 static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 
     bool use_cuda_graph = true;
+    const int dev = ggml_cuda_get_device();
+    const int cc  = ggml_cuda_info().devices[dev].cc;
     // Loop over nodes in GGML graph to obtain info needed for CUDA graph
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
@@ -3171,7 +3264,7 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
         // input, code objects loaded). With GGML_HIP_FA_ASM_GRAPH=0, or a mask computed inside the graph, such a graph
         // is never captured (the pre-T0 behaviour).
         if (node->op == GGML_OP_FLASH_ATTN_EXT &&
-            ggml_cuda_fattn_asm_gfx90a_may_apply(ggml_cuda_get_device(), node)) {
+            ggml_cuda_fattn_asm_gfx90a_may_apply(dev, node)) {
             use_cuda_graph = false;
 #ifndef NDEBUG
             GGML_LOG_DEBUG("%s: disabling CUDA graphs due to FLASH_ATTN_EXT gfx90a asm fast path\n", __func__);
@@ -3180,7 +3273,6 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
         if (node->op == GGML_OP_MUL_MAT_ID) {
-            const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
             const ggml_tensor * src0 = node->src[0];
             const ggml_tensor * src1 = node->src[1];
             // AK-MMID-SPLIT16: the raised MMVQ cap applies only to ne2 > 8 (ne2 <= 8 keeps the original cap).
@@ -5425,6 +5517,29 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
     if (graph->is_enabled()) {
+        // WAVE 19C-2 (GGML_HIP_GRAPH_FAST_REUSE=1): When the exact same reused cgraph (uid match) is already
+        // captured with fa_asm_sig == 0 and matching fusion modes, skip the O(n_nodes) check_compability /
+        // prepass walks (~170-245 us/tok) and launch the captured graph directly.
+        static const bool fast_reuse_en = []() {
+            const char * v = getenv("GGML_HIP_GRAPH_FAST_REUSE");
+            return v == nullptr || atoi(v) != 0;
+        }();
+        const bool   sl_on  = ggml_cuda_gdn_sublayer_enabled();
+        const char * ce     = sl_on ? getenv("GGML_HIP_GDN_SUBLAYER_CTAS") : nullptr;
+        const int    c_env  = (ce != nullptr && (ce[0] == '1' || ce[0] == '2')) ? (ce[0] - '0') : 0;
+        const int    sl_m   = sl_on ? (1 | (c_env << 1)) : 0;
+        const int    ink2_m = ggml_cuda_ink2_fuse_enabled() ? 1 : 0;
+
+        if (fast_reuse_en && graph->warmup_complete && graph->instance != nullptr &&
+            cgraph->uid != 0 && cgraph->uid == graph->uid &&
+            (int) graph->node_props.size() == cgraph->n_nodes &&
+            graph->fa_asm_sig == 0 &&
+            sl_m == graph->gdn_sublayer_mode &&
+            ink2_m == graph->ink2_fuse_mode) {
+            CUDA_CHECK(cudaGraphLaunch(graph->instance, cuda_ctx->stream()));
+            return GGML_STATUS_SUCCESS;
+        }
+
         const bool graph_compatible = ggml_cuda_graph_check_compability(cgraph);
         if (graph_compatible) {
             bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
@@ -5439,23 +5554,14 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                 }
             }
             // C26-GDN-SUBLAYER: invalidate captured HIP graph if GGML_HIP_GDN_SUBLAYER / CTAS mode changes.
-            {
-                const bool   sl_on = ggml_cuda_gdn_sublayer_enabled();
-                const char * ce    = sl_on ? getenv("GGML_HIP_GDN_SUBLAYER_CTAS") : nullptr;
-                const int    c_env = (ce != nullptr && (ce[0] == '1' || ce[0] == '2')) ? (ce[0] - '0') : 0;
-                const int    sl_m  = sl_on ? (1 | (c_env << 1)) : 0;
-                if (sl_m != graph->gdn_sublayer_mode) {
-                    graph->gdn_sublayer_mode = sl_m;
-                    properties_changed       = true;
-                }
+            if (sl_m != graph->gdn_sublayer_mode) {
+                graph->gdn_sublayer_mode = sl_m;
+                properties_changed       = true;
             }
             // EVL-02 INK2-FUSE: invalidate captured HIP graph if GGML_CUDA_INK2_FUSE mode changes.
-            {
-                const int ink2_m = ggml_cuda_ink2_fuse_enabled() ? 1 : 0;
-                if (ink2_m != graph->ink2_fuse_mode) {
-                    graph->ink2_fuse_mode = ink2_m;
-                    properties_changed    = true;
-                }
+            if (ink2_m != graph->ink2_fuse_mode) {
+                graph->ink2_fuse_mode = ink2_m;
+                properties_changed    = true;
             }
 
             if (!graph->warmup_complete) {

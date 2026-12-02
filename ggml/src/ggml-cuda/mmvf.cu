@@ -4,6 +4,71 @@
 #include "mmvf.cuh"
 #include "convert.cuh"
 
+// WAVE 19B (GGML_HIP_MMVF_CDNA_M1=1): 1-wave64 zero-LDS zero-barrier 16B-vectorized M=1 GEMV for CDNA2.
+template <typename T>
+__launch_bounds__(64, 8)
+static __global__ void mul_mat_vec_f_cdna_m1(
+        const T * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst,
+        const int ncols, const int64_t stride_row) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+    const int row  = (int) blockIdx.x;
+    const int lane = (int) threadIdx.x;
+    const T * x_row = x + (int64_t) row * stride_row;
+    float sum = 0.0f;
+
+    if constexpr (std::is_same_v<T, float>) {
+        const float4 * x4 = (const float4 *) x_row;
+        const float4 * y4 = (const float4 *) y;
+        const int n4 = ncols >> 2;
+        for (int k = lane; k < n4; k += 64) {
+            const float4 xv = x4[k];
+            const float4 yv = y4[k];
+            sum = fmaf(xv.x, yv.x, fmaf(xv.y, yv.y, fmaf(xv.z, yv.z, fmaf(xv.w, yv.w, sum))));
+        }
+    } else if constexpr (std::is_same_v<T, half>) {
+        const uint4  * x8 = (const uint4  *) x_row;
+        const float4 * y4 = (const float4 *) y;
+        const int n8 = ncols >> 3;
+        for (int k = lane; k < n8; k += 64) {
+            const uint4  raw = x8[k];
+            const float4 y0  = y4[2 * k];
+            const float4 y1  = y4[2 * k + 1];
+            const float2 h0  = __half22float2(*reinterpret_cast<const half2 *>(&raw.x));
+            const float2 h1  = __half22float2(*reinterpret_cast<const half2 *>(&raw.y));
+            const float2 h2  = __half22float2(*reinterpret_cast<const half2 *>(&raw.z));
+            const float2 h3  = __half22float2(*reinterpret_cast<const half2 *>(&raw.w));
+            sum = fmaf(h0.x, y0.x, fmaf(h0.y, y0.y, fmaf(h1.x, y0.z, fmaf(h1.y, y0.w, sum))));
+            sum = fmaf(h2.x, y1.x, fmaf(h2.y, y1.y, fmaf(h3.x, y1.z, fmaf(h3.y, y1.w, sum))));
+        }
+    } else {
+        const uint4  * x8 = (const uint4  *) x_row;
+        const float4 * y4 = (const float4 *) y;
+        const int n8 = ncols >> 3;
+        for (int k = lane; k < n8; k += 64) {
+            const uint4  raw = x8[k];
+            const float4 y0  = y4[2 * k];
+            const float4 y1  = y4[2 * k + 1];
+            sum = fmaf(__uint_as_float(raw.x << 16),          y0.x,
+                  fmaf(__uint_as_float(raw.x & 0xFFFF0000u),  y0.y,
+                  fmaf(__uint_as_float(raw.y << 16),          y0.z,
+                  fmaf(__uint_as_float(raw.y & 0xFFFF0000u),  y0.w, sum))));
+            sum = fmaf(__uint_as_float(raw.z << 16),          y1.x,
+                  fmaf(__uint_as_float(raw.z & 0xFFFF0000u),  y1.y,
+                  fmaf(__uint_as_float(raw.w << 16),          y1.z,
+                  fmaf(__uint_as_float(raw.w & 0xFFFF0000u),  y1.w, sum))));
+        }
+    }
+
+    sum = warp_reduce_sum<64, true>(sum);
+    if (lane == 0) {
+        dst[row] = sum;
+    }
+#else
+    GGML_UNUSED_VARS(x, y, dst, ncols, stride_row);
+    NO_DEVICE_CODE;
+#endif
+}
+
 template <typename T, typename type_acc, int ncols_dst, int block_size, bool has_fusion = false, bool is_multi_token_id = false>
 static __global__ void mul_mat_vec_f(
         const T * x_ptr, const float * y_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
@@ -735,6 +800,34 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
     const int64_t stride_channel_y   = ids ? s11  : s12;
 
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
+
+#if defined(GGML_USE_HIP)
+    // WAVE 19B (GGML_HIP_MMVF_CDNA_M1=1): 1-wave64 zero-LDS zero-barrier 16B-vectorized M=1 GEMV on CDNA2.
+    // Eliminates 2-wave LDS + __syncthreads() + narrow 4B/8B loads on Ink2 bf16/f32 & 35B-A3B f32 routers.
+    static const bool cdna_m1_en = []() {
+        const char * v = getenv("GGML_HIP_MMVF_CDNA_M1");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    if (cdna_m1_en && GGML_CUDA_CC_IS_CDNA2(cc) && ncols_dst == 1 && ids == nullptr && fusion == nullptr &&
+        ne02 == 1 && ne12 == 1 && ne03 == 1 && ne13 == 1 &&
+        (((uintptr_t) src0->data) & 15u) == 0 && (((uintptr_t) src1->data) & 15u) == 0) {
+        if (src0->type == GGML_TYPE_F32 && (ne00 & 3) == 0 && (s01 & 3) == 0) {
+            mul_mat_vec_f_cdna_m1<float><<<(unsigned) ne01, 64, 0, ctx.stream()>>>(
+                (const float *) src0->data, src1_d, dst_d, (int) ne00, s01);
+            return;
+        }
+        if (src0->type == GGML_TYPE_F16 && prec == GGML_PREC_F32 && (ne00 & 7) == 0 && (s01 & 7) == 0) {
+            mul_mat_vec_f_cdna_m1<half><<<(unsigned) ne01, 64, 0, ctx.stream()>>>(
+                (const half *) src0->data, src1_d, dst_d, (int) ne00, s01);
+            return;
+        }
+        if (src0->type == GGML_TYPE_BF16 && (ne00 & 7) == 0 && (s01 & 7) == 0) {
+            mul_mat_vec_f_cdna_m1<nv_bfloat16><<<(unsigned) ne01, 64, 0, ctx.stream()>>>(
+                (const nv_bfloat16 *) src0->data, src1_d, dst_d, (int) ne00, s01);
+            return;
+        }
+    }
+#endif
 
     switch (src0->type) {
         case GGML_TYPE_F32: {
