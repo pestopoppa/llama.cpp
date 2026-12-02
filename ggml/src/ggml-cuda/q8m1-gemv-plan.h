@@ -85,13 +85,13 @@ static inline q8m1_launch_plan q8m1_make_plan(
     if (wbytes <= 0 || wbytes >= 0x7fff0000ll - nb01) {
         return p;
     }
-    int yt = has_gate ? 2 : (ne01 > 8192 ? 4 : 2);
-    if (!has_gate && (yt_override == 2 || yt_override == 4)) {
+    int yt = has_gate ? (ne01 <= 1024 ? 1 : 2) : (ne01 > 8192 ? 4 : (ne01 <= 512 ? 1 : 2));
+    if (!has_gate && (yt_override == 1 || yt_override == 2 || yt_override == 4)) {
         yt = yt_override;
     }
     const int64_t rows_per_wg    = (int64_t) Q8M1_NWAVES * yt;
     const int64_t n_wg_tiles     = (ne01 + rows_per_wg - 1) / rows_per_wg;
-    const int     occ_wgs        = (has_gate || yt == 4) ? 6 : 8;
+    const int     occ_wgs        = ((has_gate && yt >= 2) || yt == 4) ? 6 : 8;
     const int     resident_wgs   = occ_wgs * (ncu > 0 ? ncu : 1);
     const int64_t persist_thresh = (int64_t) 4 * resident_wgs;
     // Launch 1 WG per tile for all standard transformer layers (dynamic HW load balance, zero tail cliff);

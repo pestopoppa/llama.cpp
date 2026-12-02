@@ -2625,7 +2625,10 @@ static bool ggml_cuda_i8pc_f16_direct_overlap(const ggml_tensor * a, const ggml_
 static bool ggml_cuda_try_i8pc_f16_direct(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     static const bool enabled = [] {
         const char * env = getenv("GGML_HIP_I8PC_F16_DIRECT");
-        return env && strcmp(env, "1") == 0;
+        if (env && *env) {
+            return strcmp(env, "0") != 0;
+        }
+        return ggml_c27r6_default_hip_i8pc(getenv("GGML_HIP_I8PC"));
     }();
     if (!enabled || dst->op != GGML_OP_MUL_MAT || ctx.curr_stream_no != 0) {
         return false;
@@ -2643,7 +2646,7 @@ static bool ggml_cuda_try_i8pc_f16_direct(ggml_backend_cuda_context & ctx, ggml_
     const int64_t m = src0->ne[1];
     const int64_t n = src1->ne[1];
     if ((k != 5120 && k != 6144 && k != 17408) || m <= 0 || m > INT_MAX || m % 64 != 0 ||
-            (n != 256 && n != 508 && n != 512) || src1->ne[0] != k || dst->ne[0] != m || dst->ne[1] != n) {
+            n < 129 || src1->ne[0] != k || dst->ne[0] != m || dst->ne[1] != n) {
         return false;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
@@ -3823,6 +3826,137 @@ static __global__ void k_shexp_gate_mul_add_f32(
 #endif
 }
 
+static bool ggml_cuda_shexp_norm_fuse_enabled() {
+    static const bool on = []() {
+        const char * v = getenv("GGML_HIP_SHEXP_NORM_FUSE");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    return on;
+}
+
+__launch_bounds__(512, 2)
+static __global__ void k_shexp_gate_add_rms_norm_mul_f32(
+        const float * __restrict__ w,
+        const float * __restrict__ x,
+        const float * __restrict__ shexp_out,
+        const float * __restrict__ moe_out,
+        const float * __restrict__ residual,
+        const float * __restrict__ norm_w,
+        float * __restrict__       dst_res,
+        float * __restrict__       dst_norm,
+        const int                  E,
+        const float                eps) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+    __shared__ float s_w[8];
+    const int     t    = (int) blockIdx.x;
+    const int     tid  = (int) threadIdx.x;
+    const int     warp = tid >> 6;
+    const int     lane = tid & 63;
+    const int     E4   = E >> 2;
+    const int64_t off  = (int64_t) t * E;
+
+    const float4 * w4  = (const float4 *) w;
+    const float4 * x4  = (const float4 *) (x + off);
+    const float4 * s4  = (const float4 *) (shexp_out + off);
+    const float4 * m4  = (const float4 *) (moe_out   + off);
+    const float4 * r4  = (const float4 *) (residual  + off);
+    const float4 * nw4 = (const float4 *) norm_w;
+    float4       * dr4 = (float4 *)       (dst_res   + off);
+    float4       * dn4 = (float4 *)       (dst_norm  + off);
+
+    if (E4 <= 512) {
+        float acc = 0.0f;
+        float4 sv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 mv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 rv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 nw = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (tid < E4) {
+            const float4 wv = w4[tid];
+            const float4 xv = x4[tid];
+            sv = s4[tid];
+            mv = m4[tid];
+            rv = r4[tid];
+            nw = nw4[tid];
+            acc = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, wv.w * xv.w)));
+        }
+        acc = warp_reduce_sum<64, true>(acc);
+        if (lane == 0) {
+            s_w[warp] = acc;
+        }
+        __syncthreads();
+
+        const float dot  = (s_w[0] + s_w[1]) + (s_w[2] + s_w[3]) + (s_w[4] + s_w[5]) + (s_w[6] + s_w[7]);
+        const float gate = 1.0f / (1.0f + expf(-dot));
+
+        float4 reg = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float  ss  = 0.0f;
+        if (tid < E4) {
+            reg.x = rv.x + fmaf(sv.x, gate, mv.x);
+            reg.y = rv.y + fmaf(sv.y, gate, mv.y);
+            reg.z = rv.z + fmaf(sv.z, gate, mv.z);
+            reg.w = rv.w + fmaf(sv.w, gate, mv.w);
+            dr4[tid] = reg;
+            ss = fmaf(reg.x, reg.x, fmaf(reg.y, reg.y, fmaf(reg.z, reg.z, reg.w * reg.w)));
+        }
+        ss = warp_reduce_sum<64, true>(ss);
+        __syncthreads();
+        if (lane == 0) {
+            s_w[warp] = ss;
+        }
+        __syncthreads();
+        const float sum_sq = (s_w[0] + s_w[1]) + (s_w[2] + s_w[3]) + (s_w[4] + s_w[5]) + (s_w[6] + s_w[7]);
+        const float scale  = rsqrtf(sum_sq / (float) E + eps);
+        if (tid < E4) {
+            dn4[tid] = make_float4(scale * reg.x * nw.x, scale * reg.y * nw.y, scale * reg.z * nw.z, scale * reg.w * nw.w);
+        }
+    } else {
+        float acc = 0.0f;
+        for (int e4 = tid; e4 < E4; e4 += 512) {
+            const float4 wv = w4[e4];
+            const float4 xv = x4[e4];
+            acc = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, acc))));
+        }
+        acc = warp_reduce_sum<64, true>(acc);
+        if (lane == 0) {
+            s_w[warp] = acc;
+        }
+        __syncthreads();
+        const float dot  = (s_w[0] + s_w[1]) + (s_w[2] + s_w[3]) + (s_w[4] + s_w[5]) + (s_w[6] + s_w[7]);
+        const float gate = 1.0f / (1.0f + expf(-dot));
+
+        float ss = 0.0f;
+        for (int e4 = tid; e4 < E4; e4 += 512) {
+            const float4 sv = s4[e4];
+            const float4 mv = m4[e4];
+            const float4 rv = r4[e4];
+            const float4 outv = make_float4(
+                rv.x + fmaf(sv.x, gate, mv.x),
+                rv.y + fmaf(sv.y, gate, mv.y),
+                rv.z + fmaf(sv.z, gate, mv.z),
+                rv.w + fmaf(sv.w, gate, mv.w));
+            dr4[e4] = outv;
+            ss = fmaf(outv.x, outv.x, fmaf(outv.y, outv.y, fmaf(outv.z, outv.z, fmaf(outv.w, outv.w, ss))));
+        }
+        ss = warp_reduce_sum<64, true>(ss);
+        __syncthreads();
+        if (lane == 0) {
+            s_w[warp] = ss;
+        }
+        __syncthreads();
+        const float sum_sq = (s_w[0] + s_w[1]) + (s_w[2] + s_w[3]) + (s_w[4] + s_w[5]) + (s_w[6] + s_w[7]);
+        const float scale  = rsqrtf(sum_sq / (float) E + eps);
+        for (int e4 = tid; e4 < E4; e4 += 512) {
+            const float4 outv = dr4[e4];
+            const float4 nw   = nw4[e4];
+            dn4[e4] = make_float4(scale * outv.x * nw.x, scale * outv.y * nw.y, scale * outv.z * nw.z, scale * outv.w * nw.w);
+        }
+    }
+#else
+    GGML_UNUSED_VARS(w, x, shexp_out, moe_out, residual, norm_w, dst_res, dst_norm, E, eps);
+    NO_DEVICE_CODE;
+#endif
+}
+
 struct ggml_cuda_shexp_gate_match {
     ggml_tensor * w         = nullptr;
     ggml_tensor * x         = nullptr;
@@ -3830,6 +3964,104 @@ struct ggml_cuda_shexp_gate_match {
     ggml_tensor * moe_out   = nullptr;
     ggml_tensor * dst       = nullptr;
 };
+
+struct ggml_cuda_shexp_norm_match {
+    ggml_tensor * w         = nullptr;
+    ggml_tensor * x         = nullptr;
+    ggml_tensor * shexp_out = nullptr;
+    ggml_tensor * moe_out   = nullptr;
+    ggml_tensor * residual  = nullptr;
+    ggml_tensor * norm_w    = nullptr;
+    ggml_tensor * dst_res   = nullptr;
+    ggml_tensor * dst_norm  = nullptr;
+    float         eps       = 0.0f;
+};
+
+static bool ggml_cuda_match_shexp_norm_fuse(
+        const ggml_cgraph * cgraph, int i, int cc, ggml_cuda_shexp_norm_match & m) {
+    if (!ggml_cuda_shexp_gate_fuse_enabled() || !ggml_cuda_shexp_norm_fuse_enabled() ||
+        !GGML_CUDA_CC_IS_CDNA2(cc) || i + 6 >= cgraph->n_nodes) {
+        return false;
+    }
+    ggml_tensor * mm   = cgraph->nodes[i];
+    ggml_tensor * sig  = cgraph->nodes[i + 1];
+    ggml_tensor * mul  = cgraph->nodes[i + 2];
+    ggml_tensor * add3 = cgraph->nodes[i + 3];
+    ggml_tensor * add4 = cgraph->nodes[i + 4];
+    ggml_tensor * rms5 = cgraph->nodes[i + 5];
+    ggml_tensor * mul6 = cgraph->nodes[i + 6];
+    if (mm->op != GGML_OP_MUL_MAT || sig->op != GGML_OP_UNARY ||
+        ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID ||
+        mul->op != GGML_OP_MUL || add3->op != GGML_OP_ADD ||
+        add4->op != GGML_OP_ADD || rms5->op != GGML_OP_RMS_NORM || mul6->op != GGML_OP_MUL) {
+        return false;
+    }
+    if (sig->src[0] != mm || rms5->src[0] != add4) {
+        return false;
+    }
+    ggml_tensor * w = mm->src[0];
+    ggml_tensor * x = mm->src[1];
+    if (!w || !x || w->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 ||
+        mm->type != GGML_TYPE_F32 || sig->type != GGML_TYPE_F32 ||
+        mul->type != GGML_TYPE_F32 || add3->type != GGML_TYPE_F32 ||
+        add4->type != GGML_TYPE_F32 || rms5->type != GGML_TYPE_F32 || mul6->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (w->ne[1] != 1 || w->ne[2] != 1 || w->ne[3] != 1 || x->ne[2] != 1 || x->ne[3] != 1) {
+        return false;
+    }
+    const int64_t E = w->ne[0];
+    const int64_t T = x->ne[1];
+    if (E <= 0 || (E & 3) != 0 || T <= 0 || x->ne[0] != E) {
+        return false;
+    }
+    ggml_tensor * shexp_out = mul->src[1] == sig && mul->src[0] != sig ? mul->src[0]
+                            : (mul->src[0] == sig && mul->src[1] != sig ? mul->src[1] : nullptr);
+    ggml_tensor * moe_out   = add3->src[1] == mul && add3->src[0] != mul ? add3->src[0]
+                            : (add3->src[0] == mul && add3->src[1] != mul ? add3->src[1] : nullptr);
+    ggml_tensor * residual  = add4->src[1] == add3 && add4->src[0] != add3 ? add4->src[0]
+                            : (add4->src[0] == add3 && add4->src[1] != add3 ? add4->src[1] : nullptr);
+    ggml_tensor * norm_w    = mul6->src[0] == rms5 && mul6->src[1] != rms5 ? mul6->src[1]
+                            : (mul6->src[1] == rms5 && mul6->src[0] != rms5 ? mul6->src[0] : nullptr);
+    if (!shexp_out || !moe_out || !residual || !norm_w ||
+        shexp_out->type != GGML_TYPE_F32 || moe_out->type != GGML_TYPE_F32 ||
+        residual->type != GGML_TYPE_F32 || norm_w->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (shexp_out->ne[0] != E || shexp_out->ne[1] != T || shexp_out->ne[2] != 1 || shexp_out->ne[3] != 1 ||
+        moe_out->ne[0]   != E || moe_out->ne[1]   != T || moe_out->ne[2]   != 1 || moe_out->ne[3]   != 1 ||
+        residual->ne[0]  != E || residual->ne[1]  != T || residual->ne[2]  != 1 || residual->ne[3]  != 1 ||
+        add4->ne[0]      != E || add4->ne[1]      != T || add4->ne[2]      != 1 || add4->ne[3]      != 1 ||
+        mul6->ne[0]      != E || mul6->ne[1]      != T || mul6->ne[2]      != 1 || mul6->ne[3]      != 1 ||
+        norm_w->ne[0]    != E || ggml_nrows(norm_w) != 1) {
+        return false;
+    }
+    if (!ggml_is_contiguous(w) || !ggml_is_contiguous(x) || !ggml_is_contiguous(shexp_out) ||
+        !ggml_is_contiguous(moe_out) || !ggml_is_contiguous(residual) || !ggml_is_contiguous(norm_w) ||
+        !ggml_is_contiguous(add4) || !ggml_is_contiguous(mul6)) {
+        return false;
+    }
+    float eps = 0.0f;
+    memcpy(&eps, rms5->op_params, sizeof(float));
+    if (!(eps >= 0.0f)) {
+        return false;
+    }
+    if (!ggml_can_fuse_subgraph(cgraph, i,
+            { GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL },
+            { i + 4, i + 6 })) {
+        return false;
+    }
+    m.w         = w;
+    m.x         = x;
+    m.shexp_out = shexp_out;
+    m.moe_out   = moe_out;
+    m.residual  = residual;
+    m.norm_w    = norm_w;
+    m.dst_res   = add4;
+    m.dst_norm  = mul6;
+    m.eps       = eps;
+    return true;
+}
 
 static bool ggml_cuda_match_shexp_gate_fuse(
         const ggml_cgraph * cgraph, int i, int cc, ggml_cuda_shexp_gate_match & m) {
@@ -4471,9 +4703,31 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+    // WAVE 22B-2 (GGML_HIP_SHEXP_NORM_FUSE=1): 7-op shared-expert tail + residual + RMS_NORM + MUL mega-fusion
+    // MUL_MAT(w_shexp[E,1], x[E,T]) -> SIGMOID -> MUL(shexp_out) -> ADD(moe_out) -> ADD(residual) -> RMS_NORM -> MUL(norm_w)
+#if defined(GGML_USE_HIP)
+    if (node->op == GGML_OP_MUL_MAT && i + 6 < cgraph->n_nodes) {
+        ggml_cuda_shexp_norm_match snm;
+        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        const int out_idxs[2] = { i + 4, i + 6 };
+        if (ggml_cuda_match_shexp_norm_fuse(cgraph, i, cc, snm) &&
+            (((uintptr_t) snm.w->data) & 15u) == 0 && (((uintptr_t) snm.x->data) & 15u) == 0 &&
+            (((uintptr_t) snm.shexp_out->data) & 15u) == 0 && (((uintptr_t) snm.moe_out->data) & 15u) == 0 &&
+            (((uintptr_t) snm.residual->data) & 15u) == 0 && (((uintptr_t) snm.norm_w->data) & 15u) == 0 &&
+            (((uintptr_t) snm.dst_res->data) & 15u) == 0 && (((uintptr_t) snm.dst_norm->data) & 15u) == 0 &&
+            ggml_cuda_check_fusion_memory_ranges(cgraph, i, 7, out_idxs, 2)) {
+            k_shexp_gate_add_rms_norm_mul_f32<<<(unsigned) snm.x->ne[1], 512, 0, cuda_ctx->stream()>>>(
+                (const float *) snm.w->data, (const float *) snm.x->data,
+                (const float *) snm.shexp_out->data, (const float *) snm.moe_out->data,
+                (const float *) snm.residual->data, (const float *) snm.norm_w->data,
+                (float *) snm.dst_res->data, (float *) snm.dst_norm->data,
+                (int) snm.w->ne[0], snm.eps);
+            return 6;
+        }
+    }
+
     // WAVE 20B (GGML_HIP_SHEXP_GATE_FUSE=1): 4-op shared-expert tail fusion
     // MUL_MAT(w_shexp[E,1], x[E,T]) -> SIGMOID -> MUL(shexp_out[E,T]) -> ADD(moe_out[E,T]) in 1 launch.
-#if defined(GGML_USE_HIP)
     if (node->op == GGML_OP_MUL_MAT && i + 3 < cgraph->n_nodes) {
         ggml_cuda_shexp_gate_match sm;
         const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
@@ -5932,11 +6186,21 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
 
 #if defined(GGML_USE_HIP)
-        // WAVE 20B: keep shared-expert gate inputs live until the fused ADD finishes so gallocr never aliases them.
+        // WAVE 22B-2 / WAVE 20B: keep shared-expert gate (+ optional residual+RMSNorm+mul) inputs live until fused outputs finish.
         {
             const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
             for (int i = 0; i + 3 < cgraph->n_nodes; ++i) {
                 if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT) {
+                    continue;
+                }
+                ggml_cuda_shexp_norm_match snm;
+                if (i + 6 < cgraph->n_nodes && ggml_cuda_match_shexp_norm_fuse(cgraph, i, cc, snm)) {
+                    for (ggml_tensor * inp : { snm.w, snm.x, snm.shexp_out, snm.moe_out, snm.residual, snm.norm_w }) {
+                        params->add_alloc_dep(params->user_data, inp, snm.dst_res);
+                        params->add_alloc_dep(params->user_data, inp, snm.dst_norm);
+                    }
+                    params->add_alloc_dep(params->user_data, snm.dst_res, snm.dst_norm);
+                    i += 6;
                     continue;
                 }
                 ggml_cuda_shexp_gate_match sm;

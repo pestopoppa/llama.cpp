@@ -227,7 +227,7 @@ q8m1_gemv(const char * __restrict__ W, const char * __restrict__ W_gate,
           const float * __restrict__ y, const int n_wg_tiles, const int n_rnd,
           const float * x_bias, float * dst) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
-    static_assert(YT == 2 || (YT == 4 && !FUSED_SWIGLU), "q8m1_gemv supports YT=2|4 (YT=2 for fused SwiGLU)");
+    static_assert(YT == 1 || YT == 2 || (YT == 4 && !FUSED_SWIGLU), "q8m1_gemv supports YT=1|2|4 (YT=1|2 for fused SwiGLU)");
     constexpr int NROW = FUSED_SWIGLU ? (2 * YT) : YT;
 
     __shared__ __attribute__((aligned(16))) int   s_yq[Q8M1_KPAGE * 8];
@@ -353,8 +353,11 @@ q8m1_gemv(const char * __restrict__ W, const char * __restrict__ W_gate,
         // Interleaved 64-lane DPP reduction (deterministic, lane 63 holds exact totals).
         if constexpr (NROW == 4) {
             q8m1_dpp_reduce4(acc[0], acc[1], acc[2], acc[3]);
-        } else {
+        } else if constexpr (NROW == 2) {
             q8m1_dpp_reduce2(acc[0], acc[1]);
+        } else {
+            float dummy = 0.0f;
+            q8m1_dpp_reduce2(acc[0], dummy);
         }
 
         if (lane == 63) {
@@ -488,12 +491,22 @@ bool ggml_cuda_q8_m1_opt_try(
     const int N         = (int) src0->ne[1];
 
     if (gate != nullptr) {
-        if (cfg.slc != 0) {
-            q8m1_gemv<2, true, 2><<<plan.G, Q8M1_NT, 0, stream>>>(
-                W, Wg, nb01, plan.nblk, N, plan.wbytes, y, plan.n_wg_tiles, plan.n_rnd, nullptr, d);
+        if (plan.yt == 1) {
+            if (cfg.slc != 0) {
+                q8m1_gemv<1, true, 2><<<plan.G, Q8M1_NT, 0, stream>>>(
+                    W, Wg, nb01, plan.nblk, N, plan.wbytes, y, plan.n_wg_tiles, plan.n_rnd, nullptr, d);
+            } else {
+                q8m1_gemv<1, true, 0><<<plan.G, Q8M1_NT, 0, stream>>>(
+                    W, Wg, nb01, plan.nblk, N, plan.wbytes, y, plan.n_wg_tiles, plan.n_rnd, nullptr, d);
+            }
         } else {
-            q8m1_gemv<2, true, 0><<<plan.G, Q8M1_NT, 0, stream>>>(
-                W, Wg, nb01, plan.nblk, N, plan.wbytes, y, plan.n_wg_tiles, plan.n_rnd, nullptr, d);
+            if (cfg.slc != 0) {
+                q8m1_gemv<2, true, 2><<<plan.G, Q8M1_NT, 0, stream>>>(
+                    W, Wg, nb01, plan.nblk, N, plan.wbytes, y, plan.n_wg_tiles, plan.n_rnd, nullptr, d);
+            } else {
+                q8m1_gemv<2, true, 0><<<plan.G, Q8M1_NT, 0, stream>>>(
+                    W, Wg, nb01, plan.nblk, N, plan.wbytes, y, plan.n_wg_tiles, plan.n_rnd, nullptr, d);
+            }
         }
     } else if (plan.yt == 4) {
         if (cfg.slc != 0) {
@@ -501,6 +514,14 @@ bool ggml_cuda_q8_m1_opt_try(
                 W, Wg, nb01, plan.nblk, N, plan.wbytes, y, plan.n_wg_tiles, plan.n_rnd, xb, d);
         } else {
             q8m1_gemv<4, false, 0><<<plan.G, Q8M1_NT, 0, stream>>>(
+                W, Wg, nb01, plan.nblk, N, plan.wbytes, y, plan.n_wg_tiles, plan.n_rnd, xb, d);
+        }
+    } else if (plan.yt == 1) {
+        if (cfg.slc != 0) {
+            q8m1_gemv<1, false, 2><<<plan.G, Q8M1_NT, 0, stream>>>(
+                W, Wg, nb01, plan.nblk, N, plan.wbytes, y, plan.n_wg_tiles, plan.n_rnd, xb, d);
+        } else {
+            q8m1_gemv<1, false, 0><<<plan.G, Q8M1_NT, 0, stream>>>(
                 W, Wg, nb01, plan.nblk, N, plan.wbytes, y, plan.n_wg_tiles, plan.n_rnd, xb, d);
         }
     } else {
