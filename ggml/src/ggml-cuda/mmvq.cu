@@ -2846,14 +2846,25 @@ static __global__ void mul_mat_vec_q_lowquant_wpr_moe_vdr4_compact(
     if (ok_a) {
         const int off_a = kbx_base_cta + row_local_a * static_cast<int>(stride_row_x);
         const int off_b = off_a + static_cast<int>(stride_row_x);
-        for (int kbx = sub32; kbx < kbx_full; kbx += 32) {
-            mmvq_call_vdr4_cdna2_g4<type>(
-                vx, y0 + kbx, y1 + kbx, y2 + kbx, y3 + kbx,
-                count, off_a + kbx, acc0, acc1, acc2, acc3);
-            if (ok_b) {
+        if (count == 1u) {
+#pragma unroll 1
+            for (int kbx = sub32; kbx < kbx_full; kbx += 32) {
+                acc0 += mmvq_call_vdr4_cdna2<type>(vx, y0 + kbx, off_a + kbx);
+                if (ok_b) {
+                    bcc0 += mmvq_call_vdr4_cdna2<type>(vx, y0 + kbx, off_b + kbx);
+                }
+            }
+        } else {
+#pragma unroll 1
+            for (int kbx = sub32; kbx < kbx_full; kbx += 32) {
                 mmvq_call_vdr4_cdna2_g4<type>(
                     vx, y0 + kbx, y1 + kbx, y2 + kbx, y3 + kbx,
-                    count, off_b + kbx, bcc0, bcc1, bcc2, bcc3);
+                    count, off_a + kbx, acc0, acc1, acc2, acc3);
+                if (ok_b) {
+                    mmvq_call_vdr4_cdna2_g4<type>(
+                        vx, y0 + kbx, y1 + kbx, y2 + kbx, y3 + kbx,
+                        count, off_b + kbx, bcc0, bcc1, bcc2, bcc3);
+                }
             }
         }
     }

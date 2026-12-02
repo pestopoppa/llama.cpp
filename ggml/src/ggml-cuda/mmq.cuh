@@ -1370,8 +1370,25 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
         GGML_CUDA_CC_IS_CDNA(cc), args.ids_dst != nullptr, ggml_cuda_mmq_use_iq3s_lds(type, cc),
         ntx, nty, ntzw, nsm, args.ncols_dst, config.J,
         ggml_mmid_tile_dispatch_detail::mmid_cdna2_tiled_sk_enabled());
-    const dim3 block_nums_stream_k(
-        ((GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= 90) || cdna_mmid_tiled) ? ntiles_dst : nsm, 1, 1);
+    int sk_blocks = ((GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= 90) || cdna_mmid_tiled) ? ntiles_dst : nsm;
+    if (GGML_CUDA_CC_IS_CDNA(cc) && args.ids_dst == nullptr && sk_blocks == nsm && ntiles_dst < nsm) {
+        static const int max_per_tile = []() {
+            const char * e = getenv("GGML_HIP_MMQ_SK_MAX_PER_TILE");
+            return (e && *e) ? atoi(e) : 16;
+        }();
+        if (max_per_tile > 0) {
+            constexpr int qk_mmq      = ggml_cuda_type_traits<type>::qk;
+            const int iter_k_mmq      = ggml_cuda_mmq_get_K_vram(type, J, fallback, cc);
+            const int bpi_mmq         = std::max(1, iter_k_mmq / qk_mmq);
+            const int max_k_iters     = std::max(1, (int) (blocks_per_ne00_fd.z / bpi_mmq));
+            const int cap             = std::min(max_k_iters, max_per_tile);
+            const int64_t capped      = (int64_t) ntiles_dst * (int64_t) cap;
+            if (capped < (int64_t) sk_blocks) {
+                sk_blocks = (int) capped;
+            }
+        }
+    }
+    const dim3 block_nums_stream_k(sk_blocks, 1, 1);
 
     GGML_ASSERT(ntiles_dst * blocks_per_ne00_fd.z < (1 << 30)); // Assert that variable kbc will not overflow.
 
