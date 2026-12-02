@@ -660,7 +660,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_ex(const int device, co
     }
 
 #ifndef GGML_CUDA_FA_ALL_QUANTS
-    if (K->type != V->type) {
+    if (K->type != V->type && !ggml_cuda_fattn_mma_q_applies(device, dst)) {
         return BEST_FATTN_KERNEL_NONE;
     }
 #endif // GGML_CUDA_FA_ALL_QUANTS
@@ -694,7 +694,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_ex(const int device, co
     // 192 satisfies % 64 == 0 but has no vec instance (DKQ != DV); force it onto the MMA path.
     const bool can_use_vector_kernel =
         Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0 &&
-        !(GGML_CUDA_CC_IS_AMD(cc) && (K->type == GGML_TYPE_BF16 || V->type == GGML_TYPE_BF16));
+        !(GGML_CUDA_CC_IS_AMD(cc) && (K->type == GGML_TYPE_BF16 || V->type == GGML_TYPE_BF16))
+#ifndef GGML_CUDA_FA_ALL_QUANTS
+        && (K->type == V->type)
+#endif
+        ;
 
     // A batch whose query rows are all different sequences of a unified KV cache (batched decode with --kv-unified):
     // the vector kernel with one query row per block iterates only over the KV blocks of each row's own sequence.
@@ -753,7 +757,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_ex(const int device, co
         return BEST_FATTN_KERNEL_TILE;
     }
 
-    if (amd_mfma_available(cc) && Q->ne[0] == 512 && V->ne[0] == 512 && gqa_opt_applies && ggml_cuda_fattn_cdna_d512_mma()) {
+    if (amd_mfma_available(cc) &&
+            ((Q->ne[0] == 512 && V->ne[0] == 512) ||
+             (Q->ne[0] == 576 && V->ne[0] == 512 && gqa_ratio % 4 == 0 && ggml_cuda_fattn_mma_q_applies(device, dst))) &&
+            gqa_opt_applies && ggml_cuda_fattn_cdna_d512_mma()) {
         return BEST_FATTN_KERNEL_MMA_F16;
     }
 
@@ -919,7 +926,8 @@ static const char * ggml_cuda_fattn_kernel_stub_why(const int device, const best
                 return "mma: DKQ > 128 compiled out on AMD WMMA";
             }
             if (amd_mfma_available(cc) && DKQ > 256 &&
-                    !(DKQ == 320 && DV == 256) && !(DKQ == 512 && DV == 512)) {
+                    !(DKQ == 320 && DV == 256) && !(DKQ == 512 && DV == 512) &&
+                    !(DKQ == 576 && DV == 512 && ggml_cuda_fattn_mma_q_applies(device, dst))) {
                 return "mma: DKQ > 256 compiled out on AMD MFMA";
             }
 #endif
@@ -1444,9 +1452,14 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     switch (kernel) {
         case BEST_FATTN_KERNEL_TILE:
         case BEST_FATTN_KERNEL_WMMA_F16:
-        case BEST_FATTN_KERNEL_MMA_F16:
             need_f16_K = true;
             need_f16_V = true;
+            break;
+        case BEST_FATTN_KERNEL_MMA_F16:
+            if (!ggml_cuda_fattn_mma_q_applies(device, dst)) {
+                need_f16_K = true;
+                need_f16_V = true;
+            }
             break;
         case BEST_FATTN_KERNEL_VEC:
             need_f16_K = K->type == GGML_TYPE_F32;
@@ -1480,9 +1493,14 @@ static size_t ggml_cuda_fattn_rows_extra_end(const int device, ggml_cuda_fattn_r
     switch (kernel) {
         case BEST_FATTN_KERNEL_TILE:
         case BEST_FATTN_KERNEL_WMMA_F16:
-        case BEST_FATTN_KERNEL_MMA_F16:
             need_f16_K = true;
             need_f16_V = true;
+            break;
+        case BEST_FATTN_KERNEL_MMA_F16:
+            if (!ggml_cuda_fattn_mma_q_applies(device, &p.dst)) {
+                need_f16_K = true;
+                need_f16_V = true;
+            }
             break;
         case BEST_FATTN_KERNEL_VEC:
             need_f16_K = p.K.type == GGML_TYPE_F32;
