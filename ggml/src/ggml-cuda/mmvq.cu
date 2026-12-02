@@ -5226,6 +5226,14 @@ static bool mmvq_q8_1_reuse_moe_enabled() {
     return on;
 }
 
+static bool mmvq_q8_1_producer_fuse_enabled() {
+    static const bool on = [] {
+        const char * v = getenv("GGML_HIP_Q8_1_PRODUCER_FUSE");
+        return v == nullptr || atoi(v) != 0; // WAVE 24C: default ON (=0 disables for A/B)
+    }();
+    return on;
+}
+
 static const ggml_tensor * mmvq_q8_1_canonical_src1(const ggml_tensor * src1) {
     const ggml_tensor * cur = src1;
     while (cur->view_src != nullptr &&
@@ -5262,6 +5270,78 @@ static bool mmvq_q8_1_graph_cache_matches(
     return true;
 }
 #endif
+
+void * ggml_cuda_mmvq_q8_1_graph_cache_alloc(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * tensor,
+        int ds_mode,
+        int64_t * out_ne10_padded) {
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_GRAPHS)
+    if (!mmvq_q8_1_producer_fuse_enabled() || ctx.curr_stream_no != 0 || tensor == nullptr) {
+        return nullptr;
+    }
+    if (tensor->type != GGML_TYPE_F32 || !ggml_is_contiguous(tensor) ||
+        tensor->ne[3] != 1 || tensor->ne[0] <= 0 || (tensor->ne[0] % QK8_1) != 0) {
+        return nullptr;
+    }
+    const int64_t total_rows = tensor->ne[1] * tensor->ne[2];
+    const int64_t max_rows   = ggml_cuda_mmid_compact_wpr_enabled() ? MMID_COMPACT_MAX_TOKENS : MMVQ_MOE_SPLIT16_MAX_BATCH;
+    if (total_rows <= 0 || total_rows > max_rows) {
+        return nullptr;
+    }
+    hipStreamCaptureStatus capture_status = hipStreamCaptureStatusNone;
+    unsigned long long capture_id = 0;
+    CUDA_CHECK(hipStreamGetCaptureInfo_v2(
+        ctx.stream(), &capture_status, &capture_id, nullptr, nullptr, nullptr));
+    if (capture_status != hipStreamCaptureStatusActive) {
+        return nullptr;
+    }
+
+    const int64_t ne10_padded = GGML_PAD(tensor->ne[0], MATRIX_ROW_PADDING);
+    const size_t  q8_1_size   = (size_t) total_rows * (size_t) ne10_padded * sizeof(block_q8_1) / QK8_1;
+    const ggml_tensor * cache_src1 = mmvq_q8_1_reuse_moe_enabled() ? mmvq_q8_1_canonical_src1(tensor) : tensor;
+
+    std::lock_guard<std::mutex> lock(q8_1_graph_cache_registry.mutex);
+    std::unique_ptr<mmvq_q8_1_graph_cache> & cache_ptr = q8_1_graph_cache_registry.caches[&ctx];
+    if (cache_ptr == nullptr) {
+        cache_ptr = std::make_unique<mmvq_q8_1_graph_cache>();
+    }
+    mmvq_q8_1_graph_cache & cache = *cache_ptr;
+    if (cache.ctx != &ctx || cache.capture_id != capture_id) {
+        cache.clear();
+        cache.ctx = &ctx;
+        cache.capture_id = capture_id;
+        cache.arena.device = ctx.device;
+    }
+    for (const mmvq_q8_1_graph_cache_entry & entry : cache.entries) {
+        if (mmvq_q8_1_graph_cache_matches(entry, cache_src1, tensor, /*is_cont=*/true, total_rows, ne10_padded, q8_1_size, ds_mode)) {
+            return nullptr; // already cached
+        }
+    }
+
+    cache.entries.emplace_back();
+    mmvq_q8_1_graph_cache_entry & entry = cache.entries.back();
+    entry.src1        = cache_src1;
+    entry.type        = tensor->type;
+    entry.ds_mode     = ds_mode;
+    entry.contiguous  = true;
+    entry.total_rows  = total_rows;
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        entry.ne[i] = tensor->ne[i];
+        entry.nb[i] = tensor->nb[i];
+    }
+    entry.ne10_padded = ne10_padded;
+    entry.q8_1_size   = q8_1_size;
+    entry.q8_1        = cache.arena.alloc(q8_1_size);
+    if (out_ne10_padded != nullptr) {
+        *out_ne10_padded = ne10_padded;
+    }
+    return entry.q8_1;
+#else
+    GGML_UNUSED_VARS(ctx, tensor, ds_mode, out_ne10_padded);
+    return nullptr;
+#endif
+}
 
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,

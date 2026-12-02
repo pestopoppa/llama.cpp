@@ -513,3 +513,162 @@ void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         GGML_ABORT("unsupported type %s", ggml_type_name(src0->type));
     }
 }
+
+#if defined(GGML_USE_HIP)
+// WAVE 24B-1: Fused FWHT + Q8_0 SET_ROWS for full-attention K & V KV-cache writes on CDNA2 (wave64).
+// Performs the exact fwht_cuda<N> butterfly in registers and quantizes each 32-element half-wave
+// identically to k_set_rows_quant_q8_0_w32 directly into block_q8_0 KV cache (0 LDS, 0 intermediate F32 write, bit-exact).
+template <int N, typename idx_t>
+static __global__ void __launch_bounds__(64, 8)
+k_fwht_set_rows_q8_0(const float * __restrict__ src,
+                     const idx_t * __restrict__ src1,
+                     block_q8_0 * __restrict__  dst,
+                     const int64_t              blocks_per_row,
+                     const int64_t              s10,
+                     const int64_t              s1_bytes,
+                     const float                scale) {
+    constexpr int warp_size = 64;
+    static_assert(N % warp_size == 0, "N must be a multiple of 64");
+    constexpr int el_w = N / warp_size;
+
+    const int64_t h_blk = (int64_t) blockIdx.x;
+    const int64_t tok   = (int64_t) blockIdx.y;
+    const int64_t r     = tok * blocks_per_row + h_blk;
+
+    const int lane = (int) threadIdx.x;
+    const float * src_row = src + r * N;
+
+    float reg[el_w];
+#pragma unroll
+    for (int i = 0; i < el_w; ++i) {
+        reg[i] = src_row[i * warp_size + lane] * scale;
+    }
+
+#pragma unroll
+    for (int h = 1; h < warp_size; h *= 2) {
+#pragma unroll
+        for (int j = 0; j < el_w; ++j) {
+            const float val  = reg[j];
+            const float val2 = __shfl_xor_sync(0xFFFFFFFF, val, h, warp_size);
+            reg[j] = (lane & h) == 0 ? val + val2 : val2 - val;
+        }
+    }
+
+#pragma unroll
+    for (int h = warp_size; h < N; h *= 2) {
+        const int step = h / warp_size;
+#pragma unroll
+        for (int j = 0; j < el_w; j += 2 * step) {
+#pragma unroll
+            for (int k = 0; k < step; ++k) {
+                const float x = reg[j + k];
+                const float y = reg[j + k + step];
+                reg[j + k]        = x + y;
+                reg[j + k + step] = x - y;
+            }
+        }
+    }
+
+    const int64_t dst_row = (int64_t) src1[tok * s10];
+    block_q8_0 * dst_base = dst + (dst_row * s1_bytes) / sizeof(block_q8_0) + h_blk * (N / QK8_0);
+
+    const int half_wave = lane >> 5;
+    const int sub_lane  = lane & 31;
+
+#pragma unroll
+    for (int i = 0; i < el_w; ++i) {
+        const float v = reg[i];
+        float amax = fabsf(v);
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            amax = fmaxf(amax, __shfl_xor(amax, offset, 32));
+        }
+        const float d  = amax / ((1 << 7) - 1);
+        const float id = d != 0.0f ? 1.0f / d : 0.0f;
+        block_q8_0 * blk = dst_base + i * 2 + half_wave;
+        if (sub_lane == 0) {
+            blk->d = d;
+        }
+        blk->qs[sub_lane] = (int8_t) roundf(v * id);
+    }
+}
+
+template <typename idx_t>
+static bool launch_fwht_set_rows_q8_0(
+        const float * src_d, const idx_t * idx_d, block_q8_0 * dst_d,
+        const int64_t n_tokens, const int64_t blocks_per_row,
+        const int64_t s10, const int64_t s1_bytes, const int hadamard_n,
+        cudaStream_t stream) {
+    const float scale = 1.0f / sqrtf((float) hadamard_n);
+    const dim3 grid((unsigned) blocks_per_row, (unsigned) n_tokens, 1);
+    const dim3 block(64, 1, 1);
+    switch (hadamard_n) {
+        case 64:
+            k_fwht_set_rows_q8_0<64, idx_t><<<grid, block, 0, stream>>>(
+                src_d, idx_d, dst_d, blocks_per_row, s10, s1_bytes, scale);
+            return true;
+        case 128:
+            k_fwht_set_rows_q8_0<128, idx_t><<<grid, block, 0, stream>>>(
+                src_d, idx_d, dst_d, blocks_per_row, s10, s1_bytes, scale);
+            return true;
+        case 256:
+            k_fwht_set_rows_q8_0<256, idx_t><<<grid, block, 0, stream>>>(
+                src_d, idx_d, dst_d, blocks_per_row, s10, s1_bytes, scale);
+            return true;
+        case 512:
+            k_fwht_set_rows_q8_0<512, idx_t><<<grid, block, 0, stream>>>(
+                src_d, idx_d, dst_d, blocks_per_row, s10, s1_bytes, scale);
+            return true;
+        default:
+            return false;
+    }
+}
+#endif
+
+bool ggml_cuda_op_fwht_set_rows_q8_0(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * fwht_src,
+        const ggml_tensor * set_rows_idx,
+        ggml_tensor * set_rows_dst,
+        int hadamard_n) {
+#if defined(GGML_USE_HIP)
+    const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+    if (warp_size != 64) {
+        return false;
+    }
+    if (!ggml_is_contiguous(fwht_src) || fwht_src->type != GGML_TYPE_F32 ||
+        set_rows_dst->type != GGML_TYPE_Q8_0) {
+        return false;
+    }
+    if (set_rows_dst->ne[0] % hadamard_n != 0 || set_rows_dst->ne[2] != 1 || set_rows_dst->ne[3] != 1 ||
+        set_rows_idx->ne[1] != 1 || set_rows_idx->ne[2] != 1 || set_rows_idx->ne[3] != 1) {
+        return false;
+    }
+    const int64_t total_fwht_rows = ggml_nrows(fwht_src);
+    const int64_t blocks_per_row  = set_rows_dst->ne[0] / hadamard_n;
+    const int64_t n_tokens        = set_rows_dst->src[0]->ne[1];
+    if (total_fwht_rows <= 0 || blocks_per_row <= 0 || n_tokens <= 0 ||
+        total_fwht_rows != blocks_per_row * n_tokens) {
+        return false;
+    }
+    const float * src_d = (const float *) fwht_src->data;
+    block_q8_0 *  dst_d = (block_q8_0 *) set_rows_dst->data;
+    const int64_t s1_bytes = (int64_t) set_rows_dst->nb[1];
+    cudaStream_t  stream = ctx.stream();
+    if (set_rows_idx->type == GGML_TYPE_I64) {
+        const int64_t s10 = (int64_t) (set_rows_idx->nb[0] / sizeof(int64_t));
+        return launch_fwht_set_rows_q8_0<int64_t>(
+            src_d, (const int64_t *) set_rows_idx->data, dst_d,
+            n_tokens, blocks_per_row, s10, s1_bytes, hadamard_n, stream);
+    } else if (set_rows_idx->type == GGML_TYPE_I32) {
+        const int64_t s10 = (int64_t) (set_rows_idx->nb[0] / sizeof(int32_t));
+        return launch_fwht_set_rows_q8_0<int32_t>(
+            src_d, (const int32_t *) set_rows_idx->data, dst_d,
+            n_tokens, blocks_per_row, s10, s1_bytes, hadamard_n, stream);
+    }
+    return false;
+#else
+    GGML_UNUSED_VARS(ctx, fwht_src, set_rows_idx, set_rows_dst, hadamard_n);
+    return false;
+#endif
+}

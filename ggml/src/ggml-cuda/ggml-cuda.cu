@@ -5195,6 +5195,85 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return 2;
     }
 
+#if defined(GGML_USE_HIP)
+    // WAVE 24B-1: Fused FWHT (MUL_MAT with GGML_HINT_SRC0_IS_HADAMARD) + RESHAPE + VIEW + [optional RESHAPE] + SET_ROWS(Q8_0).
+    // Default (=1) targets decode/verify hadamard_n==64 (el_w=1, 4.79us vs 9.16us unfused, 1.91x faster);
+    // hadamard_n>=128 (el_w>=2) or prefill n_tokens>32 stays on unfused fwht + w32 unless =2.
+    if (node->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(node, 1) == GGML_HINT_SRC0_IS_HADAMARD) {
+        static const int fwht_sr_mode = [] {
+            const char * e = getenv("GGML_HIP_FWHT_SET_ROWS_FUSE");
+            return e == nullptr ? 1 : atoi(e);
+        }();
+        if (fwht_sr_mode != 0) {
+            const int hadamard_n = (int) node->ne[0];
+            const bool n_ok = (fwht_sr_mode >= 2)
+                ? (hadamard_n == 64 || hadamard_n == 128 || hadamard_n == 256 || hadamard_n == 512)
+                : (hadamard_n == 64);
+            if (n_ok && ggml_are_same_shape(node->src[1], node)) {
+                ggml_tensor * reshape_out = nullptr;
+                ggml_tensor * view_out    = nullptr;
+                ggml_tensor * set_rows    = nullptr;
+                int           skip_nodes  = 0;
+                if (i + 3 < cgraph->n_nodes &&
+                    ggml_can_fuse_subgraph(cgraph, i,
+                        { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, { i + 3 })) {
+                    reshape_out = cgraph->nodes[i + 1];
+                    view_out    = cgraph->nodes[i + 2];
+                    set_rows    = cgraph->nodes[i + 3];
+                    skip_nodes  = 3;
+                } else if (i + 4 < cgraph->n_nodes &&
+                    ggml_can_fuse_subgraph(cgraph, i,
+                        { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_RESHAPE, GGML_OP_SET_ROWS }, { i + 4 }) &&
+                    cgraph->nodes[i + 4]->view_src == cgraph->nodes[i + 3]) {
+                    reshape_out = cgraph->nodes[i + 1];
+                    view_out    = cgraph->nodes[i + 2];
+                    set_rows    = cgraph->nodes[i + 4];
+                    skip_nodes  = 4;
+                }
+                if (set_rows != nullptr &&
+                    reshape_out->src[0] == node &&
+                    view_out->src[0] == reshape_out &&
+                    ggml_is_contiguous(view_out) && view_out->view_offs == 0 &&
+                    (fwht_sr_mode >= 2 || view_out->ne[1] <= 32) &&
+                    set_rows->src[0] == view_out &&
+                    set_rows->type == GGML_TYPE_Q8_0 &&
+                    node->src[1]->data != set_rows->data) {
+                    if (ggml_cuda_op_fwht_set_rows_q8_0(*cuda_ctx, node->src[1], set_rows->src[1], set_rows, hadamard_n)) {
+                        return skip_nodes;
+                    }
+                }
+            }
+        }
+    }
+
+    // WAVE 24B-2: Fused CONT(strided 3D F32 view) + UNARY(SIGMOID) + MUL (eliminates cpy_scalar on Qwen3.5 full-attn gate).
+    if (node->op == GGML_OP_CONT && i + 2 < cgraph->n_nodes) {
+        static const bool gate_sig_on = [] {
+            const char * e = getenv("GGML_HIP_GATE_SIGMOID_FUSE");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        if (gate_sig_on &&
+            ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_CONT, GGML_OP_UNARY, GGML_OP_MUL }, { i + 2 })) {
+            ggml_tensor * unary_n = cgraph->nodes[i + 1];
+            ggml_tensor * mul_n   = cgraph->nodes[i + 2];
+            if (ggml_get_unary_op(unary_n) == GGML_UNARY_OP_SIGMOID &&
+                unary_n->src[0] == node &&
+                (mul_n->src[0] == unary_n || mul_n->src[1] == unary_n) &&
+                node->src[0] != nullptr) {
+                const uintptr_t dst_lo  = (uintptr_t) mul_n->data;
+                const uintptr_t dst_hi  = dst_lo + ggml_nbytes(mul_n);
+                const uintptr_t gate_lo = (uintptr_t) node->src[0]->data;
+                const uintptr_t gate_hi = gate_lo + ggml_nbytes(node->src[0]);
+                if (dst_hi <= gate_lo || gate_hi <= dst_lo) {
+                    if (ggml_cuda_op_cont_sigmoid_mul(*cuda_ctx, node, unary_n, mul_n)) {
+                        return 2;
+                    }
+                }
+            }
+        }
+    }
+#endif
+
     // Snake activation: y = x + sin(a*x)^2 * inv_b
     // Naive 5-op decomposition emitted by frontends: mul -> sin -> sqr -> mul -> add
     if (ggml_can_fuse_subgraph(cgraph, i,
@@ -5846,7 +5925,18 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
-        ggml_cuda_op_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        ggml_tensor * mul_node = cgraph->nodes[i + 1];
+        bool emit_q8_1 = false;
+#if defined(GGML_USE_HIP)
+        if (ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID && i + 2 < cgraph->n_nodes) {
+            const ggml_tensor * next = cgraph->nodes[i + 2];
+            if (next->op == GGML_OP_MUL_MAT && next->src[1] == mul_node &&
+                ggml_is_quantized(next->src[0]->type) && next->src[0]->type != GGML_TYPE_Q8_0) {
+                emit_q8_1 = true;
+            }
+        }
+#endif
+        ggml_cuda_op_unary_mul_q8_1(*cuda_ctx, node, mul_node, emit_q8_1);
         return 1;
     }
 

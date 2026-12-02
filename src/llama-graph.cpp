@@ -3569,9 +3569,9 @@ ggml_tensor * llm_graph_context::build_attn(
 
     // these nodes are added to the graph together so that they are not reordered
     // by doing so, the number of splits in the graph is reduced
-    // expand k later to enable rope fusion which directly writes into k-v cache
+    // expand k right before cpy_k (and v right before cpy_v) so both rope/fwht fusions
+    // can write directly into the k-v cache
     ggml_build_forward_expand(gf, q_cur);
-    ggml_build_forward_expand(gf, v_cur);
     ggml_build_forward_expand(gf, k_cur);
 
     ggml_tensor * lsa_written = nullptr;
@@ -3582,6 +3582,7 @@ ggml_tensor * llm_graph_context::build_attn(
         const auto & v_idxs = inp->get_v_idxs();
 
         ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
+        ggml_build_forward_expand(gf, v_cur);
         ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
 
         if (lsa && lsa_k->type == GGML_TYPE_F32) {
@@ -3656,13 +3657,13 @@ void llm_graph_context::build_attn_kv_store(
         v_cur = llama_mul_mat_hadamard(ctx0, v_cur, inp->self_v_rot);
     }
 
-    // same order as in build_attn, so that rope can fuse into the k-v cache write
-    ggml_build_forward_expand(gf, v_cur);
+    // same order as in build_attn, so that rope/fwht can fuse into both k and v cache writes
     ggml_build_forward_expand(gf, k_cur);
 
     const auto * mctx_cur = inp->mctx;
 
     ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, inp->get_k_idxs(), il));
+    ggml_build_forward_expand(gf, v_cur);
     ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, inp->get_v_idxs(), il));
 
     static std::atomic<int64_t> n_calls{0};

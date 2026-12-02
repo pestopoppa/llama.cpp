@@ -231,10 +231,11 @@ void ggml_cuda_argmax(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     cudaStream_t stream = ctx.stream();
 
-    // WAVE 22B-1: Multi-WG vectorized float4 argmax for large vocab / small batch
+    // WAVE 22B-1 / WAVE 24A: Multi-WG vectorized float4 argmax for large vocab / small batch
     // (cuts 248,320-vocab M=1 argmax from ~102 us on 1 CU to ~9 us across 60 CUs, bit-exact tie-breaking).
+    // Allow ne00 % 4 != 0 when nrows == 1 (e.g. Inkling-2 vocab) since row 0 is 16B-aligned and stage1 handles the scalar tail.
     if (ne00 >= 16384 && ne00 <= INT32_MAX && nrows > 0 && nrows <= 64 &&
-        (ne00 & 3) == 0 && (((uintptr_t) src0_d) & 15u) == 0) {
+        ((ne00 & 3) == 0 || nrows == 1) && (((uintptr_t) src0_d) & 15u) == 0) {
         const int n_splits = std::min<int>(64, std::max<int>(2, (int) (ne00 / 4096)));
         ggml_cuda_pool_alloc<float>   part_val(ctx.pool(), (size_t) nrows * (size_t) n_splits);
         ggml_cuda_pool_alloc<int32_t> part_idx(ctx.pool(), (size_t) nrows * (size_t) n_splits);

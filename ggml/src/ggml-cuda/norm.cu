@@ -1,4 +1,5 @@
 #include "norm.cuh"
+#include "mmvq.cuh"
 #include "ak-tf2.cuh"
 #include <atomic>
 #include <cstdint>
@@ -578,6 +579,102 @@ void ggml_cuda_op_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     rms_norm_f32_cuda(src0_d, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream);
 }
 
+#if defined(GGML_USE_HIP)
+// WAVE 24C-4: Single-pass 576T float4 RMSNorm+mul + capture-scoped Q8_1 (ds_mode=2) for Ink2 E=2304.
+// Replaces rms_norm_f32<1024> + subsequent quantize_q8_1_1d<0> on loop layers (~400 calls on Ink2 tg16).
+static __global__ void __launch_bounds__(576, 2)
+k_rms_norm_mul_e2304_q8_1(
+        const float * __restrict__ x,
+        const float * __restrict__ w,
+        float * __restrict__       dst,
+        block_q8_1 * __restrict__  q_out,
+        const float                eps) {
+#if defined(__gfx90a__)
+    constexpr int E        = 2304;
+    constexpr int NWARPS   = 9; // 576 / 64
+    constexpr int E_BLOCKS = E / QK8_1; // 72
+    constexpr int P_BLOCKS = GGML_PAD(E, MATRIX_ROW_PADDING) / QK8_1;
+
+    __shared__ float s_red[NWARPS];
+
+    const int t    = (int) blockIdx.x;
+    const int tid  = (int) threadIdx.x;
+    const int warp = tid >> 6;
+    const int lane = tid & 63;
+
+    const float4 xv = ((const float4 *) (x + (int64_t) t * E))[tid];
+    const float4 wv = ((const float4 *) w)[tid];
+    const float  sq = warp_reduce_sum<64, true>(
+        fmaf(xv.x, xv.x, fmaf(xv.y, xv.y, fmaf(xv.z, xv.z, xv.w * xv.w))));
+    if (lane == 0) {
+        s_red[warp] = sq;
+    }
+    __syncthreads();
+
+    float inv_rms_lane = 0.0f;
+    if (lane == 0) {
+        const float tot =
+            s_red[0] + s_red[1] + s_red[2] + s_red[3] + s_red[4] +
+            s_red[5] + s_red[6] + s_red[7] + s_red[8];
+        inv_rms_lane = rsqrtf(tot / (float) E + eps);
+    }
+    const float  inv_rms = __shfl(inv_rms_lane, 0, 64);
+    const float4 ov = make_float4(
+        xv.x * inv_rms * wv.x, xv.y * inv_rms * wv.y,
+        xv.z * inv_rms * wv.z, xv.w * inv_rms * wv.w);
+    ((float4 *) (dst + (int64_t) t * E))[tid] = ov;
+
+    float amax = fmaxf(fmaxf(fabsf(ov.x), fabsf(ov.y)), fmaxf(fabsf(ov.z), fabsf(ov.w)));
+    asm volatile(
+        "s_nop 2\n\t"
+        "v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+        "s_nop 2\n\t"
+        "v_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+        "s_nop 2\n\t"
+        "v_max_f32_dpp %0, %0, %0 row_half_mirror row_mask:0xf bank_mask:0xf bound_ctrl:0"
+        : "+v"(amax));
+
+    const float d  = amax / 127.0f;
+    const bool  nz = d > 0.0f;
+    char4 q4;
+    q4.x = nz ? (int8_t) roundf(ov.x / d) : 0;
+    q4.y = nz ? (int8_t) roundf(ov.y / d) : 0;
+    q4.z = nz ? (int8_t) roundf(ov.z / d) : 0;
+    q4.w = nz ? (int8_t) roundf(ov.w / d) : 0;
+
+    float qs_sum = (float) ((int) q4.x + (int) q4.y + (int) q4.z + (int) q4.w);
+    asm volatile(
+        "s_nop 2\n\t"
+        "v_add_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+        "s_nop 2\n\t"
+        "v_add_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+        "s_nop 2\n\t"
+        "v_add_f32_dpp %0, %0, %0 row_half_mirror row_mask:0xf bank_mask:0xf bound_ctrl:0"
+        : "+v"(qs_sum));
+
+    block_q8_1 * q_row = q_out + (int64_t) t * P_BLOCKS;
+    const int ib  = tid >> 3;
+    const int iq4 = tid & 7;
+    ((char4 *) q_row[ib].qs)[iq4] = q4;
+    if (iq4 == 0) {
+        q_row[ib].ds = make_half2(__float2half(d), __short_as_half(short(qs_sum)));
+    }
+    constexpr int PAD_LANES = (P_BLOCKS - E_BLOCKS) * 8;
+    if (tid < PAD_LANES) {
+        const int pib  = E_BLOCKS + (tid >> 3);
+        const int piq4 = tid & 7;
+        ((char4 *) q_row[pib].qs)[piq4] = make_char4(0, 0, 0, 0);
+        if (piq4 == 0) {
+            q_row[pib].ds = make_half2(0.0f, 0.0f);
+        }
+    }
+#else
+    GGML_UNUSED_VARS(x, w, dst, q_out, eps);
+    NO_DEVICE_CODE;
+#endif
+}
+#endif
+
 void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor) {
     const ggml_tensor * rms_norm_src = (ggml_tensor *) dst->src[0];
     float eps = 0.0f;
@@ -627,6 +724,21 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int mul_nrows     = mul_src->ne[1];
     const int mul_nchannels = mul_src->ne[2];
     const int mul_nsamples  = mul_src->ne[3];
+
+#if defined(GGML_USE_HIP)
+    if (ne00 == 2304 && ne02 == 1 && ne03 == 1 && ne01 >= 1 && ne01 <= MMVQ_MAX_BATCH_SIZE &&
+        mul_ncols == 2304 && mul_nrows == 1 && mul_nchannels == 1 && mul_nsamples == 1 &&
+        ggml_is_contiguous(rms_norm_src) && ggml_is_contiguous(mul_tensor) &&
+        GGML_CUDA_CC_IS_CDNA2(ggml_cuda_info().devices[ctx.device].cc) &&
+        (((uintptr_t) src0_d) & 15u) == 0 && (((uintptr_t) mul_d) & 15u) == 0 && (((uintptr_t) dst_d) & 15u) == 0) {
+        void * q8_1_ptr = ggml_cuda_mmvq_q8_1_graph_cache_alloc(ctx, mul_tensor, /*ds_mode=*/2, nullptr);
+        if (q8_1_ptr != nullptr) {
+            k_rms_norm_mul_e2304_q8_1<<<(unsigned) ne01, 576, 0, stream>>>(
+                src0_d, mul_d, dst_d, (block_q8_1 *) q8_1_ptr, eps);
+            return;
+        }
+    }
+#endif
 
     rms_norm_mul_f32_cuda(src0_d, mul_d, nullptr, dst_d,
                           ne00, ne01, ne02, ne03,
@@ -763,6 +875,44 @@ static __global__ void ak_add_rms_norm_mul_f32(const float * __restrict__ a, con
     }
 }
 
+// WAVE 24A: Compile-time unrolled 5-register variant for 27B ncols=5120 (exact bit-for-bit order of <1024>,
+// zero dynamic VGPR indexing, zero global sum[col] re-read).
+static __global__ void __launch_bounds__(1024, 1)
+ak_add_rms_norm_mul_f32_5120(const float * __restrict__ a, const float * __restrict__ b,
+                             float * sum, float * dst, const float * __restrict__ w,
+                             const float eps) {
+    const int64_t row = (int64_t) blockIdx.x * 5120;
+    const int     tid = threadIdx.x;
+
+    a   += row;
+    b   += row;
+    sum += row;
+    dst += row;
+
+    const float r0 = a[tid +    0] + b[tid +    0]; sum[tid +    0] = r0;
+    const float r1 = a[tid + 1024] + b[tid + 1024]; sum[tid + 1024] = r1;
+    const float r2 = a[tid + 2048] + b[tid + 2048]; sum[tid + 2048] = r2;
+    const float r3 = a[tid + 3072] + b[tid + 3072]; sum[tid + 3072] = r3;
+    const float r4 = a[tid + 4096] + b[tid + 4096]; sum[tid + 4096] = r4;
+
+    float tmp = r0 * r0;
+    tmp += r1 * r1;
+    tmp += r2 * r2;
+    tmp += r3 * r3;
+    tmp += r4 * r4;
+
+    extern __shared__ float s_sum[];
+    tmp = block_reduce<block_reduce_method::SUM, 1024>(tmp, s_sum);
+
+    const float scale = rsqrtf(tmp / 5120.0f + eps);
+
+    dst[tid +    0] = scale * r0 * w[tid +    0];
+    dst[tid + 1024] = scale * r1 * w[tid + 1024];
+    dst[tid + 2048] = scale * r2 * w[tid + 2048];
+    dst[tid + 3072] = scale * r3 * w[tid + 3072];
+    dst[tid + 4096] = scale * r4 * w[tid + 4096];
+}
+
 static std::atomic<uint64_t> g_ak_add_rms_norm_n_calls{0};
 
 uint64_t ggml_cuda_ak_add_rms_norm_n_calls() {
@@ -850,6 +1000,8 @@ void ggml_cuda_op_ak_add_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_te
 
     if (ncols < 1024) {
         ak_add_rms_norm_mul_f32<256><<<nrows, 256, 32 * sizeof(float), stream>>>(a_d, b_d, sum_d, dst_d, w_d, ncols, eps);
+    } else if (ncols == 5120) {
+        ak_add_rms_norm_mul_f32_5120<<<nrows, 1024, 32 * sizeof(float), stream>>>(a_d, b_d, sum_d, dst_d, w_d, eps);
     } else {
         ak_add_rms_norm_mul_f32<1024><<<nrows, 1024, 32 * sizeof(float), stream>>>(a_d, b_d, sum_d, dst_d, w_d, ncols, eps);
     }

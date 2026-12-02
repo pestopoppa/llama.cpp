@@ -24,3 +24,12 @@ void ggml_cuda_op_mul_mat_vec_q(
     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
     const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high, const int64_t src1_ncols,
     const int64_t src1_padded_row_size, cudaStream_t stream);
+
+// WAVE 24C: Capture-scoped q8_1 producer cache allocation (HIP graphs only, default ON, GGML_HIP_Q8_1_PRODUCER_FUSE=0 disables).
+// Allows fused producers (k_ink2_situ, k_ink2_rms_norm_3x, k_ink2_mix_e2304_1pass, unary_gated_op_kernel)
+// to emit block_q8_1 directly alongside F32 output so subsequent MMVQ/MoE calls skip quantize_q8_1*.
+void * ggml_cuda_mmvq_q8_1_graph_cache_alloc(
+    ggml_backend_cuda_context & ctx,
+    const ggml_tensor * tensor,
+    int ds_mode,
+    int64_t * out_ne10_padded);

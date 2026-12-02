@@ -1,4 +1,5 @@
 #include "unary.cuh"
+#include "mmvq.cuh"
 #include "convert.cuh"
 
 static __device__ __forceinline__ float op_abs(float x) {
@@ -630,6 +631,189 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
         default:
             GGML_ABORT("Unsupported unary op for fused unary+mul");
     }
+}
+
+#if defined(GGML_USE_HIP)
+// WAVE 24B-2: Fused CONT(strided 3D F32 view) + SIGMOID + MUL (eliminates cpy_scalar on Qwen3.5 full-attn gate).
+static __global__ void __launch_bounds__(256, 4)
+k_sigmoid_mul_strided_3d_vec4_f32(
+        const float * __restrict__ gate,
+        const float * __restrict__ other,
+        float * __restrict__       dst,
+        const int64_t              total4,
+        const int64_t              ne0_4,
+        const int64_t              ne1,
+        const int64_t              s1_4,
+        const int64_t              s2_4) {
+    const int64_t idx4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx4 >= total4) {
+        return;
+    }
+    const int64_t i0_4 = idx4 % ne0_4;
+    const int64_t t1   = idx4 / ne0_4;
+    const int64_t i1   = t1 % ne1;
+    const int64_t i2   = t1 / ne1;
+
+    const float4 g = ((const float4 *) gate)[i0_4 + i1 * s1_4 + i2 * s2_4];
+    const float4 o = ((const float4 *) other)[idx4];
+    float4 out;
+    out.x = op_sigmoid(g.x) * o.x;
+    out.y = op_sigmoid(g.y) * o.y;
+    out.z = op_sigmoid(g.z) * o.z;
+    out.w = op_sigmoid(g.w) * o.w;
+    ((float4 *) dst)[idx4] = out;
+}
+
+static __global__ void __launch_bounds__(256, 4)
+k_sigmoid_mul_strided_3d_f32(
+        const float * __restrict__ gate,
+        const float * __restrict__ other,
+        float * __restrict__       dst,
+        const int64_t              total,
+        const int64_t              ne0,
+        const int64_t              ne1,
+        const int64_t              s1,
+        const int64_t              s2) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) {
+        return;
+    }
+    const int64_t i0 = idx % ne0;
+    const int64_t t1 = idx / ne0;
+    const int64_t i1 = t1 % ne1;
+    const int64_t i2 = t1 / ne1;
+    dst[idx] = op_sigmoid(gate[i0 + i1 * s1 + i2 * s2]) * other[idx];
+}
+
+// WAVE 24C-3: Fused UNARY(SIGMOID) + MUL + capture-scoped Q8_1 (ds_mode=2, matches Q4_K & Q6_K/IQ* ds_mode=0).
+template <float (*op)(float)>
+static __global__ void __launch_bounds__(256, 4)
+k_unary_mul_q8_1_f32(
+        const float * __restrict__ x,
+        const float * __restrict__ g,
+        float * __restrict__       dst,
+        block_q8_1 * __restrict__  q_out,
+        const int64_t              ne0,
+        const int64_t              ne0_padded,
+        const int64_t              o0,
+        const int64_t              o1) {
+    const int64_t col = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t row = (int64_t) blockIdx.y;
+    if (col >= ne0_padded) {
+        return;
+    }
+    float val = 0.0f;
+    if (col < ne0) {
+        val = op(x[row * o0 + col]) * g[row * o1 + col];
+        dst[row * ne0 + col] = val;
+    }
+
+    float amax = fabsf(val);
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        amax = fmaxf(amax, __shfl_xor(amax, offset, 32));
+    }
+    const float  d  = amax / 127.0f;
+    const int8_t q  = !(d > 0.0f) ? 0 : (int8_t) roundf(val / d);
+    float        qs = (float) q;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        qs += __shfl_xor(qs, offset, 32);
+    }
+
+    const int64_t ib  = row * (ne0_padded / QK8_1) + (col >> 5);
+    const int     iqs = (int) (col & 31);
+    q_out[ib].qs[iqs] = q;
+    if (iqs == 0) {
+        q_out[ib].ds = make_half2(__float2half(d), __short_as_half(short(qs)));
+    }
+}
+#endif
+
+bool ggml_cuda_op_cont_sigmoid_mul(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * cont_node,
+        ggml_tensor * unary_node,
+        ggml_tensor * mul_node) {
+#if defined(GGML_USE_HIP)
+    const ggml_tensor * gate_v    = cont_node->src[0];
+    const ggml_tensor * other_src = (mul_node->src[0] == unary_node) ? mul_node->src[1] : mul_node->src[0];
+    if (gate_v == nullptr || other_src == nullptr ||
+        gate_v->type != GGML_TYPE_F32 || other_src->type != GGML_TYPE_F32 || mul_node->type != GGML_TYPE_F32 ||
+        gate_v->nb[0] != sizeof(float) || gate_v->ne[3] != 1 ||
+        !ggml_is_contiguous(other_src) || !ggml_is_contiguous(mul_node)) {
+        return false;
+    }
+    const int64_t total = ggml_nelements(mul_node);
+    if (total <= 0 || ggml_nelements(gate_v) != total || ggml_nelements(other_src) != total) {
+        return false;
+    }
+    if ((gate_v->nb[1] % sizeof(float)) != 0 || (gate_v->nb[2] % sizeof(float)) != 0) {
+        return false;
+    }
+    const int64_t ne0 = gate_v->ne[0];
+    const int64_t ne1 = gate_v->ne[1];
+    const int64_t s1  = (int64_t) (gate_v->nb[1] / sizeof(float));
+    const int64_t s2  = (int64_t) (gate_v->nb[2] / sizeof(float));
+    const float * gate_d  = (const float *) gate_v->data;
+    const float * other_d = (const float *) other_src->data;
+    float *       dst_d   = (float *) mul_node->data;
+    cudaStream_t  stream  = ctx.stream();
+
+    if ((ne0 & 3) == 0 && (s1 & 3) == 0 && (s2 & 3) == 0 &&
+        (((uintptr_t) gate_d) & 15u) == 0 && (((uintptr_t) other_d) & 15u) == 0 && (((uintptr_t) dst_d) & 15u) == 0) {
+        const int64_t total4 = total >> 2;
+        const dim3 grid((unsigned) ((total4 + 255) / 256), 1, 1);
+        k_sigmoid_mul_strided_3d_vec4_f32<<<grid, 256, 0, stream>>>(
+            gate_d, other_d, dst_d, total4, ne0 >> 2, ne1, s1 >> 2, s2 >> 2);
+    } else {
+        const dim3 grid((unsigned) ((total + 255) / 256), 1, 1);
+        k_sigmoid_mul_strided_3d_f32<<<grid, 256, 0, stream>>>(
+            gate_d, other_d, dst_d, total, ne0, ne1, s1, s2);
+    }
+    return true;
+#else
+    GGML_UNUSED_VARS(ctx, cont_node, unary_node, mul_node);
+    return false;
+#endif
+}
+
+void ggml_cuda_op_unary_mul_q8_1(
+        ggml_backend_cuda_context & ctx,
+        ggml_tensor * unary_node,
+        ggml_tensor * mul_node,
+        bool emit_q8_1) {
+#if defined(GGML_USE_HIP)
+    if (emit_q8_1 && ggml_get_unary_op(unary_node) == GGML_UNARY_OP_SIGMOID) {
+        const ggml_tensor * unary_src = unary_node->src[0];
+        const ggml_tensor * other_src = (mul_node->src[0] == unary_node) ? mul_node->src[1] : mul_node->src[0];
+        if (unary_src->type == GGML_TYPE_F32 && other_src->type == GGML_TYPE_F32 && mul_node->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous_1(unary_src) && unary_src->nb[0] == sizeof(float) &&
+            ggml_is_contiguous_1(other_src) && other_src->nb[0] == sizeof(float) &&
+            ggml_is_contiguous(mul_node) && ggml_are_same_shape(unary_src, other_src) &&
+            mul_node->ne[2] == 1 && mul_node->ne[3] == 1 && mul_node->ne[1] <= MMVQ_MAX_BATCH_SIZE) {
+            int64_t ne0_padded = 0;
+            void * q8_1_ptr = ggml_cuda_mmvq_q8_1_graph_cache_alloc(ctx, mul_node, /*ds_mode=*/2, &ne0_padded);
+            if (q8_1_ptr != nullptr && (ne0_padded % 256) == 0) {
+                const int64_t ne0   = mul_node->ne[0];
+                const int64_t nrows = mul_node->ne[1];
+                const int64_t o0    = (int64_t) (unary_src->nb[1] / sizeof(float));
+                const int64_t o1    = (int64_t) (other_src->nb[1] / sizeof(float));
+                const dim3 grid((unsigned) (ne0_padded / 256), (unsigned) nrows, 1);
+                k_unary_mul_q8_1_f32<op_sigmoid><<<grid, 256, 0, ctx.stream()>>>(
+                    (const float *) unary_src->data,
+                    (const float *) other_src->data,
+                    (float *) mul_node->data,
+                    (block_q8_1 *) q8_1_ptr,
+                    ne0, ne0_padded, o0, o1);
+                return;
+            }
+        }
+    }
+#else
+    GGML_UNUSED(emit_q8_1);
+#endif
+    ggml_cuda_op_unary_mul(ctx, unary_node, mul_node);
 }
 
 /* fused relu + sqr */
