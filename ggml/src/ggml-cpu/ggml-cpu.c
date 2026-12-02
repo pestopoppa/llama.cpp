@@ -3198,6 +3198,41 @@ static bool ggml_cpu_node_is_solo(const struct ggml_tensor * node) {
         return false;
     }
 
+    // Wave 24B (GGML_CPU_SOLO_EXT, default ON, =0 kill-switch): allow already-single-task or
+    // bit-exact tiny barrier-free ops (ARGSORT nr==1, MOE_TOPK_NORM nr==1, SET_ROWS <=16KB,
+    // GET_ROWS <=16KB, MEAN_D1, REPEAT) to coalesce into tiny_solo runs without breaking barrier elision.
+    static int solo_ext_cached = -1;
+    if (solo_ext_cached < 0) {
+        const char * s = getenv("GGML_CPU_SOLO_EXT");
+        solo_ext_cached = (s == NULL || atoi(s) != 0) ? 1 : 0;
+    }
+    if (solo_ext_cached) {
+        if (node->op == GGML_OP_SOFT_MAX && node->src[0] &&
+            node->src[1] == NULL && node->src[2] == NULL &&
+            node->src[0]->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
+            ggml_nrows(node->src[0]) == 1 && node->src[0]->ne[0] <= 1024) {
+            return true;
+        }
+        if (node->op == GGML_OP_ARGSORT && node->src[0] &&
+            node->src[0]->type == GGML_TYPE_F32 && node->type == GGML_TYPE_I32 &&
+            ggml_nrows(node->src[0]) == 1 && node->src[0]->ne[0] <= 1024) {
+            return true;
+        }
+        if (node->op == GGML_OP_MOE_TOPK_NORM && node->src[0] &&
+            node->src[0]->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
+            node->src[0]->ne[1] == 1 && ggml_nelements(node) <= 1024) {
+            return true;
+        }
+        if (node->op == GGML_OP_SET_ROWS && node->src[0] && node->src[1] &&
+            ggml_nbytes(node->src[0]) <= 16384) {
+            return true;
+        }
+        if (node->op == GGML_OP_GET_ROWS && node->src[0] && node->src[1] &&
+            node->type == GGML_TYPE_F32 && ggml_nbytes(node) <= 16384) {
+            return true;
+        }
+    }
+
     if (node->type != GGML_TYPE_F32) {
         return false;
     }
@@ -3245,6 +3280,9 @@ static bool ggml_cpu_node_is_solo(const struct ggml_tensor * node) {
         case GGML_OP_UNARY:
         case GGML_OP_GLU:
             return true;
+        case GGML_OP_MEAN_D1:
+        case GGML_OP_REPEAT:
+            return solo_ext_cached != 0;
         case GGML_OP_CONCAT:
             return node->src[1] && ggml_nrows(node->src[1]) <= 5;
         case GGML_OP_CPY:

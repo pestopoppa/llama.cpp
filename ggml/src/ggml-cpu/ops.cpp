@@ -2011,6 +2011,40 @@ static void ggml_compute_forward_mean_d1_f32(
     const int64_t i0_start = dn * params->ith;
     const int64_t i0_end   = MIN(i0_start + dn, ne0);
 
+#if defined(__AVX512F__)
+    static const bool mean_d1_avx512 = []() {
+        const char * s = getenv("GGML_CPU_MEAN_D1_AVX512");
+        return s == nullptr || atoi(s) != 0;
+    }();
+    if (mean_d1_avx512 && nb00 == sizeof(float) && nb0 == sizeof(float) && ne01 > 0) {
+        const __m512 vdiv = _mm512_set1_ps((float) ne01);
+        for (int64_t i03 = 0; i03 < ne03; i03++) {
+            for (int64_t i02 = 0; i02 < ne02; i02++) {
+                const char * src_plane = (const char *) src0->data + i02*nb02 + i03*nb03;
+                float * dst_row = (float *) ((char *) dst->data + i02*nb2 + i03*nb3);
+                int64_t i00 = i0_start;
+                for (; i00 + 16 <= i0_end; i00 += 16) {
+                    __m512 vsum = _mm512_setzero_ps();
+                    const char * sp = src_plane + i00 * sizeof(float);
+                    for (int64_t i01 = 0; i01 < ne01; i01++) {
+                        vsum = _mm512_add_ps(vsum, _mm512_loadu_ps((const float *) (sp + i01*nb01)));
+                    }
+                    _mm512_storeu_ps(dst_row + i00, _mm512_div_ps(vsum, vdiv));
+                }
+                for (; i00 < i0_end; i00++) {
+                    const char * sp = src_plane + i00 * sizeof(float);
+                    float sum = 0.0f;
+                    for (int64_t i01 = 0; i01 < ne01; i01++) {
+                        sum += *(const float *) (sp + i01*nb01);
+                    }
+                    dst_row[i00] = sum / (float) ne01;
+                }
+            }
+        }
+        return;
+    }
+#endif
+
     for (int64_t i03 = 0; i03 < ne03; i03++) {
         for (int64_t i02 = 0; i02 < ne02; i02++) {
             for (int64_t i00 = i0_start; i00 < i0_end; i00++) {
