@@ -177,6 +177,12 @@ inline bool compact_wpr_fusion_node_eligible(
     if (n_tokens < min_b || n_tokens > MMID_COMPACT_DEFAULT_MAX_BATCH) {
         return false;
     }
+    // Wave 31B (MMID-UB-CEIL-2): for moderate-expert MoEs (n_experts < 64, e.g. 32x4),
+    // n_tokens > 16 yields >=2-4 tokens/expert where MFMA MMQ_MMID beats scalar compact WPR
+    // (1.68x faster on 32x4 q4_0 n=32: 222 vs 373 us). High-expert MoEs (>=64: Ink2/A3B/DS41/Q38FN) unchanged.
+    if (n_experts < 64 && n_tokens > 16) {
+        return false;
+    }
     const int64_t qk = ggml_blck_size(type);
     if (qk <= 0 || ne00 <= 0 || (ne00 % qk) != 0) {
         return false;
@@ -200,6 +206,9 @@ inline bool compact_wpr_plan_applies(
     }
     const int min_b = compact_wpr_min_batch_for_mode(mode);
     if (n_tokens < min_b || n_tokens > MMID_COMPACT_DEFAULT_MAX_BATCH) {
+        return false;
+    }
+    if (n_experts < 64 && n_tokens > 16) {
         return false;
     }
     const int64_t qk = ggml_blck_size(type);

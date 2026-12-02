@@ -1489,6 +1489,8 @@ static void test_mmid_compact_wpr_v3() {
         CHECK(compact_wpr_plan_applies(t, ne00 + 1, 64, 24, 1) == false); // unaligned K
         CHECK(compact_wpr_plan_applies(t, ne00, 512, 32, 1) == true);
         CHECK(compact_wpr_plan_applies(t, ne00, 513, 32, 1) == false);    // >512 experts
+        CHECK(compact_wpr_plan_applies(t, ne00,  32, 16, 1) == true);     // 32 experts n<=16 stays WPR
+        CHECK(compact_wpr_plan_applies(t, ne00,  32, 32, 1) == false);    // 32 experts n>16 -> MFMA MMQ_MMID
     }
     for (ggml_type bad : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_IQ1_M }) {
         CHECK(mmid_compact_wpr_type_supported(bad) == false);

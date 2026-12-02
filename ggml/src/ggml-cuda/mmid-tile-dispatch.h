@@ -21,10 +21,11 @@
 //    dynamically load-balance active tiles (1.29x-2.0x better balance), eliminates tmp_fixup
 //    and fixup launch, and adds zero new kernels / zero spills.
 //
-// Env opt-in flags (default OFF per live MI210 WAVE6-MMID-UB-CEIL2-PERF-ABBA-MI210.json
-// showing 0.281x-0.693x regressions on 32x4 n=512; =1 opts in for future 128x8-only gating):
-// - GGML_HIP_MMID_EXPERT_MMQ=0 (default OFF; =1 opt-in)
-// - GGML_HIP_MMID_TILED_SK=0   (default OFF; =1 opt-in)
+// Env flags (updated Wave 31B / MMID-UB-CEIL-2 closure):
+// - GGML_HIP_MMID_EXPERT_MMQ=1 (default ON; =0 reverts to CUBLAS_MMID; live MI210 proves
+//   EXPERT_MMQ=1 + TILED_SK=0 speeds up 32x4 q8_0 n=256 2.95x [1335->453 us] and n=512 2.22x
+//   [1911->861 us] vs C21, while Wave 6's regression was solely from TILED_SK=1).
+// - GGML_HIP_MMID_TILED_SK=0   (default OFF; =1 opt-in; empty-WG overhead regressed 32x4 n=512).
 
 #include <cstdint>
 #include <cstdlib>
@@ -38,8 +39,15 @@ inline bool parse_bool_env_default_off(const char * e) {
     return std::atoi(e) != 0;
 }
 
+inline bool parse_bool_env_default_on(const char * e) {
+    if (e == nullptr || e[0] == '\0') {
+        return true;
+    }
+    return std::atoi(e) != 0;
+}
+
 inline bool mmid_cdna2_expert_mmq_enabled() {
-    static const bool on = parse_bool_env_default_off(std::getenv("GGML_HIP_MMID_EXPERT_MMQ"));
+    static const bool on = parse_bool_env_default_on(std::getenv("GGML_HIP_MMID_EXPERT_MMQ"));
     return on;
 }
 

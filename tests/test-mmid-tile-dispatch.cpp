@@ -34,6 +34,10 @@ static void test_env_parsing() {
     CHECK(parse_bool_env_default_off("0") == false,     "env '0' is OFF");
     CHECK(parse_bool_env_default_off("1") == true,      "env '1' is opt-in ON");
     CHECK(parse_bool_env_default_off("2") == true,      "env '2' is opt-in ON");
+    CHECK(parse_bool_env_default_on(nullptr) == true,   "default_on nullptr -> ON (1)");
+    CHECK(parse_bool_env_default_on("") == true,        "default_on empty -> ON (1)");
+    CHECK(parse_bool_env_default_on("0") == false,      "default_on '0' -> kill-switch OFF");
+    CHECK(parse_bool_env_default_on("1") == true,       "default_on '1' -> ON");
 }
 
 static void test_expert_mmq_dispatch() {
