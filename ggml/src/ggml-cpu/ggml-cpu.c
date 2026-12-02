@@ -7168,6 +7168,224 @@ static int ggml_cpu_try_fuse_ops(
         }
     }
 
+    // Wave 21B (GGML_CPU_DS41_ROPE_CONCAT_FUSE, default ON, =0 disables):
+    //   ROPE[_BACK](pe) -> [empty views] -> CONCAT(nope, rope, dim=0)
+    if ((node->op == GGML_OP_ROPE || node->op == GGML_OP_ROPE_BACK) && !cplan->use_ref) {
+        static int ds41_rope_concat_cached = -1;
+        if (ds41_rope_concat_cached < 0) {
+            const char * env = getenv("GGML_CPU_DS41_ROPE_CONCAT_FUSE");
+            ds41_rope_concat_cached = (!env || atoi(env) != 0) ? 1 : 0;
+        }
+        if (ds41_rope_concat_cached &&
+            ggml_node_get_use_count(cgraph, node_n) == 1 &&
+            (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+            node->src[0] && node->src[1] &&
+            node->src[0]->type == GGML_TYPE_F32 && node->src[1]->type == GGML_TYPE_I32 &&
+            node->type == GGML_TYPE_F32 &&
+            node->src[0]->nb[0] == sizeof(float) && node->ne[0] <= 512) {
+            const int r_mode = ((const int32_t *) node->op_params)[2];
+            const int r_dims = ((const int32_t *) node->op_params)[1];
+            if ((r_mode == GGML_ROPE_TYPE_NORMAL || r_mode == GGML_ROPE_TYPE_NEOX) &&
+                r_dims > 0 && r_dims <= node->ne[0] && (r_dims & 1) == 0) {
+                int c_idx = node_n + 1;
+                while (c_idx < cgraph->n_nodes && ggml_op_is_empty(cgraph->nodes[c_idx]->op)) {
+                    if ((cgraph->nodes[c_idx]->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+                        c_idx = cgraph->n_nodes;
+                        break;
+                    }
+                    c_idx++;
+                }
+                if (c_idx < cgraph->n_nodes && cgraph->nodes[c_idx]->op == GGML_OP_CONCAT) {
+                    struct ggml_tensor * cat = cgraph->nodes[c_idx];
+                    int32_t cat_dim = -1;
+                    memcpy(&cat_dim, cat->op_params, sizeof(int32_t));
+                    const struct ggml_tensor * nope = cat->src[0];
+                    if (cat_dim == 0 && cat->src[1] == node && nope != NULL &&
+                        nope->type == GGML_TYPE_F32 && cat->type == GGML_TYPE_F32 &&
+                        nope->nb[0] == sizeof(float) && cat->nb[0] == sizeof(float) &&
+                        nope->ne[1] == node->ne[1] && nope->ne[2] == node->ne[2] && nope->ne[3] == node->ne[3] &&
+                        cat->ne[0] == nope->ne[0] + node->ne[0] &&
+                        cat->ne[1] == node->ne[1] && cat->ne[2] == node->ne[2] && cat->ne[3] == node->ne[3] &&
+                        !ggml_cpu_mm_ranges_overlap(cat, nope) &&
+                        !ggml_cpu_mm_ranges_overlap(cat, node->src[0])) {
+                        ggml_compute_forward_rope_concat_fused(
+                            params, node, nope, cat, node->op == GGML_OP_ROPE ? 1 : 0);
+                        return c_idx - node_n;
+                    }
+                }
+            }
+        }
+    }
+
+    // Wave 21A (GGML_CPU_DS41_MOE_ROUTE_FUSE, default ON, =0 disables):
+    //   SOFTPLUS(logits) -> SQRT -> [RESHAPE] -> [ADD(bias)] -> ARGSORT(DESC) -> VIEW(K) -> GET_ROWS ->
+    //   [RESHAPE] -> SUM_ROWS -> CLAMP/SCALE -> DIV -> [RESHAPE] -> [SCALE(w_scale)]
+    if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SOFTPLUS &&
+        !cplan->use_ref && node_n + 8 < cgraph->n_nodes) {
+        static int ds41_moe_route_cached = -1;
+        if (ds41_moe_route_cached < 0) {
+            const char * env = getenv("GGML_CPU_DS41_MOE_ROUTE_FUSE");
+            ds41_moe_route_cached = (!env || atoi(env) != 0) ? 1 : 0;
+        }
+        if (ds41_moe_route_cached &&
+            node->src[0] && node->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(node->src[0]) &&
+            node->src[0]->ne[0] >= 2 && node->src[0]->ne[0] <= 1024 &&
+            ggml_node_get_use_count(cgraph, node_n) == 1 &&
+            (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+            const struct ggml_tensor * logits = node->src[0];
+            int cur = node_n + 1;
+            struct ggml_tensor * sq_n = (cur < cgraph->n_nodes) ? cgraph->nodes[cur] : NULL;
+            if (sq_n && sq_n->op == GGML_OP_SQRT && sq_n->src[0] == node &&
+                (sq_n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                const int sq_use = ggml_node_get_use_count(cgraph, cur);
+                cur++;
+                struct ggml_tensor * probs_3d = NULL;
+                if (cur < cgraph->n_nodes && cgraph->nodes[cur]->op == GGML_OP_RESHAPE &&
+                    cgraph->nodes[cur]->src[0] == sq_n &&
+                    ggml_node_get_use_count(cgraph, cur) == 1 &&
+                    (cgraph->nodes[cur]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                    probs_3d = cgraph->nodes[cur];
+                    cur++;
+                }
+                const struct ggml_tensor * bias = NULL;
+                struct ggml_tensor * sel_n = sq_n;
+                if (cur < cgraph->n_nodes && cgraph->nodes[cur]->op == GGML_OP_ADD &&
+                    (cgraph->nodes[cur]->src[0] == sq_n || cgraph->nodes[cur]->src[1] == sq_n) &&
+                    ggml_node_get_use_count(cgraph, cur) == 1 &&
+                    (cgraph->nodes[cur]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                    struct ggml_tensor * add_n = cgraph->nodes[cur];
+                    bias = (add_n->src[0] == sq_n) ? add_n->src[1] : add_n->src[0];
+                    sel_n = add_n;
+                    cur++;
+                }
+                if (!probs_3d && cur < cgraph->n_nodes && cgraph->nodes[cur]->op == GGML_OP_RESHAPE &&
+                    cgraph->nodes[cur]->src[0] == sq_n &&
+                    ggml_node_get_use_count(cgraph, cur) == 1 &&
+                    (cgraph->nodes[cur]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                    probs_3d = cgraph->nodes[cur];
+                    cur++;
+                }
+                const bool bias_ok = (!bias) ||
+                    (bias->type == GGML_TYPE_F32 && ggml_is_contiguous(bias) &&
+                     bias->ne[0] == logits->ne[0] && bias->ne[1] == 1 && bias->ne[2] == 1 && bias->ne[3] == 1);
+                const int expect_sq_use = (bias ? 1 : 0) + 1;
+                if (bias_ok && sq_use == expect_sq_use && cur + 5 < cgraph->n_nodes) {
+                    struct ggml_tensor * sort_n = cgraph->nodes[cur];
+                    int32_t sort_ord = -1;
+                    if (sort_n->op == GGML_OP_ARGSORT) {
+                        memcpy(&sort_ord, sort_n->op_params, sizeof(int32_t));
+                    }
+                    if (sort_n->op == GGML_OP_ARGSORT && sort_n->src[0] == sel_n &&
+                        sort_ord == GGML_SORT_ORDER_DESC &&
+                        ggml_node_get_use_count(cgraph, cur) == 1 &&
+                        (sort_n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                        cur++;
+                        struct ggml_tensor * ids_n = (cur < cgraph->n_nodes) ? cgraph->nodes[cur] : NULL;
+                        if (ids_n && ids_n->op == GGML_OP_VIEW && ids_n->view_src == sort_n &&
+                            ids_n->view_offs == 0 && ids_n->type == GGML_TYPE_I32 &&
+                            ids_n->ne[0] >= 1 && ids_n->ne[0] <= 32 && ids_n->ne[0] <= logits->ne[0] &&
+                            ids_n->ne[1] == logits->ne[1] && ids_n->ne[2] == logits->ne[2] && ids_n->ne[3] == logits->ne[3]) {
+                            cur++;
+                            if (!probs_3d && cur < cgraph->n_nodes && cgraph->nodes[cur]->op == GGML_OP_RESHAPE &&
+                                cgraph->nodes[cur]->src[0] == sq_n &&
+                                ggml_node_get_use_count(cgraph, cur) == 1 &&
+                                (cgraph->nodes[cur]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                                probs_3d = cgraph->nodes[cur];
+                                cur++;
+                            }
+                            struct ggml_tensor * gr_n = (cur < cgraph->n_nodes) ? cgraph->nodes[cur] : NULL;
+                            if (gr_n && gr_n->op == GGML_OP_GET_ROWS &&
+                                gr_n->src[0] == (probs_3d ? probs_3d : sq_n) && gr_n->src[1] == ids_n &&
+                                ggml_node_get_use_count(cgraph, cur) == 1 &&
+                                (gr_n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                                cur++;
+                                struct ggml_tensor * w1 = gr_n;
+                                if (cur < cgraph->n_nodes && cgraph->nodes[cur]->op == GGML_OP_RESHAPE &&
+                                    cgraph->nodes[cur]->src[0] == gr_n &&
+                                    ggml_node_get_use_count(cgraph, cur) == 2 &&
+                                    (cgraph->nodes[cur]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                                    w1 = cgraph->nodes[cur];
+                                    cur++;
+                                }
+                                if (cur + 2 < cgraph->n_nodes &&
+                                    cgraph->nodes[cur]->op == GGML_OP_SUM_ROWS && cgraph->nodes[cur]->src[0] == w1 &&
+                                    ggml_node_get_use_count(cgraph, cur) == 1 &&
+                                    (cgraph->nodes[cur]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                                    struct ggml_tensor * sum_n = cgraph->nodes[cur];
+                                    cur++;
+                                    struct ggml_tensor * cl_n = cgraph->nodes[cur];
+                                    int clamp_mode = 0;
+                                    float cmin = 0.0f, cmax = 0.0f, eps_sc = 0.0f;
+                                    if (cl_n->op == GGML_OP_CLAMP && cl_n->src[0] == sum_n &&
+                                        ggml_node_get_use_count(cgraph, cur) == 1 &&
+                                        (cl_n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                                        clamp_mode = 1;
+                                        memcpy(&cmin, (const char *) cl_n->op_params + 0, sizeof(float));
+                                        memcpy(&cmax, (const char *) cl_n->op_params + sizeof(float), sizeof(float));
+                                        cur++;
+                                    } else if (cl_n->op == GGML_OP_SCALE && cl_n->src[0] == sum_n &&
+                                               ggml_node_get_use_count(cgraph, cur) == 1 &&
+                                               (cl_n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                                        float s0 = 0.0f, b0 = 0.0f;
+                                        memcpy(&s0, (const char *) cl_n->op_params + 0, sizeof(float));
+                                        memcpy(&b0, (const char *) cl_n->op_params + sizeof(float), sizeof(float));
+                                        if (s0 == 1.0f) {
+                                            clamp_mode = 2;
+                                            eps_sc = b0;
+                                            cur++;
+                                        }
+                                    }
+                                    struct ggml_tensor * denom_n = (clamp_mode > 0) ? cl_n : sum_n;
+                                    if (cur < cgraph->n_nodes &&
+                                        cgraph->nodes[cur]->op == GGML_OP_DIV &&
+                                        cgraph->nodes[cur]->src[0] == w1 && cgraph->nodes[cur]->src[1] == denom_n) {
+                                        struct ggml_tensor * div_n = cgraph->nodes[cur];
+                                        struct ggml_tensor * out_n = div_n;
+                                        float w_scale = 1.0f;
+                                        int last_idx = cur;
+                                        if (cur + 1 < cgraph->n_nodes &&
+                                            cgraph->nodes[cur + 1]->op == GGML_OP_RESHAPE &&
+                                            cgraph->nodes[cur + 1]->src[0] == div_n &&
+                                            ggml_node_get_use_count(cgraph, cur) == 1 &&
+                                            (div_n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                                            out_n = cgraph->nodes[cur + 1];
+                                            last_idx = cur + 1;
+                                            if (last_idx + 1 < cgraph->n_nodes &&
+                                                cgraph->nodes[last_idx + 1]->op == GGML_OP_SCALE &&
+                                                cgraph->nodes[last_idx + 1]->src[0] == out_n &&
+                                                ggml_node_get_use_count(cgraph, last_idx) == 1 &&
+                                                (out_n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                                                float s1 = 1.0f, b1 = 0.0f;
+                                                memcpy(&s1, (const char *) cgraph->nodes[last_idx + 1]->op_params + 0, sizeof(float));
+                                                memcpy(&b1, (const char *) cgraph->nodes[last_idx + 1]->op_params + sizeof(float), sizeof(float));
+                                                if (b1 == 0.0f) {
+                                                    w_scale = s1;
+                                                    out_n = cgraph->nodes[last_idx + 1];
+                                                    last_idx++;
+                                                }
+                                            }
+                                        }
+                                        if (out_n->type == GGML_TYPE_F32 && ggml_is_contiguous(out_n) &&
+                                            !ggml_cpu_mm_ranges_overlap(ids_n, logits) &&
+                                            !ggml_cpu_mm_ranges_overlap(out_n, logits) &&
+                                            !ggml_cpu_mm_ranges_overlap(ids_n, out_n) &&
+                                            (!bias || (!ggml_cpu_mm_ranges_overlap(ids_n, bias) &&
+                                                       !ggml_cpu_mm_ranges_overlap(out_n, bias)))) {
+                                            ggml_compute_forward_ds41_moe_route_fused(
+                                                params, logits, bias, ids_n, out_n,
+                                                clamp_mode, cmin, cmax, eps_sc, w_scale);
+                                            return last_idx - node_n;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     return 0;
 }
 
@@ -7280,11 +7498,20 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         // INF-70 SYNC-2: collapse a maximal run of solo nodes into ONE barrier.  Every thread
         // computes the same run bounds from graph metadata, so the number of ggml_barrier()
         // calls stays identical across the team.
-        if (ggml_cpu_tiny_solo && params.nth > 1 && ggml_cpu_node_is_solo(node)) {
+        // Wave 21A: do not let tiny_solo intercept SOFTPLUS->SQRT DS41 MoE routing before ggml_cpu_try_fuse_ops.
+        const bool is_ds41_route_head = (node->op == GGML_OP_UNARY &&
+            ggml_get_unary_op(node) == GGML_UNARY_OP_SOFTPLUS &&
+            node_n + 1 < cgraph->n_nodes && cgraph->nodes[node_n + 1]->op == GGML_OP_SQRT);
+        if (ggml_cpu_tiny_solo && params.nth > 1 && ggml_cpu_node_is_solo(node) && !is_ds41_route_head) {
             int last = node_n;
             for (;;) {
                 const int nx = ggml_cpu_next_exec_node(cgraph, last + 1);
                 if (nx >= cgraph->n_nodes || !ggml_cpu_node_is_solo(cgraph->nodes[nx])) {
+                    break;
+                }
+                if (cgraph->nodes[nx]->op == GGML_OP_UNARY &&
+                    ggml_get_unary_op(cgraph->nodes[nx]) == GGML_UNARY_OP_SOFTPLUS &&
+                    nx + 1 < cgraph->n_nodes && cgraph->nodes[nx + 1]->op == GGML_OP_SQRT) {
                     break;
                 }
                 last = nx;

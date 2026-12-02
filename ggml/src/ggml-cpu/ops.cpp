@@ -5546,6 +5546,83 @@ void ggml_compute_forward_qsa_idxk_pool_fused(
     }
 }
 
+// Wave 21A (GGML_CPU_DS41_MOE_ROUTE_FUSE): Pure-CPU DS41 SQRT_SOFTPLUS 12-13 op MoE routing fusion:
+//   SOFTPLUS(logits) -> SQRT -> [RESHAPE] -> [ADD(bias)] -> ARGSORT(DESC) -> VIEW(K) -> GET_ROWS ->
+//   [RESHAPE] -> SUM_ROWS -> CLAMP/SCALE -> DIV -> [RESHAPE] -> [SCALE(w_scale)]
+// Writes top-K expert indices into ids_dst and normalized/scaled weights into w_dst in one pass.
+void ggml_compute_forward_ds41_moe_route_fused(
+        const ggml_compute_params * params,
+        const ggml_tensor * logits,
+        const ggml_tensor * bias,
+        ggml_tensor * ids_dst,
+        ggml_tensor * w_dst,
+        int clamp_mode,
+        float clamp_min,
+        float clamp_max,
+        float eps_scale,
+        float w_scale) {
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t E = logits->ne[0];
+    const int64_t T = logits->ne[1] * logits->ne[2] * logits->ne[3];
+    const int64_t K = ids_dst->ne[0];
+
+    const float * log_base  = (const float *) logits->data;
+    const float * bias_base = bias ? (const float *) bias->data : nullptr;
+
+    float   probs[1024];
+    float   sel[1024];
+    int32_t idx[1024];
+
+    for (int64_t t = ith; t < T; t += nth) {
+        const float * lp = log_base + (size_t) t * (size_t) E;
+        for (int64_t e = 0; e < E; ++e) {
+            const float x  = lp[e];
+            const float sp = (x > 20.0f) ? x : logf(1.0f + expf(x));
+            const float pr = sqrtf(sp);
+            probs[e] = pr;
+            sel[e]   = bias_base ? (pr + bias_base[e]) : pr;
+            idx[e]   = (int32_t) e;
+        }
+
+        // Exact match to GGML_SORT_ORDER_DESC (descending by sel[a] > sel[b], stable tie-break by index)
+        auto cmp_desc = [&](int32_t a, int32_t b) {
+            if (sel[a] != sel[b]) {
+                return sel[a] > sel[b];
+            }
+            return a < b;
+        };
+        if (K < E) {
+            std::partial_sort(idx, idx + K, idx + E, cmp_desc);
+        } else {
+            std::sort(idx, idx + E, cmp_desc);
+        }
+
+        int32_t * id_out = (int32_t *) ((char *) ids_dst->data + (size_t) t * ids_dst->nb[1]);
+        float wsum = 0.0f;
+        for (int64_t j = 0; j < K; ++j) {
+            id_out[j] = idx[j];
+            wsum += probs[idx[j]];
+        }
+
+        float denom = wsum;
+        if (clamp_mode == 1) {
+            if (denom < clamp_min) denom = clamp_min;
+            if (denom > clamp_max) denom = clamp_max;
+        } else if (clamp_mode == 2) {
+            denom = denom + eps_scale;
+        }
+
+        const size_t w_stride = (w_dst->ne[0] == 1 && w_dst->ne[1] == K) ? w_dst->nb[2] : w_dst->nb[1];
+        float * w_out = (float *) ((char *) w_dst->data + (size_t) t * w_stride);
+        for (int64_t j = 0; j < K; ++j) {
+            w_out[j] = (probs[idx[j]] / denom) * w_scale;
+        }
+    }
+}
+
 static void ggml_compute_forward_rms_norm_back_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -8290,6 +8367,85 @@ void ggml_compute_forward_rope_back(
             {
                 GGML_ABORT("fatal error");
             }
+    }
+}
+
+// Wave 21B (GGML_CPU_DS41_ROPE_CONCAT_FUSE): Pure-CPU fused ROPE[_BACK](pe) + CONCAT(nope, rope, dim=0)
+// Eliminates intermediate rope buffer R+W and 1 barrier per call (~128 barriers/tok on DS41).
+void ggml_compute_forward_rope_concat_fused(
+        const ggml_compute_params * params,
+        const ggml_tensor * rope_node,
+        const ggml_tensor * nope_src,
+        ggml_tensor * concat_dst,
+        int forward) {
+
+    const ggml_tensor * src0 = rope_node->src[0];
+    const ggml_tensor * src1 = rope_node->src[1];
+    const ggml_tensor * src2 = rope_node->src[2];
+
+    float freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow;
+    const int n_dims     = ((const int32_t *) rope_node->op_params)[1];
+    const int mode       = ((const int32_t *) rope_node->op_params)[2];
+    const int n_ctx_orig = ((const int32_t *) rope_node->op_params)[4];
+
+    memcpy(&freq_base,   (const int32_t *) rope_node->op_params +  5, sizeof(float));
+    memcpy(&freq_scale,  (const int32_t *) rope_node->op_params +  6, sizeof(float));
+    memcpy(&ext_factor,  (const int32_t *) rope_node->op_params +  7, sizeof(float));
+    memcpy(&attn_factor, (const int32_t *) rope_node->op_params +  8, sizeof(float));
+    memcpy(&beta_fast,   (const int32_t *) rope_node->op_params +  9, sizeof(float));
+    memcpy(&beta_slow,   (const int32_t *) rope_node->op_params + 10, sizeof(float));
+
+    const int64_t pe_ne0   = rope_node->ne[0];
+    const int64_t nope_ne0 = nope_src->ne[0];
+    const int64_t ne1      = concat_dst->ne[1];
+    const int64_t ne2      = concat_dst->ne[2];
+    const int64_t ne3      = concat_dst->ne[3];
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const int nr  = (int) (ne1 * ne2 * ne3);
+    const int dr  = (nr + nth - 1) / nth;
+    const int ir0 = dr * ith;
+    const int ir1 = MIN(ir0 + dr, nr);
+
+    const float theta_scale = powf(freq_base, -2.0f / n_dims);
+    float corr_dims[2];
+    ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, corr_dims);
+
+    const float * freq_factors = src2 ? (const float *) src2->data : nullptr;
+    const float sin_sign = forward ? 1.0f : -1.0f;
+    const int32_t * pos = (const int32_t *) src1->data;
+
+    float cache[512];
+    int64_t last_i2 = -1;
+    const size_t nope_bytes = (size_t) nope_ne0 * sizeof(float);
+
+    for (int ir = ir0; ir < ir1; ++ir) {
+        const int64_t i3  = ir / (ne2 * ne1);
+        const int64_t rem = ir - i3 * (ne2 * ne1);
+        const int64_t i2  = rem / ne1;
+        const int64_t i1  = rem - i2 * ne1;
+
+        if (last_i2 != i2) {
+            ggml_rope_cache_init(pos[i2], freq_scale, freq_factors, corr_dims, pe_ne0, ext_factor, attn_factor, cache, sin_sign, theta_scale);
+            last_i2 = i2;
+        }
+
+        const float * nope_row = (const float *) ((const char *) nope_src->data + i3 * nope_src->nb[3] + i2 * nope_src->nb[2] + i1 * nope_src->nb[1]);
+        const float * pe_row   = (const float *) ((const char *) src0->data     + i3 * src0->nb[3]     + i2 * src0->nb[2]     + i1 * src0->nb[1]);
+        float       * dst_row  = (float *)       ((char *)       concat_dst->data + i3 * concat_dst->nb[3] + i2 * concat_dst->nb[2] + i1 * concat_dst->nb[1]);
+
+        memcpy(dst_row, nope_row, nope_bytes);
+
+        float * dst_pe = dst_row + nope_ne0;
+        if (mode == GGML_ROPE_TYPE_NORMAL) {
+            rotate_pairs<float>(n_dims, 1, cache, pe_row, dst_pe, 1);
+        } else {
+            rotate_pairs<float>(n_dims, n_dims / 2, cache, pe_row, dst_pe);
+        }
+        if (n_dims < pe_ne0) {
+            memcpy(dst_pe + n_dims, pe_row + n_dims, (size_t) (pe_ne0 - n_dims) * sizeof(float));
+        }
     }
 }
 
