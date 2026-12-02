@@ -1098,6 +1098,11 @@ struct llm_graph_context {
     mutable int64_t fa_rows_n_slices = 0;
     mutable bool *  fa_rows_used     = nullptr;
 
+    // Sparse top-k indices (src[5]) and original base mask (src[6]) stamped onto FLASH_ATTN_EXT inside
+    // build_attn_mha BEFORE ggml_build_forward_expand(gf, cur) so the producer node is ordered ahead of FA.
+    mutable ggml_tensor * fa_sparse_topk = nullptr;
+    mutable ggml_tensor * fa_sparse_mask = nullptr;
+
     // [TAG_FA_SPLIT_KV_OVERRIDE] stamped on every FLASH_ATTN_EXT node this graph builds
     // (0 = follow GGML_FA_SPLIT_KV, 1 = force on, 2 = force off); set by the MTP draft graph only
     int32_t fa_split_kv_override = 0;

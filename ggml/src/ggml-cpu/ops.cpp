@@ -9743,15 +9743,16 @@ struct cmp_top_k {
 };
 
 // [Q38FN-TOPK-SELECT] GGML_CPU_TOPK_SELECT replaces the reference indirect std::partial_sort:
-//   1 = EXACT: the libstdc++ __heap_select + __sort_heap steps replayed on contiguous (value, index) pairs,
-//       with a branch-free skip over runs that cannot enter the heap. Every comparison the reference makes
+//   1 = EXACT (default ON): the libstdc++ __heap_select + __sort_heap steps replayed on contiguous (value, index)
+//       pairs, with a branch-free skip over runs that cannot enter the heap. Every comparison the reference makes
 //       is made here on the same values in the same order, so dst is bit-identical, ties included.
+//   0 = reference std::partial_sort (opt-out kill-switch).
 //   C22 fold: the lossy mode 2 (packed-key nth_element select) failed quality and is NOT carried; any value
 //       other than 1 selects the reference path.
 extern "C" int ggml_cpu_topk_select_enabled(void) {
     static const int mode = [] {
         const char * e = getenv("GGML_CPU_TOPK_SELECT");
-        int v = e != nullptr ? atoi(e) : 0;
+        int v = (e == nullptr || *e == '\0') ? 1 : atoi(e);
         if (v != 1) {
             v = 0;
         }
@@ -11260,9 +11261,11 @@ static bool ggml_iqk_try_flash_attn_ext(const ggml_compute_params * params, ggml
 #endif // GGML_IQK_FLASH_ATTENTION
 
 // [C25-CPU-FA-SPARSE-TOPK] Constant O(n_top_k) CPU FlashAttention path consuming dst->src[5] (top_k_3d)
-// attached by qwen4exp QSA sparse attention. Walks only the n_top_k (e.g. 2051) selected KV cells instead of
-// scanning all nek1 (32k-256k) masked-out cells, using register-blocked AVX-512 fa_vacc_f16_block for F16 V
-// and software prefetching on scattered K/V rows. Default OFF (opt-in via GGML_CPU_FA_SPARSE_TOPK=1).
+// attached by qwen4exp QSA sparse attention and by LSA-CPU decode (build_decode_sparse). Walks only the
+// n_top_k selected KV cells instead of scanning all nek1 (32k-256k) masked-out cells.
+// GQA-grouped: the query heads sharing one KV head are processed together (K/V rows loaded and converted once
+// per group, up to 12 heads), with split-KV across threads when there are fewer groups than threads.
+// Default ON; GGML_CPU_FA_SPARSE_TOPK=0 disables. Only engages when src[5] && src[6] are attached and n_top_k < n_kv.
 static std::atomic<int> g_fa_sparse_topk{-1};
 
 extern "C" void ggml_cpu_set_fa_sparse_topk(int on) {
@@ -11273,11 +11276,174 @@ static bool ggml_cpu_fa_sparse_topk_enabled(void) {
     int v = g_fa_sparse_topk.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_FA_SPARSE_TOPK");
-        v = (e != nullptr && atoi(e) != 0) ? 1 : 0;
+        v = (e == nullptr || *e == '\0') ? 1 : (atoi(e) != 0 ? 1 : 0);
         g_fa_sparse_topk.store(v, std::memory_order_relaxed);
     }
     return v != 0;
 }
+
+static constexpr int FA_SP_MAXGH = 12;
+static constexpr int FA_SP_BLK   = 32;
+static constexpr int64_t FA_SP_MAX_TOPK = 16384;
+static constexpr int64_t FA_SP_MAX_ROWS = 64;
+
+struct fa_sp_q8blk { ggml_fp16_t d; int8_t qs[32]; };
+
+#if defined(__AVX512F__)
+// scores of GH query heads against one F16 K row (K row loaded/converted once)
+template <int GH>
+static inline void fa_sp_scores_f16(const char * krow, const float * const * pq, int64_t DK, float * s) {
+    const ggml_fp16_t * kp = (const ggml_fp16_t *) krow;
+    __m512 acc[GH];
+    for (int h = 0; h < GH; ++h) acc[h] = _mm512_setzero_ps();
+    int64_t d = 0;
+    for (; d + 16 <= DK; d += 16) {
+        const __m512 kf = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(kp + d)));
+        for (int h = 0; h < GH; ++h) acc[h] = _mm512_fmadd_ps(kf, _mm512_loadu_ps(pq[h] + d), acc[h]);
+    }
+    for (int h = 0; h < GH; ++h) {
+        float r = _mm512_reduce_add_ps(acc[h]);
+        for (int64_t dd = d; dd < DK; ++dd) r += GGML_CPU_FP16_TO_FP32(kp[dd]) * pq[h][dd];
+        s[h] = r;
+    }
+}
+
+// 16-wide AVX-512 FP32 exp(x) for online softmax (x <= 0; < 1.5e-7 rel err, hardware scalef underflow->0)
+static inline __m512 fa_sp_exp_ps(__m512 x) {
+    const __m512 x_clamp = _mm512_max_ps(x, _mm512_set1_ps(-103.972077f));
+    const __m512 k = _mm512_roundscale_ps(_mm512_mul_ps(x_clamp, _mm512_set1_ps(1.44269504088896341f)),
+                                          _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m512 r = _mm512_fnmadd_ps(k, _mm512_set1_ps(0.693359375f), x_clamp);
+    r = _mm512_fnmadd_ps(k, _mm512_set1_ps(-2.12194440e-4f), r);
+    __m512 p = _mm512_set1_ps(1.9875691500e-4f);
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.3981999507e-3f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(8.3334519073e-3f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(4.1665795894e-2f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.6666665459e-1f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(5.0000001201e-1f));
+    p = _mm512_fmadd_ps(p, _mm512_mul_ps(r, r), r);
+    p = _mm512_add_ps(p, _mm512_set1_ps(1.0f));
+    return _mm512_scalef_ps(p, k);
+}
+
+// VKQ[h] = VKQ[h]*ms[h] + sum_m w[h][m] * V[m]  for F16 V rows (each V row loaded/converted once).
+// Unrolled 32 elements (1 full 64B cache line of F16) per strip so GH<=12 uses 24 ZMM accumulators with zero spills
+// and halves scattered pointer visits over vrows[0..nv-1].
+template <int GH>
+static inline void fa_sp_vacc_f16(float * VKQ, int64_t DV, const char * const * vrows, const float * ms,
+                                  const float (*w)[FA_SP_BLK], int nv) {
+    int64_t d = 0;
+    for (; d + 32 <= DV; d += 32) {
+        __m512 a0[GH], a1[GH];
+        for (int h = 0; h < GH; ++h) {
+            const __m512 sc = _mm512_set1_ps(ms[h]);
+            a0[h] = _mm512_mul_ps(_mm512_loadu_ps(VKQ + h*DV + d),      sc);
+            a1[h] = _mm512_mul_ps(_mm512_loadu_ps(VKQ + h*DV + d + 16), sc);
+        }
+        for (int m = 0; m < nv; ++m) {
+            const ggml_fp16_t * vp = (const ggml_fp16_t *) vrows[m] + d;
+            const __m512 vf0 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) vp));
+            const __m512 vf1 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (vp + 16)));
+            for (int h = 0; h < GH; ++h) {
+                const __m512 wh = _mm512_set1_ps(w[h][m]);
+                a0[h] = _mm512_fmadd_ps(vf0, wh, a0[h]);
+                a1[h] = _mm512_fmadd_ps(vf1, wh, a1[h]);
+            }
+        }
+        for (int h = 0; h < GH; ++h) {
+            _mm512_storeu_ps(VKQ + h*DV + d,      a0[h]);
+            _mm512_storeu_ps(VKQ + h*DV + d + 16, a1[h]);
+        }
+    }
+    for (; d + 16 <= DV; d += 16) {
+        __m512 acc[GH];
+        for (int h = 0; h < GH; ++h) acc[h] = _mm512_mul_ps(_mm512_loadu_ps(VKQ + h*DV + d), _mm512_set1_ps(ms[h]));
+        for (int m = 0; m < nv; ++m) {
+            const __m512 vf = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)((const ggml_fp16_t *) vrows[m] + d)));
+            for (int h = 0; h < GH; ++h) acc[h] = _mm512_fmadd_ps(vf, _mm512_set1_ps(w[h][m]), acc[h]);
+        }
+        for (int h = 0; h < GH; ++h) _mm512_storeu_ps(VKQ + h*DV + d, acc[h]);
+    }
+    for (; d < DV; ++d) {
+        for (int h = 0; h < GH; ++h) {
+            float a = VKQ[h*DV + d] * ms[h];
+            for (int m = 0; m < nv; ++m) a += w[h][m] * GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t *) vrows[m])[d]);
+            VKQ[h*DV + d] = a;
+        }
+    }
+}
+
+// VKQ[h] = VKQ[h]*ms[h] + sum_m w[h][m] * V[m]  for Q8_0 V rows (DV % 32 == 0)
+template <int GH>
+static inline void fa_sp_vacc_q8(float * VKQ, int64_t DV, const char * const * vrows, const float * ms,
+                                 const float (*w)[FA_SP_BLK], int nv) {
+    const int64_t nb = DV / 32;
+    for (int64_t b = 0; b < nb; ++b) {
+        __m512 a0[GH], a1[GH];
+        for (int h = 0; h < GH; ++h) {
+            const __m512 sc = _mm512_set1_ps(ms[h]);
+            a0[h] = _mm512_mul_ps(_mm512_loadu_ps(VKQ + h*DV + b*32),      sc);
+            a1[h] = _mm512_mul_ps(_mm512_loadu_ps(VKQ + h*DV + b*32 + 16), sc);
+        }
+        for (int m = 0; m < nv; ++m) {
+            const fa_sp_q8blk * vb = (const fa_sp_q8blk *) vrows[m] + b;
+            const float dv = GGML_CPU_FP16_TO_FP32(vb->d);
+            const __m512 i0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *) vb->qs)));
+            const __m512 i1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *) (vb->qs + 16))));
+            for (int h = 0; h < GH; ++h) {
+                const __m512 sc = _mm512_set1_ps(w[h][m] * dv);
+                a0[h] = _mm512_fmadd_ps(i0, sc, a0[h]);
+                a1[h] = _mm512_fmadd_ps(i1, sc, a1[h]);
+            }
+        }
+        for (int h = 0; h < GH; ++h) {
+            _mm512_storeu_ps(VKQ + h*DV + b*32,      a0[h]);
+            _mm512_storeu_ps(VKQ + h*DV + b*32 + 16, a1[h]);
+        }
+    }
+}
+#endif
+
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512VL__)
+// scores of GH quantized query heads against one Q8_0 K row (each K block loaded once)
+template <int GH>
+static inline void fa_sp_scores_q8(const char * krow, const char * qq, size_t q_row_bytes, int64_t DK, float * s) {
+    const fa_sp_q8blk * kb = (const fa_sp_q8blk *) krow;
+    const int64_t nb = DK / 32;
+    __m256 acc[GH];
+    for (int h = 0; h < GH; ++h) acc[h] = _mm256_setzero_ps();
+    for (int64_t b = 0; b < nb; ++b) {
+        const __m256i k  = _mm256_loadu_si256((const __m256i *) kb[b].qs);
+        const __m256i ak = _mm256_sign_epi8(k, k);
+        const float   dk = GGML_CPU_FP16_TO_FP32(kb[b].d);
+        for (int h = 0; h < GH; ++h) {
+            const fa_sp_q8blk * qb = (const fa_sp_q8blk *) (qq + h*q_row_bytes) + b;
+            const __m256i q   = _mm256_loadu_si256((const __m256i *) qb->qs);
+            const __m256i sq  = _mm256_sign_epi8(q, k);
+            const __m256i dot = _mm256_dpbusd_epi32(_mm256_setzero_si256(), ak, sq);
+            acc[h] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dot), _mm256_set1_ps(dk * GGML_CPU_FP16_TO_FP32(qb->d)), acc[h]);
+        }
+    }
+    for (int h = 0; h < GH; ++h) {
+        __m128 lo = _mm256_castps256_ps128(acc[h]);
+        __m128 hi = _mm256_extractf128_ps(acc[h], 1);
+        lo = _mm_add_ps(lo, hi);
+        lo = _mm_add_ps(lo, _mm_movehl_ps(lo, lo));
+        lo = _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 1));
+        s[h] = _mm_cvtss_f32(lo);
+    }
+}
+#define FA_SP_HAVE_Q8_SCORES 1
+#endif
+
+#define FA_SP_DISPATCH(GHV, FN, ...) \
+    switch (GHV) { \
+        case 1:  FN<1>(__VA_ARGS__);  break; case 2:  FN<2>(__VA_ARGS__);  break; \
+        case 3:  FN<3>(__VA_ARGS__);  break; case 4:  FN<4>(__VA_ARGS__);  break; \
+        case 5:  FN<5>(__VA_ARGS__);  break; case 6:  FN<6>(__VA_ARGS__);  break; \
+        case 7:  FN<7>(__VA_ARGS__);  break; case 8:  FN<8>(__VA_ARGS__);  break; \
+        case 9:  FN<9>(__VA_ARGS__);  break; case 10: FN<10>(__VA_ARGS__); break; \
+        case 11: FN<11>(__VA_ARGS__); break; default: FN<12>(__VA_ARGS__); break; }
 
 static bool ggml_cpu_try_flash_attn_ext_sparse_topk(
         const ggml_compute_params * params,
@@ -11297,7 +11463,8 @@ static bool ggml_cpu_try_flash_attn_ext_sparse_topk(
         return false;
     }
     if (q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) ||
-        mask->type != GGML_TYPE_F16 || tk->type != GGML_TYPE_I32 || tk->nb[0] != sizeof(int32_t)) {
+        mask->type != GGML_TYPE_F16 || tk->type != GGML_TYPE_I32 || tk->nb[0] != sizeof(int32_t) ||
+        q->nb[0] != sizeof(float) || mask->nb[0] != sizeof(ggml_fp16_t)) {
         return false;
     }
 
@@ -11319,7 +11486,8 @@ static bool ggml_cpu_try_flash_attn_ext_sparse_topk(
     GGML_TENSOR_LOCALS(size_t,  nb,  dst, nb)
 
     const int64_t n_top_k = tk->ne[0];
-    if (n_top_k <= 0 || n_top_k >= nek1 || tk->ne[1] != neq1 || tk->ne[2] != neq3) {
+    if (n_top_k <= 0 || n_top_k >= nek1 || n_top_k > FA_SP_MAX_TOPK || tk->ne[1] != neq1 || tk->ne[2] != neq3 ||
+        neq1 * neq3 > FA_SP_MAX_ROWS || neq2 % nek2 != 0 || neq2 % nev2 != 0 || neq3 % nek3 != 0 || neq3 % nev3 != 0) {
         return false;
     }
 
@@ -11334,21 +11502,73 @@ static bool ggml_cpu_try_flash_attn_ext_sparse_topk(
     ggml_from_float_t const q_to_vec_dot   = ggml_get_type_traits_cpu(k_vec_dot_type)->from_float;
     ggml_vec_dot_t    const kq_vec_dot     = ggml_get_type_traits_cpu(k->type)->vec_dot;
     ggml_to_float_t   const v_to_float     = ggml_get_type_traits(v->type)->to_float;
-    if (!q_to_vec_dot || !kq_vec_dot || (v->type != GGML_TYPE_F32 && !v_to_float)) {
+    const bool k_f16 = k->type == GGML_TYPE_F16;
+    if ((!k_f16 && (!q_to_vec_dot || !kq_vec_dot)) || (v->type != GGML_TYPE_F32 && !v_to_float)) {
         return false;
     }
 
     const int ith = params->ith;
     const int nth = params->nth;
-    const int64_t nr = neq1 * neq2 * neq3;
-    const int64_t wdata_per_thread = DK + 2*DV + CACHE_LINE_SIZE_F32;
+    const int64_t nr   = neq1 * neq2 * neq3;
+    const int64_t rows = neq1 * neq3;
+
+    // ---- decline on overflow sentinel / classify pre-sorted rows (identical decision on every thread) ----
+    const int32_t * row_ptr[FA_SP_MAX_ROWS];
+    int64_t         row_len[FA_SP_MAX_ROWS];
+    bool            need_sort = false;
+    for (int64_t iq3 = 0; iq3 < neq3; ++iq3) {
+        for (int64_t iq1 = 0; iq1 < neq1; ++iq1) {
+            const int32_t * raw = (const int32_t *) ((const char *) tk->data + iq1*tk->nb[1] + iq3*tk->nb[2]);
+            if (raw[0] == -2) {
+                return false;
+            }
+            const int64_t r = iq3*neq1 + iq1;
+            int64_t cnt = 0;
+            bool sorted = true;
+            int32_t prev = -1;
+            while (cnt < n_top_k && raw[cnt] != -1) {
+                const int32_t ic = raw[cnt];
+                if ((uint32_t) ic >= (uint32_t) nek1 || ic <= prev) { sorted = false; break; }
+                prev = ic;
+                ++cnt;
+            }
+            if (sorted) {
+                for (int64_t t = cnt; t < n_top_k; ++t) {
+                    if (raw[t] != -1) { sorted = false; break; }
+                }
+            }
+            row_ptr[r] = raw;
+            row_len[r] = cnt;
+            need_sort |= !sorted;
+        }
+    }
+
+    // ---- GQA grouping ----
+    const bool grouped = rk2 == rv2 && nek2 == nev2 && nek3 == nev3 && rk2 > 1 && mask->ne[2] == 1;
+    const int64_t strip     = grouped ? (rk2 <= FA_SP_MAXGH ? rk2 : 8) : 1;
+    const int64_t n_strips  = grouped ? (rk2 + strip - 1) / strip : 1;
+    const int64_t blk_per_row = grouped ? nek2 * n_strips : neq2;
+    const int64_t n_groups  = neq3 * neq1 * blk_per_row;
+    const int64_t GHmax     = strip;
+
+    const size_t q_row_bytes = k_f16 ? 0 : ggml_row_size(k_vec_dot_type, DK);
+    const size_t q_row_f32   = (q_row_bytes + sizeof(float) - 1) / sizeof(float);
+    const int64_t tstride    = GHmax*DV + DV + GHmax*q_row_f32 + CACHE_LINE_SIZE_F32;
+    const int64_t partial_size = 2 + DV;
+
+    const size_t tail_bytes = need_sort ? (size_t) rows * (n_top_k + 1) * sizeof(int32_t) : 0;
+    const size_t base_bytes = (size_t) nth * tstride * sizeof(float);
+    if (base_bytes + tail_bytes > params->wsize) {
+        return false;
+    }
 
     int64_t n_splits = 1;
-    if (nr < nth && n_top_k >= 256) {
-        const int64_t cand = std::min<int64_t>(nth / nr, 8);
-        const int64_t partial_size = 2 + DV;
-        const size_t  need_bytes = (size_t) (nth * wdata_per_thread + nr * cand * partial_size) * sizeof(float);
-        if (cand >= 2 && need_bytes <= params->wsize) {
+    if (n_groups < nth && n_top_k >= 128) {
+        int64_t cand = std::min<int64_t>(nth / n_groups, 64);
+        while (cand >= 2 && base_bytes + (size_t) nr * cand * partial_size * sizeof(float) + tail_bytes > params->wsize) {
+            --cand;
+        }
+        if (cand >= 2) {
             n_splits = cand;
         }
     }
@@ -11356,109 +11576,105 @@ static bool ggml_cpu_try_flash_attn_ext_sparse_topk(
     if (ith == 0) {
         static std::atomic<int> n_log{0};
         if (n_log.fetch_add(1, std::memory_order_relaxed) == 0) {
-            fprintf(stderr, "[GGML_CPU_FA_SPARSE_TOPK] engaged (n_top_k=%lld / n_kv=%lld, nr=%lld, splits=%lld, k_type=%d, v_type=%d)\n",
-                (long long) n_top_k, (long long) nek1, (long long) nr, (long long) n_splits, (int) k->type, (int) v->type);
+            fprintf(stderr, "[GGML_CPU_FA_SPARSE_TOPK] engaged (n_top_k=%lld / n_kv=%lld, nr=%lld, groups=%lld x GH<=%lld, splits=%lld, sort=%d, k_type=%d, v_type=%d)\n",
+                (long long) n_top_k, (long long) nek1, (long long) nr, (long long) n_groups, (long long) GHmax,
+                (long long) n_splits, (int) need_sort, (int) k->type, (int) v->type);
         }
     }
 
-#if defined(__AVX512F__)
-    const fa_vacc_f16_block_t vacc_reg = (v->type == GGML_TYPE_F16) ? fa_vacc_f16_select(DV) : nullptr;
-#else
-    const void * vacc_reg = nullptr;
-#endif
+    float * wbase = (float *) params->wdata;
+    float * partials_base = wbase + nth * tstride;
+    int32_t * tail = (int32_t *) (partials_base + (n_splits > 1 ? nr * n_splits * partial_size : 0));
 
-    float * VKQ32 = (float *) params->wdata + ith * wdata_per_thread;
-    float * V32   = VKQ32 + DV;
-    void  * Q_q   = (void *) (VKQ32 + 2*DV);
-
-    // Cache ascending-sorted, deduplicated, valid KV indices per (iq1, iq3) on stack so:
-    //  1) K/V rows stream in ascending address order (DDR5 hardware prefetcher + L2/L3 reuse),
-    //  2) softmax/V reduction order matches dense ascending ic=0..nek1-1 order,
-    //  3) duplicate indices (if any) are idempotent just like ggml_set_rows(kq_mask_top_k).
-    constexpr int64_t MAX_SORT_TOPK = 4096;
-    int32_t sorted_tk_buf[MAX_SORT_TOPK];
-    int64_t sorted_iq1 = -1;
-    int64_t sorted_iq3 = -1;
-    int64_t sorted_n   = 0;
-
-    auto ensure_sorted_tk = [&](int64_t iq1, int64_t iq3, const int32_t * tk_row) -> const int32_t * {
-        if (n_top_k > MAX_SORT_TOPK) {
-            return nullptr;
-        }
-        if (iq1 == sorted_iq1 && iq3 == sorted_iq3) {
-            return sorted_tk_buf;
-        }
-        int64_t cnt = 0;
-        for (int64_t t = 0; t < n_top_k; ++t) {
-            const int32_t ic = tk_row[t];
-            if ((uint32_t) ic < (uint32_t) nek1) {
-                sorted_tk_buf[cnt++] = ic;
+    if (need_sort) {
+        int32_t * lens = tail + rows * n_top_k;
+        for (int64_t r = ith; r < rows; r += nth) {
+            const int32_t * raw = row_ptr[r];
+            int32_t * buf = tail + r * n_top_k;
+            int64_t cnt = 0;
+            for (int64_t t = 0; t < n_top_k; ++t) {
+                const int32_t ic = raw[t];
+                if ((uint32_t) ic < (uint32_t) nek1) buf[cnt++] = ic;
             }
+            std::sort(buf, buf + cnt);
+            cnt = std::unique(buf, buf + cnt) - buf;
+            lens[r] = (int32_t) cnt;
         }
-        std::sort(sorted_tk_buf, sorted_tk_buf + cnt);
-        // deduplicate in-place (matches set_rows semantics)
-        int64_t uniq = 0;
-        for (int64_t t = 0; t < cnt; ++t) {
-            if (uniq == 0 || sorted_tk_buf[t] != sorted_tk_buf[uniq - 1]) {
-                sorted_tk_buf[uniq++] = sorted_tk_buf[t];
-            }
+        ggml_barrier(params->threadpool);
+        for (int64_t r = 0; r < rows; ++r) {
+            row_ptr[r] = tail + r * n_top_k;
+            row_len[r] = lens[r];
         }
-        sorted_iq1 = iq1;
-        sorted_iq3 = iq3;
-        sorted_n   = uniq;
-        return sorted_tk_buf;
-    };
+    }
 
-    auto run_range = [&](int64_t ir, int64_t sp_idx, int64_t sp_cnt, float & out_M, float & out_S) {
-        const int64_t iq3 = ir / (neq2 * neq1);
-        const int64_t rem = ir - iq3 * neq2 * neq1;
-        const int64_t iq1 = rem / neq2;
-        const int64_t iq2 = rem - iq1 * neq2;
+    float * VKQ   = wbase + ith * tstride;           // [GHmax][DV]
+    float * V32   = VKQ + GHmax*DV;
+    char  * Q_q   = (char *) (V32 + DV);             // [GHmax][q_row_bytes]
+
+    auto run_group = [&](int64_t g, int64_t sp_idx, int64_t sp_cnt, float * Mh, float * Sh,
+                         int64_t & o_iq1, int64_t & o_iq2, int64_t & o_iq3, int & o_gh) {
+        const int64_t blk = g % blk_per_row;
+        const int64_t r0  = g / blk_per_row;
+        const int64_t iq1 = r0 % neq1;
+        const int64_t iq3 = r0 / neq1;
+        int64_t iq2b; int GH;
+        if (grouped) {
+            const int64_t ik2g = blk / n_strips;
+            const int64_t s    = blk % n_strips;
+            iq2b = ik2g*rk2 + s*strip;
+            GH   = (int) std::min<int64_t>(strip, rk2 - s*strip);
+        } else {
+            iq2b = blk;
+            GH   = 1;
+        }
+        o_iq1 = iq1; o_iq2 = iq2b; o_iq3 = iq3; o_gh = GH;
 
         const int64_t ik3 = iq3 / rk3;
-        const int64_t ik2 = iq2 / rk2;
         const int64_t iv3 = iq3 / rv3;
-        const int64_t iv2 = iq2 / rv2;
+        const int64_t ik2 = iq2b / rk2;
+        const int64_t iv2 = iq2b / rv2;
 
-        const float * pq = (const float *) ((const char *) q->data + iq1*nbq1 + iq2*nbq2 + iq3*nbq3);
-        const bool k_f16_f32dot = (k->type == GGML_TYPE_F16);
-        if (!k_f16_f32dot) {
-            q_to_vec_dot(pq, Q_q, DK);
+        const float * pq[FA_SP_MAXGH];
+        for (int h = 0; h < GH; ++h) {
+            pq[h] = (const float *) ((const char *) q->data + iq1*nbq1 + (iq2b + h)*nbq2 + iq3*nbq3);
+            if (!k_f16) {
+                q_to_vec_dot(pq[h], Q_q + h*q_row_bytes, DK);
+            }
         }
 
-        const int32_t * raw_tk = (const int32_t *) ((const char *) tk->data + iq1*tk->nb[1] + iq3*tk->nb[2]);
-        const int32_t * stk = ensure_sorted_tk(iq1, iq3, raw_tk);
-        const int32_t * tk_row = stk ? stk : raw_tk;
-        const int64_t   tk_len = stk ? sorted_n : n_top_k;
+        const int32_t * tk_row = row_ptr[iq3*neq1 + iq1];
+        const int64_t   tk_len = row_len[iq3*neq1 + iq1];
         const int64_t   t0     = (tk_len * sp_idx) / sp_cnt;
         const int64_t   t1     = (tk_len * (sp_idx + 1)) / sp_cnt;
 
         const ggml_fp16_t * mp = (const ggml_fp16_t *) ((const char *) mask->data +
-            iq1*mask->nb[1] + (iq2 % mask->ne[2])*mask->nb[2] + (iq3 % mask->ne[3])*mask->nb[3]);
+            iq1*mask->nb[1] + (iq2b % mask->ne[2])*mask->nb[2] + (iq3 % mask->ne[3])*mask->nb[3]);
 
         const char * k_base = (const char *) k->data + ik2*nbk2 + ik3*nbk3;
         const char * v_base = (const char *) v->data + iv2*nbv2 + iv3*nbv3;
 
-        memset(VKQ32, 0, DV * sizeof(float));
-        float M = -INFINITY;
-        float S = 0.0f;
+        memset(VKQ, 0, (size_t) GH * DV * sizeof(float));
+        for (int h = 0; h < GH; ++h) { Mh[h] = -INFINITY; Sh[h] = 0.0f; }
 
-        constexpr int BLK = GGML_FA_REG_BLK;
-        float        scores[BLK];
-        float        weights[BLK];
-        const char * vrows[BLK];
+        float        mv_[FA_SP_BLK];
+        float        scores[FA_SP_MAXGH][FA_SP_BLK];
+        float        weights[FA_SP_MAXGH][FA_SP_BLK];
+        const char * vrows[FA_SP_BLK];
+        const char * krows[FA_SP_BLK];
 
-        for (int64_t tb = t0; tb < t1; tb += BLK) {
-            const int64_t tend = std::min<int64_t>(tb + BLK, t1);
+        const bool v_f16 = v->type == GGML_TYPE_F16;
+        const bool v_q8  = v->type == GGML_TYPE_Q8_0 && DV % 32 == 0;
+        const bool k_q8  = k->type == GGML_TYPE_Q8_0 && DK % 32 == 0;
+        GGML_UNUSED(v_f16); GGML_UNUSED(v_q8); GGML_UNUSED(k_q8);
+
+        for (int64_t tb = t0; tb < t1; tb += FA_SP_BLK) {
+            const int64_t tend = std::min<int64_t>(tb + FA_SP_BLK, t1);
             int nv = 0;
-            float bmax = -INFINITY;
             for (int64_t t = tb; t < tend; ++t) {
                 if (t + 4 < tend) {
                     const int32_t pic = tk_row[t + 4];
-                    if ((uint32_t) pic < (uint32_t) nek1) {
-                        __builtin_prefetch(k_base + (int64_t) pic * nbk1, 0, 1);
-                        __builtin_prefetch(v_base + (int64_t) pic * nbv1, 0, 1);
-                    }
+                    __builtin_prefetch(k_base + (int64_t) pic * nbk1, 0, 1);
+                    __builtin_prefetch(v_base + (int64_t) pic * nbv1, 0, 1);
                 }
                 const int32_t ic = tk_row[t];
                 if ((uint32_t) ic >= (uint32_t) nek1) {
@@ -11473,119 +11689,149 @@ static bool ggml_cpu_try_flash_attn_ext_sparse_topk(
                 if (mv == -INFINITY) {
                     continue;
                 }
-                float s = 0.0f;
-                if (k_f16_f32dot) {
-                    const ggml_fp16_t * kp = (const ggml_fp16_t *) (k_base + (int64_t) ic * nbk1);
-#if defined(__AVX512F__)
-                    __m512 sum0 = _mm512_setzero_ps();
-                    __m512 sum1 = _mm512_setzero_ps();
-                    int64_t d = 0;
-                    for (; d + 32 <= DK; d += 32) {
-                        __m512 k0 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(kp + d)));
-                        __m512 k1 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(kp + d + 16)));
-                        sum0 = _mm512_fmadd_ps(k0, _mm512_loadu_ps(pq + d), sum0);
-                        sum1 = _mm512_fmadd_ps(k1, _mm512_loadu_ps(pq + d + 16), sum1);
-                    }
-                    for (; d + 16 <= DK; d += 16) {
-                        __m512 k0 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(kp + d)));
-                        sum0 = _mm512_fmadd_ps(k0, _mm512_loadu_ps(pq + d), sum0);
-                    }
-                    s = _mm512_reduce_add_ps(_mm512_add_ps(sum0, sum1));
-                    for (; d < DK; ++d) {
-                        s += GGML_CPU_FP16_TO_FP32(kp[d]) * pq[d];
-                    }
-#else
-                    for (int64_t d = 0; d < DK; ++d) {
-                        s += GGML_CPU_FP16_TO_FP32(kp[d]) * pq[d];
-                    }
-#endif
-                } else {
-                    kq_vec_dot(DK, &s, 0, k_base + (int64_t) ic * nbk1, 0, Q_q, 0, 1);
-                }
-                s = s * scale + mv;
-                scores[nv] = s;
+                mv_[nv]    = mv;
+                krows[nv]  = k_base + (int64_t) ic * nbk1;
                 vrows[nv]  = v_base + (int64_t) ic * nbv1;
-                if (s > bmax) {
-                    bmax = s;
-                }
                 ++nv;
             }
             if (nv == 0) {
                 continue;
             }
-            const float Mnew = fmaxf(M, bmax);
-            const float ms   = (M == -INFINITY) ? 0.0f : expf(M - Mnew);
-            M = Mnew;
-            float bsum = 0.0f;
+
+            // ---- scores[h][m] ----
             for (int m = 0; m < nv; ++m) {
-                const float w = expf(scores[m] - Mnew);
-                weights[m] = w;
-                bsum += w;
-            }
-            S = S * ms + bsum;
+                float s[FA_SP_MAXGH];
+                bool done = false;
 #if defined(__AVX512F__)
-            if (vacc_reg != nullptr) {
-                vacc_reg(VKQ32, ms, vrows, weights, nv);
-                continue;
+                if (k_f16) {
+                    FA_SP_DISPATCH(GH, fa_sp_scores_f16, krows[m], pq, DK, s);
+                    done = true;
+                }
+#endif
+#if defined(FA_SP_HAVE_Q8_SCORES)
+                if (!done && k_q8) {
+                    FA_SP_DISPATCH(GH, fa_sp_scores_q8, krows[m], Q_q, q_row_bytes, DK, s);
+                    done = true;
+                }
+#endif
+                if (!done) {
+                    for (int h = 0; h < GH; ++h) {
+                        if (k_f16) {
+                            const ggml_fp16_t * kp = (const ggml_fp16_t *) krows[m];
+                            float a = 0.0f;
+                            for (int64_t d = 0; d < DK; ++d) a += GGML_CPU_FP16_TO_FP32(kp[d]) * pq[h][d];
+                            s[h] = a;
+                        } else {
+                            kq_vec_dot(DK, &s[h], 0, krows[m], 0, Q_q + h*q_row_bytes, 0, 1);
+                        }
+                    }
+                }
+                for (int h = 0; h < GH; ++h) {
+                    scores[h][m] = s[h] * scale + mv_[m];
+                }
+            }
+
+            // ---- online softmax per head ----
+            float ms[FA_SP_MAXGH];
+            for (int h = 0; h < GH; ++h) {
+                float bmax = -INFINITY;
+                for (int m = 0; m < nv; ++m) bmax = std::max(bmax, scores[h][m]);
+                const float Mnew = fmaxf(Mh[h], bmax);
+                ms[h] = (Mh[h] == -INFINITY) ? 0.0f : expf(Mh[h] - Mnew);
+                Mh[h] = Mnew;
+                float bsum = 0.0f;
+                int m = 0;
+#if defined(__AVX512F__)
+                const __m512 vMnew = _mm512_set1_ps(Mnew);
+                __m512 vsum = _mm512_setzero_ps();
+                for (; m + 16 <= nv; m += 16) {
+                    const __m512 vw = fa_sp_exp_ps(_mm512_sub_ps(_mm512_loadu_ps(scores[h] + m), vMnew));
+                    _mm512_storeu_ps(weights[h] + m, vw);
+                    vsum = _mm512_add_ps(vsum, vw);
+                }
+                bsum = _mm512_reduce_add_ps(vsum);
+#endif
+                for (; m < nv; ++m) {
+                    const float w = expf(scores[h][m] - Mnew);
+                    weights[h][m] = w;
+                    bsum += w;
+                }
+                Sh[h] = Sh[h] * ms[h] + bsum;
+            }
+
+            // ---- V accumulation ----
+            bool vdone = false;
+#if defined(__AVX512F__)
+            if (v_f16) {
+                FA_SP_DISPATCH(GH, fa_sp_vacc_f16, VKQ, DV, vrows, ms, weights, nv);
+                vdone = true;
+            } else if (v_q8) {
+                FA_SP_DISPATCH(GH, fa_sp_vacc_q8, VKQ, DV, vrows, ms, weights, nv);
+                vdone = true;
             }
 #endif
-            if (ms != 1.0f) {
-                ggml_vec_scale_f32(DV, VKQ32, ms);
-            }
-            for (int m = 0; m < nv; ++m) {
-                if (v->type == GGML_TYPE_F32) {
-                    ggml_vec_mad_f32(DV, VKQ32, (const float *) vrows[m], weights[m]);
-                } else {
-                    v_to_float(vrows[m], V32, DV);
-                    ggml_vec_mad_f32(DV, VKQ32, V32, weights[m]);
+            if (!vdone) {
+                for (int h = 0; h < GH; ++h) {
+                    if (ms[h] != 1.0f) {
+                        ggml_vec_scale_f32(DV, VKQ + h*DV, ms[h]);
+                    }
+                }
+                for (int m = 0; m < nv; ++m) {
+                    const float * vf = (const float *) vrows[m];
+                    if (v->type != GGML_TYPE_F32) {
+                        v_to_float(vrows[m], V32, DV);
+                        vf = V32;
+                    }
+                    for (int h = 0; h < GH; ++h) {
+                        ggml_vec_mad_f32(DV, VKQ + h*DV, vf, weights[h][m]);
+                    }
                 }
             }
         }
-        out_M = M;
-        out_S = S;
+    };
+
+    auto write_out = [&](int64_t iq1, int64_t iq2, int64_t iq3, float M, float S, float * vkq) {
+        if (sinks) {
+            const float s = ((const float *) sinks->data)[iq2];
+            float ms = 1.0f, vs = 1.0f;
+            if (s > M) {
+                ms = (M == -INFINITY) ? 0.0f : expf(M - s);
+                ggml_vec_scale_f32(DV, vkq, ms);
+            } else {
+                vs = expf(s - M);
+            }
+            S = S * ms + vs;
+        }
+        const float S_inv = S == 0.0f ? 0.0f : 1.0f / S;
+        ggml_vec_scale_f32(DV, vkq, S_inv);
+        memcpy((char *) dst->data + (iq3*ne2*ne1 + iq2 + iq1*ne1)*nb1, vkq, nb1);
     };
 
     if (n_splits == 1) {
-        // Contiguous ir slicing keeps all query heads of the same (iq3, iq1) on the same core
-        // so sorted_tk is computed once per token and shared GQA K/V rows stay hot in L2/L3.
-        const int64_t ir0 = (nr * ith) / nth;
-        const int64_t ir1 = (nr * (ith + 1)) / nth;
-        for (int64_t ir = ir0; ir < ir1; ++ir) {
-            float M = -INFINITY, S = 0.0f;
-            run_range(ir, 0, 1, M, S);
-
-            const int64_t iq3 = ir / (neq2 * neq1);
-            const int64_t rem = ir - iq3 * neq2 * neq1;
-            const int64_t iq1 = rem / neq2;
-            const int64_t iq2 = rem - iq1 * neq2;
-
-            if (sinks) {
-                const float s = ((const float *) sinks->data)[iq2];
-                float ms = 1.0f, vs = 1.0f;
-                if (s > M) {
-                    ms = (M == -INFINITY) ? 0.0f : expf(M - s);
-                    ggml_vec_scale_f32(DV, VKQ32, ms);
-                } else {
-                    vs = expf(s - M);
-                }
-                S = S * ms + vs;
+        const int64_t g0 = (n_groups * ith) / nth;
+        const int64_t g1 = (n_groups * (ith + 1)) / nth;
+        for (int64_t g = g0; g < g1; ++g) {
+            float Mh[FA_SP_MAXGH], Sh[FA_SP_MAXGH];
+            int64_t iq1, iq2, iq3; int GH;
+            run_group(g, 0, 1, Mh, Sh, iq1, iq2, iq3, GH);
+            for (int h = 0; h < GH; ++h) {
+                write_out(iq1, iq2 + h, iq3, Mh[h], Sh[h], VKQ + h*DV);
             }
-            const float S_inv = S == 0.0f ? 0.0f : 1.0f / S;
-            ggml_vec_scale_f32(DV, VKQ32, S_inv);
-            memcpy((char *) dst->data + (iq3*ne2*ne1 + iq2 + iq1*ne1)*nb1, VKQ32, nb1);
         }
     } else {
-        const int64_t partial_size = 2 + DV;
-        float * partials_base = (float *) params->wdata + nth * wdata_per_thread;
-        if (ith < nr * n_splits) {
-            const int64_t ir = ith / n_splits;
+        if (ith < n_groups * n_splits) {
+            const int64_t g  = ith / n_splits;
             const int64_t sp = ith % n_splits;
-            float M = -INFINITY, S = 0.0f;
-            run_range(ir, sp, n_splits, M, S);
-            float * p = partials_base + (ir * n_splits + sp) * partial_size;
-            p[0] = M;
-            p[1] = S;
-            memcpy(p + 2, VKQ32, DV * sizeof(float));
+            float Mh[FA_SP_MAXGH], Sh[FA_SP_MAXGH];
+            int64_t iq1, iq2, iq3; int GH;
+            run_group(g, sp, n_splits, Mh, Sh, iq1, iq2, iq3, GH);
+            for (int h = 0; h < GH; ++h) {
+                const int64_t ir = (iq3*neq1 + iq1)*neq2 + iq2 + h;
+                float * p = partials_base + (ir * n_splits + sp) * partial_size;
+                p[0] = Mh[h];
+                p[1] = Sh[h];
+                memcpy(p + 2, VKQ + h*DV, DV * sizeof(float));
+            }
         }
         ggml_barrier(params->threadpool);
         for (int64_t ir = ith; ir < nr; ir += nth) {
@@ -11596,34 +11842,20 @@ static bool ggml_cpu_try_flash_attn_ext_sparse_topk(
                     M_final = p[0];
                 }
             }
-            memset(VKQ32, 0, DV * sizeof(float));
+            memset(VKQ, 0, DV * sizeof(float));
             float S_final = 0.0f;
             for (int64_t sp = 0; sp < n_splits; ++sp) {
                 const float * p = partials_base + (ir * n_splits + sp) * partial_size;
                 if (p[1] > 0.0f) {
                     const float sc = expf(p[0] - M_final);
                     S_final += p[1] * sc;
-                    ggml_vec_mad_f32(DV, VKQ32, p + 2, sc);
+                    ggml_vec_mad_f32(DV, VKQ, p + 2, sc);
                 }
             }
+            const int64_t iq2 = ir % neq2;
+            const int64_t iq1 = (ir / neq2) % neq1;
             const int64_t iq3 = ir / (neq2 * neq1);
-            const int64_t rem = ir - iq3 * neq2 * neq1;
-            const int64_t iq1 = rem / neq2;
-            const int64_t iq2 = rem - iq1 * neq2;
-            if (sinks) {
-                const float s = ((const float *) sinks->data)[iq2];
-                float ms = 1.0f, vs = 1.0f;
-                if (s > M_final) {
-                    ms = (M_final == -INFINITY) ? 0.0f : expf(M_final - s);
-                    ggml_vec_scale_f32(DV, VKQ32, ms);
-                } else {
-                    vs = expf(s - M_final);
-                }
-                S_final = S_final * ms + vs;
-            }
-            const float S_inv = S_final == 0.0f ? 0.0f : 1.0f / S_final;
-            ggml_vec_scale_f32(DV, VKQ32, S_inv);
-            memcpy((char *) dst->data + (iq3*ne2*ne1 + iq2 + iq1*ne1)*nb1, VKQ32, nb1);
+            write_out(iq1, iq2, iq3, M_final, S_final, VKQ);
         }
     }
     return true;

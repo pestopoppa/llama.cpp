@@ -3259,6 +3259,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN, cur, il});
 
         ggml_flash_attn_ext_add_sinks(cur, sinks);
+        if (fa_sparse_topk != nullptr && fa_sparse_mask != nullptr && cur->src[5] == nullptr && cur->src[6] == nullptr) {
+            cur->src[5] = fa_sparse_topk;
+            cur->src[6] = fa_sparse_mask;
+        }
         ggml_flash_attn_ext_set_prec (cur, GGML_PREC_F32);
         if (fa_split_kv_override != 0) {
             ggml_flash_attn_ext_set_split_kv(cur, fa_split_kv_override); // [TAG_FA_SPLIT_KV_OVERRIDE]
@@ -3592,10 +3596,17 @@ ggml_tensor * llm_graph_context::build_attn(
 
     ggml_tensor * kq_mask = inp->get_kq_mask();
 
-    if (lsa_written && lsa_q->type == GGML_TYPE_F32 && lsa_q->ne[2] == 1 &&
-            kq_mask->ne[0] >= llama_lsa_cpu::get_config().min_kv) {
-        kq_mask = llama_lsa_cpu::build_decode_mask(ctx0, lsa, kq_mask, lsa_q, lsa_written);
-        cb(kq_mask, "lsa_cpu_mask", il);
+    ggml_tensor * lsa_topk_3d   = nullptr;
+    ggml_tensor * lsa_mask_orig = nullptr;
+    if (lsa_written && lsa_q->type == GGML_TYPE_F32) {
+        const auto & lsa_cfg = llama_lsa_cpu::get_config();
+        if (lsa_q->ne[2] >= 1 && lsa_q->ne[2] <= lsa_cfg.max_q && kq_mask->ne[0] >= lsa_cfg.min_kv && kq_mask->ne[3] == 1) {
+            lsa_mask_orig = kq_mask;
+            auto res = llama_lsa_cpu::build_decode_sparse(ctx0, lsa, kq_mask, lsa_q, lsa_written);
+            kq_mask     = res.mask;
+            lsa_topk_3d = res.topk_3d;
+            cb(kq_mask, "lsa_cpu_mask", il);
+        }
     }
 
     ggml_tensor * q = q_cur;
@@ -3606,9 +3617,13 @@ ggml_tensor * llm_graph_context::build_attn(
     fa_rows_n_rows   = inp->kv_rows_n_rows;
     fa_rows_n_slices = inp->kv_rows_n_slices;
     fa_rows_used     = &inp->kv_rows_used;
+    fa_sparse_topk   = lsa_topk_3d;
+    fa_sparse_mask   = lsa_mask_orig;
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, kq_scale, il);
     fa_rows_key      = 0;
     fa_rows_used     = nullptr;
+    fa_sparse_topk   = nullptr;
+    fa_sparse_mask   = nullptr;
     cb(cur, "kqv_out", il);
 
     if (inp->self_v_rot) {

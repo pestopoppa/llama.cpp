@@ -347,7 +347,8 @@ llama_kv_cache::llama_kv_cache(
         layers.push_back({ il, k, v, k_stream, v_stream, k_mean });
 
         if (const auto * lsa_map = llama_lsa_cpu::get_map()) {
-            if (n_stream == 1 && has_k &&
+            const bool native_qsa = il < (uint32_t) hparams.dsv4_compress_ratios.size() && hparams.dsv4_compress_ratios[il] > 0;
+            if (n_stream == 1 && has_k && !native_qsa &&
                     llama_lsa_cpu::layer_supported(*lsa_map, (int) il, (int) hparams.n_head(il), (int) hparams.n_head_kv(il), (int) hparams.n_embd_head_k(il))) {
                 auto st = std::make_unique<llama_lsa_cpu::layer_state>();
                 st->init(*lsa_map, (int) il, kv_size);
