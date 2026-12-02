@@ -4441,6 +4441,50 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
         const size_t nbw2 = nbw1*ne11;
         const size_t nbw3 = nbw2*ne12;
 
+        static const bool flatslab_on = []() {
+            const char * e = getenv("GGML_CPU_REPACK_FLATSLAB");
+            return !(e && e[0] == '0');
+        }();
+
+        // D1: barrier-free flat-slab path (single token, single src1 batch)
+        if (flatslab_on && ids->ne[1] == 1 && ne12 == 1 && (ne01 % NB_COLS) == 0 && nbw1 <= 4096 && n_ids > 0) {
+            alignas(64) char q_priv[4096];
+            const int64_t nbpe         = ne01 / NB_COLS;
+            const int64_t total_blocks = (int64_t) n_ids * nbpe;
+            const int64_t b0 = (total_blocks * ith) / nth;
+            const int64_t b1 = (total_blocks * (ith + 1)) / nth;
+            int64_t last_i11 = -1;
+
+            if (b0 < b1) {
+                for (int64_t id = b0 / nbpe; id <= (b1 - 1) / nbpe; ++id) {
+                    const int64_t base = id * nbpe;
+                    const int64_t lb0  = (b0 > base ? b0 : base) - base;
+                    const int64_t lb1  = (b1 < base + nbpe ? b1 : base + nbpe) - base;
+                    const int64_t r_start = lb0 * NB_COLS;
+                    const int64_t r_end   = lb1 * NB_COLS;
+
+                    const int32_t i02 = *(const int32_t *) ((const char *) ids->data + id * ids->nb[0]);
+                    float * dst_row = (float *) ((char *) dst->data + id * nb1);
+                    if (i02 < 0) {
+                        memset(dst_row + r_start, 0, (r_end - r_start) * sizeof(float));
+                        continue;
+                    }
+                    GGML_ASSERT(i02 < n_as);
+
+                    const int64_t i11 = id % ne11;
+                    if (i11 != last_i11) {
+                        from_float((const float *) ((const char *) src1->data + i11 * nb11), (void *) q_priv, ne10);
+                        last_i11 = i11;
+                    }
+
+                    const char * src0_cur = (const char *) src0->data + i02 * nb02;
+                    gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
+                        ne00, dst_row + r_start, ne01, src0_cur + r_start * nb01, q_priv, 1, r_end - r_start);
+                }
+            }
+            return;
+        }
+
         struct mmid_row_mapping {
             int32_t i1;
             int32_t i2;
@@ -4502,6 +4546,55 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
         }
 
         ggml_barrier(params->threadpool);
+
+        // D5: cne1-weighted flat-slab over (active expert, block range) for small multi-token (MTP D5, ne[1] <= 32)
+        if (flatslab_on && ids->ne[1] > 1 && ids->ne[1] <= 32 && (ne01 % NB_COLS) == 0) {
+            const int64_t nbpe = ne01 / NB_COLS;
+            int64_t total_work = 0;
+            for (int a = 0; a < n_as; ++a) {
+                total_work += matrix_row_counts[a] * nbpe;
+            }
+            const int64_t w0 = (total_work * ith) / nth;
+            const int64_t w1 = (total_work * (ith + 1)) / nth;
+
+            int64_t pref = 0;
+            for (int cur_a = 0; cur_a < n_as && w0 < w1; ++cur_a) {
+                const int64_t cne1 = matrix_row_counts[cur_a];
+                if (cne1 == 0) {
+                    continue;
+                }
+                const int64_t exp_work = cne1 * nbpe;
+                const int64_t base = pref;
+                pref += exp_work;
+                if (pref <= w0) {
+                    continue;
+                }
+                if (base >= w1) {
+                    break;
+                }
+                // Map [w0, w1) into block indices [lb0, lb1) in [0, nbpe]; block b owns [b*cne1, (b+1)*cne1).
+                const int64_t lb0 = (w0 <= base) ? 0 : ((w0 - base) + cne1 - 1) / cne1;
+                const int64_t lb1 = (w1 >= pref) ? nbpe : ((w1 - base) + cne1 - 1) / cne1;
+                if (lb0 >= lb1) {
+                    continue;
+                }
+                const int64_t r_start = lb0 * NB_COLS;
+                const int64_t r_end   = lb1 * NB_COLS;
+                const char * src0_cur = (const char *) src0->data + cur_a * nb02;
+
+                for (int64_t ir1 = 0; ir1 < cne1; ir1++) {
+                    const struct mmid_row_mapping rm = MMID_MATRIX_ROW(cur_a, ir1);
+                    const int64_t id  = rm.i1;
+                    const int64_t i11 = id % ne11;
+                    const int64_t i12 = rm.i2;
+                    const char * src1_col = (const char *) wdata + (i11 * nbw1 + i12 * nbw2);
+                    gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
+                        ne00, (float *) ((char *) dst->data + (id * nb1 + i12 * nb2)) + r_start, ne01,
+                        src0_cur + r_start * nb01, src1_col, 1, r_end - r_start);
+                }
+            }
+            return;
+        }
 
         // compute each matrix multiplication in sequence
         for (int cur_a = 0; cur_a < n_as; ++cur_a) {
