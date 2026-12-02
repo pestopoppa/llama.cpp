@@ -6232,6 +6232,63 @@ static int ggml_cpu_try_fuse_ops(
     }
 
     if (node->op == GGML_OP_RMS_NORM) {
+        // Wave15C: 4-op GDN build_norm_gated fusion:
+        //   RMS_NORM(x) -> MUL(rms, w) -> [0..1 empty RESHAPE/VIEW] -> UNARY(SIGMOID, z) -> MUL(norm_w, sig_z)
+        // Strictly O(1) via ggml_node_get_use_count; 100% bit-exact to RMS_NORM+MUL followed by SIGMOID+MUL.
+        static int rms_gated_fuse_cached = -1;
+        if (rms_gated_fuse_cached < 0) {
+            const char * env = getenv("GGML_CPU_RMS_NORM_GATED_FUSE");
+            rms_gated_fuse_cached = (!env || atoi(env) != 0) ? 1 : 0;
+        }
+        if (rms_gated_fuse_cached && !cplan->use_ref && node_n + 3 < cgraph->n_nodes) {
+            struct ggml_tensor * mul_w_node = cgraph->nodes[node_n + 1];
+            if (mul_w_node->op == GGML_OP_MUL &&
+                (mul_w_node->src[0] == node || mul_w_node->src[1] == node) &&
+                ggml_node_get_use_count(cgraph, node_n)     == 1 &&
+                ggml_node_get_use_count(cgraph, node_n + 1) == 1 &&
+                (node->flags       & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                (mul_w_node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+                const int skip_empty = (node_n + 4 < cgraph->n_nodes &&
+                                        ggml_op_is_empty(cgraph->nodes[node_n + 2]->op)) ? 1 : 0;
+                if (node_n + 3 + skip_empty < cgraph->n_nodes) {
+                    struct ggml_tensor * sig_node   = cgraph->nodes[node_n + 2 + skip_empty];
+                    struct ggml_tensor * mul_g_node = cgraph->nodes[node_n + 3 + skip_empty];
+                    const struct ggml_tensor * src0 = node->src[0];
+                    const struct ggml_tensor * mul_w = (mul_w_node->src[0] == node)
+                        ? mul_w_node->src[1] : mul_w_node->src[0];
+                    if (sig_node->op == GGML_OP_UNARY &&
+                        ggml_get_unary_op(sig_node) == GGML_UNARY_OP_SIGMOID &&
+                        mul_g_node->op == GGML_OP_MUL &&
+                        ((mul_g_node->src[0] == mul_w_node && mul_g_node->src[1] == sig_node) ||
+                         (mul_g_node->src[0] == sig_node   && mul_g_node->src[1] == mul_w_node)) &&
+                        ggml_node_get_use_count(cgraph, node_n + 2 + skip_empty) == 1 &&
+                        (sig_node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                        src0 && mul_w && sig_node->src[0] &&
+                        src0->type == GGML_TYPE_F32 &&
+                        mul_w->type == GGML_TYPE_F32 &&
+                        sig_node->src[0]->type == GGML_TYPE_F32 &&
+                        mul_g_node->type == GGML_TYPE_F32 &&
+                        ggml_are_same_shape(src0, mul_w_node) &&
+                        ggml_are_same_shape(src0, sig_node->src[0]) &&
+                        ggml_are_same_shape(src0, mul_g_node) &&
+                        mul_w->ne[0] == src0->ne[0] &&
+                        src0->nb[0] == sizeof(float) &&
+                        mul_w->nb[0] == sizeof(float) &&
+                        sig_node->src[0]->nb[0] == sizeof(float) &&
+                        mul_g_node->nb[0] == sizeof(float) &&
+                        !ggml_cpu_mm_ranges_overlap(mul_g_node, mul_w) &&
+                        (!ggml_cpu_mm_ranges_overlap(mul_g_node, src0) ||
+                         (mul_g_node->data == src0->data && ggml_are_same_stride(mul_g_node, src0))) &&
+                        (!ggml_cpu_mm_ranges_overlap(mul_g_node, sig_node->src[0]) ||
+                         (mul_g_node->data == sig_node->src[0]->data && ggml_are_same_stride(mul_g_node, sig_node->src[0])))) {
+                        ggml_compute_forward_rms_norm_mul_sigmoid_mul_fused(
+                            params, node, mul_w_node, sig_node->src[0], mul_g_node);
+                        return 3 + skip_empty;
+                    }
+                }
+            }
+        }
+
         // RMS_NORM + MUL fusion
         const enum ggml_op fuse_ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL };
         if (ggml_can_fuse(cgraph, node_n, fuse_ops, 2)) {
