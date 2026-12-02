@@ -642,7 +642,10 @@ struct ggml_threadpool {
     // AK-CPU-CONV-STATE-FWD: forwarded (CONCAT, GET_ROWS) pairs for the graph being computed
     int n_conv_fwd;
     struct { const struct ggml_tensor * concat, * R; } conv_fwd[GGML_CONV_FWD_MAX];
-    // C25-CPU-HC-FUSE: opaque ggml_cpu_hc_cache* reused across graph evaluations
+    // Wave10: elided dead QSA sparse mask ops (FILL(-inf), FILL(0), SET_ROWS, ADD) under FA_SPARSE_TOPK
+    int n_qsa_skip;
+    struct ggml_tensor * qsa_skip[256];
+    // C25-CPU-HC-FUSE: opaque non-owning ggml_cpu_hc_entry* active for this graph evaluation
     void * hc_plan;
 };
 
@@ -3307,6 +3310,83 @@ static void ggml_cpu_conv_fwd_teardown(struct ggml_threadpool * tp) {
     tp->n_conv_fwd = 0;
 }
 
+extern int ggml_cpu_fa_sparse_topk_enabled_c(void);
+
+static const struct ggml_tensor * ggml_cpu_strip_views(const struct ggml_tensor * t) {
+    while (t != NULL && (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE)) {
+        t = t->src[0];
+    }
+    return t;
+}
+
+// Wave10: When FA_SPARSE_TOPK handles a QSA FLASH_ATTN_EXT node (reading src[5]=top_k and src[6]=base_mask
+// directly), the 4-op O(n_kv) dense mask build chain FILL(-inf) -> SET_ROWS(FILL(0), top_k) -> ADD(base_mask)
+// feeding src[3] is completely dead. Elide those 4 nodes (48 ops + 48 barriers/tok on Q38FN) safely.
+static void ggml_cpu_qsa_mask_elide_setup(struct ggml_threadpool * tp, struct ggml_cgraph * g, const struct ggml_cplan * cplan) {
+    tp->n_qsa_skip = 0;
+    if (!cplan || cplan->use_ref || !ggml_cpu_fa_sparse_topk_enabled_c()) {
+        return;
+    }
+    for (int i = 0; i < g->n_nodes; i++) {
+        const struct ggml_tensor * fa = g->nodes[i];
+        if (fa->op != GGML_OP_FLASH_ATTN_EXT) continue;
+        const struct ggml_tensor * q    = fa->src[0];
+        const struct ggml_tensor * k    = fa->src[1];
+        const struct ggml_tensor * v    = fa->src[2];
+        struct ggml_tensor * add_n      = fa->src[3];
+        const struct ggml_tensor * tk   = fa->src[5];
+        const struct ggml_tensor * bm   = fa->src[6];
+        if (!q || !k || !v || !add_n || !tk || !bm) continue;
+        if (q->type != GGML_TYPE_F32 || fa->type != GGML_TYPE_F32 || !ggml_is_contiguous(fa)) continue;
+        if (bm->type != GGML_TYPE_F16 || bm->nb[0] != sizeof(ggml_fp16_t)) continue;
+        if (tk->type != GGML_TYPE_I32 || tk->nb[0] != sizeof(int32_t)) continue;
+        if (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_Q8_0) continue;
+        if (v->type != k->type || k->ne[0] != v->ne[0]) continue;
+        const int64_t rows = q->ne[1] * q->ne[3];
+        if (rows < 1 || rows > 64 || tk->ne[0] <= 0 || tk->ne[0] >= k->ne[1] || tk->ne[0] > 16384) continue;
+        float max_bias = 0.0f, logit_softcap = 0.0f;
+        memcpy(&max_bias,      (const float *) fa->op_params + 1, sizeof(float));
+        memcpy(&logit_softcap, (const float *) fa->op_params + 2, sizeof(float));
+        if (max_bias != 0.0f || logit_softcap != 0.0f) continue;
+
+        // Match exact QSA mask build chain: add_n = ADD(view(SET_ROWS(view(FILL(-inf)), FILL(0), tk)), bm)
+        if (add_n->op != GGML_OP_ADD || (add_n->flags & GGML_TENSOR_FLAG_OUTPUT)) continue;
+        const int add_pos = ggml_cpu_graph_find_back(g, i - 1, add_n, 64);
+        if (add_pos < 0 || ggml_node_get_use_count(g, add_pos) != 1) continue;
+        const struct ggml_tensor * other = (add_n->src[0] == bm) ? add_n->src[1] : (add_n->src[1] == bm ? add_n->src[0] : NULL);
+        if (!other) continue;
+        struct ggml_tensor * sr = (struct ggml_tensor *) ggml_cpu_strip_views(other);
+        if (!sr || sr->op != GGML_OP_SET_ROWS || (sr->flags & GGML_TENSOR_FLAG_OUTPUT)) continue;
+        // ggml_set_rows(ctx, dst=kq_mask_all, src=zeros, idxs=top_k_3d): src[0]=zeros, src[1]=top_k_3d, src[2]=kq_mask_all
+        if (sr->src[1] != tk) continue;
+        struct ggml_tensor * zeros    = sr->src[0];
+        struct ggml_tensor * fill_inf = (struct ggml_tensor *) ggml_cpu_strip_views(sr->src[2]);
+        if (!zeros || zeros->op != GGML_OP_FILL || (zeros->flags & GGML_TENSOR_FLAG_OUTPUT)) continue;
+        if (!fill_inf || fill_inf->op != GGML_OP_FILL || (fill_inf->flags & GGML_TENSOR_FLAG_OUTPUT)) continue;
+
+        const int sr_pos = ggml_cpu_graph_find_back(g, add_pos - 1, sr, 64);
+        const int z_pos  = sr_pos >= 0 ? ggml_cpu_graph_find_back(g, sr_pos - 1, zeros, 64) : -1;
+        const int f_pos  = sr_pos >= 0 ? ggml_cpu_graph_find_back(g, sr_pos - 1, fill_inf, 64) : -1;
+        if (sr_pos < 0 || z_pos < 0 || f_pos < 0) continue;
+        if (ggml_node_get_use_count(g, sr_pos) != 1 || ggml_node_get_use_count(g, z_pos) != 1 ||
+            ggml_node_get_use_count(g, f_pos)  != 1) continue;
+        if (tp->n_qsa_skip + 4 > 256) break;
+
+        struct ggml_tensor * dead[4] = { fill_inf, zeros, sr, add_n };
+        for (int k = 0; k < 4; k++) {
+            dead[k]->flags |= GGML_CPU_TFLAG_CONV_SKIP;
+            tp->qsa_skip[tp->n_qsa_skip++] = dead[k];
+        }
+    }
+}
+
+static void ggml_cpu_qsa_mask_elide_teardown(struct ggml_threadpool * tp) {
+    for (int k = 0; k < tp->n_qsa_skip; k++) {
+        tp->qsa_skip[k]->flags &= ~GGML_CPU_TFLAG_CONV_SKIP;
+    }
+    tp->n_qsa_skip = 0;
+}
+
 bool ggml_cpu_conv_fwd_lookup(const struct ggml_compute_params * params, const struct ggml_tensor * concat,
                               const struct ggml_tensor ** R) {
     const struct ggml_threadpool * tp = params->threadpool;
@@ -3506,6 +3586,10 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                 n_tasks = 1;
             } break;
         case GGML_OP_SCALE:
+            {
+                // Wave10: ggml_compute_forward_scale_f32 partitions rows across nth threads
+                n_tasks = (ggml_nrows(node->src[0]) > 1 && ggml_nelements(node) >= 16384) ? n_threads : 1;
+            } break;
         case GGML_OP_SET:
         case GGML_OP_RESHAPE:
         case GGML_OP_VIEW:
@@ -5966,6 +6050,75 @@ static int ggml_cpu_try_fuse_ops(
         }
     }
 
+    // [Wave10 QSA-IDX-REDUCE-FUSE]: fuse RELU(x [B, H, T, S]) -> PERMUTE(1,0,2,3) -> CONT -> SUM_ROWS
+    // into one unit-stride AVX-512 vertical ReLU+sum pass across all threads (no 1T RELU, no 4B memcpy transpose).
+    if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_RELU &&
+            node_n + 3 < cgraph->n_nodes &&
+            cgraph->nodes[node_n + 1]->op == GGML_OP_PERMUTE &&
+            cgraph->nodes[node_n + 2]->op == GGML_OP_CONT &&
+            cgraph->nodes[node_n + 3]->op == GGML_OP_SUM_ROWS) {
+        struct ggml_tensor * relu_n = node;
+        struct ggml_tensor * perm_n = cgraph->nodes[node_n + 1];
+        struct ggml_tensor * cont_n = cgraph->nodes[node_n + 2];
+        struct ggml_tensor * sum_n  = cgraph->nodes[node_n + 3];
+        const struct ggml_tensor * src = relu_n->src[0];
+        if (src && src->type == GGML_TYPE_F32 && sum_n->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(src) && ggml_is_contiguous(sum_n) &&
+                perm_n->src[0] == relu_n && cont_n->src[0] == perm_n && sum_n->src[0] == cont_n &&
+                ggml_node_get_use_count(cgraph, node_n)     == 1 &&
+                ggml_node_get_use_count(cgraph, node_n + 1) == 1 &&
+                ggml_node_get_use_count(cgraph, node_n + 2) == 1 &&
+                (relu_n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                (perm_n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                (cont_n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                perm_n->ne[0] == src->ne[1] && perm_n->ne[1] == src->ne[0] &&
+                perm_n->ne[2] == src->ne[2] && perm_n->ne[3] == src->ne[3] &&
+                perm_n->nb[0] == src->nb[1] && perm_n->nb[1] == src->nb[0] &&
+                sum_n->ne[0] == 1 && sum_n->ne[1] == src->ne[0] &&
+                sum_n->ne[2] == src->ne[2] && sum_n->ne[3] == src->ne[3]) {
+            const int64_t B  = src->ne[0];
+            const int64_t H  = src->ne[1];
+            const int64_t TS = src->ne[2] * src->ne[3];
+            const int64_t N  = B * TS;
+            const int64_t n16 = (N + 15) / 16;
+            const int64_t i0 = MIN(N, ((n16 * params->ith) / params->nth) * 16);
+            const int64_t i1 = MIN(N, ((n16 * (params->ith + 1)) / params->nth) * 16);
+            const float * sp = (const float *) src->data;
+            float       * dp = (float *)       sum_n->data;
+            int64_t pos = i0;
+            while (pos < i1) {
+                const int64_t ts  = pos / B;
+                const int64_t b0  = pos - ts * B;
+                const int64_t len = MIN(B - b0, i1 - pos);
+                const float * base = sp + ts * H * B + b0;
+                float       * out  = dp + pos;
+                int64_t j = 0;
+#if defined(__AVX512F__)
+                if (!params->use_ref) {
+                    const __m512 vzero = _mm512_setzero_ps();
+                    for (; j + 16 <= len; j += 16) {
+                        __m512 acc = _mm512_max_ps(_mm512_loadu_ps(base + j), vzero);
+                        for (int64_t h = 1; h < H; ++h) {
+                            acc = _mm512_add_ps(acc, _mm512_max_ps(_mm512_loadu_ps(base + h * B + j), vzero));
+                        }
+                        _mm512_storeu_ps(out + j, acc);
+                    }
+                }
+#endif
+                for (; j < len; ++j) {
+                    float acc = base[j] > 0.0f ? base[j] : 0.0f;
+                    for (int64_t h = 1; h < H; ++h) {
+                        const float v = base[h * B + j];
+                        acc += (v > 0.0f ? v : 0.0f);
+                    }
+                    out[j] = acc;
+                }
+                pos += len;
+            }
+            return 3;
+        }
+    }
+
     if (node->op == GGML_OP_RMS_NORM) {
         // RMS_NORM + MUL fusion
         const enum ggml_op fuse_ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL };
@@ -6508,6 +6661,8 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 
     // AK-CPU-CONV-STATE-FWD: single-threaded plan-time forwarding analysis (no-op with the knob off)
     ggml_cpu_conv_fwd_setup(threadpool, cgraph);
+    // Wave10: elide dead QSA FILL/SET_ROWS/ADD mask chains when FA_SPARSE_TOPK consumes src[5]/src[6]
+    ggml_cpu_qsa_mask_elide_setup(threadpool, cgraph, cplan);
     // C25-CPU-HC-FUSE: single-threaded hyper-connection seam fusion plan (no-op with the knob off)
     ggml_cpu_hc_fuse_setup(&threadpool->hc_plan, cgraph);
 
@@ -6552,6 +6707,8 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     clear_numa_thread_affinity();
 
     ggml_cpu_hc_fuse_teardown(threadpool->hc_plan);
+    threadpool->hc_plan = NULL;
+    ggml_cpu_qsa_mask_elide_teardown(threadpool);
     ggml_cpu_conv_fwd_teardown(threadpool);
 
     enum ggml_status ret = threadpool->ec;

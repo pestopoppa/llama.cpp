@@ -213,6 +213,19 @@ static void ggml_compute_forward_dup_flt(
                 }
             } else {
                 // casting between non-quantized types
+                if constexpr (std::is_same_v<src_t, ggml_fp16_t> && std::is_same_v<dst_t, float>) {
+                    // Wave10: Multi-threaded AVX-512 F16->F32 cast even when ne01 == 1 (e.g. kq_mask [n_kv, 1])
+                    if (ggml_is_contiguous(src0)) {
+                        const int64_t ne  = ggml_nelements(src0);
+                        const int64_t n16 = (ne + 15) / 16;
+                        const int64_t c0  = MIN(ne, ((n16 * ith) / nth) * 16);
+                        const int64_t c1  = MIN(ne, ((n16 * (ith + 1)) / nth) * 16);
+                        if (c0 < c1) {
+                            ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) src0->data + c0, (float *) dst->data + c0, c1 - c0);
+                        }
+                        return;
+                    }
+                }
                 size_t id = 0;
                 dst_t * dst_ptr = (dst_t *) dst->data;
 
@@ -7389,9 +7402,10 @@ static void ggml_compute_forward_rope_flt(
                         const int64_t p_h = pos[i2 + ne2];
                         const int64_t p_w = pos[i2 + ne2 * 2];
                         const int64_t p_e = pos[i2 + ne2 * 3];
+                        const int64_t cache_dims = is_vision ? ne0 : n_dims;
                         ggml_mrope_cache_init(
                             p_t, p_h, p_w, p_e, sections, is_imrope, is_vision,
-                            freq_scale, freq_factors, corr_dims, ne0, ext_factor, attn_factor, cache, sin_sign, theta_scale);
+                            freq_scale, freq_factors, corr_dims, cache_dims, ext_factor, attn_factor, cache, sin_sign, theta_scale);
                     }
 
                     last_i2 = i2;
@@ -11466,6 +11480,10 @@ static bool ggml_cpu_fa_sparse_topk_enabled(void) {
     return v != 0;
 }
 
+extern "C" int ggml_cpu_fa_sparse_topk_enabled_c(void) {
+    return ggml_cpu_fa_sparse_topk_enabled() ? 1 : 0;
+}
+
 static constexpr int FA_SP_MAXGH = 12;
 static constexpr int FA_SP_BLK   = 32;
 static constexpr int64_t FA_SP_MAX_TOPK = 16384;
@@ -11647,8 +11665,8 @@ static bool ggml_cpu_try_flash_attn_ext_sparse_topk(
         return false;
     }
     if (q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) ||
-        mask->type != GGML_TYPE_F16 || tk->type != GGML_TYPE_I32 || tk->nb[0] != sizeof(int32_t) ||
-        q->nb[0] != sizeof(float) || mask->nb[0] != sizeof(ggml_fp16_t)) {
+        base_mask->type != GGML_TYPE_F16 || tk->type != GGML_TYPE_I32 || tk->nb[0] != sizeof(int32_t) ||
+        q->nb[0] != sizeof(float) || base_mask->nb[0] != sizeof(ggml_fp16_t)) {
         return false;
     }
 
@@ -11728,7 +11746,7 @@ static bool ggml_cpu_try_flash_attn_ext_sparse_topk(
     }
 
     // ---- GQA grouping ----
-    const bool grouped = rk2 == rv2 && nek2 == nev2 && nek3 == nev3 && rk2 > 1 && mask->ne[2] == 1;
+    const bool grouped = rk2 == rv2 && nek2 == nev2 && nek3 == nev3 && rk2 > 1 && base_mask->ne[2] == 1;
     const int64_t strip     = grouped ? (rk2 <= FA_SP_MAXGH ? rk2 : 8) : 1;
     const int64_t n_strips  = grouped ? (rk2 + strip - 1) / strip : 1;
     const int64_t blk_per_row = grouped ? nek2 * n_strips : neq2;
@@ -11853,8 +11871,9 @@ static bool ggml_cpu_try_flash_attn_ext_sparse_topk(
         const int64_t   t0     = (tk_len * sp_idx) / sp_cnt;
         const int64_t   t1     = (tk_len * (sp_idx + 1)) / sp_cnt;
 
-        const ggml_fp16_t * mp = (const ggml_fp16_t *) ((const char *) mask->data +
-            iq1*mask->nb[1] + (iq2b % mask->ne[2])*mask->nb[2] + (iq3 % mask->ne[3])*mask->nb[3]);
+        // Wave10: read base_mask (src[6]) directly so the dead QSA FILL/SET_ROWS/ADD mask chain can be elided.
+        const ggml_fp16_t * mp = (const ggml_fp16_t *) ((const char *) base_mask->data +
+            iq1*base_mask->nb[1] + (iq2b % base_mask->ne[2])*base_mask->nb[2] + (iq3 % base_mask->ne[3])*base_mask->nb[3]);
 
         const char * k_base = (const char *) k->data + ik2*nbk2 + ik3*nbk3;
         const char * v_base = (const char *) v->data + iv2*nbv2 + iv3*nbv3;
