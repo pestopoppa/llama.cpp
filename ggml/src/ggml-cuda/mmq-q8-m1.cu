@@ -540,7 +540,8 @@ static __device__ __forceinline__ void q8moe_tile(
         const char * __restrict__ Wup, const char * __restrict__ Wgate,
         const int nb01, const int nblk, const int N, const uint32_t wbytes, const int row_tile,
         const float * const (&ys)[CNT], const size_t (&doff)[CNT], char * dst,
-        int * __restrict__ s_yq, float * __restrict__ s_yd, const int nvalid, const bool do_quant) {
+        int * __restrict__ s_yq, float * __restrict__ s_yd, const int nvalid, const bool do_quant,
+        const bool need_pre_barrier) {
     constexpr int NROW = FUSED_SWIGLU ? (2 * YT) : YT;
     constexpr int NACC = CNT * NROW;
 
@@ -640,19 +641,36 @@ static __device__ __forceinline__ void q8moe_tile(
 
         // do_quant is workgroup-uniform. When false (single-page K, same activation vectors as the previous
         // tile) LDS already holds the quantized vectors and is only read -> no barrier / quantize needed.
-        if (do_quant) {
-            Q8M1_LDS_BARRIER(); // previous page / tile finished reading LDS
+        // Skip the pre-barrier on the very first tile/page (LDS not yet read by this WG).
+        // For CNT == 1 (q8_moe_m1_gemv), issue load_step(R[0]) BEFORE quantize so HBM latency overlaps quant+barrier.
+        if constexpr (CNT == 1) {
+            load_step(R[0], page_b0);
+            if (do_quant) {
+                if (need_pre_barrier || page_b0 > 0) {
+                    Q8M1_LDS_BARRIER();
+                }
+                if (0 < nvalid) {
+                    q8m1_quantize_page_lds(ys[0], nblk, page_b0, page_blks, s_yq, s_yd, tid);
+                }
+                Q8M1_LDS_BARRIER();
+            }
+        } else {
+            if (do_quant) {
+                if (need_pre_barrier || page_b0 > 0) {
+                    Q8M1_LDS_BARRIER(); // previous page / tile finished reading LDS
+                }
 #pragma unroll
-            for (int c = 0; c < CNT; ++c) {
-                if (c < nvalid) {
-                    q8m1_quantize_page_lds(ys[c], nblk, page_b0, page_blks,
-                        s_yq + c * Q8MOE_KPG * 8, s_yd + c * Q8MOE_KPG, tid);
+                for (int c = 0; c < CNT; ++c) {
+                    if (c < nvalid) {
+                        q8m1_quantize_page_lds(ys[c], nblk, page_b0, page_blks,
+                            s_yq + c * Q8MOE_KPG * 8, s_yd + c * Q8MOE_KPG, tid);
+                    }
                 }
             }
-        }
-        load_step(R[0], page_b0); // HBM fetch overlaps the LDS barrier
-        if (do_quant) {
-            Q8M1_LDS_BARRIER();
+            load_step(R[0], page_b0); // HBM fetch overlaps the LDS barrier
+            if (do_quant) {
+                Q8M1_LDS_BARRIER();
+            }
         }
 
         int s = 0;
@@ -733,7 +751,8 @@ q8_moe_m1_gemv(const char * __restrict__ W, const char * __restrict__ W_gate,
     const int t_end   = (int) (((blockIdx.x + 1) * n_tiles) / gridDim.x);
     const bool single_page = nblk <= Q8MOE_KPG;
     const char * ids_bytes = (const char *) ids;
-    int cached_key = -1;
+    int  cached_key = -1;
+    bool lds_used   = false;
     for (int tile = t_start; tile < t_end; ++tile) {
         const int pair_lin = tile / n_row_tiles;
         const int row_tile = tile - pair_lin * n_row_tiles;
@@ -752,8 +771,9 @@ q8_moe_m1_gemv(const char * __restrict__ W, const char * __restrict__ W_gate,
         const size_t  eoff    = (size_t) ((uint64_t) (uint32_t) e * (uint64_t) wbytes); // nb02 == wbytes; 64-bit safe
         q8moe_tile<1, YT, FUSED_SWIGLU, AUX>(
             W + eoff, FUSED_SWIGLU ? W_gate + eoff : W,
-            nb01, nblk, N, wbytes, row_tile, ys, doff, dst, s_yq, s_yd, 1, dq);
+            nb01, nblk, N, wbytes, row_tile, ys, doff, dst, s_yq, s_yd, 1, dq, lds_used);
         cached_key = single_page ? key : -1;
+        lds_used   = true;
     }
 #else
     GGML_UNUSED_VARS(W, W_gate, nblk, N, wbytes, n_experts, src1, src1_slot_stride, ids, n_used,
@@ -785,6 +805,7 @@ q8_moe_pair_gemv(const char * __restrict__ W, const char * __restrict__ W_gate,
     const uint32_t t_end   = ((blockIdx.x + 1) * n_tiles) / gridDim.x;
     const bool single_page = nblk <= Q8MOE_KPG;
     uint32_t cached_pair = 0xffffffffu;
+    bool     lds_used    = false;
     // Single runtime-count code path: vectors are processed in chunks of <=2 (one tile instantiation).
     for (uint32_t tile = t_start; tile < t_end; ++tile) {
         const uint32_t pair_idx = tile / (uint32_t) n_row_tiles;
@@ -814,7 +835,8 @@ q8_moe_pair_gemv(const char * __restrict__ W, const char * __restrict__ W_gate,
                 doff[c] = (size_t) (tok * dst_nb2 + slot * dst_nb1);
             }
             q8moe_tile<2, YT, FUSED_SWIGLU, AUX>(Wup, Wgt, nb01, nblk, N, wbytes, row_tile,
-                ys, doff, dst, s_yq + c0 * Q8MOE_KPG * 8, s_yd + c0 * Q8MOE_KPG, nvalid, dq);
+                ys, doff, dst, s_yq + c0 * Q8MOE_KPG * 8, s_yd + c0 * Q8MOE_KPG, nvalid, dq, lds_used);
+            lds_used = true;
         }
         cached_pair = single_page ? pair_idx : 0xffffffffu;
     }
@@ -898,7 +920,8 @@ template <int CNT, int AUX>
 static __device__ __forceinline__ void q8moe_tile_hw16(
         const char * __restrict__ Wup, const int N, const uint32_t wbytes, const int row_tile,
         const float * const (&ys)[CNT], const size_t (&doff)[CNT], char * dst,
-        int * __restrict__ s_yq, float * __restrict__ s_yd, const int nvalid, const bool do_quant) {
+        int * __restrict__ s_yq, float * __restrict__ s_yd, const int nvalid, const bool do_quant,
+        const bool need_pre_barrier) {
     constexpr int NROW = 4;
     constexpr int NACC = CNT * NROW;
 
@@ -978,20 +1001,21 @@ static __device__ __forceinline__ void q8moe_tile_hw16(
         }
     };
 
+    // Issue HBM weight loads BEFORE quantize/barriers so weight fetch latency overlaps src1 quantize + LDS sync.
     // do_quant is workgroup-uniform; when false LDS already holds these vectors (read-only) -> no barrier.
+    pair_regs R[2];
+    load_pair(R[0], 0);
+    load_pair(R[1], 2);
     if (do_quant) {
-        Q8M1_LDS_BARRIER(); // previous tile finished reading LDS
+        if (need_pre_barrier) {
+            Q8M1_LDS_BARRIER(); // previous tile finished reading LDS
+        }
 #pragma unroll
         for (int c = 0; c < CNT; ++c) {
             if (c < nvalid && (tid >> 7) == (c & 1)) {
                 q8m1_quantize16_lds(ys[c], s_yq + c * Q8HW_NBLK * 8, s_yd + c * Q8HW_NBLK, tid & 127);
             }
         }
-    }
-    pair_regs R[2];
-    load_pair(R[0], 0);   // HBM fetch overlaps the quantize / LDS barrier
-    load_pair(R[1], 2);
-    if (do_quant) {
         Q8M1_LDS_BARRIER();
     }
     __builtin_amdgcn_sched_barrier(0);
@@ -1040,7 +1064,8 @@ q8_moe_m1_hw16_gemv(const char * __restrict__ W, const int N, const uint32_t wby
     const int t_start = (int) ((blockIdx.x * n_tiles) / gridDim.x);
     const int t_end   = (int) (((blockIdx.x + 1) * n_tiles) / gridDim.x);
     const char * ids_bytes = (const char *) ids;
-    int cached_key = -1;
+    int  cached_key = -1;
+    bool lds_used   = false;
     for (int tile = t_start; tile < t_end; ++tile) {
         const int pair_lin = tile / n_row_tiles;
         const int row_tile = tile - pair_lin * n_row_tiles;
@@ -1057,8 +1082,9 @@ q8_moe_m1_hw16_gemv(const char * __restrict__ W, const int N, const uint32_t wby
                                                                    (uint64_t) (uint32_t) slot * src1_slot_stride)) };
         const size_t  doff[1] = { (size_t) ((uint64_t) (uint32_t) tok * dst_nb2 + (uint64_t) (uint32_t) slot * dst_nb1) };
         const size_t  eoff    = (size_t) ((uint64_t) (uint32_t) e * (uint64_t) wbytes);
-        q8moe_tile_hw16<1, AUX>(W + eoff, N, wbytes, row_tile, ys, doff, dst, s_yq, s_yd, 1, dq);
+        q8moe_tile_hw16<1, AUX>(W + eoff, N, wbytes, row_tile, ys, doff, dst, s_yq, s_yd, 1, dq, lds_used);
         cached_key = key;
+        lds_used   = true;
     }
 #else
     GGML_UNUSED_VARS(W, N, wbytes, n_experts, src1, src1_slot_stride, ids, n_used, n_tiles, dst, dst_nb1,
@@ -1084,6 +1110,7 @@ q8_moe_pair_hw16_gemv(const char * __restrict__ W, const int N, const uint32_t w
     const uint32_t t_start = (blockIdx.x * n_tiles) / gridDim.x;
     const uint32_t t_end   = ((blockIdx.x + 1) * n_tiles) / gridDim.x;
     uint32_t cached_pair = 0xffffffffu;
+    bool     lds_used    = false;
     for (uint32_t tile = t_start; tile < t_end; ++tile) {
         const uint32_t pair_idx = tile / (uint32_t) n_row_tiles;
         const int      row_tile = (int) (tile - pair_idx * (uint32_t) n_row_tiles);
@@ -1112,7 +1139,8 @@ q8_moe_pair_hw16_gemv(const char * __restrict__ W, const int N, const uint32_t w
                 doff[c] = (size_t) (tok * dst_nb2 + slot * dst_nb1);
             }
             q8moe_tile_hw16<2, AUX>(Wup, N, wbytes, row_tile, ys, doff, dst,
-                s_yq + c0 * Q8HW_NBLK * 8, s_yd + c0 * Q8HW_NBLK, nvalid, dq);
+                s_yq + c0 * Q8HW_NBLK * 8, s_yd + c0 * Q8HW_NBLK, nvalid, dq, lds_used);
+            lds_used = true;
         }
         cached_pair = pair_idx;
     }

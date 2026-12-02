@@ -677,7 +677,12 @@ static __global__ void k_ink2_mix(
         s_r[tid] = rsqrtf(tot_sq / (float) E + rms_eps);
         s_x[tid] = ink2_mix_get_state(desc, tid) + t_off;
     }
+    // M <= INK2_FUSE_MAX_MIX_STATES (8) and Q <= 8: both tid < M and tid < Q reside in warp 0.
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_amdgcn_wave_barrier();
+#else
     __syncthreads();
+#endif
 
     if (tid < Q) {
         const int q = tid;
