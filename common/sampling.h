@@ -197,6 +197,19 @@ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl);
 // the .sorted flag of the result indicates whether the returned candidates are sorted
 llama_token_data_array * common_sampler_get_candidates(struct common_sampler * gsmpl, bool do_sort);
 
+// SPEC-PIT.1 diagnostic (LLAMA_SPEC_PIT_DIAG=1, default off): true when the env var is set to a value other
+// than "0"/empty; read once. Callers gate all PIT work on it, so the default path costs one cached bool test.
+bool common_spec_pit_diag_enabled();
+
+// SPEC-PIT.1: randomized-PIT masses of sampled_id under cur_p. Uses cur_p->data[].p when it is a finite,
+// non-negative distribution summing to ~1 (renormalized in double), otherwise an exact softmax of .logit.
+//   out_prob        = p(sampled_id)
+//   out_sum_smaller = sum of p_j over j with p_j < p_tok, or p_j == p_tok and id_j < sampled_id
+// Ties are broken by token id, which gives a strict total order on candidates, so
+// sum_smaller + U * p_tok (U ~ U(0,1)) is exactly U(0,1) when the token is drawn from cur_p.
+// Returns false (outputs untouched) when cur_p is empty or sampled_id is not a candidate.
+bool common_sampler_compute_pit(const llama_token_data_array * cur_p, llama_token sampled_id, float * out_prob, float * out_sum_smaller);
+
 // get the last accepted token
 llama_token common_sampler_last(const struct common_sampler * gsmpl);
 

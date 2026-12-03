@@ -375,6 +375,11 @@ struct completion_token_output {
     // the sampled token over the full candidate set; -1.0 = not set (default off / zero overhead).
     double pit_less = -1.0;
     double pit_tie  = -1.0;
+    // SPEC-PIT.1 diag (LLAMA_SPEC_PIT_DIAG=1, default off): p(tok) and the mass ranked below tok
+    // (ties broken by token id); serialized only when has_pit.
+    bool  has_pit           = false;
+    float pit_prob          = 0.0f;
+    float sum_smaller_probs = 0.0f;
     struct prob_info {
         llama_token tok;
         std::string txt;

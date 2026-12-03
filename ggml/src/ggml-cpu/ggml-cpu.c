@@ -4833,6 +4833,10 @@ static uint64_t ggml_cpu_prof_ns[GGML_OP_COUNT];
 static uint64_t ggml_cpu_prof_cnt[GGML_OP_COUNT];
 static uint64_t ggml_cpu_prof_wall_ns[GGML_OP_COUNT];
 static uint64_t ggml_cpu_prof_t1_cnt[GGML_OP_COUNT];   // nodes of this op with n_tasks == 1
+// METH-1 occupancy census: per profiled node invocation, active = min(n_tasks, team) (1 for
+// n_tasks==1 / SOLO-collapsed), team = threadpool n_threads.  occ = active/team.
+static uint64_t ggml_cpu_prof_active_threads[GGML_OP_COUNT];
+static uint64_t ggml_cpu_prof_team_threads[GGML_OP_COUNT];
 static uint64_t ggml_cpu_prof_fused_ns = 0;
 static uint64_t ggml_cpu_prof_fused_wall_ns = 0;
 static uint64_t ggml_cpu_prof_fused_cnt = 0;
@@ -4989,6 +4993,8 @@ static void ggml_cpu_prof_reset(void) {
     memset(ggml_cpu_prof_cnt, 0, sizeof(ggml_cpu_prof_cnt));
     memset(ggml_cpu_prof_wall_ns, 0, sizeof(ggml_cpu_prof_wall_ns));
     memset(ggml_cpu_prof_t1_cnt, 0, sizeof(ggml_cpu_prof_t1_cnt));
+    memset(ggml_cpu_prof_active_threads, 0, sizeof(ggml_cpu_prof_active_threads));
+    memset(ggml_cpu_prof_team_threads, 0, sizeof(ggml_cpu_prof_team_threads));
     memset(ggml_cpu_prof_path_ns, 0, sizeof(ggml_cpu_prof_path_ns));
     memset(ggml_cpu_prof_path_wall_ns, 0, sizeof(ggml_cpu_prof_path_wall_ns));
     memset(ggml_cpu_prof_path_bytes, 0, sizeof(ggml_cpu_prof_path_bytes));
@@ -5279,12 +5285,17 @@ static void ggml_cpu_prof_write_json(void) {
             if (ggml_cpu_prof_cnt[i] == 0) {
                 continue;
             }
+            const double pctw = ggml_cpu_prof_total_wall_ns ? 100.0*ggml_cpu_prof_wall_ns[i]/ggml_cpu_prof_total_wall_ns : 0.0;
+            const double occ  = ggml_cpu_prof_team_threads[i] ? (double) ggml_cpu_prof_active_threads[i]/ggml_cpu_prof_team_threads[i] : 1.0;
             fprintf(f, "%s\n    {\"op\": \"%s\", \"count\": %.3f, \"compute_us\": %.3f, "
-                       "\"wall_us\": %.3f, \"pct_wall\": %.4f, \"n_tasks1_count\": %.3f}",
+                       "\"wall_us\": %.3f, \"pct_wall\": %.4f, \"n_tasks1_count\": %.3f, "
+                       "\"active_threads\": %.3f, \"team_threads\": %.3f, \"occ_pct\": %.4f, \"occ_loss_pct\": %.4f}",
                     first ? "" : ",", ggml_op_name((enum ggml_op) i),
                     ggml_cpu_prof_cnt[i]/g, ggml_cpu_prof_ns[i]/g, ggml_cpu_prof_wall_ns[i]/g,
-                    ggml_cpu_prof_total_wall_ns ? 100.0*ggml_cpu_prof_wall_ns[i]/ggml_cpu_prof_total_wall_ns : 0.0,
-                    ggml_cpu_prof_t1_cnt[i]/g);
+                    pctw,
+                    ggml_cpu_prof_t1_cnt[i]/g,
+                    ggml_cpu_prof_active_threads[i]/g, ggml_cpu_prof_team_threads[i]/g,
+                    100.0*occ, (1.0 - occ)*pctw);
             first = 0;
         }
     }
@@ -5383,7 +5394,7 @@ static void ggml_cpu_prof_dump(void) {
             ggml_cpu_prof_barriers/g);
 
     // ---- per op type, sorted by wall ----
-    struct { int op; uint64_t ns; uint64_t wall; uint64_t cnt; uint64_t t1; } rows[GGML_OP_COUNT];
+    struct { int op; uint64_t ns; uint64_t wall; uint64_t cnt; uint64_t t1; uint64_t act; uint64_t team; } rows[GGML_OP_COUNT];
     int n_rows = 0;
     for (int i = 0; i < GGML_OP_COUNT; i++) {
         if (ggml_cpu_prof_cnt[i] > 0) {
@@ -5392,6 +5403,8 @@ static void ggml_cpu_prof_dump(void) {
             rows[n_rows].wall = ggml_cpu_prof_wall_ns[i];
             rows[n_rows].cnt  = ggml_cpu_prof_cnt[i];
             rows[n_rows].t1   = ggml_cpu_prof_t1_cnt[i];
+            rows[n_rows].act  = ggml_cpu_prof_active_threads[i];
+            rows[n_rows].team = ggml_cpu_prof_team_threads[i];
             n_rows++;
         }
     }
@@ -5402,16 +5415,20 @@ static void ggml_cpu_prof_dump(void) {
             }
         }
     }
-    fprintf(stderr, "[cpu_prof] OPTABLE\top\tcount_per_eval\tcompute_ms\twall_ms\tdelta_ms\tpct_wall\tn_tasks1_count\tavg_wall_us\n");
+    fprintf(stderr, "[cpu_prof] OPTABLE\top\tcount_per_eval\tcompute_ms\twall_ms\tdelta_ms\tpct_wall\tn_tasks1_count\tavg_wall_us\tactive_threads\tteam_threads\tocc_pct\tocc_loss_pct\n");
     for (int i = 0; i < n_rows; i++) {
-        fprintf(stderr, "[cpu_prof] OPROW\t%s\t%.1f\t%.4f\t%.4f\t%.4f\t%.2f\t%.1f\t%.2f\n",
+        const double pctw = ggml_cpu_prof_total_wall_ns ? 100.0*rows[i].wall/ggml_cpu_prof_total_wall_ns : 0.0;
+        const double occ  = rows[i].team ? (double) rows[i].act/rows[i].team : 1.0;
+        fprintf(stderr, "[cpu_prof] OPROW\t%s\t%.1f\t%.4f\t%.4f\t%.4f\t%.2f\t%.1f\t%.2f\t%.1f\t%.1f\t%.2f\t%.4f\n",
                 ggml_op_name(rows[i].op), rows[i].cnt/g,
                 rows[i].ns/1e3/g,   /* ggml_time_us() -> counters are microseconds */
                 rows[i].wall/1e3/g,
                 (double)(rows[i].wall - rows[i].ns)/1e3/g,
-                100.0*rows[i].wall/ggml_cpu_prof_total_wall_ns,
+                pctw,
                 rows[i].t1/g,
-                (double) rows[i].wall / rows[i].cnt);
+                (double) rows[i].wall / rows[i].cnt,
+                rows[i].act/g, rows[i].team/g,
+                100.0*occ, (1.0 - occ)*pctw);
     }
 
     // ---- per weight path ----
@@ -7653,6 +7670,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
                     ggml_cpu_prof_ns[node->op]      += dt;
                     ggml_cpu_prof_wall_ns[node->op] += wall;
                     ggml_cpu_prof_cnt[node->op]     += solo_n;
+                    ggml_cpu_prof_active_threads[node->op] += (uint64_t) solo_n;
+                    ggml_cpu_prof_team_threads[node->op]   += (uint64_t) solo_n * (uint64_t) params.nth;
                     ggml_cpu_prof_solo_runs++;
                     ggml_cpu_prof_solo_nodes += solo_n;
                 }
@@ -7729,9 +7748,12 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
                 ggml_cpu_prof_ns[node->op]      += dt;
                 ggml_cpu_prof_wall_ns[node->op] += wall;
                 ggml_cpu_prof_cnt[node->op]++;
-                if (ggml_get_n_tasks(node, params.nth) == 1) {
+                const int prof_nt = ggml_get_n_tasks(node, params.nth);
+                if (prof_nt == 1) {
                     ggml_cpu_prof_t1_cnt[node->op]++;
                 }
+                ggml_cpu_prof_active_threads[node->op] += (uint64_t) (prof_nt < 1 ? 1 : (prof_nt < params.nth ? prof_nt : params.nth));
+                ggml_cpu_prof_team_threads[node->op]   += (uint64_t) params.nth;
                 const int path = ggml_cpu_prof_node_path(node);
                 if (path >= 0) {
                     ggml_cpu_prof_path_ns[path]      += dt;

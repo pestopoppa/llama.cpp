@@ -724,6 +724,13 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     # NEW-6(a)+(b): iqk 16-wide IQ4_XS/IQ3_S func16 prefill + IQ2/IQ3 Q8_K_R16 opt-in repack verification
     llama_build_and_test(test-new6-iqk-prefill.cpp)
     target_include_directories(test-new6-iqk-prefill PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cpu ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cpu/iqk)
+    # NEW-6(e): IQ3_XXS n_rows>=32 NMSE gate verification (direct, IQ23_REPACK, VBMI_IQ23)
+    llama_build_and_test(test-new6e-iq3xxs-nmse.cpp)
+    target_include_directories(test-new6e-iq3xxs-nmse PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cpu ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cpu/iqk)
+    # KPF-64-SNAPSLOT-COPY: opt-in LLAMA_SNAPSLOT_CKPT=1 n-4 rollback snapshot checkpoint copy
+    llama_build_and_test(test-snapslot-ckpt.cpp)
+    # SPEC-PIT.1: opt-in LLAMA_SPEC_PIT_DIAG=1 sum_smaller_probs PIT/KS distribution gate
+    llama_build_and_test(test-spec-pit-diag.cpp)
 endif()
 
 llama_build(test-export-graph-ops.cpp)
