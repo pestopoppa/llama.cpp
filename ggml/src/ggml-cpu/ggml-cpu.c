@@ -3401,6 +3401,18 @@ static void ggml_cpu_conv_fwd_teardown(struct ggml_threadpool * tp) {
 }
 
 extern int ggml_cpu_fa_sparse_topk_enabled_c(void);
+extern int ggml_cpu_fa_sp_prefill_enabled_c(void);
+
+// [Wave28C] GGML_CPU_QSA_MASK_ELIDE_PREFILL (default 1; =0 restores the rows<=64 cap). Safe because ops.cpp
+// re-materialises the exact elided mask if sparse FA ever declines to the dense path (see ops.cpp Wave28C).
+static int ggml_cpu_qsa_mask_elide_prefill_enabled(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_QSA_MASK_ELIDE_PREFILL");
+        v = (e == NULL || *e == '\0') ? 1 : (atoi(e) != 0 ? 1 : 0);
+    }
+    return v;
+}
 
 static const struct ggml_tensor * ggml_cpu_strip_views(const struct ggml_tensor * t) {
     while (t != NULL && (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE)) {
@@ -3433,7 +3445,11 @@ static void ggml_cpu_qsa_mask_elide_setup(struct ggml_threadpool * tp, struct gg
         if (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_Q8_0) continue;
         if (v->type != k->type || k->ne[0] != v->ne[0]) continue;
         const int64_t rows = q->ne[1] * q->ne[3];
-        if (rows < 1 || rows > 64 || tk->ne[0] <= 0 || tk->ne[0] >= k->ne[1] || tk->ne[0] > 16384) continue;
+        const int rows_cap_lifted = ggml_cpu_fa_sp_prefill_enabled_c() && ggml_cpu_qsa_mask_elide_prefill_enabled();
+        // [Wave28C] mirror ops.cpp static declines so elision only happens where sparse FA will engage
+        if (tk->ne[1] != q->ne[1] || tk->ne[2] != q->ne[3] || k->ne[2] <= 0 || k->ne[3] <= 0 ||
+            q->ne[2] % k->ne[2] != 0 || q->ne[2] % v->ne[2] != 0 || q->ne[3] % k->ne[3] != 0 || q->ne[3] % v->ne[3] != 0) continue;
+        if (rows < 1 || (rows > 64 && !rows_cap_lifted) || tk->ne[0] <= 0 || tk->ne[0] >= k->ne[1] || tk->ne[0] > 16384) continue;
         float max_bias = 0.0f, logit_softcap = 0.0f;
         memcpy(&max_bias,      (const float *) fa->op_params + 1, sizeof(float));
         memcpy(&logit_softcap, (const float *) fa->op_params + 2, sizeof(float));

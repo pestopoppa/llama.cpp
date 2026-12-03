@@ -12678,6 +12678,20 @@ static constexpr int FA_SP_BLK   = 32;
 static constexpr int64_t FA_SP_MAX_TOPK = 16384;
 static constexpr int64_t FA_SP_MAX_ROWS = 64;
 
+// [Wave28B] Prefill tiling: neq1*neq3 > FA_SP_MAX_ROWS is processed in query-row tiles of <= 64 rows instead of
+// falling back to the dense O(n_kv) scan. Default ON; GGML_CPU_FA_SP_PREFILL=0 restores the old decline.
+static bool ggml_cpu_fa_sp_prefill_enabled(void) {
+    static const int v = [] {
+        const char * e = getenv("GGML_CPU_FA_SP_PREFILL");
+        return (e == nullptr || *e == '\0') ? 1 : (atoi(e) != 0 ? 1 : 0);
+    }();
+    return v != 0;
+}
+
+extern "C" int ggml_cpu_fa_sp_prefill_enabled_c(void) {
+    return ggml_cpu_fa_sp_prefill_enabled() ? 1 : 0;
+}
+
 struct fa_sp_q8blk { ggml_fp16_t d; int8_t qs[32]; };
 
 #if defined(__AVX512F__)
@@ -12839,6 +12853,59 @@ static inline void fa_sp_scores_q8(const char * krow, const char * qq, size_t q_
         case 9:  FN<9>(__VA_ARGS__);  break; case 10: FN<10>(__VA_ARGS__); break; \
         case 11: FN<11>(__VA_ARGS__); break; default: FN<12>(__VA_ARGS__); break; }
 
+// [Wave28C] Rebuild an elided QSA mask (src[3]) bit-exactly: mask = (top_k ? 0 : -inf) + base_mask, mirroring
+// FILL(-inf) + SET_ROWS(FILL(0), top_k) + ADD(base_mask). Out-of-range/sentinel indices (-1, -2) are skipped
+// (the graph path's SET_ROWS would assert on them). Unsupported layouts abort: never a silent read of garbage.
+static void ggml_cpu_qsa_mask_materialize_if_elided(const ggml_compute_params * params, const ggml_tensor * dst) {
+    ggml_tensor * mask = dst->src[3];
+    if (mask == nullptr || (mask->flags & GGML_CPU_TFLAG_CONV_SKIP) == 0) {
+        return;
+    }
+    const ggml_tensor * tk = dst->src[5];
+    const ggml_tensor * bm = dst->src[6];
+    if (tk == nullptr || bm == nullptr || tk->type != GGML_TYPE_I32 || bm->type != GGML_TYPE_F16 ||
+        (mask->type != GGML_TYPE_F32 && mask->type != GGML_TYPE_F16) || mask->nb[0] != ggml_type_size(mask->type) ||
+        tk->ne[1] != mask->ne[1] || tk->ne[2] != mask->ne[3] || bm->ne[0] != mask->ne[0]) {
+        GGML_ABORT("[Wave28C] elided QSA mask cannot be materialised (layout mismatch)");
+    }
+    static std::atomic<long long> n_mat{0};
+    if (params->ith == 0 && n_mat.fetch_add(1, std::memory_order_relaxed) == 0) {
+        fprintf(stderr, "[GGML_CPU_QSA_MASK_ELIDE] sparse FA declined on elided mask: materialising (n_kv=%lld rows=%lld)\n",
+            (long long) mask->ne[0], (long long) (mask->ne[1] * mask->ne[2] * mask->ne[3]));
+    }
+    const int64_t n_kv   = mask->ne[0];
+    const int64_t n_topk = tk->ne[0];
+    const int64_t nrows  = mask->ne[1] * mask->ne[2] * mask->ne[3];
+    const bool    m_f32  = mask->type == GGML_TYPE_F32;
+    for (int64_t r = params->ith; r < nrows; r += params->nth) {
+        const int64_t i1 = r % mask->ne[1];
+        const int64_t i2 = (r / mask->ne[1]) % mask->ne[2];
+        const int64_t i3 = r / (mask->ne[1] * mask->ne[2]);
+        char * mrow = (char *) mask->data + i1*mask->nb[1] + i2*mask->nb[2] + i3*mask->nb[3];
+        const ggml_fp16_t * brow = (const ggml_fp16_t *) ((const char *) bm->data + (i1 % bm->ne[1])*bm->nb[1] +
+            (i2 % bm->ne[2])*bm->nb[2] + (i3 % bm->ne[3])*bm->nb[3]);
+        const int32_t * trow = (const int32_t *) ((const char *) tk->data + i1*tk->nb[1] + i3*tk->nb[2]);
+        // FILL(-inf) + ADD(base): -inf + b == -inf for every finite/-inf b (base mask never holds +inf/NaN)
+        if (m_f32) {
+            float * m = (float *) mrow;
+            for (int64_t c = 0; c < n_kv; ++c) m[c] = -INFINITY;
+            for (int64_t t = 0; t < n_topk; ++t) {
+                const int32_t ic = trow[t];
+                if (ic >= 0 && ic < n_kv) m[ic] = 0.0f + GGML_CPU_FP16_TO_FP32(brow[ic]);
+            }
+        } else {
+            ggml_fp16_t * m = (ggml_fp16_t *) mrow;
+            const ggml_fp16_t ninf = GGML_CPU_FP32_TO_FP16(-INFINITY);
+            for (int64_t c = 0; c < n_kv; ++c) m[c] = ninf;
+            for (int64_t t = 0; t < n_topk; ++t) {
+                const int32_t ic = trow[t];
+                if (ic >= 0 && ic < n_kv) m[ic] = GGML_CPU_FP32_TO_FP16(0.0f + GGML_CPU_FP16_TO_FP32(brow[ic]));
+            }
+        }
+    }
+    ggml_barrier(params->threadpool);
+}
+
 static bool ggml_cpu_try_flash_attn_ext_sparse_topk(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -12881,7 +12948,7 @@ static bool ggml_cpu_try_flash_attn_ext_sparse_topk(
 
     const int64_t n_top_k = tk->ne[0];
     if (n_top_k <= 0 || n_top_k >= nek1 || n_top_k > FA_SP_MAX_TOPK || tk->ne[1] != neq1 || tk->ne[2] != neq3 ||
-        neq1 * neq3 > FA_SP_MAX_ROWS || neq2 % nek2 != 0 || neq2 % nev2 != 0 || neq3 % nek3 != 0 || neq3 % nev3 != 0) {
+        (neq1 * neq3 > FA_SP_MAX_ROWS && !ggml_cpu_fa_sp_prefill_enabled()) || neq2 % nek2 != 0 || neq2 % nev2 != 0 || neq3 % nek3 != 0 || neq3 % nev3 != 0) {
         return false;
     }
 
@@ -12903,20 +12970,68 @@ static bool ggml_cpu_try_flash_attn_ext_sparse_topk(
 
     const int ith = params->ith;
     const int nth = params->nth;
-    const int64_t nr   = neq1 * neq2 * neq3;
-    const int64_t rows = neq1 * neq3;
+    const int64_t rows_all = neq1 * neq3;
+    const bool    tiled    = rows_all > FA_SP_MAX_ROWS;
+
+    // [Wave28B] uniform decline on the overflow sentinel BEFORE any tile writes dst (identical on every thread)
+    if (tiled) {
+        for (int64_t r = 0; r < rows_all; ++r) {
+            const int32_t * raw = (const int32_t *) ((const char *) tk->data + (r % neq1)*tk->nb[1] + (r / neq1)*tk->nb[2]);
+            if (raw[0] == -2) {
+                return false;
+            }
+        }
+    }
+
+    // ---- GQA grouping (row-count independent) ----
+    const bool grouped = rk2 == rv2 && nek2 == nev2 && nek3 == nev3 && rk2 > 1 && base_mask->ne[2] == 1;
+    const int64_t strip     = grouped ? (rk2 <= FA_SP_MAXGH ? rk2 : 8) : 1;
+    const int64_t n_strips  = grouped ? (rk2 + strip - 1) / strip : 1;
+    const int64_t blk_per_row = grouped ? nek2 * n_strips : neq2;
+    const int64_t GHmax     = strip;
+
+    const size_t q_row_bytes = k_f16 ? 0 : ggml_row_size(k_vec_dot_type, DK);
+    const size_t q_row_f32   = (q_row_bytes + sizeof(float) - 1) / sizeof(float);
+    const int64_t tstride    = GHmax*DV + DV + GHmax*q_row_f32 + CACHE_LINE_SIZE_F32;
+    const int64_t partial_size = 2 + DV;
+    const size_t base_bytes = (size_t) nth * tstride * sizeof(float);
+
+    // [Wave28B] tile height: <= 64 rows, shrunk until base + worst-case sort scratch fits the existing wsize
+    // (zero extra workspace; ggml-cpu.c untouched). Tiled tiles never split KV: 64 rows * blk_per_row >= nth.
+    int64_t tile_rows = rows_all;
+    if (tiled) {
+        tile_rows = FA_SP_MAX_ROWS;
+        while (tile_rows >= 1 && base_bytes + (size_t) tile_rows * (n_top_k + 1) * sizeof(int32_t) > params->wsize) {
+            tile_rows /= 2;
+        }
+        if (tile_rows < 1) {
+            return false;
+        }
+    }
+
+    float * wbase = (float *) params->wdata;
+    float * partials_base = wbase + nth * tstride;
+    float * VKQ   = wbase + ith * tstride;           // [GHmax][DV]
+    float * V32   = VKQ + GHmax*DV;
+    char  * Q_q   = (char *) (V32 + DV);             // [GHmax][q_row_bytes]
+
+    for (int64_t rt0 = 0; rt0 < rows_all; rt0 += tile_rows) {
+    const int64_t rows = std::min<int64_t>(tile_rows, rows_all - rt0);
+    const int64_t nr   = rows * neq2;
 
     // ---- decline on overflow sentinel / classify pre-sorted rows (identical decision on every thread) ----
     const int32_t * row_ptr[FA_SP_MAX_ROWS];
     int64_t         row_len[FA_SP_MAX_ROWS];
     bool            need_sort = false;
-    for (int64_t iq3 = 0; iq3 < neq3; ++iq3) {
-        for (int64_t iq1 = 0; iq1 < neq1; ++iq1) {
+    for (int64_t rr = 0; rr < rows; ++rr) {
+        {
+            const int64_t iq1 = (rt0 + rr) % neq1;
+            const int64_t iq3 = (rt0 + rr) / neq1;
             const int32_t * raw = (const int32_t *) ((const char *) tk->data + iq1*tk->nb[1] + iq3*tk->nb[2]);
             if (raw[0] == -2) {
                 return false;
             }
-            const int64_t r = iq3*neq1 + iq1;
+            const int64_t r = rr;
             int64_t cnt = 0;
             bool sorted = true;
             int32_t prev = -1;
@@ -12937,27 +13052,15 @@ static bool ggml_cpu_try_flash_attn_ext_sparse_topk(
         }
     }
 
-    // ---- GQA grouping ----
-    const bool grouped = rk2 == rv2 && nek2 == nev2 && nek3 == nev3 && rk2 > 1 && base_mask->ne[2] == 1;
-    const int64_t strip     = grouped ? (rk2 <= FA_SP_MAXGH ? rk2 : 8) : 1;
-    const int64_t n_strips  = grouped ? (rk2 + strip - 1) / strip : 1;
-    const int64_t blk_per_row = grouped ? nek2 * n_strips : neq2;
-    const int64_t n_groups  = neq3 * neq1 * blk_per_row;
-    const int64_t GHmax     = strip;
-
-    const size_t q_row_bytes = k_f16 ? 0 : ggml_row_size(k_vec_dot_type, DK);
-    const size_t q_row_f32   = (q_row_bytes + sizeof(float) - 1) / sizeof(float);
-    const int64_t tstride    = GHmax*DV + DV + GHmax*q_row_f32 + CACHE_LINE_SIZE_F32;
-    const int64_t partial_size = 2 + DV;
+    const int64_t n_groups  = rows * blk_per_row;
 
     const size_t tail_bytes = need_sort ? (size_t) rows * (n_top_k + 1) * sizeof(int32_t) : 0;
-    const size_t base_bytes = (size_t) nth * tstride * sizeof(float);
     if (base_bytes + tail_bytes > params->wsize) {
-        return false;
+        return false; // non-tiled only: tiled tile_rows was sized above so this cannot fire mid-loop
     }
 
     int64_t n_splits = 1;
-    if (n_groups < nth && n_top_k >= 128) {
+    if (!tiled && n_groups < nth && n_top_k >= 128) {
         int64_t cand = std::min<int64_t>(nth / n_groups, 64);
         while (cand >= 2 && base_bytes + (size_t) nr * cand * partial_size * sizeof(float) + tail_bytes > params->wsize) {
             --cand;
@@ -12974,10 +13077,13 @@ static bool ggml_cpu_try_flash_attn_ext_sparse_topk(
                 (long long) n_top_k, (long long) nek1, (long long) nr, (long long) n_groups, (long long) GHmax,
                 (long long) n_splits, (int) need_sort, (int) k->type, (int) v->type);
         }
+        static std::atomic<int> n_log_t{0};
+        if (tiled && n_log_t.fetch_add(1, std::memory_order_relaxed) == 0) {
+            fprintf(stderr, "[GGML_CPU_FA_SP_PREFILL] tiled (rows=%lld, tile_rows=%lld, n_tiles=%lld)\n",
+                (long long) rows_all, (long long) tile_rows, (long long) ((rows_all + tile_rows - 1) / tile_rows));
+        }
     }
 
-    float * wbase = (float *) params->wdata;
-    float * partials_base = wbase + nth * tstride;
     int32_t * tail = (int32_t *) (partials_base + (n_splits > 1 ? nr * n_splits * partial_size : 0));
 
     if (need_sort) {
@@ -13023,14 +13129,11 @@ static bool ggml_cpu_try_flash_attn_ext_sparse_topk(
         }
     }
 
-    float * VKQ   = wbase + ith * tstride;           // [GHmax][DV]
-    float * V32   = VKQ + GHmax*DV;
-    char  * Q_q   = (char *) (V32 + DV);             // [GHmax][q_row_bytes]
-
     auto run_group = [&](int64_t g, int64_t sp_idx, int64_t sp_cnt, float * Mh, float * Sh,
                          int64_t & o_iq1, int64_t & o_iq2, int64_t & o_iq3, int & o_gh) {
         const int64_t blk = g % blk_per_row;
-        const int64_t r0  = g / blk_per_row;
+        const int64_t rl  = g / blk_per_row;         // tile-local row
+        const int64_t r0  = rt0 + rl;                // global row
         const int64_t iq1 = r0 % neq1;
         const int64_t iq3 = r0 / neq1;
         int64_t iq2b; int GH;
@@ -13058,8 +13161,8 @@ static bool ggml_cpu_try_flash_attn_ext_sparse_topk(
             }
         }
 
-        const int32_t * tk_row = row_ptr[iq3*neq1 + iq1];
-        const int64_t   tk_len = row_len[iq3*neq1 + iq1];
+        const int32_t * tk_row = row_ptr[rl];
+        const int64_t   tk_len = row_len[rl];
         const int64_t   t0     = (tk_len * sp_idx) / sp_cnt;
         const int64_t   t1     = (tk_len * (sp_idx + 1)) / sp_cnt;
 
@@ -13275,6 +13378,11 @@ static bool ggml_cpu_try_flash_attn_ext_sparse_topk(
             write_out(iq1, iq2, iq3, M_final, S_final, VKQ);
         }
     }
+    // [Wave28B] the sort tail is reused by the next tile: no thread may overwrite it while others still read it
+    if (need_sort && rt0 + tile_rows < rows_all) {
+        ggml_barrier(params->threadpool);
+    }
+    } // tile loop
     return true;
 }
 
@@ -13869,6 +13977,12 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     if (ggml_cpu_try_flash_attn_ext_sparse_topk(params, dst)) {
         return;
     }
+
+    // [Wave28C] the QSA mask chain FILL(-inf) -> SET_ROWS(0 @ top_k) -> ADD(base_mask) feeding src[3] may have been
+    // elided at plan time (ggml_cpu_qsa_mask_elide_setup). Sparse FA declined, so the dense path below WILL read
+    // src[3]: re-materialise it exactly (all threads, then barrier). Every decline in the sparse path is uniform
+    // across threads, so every thread reaches this point together.
+    ggml_cpu_qsa_mask_materialize_if_elided(params, dst);
 
 #ifdef GGML_IQK_FLASH_ATTENTION
     // AKX-ALL-LB4: iqk CPU flash attention (never under use_ref; falls back for anything it does not cover)
