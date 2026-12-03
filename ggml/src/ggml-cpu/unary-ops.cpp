@@ -268,10 +268,6 @@ void ggml_compute_forward_step(const ggml_compute_params * params, ggml_tensor *
     unary_op<op_step>(params, dst);
 }
 
-void ggml_compute_forward_tanh(const ggml_compute_params * params, ggml_tensor * dst) {
-    unary_op<op_tanh>(params, dst);
-}
-
 void ggml_compute_forward_elu(const ggml_compute_params * params, ggml_tensor * dst) {
     unary_op<op_elu>(params, dst);
 }
@@ -323,6 +319,18 @@ void ggml_compute_forward_sigmoid(const ggml_compute_params * params, ggml_tenso
     }
 
     unary_op<op_sigmoid>(params, dst);
+}
+
+void ggml_compute_forward_tanh(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+
+    if (ggml_vec_tanh_enabled() && src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous_rows(src0) && ggml_is_contiguous_rows(dst) && ggml_are_same_shape(src0, dst)) {
+        apply_unary_op_rowfn<ggml_vec_tanh_f32>(params, dst);
+        return;
+    }
+
+    unary_op<op_tanh>(params, dst);
 }
 
 void ggml_compute_forward_hardsigmoid(const ggml_compute_params * params, ggml_tensor * dst) {

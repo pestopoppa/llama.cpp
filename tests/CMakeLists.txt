@@ -202,6 +202,12 @@ llama_build_and_test(test-dtree-greedy.cpp ARGS ${PROJECT_SOURCE_DIR}/tests/dtre
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
     llama_build_and_test(test-sampling.cpp)
+    # W13-B fused GDN SSM_CONV->SILU->L2 (q,k) pass == unfused graph (CPU only)
+    add_executable(test-gdn-conv-l2-fuse test-gdn-conv-l2-fuse.cpp)
+    target_include_directories(test-gdn-conv-l2-fuse PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cpu ${PROJECT_SOURCE_DIR}/ggml/src)
+    target_link_libraries(test-gdn-conv-l2-fuse PRIVATE ggml)
+    add_test(NAME test-gdn-conv-l2-fuse COMMAND $<TARGET_FILE:test-gdn-conv-l2-fuse>)
+    set_property(TEST test-gdn-conv-l2-fuse PROPERTY LABELS main)
     # LSA-CPU-SPARSE-REHAB: selection == brute-force top-k, all-keys == dense FA bitwise (CPU only;
     # pass the released map as argv[1] / LLAMA_LSA_CPU_TEST_MAP to also check the loader on it)
     add_executable(test-lsa-cpu test-lsa-cpu.cpp)

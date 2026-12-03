@@ -138,6 +138,15 @@ static inline bool ggml_vec_sigmoid_enabled(void) {
     return v;
 }
 
+// Wave 17A: AVX-512 vectorized tanh (default ON, GGML_VEC_TANH=0 disables).
+static inline bool ggml_vec_tanh_enabled(void) {
+    static const bool v = [] {
+        const char * s = getenv("GGML_VEC_TANH");
+        return s == NULL || atoi(s) != 0;
+    }();
+    return v;
+}
+
 struct ggml_rowcol_split {
     int64_t ncc;    // column chunks per row
     int64_t cstep;  // elements per column chunk

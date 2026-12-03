@@ -13,7 +13,9 @@
 
 #include "arch-fallback.h"
 
+#include <algorithm>
 #include <atomic>
+#include <type_traits>
 #include <cmath>
 #include <cstring>
 #include <cassert>
@@ -4441,6 +4443,50 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
         const size_t nbw2 = nbw1*ne11;
         const size_t nbw3 = nbw2*ne12;
 
+        static const bool flatslab_on = []() {
+            const char * e = getenv("GGML_CPU_REPACK_FLATSLAB");
+            return !(e && e[0] == '0');
+        }();
+
+        // D1: barrier-free flat-slab path (single token, single src1 batch)
+        if (flatslab_on && ids->ne[1] == 1 && ne12 == 1 && (ne01 % NB_COLS) == 0 && nbw1 <= 4096 && n_ids > 0) {
+            alignas(64) char q_priv[4096];
+            const int64_t nbpe         = ne01 / NB_COLS;
+            const int64_t total_blocks = (int64_t) n_ids * nbpe;
+            const int64_t b0 = (total_blocks * ith) / nth;
+            const int64_t b1 = (total_blocks * (ith + 1)) / nth;
+            int64_t last_i11 = -1;
+
+            if (b0 < b1) {
+                for (int64_t id = b0 / nbpe; id <= (b1 - 1) / nbpe; ++id) {
+                    const int64_t base = id * nbpe;
+                    const int64_t lb0  = (b0 > base ? b0 : base) - base;
+                    const int64_t lb1  = (b1 < base + nbpe ? b1 : base + nbpe) - base;
+                    const int64_t r_start = lb0 * NB_COLS;
+                    const int64_t r_end   = lb1 * NB_COLS;
+
+                    const int32_t i02 = *(const int32_t *) ((const char *) ids->data + id * ids->nb[0]);
+                    float * dst_row = (float *) ((char *) dst->data + id * nb1);
+                    if (i02 < 0) {
+                        memset(dst_row + r_start, 0, (r_end - r_start) * sizeof(float));
+                        continue;
+                    }
+                    GGML_ASSERT(i02 < n_as);
+
+                    const int64_t i11 = id % ne11;
+                    if (i11 != last_i11) {
+                        from_float((const float *) ((const char *) src1->data + i11 * nb11), (void *) q_priv, ne10);
+                        last_i11 = i11;
+                    }
+
+                    const char * src0_cur = (const char *) src0->data + i02 * nb02;
+                    gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
+                        ne00, dst_row + r_start, ne01, src0_cur + r_start * nb01, q_priv, 1, r_end - r_start);
+                }
+            }
+            return;
+        }
+
         struct mmid_row_mapping {
             int32_t i1;
             int32_t i2;
@@ -4459,12 +4505,15 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
         struct mmid_row_mapping * matrix_rows = (struct mmid_row_mapping *) (matrix_row_counts + n_as); // [n_as][ne12]
 
         // src1: float32 => param type
-        for (int64_t i12 = 0; i12 < ne12; ++i12) {
-            for (int64_t i11 = ith; i11 < ne11; i11 += nth) {
-                from_float((float *)((char *) src1->data + i12 * nb12 + i11 * nb11),
-                           (void *)               (wdata + i12 * nbw2 + i11 * nbw1),
-                           ne10);
-            }
+        // Wave 22A: flatten (i12, i11) across all nth threads so small ne11 (e.g. Q38FN MTP D5 ne12=6, ne11=10 -> 60 rows)
+        // uses all 48/96 threads instead of leaving 38/86 threads idle before the barrier across 43 IQ4_NL down_proj layers.
+        const int64_t total_q = ne12 * ne11;
+        for (int64_t q = ith; q < total_q; q += nth) {
+            const int64_t i12 = q / ne11;
+            const int64_t i11 = q - i12 * ne11;
+            from_float((float *)((char *) src1->data + i12 * nb12 + i11 * nb11),
+                       (void *)               (wdata + i12 * nbw2 + i11 * nbw1),
+                       ne10);
         }
 
 #define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id) * ne12 + (i1)]
@@ -4503,6 +4552,89 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 
         ggml_barrier(params->threadpool);
 
+        // D5: BW-weighted flat-slab over (active expert, block range) for small multi-token (MTP D5, ne[1] <= 32)
+        if (flatslab_on && ids->ne[1] > 1 && ids->ne[1] <= 32 && (ne01 % NB_COLS) == 0) {
+            const int64_t nbpe = ne01 / NB_COLS;
+            const bool iq4nl_mr_bw =
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+                (std::is_same<BLOC_TYPE, block_iq4_nl>::value && INTER_SIZE == 8 && NB_COLS == 8 &&
+                 PARAM_TYPE == GGML_TYPE_Q8_0 && ggml_cpu_get_iq4nl_mr() != 0);
+#else
+                false;
+#endif
+            auto exp_weight = [iq4nl_mr_bw](int64_t cne1) -> int64_t {
+                return iq4nl_mr_bw ? (((cne1 + 4) / 5) * 8 + cne1) : cne1;
+            };
+            int64_t total_work = 0;
+            for (int a = 0; a < n_as; ++a) {
+                const int64_t cne1 = matrix_row_counts[a];
+                if (cne1 > 0) {
+                    total_work += exp_weight(cne1) * nbpe;
+                }
+            }
+            const int64_t w0 = (total_work * ith) / nth;
+            const int64_t w1 = (total_work * (ith + 1)) / nth;
+
+            int64_t pref = 0;
+            for (int cur_a = 0; cur_a < n_as && w0 < w1; ++cur_a) {
+                const int64_t cne1 = matrix_row_counts[cur_a];
+                if (cne1 == 0) {
+                    continue;
+                }
+                const int64_t ew = exp_weight(cne1);
+                const int64_t exp_work = ew * nbpe;
+                const int64_t base = pref;
+                pref += exp_work;
+                if (pref <= w0) {
+                    continue;
+                }
+                if (base >= w1) {
+                    break;
+                }
+                // Map [w0, w1) into block indices [lb0, lb1) in [0, nbpe]; block b owns [b*ew, (b+1)*ew).
+                const int64_t lb0 = (w0 <= base) ? 0 : ((w0 - base) + ew - 1) / ew;
+                const int64_t lb1 = (w1 >= pref) ? nbpe : ((w1 - base) + ew - 1) / ew;
+                if (lb0 >= lb1) {
+                    continue;
+                }
+                const int64_t r_start = lb0 * NB_COLS;
+                const int64_t r_end   = lb1 * NB_COLS;
+                const char * src0_cur = (const char *) src0->data + cur_a * nb02;
+
+                int64_t ir1 = 0;
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+                if constexpr (std::is_same<BLOC_TYPE, block_iq4_nl>::value && INTER_SIZE == 8 && NB_COLS == 8 &&
+                              PARAM_TYPE == GGML_TYPE_Q8_0) {
+                    if (cne1 >= 2 && ggml_cpu_get_iq4nl_mr() != 0) {
+                        while (cne1 - ir1 >= 2) {
+                            const int nrm = (int) std::min<int64_t>(5, cne1 - ir1);
+                            const void * vy5[5] = { nullptr, nullptr, nullptr, nullptr, nullptr };
+                            float *      d5[5]  = { nullptr, nullptr, nullptr, nullptr, nullptr };
+                            for (int k = 0; k < nrm; ++k) {
+                                const struct mmid_row_mapping rm = MMID_MATRIX_ROW(cur_a, ir1 + k);
+                                vy5[k] = (const char *) wdata + ((rm.i1 % ne11) * nbw1 + rm.i2 * nbw2);
+                                d5[k]  = (float *) ((char *) dst->data + (rm.i1 * nb1 + rm.i2 * nb2)) + r_start;
+                            }
+                            ggml_gemv_iq4_nl_8x8_q8_0_mr(ne00, d5, vy5, src0_cur + r_start * nb01, nrm, (int) (r_end - r_start));
+                            ir1 += nrm;
+                        }
+                    }
+                }
+#endif
+                for (; ir1 < cne1; ir1++) {
+                    const struct mmid_row_mapping rm = MMID_MATRIX_ROW(cur_a, ir1);
+                    const int64_t id  = rm.i1;
+                    const int64_t i11 = id % ne11;
+                    const int64_t i12 = rm.i2;
+                    const char * src1_col = (const char *) wdata + (i11 * nbw1 + i12 * nbw2);
+                    gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
+                        ne00, (float *) ((char *) dst->data + (id * nb1 + i12 * nb2)) + r_start, ne01,
+                        src0_cur + r_start * nb01, src1_col, 1, r_end - r_start);
+                }
+            }
+            return;
+        }
+
         // compute each matrix multiplication in sequence
         for (int cur_a = 0; cur_a < n_as; ++cur_a) {
             const int64_t cne1 = matrix_row_counts[cur_a];
@@ -4530,7 +4662,28 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                 return;
             }
 
-            for (int ir1 = 0; ir1 < nr1; ir1++) {
+            int ir1 = 0;
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+            if constexpr (std::is_same<BLOC_TYPE, block_iq4_nl>::value && INTER_SIZE == 8 && NB_COLS == 8 &&
+                          PARAM_TYPE == GGML_TYPE_Q8_0) {
+                if (nr1 >= 2 && ggml_cpu_get_iq4nl_mr() != 0) {
+                    while (nr1 - ir1 >= 2) {
+                        const int nrm = (int) std::min<int64_t>(5, nr1 - ir1);
+                        const void * vy5[5] = { nullptr, nullptr, nullptr, nullptr, nullptr };
+                        float *      d5[5]  = { nullptr, nullptr, nullptr, nullptr, nullptr };
+                        for (int k = 0; k < nrm; ++k) {
+                            const struct mmid_row_mapping rm = MMID_MATRIX_ROW(cur_a, ir1 + k);
+                            vy5[k] = (const char *) wdata + ((rm.i1 % ne11) * nbw1 + rm.i2 * nbw2);
+                            d5[k]  = (float *) ((char *) dst->data + (rm.i1 * nb1 + rm.i2 * nb2)) + src0_cur_start;
+                        }
+                        ggml_gemv_iq4_nl_8x8_q8_0_mr(ne00, d5, vy5, src0_cur + src0_cur_start * nb01, nrm,
+                                                     (int) (src0_cur_end - src0_cur_start));
+                        ir1 += nrm;
+                    }
+                }
+            }
+#endif
+            for (; ir1 < nr1; ir1++) {
                 struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1);
 
                 const int id = row_mapping.i1;  // selected expert index
@@ -4900,6 +5053,15 @@ static int ggml_cpu_iq4nl_zmm_read_env(void) {
 
 void ggml_cpu_set_iq4nl_zmm(int mode) {
     g_iq4nl_zmm_mode.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+// [IQ4NL-MR] kill-switch for multi-row repacked IQ4_NL MUL_MAT_ID; default ON, GGML_CPU_REPACK_IQ4NL_MR=0 disables.
+int ggml_cpu_get_iq4nl_mr(void) {
+    static const int v = []() {
+        const char * e = std::getenv("GGML_CPU_REPACK_IQ4NL_MR");
+        return (e && e[0] == '0') ? 0 : 1;
+    }();
+    return v;
 }
 
 int ggml_cpu_get_iq4nl_zmm(void) {

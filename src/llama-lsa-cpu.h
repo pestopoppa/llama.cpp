@@ -44,6 +44,7 @@ struct config {
     int         window  = 512;
     int         sink    = 4;
     int         min_kv  = 0;
+    int         max_q   = 1; // LLAMA_LSA_CPU_MAX_Q: max query tokens per ubatch handled by build_decode_sparse [1, 8]
 
     int width() const { return top_k + window + sink; }
 };
@@ -98,8 +99,10 @@ struct layer_state {
     // (seq_rm + reuse, K-shift, state restore) is never scored: it is force-kept (dense-safe).
     std::vector<int32_t> ik_pos;
 
-    // decode scratch [kv_size]
-    std::vector<float> score;
+    // decode scratch [n_q * kv_size] and fused ascending kept-index buffer [n_q * kept_stride]
+    std::vector<float>   score;
+    std::vector<int32_t> kept_idx;
+    int64_t              kept_stride = 0;
 
     // budgets (from config at init; tests may override)
     int top_k = 4096, window = 512, sink = 4;
@@ -135,5 +138,15 @@ ggml_tensor * build_ik_write(ggml_context * ctx, layer_state * st, ggml_tensor *
 // ik_written = build_ik_write() result of the same graph (orders the score after the write).
 ggml_tensor * build_decode_mask(ggml_context * ctx, layer_state * st, ggml_tensor * kq_mask,
                                 ggml_tensor * q_cur, ggml_tensor * ik_written);
+
+struct decode_sparse_result {
+    ggml_tensor * mask;     // sparsified kq_mask (bit-identical to build_decode_mask for n_q == 1)
+    ggml_tensor * topk_3d;  // I32 [max_active, n_q, 1]: ascending kept cells, -1 padded; [0] == -2 -> overflow
+};
+
+// Multi-token (n_q = q_cur->ne[2] in [1, max_q]) variant that also emits the kept cell list for the
+// CPU sparse_topk flash-attention path (attach as FLASH_ATTN_EXT src[5], original mask as src[6]).
+decode_sparse_result build_decode_sparse(ggml_context * ctx, layer_state * st, ggml_tensor * kq_mask,
+                                         ggml_tensor * q_cur, ggml_tensor * ik_written);
 
 } // namespace llama_lsa_cpu

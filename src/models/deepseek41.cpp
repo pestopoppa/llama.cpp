@@ -3,6 +3,7 @@
 
 #include "llama-kv-cache-dsv4.h"
 
+#include "ggml-cpu.h"
 #include "gguf.h"
 #include "llama-kv-cache-dsv4.h"
 
@@ -779,7 +780,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_v41_candidate_mask(
     // nt=512..2048 where nt * 16384 * 128 * 2 B would bloat VRAM).
     const int64_t n_cand = n_keep * block;
     const bool can_compact = dsv41_cand_compact_enabled() &&
-            ns == 1 && nt <= 8 &&
+            ns == 1 && nt <= 32 &&
             n_comp % block == 0 &&
             n_cand < n_comp &&
             n_cand >= (int64_t) hparams.indexer_top_k &&
@@ -1248,44 +1249,84 @@ ggml_tensor * llama_model_deepseek41::graph::build_compressed_attention(
                         comp_k_full->nb[2], comp_k_full->nb[3], 0);
                 comp_k = ggml_get_rows(ctx0, src_rows, sel);
             }
-            comp_k = ggml_reshape_4d(ctx0, comp_k, n_embd_head, 1, k_sel, nt); // F32 (already rotated if inp_comp.k_rot)
+            // Wave11: cast BEFORE reshape_4d so ne01 = k_sel * nt (512 on decode instead of 1),
+            // allowing ggml_compute_forward_dup to parallelize across all 48T for both F16 and Q8_0 KV.
             if (comp_k->type != raw_k->type) {
                 comp_k = ggml_cast(ctx0, comp_k, raw_k->type);
             }
+            comp_k = ggml_reshape_4d(ctx0, comp_k, n_embd_head, 1, k_sel, nt); // (already rotated if inp_comp.k_rot)
             cb(comp_k, "v41_comp_k_sel", il);
         }
 
-        ggml_tensor * raw_k_rep = raw_k;
-        if (n_stream == 1 && nt > 1) {
-            if (ggml_is_quantized(raw_k_rep->type)) {
-                ggml_tensor * rep = nullptr;
-                ggml_tensor * pw  = raw_k_rep;
-                for (int64_t n = nt; n > 0; n >>= 1) {
-                    if (n & 1) {
-                        rep = rep ? ggml_concat(ctx0, rep, pw, 3) : pw;
-                    }
-                    if (n > 1) {
-                        pw = ggml_concat(ctx0, pw, pw, 3);
-                    }
-                }
-                raw_k_rep = rep;
-            } else {
-                raw_k_rep = ggml_repeat_4d(ctx0, raw_k_rep, n_embd_head, 1, n_raw, nt);
+        static const bool zero_concat_env = []() {
+            const char * z = std::getenv("LLAMA_DSV41_ZERO_CONCAT");
+            const char * m = std::getenv("GGML_FA_MQA512");
+            const bool z_on = (z == nullptr || z[0] == '\0') ? true : (std::atoi(z) != 0);
+            const bool m_on = (m == nullptr || m[0] == '\0') ? true : (std::atoi(m) != 0);
+            return z_on && m_on;
+        }();
+        const bool kv_type_ok =
+            (raw_k->type == GGML_TYPE_F16  && ggml_cpu_has_avx512() && ggml_cpu_has_f16c()) ||
+            (raw_k->type == GGML_TYPE_Q8_0 && ggml_cpu_has_avx512() && ggml_cpu_has_f16c() && ggml_cpu_has_avx512_vnni());
+        const bool use_zero_concat = zero_concat_env &&
+            model->n_gpu_layers() == 0 &&
+            kv_type_ok &&
+            n_embd_head == 512 &&
+            n_head >= 8 && (n_head % 8) == 0 &&
+            raw_k->ne[1] == 1 &&
+            nt >= 1 && nt <= 32 &&
+            fa_split_kv_override != 1 &&
+            hparams.f_max_alibi_bias == 0.0f &&
+            fa_sparse_topk == nullptr;
+
+        if (use_zero_concat) {
+            ggml_tensor *& sel_mask_2d = gather_sel_mask_of[shared_topk_il];
+            if (!sel_mask_2d) {
+                ggml_tensor * sm = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, inp_comp.kq_mask, 1, n_comp, nt), sel);
+                sel_mask_2d = ggml_cast(ctx0, ggml_reshape_2d(ctx0, sm, k_sel, nt), GGML_TYPE_F16);
+                cb(sel_mask_2d, "v41_sel_mask_2d", il);
             }
-        }
-        ggml_tensor * k_all = ggml_concat(ctx0, raw_k_rep, comp_k, 2);
-        cb(k_all, "v41_k_all_sel", il);
+            ggml_tensor * seg0_mask = ggml_reshape_4d(ctx0, raw_mask, raw_mask->ne[0], 1, 1, nt);
+            ggml_tensor * seg1_k    = ggml_reshape_4d(ctx0, comp_k, n_embd_head, k_sel, 1, nt);
+            fa_seg1_k    = seg1_k;
+            fa_seg1_mask = sel_mask_2d;
+            out = build_attn_mha(q, raw_k, raw_k, nullptr, seg0_mask, layer.attn_sinks,
+                    nullptr, kq_scale, il);
+            fa_seg1_k    = nullptr;
+            fa_seg1_mask = nullptr;
+        } else {
+            ggml_tensor * raw_k_rep = raw_k;
+            if (n_stream == 1 && nt > 1) {
+                if (ggml_is_quantized(raw_k_rep->type)) {
+                    ggml_tensor * rep = nullptr;
+                    ggml_tensor * pw  = raw_k_rep;
+                    for (int64_t n = nt; n > 0; n >>= 1) {
+                        if (n & 1) {
+                            rep = rep ? ggml_concat(ctx0, rep, pw, 3) : pw;
+                        }
+                        if (n > 1) {
+                            pw = ggml_concat(ctx0, pw, pw, 3);
+                        }
+                    }
+                    raw_k_rep = rep;
+                } else {
+                    raw_k_rep = ggml_repeat_4d(ctx0, raw_k_rep, n_embd_head, 1, n_raw, nt);
+                }
+            }
+            ggml_tensor * k_all = ggml_concat(ctx0, raw_k_rep, comp_k, 2);
+            cb(k_all, "v41_k_all_sel", il);
 
-        ggml_tensor *& kq_mask = gather_mask_of[shared_topk_il];
-        if (!kq_mask) {
-            ggml_tensor * sel_mask = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, inp_comp.kq_mask, 1, n_comp, nt), sel);
-            sel_mask = ggml_cast(ctx0, ggml_reshape_4d(ctx0, sel_mask, k_sel, 1, 1, nt), GGML_TYPE_F16);
-            kq_mask = ggml_concat(ctx0, ggml_reshape_4d(ctx0, raw_mask, raw_mask->ne[0], 1, 1, nt), sel_mask, 0);
-            cb(kq_mask, "v41_kq_mask_sel", il);
-        }
+            ggml_tensor *& kq_mask = gather_mask_of[shared_topk_il];
+            if (!kq_mask) {
+                ggml_tensor * sel_mask = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, inp_comp.kq_mask, 1, n_comp, nt), sel);
+                sel_mask = ggml_cast(ctx0, ggml_reshape_4d(ctx0, sel_mask, k_sel, 1, 1, nt), GGML_TYPE_F16);
+                kq_mask = ggml_concat(ctx0, ggml_reshape_4d(ctx0, raw_mask, raw_mask->ne[0], 1, 1, nt), sel_mask, 0);
+                cb(kq_mask, "v41_kq_mask_sel", il);
+            }
 
-        out = build_attn_mha(q, k_all, k_all, nullptr, kq_mask, layer.attn_sinks,
-                nullptr, kq_scale, il);
+            out = build_attn_mha(q, k_all, k_all, nullptr, kq_mask, layer.attn_sinks,
+                    nullptr, kq_scale, il);
+        }
     } else {
         ggml_tensor * comp_k = ggml_view_4d(ctx0, comp_k_full,
                 comp_k_full->ne[0], comp_k_full->ne[1], n_comp, comp_k_full->ne[3],

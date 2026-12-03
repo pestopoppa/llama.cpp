@@ -1,7 +1,7 @@
 // test-router-bf16 (AK-CPU-ROUTER-BF16): GGML_ROUTER_BF16=1 must be BIT-IDENTICAL to =0.
 // Graph = MUL_MAT(W, x) with W an F32 *weight* (buffer usage WEIGHTS) and x one F32 column, the shape of
 // the MoE router ffn_gate_inp at decode. Exact-BF16 W must be served from the BF16 shadow; a W with any
-// non-BF16 value and a 3-column x must keep the stock F32 path. The knob is read once per process, so
+// non-BF16 value and multi-column x (2..20, W13-A) is also served by the tile kernel. The knob is read once per process, so
 // the parent re-executes itself as a child under each env arm and compares FNV-1a hashes of the output.
 // Cases: K 2048 (served), 2050 and 100 (scalar leftovers: must NOT be served), N 256 / 7, threads 1, 4, 24.
 // Usage: test-router-bf16          (parent; rc 0 iff all hashes equal and the shadow engaged as expected)
@@ -36,9 +36,25 @@ static const tcase CASES[] = {
     { "k2050_n7",          2050,   7,  1, true,  false },
     { "k100_n256",          100, 256,  1, true,  false },
     { "k2048_n256_inexact",2048, 256,  1, false, false },
-    { "k2048_n256_3col",   2048, 256,  3, true,  false },
-    { "k2048_n256_5col",   2048, 256,  5, true,  false },
-    { "k2048_n256_16col",  2048, 256, 16, true,  false },
+    // W13-A multi-column (tile kernel, incl. single-pass NC=5): exact-BF16 W served + bit-exact vs knob off;
+    // inexact W (one non-BF16 value) must stay on F32 and stay bit-exact too
+    { "k2560_n512_2col", 2560, 512, 2, true, true },
+    { "k2560_n512_3col", 2560, 512, 3, true, true },
+    { "k2560_n512_4col", 2560, 512, 4, true, true },
+    { "k2560_n512_5col", 2560, 512, 5, true, true },
+    { "k2560_n512_8col", 2560, 512, 8, true, true },
+    { "k2560_n512_16col", 2560, 512, 16, true, true },
+    { "k2560_n512_20col", 2560, 512, 20, true, true },
+    { "k256_n64_2col", 256, 64, 2, true, true },
+    { "k256_n64_3col", 256, 64, 3, true, true },
+    { "k256_n64_4col", 256, 64, 4, true, true },
+    { "k256_n64_5col", 256, 64, 5, true, true },
+    { "k256_n64_8col", 256, 64, 8, true, true },
+    { "k256_n64_16col", 256, 64, 16, true, true },
+    { "k256_n64_20col", 256, 64, 20, true, true },
+    { "k2560_n512_2col_inexact", 2560, 512, 2, false, false },
+    { "k2560_n512_5col_inexact", 2560, 512, 5, false, false },
+    { "k2560_n512_16col_inexact", 2560, 512, 16, false, false },
 };
 
 static int child() {
@@ -102,9 +118,10 @@ static int child() {
     return 0;
 }
 
+// extra: additional env assignments, e.g. "GGML_ROUTER_BF16_MIN_BYTES=0" (drops the 1 MiB floor for small shapes)
 static bool run_arm(const char * self, const char * val, std::map<std::string, std::string> & hashes,
-                    std::map<std::string, long long> & served) {
-    std::string cmd = std::string("GGML_ROUTER_BF16=") + val + " GGML_ROUTER_BF16_QUIET=1 '" + self + "' --child";
+                    std::map<std::string, long long> & served, const char * extra = "") {
+    std::string cmd = std::string("GGML_ROUTER_BF16=") + val + " " + extra + " GGML_ROUTER_BF16_QUIET=1 '" + self + "' --child";
     FILE * p = popen(cmd.c_str(), "r");
     if (!p) return false;
     char line[512];
@@ -123,9 +140,10 @@ int main(int argc, char ** argv) {
     if (argc > 1 && strcmp(argv[1], "--child") == 0) {
         return child();
     }
-    std::map<std::string, std::string> h0, h1;
-    std::map<std::string, long long> s0, s1;
-    if (!run_arm(argv[0], "0", h0, s0) || !run_arm(argv[0], "1", h1, s1)) {
+    std::map<std::string, std::string> h0, h1, h2;
+    std::map<std::string, long long> s0, s1, s2;
+    if (!run_arm(argv[0], "0", h0, s0) || !run_arm(argv[0], "1", h1, s1, "GGML_ROUTER_BF16_MIN_BYTES=0") ||
+        !run_arm(argv[0], "1", h2, s2)) {
         fprintf(stderr, "FAIL: child run failed\n");
         return 1;
     }
@@ -150,6 +168,25 @@ int main(int argc, char ** argv) {
             const bool expect = tc.expect_served || (getenv("GGML_ROWEXACT_N") && atoi(getenv("GGML_ROWEXACT_N")) >= tc.ncols && tc.ncols <= 8 && tc.exact && tc.K % 64 == 0);
             if (expect ? n != 2 : n != 0) {
                 fprintf(stderr, "FAIL: %s served %lld times with knob on (expected %d)\n", name.c_str(), n, expect ? 2 : 0);
+                bad++;
+            }
+        }
+    }
+    // default floor (GGML_ROUTER_BF16=1, MIN_BYTES unset): bit-exact, and weights < 1 MiB must be skipped
+    for (const auto & kv : h0) {
+        if (h2[kv.first] != kv.second) {
+            fprintf(stderr, "FAIL: %s off=%s on(default floor)=%s\n", kv.first.c_str(), kv.second.c_str(), h2[kv.first].c_str());
+            bad++;
+        }
+    }
+    for (const tcase & tc : CASES) {
+        for (int th : { 1, 4, 24 }) {
+            const std::string name = std::string(tc.name) + "/t" + std::to_string(th);
+            const bool small = (size_t) tc.K * (size_t) tc.N * sizeof(float) < ((size_t) 1 << 20);
+            const long long n = s2[name];
+            if (small ? n != 0 : n != s1[name]) {
+                fprintf(stderr, "FAIL: %s served %lld times with default 1 MiB floor (%s)\n", name.c_str(), n,
+                        small ? "expected 0: below floor" : "expected same as MIN_BYTES=0");
                 bad++;
             }
         }

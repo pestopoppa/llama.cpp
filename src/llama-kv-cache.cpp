@@ -378,7 +378,8 @@ llama_kv_cache::llama_kv_cache(
         layers.push_back({ il, k, v, k_stream, v_stream, k_mean });
 
         if (const auto * lsa_map = llama_lsa_cpu::get_map()) {
-            if (n_stream == 1 && has_k &&
+            const bool native_qsa = il < (uint32_t) hparams.dsv4_compress_ratios.size() && hparams.dsv4_compress_ratios[il] > 0;
+            if (n_stream == 1 && has_k && !native_qsa &&
                     llama_lsa_cpu::layer_supported(*lsa_map, (int) il, (int) hparams.n_head(il), (int) hparams.n_head_kv(il), (int) hparams.n_embd_head_k(il))) {
                 auto st = std::make_unique<llama_lsa_cpu::layer_state>();
                 st->init(*lsa_map, (int) il, kv_size);
@@ -2649,11 +2650,11 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
     // TODO @ngxson : improve this in the future
     std::array<std::pair<llama_pos, llama_token>, LLAMA_MAX_SEQ> below;
 
-    // Q38FN-CPU-HOST-DEPTH-1 (default off): LLAMA_KV_PREV_FAST=1 stops the cell walk once every key the lookup asks for is found.
+    // Q38FN-CPU-HOST-DEPTH-1 (default ON, LLAMA_KV_PREV_FAST=0 disables): stops the cell walk once every key the lookup asks for is found.
     // Text ubatches only: an embd ubatch resolves predecessors by ubatch order and can fall into M-RoPE gaps.
     static const bool prev_fast = [] {
         const char * e = getenv("LLAMA_KV_PREV_FAST");
-        return e != nullptr && atoi(e) != 0;
+        return (e == nullptr || e[0] == 0) ? true : (atoi(e) != 0);
     }();
 
     if (prev_fast && ubatch.token) {

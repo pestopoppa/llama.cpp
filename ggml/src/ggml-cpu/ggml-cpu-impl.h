@@ -545,9 +545,13 @@ void ggml_barrier(struct ggml_threadpool * tp);
 #define GGML_CPU_TFLAG_CONV_FWD  (1 << 26)
 #define GGML_CPU_TFLAG_HC_SKIP   (1 << 27)
 #define GGML_CPU_TFLAG_HC_ANCHOR (1 << 28)
+#define GGML_CPU_TFLAG_GDN_FWD   (1 << 29)
 // returns true and sets R (the skipped GET_ROWS) when concat reads its src0 rows from the cache
 bool ggml_cpu_conv_fwd_lookup(const struct ggml_compute_params * params, const struct ggml_tensor * concat,
                               const struct ggml_tensor ** R);
+// Wave 20A (GGML_CPU_GDN_STATE_FWD): returns true and sets R_in (skipped GET_ROWS) and/or dst_out (elided K=1 CPY dst)
+bool ggml_cpu_gdn_fwd_lookup(const struct ggml_compute_params * params, const struct ggml_tensor * gdn,
+                             const struct ggml_tensor ** R_in, const struct ggml_tensor ** dst_out);
 // [C25-CPU-HC-FUSE] hyper-connection seam fusion hooks (implemented in hc-fuse-cpu.cpp)
 void ggml_cpu_hc_fuse_setup(void ** plan_slot, struct ggml_cgraph * g);
 void ggml_cpu_hc_fuse_teardown(void * plan_ptr);
@@ -589,6 +593,10 @@ size_t ggml_cpu_fused_moe_upgate_q8_work_size(const struct ggml_cgraph * cgraph,
 // partials at N == 1); defined in iqk/iqk_flash_attn.cpp, declared extern "C" in iqk/iqk_mul_mat.h.
 size_t iqk_fa_work_buffer_size(const struct ggml_tensor * dst, int nthread);
 #endif
+
+// W13-A: BF16 router shadow for the multi-column AVX512 tile (NULL unless GGML_ROUTER_BF16=1 and W is exact BF16)
+const ggml_bf16_t * ggml_cpu_router_bf16_lookup(const struct ggml_tensor * src0);
+void                ggml_cpu_router_bf16_record_hit(void);
 
 void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value);
 int  ggml_threadpool_chunk_add(struct ggml_threadpool * tp, int value);

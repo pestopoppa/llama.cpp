@@ -157,6 +157,17 @@ void ggml_vec_dot_bf16_f32_exact(int n, float * GGML_RESTRICT s, const ggml_bf16
     GGML_F32_VEC ax[GGML_F32_ARR];
     GGML_F32_VEC ay[GGML_F32_ARR];
 
+#if defined(__AVX512F__)
+    for (int i = 0; i < np; i += GGML_F32_STEP) {
+        for (int j = 0; j < GGML_F32_ARR; j++) {
+            ax[j] = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(
+                _mm256_loadu_si256((const __m256i *)(x + i + j*GGML_F32_EPR))), 16));
+            ay[j] = GGML_F32_VEC_LOAD(y + i + j*GGML_F32_EPR);
+
+            sum[j] = GGML_F32_VEC_FMA(sum[j], ax[j], ay[j]);
+        }
+    }
+#else
     float xs[GGML_F32_STEP];
 
     for (int i = 0; i < np; i += GGML_F32_STEP) {
@@ -170,6 +181,7 @@ void ggml_vec_dot_bf16_f32_exact(int n, float * GGML_RESTRICT s, const ggml_bf16
             sum[j] = GGML_F32_VEC_FMA(sum[j], ax[j], ay[j]);
         }
     }
+#endif
 
     // reduce sum0..sum3 to sum0
     GGML_F32_VEC_REDUCE(sumf, sum);
@@ -473,6 +485,18 @@ void ggml_vec_sigmoid_f32(const int n, float * y, const float * x) {
 #endif
     for (; i < n; ++i) {
         y[i] = 1.f / (1.f + expf(-x[i]));
+    }
+}
+
+void ggml_vec_tanh_f32(const int n, float * y, const float * x) {
+    int i = 0;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    for (; i + 15 < n; i += 16) {
+        _mm512_storeu_ps(y + i, ggml_v_tanh(_mm512_loadu_ps(x + i)));
+    }
+#endif
+    for (; i < n; ++i) {
+        y[i] = tanhf(x[i]);
     }
 }
 

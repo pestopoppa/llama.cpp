@@ -9,11 +9,15 @@
 #include "vec.h"
 #include "../ggml-cuda/hc-fuse-plan.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <vector>
 
 static std::atomic<int>       g_cpu_hc_fuse_flag{-1};
 static std::atomic<long long> g_cpu_hc_fuse_hits{0};
@@ -26,9 +30,9 @@ static bool ggml_cpu_hc_fuse_enabled(void) {
     int v = g_cpu_hc_fuse_flag.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_HC_FUSE");
-        v = (e != nullptr && atoi(e) != 0) ? 1 : 0;
+        v = (e == nullptr || e[0] == 0) ? 1 : (atoi(e) != 0);
         g_cpu_hc_fuse_flag.store(v, std::memory_order_relaxed);
-        if (v != 0 && getenv("GGML_CPU_HC_FUSE_QUIET") == nullptr) {
+        if (v != 0 && getenv("GGML_CPU_HC_FUSE_VERBOSE") != nullptr && getenv("GGML_CPU_HC_FUSE_QUIET") == nullptr) {
             fprintf(stderr, "[hc-fuse-cpu] GGML_CPU_HC_FUSE enabled\n");
         }
     }
@@ -39,29 +43,494 @@ extern "C" long long ggml_cpu_hc_fuse_count(void) {
     return g_cpu_hc_fuse_hits.load(std::memory_order_relaxed);
 }
 
+namespace {
+
+inline uint64_t hc_hash_mix(uint64_t h, uint64_t x) {
+    h ^= x + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h;
+}
+
+// Single linear pass over graph metadata + data addresses (covers C7R rule-2 overlap invariants).
+uint64_t hc_graph_topology_hash(const ggml_cgraph * g) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    h = hc_hash_mix(h, (uint64_t) g->n_nodes);
+    h = hc_hash_mix(h, (uint64_t) g->n_leafs);
+    h = hc_hash_mix(h, (uint64_t) (uintptr_t) g->nodes);
+    h = hc_hash_mix(h, (uint64_t) (uintptr_t) g->use_counts);
+    for (int i = 0; i < g->n_nodes; ++i) {
+        const ggml_tensor * n = g->nodes[i];
+        uint64_t opp = 0;
+        memcpy(&opp, n->op_params, sizeof(opp));
+        const uint64_t meta =
+            ((uint64_t) (uint32_t) n->op << 32) |
+            ((uint64_t) (uint32_t) n->type << 16) |
+            (uint64_t) (n->flags & GGML_TENSOR_FLAG_OUTPUT);
+        h = hc_hash_mix(h, (uint64_t) (uintptr_t) n);
+        h = hc_hash_mix(h, (uint64_t) (uintptr_t) n->data);
+        h = hc_hash_mix(h, meta);
+        h = hc_hash_mix(h, (uint64_t) n->ne[0] ^ ((uint64_t) n->ne[1] << 21) ^ ((uint64_t) n->ne[2] << 42));
+        h = hc_hash_mix(h, (uint64_t) n->ne[3]);
+        h = hc_hash_mix(h, (uint64_t) (uintptr_t) n->src[0]);
+        h = hc_hash_mix(h, (uint64_t) (uintptr_t) n->src[1]);
+        h = hc_hash_mix(h, opp);
+    }
+    return h;
+}
+
+struct ggml_cpu_hc_entry {
+    struct AnchorSlot {
+        const ggml_tensor * key = nullptr;
+        int32_t             idx = -1;
+    };
+
+    const ggml_cgraph *              cgraph    = nullptr;
+    struct ggml_tensor * const *     nodes_ptr = nullptr;
+    int                              n_nodes   = 0;
+    int                              n_leafs   = 0;
+    uint64_t                         topo_hash = 0;
+    int                              n_unsafe  = 0;
+    bool                             valid     = false;
+
+    std::vector<ggml_tensor *>       skip_nodes;
+    std::vector<ggml_tensor *>       anchor_nodes;
+    std::vector<ggml_cuda_hc_anchor> anchors;
+    std::vector<AnchorSlot>          ht;
+    size_t                           ht_mask   = 0;
+
+    bool matches(const ggml_cgraph * g, uint64_t th) const {
+        return valid && cgraph == g && nodes_ptr == g->nodes &&
+               n_nodes == g->n_nodes && n_leafs == g->n_leafs && topo_hash == th;
+    }
+
+    void build_from_fast(
+            const ggml_cgraph * g, uint64_t th, int n_unsafe_in,
+            const std::vector<int> & skip_idxs,
+            const std::vector<std::pair<int, ggml_cuda_hc_anchor>> & live_anchors) {
+        cgraph    = g;
+        nodes_ptr = g->nodes;
+        n_nodes   = g->n_nodes;
+        n_leafs   = g->n_leafs;
+        topo_hash = th;
+        n_unsafe  = n_unsafe_in;
+        valid     = true;
+
+        skip_nodes.clear();
+        anchor_nodes.clear();
+        anchors.clear();
+        ht.clear();
+        ht_mask = 0;
+
+        if (live_anchors.empty()) {
+            return;
+        }
+
+        skip_nodes.reserve(skip_idxs.size());
+        for (int idx : skip_idxs) {
+            skip_nodes.push_back(g->nodes[idx]);
+        }
+
+        const size_t na = live_anchors.size();
+        anchor_nodes.reserve(na);
+        anchors.reserve(na);
+        size_t cap = 16;
+        while (cap < na * 4) {
+            cap <<= 1;
+        }
+        ht.assign(cap, AnchorSlot{nullptr, -1});
+        ht_mask = cap - 1;
+
+        for (const auto & kv : live_anchors) {
+            ggml_tensor * node = g->nodes[kv.first];
+            const int32_t idx = (int32_t) anchors.size();
+            anchor_nodes.push_back(node);
+            anchors.push_back(kv.second);
+            size_t slot = (((uint64_t) (uintptr_t) node * 0x9e3779b97f4a7c15ULL) >> 32) & ht_mask;
+            while (ht[slot].key != nullptr) {
+                slot = (slot + 1) & ht_mask;
+            }
+            ht[slot] = AnchorSlot{node, idx};
+        }
+    }
+
+    inline const ggml_cuda_hc_anchor * find_anchor(const ggml_tensor * dst) const {
+        if (ht.empty()) {
+            return nullptr;
+        }
+        size_t slot = (((uint64_t) (uintptr_t) dst * 0x9e3779b97f4a7c15ULL) >> 32) & ht_mask;
+        for (;;) {
+            const ggml_tensor * k = ht[slot].key;
+            if (k == dst) {
+                return &anchors[ht[slot].idx];
+            }
+            if (k == nullptr) {
+                return nullptr;
+            }
+            slot = (slot + 1) & ht_mask;
+        }
+    }
+
+    void arm_flags() const {
+        for (ggml_tensor * t : skip_nodes) {
+            t->flags |= GGML_CPU_TFLAG_HC_SKIP;
+        }
+        for (ggml_tensor * t : anchor_nodes) {
+            t->flags |= GGML_CPU_TFLAG_HC_ANCHOR;
+        }
+    }
+
+    void clear_flags() const {
+        for (ggml_tensor * t : skip_nodes) {
+            t->flags &= ~GGML_CPU_TFLAG_HC_SKIP;
+        }
+        for (ggml_tensor * t : anchor_nodes) {
+            t->flags &= ~GGML_CPU_TFLAG_HC_ANCHOR;
+        }
+    }
+};
+
+// Wave11 HC_FUSE V2.2: zero-heap-allocation flat-array CPU planner (exact C7R rule-1/rule-2 semantics
+// of hc-fuse-plan.h, but replaces std::unordered_map/set + per-anchor std::vector with flat reusable
+// arrays + generation-stamped open-addressing hash table -> <0.08 ms on d64k per-token cache misses).
+struct hc_fast_planner {
+    struct PosSlot {
+        const ggml_tensor * key = nullptr;
+        int32_t             idx = -1;
+        uint32_t            gen = 0;
+    };
+    struct FastAnchor {
+        int                 dst_idx     = -1;
+        int                 chain_start = 0;
+        int                 n_chain     = 0;
+        int                 chain[6]    = {};
+        bool                alive       = false;
+        ggml_cuda_hc_anchor an;
+    };
+
+    std::vector<PosSlot>                               pos_ht;
+    size_t                                             pos_mask = 0;
+    uint32_t                                           gen      = 0;
+    std::vector<int>                                   uses;
+    std::vector<uint8_t>                               skip;
+    std::vector<FastAnchor>                            f_anchors;
+    std::vector<int>                                   out_skips;
+    std::vector<std::pair<int, ggml_cuda_hc_anchor>>   out_anchors;
+
+    inline int find_pos(const ggml_tensor * t) const {
+        if (!t || pos_ht.empty()) return -1;
+        size_t slot = (((uint64_t) (uintptr_t) t * 0x9e3779b97f4a7c15ULL) >> 32) & pos_mask;
+        for (;;) {
+            const PosSlot & s = pos_ht[slot];
+            if (s.gen != gen) return -1;
+            if (s.key == t) return s.idx;
+            slot = (slot + 1) & pos_mask;
+        }
+    }
+
+    inline bool inner(const ggml_cgraph * g, const ggml_tensor * t, int & out_idx) const {
+        if (!t || (t->flags & GGML_TENSOR_FLAG_OUTPUT)) return false;
+        const int idx = find_pos(t);
+        if (idx < 0 || uses[idx] != 1) return false;
+        if (ggml_hc_plan_detail::global_uses(g, t) != 1) return false;
+        out_idx = idx;
+        return true;
+    }
+
+    void build(const ggml_cgraph * g, bool rms_enabled, int & n_unsafe_out) {
+        using namespace ggml_hc_plan_detail;
+        out_skips.clear();
+        out_anchors.clear();
+        n_unsafe_out = 0;
+
+        const int nn = g->n_nodes;
+        if (nn <= 0) return;
+
+        bool any_mean_d1 = false;
+        for (int i = 0; i < nn; ++i) {
+            if (g->nodes[i]->op == GGML_OP_MEAN_D1) {
+                any_mean_d1 = true;
+                break;
+            }
+        }
+        if (!any_mean_d1) return;
+
+        size_t need_cap = 64;
+        while (need_cap < (size_t) nn * 2) need_cap <<= 1;
+        if (pos_ht.size() < need_cap) {
+            pos_ht.assign(need_cap, PosSlot{});
+            pos_mask = need_cap - 1;
+            gen = 1;
+        } else {
+            if (++gen == 0) {
+                std::fill(pos_ht.begin(), pos_ht.end(), PosSlot{});
+                gen = 1;
+            }
+        }
+
+        uses.assign((size_t) nn, 0);
+        skip.assign((size_t) nn, 0);
+        f_anchors.clear();
+
+        for (int i = 0; i < nn; ++i) {
+            const ggml_tensor * n = g->nodes[i];
+            size_t slot = (((uint64_t) (uintptr_t) n * 0x9e3779b97f4a7c15ULL) >> 32) & pos_mask;
+            while (pos_ht[slot].gen == gen && pos_ht[slot].key != n) {
+                slot = (slot + 1) & pos_mask;
+            }
+            pos_ht[slot] = PosSlot{n, i, gen};
+        }
+
+        for (int i = 0; i < nn; ++i) {
+            const ggml_tensor * n = g->nodes[i];
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                if (n->src[j]) {
+                    const int idx = find_pos(n->src[j]);
+                    if (idx >= 0) uses[idx]++;
+                }
+            }
+        }
+
+        auto add_anchor = [&](int dst_idx, const ggml_cuda_hc_anchor & an, const int * ch, int nch) {
+            FastAnchor fa;
+            fa.dst_idx = dst_idx;
+            fa.an = an;
+            fa.n_chain = nch;
+            fa.alive = true;
+            int cs = dst_idx;
+            for (int k = 0; k < nch; ++k) {
+                fa.chain[k] = ch[k];
+                skip[ch[k]] = 1;
+                if (ch[k] < cs) cs = ch[k];
+            }
+            fa.chain_start = cs;
+            f_anchors.push_back(fa);
+        };
+
+        for (int i = 0; i < nn; ++i) {
+            if (skip[i]) continue;
+            const ggml_tensor * n = g->nodes[i];
+
+            // 1) try_combine
+            if (n->op == GGML_OP_ADD && f32c(n)) {
+                bool matched = false;
+                for (int ri = 0; ri < 2 && !matched; ++ri) {
+                    const ggml_tensor * res = n->src[ri];
+                    const ggml_tensor * m   = n->src[1 - ri];
+                    int i_m = -1, i_rep = -1, i_wr = -1, i_s2 = -1, i_sg = -1, i_s1 = -1;
+                    if (!m || m->op != GGML_OP_MUL || !inner(g, m, i_m) || !f32c(res) || !ggml_are_same_shape(res, n)) continue;
+                    const ggml_tensor * rep = m->src[0];
+                    const ggml_tensor * wr  = m->src[1];
+                    if (!rep || rep->op != GGML_OP_REPEAT || !inner(g, rep, i_rep) || !is_reshape(wr) || !inner(g, wr, i_wr)) continue;
+                    const ggml_tensor * s2 = wr->src[0];
+                    if (!s2 || s2->op != GGML_OP_SCALE || !inner(g, s2, i_s2)) continue;
+                    const ggml_tensor * sg = s2->src[0];
+                    if (!is_unary(sg, GGML_UNARY_OP_SIGMOID) || !inner(g, sg, i_sg)) continue;
+                    const ggml_tensor * s1 = sg->src[0];
+                    if (!s1 || s1->op != GGML_OP_SCALE || !inner(g, s1, i_s1)) continue;
+                    const ggml_tensor * inj = s1->src[0];
+                    const ggml_tensor * bo  = rep->src[0];
+                    const int64_t E = n->ne[0], H = n->ne[1], T = n->ne[2];
+                    if (n->ne[3] != 1 || !f32c(inj) || !f32c(bo) || !f32c(s1) || !f32c(sg) || !f32c(s2)) continue;
+                    if (ggml_nelements(inj) != H * T || ggml_nelements(bo) != E * T || bo->ne[0] != E || inj->ne[0] != H) continue;
+                    if (wr->ne[0] != 1 || wr->ne[1] != H || wr->ne[2] != T || !ggml_are_same_shape(rep, n)) continue;
+                    ggml_cuda_hc_anchor an{HC_FUSE_COMBINE};
+                    an.a = res; an.b = bo; an.c = inj;
+                    scale_params(s1, an.s1, an.b1);
+                    scale_params(s2, an.s2, an.b2);
+                    const int ch[6] = { i_m, i_rep, i_wr, i_s2, i_sg, i_s1 };
+                    add_anchor(i, an, ch, 6);
+                    matched = true;
+                }
+                if (matched) continue;
+            }
+
+            // 2) try_mix_tail
+            if (n->op == GGML_OP_MEAN_D1 && f32c(n) && n->ne[3] == 1) {
+                const ggml_tensor * rg = n->src[0];
+                int i_rg = -1, i_g = -1, i_sig = -1;
+                if (is_reshape(rg) && inner(g, rg, i_rg) && ggml_is_contiguous(rg)) {
+                    const ggml_tensor * gn = rg->src[0];
+                    if (gn && gn->op == GGML_OP_MUL && inner(g, gn, i_g) && f32c(gn)) {
+                        const ggml_tensor * xn  = gn->src[0];
+                        const ggml_tensor * sig = gn->src[1];
+                        if (is_unary(sig, GGML_UNARY_OP_SIGMOID) && inner(g, sig, i_sig) && f32c(sig) && f32c(xn)) {
+                            const ggml_tensor * u = sig->src[0];
+                            if (f32c(u) && ggml_are_same_shape(xn, gn) && ggml_are_same_shape(u, gn) &&
+                                rg->ne[0] == n->ne[0] && rg->ne[2] == n->ne[2] &&
+                                ggml_nelements(gn) == rg->ne[0] * rg->ne[1] * rg->ne[2]) {
+                                ggml_cuda_hc_anchor an{HC_FUSE_MIX_TAIL};
+                                an.a = xn; an.b = u;
+                                const int ch[3] = { i_rg, i_g, i_sig };
+                                add_anchor(i, an, ch, 3);
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3) try_rms_gamma
+            if (rms_enabled && n->op == GGML_OP_MUL && f32c(n)) {
+                bool matched = false;
+                for (int ri = 0; ri < 2 && !matched; ++ri) {
+                    const ggml_tensor * rs  = n->src[ri];
+                    const ggml_tensor * gam = n->src[1 - ri];
+                    int i_rs = -1, i_rms = -1;
+                    if (!is_reshape(rs) || !inner(g, rs, i_rs) || !ggml_is_contiguous(rs)) continue;
+                    const ggml_tensor * rms = rs->src[0];
+                    if (!rms || rms->op != GGML_OP_RMS_NORM || !inner(g, rms, i_rms) || !f32c(rms) || !f32c(rms->src[0])) continue;
+                    if (rms->ne[3] != 1 || !ggml_are_same_shape(rs, n)) continue;
+                    if (!f32c(gam) || gam->ne[0] != n->ne[0] || ggml_nelements(gam) != n->ne[0]) continue;
+                    if (n->ne[0] != rms->ne[0] * rms->ne[1] || ggml_nelements(rms) != ggml_nelements(n)) continue;
+                    ggml_cuda_hc_anchor an{HC_FUSE_RMS_GAMMA};
+                    an.b = gam; an.c = rms;
+                    const int ch[2] = { i_rs, i_rms };
+                    add_anchor(i, an, ch, 2);
+                    matched = true;
+                }
+                if (matched) continue;
+            }
+
+            // 4) try_scale_silu
+            if (is_unary(n, GGML_UNARY_OP_SILU) && f32c(n)) {
+                const ggml_tensor * s = n->src[0];
+                int i_s = -1;
+                if (s && s->op == GGML_OP_SCALE && inner(g, s, i_s) && f32c(s) && f32c(s->src[0]) &&
+                    ggml_nelements(s->src[0]) == ggml_nelements(n)) {
+                    ggml_cuda_hc_anchor an{HC_FUSE_SCALE_SILU};
+                    an.a = s->src[0];
+                    scale_params(s, an.s1, an.b1);
+                    const int ch[1] = { i_s };
+                    add_anchor(i, an, ch, 1);
+                }
+            }
+        }
+
+        // Sanity guard: an anchor must never also be elided
+        for (const FastAnchor & fa : f_anchors) {
+            if (skip[fa.dst_idx]) {
+                return;
+            }
+        }
+
+        // Rule-2 fixed-point safety check (f_anchors is already sorted by dst_idx!)
+        auto is_safe = [&](const FastAnchor & fa) -> bool {
+            const ggml_tensor * dst = g->nodes[fa.dst_idx];
+            if (!dst->data) return false;
+            const ggml_cuda_hc_anchor & an = fa.an;
+            const ggml_tensor * ins[3] = { an.a, an.b, an.kind == HC_FUSE_RMS_GAMMA ? an.c->src[0] : an.c };
+            const ggml_tensor * same_index_ok =
+                an.kind == HC_FUSE_COMBINE    ? an.a :
+                an.kind == HC_FUSE_SCALE_SILU ? an.a :
+                an.kind == HC_FUSE_RMS_GAMMA  ? an.c->src[0] : nullptr;
+            for (const ggml_tensor * x : ins) {
+                if (!x) continue;
+                if (!x->data) return false;
+                if (overlaps(dst, x) && !(x == same_index_ok && dst->data == x->data && ggml_nbytes(dst) == ggml_nbytes(x))) {
+                    return false;
+                }
+                const ggml_tensor * r = root_of(x);
+                const int ip = find_pos(r);
+                const int i0 = std::max(fa.chain_start + 1, ip < 0 ? 0 : ip + 1);
+                for (int i = i0; i < fa.dst_idx; ++i) {
+                    if (skip[i]) continue;
+                    const ggml_tensor * w = g->nodes[i];
+                    if (w == r || is_noop(w) || !w->data) continue;
+                    if (overlaps(w, x)) return false;
+                }
+            }
+            return true;
+        };
+
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (FastAnchor & fa : f_anchors) {
+                if (!fa.alive) continue;
+                if (is_safe(fa)) continue;
+                for (int k = 0; k < fa.n_chain; ++k) {
+                    skip[fa.chain[k]] = 0;
+                }
+                fa.alive = false;
+                n_unsafe_out++;
+                changed = true;
+            }
+        }
+
+        out_anchors.reserve(f_anchors.size());
+        for (const FastAnchor & fa : f_anchors) {
+            if (!fa.alive) continue;
+            out_anchors.emplace_back(fa.dst_idx, fa.an);
+            for (int k = 0; k < fa.n_chain; ++k) {
+                out_skips.push_back(fa.chain[k]);
+            }
+        }
+    }
+};
+
+struct ggml_cpu_hc_cache {
+    static constexpr int MAX_ENTRIES = 8;
+    ggml_cpu_hc_entry   entries[MAX_ENTRIES];
+    uint64_t            last_use[MAX_ENTRIES]    = {};
+    int                 active_refs[MAX_ENTRIES] = {};
+    uint64_t            tick = 0;
+    hc_fast_planner     planner;
+};
+
+// Wave10/11 HC_FUSE V2.2: process-wide 8-entry LRU plan cache + zero-alloc flat-array planner
+// so both disposable threadpools (llama-server) AND per-token rebuilt graphs (d64k) stay <0.08 ms.
+static std::mutex        g_hc_cache_mu;
+static ggml_cpu_hc_cache g_hc_cache;
+
+} // namespace
+
 extern "C" void ggml_cpu_hc_fuse_setup(void ** plan_slot, struct ggml_cgraph * g) {
-    if (!plan_slot || !g || !ggml_cpu_hc_fuse_enabled()) {
+    if (!plan_slot || !g) {
         return;
     }
-    auto * plan = static_cast<ggml_cuda_hc_plan *>(*plan_slot);
-    if (plan == nullptr) {
-        plan = new ggml_cuda_hc_plan();
-        *plan_slot = plan;
-    }
-    ggml_hc_fuse_plan_build(g, /*rms_enabled=*/true, *plan);
-    if (plan->anchors.empty()) {
+    *plan_slot = nullptr;
+    if (!ggml_cpu_hc_fuse_enabled()) {
         return;
     }
-    for (const ggml_tensor * t : plan->skip) {
-        const_cast<ggml_tensor *>(t)->flags |= GGML_CPU_TFLAG_HC_SKIP;
+    std::lock_guard<std::mutex> lock(g_hc_cache_mu);
+    auto * cache = &g_hc_cache;
+
+    const uint64_t th = hc_graph_topology_hash(g);
+    int hit_idx = -1;
+    for (int i = 0; i < ggml_cpu_hc_cache::MAX_ENTRIES; ++i) {
+        if (cache->entries[i].matches(g, th)) {
+            hit_idx = i;
+            break;
+        }
     }
-    for (const auto & kv : plan->anchors) {
-        const_cast<ggml_tensor *>(kv.first)->flags |= GGML_CPU_TFLAG_HC_ANCHOR;
+    if (hit_idx < 0) {
+        int victim = -1;
+        for (int i = 0; i < ggml_cpu_hc_cache::MAX_ENTRIES; ++i) {
+            if (cache->active_refs[i] > 0) continue;
+            if (!cache->entries[i].valid) { victim = i; break; }
+            if (victim < 0 || cache->last_use[i] < cache->last_use[victim]) {
+                victim = i;
+            }
+        }
+        if (victim < 0) {
+            return; // all 8 slots actively executing concurrently; run unfused safely
+        }
+        hit_idx = victim;
+        int n_unsafe = 0;
+        cache->planner.build(g, /*rms_enabled=*/true, n_unsafe);
+        cache->entries[hit_idx].build_from_fast(g, th, n_unsafe, cache->planner.out_skips, cache->planner.out_anchors);
     }
+    cache->last_use[hit_idx] = ++cache->tick;
+    ggml_cpu_hc_entry * entry = &cache->entries[hit_idx];
+    if (entry->anchor_nodes.empty()) {
+        return;
+    }
+    cache->active_refs[hit_idx]++;
+    entry->arm_flags();
+    *plan_slot = entry;
+
     static std::atomic<int> logged{0};
-    if (logged.fetch_add(1, std::memory_order_relaxed) == 0 && getenv("GGML_CPU_HC_FUSE_QUIET") == nullptr) {
+    if (logged.fetch_add(1, std::memory_order_relaxed) == 0 && getenv("GGML_CPU_HC_FUSE_VERBOSE") != nullptr && getenv("GGML_CPU_HC_FUSE_QUIET") == nullptr) {
         fprintf(stderr, "[hc-fuse-cpu] engaged: %zu anchors, %zu elided ops (unsafe_dropped=%d)\n",
-                plan->anchors.size(), plan->skip.size(), plan->n_unsafe);
+                entry->anchor_nodes.size(), entry->skip_nodes.size(), entry->n_unsafe);
     }
 }
 
@@ -69,20 +538,18 @@ extern "C" void ggml_cpu_hc_fuse_teardown(void * plan_ptr) {
     if (!plan_ptr) {
         return;
     }
-    auto * plan = static_cast<ggml_cuda_hc_plan *>(plan_ptr);
-    for (const ggml_tensor * t : plan->skip) {
-        const_cast<ggml_tensor *>(t)->flags &= ~GGML_CPU_TFLAG_HC_SKIP;
+    std::lock_guard<std::mutex> lock(g_hc_cache_mu);
+    auto * entry = static_cast<ggml_cpu_hc_entry *>(plan_ptr);
+    entry->clear_flags();
+    const ptrdiff_t idx = entry - g_hc_cache.entries;
+    if (idx >= 0 && idx < ggml_cpu_hc_cache::MAX_ENTRIES && g_hc_cache.active_refs[idx] > 0) {
+        g_hc_cache.active_refs[idx]--;
     }
-    for (const auto & kv : plan->anchors) {
-        const_cast<ggml_tensor *>(kv.first)->flags &= ~GGML_CPU_TFLAG_HC_ANCHOR;
-    }
-    plan->skip.clear();
-    plan->anchors.clear();
-    plan->chains.clear();
 }
 
 extern "C" void ggml_cpu_hc_fuse_free(void * plan_ptr) {
-    delete static_cast<ggml_cuda_hc_plan *>(plan_ptr);
+    // Entries are owned by process-wide LRU cache g_hc_cache; plan_ptr is non-owning.
+    (void) plan_ptr;
 }
 
 extern "C"
@@ -97,10 +564,10 @@ void ggml_cpu_hc_fuse_run(
 #pragma clang fp contract(off)
 #endif
     GGML_ASSERT(plan_ptr != nullptr);
-    const auto * plan = static_cast<const ggml_cuda_hc_plan *>(plan_ptr);
-    const auto it = plan->anchors.find(dst);
-    GGML_ASSERT(it != plan->anchors.end());
-    const ggml_cuda_hc_anchor & an = it->second;
+    const auto * entry = static_cast<const ggml_cpu_hc_entry *>(plan_ptr);
+    const ggml_cuda_hc_anchor * an_ptr = entry->find_anchor(dst);
+    GGML_ASSERT(an_ptr != nullptr);
+    const ggml_cuda_hc_anchor & an = *an_ptr;
 
     const int ith = params->ith;
     const int nth = params->nth;
@@ -111,8 +578,10 @@ void ggml_cpu_hc_fuse_run(
             const int64_t H = dst->ne[1];
             const int64_t T = dst->ne[2];
             const int64_t N = E * H * T;
-            const int64_t i0 = (N * ith) / nth;
-            const int64_t i1 = (N * (ith + 1)) / nth;
+            // 64-byte (16-float) alignment eliminates cross-core false sharing across 48T/96T
+            const int64_t n16 = (N + 15) / 16;
+            const int64_t i0 = std::min<int64_t>(N, ((n16 * ith) / nth) * 16);
+            const int64_t i1 = std::min<int64_t>(N, ((n16 * (ith + 1)) / nth) * 16);
 
             const float * res = (const float *) an.a->data;
             const float * bo  = (const float *) an.b->data;
@@ -143,7 +612,17 @@ void ggml_cpu_hc_fuse_run(
                 const float * r_p = res + pos;
                 const float * b_p = bo  + t * E + e0;
                 float       * o_p = out + pos;
-                for (int64_t j = 0; j < len; ++j) {
+                int64_t j = 0;
+#if defined(__AVX512F__)
+                if (!params->use_ref) {
+                    const __m512 vw = _mm512_set1_ps(w);
+                    for (; j + 15 < len; j += 16) {
+                        const __m512 prod = _mm512_mul_ps(_mm512_loadu_ps(b_p + j), vw);
+                        _mm512_storeu_ps(o_p + j, _mm512_add_ps(_mm512_loadu_ps(r_p + j), prod));
+                    }
+                }
+#endif
+                for (; j < len; ++j) {
                     const float prod = b_p[j] * w;
                     o_p[j] = r_p[j] + prod;
                 }
@@ -166,7 +645,7 @@ void ggml_cpu_hc_fuse_run(
             const float   hf  = (float) H;
 
             constexpr int64_t TILE = 256;
-            float acc[TILE];
+            alignas(64) float acc[TILE];
 
             int64_t pos = i0;
             while (pos < i1) {
@@ -179,14 +658,45 @@ void ggml_cpu_hc_fuse_run(
                     const int64_t off = (t * H + h) * E + e0;
                     const float * u_p = u + off;
                     const float * x_p = xn + off;
-                    for (int64_t j = 0; j < len; ++j) {
+                    int64_t j = 0;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+                    if (!params->use_ref) {
+                        for (; j + 15 < len; j += 16) {
+                            const __m512 vu   = _mm512_loadu_ps(u_p + j);
+                            const __m512 vx   = _mm512_loadu_ps(x_p + j);
+                            const __m512 vsg  = ggml_v_sigmoid(vu);
+                            const __m512 vacc = _mm512_load_ps(acc + j);
+                            _mm512_store_ps(acc + j, _mm512_add_ps(vacc, _mm512_mul_ps(vx, vsg)));
+                        }
+                    }
+#elif defined(__AVX2__) && defined(__FMA__)
+                    if (!params->use_ref) {
+                        for (; j + 7 < len; j += 8) {
+                            const __m256 vu   = _mm256_loadu_ps(u_p + j);
+                            const __m256 vx   = _mm256_loadu_ps(x_p + j);
+                            const __m256 vsg  = ggml_v_sigmoid(vu);
+                            const __m256 vacc = _mm256_load_ps(acc + j);
+                            _mm256_store_ps(acc + j, _mm256_add_ps(vacc, _mm256_mul_ps(vx, vsg)));
+                        }
+                    }
+#endif
+                    for (; j < len; ++j) {
                         const float sg   = 1.0f / (1.0f + expf(-u_p[j]));
                         const float prod = x_p[j] * sg;
                         acc[j] = acc[j] + prod;
                     }
                 }
                 float * o_p = out + pos;
-                for (int64_t j = 0; j < len; ++j) {
+                int64_t j = 0;
+#if defined(__AVX512F__)
+                if (!params->use_ref) {
+                    const __m512 vhf = _mm512_set1_ps(hf);
+                    for (; j + 15 < len; j += 16) {
+                        _mm512_storeu_ps(o_p + j, _mm512_div_ps(_mm512_load_ps(acc + j), vhf));
+                    }
+                }
+#endif
+                for (; j < len; ++j) {
                     o_p[j] = acc[j] / hf;
                 }
                 pos += len;
@@ -208,6 +718,67 @@ void ggml_cpu_hc_fuse_run(
             const float * gam = (const float *) an.b->data;
             float       * out = (float *)       dst->data;
 
+#if defined(__AVX512F__)
+            // K-split small-row-count RMS_GAMMA (e.g. T=1 -> nr=4 across 48/96T) with AVX-512 FP64 reduction.
+            if (!params->use_ref && nr > 0 && nr <= 16 && nth >= 2 * nr && E >= 1024 &&
+                    params->wdata != nullptr && params->wsize >= (size_t) nth * sizeof(double)) {
+                const int64_t k_splits = nth / nr;
+                const int64_t n_active = nr * k_splits;
+                double * partials = (double *) params->wdata;
+                if (ith < n_active) {
+                    const int64_t r  = ith / k_splits;
+                    const int64_t ks = ith % k_splits;
+                    const float * xr = x + r * E;
+                    const int64_t k0 = (E * ks) / k_splits;
+                    const int64_t k1 = (E * (ks + 1)) / k_splits;
+
+                    __m512d vsum0 = _mm512_setzero_pd();
+                    __m512d vsum1 = _mm512_setzero_pd();
+                    int64_t k = k0;
+                    for (; k + 15 < k1; k += 16) {
+                        const __m512d d0 = _mm512_cvtps_pd(_mm256_loadu_ps(xr + k));
+                        const __m512d d1 = _mm512_cvtps_pd(_mm256_loadu_ps(xr + k + 8));
+                        vsum0 = _mm512_fmadd_pd(d0, d0, vsum0);
+                        vsum1 = _mm512_fmadd_pd(d1, d1, vsum1);
+                    }
+                    double sum_local = _mm512_reduce_add_pd(_mm512_add_pd(vsum0, vsum1));
+                    for (; k < k1; ++k) {
+                        sum_local += (double) xr[k] * (double) xr[k];
+                    }
+                    partials[ith] = sum_local;
+                }
+                ggml_barrier(params->threadpool);
+                if (ith < n_active) {
+                    const int64_t r  = ith / k_splits;
+                    const int64_t ks = ith % k_splits;
+                    const int64_t h  = r % H;
+                    const float * xr = x   + r * E;
+                    const float * gr = gam + h * E;
+                    float       * yr = out + r * E;
+
+                    double sum = 0.0;
+                    for (int64_t s = 0; s < k_splits; ++s) {
+                        sum += partials[r * k_splits + s];
+                    }
+                    const float mean  = (float) (sum / E);
+                    const float scale = 1.0f / sqrtf(mean + eps);
+                    const __m512 vscale = _mm512_set1_ps(scale);
+
+                    const int64_t k0 = (E * ks) / k_splits;
+                    const int64_t k1 = (E * (ks + 1)) / k_splits;
+                    int64_t k = k0;
+                    for (; k + 15 < k1; k += 16) {
+                        const __m512 vx = _mm512_loadu_ps(xr + k);
+                        const __m512 vg = _mm512_loadu_ps(gr + k);
+                        _mm512_storeu_ps(yr + k, _mm512_mul_ps(_mm512_mul_ps(vx, vscale), vg));
+                    }
+                    for (; k < k1; ++k) {
+                        yr[k] = (xr[k] * scale) * gr[k];
+                    }
+                }
+                break;
+            }
+#endif
             const int64_t r0 = (nr * ith) / nth;
             const int64_t r1 = (nr * (ith + 1)) / nth;
             for (int64_t r = r0; r < r1; ++r) {
@@ -216,28 +787,55 @@ void ggml_cpu_hc_fuse_run(
                 const float * gr  = gam + h * E;
                 float       * yr  = out + r * E;
 
-                double sum0 = 0.0, sum1 = 0.0, sum2 = 0.0, sum3 = 0.0;
-                double sum4 = 0.0, sum5 = 0.0, sum6 = 0.0, sum7 = 0.0;
+                ggml_float sum = 0.0;
                 int64_t e = 0;
-                for (; e + 7 < E; e += 8) {
-                    sum0 += (double) (xr[e + 0] * xr[e + 0]);
-                    sum1 += (double) (xr[e + 1] * xr[e + 1]);
-                    sum2 += (double) (xr[e + 2] * xr[e + 2]);
-                    sum3 += (double) (xr[e + 3] * xr[e + 3]);
-                    sum4 += (double) (xr[e + 4] * xr[e + 4]);
-                    sum5 += (double) (xr[e + 5] * xr[e + 5]);
-                    sum6 += (double) (xr[e + 6] * xr[e + 6]);
-                    sum7 += (double) (xr[e + 7] * xr[e + 7]);
+#if defined(__AVX512F__)
+                if (!params->use_ref) {
+                    __m512d vsum0 = _mm512_setzero_pd();
+                    __m512d vsum1 = _mm512_setzero_pd();
+                    for (; e + 15 < E; e += 16) {
+                        const __m512d d0 = _mm512_cvtps_pd(_mm256_loadu_ps(xr + e));
+                        const __m512d d1 = _mm512_cvtps_pd(_mm256_loadu_ps(xr + e + 8));
+                        vsum0 = _mm512_fmadd_pd(d0, d0, vsum0);
+                        vsum1 = _mm512_fmadd_pd(d1, d1, vsum1);
+                    }
+                    sum = _mm512_reduce_add_pd(_mm512_add_pd(vsum0, vsum1));
+                } else
+#endif
+                {
+                    double sum0 = 0.0, sum1 = 0.0, sum2 = 0.0, sum3 = 0.0;
+                    double sum4 = 0.0, sum5 = 0.0, sum6 = 0.0, sum7 = 0.0;
+                    for (; e + 7 < E; e += 8) {
+                        sum0 += (double) (xr[e + 0] * xr[e + 0]);
+                        sum1 += (double) (xr[e + 1] * xr[e + 1]);
+                        sum2 += (double) (xr[e + 2] * xr[e + 2]);
+                        sum3 += (double) (xr[e + 3] * xr[e + 3]);
+                        sum4 += (double) (xr[e + 4] * xr[e + 4]);
+                        sum5 += (double) (xr[e + 5] * xr[e + 5]);
+                        sum6 += (double) (xr[e + 6] * xr[e + 6]);
+                        sum7 += (double) (xr[e + 7] * xr[e + 7]);
+                    }
+                    sum = sum0;
+                    sum += sum1; sum += sum2; sum += sum3;
+                    sum += sum4; sum += sum5; sum += sum6; sum += sum7;
                 }
-                ggml_float sum = sum0;
-                sum += sum1; sum += sum2; sum += sum3;
-                sum += sum4; sum += sum5; sum += sum6; sum += sum7;
                 for (; e < E; ++e) {
                     sum += (ggml_float) (xr[e] * xr[e]);
                 }
                 const float mean  = (float) (sum / E);
                 const float scale = 1.0f / sqrtf(mean + eps);
-                for (int64_t j = 0; j < E; ++j) {
+                int64_t j = 0;
+#if defined(__AVX512F__)
+                if (!params->use_ref) {
+                    const __m512 vscale = _mm512_set1_ps(scale);
+                    for (; j + 15 < E; j += 16) {
+                        const __m512 vx = _mm512_loadu_ps(xr + j);
+                        const __m512 vg = _mm512_loadu_ps(gr + j);
+                        _mm512_storeu_ps(yr + j, _mm512_mul_ps(_mm512_mul_ps(vx, vscale), vg));
+                    }
+                }
+#endif
+                for (; j < E; ++j) {
                     yr[j] = (xr[j] * scale) * gr[j];
                 }
             }
@@ -245,22 +843,39 @@ void ggml_cpu_hc_fuse_run(
 
         case HC_FUSE_SCALE_SILU: {
             const int64_t N  = ggml_nelements(dst);
-            const int64_t n16 = (N + 15) / 16;
-            const int64_t i0 = std::min<int64_t>(N, ((n16 * ith) / nth) * 16);
-            const int64_t i1 = std::min<int64_t>(N, ((n16 * (ith + 1)) / nth) * 16);
+            int64_t i0, i1;
+            if (N <= 1024) {
+                // Keep tiny [320, 1] HC bottleneck in core 0 L1d (avoids 20-CCD dirty line scatter)
+                if (ith != 0) break;
+                i0 = 0;
+                i1 = N;
+            } else {
+                const int64_t n16 = (N + 15) / 16;
+                i0 = std::min<int64_t>(N, ((n16 * ith) / nth) * 16);
+                i1 = std::min<int64_t>(N, ((n16 * (ith + 1)) / nth) * 16);
+            }
 
             const float * x   = (const float *) an.a->data;
             float       * out = (float *)       dst->data;
 
             constexpr int64_t TILE = 256;
-            float tmp[TILE];
+            alignas(64) float tmp[TILE];
             for (int64_t pos = i0; pos < i1; pos += TILE) {
                 const int64_t len = std::min<int64_t>(TILE, i1 - pos);
                 if (an.b1 != 0.0f) {
                     ggml_vec_mad1_f32((int) len, tmp, x + pos, an.s1, an.b1);
                 } else {
                     const float * x_p = x + pos;
-                    for (int64_t j = 0; j < len; ++j) {
+                    int64_t j = 0;
+#if defined(__AVX512F__)
+                    if (!params->use_ref) {
+                        const __m512 vs1 = _mm512_set1_ps(an.s1);
+                        for (; j + 15 < len; j += 16) {
+                            _mm512_store_ps(tmp + j, _mm512_mul_ps(_mm512_loadu_ps(x_p + j), vs1));
+                        }
+                    }
+#endif
+                    for (; j < len; ++j) {
                         tmp[j] = x_p[j] * an.s1;
                     }
                 }

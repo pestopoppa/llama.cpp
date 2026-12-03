@@ -222,6 +222,23 @@ static void test_cpu_promoted_defaults() {
     CHECK( ggml_c27r6_default_iqk_fa(""),      "GGML_IQK_FA empty -> ON");
     CHECK( ggml_c27r6_default_iqk_fa("1"),     "GGML_IQK_FA=1 -> ON");
     CHECK(!ggml_c27r6_default_iqk_fa("0"),     "GGML_IQK_FA=0 -> OFF");
+    CHECK( ggml_c27r6_default_cpu_hc_fuse(nullptr), "GGML_CPU_HC_FUSE unset -> ON");
+    CHECK( ggml_c27r6_default_cpu_hc_fuse(""),      "GGML_CPU_HC_FUSE empty -> ON");
+    CHECK(!ggml_c27r6_default_cpu_hc_fuse("0"),     "GGML_CPU_HC_FUSE=0 -> OFF");
+    CHECK( ggml_c27r6_default_llama_kv_prev_fast(nullptr), "LLAMA_KV_PREV_FAST unset -> ON");
+    CHECK( ggml_c27r6_default_llama_kv_prev_fast(""),      "LLAMA_KV_PREV_FAST empty -> ON");
+    CHECK(!ggml_c27r6_default_llama_kv_prev_fast("0"),     "LLAMA_KV_PREV_FAST=0 -> OFF");
+    CHECK( ggml_c27r6_default_conv_state_fwd(nullptr), "GGML_CONV_STATE_FWD unset -> ON");
+    CHECK( ggml_c27r6_default_conv_state_fwd(""),      "GGML_CONV_STATE_FWD empty -> ON");
+    CHECK( ggml_c27r6_default_conv_state_fwd("1"),     "GGML_CONV_STATE_FWD=1 -> ON");
+    CHECK(!ggml_c27r6_default_conv_state_fwd("0"),     "GGML_CONV_STATE_FWD=0 -> OFF");
+    CHECK( ggml_c27r6_default_router_bf16(nullptr),    "GGML_ROUTER_BF16 unset -> ON");
+    CHECK( ggml_c27r6_default_router_bf16(""),         "GGML_ROUTER_BF16 empty -> ON");
+    CHECK( ggml_c27r6_default_router_bf16("1"),        "GGML_ROUTER_BF16=1 -> ON");
+    CHECK(!ggml_c27r6_default_router_bf16("0"),        "GGML_ROUTER_BF16=0 -> OFF");
+    CHECK( ggml_c27r6_default_llama_qsa_idxk_cache(nullptr), "LLAMA_QSA_IDXK_CACHE unset -> ON");
+    CHECK( ggml_c27r6_default_llama_qsa_idxk_cache(""),      "LLAMA_QSA_IDXK_CACHE empty -> ON");
+    CHECK(!ggml_c27r6_default_llama_qsa_idxk_cache("0"),     "LLAMA_QSA_IDXK_CACHE=0 -> OFF");
 }
 
 static void test_must_stay_default_off_and_wave6() {

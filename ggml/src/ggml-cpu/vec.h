@@ -968,7 +968,7 @@ inline static void ggml_vec_step_f16 (const int n, ggml_fp16_t * y, const ggml_f
         y[i] = GGML_CPU_FP32_TO_FP16((GGML_CPU_FP16_TO_FP32(x[i]) > 0.f) ? 1.f : 0.f);
     }
 }
-inline static void ggml_vec_tanh_f32 (const int n, float * y, const float * x) { for (int i = 0; i < n; ++i) y[i] = tanhf(x[i]);  }
+void ggml_vec_tanh_f32(const int n, float * y, const float * x);
 inline static void ggml_vec_tanh_f16 (const int n, ggml_fp16_t * y, const ggml_fp16_t * x) {
     for (int i = 0; i < n; ++i) {
         y[i] = GGML_CPU_FP32_TO_FP16(tanhf(GGML_CPU_FP16_TO_FP32(x[i])));
@@ -1288,6 +1288,18 @@ inline static __m512 ggml_v_sigmoid(__m512 x) {
     const __m512 exp_neg_x = ggml_v_expf(neg_x);
     const __m512 one_plus_exp_neg_x = _mm512_add_ps(one, exp_neg_x);
     return _mm512_div_ps(one, one_plus_exp_neg_x);
+}
+
+// Wave 17A: AVX-512 tanh via copysign((1 - exp(-2*min(|x|,10))) / (1 + exp(-2*min(|x|,10))), x)
+// max_abs=1.38e-7, nmse=3.77e-15, preserves odd symmetry & exact +/-1.0f saturation without overflow.
+inline static __m512 ggml_v_tanh(__m512 x) {
+    const __m512 sign_mask = _mm512_set1_ps(-0.0f);
+    const __m512 sign      = _mm512_and_ps(x, sign_mask);
+    const __m512 ax        = _mm512_min_ps(_mm512_andnot_ps(sign_mask, x), _mm512_set1_ps(10.0f));
+    const __m512 e         = ggml_v_expf(_mm512_mul_ps(_mm512_set1_ps(-2.0f), ax));
+    const __m512 one       = _mm512_set1_ps(1.0f);
+    const __m512 mag       = _mm512_div_ps(_mm512_sub_ps(one, e), _mm512_add_ps(one, e));
+    return _mm512_or_ps(mag, sign);
 }
 
 inline static __m512 ggml_v_silu(__m512 x) {
@@ -1676,16 +1688,50 @@ inline static void ggml_vec_norm_inv_f32(const int n, float * s, const float * x
     *s = 1.f/(*s);
 }
 
-inline static void ggml_vec_argmax_f32(const int n, int * s, const float * x) {
-    // DTREE-DEVICE-TREE-ACCEPT: first maximum (lowest index on ties), the host greedy rule (std::max_element) and the
-    // CUDA/HIP argmax_f32 rule; the previous MAX/== form returned the LAST maximum, so a CPU device-argmax accept could
-    // pick a different token than the host scan on an exact logit tie
-    float max = -INFINITY;
+inline static void ggml_vec_argmax_f32_val(const int n, float * out_max, int * out_idx, const float * x) {
+    // DTREE-DEVICE-TREE-ACCEPT: first maximum (lowest index on ties), matching std::max_element and CUDA/HIP argmax_f32.
+    float max_v = -INFINITY;
     int idx = 0;
-    for (int i = 0; i < n; ++i) {
-        if (x[i] > max) { max = x[i]; idx = i; }
+    int i = 0;
+#if defined(__AVX512F__)
+    if (n >= 16) {
+        __m512 vmax = _mm512_set1_ps(-INFINITY);
+        __m512i vidx = _mm512_setzero_si512();
+        __m512i vcur = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        const __m512i vstep = _mm512_set1_epi32(16);
+        for (; i + 16 <= n; i += 16) {
+            const __m512 xv = _mm512_loadu_ps(x + i);
+            const __mmask16 m = _mm512_cmp_ps_mask(xv, vmax, _CMP_GT_OQ);
+            if (m) {
+                vmax = _mm512_mask_mov_ps(vmax, m, xv);
+                vidx = _mm512_mask_blend_epi32(m, vidx, vcur);
+            }
+            vcur = _mm512_add_epi32(vcur, vstep);
+        }
+        float max_arr[16];
+        int32_t idx_arr[16];
+        _mm512_storeu_ps(max_arr, vmax);
+        _mm512_storeu_si512((__m512i *) idx_arr, vidx);
+        for (int k = 0; k < 16; ++k) {
+            const float mv = max_arr[k];
+            const int mi = idx_arr[k];
+            if (mv > max_v || (mv == max_v && mv > -INFINITY && mi < idx)) {
+                max_v = mv;
+                idx = mi;
+            }
+        }
     }
-    *s = idx;
+#endif
+    for (; i < n; ++i) {
+        if (x[i] > max_v) { max_v = x[i]; idx = i; }
+    }
+    *out_max = max_v;
+    *out_idx = idx;
+}
+
+inline static void ggml_vec_argmax_f32(const int n, int * s, const float * x) {
+    float max_v;
+    ggml_vec_argmax_f32_val(n, &max_v, s, x);
 }
 
 #ifdef __cplusplus

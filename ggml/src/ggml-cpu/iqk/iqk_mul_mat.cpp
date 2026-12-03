@@ -303,11 +303,20 @@ struct MulMat {
             // returns garbage (attn_gate/ssm_out on qwen4exp: max abs error ~1e3 on
             // every element; prompts >= ~32 tokens degenerate to token salad).
             case GGML_TYPE_IQ4_XS:
+            case GGML_TYPE_IQ3_S: {
+                // Wave9A: fixed iqk_block_q8_K_sum missing * b.d bug (iqk_ext_blocks.h:238) that caused ~1e3 error.
+                // Wave18: promoted to default-ON (=0 kill-switch) after 48T Q38FN A/B verified pp512 +10.27% (458.8->505.9),
+                // pp2048 +6.36% (456.1->485.1), and 4-chunk PPL 2.6054 vs 2.6425.
+                static const bool repack_on = []() {
+                    const char * s = std::getenv("GGML_IQK_IQ4XS_REPACK");
+                    return (s == nullptr || s[0] == '\0' || std::atoi(s) != 0);
+                }();
+                return (repack_on && nrc_y >= 32) ? q8_k_type : type;
+            }
             case GGML_TYPE_IQ2_XXS:
             case GGML_TYPE_IQ2_XS:
             case GGML_TYPE_IQ2_S:
             case GGML_TYPE_IQ3_XXS:
-            case GGML_TYPE_IQ3_S:
                 return type;
             case GGML_TYPE_IQ1_S  : return nrc_y >= 32 ? q8_k_type : type;
             case GGML_TYPE_IQ1_M  : return nrc_y >= 32 ? q8_k_type : type;
@@ -336,7 +345,9 @@ struct MulMat {
             case GGML_TYPE_Q5_1   : return nrc_y >= 32 ? GGML_TYPE_Q8_1    : type;
             case GGML_TYPE_Q6_0   : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
             case GGML_TYPE_IQ4_NL : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
-            case GGML_TYPE_MXFP4  : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
+            case GGML_TYPE_MXFP4  : return (iqk_mxfp4_zmm_enabled() && nrc_y >= 32) ? GGML_TYPE_Q8_0_R16U
+                                           : (nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type);
+            case GGML_TYPE_NVFP4  : return type; // Wave16: 16-elem UE4M3 sub-blocks stay direct (zero-spill ZMM nyN<8>)
             case GGML_TYPE_Q8_0   : return iqk_q8_0_zmm_enabled()
                                                ? (nrc_y >= iqk_q8_0_zmm_repack_min_ny() ? GGML_TYPE_Q8_0_R16U : type)
                                                : (nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type);
@@ -373,7 +384,9 @@ struct MulMat {
                                                ? (nrc_y >= iqk_q8_0_zmm_repack_min_ny() ? GGML_TYPE_Q8_0_R16U : type)
                                                : (nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type);
             case GGML_TYPE_IQ4_NL : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
-            case GGML_TYPE_MXFP4  : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
+            case GGML_TYPE_MXFP4  : return (iqk_mxfp4_zmm_enabled() && nrc_y >= 32) ? GGML_TYPE_Q8_0_R16U
+                                           : (nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type);
+            case GGML_TYPE_NVFP4  : return type; // Wave16: 16-elem UE4M3 sub-blocks stay direct (zero-spill ZMM nyN<8>)
             case GGML_TYPE_IQ1_KT : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
             case GGML_TYPE_IQ2_KT : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
             case GGML_TYPE_IQ3_KT : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
@@ -497,6 +510,10 @@ static inline size_t iqk_row_size(int t, int64_t ne) {
 bool iqk_convert_repack(int typeA, int dequant_type, int n, const void * vx, size_t bx, void * vy, size_t stride_y, int nrc_x) {
     if (dequant_type == GGML_TYPE_Q8_0_R16U && typeA == GGML_TYPE_Q8_0) {
         iqk_convert_q80_q80_r16u(n, vx, bx, vy, nrc_x);
+        return true;
+    }
+    if (dequant_type == GGML_TYPE_Q8_0_R16U && typeA == GGML_TYPE_MXFP4) {
+        iqk_convert_mxfp4_q80_r16u(n, vx, bx, vy, nrc_x);
         return true;
     }
 
@@ -644,9 +661,42 @@ static bool iqk_mul_mat_impl(long Nx, long Ny, long ne00,
         int ntile_y = (Ny + min_step - 1)/min_step;
         int ntile   = ntile_x * ntile_y;
         MulMat mm_r16u;
-        const bool use_r16u_skinny = !rowexact && typeA == GGML_TYPE_Q8_0 && iqk_q8_0_zmm_enabled() &&
-            Ny >= iqk_q8_0_zmm_repack_min_ny() && MulMat::prepare(GGML_TYPE_Q8_0_R16U, typeB, ne00, mm_r16u, Ny);
+        const bool r16u_q8_ok    = (typeA == GGML_TYPE_Q8_0  && iqk_q8_0_zmm_enabled()  && Ny >= iqk_q8_0_zmm_repack_min_ny());
+        const bool r16u_mxfp4_ok = (typeA == GGML_TYPE_MXFP4 && iqk_mxfp4_zmm_enabled() && Ny >= 32);
+        const bool use_r16u_skinny = !rowexact && (r16u_q8_ok || r16u_mxfp4_ok) &&
+            MulMat::prepare(GGML_TYPE_Q8_0_R16U, typeB, ne00, mm_r16u, Ny);
+        const int    r16u_min_ny = r16u_mxfp4_ok ? 32 : iqk_q8_0_zmm_repack_min_ny();
         const size_t r16u_row_sz = use_r16u_skinny ? iqk_row_size(GGML_TYPE_Q8_0_R16U, ne00) : 0;
+
+        // Wave 19C: Skinny-branch Q8_K_R16 (or Q8_K_R8) repack for IQ4_XS and IQ3_S when Nx/nth < 32
+        // (e.g., Q38FN wo/ssm_out/shexp_down Nx=2560 at 96T or shexp_gate/up Nx=640 at 48T during prefill).
+        static const bool q8k_skinny_on = []() {
+            const char * s1 = std::getenv("GGML_IQK_IQ4XS_REPACK");
+            const char * s2 = std::getenv("GGML_IQK_IQ4XS_SKINNY_REPACK");
+            const bool r_on = (s1 == nullptr || s1[0] == '\0' || std::atoi(s1) != 0);
+            const bool k_on = (s2 == nullptr || s2[0] == '\0' || std::atoi(s2) != 0);
+            return r_on && k_on;
+        }();
+        static const int q8k_skinny_min_ny_iq4xs = []() {
+            const char * s = std::getenv("GGML_IQK_IQ4XS_SKINNY_MIN_NY");
+            return (s != nullptr && s[0] != '\0') ? std::max(1, std::atoi(s)) : 16;
+        }();
+#ifdef HAVE_FANCY_SIMD
+        constexpr int q8k_skinny_type = GGML_TYPE_Q8_K_R16;
+        constexpr int q8k_skinny_nr   = 16;
+#else
+        constexpr int q8k_skinny_type = GGML_TYPE_Q8_K_R8;
+        constexpr int q8k_skinny_nr   = 8;
+#endif
+        MulMat mm_q8k_skinny;
+        const int  q8k_skinny_min_ny = (typeA == GGML_TYPE_IQ3_S) ? 4 : q8k_skinny_min_ny_iq4xs;
+        const bool use_q8k_skinny = !use_r16u_skinny && !rowexact && q8k_skinny_on &&
+            iqk_dequant_enabled() &&
+            (typeA == GGML_TYPE_IQ4_XS || typeA == GGML_TYPE_IQ3_S) &&
+            typeB == GGML_TYPE_Q8_K && (ne00 % QK_K == 0) && Ny >= q8k_skinny_min_ny &&
+            MulMat::prepare(q8k_skinny_type, typeB, ne00, mm_q8k_skinny, Ny);
+        const size_t q8k_skinny_row_sz = use_q8k_skinny ? iqk_row_size(q8k_skinny_type, ne00) : 0;
+
         for (int itile = ith; itile < ntile; itile += nth) {
             int iy = (itile / ntile_x) * min_step;
             int ix = (itile % ntile_x) * min_step;
@@ -654,11 +704,23 @@ static bool iqk_mul_mat_impl(long Nx, long Ny, long ne00,
             int nrc_y = std::min<int>(min_step, Ny - iy);
             DataInfo info{C + ix, (const char *)B, (size_t)stride_C, row_size_qy, iy, 1, nullptr, 0};
             info.allow_rowexact = rowexact;
-            if (use_r16u_skinny && (nrc_x & 15) == 0 && nrc_y >= iqk_q8_0_zmm_repack_min_ny()) {
+            if (use_r16u_skinny && (nrc_x & 15) == 0 && nrc_y >= r16u_min_ny) {
                 auto & f = thread_local_work_buffer();
                 if (f.size() < r16u_row_sz * (size_t) nrc_x) f.resize(r16u_row_sz * (size_t) nrc_x);
-                iqk_convert_q80_q80_r16u(ne00, (const char *)A + ix*row_size_qx, row_size_qx, f.data(), nrc_x);
+                if (r16u_mxfp4_ok) {
+                    iqk_convert_mxfp4_q80_r16u(ne00, (const char *)A + ix*row_size_qx, row_size_qx, f.data(), nrc_x);
+                } else {
+                    iqk_convert_q80_q80_r16u(ne00, (const char *)A + ix*row_size_qx, row_size_qx, f.data(), nrc_x);
+                }
                 mm_r16u.mul_mat_NxM(ne00, f.data(), r16u_row_sz, info, nrc_x, iy + nrc_y);
+            } else if (use_q8k_skinny && (nrc_x % q8k_skinny_nr) == 0 && nrc_y >= q8k_skinny_min_ny) {
+                auto & f = thread_local_work_buffer();
+                if (f.size() < q8k_skinny_row_sz * (size_t) nrc_x) f.resize(q8k_skinny_row_sz * (size_t) nrc_x);
+                if (iqk_convert_repack(typeA, q8k_skinny_type, ne00, (const char *)A + ix*row_size_qx, row_size_qx, f.data(), ne00, nrc_x)) {
+                    mm_q8k_skinny.mul_mat_NxM(ne00, f.data(), q8k_skinny_row_sz, info, nrc_x, iy + nrc_y);
+                } else {
+                    mm.mul_mat_NxM(ne00, (const char *)A + ix*row_size_qx, row_size_qx, info, nrc_x, iy + nrc_y);
+                }
             } else {
                 mm.mul_mat_NxM(ne00, (const char *)A + ix*row_size_qx, row_size_qx, info, nrc_x, iy + nrc_y);
             }
@@ -1070,6 +1132,14 @@ extern "C" IQK_API bool iqk_mxfp4_zmm_up_gate_rows(
         const void * vrow_mapping, float limit,
         long first_x, long nrc_x);
 
+extern "C" IQK_API bool iqk_nvfp4_zmm_up_gate_rows(
+        long Nx, long Ny, long ne00, int ne11,
+        const void * Aup, const void * Agate, long strideA,
+        const void * B, long strideB,
+        float * C, long nb1, long nb2,
+        const void * vrow_mapping, float limit,
+        long first_x, long nrc_x);
+
 extern "C" IQK_API bool iqk_q8_0_zmm_up_gate_rows(
         long Nx, long Ny, long ne00, int ne11,
         const void * Aup, const void * Agate, long strideA,
@@ -1114,8 +1184,14 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate_rows(
                     B, strideB, C, nb1, nb2, vrow_mapping, limit, first_x, nrc_x)) {
                 return true;
             }
+        } else if (typeA == GGML_TYPE_NVFP4 && typeB == GGML_TYPE_Q8_2_X4_H && iqk_nvfp4_enabled()) {
+            if (iqk_nvfp4_zmm_up_gate_rows(Nx, Ny, ne00, ne11, Aup, Agate, strideA,
+                    B, strideB, C, nb1, nb2, vrow_mapping, limit, first_x, nrc_x)) {
+                return true;
+            }
         } else if (typeA == GGML_TYPE_Q8_0 && typeB == GGML_TYPE_Q8_2_X4_H &&
-                iqk_cpu_fused_upgate_allows(fused_mode, is_moe, GGML_TYPE_Q8_0) && iqk_q8_0_zmm_enabled()) {
+                (iqk_cpu_fused_upgate_allows(fused_mode, is_moe, GGML_TYPE_Q8_0) ||
+                    (!is_moe && iqk_cpu_q8_0_dense_upgate_enabled())) && iqk_q8_0_zmm_enabled()) {
             if (iqk_q8_0_zmm_up_gate_rows(Nx, Ny, ne00, ne11, Aup, Agate, strideA,
                     B, strideB, C, nb1, nb2, vrow_mapping, limit, first_x, nrc_x)) {
                 return true;
@@ -1247,6 +1323,7 @@ bool MulMat::prepare(int typeA, int typeB, int ne00, MulMat& mm, int Ny) {
         case GGML_TYPE_Q8_0_R16U:
         case GGML_TYPE_IQ4_NL_R4:
         case GGML_TYPE_MXFP4:
+        case GGML_TYPE_NVFP4:
             return iqk_set_kernels_legacy_quants(ne00, typeA, typeB, mm.funcs, mm.func16);
         case GGML_TYPE_IQ1_S:
         case GGML_TYPE_IQ1_M:

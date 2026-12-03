@@ -309,6 +309,21 @@ extern "C" IQK_API bool iqk_mxfp4_zmm_enabled(void) {
     return false;
 #endif
 }
+// Wave16: Zen 5 AVX-512BW + AVX-512VNNI 512-bit ZMM NVFP4 kernels (ny=1..8 + fused up+gate+SwiGLU).
+// Default ON under HAVE_FANCY_SIMD; set GGML_IQK_NVFP4=0 to fall back to quants.c ggml_vec_dot_nvfp4_q8_0.
+extern "C" IQK_API bool iqk_nvfp4_enabled(void) {
+#ifdef HAVE_FANCY_SIMD
+    static const bool enabled = []() {
+        const char * s = getenv("GGML_IQK_NVFP4");
+        const bool on = (s == nullptr || s[0] == '\0') ? true : (atoi(s) != 0);
+        fprintf(stderr, "[iqk] INFO: GGML_IQK_NVFP4=%d (Wave16: Zen 5 AVX-512 VNNI ZMM NVFP4 ny=1..8 + fused up+gate)\n", on ? 1 : 0);
+        return on;
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
 // DS41F-C26 #35g: Fused flat-slab MoE up+gate+clamp+SwiGLU (lockstep AVX-512 ZMM for MXFP4,
 // plus direct IQK flat-slab fusion for IQ4_NL/IQ3_S/IQ4_XS). Default ON; set =0 to opt out.
 inline bool iqk_mxfp4_fuse_upgate_enabled() {
@@ -352,7 +367,7 @@ extern "C" IQK_API bool iqk_cpu_fused_upgate_allows(int mode, bool is_moe, int t
         return typeA == GGML_TYPE_IQ4_XS || typeA == GGML_TYPE_Q4_K || typeA == GGML_TYPE_Q8_0;
     }
     return typeA == GGML_TYPE_IQ4_XS || typeA == GGML_TYPE_Q4_K ||
-           typeA == GGML_TYPE_Q8_0   || typeA == GGML_TYPE_MXFP4;
+           typeA == GGML_TYPE_Q8_0   || typeA == GGML_TYPE_MXFP4 || typeA == GGML_TYPE_NVFP4;
 }
 
 extern "C" IQK_API int iqk_cpu_fused_upgate_quants_mode(void) {
@@ -370,6 +385,21 @@ extern "C" IQK_API int iqk_cpu_fused_upgate_quants_mode(void) {
 extern "C" IQK_API bool iqk_cpu_fused_upgate_quants_enabled(void) {
     return iqk_cpu_fused_upgate_quants_mode() != 0;
 }
+
+static inline int iqk_cpu_q8_0_dense_upgate_mode(void) {
+    static const int m = []() {
+        const char * s = getenv("GGML_CPU_Q8_0_DENSE_UPGATE");
+        if (s == nullptr || s[0] == '\0') {
+            return 1; // default: multi-token only (ne11 >= 2); ne11==1 uses faster 1-row/4-row quants.c
+        }
+        return atoi(s);
+    }();
+    return (iqk_q8_0_zmm_enabled() && iqk_cpu_fused_upgate_quants_mode() != 0) ? m : 0;
+}
+
+extern "C" IQK_API bool iqk_cpu_q8_0_dense_upgate_enabled(void) {
+    return iqk_cpu_q8_0_dense_upgate_mode() != 0;
+}
 inline bool iqk_slab_weighted_all_enabled() {
     static const bool e = []() {
         const bool on = ggml_c27r6_default_iqk_slab_weighted_all(getenv("GGML_IQK_SLAB_WEIGHTED_ALL"));
@@ -382,7 +412,8 @@ inline bool iqk_slab_weighted_all_enabled() {
 inline bool iqk_typeA_supported_rt(int t) {
     return iqk_typeA_supported(t) ||
         (t == GGML_TYPE_IQ4_NL && iqk_iq4_nl_enabled()) ||
-        (t == GGML_TYPE_MXFP4  && iqk_mxfp4_enabled());
+        (t == GGML_TYPE_MXFP4  && iqk_mxfp4_enabled())  ||
+        (t == GGML_TYPE_NVFP4  && iqk_nvfp4_enabled());
 }
 
 // Keep rejected types out of both dense and MoE hooks: eligibility is checked
@@ -459,6 +490,7 @@ inline int iqk_activation_type(int weight_type) {
     // iq4_nl_8x8_q8_0 path it replaces (Q8_2_X4 stores a bf16 scale: the r3 KLD gate failed on that).
     if (weight_type == GGML_TYPE_IQ4_NL) return GGML_TYPE_Q8_2_X4_H;
     if (weight_type == GGML_TYPE_MXFP4)  return GGML_TYPE_Q8_2_X4_H;
+    if (weight_type == GGML_TYPE_NVFP4)  return GGML_TYPE_Q8_2_X4_H;
 #endif
     return iqk_weight_uses_q8_k(weight_type) ? GGML_TYPE_Q8_K : GGML_TYPE_Q8_2_X4;
 }
@@ -469,51 +501,64 @@ void quantize_row_q8_2_x4_h(const float * x, void * vy, int64_t k) {
     const int64_t nb = k / QK8_0, nb4 = nb / 4;
     block_q8_2_x4 * y4 = (block_q8_2_x4 *) vy;
     block_q8_2    * y  = (block_q8_2 *) vy;
-    block_q8_0 tmp[4];
-#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
-    const __m256i ones = _mm256_set1_epi8(1);
-    const __m256i zero = _mm256_setzero_si256();
-    auto hsum8 = [](__m256i v) -> int {
-        __m128i lo = _mm256_castsi256_si128(v);
-        __m128i hi = _mm256_extracti128_si256(v, 1);
-        __m128i s  = _mm_add_epi32(lo, hi);
-        s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4e));
-        s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xb1));
-        return _mm_cvtsi128_si32(s);
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__F16C__)
+    // Single-pass direct AVX-512 quantization + in-register isum (eliminates stack tmp[4] bounce and second pass)
+    const __m512i z_abs = _mm512_set1_epi32(0x7fffffff);
+    auto quant_blk32 = [&](const float * xb, int8_t * dst_qs, int16_t & isum_out) -> float {
+        const __m512 v0  = _mm512_loadu_ps(xb +  0);
+        const __m512 v1  = _mm512_loadu_ps(xb + 16);
+        const __m512 m16 = _mm512_max_ps(
+            _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v0), z_abs)),
+            _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v1), z_abs)));
+        const __m256 m8  = _mm256_max_ps(_mm512_castps512_ps256(m16), _mm512_extractf32x8_ps(m16, 1));
+        const __m128 m4  = _mm_max_ps(_mm256_castps256_ps128(m8), _mm256_extractf128_ps(m8, 1));
+        const __m128 m2  = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+        const float amax = _mm_cvtss_f32(_mm_max_ss(m2, _mm_movehdup_ps(m2)));
+        const float d    = amax / 127.0f;
+        const float id   = (amax != 0.0f) ? 127.0f / amax : 0.0f;
+        const __m512 vm  = _mm512_set1_ps(id);
+        const __m512i i0 = _mm512_cvt_roundps_epi32(_mm512_mul_ps(v0, vm), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const __m512i i1 = _mm512_cvt_roundps_epi32(_mm512_mul_ps(v1, vm), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        isum_out = (int16_t) _mm512_reduce_add_epi32(_mm512_add_epi32(i0, i1));
+        _mm256_storeu_si256((__m256i *) dst_qs, _mm256_set_m128i(_mm512_cvtsepi32_epi8(i1), _mm512_cvtsepi32_epi8(i0)));
+        return d;
     };
-#endif
+    for (int64_t i4 = 0; i4 < nb4; ++i4) {
+        alignas(16) float d4[4];
+        for (int j = 0; j < 4; ++j) {
+            int16_t isum = 0;
+            d4[j] = quant_blk32(x + (4 * i4 + j) * QK8_0, y4[i4].qs + QK8_0 * j, isum);
+            y4[i4].d[j + 4] = (uint16_t) isum;
+        }
+        _mm_storel_epi64((__m128i *) y4[i4].d, _mm_cvtps_ph(_mm_load_ps(d4), 0));
+    }
+    for (int64_t i = 4 * nb4; i < nb; ++i) {
+        int16_t isum = 0;
+        const float d = quant_blk32(x + i * QK8_0, y[i].qs, isum);
+        y[i].d = (uint16_t) _cvtss_sh(d, 0);
+        y[i].s = isum;
+    }
+#else
+    block_q8_0 tmp[4];
     for (int64_t i4 = 0; i4 < nb4; ++i4) {
         quantize_row_q8_0(x + 4*QK8_0*i4, tmp, 4*QK8_0);
         for (int j = 0; j < 4; ++j) {
             y4[i4].d[j] = tmp[j].d;
-#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
-            __m256i q = _mm256_loadu_si256((const __m256i *) tmp[j].qs);
-            int isum  = hsum8(_mm256_dpbusd_epi32(zero, ones, q));
-            y4[i4].d[j+4] = (uint16_t) (int16_t) isum;
-            _mm256_storeu_si256((__m256i *) (y4[i4].qs + QK8_0*j), q);
-#else
             int isum = 0;
             for (int l = 0; l < QK8_0; ++l) isum += tmp[j].qs[l];
             y4[i4].d[j+4] = (uint16_t) (int16_t) isum;
             memcpy(y4[i4].qs + QK8_0*j, tmp[j].qs, QK8_0);
-#endif
         }
     }
     for (int64_t i = 4*nb4; i < nb; ++i) {
         quantize_row_q8_0(x + QK8_0*i, tmp, QK8_0);
         y[i].d = tmp[0].d;
-#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
-        __m256i q = _mm256_loadu_si256((const __m256i *) tmp[0].qs);
-        int isum  = hsum8(_mm256_dpbusd_epi32(zero, ones, q));
-        y[i].s    = (int16_t) isum;
-        _mm256_storeu_si256((__m256i *) y[i].qs, q);
-#else
         int isum = 0;
         for (int l = 0; l < QK8_0; ++l) isum += tmp[0].qs[l];
         y[i].s = (int16_t) isum;
         memcpy(y[i].qs, tmp[0].qs, QK8_0);
-#endif
     }
+#endif
 }
 
 inline size_t iqk_activation_row_size(int activation_type, int64_t n) {
@@ -564,7 +609,8 @@ extern "C" bool ggml_iqk_try_mul_mat(const struct ggml_compute_params * params, 
         return false;
     }
     const int activation_type = iqk_activation_type((int) src0->type);
-    if (activation_type == GGML_TYPE_Q8_K ? ne00 % QK_K != 0 : ne00 % 32 != 0) return false;
+    if (activation_type == GGML_TYPE_Q8_K ? ne00 % QK_K != 0 :
+            (src0->type == GGML_TYPE_NVFP4 ? ne00 % QK_NVFP4 != 0 : ne00 % 32 != 0)) return false;
 
     // ggml guarantees ne0==ne01, ne1==ne11, ne2==ne12, ne3==ne13 and unpermuted src0/src1
     const size_t nb01 = src0->nb[1], nb02 = src0->nb[2], nb03 = src0->nb[3];
@@ -742,7 +788,8 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
     if (ne13 != 1)        return false;
     if (src0->ne[0] != ne10) return false;
     const int activation_type = iqk_activation_type(tA);
-    if (activation_type == GGML_TYPE_Q8_K ? ne10 % QK_K != 0 : ne10 % 32 != 0) return false;
+    if (activation_type == GGML_TYPE_Q8_K ? ne10 % QK_K != 0 :
+            (tA == GGML_TYPE_NVFP4 ? ne10 % QK_NVFP4 != 0 : ne10 % 32 != 0)) return false;
 
     const int ith = params->ith, nth = params->nth;
     const int64_t n_ids = ids->ne[0];   // n_expert_used
@@ -836,7 +883,8 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
             i = j;
         }
         const int64_t base_gran_b1 = slab_ok ? iqk_mul_mat_moe_row_granularity(tA) : 1;
-        const int64_t slab_gran = (slab_ok && tA == GGML_TYPE_MXFP4 && iqk_mxfp4_zmm_enabled() && ne01 % 4 == 0)
+        const int64_t slab_gran = (slab_ok && ((tA == GGML_TYPE_MXFP4 && iqk_mxfp4_zmm_enabled()) ||
+                                               (tA == GGML_TYPE_NVFP4 && iqk_nvfp4_enabled())) && ne01 % 4 == 0)
             ? 4 : base_gran_b1;
         if (slab_ok && (slab_gran <= 0 || ne01 % slab_gran != 0 || iqk_dequant_type(tA, 1) != tA)) {
             slab_ok = false;
@@ -967,12 +1015,13 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
     }
     ggml_barrier(params->threadpool);
 
-    const int64_t slab_max_ntok = (tA == GGML_TYPE_MXFP4) ? 32 : 8;
+    const int64_t slab_max_ntok = (tA == GGML_TYPE_MXFP4 || tA == GGML_TYPE_NVFP4) ? 32 : 8;
     bool slab_ok = iqk_mmid_slab_enabled() && ids->ne[1] >= 2 && ids->ne[1] <= slab_max_ntok;
     const int64_t base_gran = slab_ok ? iqk_mul_mat_moe_row_granularity(tA) : 1;
     const int64_t slab_gran = (slab_ok && tA == GGML_TYPE_Q8_0 && iqk_q8_0_zmm_enabled() && ne01 % 16 == 0)
         ? 16
-        : (slab_ok && tA == GGML_TYPE_MXFP4 && iqk_mxfp4_zmm_enabled() && ne01 % 4 == 0)
+        : (slab_ok && ((tA == GGML_TYPE_MXFP4 && iqk_mxfp4_zmm_enabled()) ||
+                       (tA == GGML_TYPE_NVFP4 && iqk_nvfp4_enabled())) && ne01 % 4 == 0)
             ? 4
             : base_gran;
     slab_ok = slab_ok && slab_gran > 0 && ne01 > 0 && ne01 % slab_gran == 0;
@@ -983,7 +1032,7 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
         const int64_t cne1 = matrix_row_counts[cur_a];
         if (cne1 == 0) continue;
         if (cne1 > max_cne1) max_cne1 = cne1;
-        if (tA != GGML_TYPE_MXFP4 && cne1 > 8) {
+        if (tA != GGML_TYPE_MXFP4 && tA != GGML_TYPE_NVFP4 && cne1 > 8) {
             slab_ok = false;
             break;
         }
@@ -1024,7 +1073,7 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
     auto slab_expert_weight = [tA](int64_t cne1) -> int64_t {
         // MXFP4 ZMM kernels read weight rows once per <=8-token chunk (memory-BW bound),
         // so work scales primarily with chunk passes rather than linearly with cne1.
-        if (tA == GGML_TYPE_MXFP4) {
+        if (tA == GGML_TYPE_MXFP4 || tA == GGML_TYPE_NVFP4) {
             return ((cne1 + 7) / 8) * 16 + cne1;
         }
         return cne1;
@@ -1159,7 +1208,8 @@ extern "C" bool ggml_iqk_try_moe_up_gate(const struct ggml_compute_params * para
     if (ne13 != 1 || Wu->ne[0] != ne10) return false;
     if (ids->ne[1] != 1 || n_ids <= 0 || n_ids > MAX_IDS) return false;
     const int activation_type = iqk_activation_type(tA);
-    if (activation_type == GGML_TYPE_Q8_K ? ne10 % QK_K != 0 : ne10 % 32 != 0) return false;
+    if (activation_type == GGML_TYPE_Q8_K ? ne10 % QK_K != 0 :
+            (tA == GGML_TYPE_NVFP4 ? ne10 % QK_NVFP4 != 0 : ne10 % 32 != 0)) return false;
     const int gran = iqk_mul_mat_moe_row_granularity(tA);
     if (gran <= 0 || ne01 % gran != 0) return false;
 
@@ -1299,7 +1349,7 @@ extern "C" bool ggml_iqk_try_moe_up_gate_slab(
     const int tA = (int) Wu->type;
     const int fused_mode = iqk_cpu_fused_upgate_quants_mode();
     const bool ext_quant_active = iqk_cpu_fused_upgate_allows(fused_mode, /*is_moe=*/true, tA);
-    if (tA != GGML_TYPE_MXFP4 && tA != GGML_TYPE_IQ4_NL &&
+    if (tA != GGML_TYPE_MXFP4 && tA != GGML_TYPE_NVFP4 && tA != GGML_TYPE_IQ4_NL &&
             tA != GGML_TYPE_IQ3_S && tA != GGML_TYPE_IQ4_XS &&
             !ext_quant_active) {
         return false;
@@ -1321,12 +1371,14 @@ extern "C" bool ggml_iqk_try_moe_up_gate_slab(
 
     const int activation_type = iqk_activation_type(tA);
     if (activation_type == GGML_TYPE_Q8_K ? ne10 % QK_K != 0 :
-            (tA == GGML_TYPE_Q4_K ? ne10 % QK_K != 0 : ne10 % 32 != 0)) {
+            (tA == GGML_TYPE_Q4_K ? ne10 % QK_K != 0 :
+             (tA == GGML_TYPE_NVFP4 ? ne10 % QK_NVFP4 != 0 : ne10 % 32 != 0))) {
         return false;
     }
     const int64_t base_gran = iqk_mul_mat_moe_row_granularity(tA);
     int64_t slab_gran = base_gran;
-    if (tA == GGML_TYPE_MXFP4 && iqk_mxfp4_zmm_enabled() && ne01 % 4 == 0) {
+    if (((tA == GGML_TYPE_MXFP4 && iqk_mxfp4_zmm_enabled()) ||
+         (tA == GGML_TYPE_NVFP4 && iqk_nvfp4_enabled())) && ne01 % 4 == 0) {
         slab_gran = 4;
     } else if (ext_quant_active && tA == GGML_TYPE_Q8_0 && iqk_q8_0_zmm_enabled()) {
         slab_gran = (ne01 % 16 == 0) ? 16 : ((ne01 % 4 == 0) ? 4 : base_gran);
@@ -1481,7 +1533,12 @@ extern "C" bool ggml_iqk_try_moe_up_gate_slab(
     if (n_tok < 2 || n_tok > 32) {
         return false;
     }
-    const bool zmm_mt_native = (tA == GGML_TYPE_MXFP4) || ext_quant_active;
+    static const bool iq34_mt_on = []() {
+        const char * s = getenv("GGML_IQK_FUSE_UPGATE_IQ34_MT");
+        return !s || atoi(s) != 0; // Wave15B: default ON (=0 kill-switch) for IQ3_S & IQ4_XS MTP/multi-slot
+    }();
+    const bool zmm_mt_native = (tA == GGML_TYPE_MXFP4) || (tA == GGML_TYPE_NVFP4) || ext_quant_active ||
+                               (iq34_mt_on && (tA == GGML_TYPE_IQ3_S || tA == GGML_TYPE_IQ4_XS));
     if (!zmm_mt_native) {
         static const bool all_mt = []() {
             const char * s = getenv("GGML_IQK_FUSE_UPGATE_ALL_MT");
@@ -1695,7 +1752,12 @@ extern "C" bool ggml_iqk_try_dense_up_gate_slab(
     }
 
     const int tA = (int) Wu->type;
-    if (!iqk_cpu_fused_upgate_allows(iqk_cpu_fused_upgate_quants_mode(), /*is_moe=*/false, tA)) {
+    const int q8_du_mode = iqk_cpu_q8_0_dense_upgate_mode();
+    // Auto mode (=1): engage on multi-token (ne11 >= 2, e.g. MTP D5) OR tall dense layers (ne01 >= 2048, e.g. DS41 shexp).
+    // Skinny single-token layers (Q38FN shexp ne01=512) stay on faster stock 1-row quants.c; =2 forces all ne11>=1.
+    const bool q8_du_ok = (tA == GGML_TYPE_Q8_0) &&
+            (q8_du_mode >= 2 || (q8_du_mode == 1 && (src1->ne[1] >= 2 || Wu->ne[1] >= 2048)));
+    if (!iqk_cpu_fused_upgate_allows(iqk_cpu_fused_upgate_quants_mode(), /*is_moe=*/false, tA) && !q8_du_ok) {
         return false;
     }
     if (!iqk_typeA_supported_rt(tA) || !iqk_shape_supported(tA, Wu->ne[1])) {
@@ -1713,14 +1775,17 @@ extern "C" bool ggml_iqk_try_dense_up_gate_slab(
 
     const int activation_type = iqk_activation_type(tA);
     if (activation_type == GGML_TYPE_Q8_K ? ne10 % QK_K != 0 :
-            (tA == GGML_TYPE_Q4_K ? ne10 % QK_K != 0 : ne10 % 32 != 0)) {
+            (tA == GGML_TYPE_Q4_K ? ne10 % QK_K != 0 :
+             (tA == GGML_TYPE_NVFP4 ? ne10 % QK_NVFP4 != 0 : ne10 % 32 != 0))) {
         return false;
     }
     int64_t slab_gran = iqk_mul_mat_moe_row_granularity(tA);
     if (tA == GGML_TYPE_MXFP4 && iqk_mxfp4_zmm_enabled() && ne01 % 4 == 0) {
         slab_gran = 4;
+    } else if (tA == GGML_TYPE_NVFP4 && iqk_nvfp4_enabled()) {
+        slab_gran = 1;
     } else if (tA == GGML_TYPE_Q8_0 && iqk_q8_0_zmm_enabled()) {
-        slab_gran = (ne01 % 16 == 0) ? 16 : ((ne01 % 4 == 0) ? 4 : slab_gran);
+        slab_gran = 1; // k-paired up/gate kernel: any nrc_x, no 16-row granularity
     } else if (tA == GGML_TYPE_IQ4_XS || tA == GGML_TYPE_Q4_K) {
         slab_gran = (ne01 % 4 == 0) ? 4 : ((ne01 % 2 == 0) ? 2 : slab_gran);
     }
@@ -1774,6 +1839,46 @@ extern "C" bool ggml_iqk_try_dense_up_gate_slab(
             if (iqk_first_engagement(logged_dense, tA)) {
                 fprintf(stderr, "[iqk] ACTIVE: fused flat-slab dense up+gate+clamp+SwiGLU (type=%d limit=%.4g n_tok=1)\n",
                         tA, (double) limit);
+            }
+        }
+        return true;
+    }
+
+    // Small multi-token (2..8): thread-private stack activation, zero internal barriers.
+    if (ne11 <= 8 && (size_t) ne11 * act_row <= 32768 && !dst_aliases_inputs) {
+        alignas(64) char stack_qact[32768];
+        if (iqk_dequant_type(tA, (int) ne11) != tA) {
+            return false;
+        }
+        if (!iqk_moe_fused_up_gate_rows(ne01, ne11, ne10, (int) ne11, (int) GGML_UNARY_OP_SILU,
+                tA, Wu->data, Wg->data, Wu->nb[1],
+                activation_type, stack_qact, act_row,
+                (float *) glu->data, glu->nb[1], glu->nb[2],
+                nullptr, limit, 0, 0)) {
+            return false;
+        }
+        const int64_t units_total = ne01 / slab_gran;
+        const int64_t u0 = (units_total * ith) / nth;
+        const int64_t u1 = (units_total * (ith + 1)) / nth;
+        if (u0 < u1) {
+            for (int64_t r = 0; r < ne11; ++r) {
+                iqk_quantize_activation(activation_type,
+                        (const float *)((const char *) src1->data + r * src1->nb[1]),
+                        stack_qact + (size_t) r * act_row, ne10);
+            }
+            if (!iqk_moe_fused_up_gate_rows(ne01, ne11, ne10, (int) ne11, (int) GGML_UNARY_OP_SILU,
+                    tA, Wu->data, Wg->data, Wu->nb[1],
+                    activation_type, stack_qact, act_row,
+                    (float *) glu->data, glu->nb[1], glu->nb[2],
+                    nullptr, limit, u0 * slab_gran, (u1 - u0) * slab_gran)) {
+                GGML_ABORT("IQK dense fused up-gate small-multi-tok preflight mismatch");
+            }
+        }
+        if (ith == 0) {
+            static std::atomic<uint64_t> logged_dense_sm{0};
+            if (iqk_first_engagement(logged_dense_sm, tA)) {
+                fprintf(stderr, "[iqk] ACTIVE: fused flat-slab dense up+gate+clamp+SwiGLU (type=%d limit=%.4g n_tok=%lld stack)\n",
+                        tA, (double) limit, (long long) ne11);
             }
         }
         return true;
@@ -1892,7 +1997,15 @@ extern "C" IQK_API bool iqk_mxfp4_zmm_enabled(void) {
     return false;
 }
 
+extern "C" IQK_API bool iqk_nvfp4_enabled(void) {
+    return false;
+}
+
 extern "C" IQK_API bool iqk_cpu_fused_upgate_quants_enabled(void) {
+    return false;
+}
+
+extern "C" IQK_API bool iqk_cpu_q8_0_dense_upgate_enabled(void) {
     return false;
 }
 

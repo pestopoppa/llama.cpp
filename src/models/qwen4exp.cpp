@@ -901,13 +901,24 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
     }
 
     // every token of a block gets the block score; the budget is whole blocks, so top-k cuts on a block boundary
-    ggml_tensor * expanded = ggml_get_rows(ctx0,
-            ggml_cont(ctx0, ggml_permute(ctx0, score, 1, 0, 2, 3)), inp->cell_blk);
-    expanded = ggml_cont(ctx0, ggml_permute(ctx0, expanded, 1, 0, 2, 3));
+    ggml_tensor * expanded;
+    if (n_tps == 1) {
+        // [n_blocks, 1, n_stream] -> [1, n_blocks, n_stream] is already contiguous (zero-copy reshape)
+        ggml_tensor * score_t = ggml_reshape_3d(ctx0, score, 1, n_blocks, n_stream);
+        expanded = ggml_get_rows(ctx0, score_t, inp->cell_blk);
+        expanded = ggml_reshape_3d(ctx0, expanded, n_kv, 1, n_stream);
+    } else {
+        expanded = ggml_get_rows(ctx0,
+                ggml_cont(ctx0, ggml_permute(ctx0, score, 1, 0, 2, 3)), inp->cell_blk);
+        expanded = ggml_cont(ctx0, ggml_permute(ctx0, expanded, 1, 0, 2, 3));
+    }
 
     if (blk_bias) {
-        // flash attention keeps the mask in f16; the scores are f32
-        ggml_tensor * mask = kq_mask->type == GGML_TYPE_F32 ? kq_mask : ggml_cast(ctx0, kq_mask, GGML_TYPE_F32);
+        // flash attention keeps the mask in f16; hoist the F16->F32 cast once across all QSA layers
+        if (qsa_mask_f32 == nullptr) {
+            qsa_mask_f32 = kq_mask->type == GGML_TYPE_F32 ? kq_mask : ggml_cast(ctx0, kq_mask, GGML_TYPE_F32);
+        }
+        ggml_tensor * mask = qsa_mask_f32;
         expanded = ggml_add(ctx0, expanded, ggml_reshape_3d(ctx0, mask, n_kv, n_tps, n_stream));
     } else {
         expanded = ggml_add(ctx0, expanded, inp->bias);

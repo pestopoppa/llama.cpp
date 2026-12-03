@@ -53,12 +53,21 @@ IQK_API int iqk_dequant_type(int type, int Ny);
 IQK_API bool iqk_q8_0_zmm_enabled(void);
 IQK_API int  iqk_q8_0_zmm_repack_min_ny(void);
 IQK_API bool iqk_mxfp4_zmm_enabled(void);
+IQK_API bool iqk_nvfp4_enabled(void);
 IQK_API int  iqk_parse_cpu_fused_upgate_mode(const char * swiglu_env, const char * quants_env);
 IQK_API int  iqk_cpu_fused_upgate_quants_mode(void);
+IQK_API bool iqk_cpu_q8_0_dense_upgate_enabled(void);
 IQK_API bool iqk_cpu_fused_upgate_allows(int mode, bool is_moe, int typeA);
 IQK_API bool iqk_cpu_fused_upgate_quants_enabled(void);
 
 IQK_API bool iqk_mxfp4_zmm_up_gate_rows(long Nx, long Ny, long ne00, int ne11,
+        const void * Aup, const void * Agate, long strideA,
+        const void * B, long strideB,
+        float * C, long nb1, long nb2,
+        const void * vrow_mapping, float limit,
+        long first_x, long nrc_x);
+
+IQK_API bool iqk_nvfp4_zmm_up_gate_rows(long Nx, long Ny, long ne00, int ne11,
         const void * Aup, const void * Agate, long strideA,
         const void * B, long strideB,
         float * C, long nb1, long nb2,
