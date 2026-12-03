@@ -608,6 +608,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_ex(const int device, co
         gqa_ratio_eff *= 2;
     }
 
+    float logit_softcap = 0.0f;
+    memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+    bool force_tile = false; // C6-HIP-FA-F16-HS
+
     switch (K->ne[0]) {
         case  40:
         case  64:
@@ -621,23 +625,31 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_ex(const int device, co
                 return BEST_FATTN_KERNEL_NONE;
             }
             break;
+        // C6-HIP-FA-F16-HS: the MMA kernels for 192/320/512/576 need a fixed GQA grouping. Shapes where it
+        // cannot apply (gqa=1, no mask, ALiBi, unpadded KV, non-dividing ratio, 192/192) run on the
+        // generic tile kernel (ncols2 = 1/2/4/8 path) for an f16 KV cache instead of returning NONE.
         case 192:
-            if (V->ne[0] != 128 || !gqa_opt_applies) {
+            if (V->ne[0] == 192) {
+                force_tile = true; // tile-only instance; no softcap variant compiled for DV=192
+                if (logit_softcap != 0.0f) {
+                    return BEST_FATTN_KERNEL_NONE;
+                }
+                break;
+            }
+            if (V->ne[0] != 128) {
                 return BEST_FATTN_KERNEL_NONE;
             }
-            if (gqa_ratio % 8 != 0) {
-                return BEST_FATTN_KERNEL_NONE;
-            }
-            if (GGML_CUDA_CC_IS_AMD(cc) && Q->ne[1] * int64_t(gqa_ratio_eff) > 256) {
-                return BEST_FATTN_KERNEL_NONE;
+            if (!gqa_opt_applies || gqa_ratio % 8 != 0 ||
+                (GGML_CUDA_CC_IS_AMD(cc) && Q->ne[1] * int64_t(gqa_ratio_eff) > 256)) {
+                force_tile = true;
             }
             break;
         case 320:
-            if (V->ne[0] != 256 || !gqa_opt_applies) {
+            if (V->ne[0] != 256) {
                 return BEST_FATTN_KERNEL_NONE;
             }
-            if (gqa_ratio % 32 != 0) {
-                return BEST_FATTN_KERNEL_NONE;
+            if (!gqa_opt_applies || gqa_ratio % 32 != 0) {
+                force_tile = true;
             }
             break;
         case 512:
@@ -645,7 +657,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_ex(const int device, co
                 return BEST_FATTN_KERNEL_NONE;
             }
             if (!gqa_opt_applies) {
-                return BEST_FATTN_KERNEL_NONE;
+                force_tile = true;
             }
             break;
         case 576:
@@ -653,7 +665,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_ex(const int device, co
                 return BEST_FATTN_KERNEL_NONE;
             }
             if (!gqa_opt_applies) {
-                return BEST_FATTN_KERNEL_NONE;
+                force_tile = true;
             }
             break;
         default:
@@ -680,8 +692,6 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_ex(const int device, co
             return BEST_FATTN_KERNEL_NONE;
         }
         // the logit softcap kernels are compiled for these head sizes only
-        float logit_softcap;
-        memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
         if (logit_softcap != 0.0f && Q->ne[0] != 128 && Q->ne[0] != 256) {
             return BEST_FATTN_KERNEL_NONE;
         }
@@ -691,6 +701,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_ex(const int device, co
     // GGML_CUDA_FA_GQA_VERIFY=0 restores the C6 selection below.
     if (ggml_cuda_fattn_gqa_verify_applicable(device, dst)) {
         return BEST_FATTN_KERNEL_GQA_VERIFY;
+    }
+
+    if (force_tile) {
+        // C6-HIP-FA-F16-HS: scope is the f16 KV cache only.
+        if (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        return BEST_FATTN_KERNEL_TILE;
     }
 
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:
@@ -821,7 +839,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 // Host-side mirror of the compile-time NO_DEVICE_CODE stubs of the FA kernels. A stub traps the device
 // (no_device_code -> __trap -> HSA exception 0x1016 on ROCm) and can never produce a result, so a selection that lands
 // on one is a defect. The conditions below are copied from the kernel bodies and must be kept in sync with them:
-//   fattn-tile.cuh   flash_attn_tile:   GGML_USE_WMMA_FATTN && ncols2 != 1 && DV not in {40,72,512} && !(192/128) && !(320/256),
+//   fattn-tile.cuh   flash_attn_tile:   GGML_USE_WMMA_FATTN && ncols2 != 1 && DV not in {40,72,512} && !(192/128 or 192/192) && !(320/256),
 //                                       or softcap && DV not in {128,256,512}
 //   fattn-wmma-f16.cu flash_attn_ext_f16: whole body needs GGML_HIP_ROCWMMA_FATTN && GGML_USE_WMMA_FATTN (HIP);
 //                                       softcap && D not in {128,256}
@@ -855,11 +873,13 @@ static int ggml_cuda_fattn_tile_ncols2(const int cc, const ggml_tensor * dst) {
     const int gqa_ratio = Q->ne[2] / K->ne[2];
     const int gqa_limit = GGML_CUDA_CC_IS_NVIDIA(cc) && gqa_ratio <= 4 && DV <= 256 ? 16 : INT_MAX;
     const bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && Q->ne[1] <= gqa_limit && K->ne[1] % FATTN_KQ_STRIDE == 0;
+    // Mirrors launch_fattn_tile_switch_ncols2 (fattn-tile.cuh). C6-HIP-FA-F16-HS: 320 and 192 fall through to the
+    // generic path, which now covers every head size with an ncols2 = 1 fallback.
     if (DKQ == 320) {
 #ifdef GGML_USE_HIP
-        return use_gqa_opt && gqa_ratio % 32 == 0 ? 32 : 0;
+        if (use_gqa_opt && gqa_ratio % 32 == 0) { return 32; }
 #else
-        return use_gqa_opt && gqa_ratio % 16 == 0 ? 16 : 0;
+        if (use_gqa_opt && gqa_ratio % 16 == 0) { return 16; }
 #endif
     }
     if (DKQ == 576) {
@@ -869,15 +889,12 @@ static int ggml_cuda_fattn_tile_ncols2(const int cc, const ggml_tensor * dst) {
     if (DKQ == 192) {
         if (use_gqa_opt && gqa_ratio % 16 == 0) { return 16; }
         if (use_gqa_opt && gqa_ratio %  8 == 0) { return  8; }
-        return 0;
     }
-    if (DKQ <= 512) {
-        if (use_gqa_opt && gqa_ratio % 8 == 0) { return 8; }
-        if (use_gqa_opt && gqa_ratio % 4 == 0) { return 4; }
-        if (use_gqa_opt && gqa_ratio % 2 == 0) { return 2; }
-        if (DV <= 256) { return 1; }
-    }
-    return 0;
+    GGML_UNUSED(DV);
+    if (use_gqa_opt && gqa_ratio % 8 == 0) { return 8; }
+    if (use_gqa_opt && gqa_ratio % 4 == 0) { return 4; }
+    if (use_gqa_opt && gqa_ratio % 2 == 0) { return 2; }
+    return 1;
 }
 
 // nullptr if `kernel` has real device code for dst on `device`, else why it is a stub.
@@ -897,7 +914,7 @@ static const char * ggml_cuda_fattn_kernel_stub_why(const int device, const best
                 return "tile: no ncols2 variant";
             }
             if (ggml_cuda_fattn_wmma_macro_on_device(cc) && ncols2 != 1 && DV != 40 && DV != 72 && DV != 512 &&
-                    !(DKQ == 192 && DV == 128) && !(DKQ == 320 && DV == 256)) {
+                    !(DKQ == 192 && (DV == 128 || DV == 192)) && !(DKQ == 320 && DV == 256)) {
                 return "tile: ncols2>1 compiled out (GGML_USE_WMMA_FATTN)";
             }
             if (softcap && !(DV == 128 || DV == 256 || DV == 512)) {

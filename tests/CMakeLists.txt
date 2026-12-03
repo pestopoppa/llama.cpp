@@ -487,6 +487,7 @@ endif()
 llama_build_and_test(test-backend-ops.cpp)
 if (GGML_HIP)
     llama_build_and_test(test-ssm-conv-fusion-hip.cpp)
+    llama_build_and_test(test-binbcast-size1-stride.cpp)
     add_executable(test-i8pc-f16-direct test-i8pc-f16-direct.cpp)
     target_link_libraries(test-i8pc-f16-direct PRIVATE ggml ggml-hip)
     llama_test_cmd(${CMAKE_COMMAND} NAME test-i8pc-f16-direct LABEL gpu ARGS
@@ -495,6 +496,10 @@ if (GGML_HIP)
         -P ${CMAKE_CURRENT_SOURCE_DIR}/test-i8pc-f16-direct.cmake)
 endif()
 llama_build_and_test(test-fused-decode-prev-logits.cpp) # FUSED-DECODE-ZERO-ROW-LOGITS guard
+llama_build(test-fused-decode-zero-row-logits.cpp)
+target_include_directories(test-fused-decode-zero-row-logits PRIVATE ${PROJECT_SOURCE_DIR}/src)
+llama_build(test-df2-snapshot-slot.cpp)
+target_include_directories(test-df2-snapshot-slot PRIVATE ${PROJECT_SOURCE_DIR}/src)
 llama_build_and_test(test-moe-fused-upgate.cpp) # CH-19 Q8_0 opt-in; external gate checks ACTIVE marker
 llama_build_and_test(test-mm-sibling-fuse.cpp) # AK-Q38FN-CPU-GDNPROJ-FUSE: fused sibling MUL_MAT bit-exact vs stock
 llama_build_and_test(test-mm-smalln.cpp) # GGML_Q0_RM4 (C20 default ON) bit-identical vs the two-row tails

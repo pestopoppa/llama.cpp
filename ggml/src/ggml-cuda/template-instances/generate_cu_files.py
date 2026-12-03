@@ -68,6 +68,9 @@ for head_size_kq in HEAD_SIZES_KQ:
     head_size_v = HEAD_SIZES_V_OVERRIDE.get(head_size_kq, head_size_kq)
     with open(f"fattn-tile-instance-dkq{head_size_kq}-dv{head_size_v}.cu", "w") as f:
         f.write(SOURCE_FATTN_TILE.format(head_size_kq=head_size_kq, head_size_v=head_size_v))
+    if head_size_kq == 192 and head_size_v != 192:  # C6-HIP-FA-F16-HS
+        with open("fattn-tile-instance-dkq192-dv192.cu", "w") as f:
+            f.write(SOURCE_FATTN_TILE.format(head_size_kq=192, head_size_v=192))
 
 for type_k in TYPES_KV:
     for type_v in TYPES_KV:
