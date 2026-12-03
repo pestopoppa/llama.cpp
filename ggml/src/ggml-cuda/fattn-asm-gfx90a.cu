@@ -585,6 +585,57 @@ static __global__ void fa_ck_o_f16_to_f32(const half * __restrict__ src, const i
     }
 }
 
+// Wave 32B (AITER 4c): vectorized q8_0 -> f16/bf16 BSHD. 1 thread = 4 elements (8 threads per 32-elem block), no
+// integer div/mod: grid.x = row s, grid.y = head group, threadIdx.x = (head in group, lane in head-row).
+// block_q8_0 is 34 B (2-B aligned only): d and the 4 qs bytes are read as uint16 pairs; dst store is one aligned uint2.
+template <int D, bool BF16>
+static __global__ void __launch_bounds__(256, 4) fa_q8_0_cvt_bshd_vec(
+        const char * __restrict__ src, const int64_t nb1, const int64_t nb2, const int n_heads, void * __restrict__ dst_) {
+    constexpr int TPR = D / 4;   // threads per head-row
+    constexpr int HPB = 256 / TPR;
+    const int     lane = threadIdx.x % TPR;
+    const int     h    = (int) blockIdx.y * HPB + (int) threadIdx.x / TPR;
+    if (h >= n_heads) {
+        return;
+    }
+    const int64_t s = blockIdx.x;
+    const char *  blk = src + s*nb1 + (int64_t) h*nb2 + (int64_t) (lane >> 3) * (int64_t) sizeof(block_q8_0);
+    const uint16_t * w = (const uint16_t *) blk;      // w[0] = d, w[1+2k], w[2+2k] = qs pairs
+    const int      q = 1 + (lane & 7) * 2;
+    const uint32_t u = (uint32_t) w[q] | ((uint32_t) w[q + 1] << 16);
+    const float    scale = __half2float(__ushort_as_half(w[0]));
+    uint32_t r[2];
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const float a = (float) (int8_t) (u >> (16*k));
+        const float b = (float) (int8_t) (u >> (16*k + 8));
+        if constexpr (BF16) {
+            r[k] = (uint32_t) fa_asm_f32_to_bf16_rne(scale * a) | ((uint32_t) fa_asm_f32_to_bf16_rne(scale * b) << 16);
+        } else {
+            r[k] = (uint32_t) __half_as_ushort(__float2half_rn(scale * a)) |
+                   ((uint32_t) __half_as_ushort(__float2half_rn(scale * b)) << 16);
+        }
+    }
+    uint2 * out = (uint2 *) ((char *) dst_ + (((int64_t) s*n_heads + h) * D + (int64_t) lane*4) * 2);
+    *out = make_uint2(r[0], r[1]);
+}
+
+template <int D, bool BF16>
+static void fa_q8_0_cvt_vec_launch(const char * src, const int64_t nb1, const int64_t nb2, const int n_heads,
+                                   const int64_t n_rows, void * dst, cudaStream_t stream) {
+    if (n_rows <= 0 || n_heads <= 0) {
+        return;
+    }
+    constexpr int HPB = 256 / (D / 4);
+    const dim3 grid((unsigned) n_rows, (unsigned) ((n_heads + HPB - 1) / HPB));
+    fa_q8_0_cvt_bshd_vec<D, BF16><<<grid, 256, 0, stream>>>(src, nb1, nb2, n_heads, dst);
+}
+
+static bool fa_cvt_vec_enabled() {
+    static const bool e = fa_asm_env_flag("GGML_HIP_FA_CVT_VEC", true);
+    return e;
+}
+
 constexpr int FA_ASM_CVT_BLOCK = 256;
 
 int64_t fa_asm_cvt_blocks(const int64_t n) {
@@ -608,7 +659,11 @@ void fa_asm_convert(const ggml_tensor * t, const int64_t n_rows, uint16_t * dst,
             fa_asm_to_bf16_bshd<uint16_t><<<grid, FA_ASM_CVT_BLOCK, 0, stream>>>(src, t->nb[1], t->nb[2], n_heads, n, dst);
             break;
         case GGML_TYPE_Q8_0:
-            fa_asm_q8_0_to_bf16_bshd<<<grid, FA_ASM_CVT_BLOCK, 0, stream>>>(src, t->nb[1], t->nb[2], n_heads, n, dst);
+            if (fa_cvt_vec_enabled()) {
+                fa_q8_0_cvt_vec_launch<FA_ASM_D, true>(src, t->nb[1], t->nb[2], n_heads, n_rows, dst, stream);
+            } else {
+                fa_asm_q8_0_to_bf16_bshd<<<grid, FA_ASM_CVT_BLOCK, 0, stream>>>(src, t->nb[1], t->nb[2], n_heads, n, dst);
+            }
             break;
         default:
             GGML_ABORT("fa_asm_convert: unsupported type %s", ggml_type_name(t->type));
@@ -794,8 +849,13 @@ static bool fa_ck_hd256_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
         k_f16.alloc((size_t) n);
         v_f16.alloc((size_t) n);
         const dim3 grid((unsigned) fa_asm_cvt_blocks(n));
-        fa_ck_q8_0_to_f16_bshd<<<grid, FA_ASM_CVT_BLOCK, 0, stream>>>((const char *) K->data, K->nb[1], K->nb[2], (int) H_kv, n, k_f16.ptr);
-        fa_ck_q8_0_to_f16_bshd<<<grid, FA_ASM_CVT_BLOCK, 0, stream>>>((const char *) V->data, V->nb[1], V->nb[2], (int) H_kv, n, v_f16.ptr);
+        if (fa_cvt_vec_enabled()) {
+            fa_q8_0_cvt_vec_launch<FA_CK_D, false>((const char *) K->data, K->nb[1], K->nb[2], (int) H_kv, L, k_f16.ptr, stream);
+            fa_q8_0_cvt_vec_launch<FA_CK_D, false>((const char *) V->data, V->nb[1], V->nb[2], (int) H_kv, L, v_f16.ptr, stream);
+        } else {
+            fa_ck_q8_0_to_f16_bshd<<<grid, FA_ASM_CVT_BLOCK, 0, stream>>>((const char *) K->data, K->nb[1], K->nb[2], (int) H_kv, n, k_f16.ptr);
+            fa_ck_q8_0_to_f16_bshd<<<grid, FA_ASM_CVT_BLOCK, 0, stream>>>((const char *) V->data, V->nb[1], V->nb[2], (int) H_kv, n, v_f16.ptr);
+        }
         CUDA_CHECK(cudaGetLastError());
     }
 

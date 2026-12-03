@@ -2990,9 +2990,16 @@ static void gv_run(
         }
         const int nrt_grid = (nrt + mt - 1) / mt;
         static const int wg3_env = gv_env_int("GGML_HIP_VATTN_RF7_WG3", 0);
-        const int wg_per_cu = (mt == 3) ? 1 : ((mt == 1 && prec == 0 && wg3_env != 0) ? 3 : 2);
-        // resident round (1 WG/CU for multi-tile 512-reg mode, 2 WG/CU for single-tile), >= 4 chunks per wave
-        int n_splits = gv_splits_env() > 0 ? gv_splits_env() :
+        // Wave 33: 1 WG/CU for mt==1 at long context (n_kv>=16384) eliminates L2/HBM split contention
+        // (+7.7%..+16.1% contig, +14.6%..+25.2% strided on 27B/35B d=32k..128k). GGML_HIP_VATTN_RF7_WG1=0 reverts.
+        static const int wg1_env = gv_env_int("GGML_HIP_VATTN_RF7_WG1", 1);
+        const int wg_per_cu = (mt == 3) ? 1
+            : ((mt == 1 && prec == 0 && wg3_env != 0) ? 3
+            : ((mt == 1 && prec == 0 && wg1_env != 0 && n_kv >= 16384) ? 1 : 2));
+        // resident round (1 WG/CU for multi-tile 512-reg mode and long-context single-tile, 2 WG/CU otherwise), >= 4 chunks per wave
+        static const int rf7_splits_env = gv_env_int("GGML_HIP_VATTN_RF7_SPLITS", 0);
+        const int forced_splits = rf7_splits_env > 0 ? rf7_splits_env : gv_splits_env();
+        int n_splits = forced_splits > 0 ? forced_splits :
             std::min(std::max(1, (wg_per_cu * nsm) / (n_head_kv * nrt_grid * n_vseq)), std::max(1, n_chunks / (4 * GV7_WAVES)));
         n_splits = std::max(1, std::min(n_splits, std::min(n_chunks, GV_D)));
         const int chunks_per_split = (n_chunks + n_splits - 1) / n_splits;

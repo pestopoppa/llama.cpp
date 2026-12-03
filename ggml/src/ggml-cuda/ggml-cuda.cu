@@ -68,6 +68,7 @@
 #include "ggml-cuda/tsembd.cuh"
 #include "ggml-cuda/topk-moe.cuh"
 #include "ggml-cuda/topk-moe-asm-gfx90a.cuh"
+#include "ggml-cuda/i8gemm-asm-gfx90a.cuh"
 #include "ggml-cuda/hc-fuse.cuh"
 #include "ggml-cuda/unary.cuh"
 #include "ggml-cuda/upscale.cuh"
@@ -2630,6 +2631,10 @@ static bool ggml_cuda_i8pc_f16_direct_overlap(const ggml_tensor * a, const ggml_
 }
 
 static bool ggml_cuda_try_i8pc_f16_direct(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    // Wave 32A: opt-in AITER i8gemm asm (GGML_HIP_I8GEMM_ASM=1) ahead of the f16 staging; covers n >= MIN_M (33).
+    if (ggml_cuda_try_i8gemm_asm(ctx, dst)) {
+        return true;
+    }
     static const bool enabled = [] {
         const char * env = getenv("GGML_HIP_I8PC_F16_DIRECT");
         if (env && *env) {

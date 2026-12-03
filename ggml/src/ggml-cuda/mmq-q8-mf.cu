@@ -89,6 +89,7 @@
 #include "mmq-q8-mf.cuh"
 #include "mmq-q8-m1.cuh"
 #include "mmq-q8-w8.cuh"
+#include "i8gemm-asm-gfx90a.cuh"
 #include "ak-tf2.cuh"
 
 #include "quantize.cuh"
@@ -1576,6 +1577,7 @@ static void q8pc_unpack_inplace(char * data, const int64_t N, const int64_t K, c
 
 void ggml_cuda_q8ip_before_write(ggml_tensor * t, size_t offset, size_t size, cudaStream_t stream) {
     ggml_cuda_q8w8_invalidate((const char *) t->data + offset, size);   // Q8W8 design 5 packed-copy cache
+    ggml_cuda_i8gemm_asm_invalidate((const char *) t->data + offset, size);   // i8gemm asm BpreShuffle cache
     if (!ggml_cuda_q8ip_any()) {
         return;
     }
@@ -1675,6 +1677,7 @@ void ggml_cuda_q8ip_after_write(ggml_tensor * t, size_t offset, size_t size, boo
 
 void ggml_cuda_q8ip_forget_range(const void * base, size_t size) {
     ggml_cuda_q8w8_invalidate(base, size);   // Q8W8 design 5 packed-copy cache
+    ggml_cuda_i8gemm_asm_invalidate(base, size);   // i8gemm asm BpreShuffle cache
     if (!ggml_cuda_q8ip_any()) {
         std::lock_guard<std::mutex> lk(q8ip_mu);
         q8ip_progress.clear();
