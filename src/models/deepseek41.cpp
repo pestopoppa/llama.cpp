@@ -1296,6 +1296,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_compressed_attention(
             n_head >= 8 && (n_head % 8) == 0 &&
             raw_k->ne[1] == 1 &&
             nt >= 1 && nt <= 32 &&
+            (nt == 1 || raw_k->ne[3] == nt) &&
             fa_split_kv_override != 1 &&
             hparams.f_max_alibi_bias == 0.0f &&
             fa_sparse_topk == nullptr;
