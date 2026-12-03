@@ -6,6 +6,8 @@
 #include "llama-lsa-cpu.h"
 #include "llama-memory.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <unordered_map>
 #include <vector>
 
@@ -13,6 +15,143 @@ struct llama_cparams;
 struct llama_hparams;
 struct llama_model;
 struct llama_context;
+
+//
+// KPF-32: sequence-affine KV cell allocator (header-only so it can be unit-tested on a bare llama_kv_cells)
+//
+// each sequence owns an N-cell chunk aligned to N (head) and appends at a cursor inside it; when the chunk is
+// exhausted a fresh, completely empty aligned chunk (not owned by another sequence) is claimed. find() only
+// ever hands out empty cells and only commits state on success; on failure the caller falls back to first-fit.
+//
+
+struct llama_kv_affine {
+    static constexpr uint32_t NONE = UINT32_MAX;
+
+    uint32_t chunk = 0; // N (cells), 0 = off
+
+    std::vector<uint32_t> head;   // [LLAMA_MAX_SEQ] start cell of the sequence's current chunk (NONE = unset)
+    std::vector<uint32_t> cursor; // [LLAMA_MAX_SEQ] next cell to try inside that chunk
+
+    void init(uint32_t n) {
+        chunk = n;
+        head  .assign(LLAMA_MAX_SEQ, NONE);
+        cursor.assign(LLAMA_MAX_SEQ, NONE);
+    }
+
+    bool enabled() const { return chunk > 0; }
+
+    void reset_all() {
+        std::fill(head.begin(),   head.end(),   NONE);
+        std::fill(cursor.begin(), cursor.end(), NONE);
+    }
+
+    void reset(llama_seq_id s) {
+        if (s >= 0 && (size_t) s < head.size()) {
+            head[s] = cursor[s] = NONE;
+        }
+    }
+
+    // cells inside the chunk were freed (partial seq_rm): rescan the chunk from its start
+    void rewind(llama_seq_id s) {
+        if (s >= 0 && (size_t) s < head.size() && head[s] != NONE) {
+            cursor[s] = head[s];
+        }
+    }
+
+    void rewind_all() {
+        for (size_t s = 0; s < head.size(); ++s) {
+            cursor[s] = head[s];
+        }
+    }
+
+    // collect n empty cells from [from, end) into out (cont: a contiguous run); returns true when n were found
+    static bool take(const llama_kv_cells & cells, uint32_t from, uint32_t end, uint32_t n, bool cont, std::vector<uint32_t> & out) {
+        if (cont) {
+            uint32_t run = 0;
+            for (uint32_t i = from; i < end; ++i) {
+                run = cells.is_empty(i) ? run + 1 : 0;
+                if (run == n) {
+                    for (uint32_t j = i + 1 - n; j <= i; ++j) {
+                        out.push_back(j);
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+        for (uint32_t i = from; i < end && out.size() < n; ++i) {
+            if (cells.is_empty(i)) {
+                out.push_back(i);
+            }
+        }
+        return out.size() == n;
+    }
+
+    // place n_tokens of sequence s; out is cleared and holds the cells on success
+    bool find(const llama_kv_cells & cells, llama_seq_id s, uint32_t n_tokens, bool cont, std::vector<uint32_t> & out) {
+        out.clear();
+
+        const uint32_t N    = chunk;
+        const uint32_t size = cells.size();
+
+        if (N == 0 || s < 0 || (size_t) s >= head.size() || n_tokens == 0 || n_tokens > N || size < N) {
+            return false;
+        }
+
+        const uint32_t h = head[s];
+
+        // 1) the sequence's current chunk, from its cursor
+        if (h != NONE && h + N <= size) {
+            const uint32_t c = cursor[s] == NONE || cursor[s] < h || cursor[s] > h + N ? h : cursor[s];
+            if (take(cells, c, h + N, n_tokens, cont, out)) {
+                cursor[s] = out.back() + 1;
+                return true;
+            }
+            if (cont) {
+                out.clear(); // a contiguous run cannot straddle two chunks
+            }
+        }
+
+        // 2) claim the first completely empty aligned chunk that no other sequence owns
+        const uint32_t n_chunks = size / N;
+
+        std::vector<bool> owned(n_chunks, false);
+        for (size_t o = 0; o < head.size(); ++o) {
+            if (head[o] != NONE && head[o] % N == 0 && head[o] / N < n_chunks) {
+                owned[head[o] / N] = true;
+            }
+        }
+
+        for (uint32_t k = 0; k < n_chunks; ++k) {
+            if (owned[k]) {
+                continue;
+            }
+            const uint32_t c0 = k*N;
+            bool empty = true;
+            for (uint32_t i = c0; i < c0 + N; ++i) {
+                if (!cells.is_empty(i)) {
+                    empty = false;
+                    break;
+                }
+            }
+            if (!empty) {
+                continue;
+            }
+
+            const size_t have = out.size(); // non-cont: tail of the old chunk already taken
+            if (take(cells, c0, c0 + N, n_tokens - (uint32_t) have, cont, out)) {
+                head[s]   = c0;
+                cursor[s] = out.back() + 1;
+                return true;
+            }
+            out.resize(have);
+        }
+
+        // 3) fragmented / near capacity: no state change, caller falls back to first-fit
+        out.clear();
+        return false;
+    }
+};
 
 //
 // llama_kv_cache
@@ -293,6 +432,10 @@ public:
     // return empty slot_info on failure
     slot_info find_slot(const llama_ubatch & ubatch, bool cont) const;
 
+    // KPF-32: enable the affine chunk allocator (n cells, 0 = off); takes effect only for n_stream == 1 && n_seq_max > 1
+    void set_affine_chunk(uint32_t n);
+    uint32_t get_affine_chunk() const { return affine.chunk; }
+
     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
     void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
 
@@ -441,6 +584,9 @@ private:
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
     std::vector<uint32_t> v_heads;
+
+    // KPF-32: per-sequence chunk head/cursor; like v_heads, not part of the KV state (find_slot is const)
+    mutable llama_kv_affine affine;
 
     // TODO: temporary until we refactor to be able to share the same cells between 2 kv caches [TAG_KV_CACHE_SHARE_CELLS]
     llama_kv_cache * other;

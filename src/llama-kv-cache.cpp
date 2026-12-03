@@ -607,10 +607,19 @@ llama_kv_cache::kv_accounting llama_kv_cache::get_kv_accounting() const {
     return result;
 }
 
+void llama_kv_cache::set_affine_chunk(uint32_t n) {
+    // unified (single stream) and shared by more than one sequence only; otherwise legacy first-fit
+    affine.init(n > 0 && n_stream == 1 && n_seq_max > 1 ? n : 0);
+}
+
 void llama_kv_cache::clear(bool data) {
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
+    }
+
+    if (affine.enabled()) {
+        affine.reset_all();
     }
 
     for (auto & [_, st] : lsa_states) {
@@ -656,6 +665,15 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 
     if (p1 < 0) {
         p1 = std::numeric_limits<llama_pos>::max();
+    }
+
+    if (affine.enabled()) {
+        const bool all = p0 == 0 && p1 == std::numeric_limits<llama_pos>::max();
+        if (seq_id >= 0) {
+            all ? affine.reset(seq_id) : affine.rewind(seq_id);
+        } else {
+            all ? affine.reset_all() : affine.rewind_all();
+        }
     }
 
     if (seq_id >= 0) {
@@ -1323,6 +1341,22 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
         if (n_tokens > cells.size()) {
             LLAMA_LOG_ERROR("%s: n_tokens = %d > size = %u\n", __func__, n_tokens, cells.size());
             return { };
+        }
+
+        // KPF-32: sequence-affine chunk placement (unified KV, n_seq_max > 1, single-sequence ubatch);
+        // on failure (fragmented / near capacity) fall through to the unchanged first-fit search below
+        if (affine.enabled() && n_stream == 1 && ubatch.n_seqs_unq == 1) {
+            bool single = true;
+            for (uint32_t i = 0; i < n_tokens; ++i) {
+                if (ubatch.n_seq_id[i] != 1 || ubatch.seq_id[i][0] != seq_id) {
+                    single = false;
+                    break;
+                }
+            }
+            if (single && affine.find(cells, seq_id, n_tokens, cont, res.idxs[s])) {
+                continue;
+            }
+            res.idxs[s].clear();
         }
 
         uint32_t n_tested = 0;

@@ -5177,7 +5177,8 @@ static const char * ggml_backend_cpu_repack_buffer_type_get_name(ggml_backend_bu
 // [DS41-W-25] opt-in explicit NUMA interleave for CPU_REPACK buffers (GGML_CPU_REPACK_NUMA_INTERLEAVE=1, Linux).
 // Buffer = anonymous private mmap (page-rounded) + raw SYS_mbind(MPOL_INTERLEAVE, online nodes, MPOL_MF_STRICT)
 // before first touch, so repacked weights are page-interleaved across nodes regardless of which thread repacks.
-// No libnuma dependency. Default OFF: the legacy CPU (aligned_malloc) buffer path below is untouched.
+// GGML_CPU_REPACK_MLOCK=1 independently enables mmap + best-effort mlock, after any mbind.
+// No libnuma dependency. Both default OFF: the legacy CPU (aligned_malloc) path below is untouched.
 #if defined(__linux__)
 #ifndef MPOL_INTERLEAVE
 #define MPOL_INTERLEAVE 3
@@ -5191,10 +5192,16 @@ struct ggml_cpu_repack_numa_ctx {
     size_t mmap_size;
     size_t req_size;
     bool   is_mmap;
+    bool   is_mlocked;
 };
 
 static bool ggml_cpu_repack_numa_interleave_enabled(void) {
     static const bool on = []() { const char * e = getenv("GGML_CPU_REPACK_NUMA_INTERLEAVE"); return e && atoi(e) != 0; }();
+    return on;
+}
+
+static bool ggml_cpu_repack_mlock_enabled(void) {
+    static const bool on = []() { const char * e = getenv("GGML_CPU_REPACK_MLOCK"); return e && atoi(e) != 0; }();
     return on;
 }
 
@@ -5232,6 +5239,9 @@ static void ggml_cpu_repack_numa_free_buffer(ggml_backend_buffer_t buffer) {
     auto * ctx = (ggml_cpu_repack_numa_ctx *) buffer->context;
     if (ctx) {
         if (ctx->is_mmap && ctx->base) {
+            if (ctx->is_mlocked) {
+                munlock(ctx->base, ctx->mmap_size);
+            }
             munmap(ctx->base, ctx->mmap_size); // never free() an mmap region
         }
         delete ctx;
@@ -5258,7 +5268,7 @@ static ggml_backend_buffer_t ggml_backend_cpu_repack_numa_alloc(ggml_backend_buf
 
 static ggml_backend_buffer_t ggml_backend_cpu_repack_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
 #if defined(__linux__)
-    if (ggml_cpu_repack_numa_interleave_enabled()) {
+    if (ggml_cpu_repack_numa_interleave_enabled() || ggml_cpu_repack_mlock_enabled()) {
         ggml_backend_buffer_t nb = ggml_backend_cpu_repack_numa_alloc(buft, size);
         if (nb != nullptr) {
             return nb;
@@ -5293,14 +5303,25 @@ static ggml_backend_buffer_t ggml_backend_cpu_repack_numa_alloc(ggml_backend_buf
         return nullptr;
     }
 
-    unsigned long nodemask = ggml_cpu_repack_numa_online_mask();
-    const unsigned long maxnode = sizeof(nodemask) * 8 + 1; // kernel consumes maxnode-1 bits
-    if (syscall(SYS_mbind, ptr, mmap_size, MPOL_INTERLEAVE, &nodemask, maxnode, MPOL_MF_STRICT) != 0) {
-        GGML_LOG_WARN("%s: mbind(MPOL_INTERLEAVE, mask=0x%lx) failed (errno %d); buffer keeps default policy\n",
-                      __func__, nodemask, errno);
+    if (ggml_cpu_repack_numa_interleave_enabled()) {
+        unsigned long nodemask = ggml_cpu_repack_numa_online_mask();
+        const unsigned long maxnode = sizeof(nodemask) * 8 + 1; // kernel consumes maxnode-1 bits
+        if (syscall(SYS_mbind, ptr, mmap_size, MPOL_INTERLEAVE, &nodemask, maxnode, MPOL_MF_STRICT) != 0) {
+            GGML_LOG_WARN("%s: mbind(MPOL_INTERLEAVE, mask=0x%lx) failed (errno %d); buffer keeps default policy\n",
+                          __func__, nodemask, errno);
+        }
     }
 
-    auto * ctx = new ggml_cpu_repack_numa_ctx{ ptr, mmap_size, size, true };
+    bool is_mlocked = false;
+    if (ggml_cpu_repack_mlock_enabled()) {
+        is_mlocked = mlock(ptr, mmap_size) == 0;
+        if (!is_mlocked) {
+            GGML_LOG_WARN("%s: mlock(%zu) failed: %s; continuing with unlocked CPU_REPACK buffer\n",
+                          __func__, mmap_size, strerror(errno));
+        }
+    }
+
+    auto * ctx = new ggml_cpu_repack_numa_ctx{ ptr, mmap_size, size, true, is_mlocked };
 
     ggml_backend_buffer_i iface = {};
     iface.free_buffer   = ggml_cpu_repack_numa_free_buffer;
@@ -5315,6 +5336,9 @@ static ggml_backend_buffer_t ggml_backend_cpu_repack_numa_alloc(ggml_backend_buf
 
     ggml_backend_buffer_t buffer = ggml_backend_buffer_init(buft, iface, ctx, size);
     if (buffer == nullptr) {
+        if (is_mlocked) {
+            munlock(ptr, mmap_size);
+        }
         munmap(ptr, mmap_size);
         delete ctx;
     }

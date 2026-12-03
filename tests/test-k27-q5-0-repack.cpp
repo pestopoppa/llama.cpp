@@ -25,6 +25,13 @@
 #include <string>
 #include <vector>
 
+#if defined(__linux__)
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <cerrno>
+#endif
+
 extern "C" {
 int  ggml_repack_q5_0_to_q5_0_4x8(void * dst, const void * src, int64_t nrows, int64_t ne0);
 void ggml_gemv_q5_0_4x8_q8_0_generic(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
@@ -279,6 +286,72 @@ static void bench(int64_t K, int64_t N, int64_t M, std::mt19937 & rng) {
                 tv * 1e-6, gop / tv, tg * 1e-6, tg / tv, td * 1e-6, td / tv);
 }
 
+// RES-VMAB-1(b): isolate cached environment switches from the mbind check.
+static void test_mlock(ggml_backend_buffer_type_t buft) {
+#if defined(__linux__)
+    std::fflush(nullptr);
+    const pid_t pid = fork();
+    K27Q5_CHECK(pid >= 0, "fork mlock check");
+    if (pid < 0) return;
+    if (pid == 0) {
+        const int failures = g_fail;
+        setenv("GGML_CPU_REPACK_NUMA_INTERLEAVE", "0", 1);
+        setenv("GGML_CPU_REPACK_MLOCK", "1", 1);
+        const size_t sz = 1u << 20;
+        ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(buft, sz);
+        K27Q5_CHECK(buffer != nullptr, "mlock alloc 1 MiB");
+        if (buffer) {
+            auto * base = (unsigned char *) ggml_backend_buffer_get_base(buffer);
+            K27Q5_CHECK(base != nullptr, "mlock base");
+            if (base) {
+                K27Q5_CHECK(ggml_backend_buffer_get_size(buffer) == sz, "mlock size");
+                std::memset(base, 0x5A, sz);
+                K27Q5_CHECK(base[0] == 0x5A && base[sz - 1] == 0x5A, "mlock touch");
+                ggml_backend_buffer_clear(buffer, 0);
+                K27Q5_CHECK(base[0] == 0 && base[sz - 1] == 0, "mlock clear");
+                size_t locked_kb = 0;
+                bool found = false, in_mapping = false, lo = false;
+                if (FILE * f = std::fopen("/proc/self/smaps", "r")) {
+                    char line[4096];
+                    while (std::fgets(line, sizeof(line), f)) {
+                        unsigned long start, end;
+                        if (std::sscanf(line, "%lx-%lx", &start, &end) == 2) {
+                            in_mapping = (uintptr_t) base >= start && (uintptr_t) base < end;
+                            found |= in_mapping;
+                        } else if (in_mapping) {
+                            if (std::strncmp(line, "Locked:", 7) == 0) {
+                                std::sscanf(line, "Locked: %zu", &locked_kb);
+                            } else if (std::strncmp(line, "VmFlags:", 8) == 0) {
+                                lo = std::strstr(line, " lo ") != nullptr;
+                            }
+                        }
+                    }
+                    std::fclose(f);
+                }
+                struct rlimit limit = {};
+                const bool have_limit = getrlimit(RLIMIT_MEMLOCK, &limit) == 0;
+                std::printf("  mlock smaps: found=%d Locked: %zu kB, lo=%d, RLIMIT_MEMLOCK=%llu\n",
+                            found, locked_kb, lo, have_limit ? (unsigned long long) limit.rlim_cur : 0);
+                if (lo) {
+                    K27Q5_CHECK(locked_kb >= sz / 1024, "locked mapping covers 1 MiB");
+                } else {
+                    std::printf("  mlock unavailable or smaps inaccessible; allocation remains usable\n");
+                }
+            }
+            ggml_backend_buffer_free(buffer);
+        }
+        std::fflush(nullptr);
+        _exit(g_fail != failures);
+    }
+    int status = 0;
+    pid_t waited;
+    do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
+    K27Q5_CHECK(waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0, "mlock child allocation/touch/free");
+#else
+    (void) buft;
+#endif
+}
+
 static void test_numa_interleave() {
     ggml_backend_reg_t reg = ggml_backend_reg_by_name("CPU");
     K27Q5_CHECK(reg != nullptr, "CPU reg");
@@ -293,6 +366,8 @@ static void test_numa_interleave() {
     }
     K27Q5_CHECK(buft != nullptr, "CPU_REPACK buft present");
     if (!buft) return;
+
+    test_mlock(buft);
 
     for (int iter = 0; iter < 2; ++iter) {
         const size_t sz = 16u << 20;

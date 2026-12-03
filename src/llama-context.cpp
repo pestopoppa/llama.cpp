@@ -10,6 +10,8 @@ bool llama_gdn_snap_inplace_enabled(); // [Q38FN-GDN-SNAP] src/models/delta-net-
 #include "llama-io.h"
 #include "llama-kv-host-mirror-bind.h"
 #include "llama-kv-cache.h"
+#include "llama-kv-cache-iswa.h"
+#include "llama-memory-hybrid.h"
 #include "llama-kvq-dump.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
@@ -361,6 +363,14 @@ llama_context::llama_context(
 
     cparams.op_offload          = params.op_offload;
     cparams.kv_unified          = params.kv_unified;
+    // KPF-32: affine KV chunk allocator; env LLAMA_KV_AFFINE_CHUNK is the fallback when the param is 0
+    cparams.kv_affine_chunk     = params.kv_affine_chunk;
+    if (cparams.kv_affine_chunk == 0) {
+        if (const char * e = getenv("LLAMA_KV_AFFINE_CHUNK")) {
+            const long v = strtol(e, nullptr, 10);
+            cparams.kv_affine_chunk = v > 0 ? (uint32_t) v : 0;
+        }
+    }
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
     cparams.moe_spec_budget     = params.moe_spec_budget;
@@ -522,6 +532,23 @@ llama_context::llama_context(
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
+
+        // KPF-32: affine chunk allocation only for a unified KV cache shared by > 1 sequences
+        if (memory && cparams.kv_affine_chunk > 0 && cparams.kv_unified && cparams.n_seq_max > 1) {
+            llama_kv_cache * kv = nullptr;
+            if (auto * k = dynamic_cast<llama_kv_cache *>(memory.get())) {
+                kv = k;
+            } else if (auto * ki = dynamic_cast<llama_kv_cache_iswa *>(memory.get())) {
+                kv = ki->get_base();
+            } else if (auto * mh = dynamic_cast<llama_memory_hybrid *>(memory.get())) {
+                kv = mh->get_mem_attn();
+            }
+            if (kv) {
+                kv->set_affine_chunk(cparams.kv_affine_chunk);
+                LLAMA_LOG_INFO("%s: kv_affine_chunk = %u (KPF-32, %s)\n", __func__, cparams.kv_affine_chunk,
+                        kv->get_affine_chunk() > 0 ? "on" : "inactive for this cache shape");
+            }
+        }
     }
 
     // init backends
@@ -4754,6 +4781,7 @@ llama_context_params llama_context_default_params() {
         /*.n_seq_max                   =*/ 1,
         /*.n_rs_seq                    =*/ 0,
         /*.n_outputs_max               =*/ 0,
+        /*.kv_affine_chunk             =*/ 0,
         /*.n_threads                   =*/ GGML_DEFAULT_N_THREADS, // TODO: better default
         /*.n_threads_batch             =*/ GGML_DEFAULT_N_THREADS,
         /*.ctx_type                    =*/ LLAMA_CONTEXT_TYPE_DEFAULT,
