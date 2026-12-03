@@ -20,6 +20,9 @@ struct llama_context;
 
 class llama_kv_cache : public llama_memory_i {
 public:
+    struct kv_accounting { size_t reserved_bytes; size_t live_cell_bytes; };
+    kv_accounting get_kv_accounting() const;
+
     struct stream_copy_info {
         bool empty() const {
             assert(ssrc.size() == sdst.size());

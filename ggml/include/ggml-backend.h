@@ -441,6 +441,8 @@ extern "C" {
     // CPU buffer types are always available
     GGML_API ggml_backend_buffer_t      ggml_backend_cpu_buffer_from_ptr(void * ptr, size_t size);
     GGML_API ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type(void);
+    GGML_API ggml_backend_buffer_type_t ggml_backend_cpu_lazy_buffer_type(void);
+    GGML_API size_t ggml_backend_cpu_buffer_madvise_dontneed(ggml_backend_buffer_t buffer, size_t offset, size_t size);
 
 #ifdef  __cplusplus
 }

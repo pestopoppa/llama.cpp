@@ -701,6 +701,11 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     # CUDA-CPY-STRIDED-TRANSPOSE-AND-GETROWS-SMALLROW: strided transpose + small-row get_rows packing planner & parity
     llama_build_and_test(test-wave9-cpy-getrows-plan.cpp)
     target_include_directories(test-wave9-cpy-getrows-plan PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+    # INF50-SPEC-REPLAY-LIVELOCK-AUDIT-1: temp-0 checkpoint replay re-accept & observe-only rollback-streak watchdog
+    llama_build_and_test(test-spec-replay-livelock.cpp)
+    target_include_directories(test-spec-replay-livelock PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    # CPU-KV-WRR-NPS4-AB-1: default-off MAP_NORESERVE lazy CPU KV commit, MADV_DONTNEED page release & NPS4 locality
+    llama_build_and_test(test-cpu-kv-wrr.cpp)
 endif()
 
 llama_build(test-export-graph-ops.cpp)

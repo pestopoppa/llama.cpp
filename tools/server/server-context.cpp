@@ -11,6 +11,7 @@
 #include "server-chunk-store.h"
 #include "speculative-tree.h"
 #include "server-chunk-recompute.h"
+#include "server-spec-replay.h"
 
 #include "build-info.h"
 #include "common.h"
@@ -113,6 +114,19 @@ static spec_exact_mode spec_exact_mode_from_env() {
     LOG_WRN("unknown LLAMA_SPEC_EXACT=%s (expected off|drop|redecode|serial|row|batched-greedy-inexact), "
             "ignoring -- falling back to 'off', which keeps the EXACT (serial) greedy path\n", v);
     return SPEC_EXACT_OFF;
+}
+
+// upstream a14280f (#33373, #23268): a checkpoint restore dropped tokens the target had accepted - re-accept them
+// rather than verify again (at temp 0 a re-verification of a differently shaped batch can flip a near-tie argmax)
+static llama_tokens server_accept_replay(
+        common_sampler * smpl,
+        llama_context * ctx,
+        const std::vector<int32_t> & idxs,
+        const llama_tokens & draft) {
+    GGML_ASSERT(idxs.size() == draft.size() + 1);
+    return spec_replay_accept<llama_token>(idxs, draft,
+            [&](int32_t idx) { return common_sampler_sample(smpl, ctx, idx); },
+            [&](llama_token id) { common_sampler_accept(smpl, id, true); });
 }
 
 static bool rowexact_threshold_configured() {
@@ -506,6 +520,12 @@ struct server_slot {
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
 
+    // INF50 / upstream #33373: the draft holds tokens the target already accepted before a checkpoint restore -
+    // the next verification re-accepts them instead of verifying them again
+    bool spec_is_replay = false;
+    // INF50: observe-only rollback-streak watchdog (consecutive no-progress restores at the same position)
+    spec_replay_watchdog spec_replay_wd { spec_replay_watchdog_max_from_env() };
+
     // AK-DTREE-1 (--draft-tree-nodes, path-row tree verify after Infernix): alternative draft paths of this
     // round, each verified as its own target sequence spec_tree_seq0 + k in the same decode
     std::vector<llama_tokens> spec_tree_alts;
@@ -709,6 +729,8 @@ struct server_slot {
             spec_i_batch.clear();
             spec_ckpt.clear();
             spec_tree_alts.clear();
+            spec_is_replay = false;
+            spec_replay_wd.reset();
             spec_tree_i_batch.clear();
             spec_tree_arm = -1;
         }
@@ -1192,6 +1214,8 @@ struct server_slot {
             {"is_processing", is_processing()},
             // [KPF-RS-1-REFUSED-CTR] context-wide count of rollbacks refused by the recurrent-state guards
             {"n_rs_refused_rollbacks", llama_memory_rs_refused_rollbacks(llama_get_memory(ctx_tgt))},
+            // INF50: times this slot's speculative replay watchdog tripped (no-progress checkpoint restore streak)
+            {"n_spec_replay_watchdog_trips", spec_replay_wd.n_trips},
         };
 
         const auto & ptask = task ? task : task_prev;
@@ -6424,6 +6448,9 @@ private:
                 if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() || slot.spec_draft.empty()) {
                     return;
                 }
+                if (slot.spec_is_replay) {
+                    return; // INF50: a replay round re-accepts in phase 2, never re-verifies
+                }
 
                 GGML_ASSERT(slot.spec_i_batch.size() == slot.spec_draft.size() + 1);
 
@@ -6555,7 +6582,11 @@ private:
                     std::vector<std::vector<llama_token_data>> * out_dists = want_post_sampling_dist ? &verify_dists : nullptr;
                     {
                         scoped_timer t_verify(t_zos2_verify, n_zos2_verify);
-                    if (zos2_greedy_fast_engaged(slot)) {
+                    if (slot.spec_is_replay) {
+                        // upstream a14280f (#33373): every temperature, incl. temp 0 - the replayed tokens were
+                        // accepted before the checkpoint restore; only the bonus row is sampled
+                        accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft);
+                    } else if (zos2_greedy_fast_engaged(slot)) {
                         // GPU-ZOS-2 C2a: temp <= 0 and n_probs == 0, so the champion statement below takes its second
                         // branch with out_dists == nullptr; this returns exactly what that returns
                         accepted = common_sampler_sample_and_accept_n_greedy_fast(
@@ -6629,6 +6660,7 @@ private:
                         }
 
                         // partial acceptance is not supported by the context -> truncate the draft and restore the state
+                        slot.spec_is_replay = true;
                         slot.spec_draft = std::move(accepted);
                         slot.spec_dists.clear();
 
@@ -6655,6 +6687,19 @@ private:
                         }
                         slot.smpl = std::move(smpl_save);
 
+                        // INF50: observe-only rollback-streak watchdog. The restore above is complete and
+                        // consistent; the replay draft is NOT dropped or edited here. A trip fails the request
+                        // loudly instead of letting a no-progress restore loop spin.
+                        if (slot.spec_replay_wd.on_restore(ckpt.n_tokens)) {
+                            const std::string why = string_format(
+                                "speculative replay livelock: %d consecutive checkpoint restores at n_tokens = %d "
+                                "with no progress (LLAMA_SPEC_REPLAY_WATCHDOG_MAX = %d)",
+                                slot.spec_replay_wd.streak, (int) ckpt.n_tokens, slot.spec_replay_wd.max_streak);
+                            SLT_ERR(slot, "%s\n", why.c_str());
+                            send_error(slot, why, ERROR_TYPE_SERVER);
+                            slot.release();
+                        }
+
                         return;
                     }
                 }
@@ -6676,7 +6721,15 @@ private:
             slot.t_token_generation = std::max<int64_t>(1, t_now - slot.t_start_generation) / 1e3;
 
             // update how many tokens out of those tested were accepted
-            slot.n_draft_accepted += ids.size() - 1;
+            // (a replay round's last replayed token is the target's own correction, not an accepted draft)
+            size_t n_accepted = ids.size() - 1;
+            if (slot.spec_is_replay && n_accepted > 0) {
+                n_accepted--;
+            }
+            slot.spec_is_replay = false;
+            slot.spec_replay_wd.on_commit(ids.size());
+
+            slot.n_draft_accepted += n_accepted;
             slot.n_draft_verif_steps += 1;
 
             // AK-DTREE-1 auto: time of the whole round (draft + verify + accept) and the tokens it emitted
@@ -6699,7 +6752,7 @@ private:
             if (slot.n_accepted_per_pos.empty()) {
                 slot.n_accepted_per_pos.resize(common_speculative_n_max(&params_base.speculative), 0);
             }
-            for (size_t i = 0; i < ids.size() - 1 && i < slot.n_accepted_per_pos.size(); ++i) {
+            for (size_t i = 0; i < n_accepted && i < slot.n_accepted_per_pos.size(); ++i) {
                 slot.n_accepted_per_pos[i]++;
             }
 
@@ -7315,6 +7368,10 @@ void server_routes::init_routes() {
                     {"name",  "n_tokens_max"},
                     {"help",  "Largest observed n_tokens."},
                     {"value",  res_task->n_tokens_max}
+            }, {
+                    {"name",  "spec_replay_watchdog_trips_total"},
+                    {"help",  "Speculative checkpoint-replay no-progress streaks that exceeded LLAMA_SPEC_REPLAY_WATCHDOG_MAX."},
+                    {"value",  (uint64_t) spec_replay_watchdog_trips_total().load(std::memory_order_relaxed)}
             }}},
             {"gauge", {{
                     {"name",  "prompt_tokens_seconds"},
