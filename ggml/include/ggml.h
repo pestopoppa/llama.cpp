@@ -2774,6 +2774,8 @@ extern "C" {
     // nb[2] = per-slot stride); slot i lands at snap_dst + i*nb[2]. A tree op reads its parents' snapshots
     // back from snap_dst, so it needs every slot (ne[2] == n_tokens). Sets op param 3 and src[7].
     // Backends that do not implement it must reject the op (op param 3 != 0).
+    GGML_API void ggml_gated_delta_net_set_raw_gates(struct ggml_tensor * dst, struct ggml_tensor * ssm_a, struct ggml_tensor * ssm_dt);
+
     GGML_API void ggml_gated_delta_net_set_snap_dst(
             struct ggml_tensor  * gdn,
             struct ggml_tensor  * snap_dst);

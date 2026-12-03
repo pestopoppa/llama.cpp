@@ -706,6 +706,10 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     target_include_directories(test-spec-replay-livelock PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     # CPU-KV-WRR-NPS4-AB-1: default-off MAP_NORESERVE lazy CPU KV commit, MADV_DONTNEED page release & NPS4 locality
     llama_build_and_test(test-cpu-kv-wrr.cpp)
+    # CAFE-5: opt-in CPU GDN raw-gates fusion P1 unit equivalence (one_chunk + rowtile_avx512)
+    llama_build_and_test(test-cafe5-gdn-rows.cpp)
+    # RT-10: DS41 hash-layer I32 ffn_moe_topk & trunk-layer MTP filter tap test
+    llama_build_and_test(test-rt10-ds41-tap.cpp)
 endif()
 
 llama_build(test-export-graph-ops.cpp)

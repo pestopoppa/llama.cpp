@@ -15985,6 +15985,9 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     ggml_tensor * src_g     = dst->src[3];
     ggml_tensor * src_beta  = dst->src[4];
     ggml_tensor * src_state = dst->src[5];
+    const bool raw_gates = ggml_get_op_params_i32(dst, 4) == 1;
+    const float * raw_a = raw_gates ? (const float *) dst->src[8]->data : nullptr;
+    const float * raw_dt = raw_gates ? (const float *) dst->src[9]->data : nullptr;
 
     const int64_t S_v      = src_v->ne[0];
     const int64_t H        = src_v->ne[1];
@@ -16180,8 +16183,11 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
             const float * k_d = (const float *)((const char *)src_k->data + ik3 * nbk3 + t * nbk2 + ik1 * nbk1);
             const float * v_d = (const float *)((const char *)src_v->data + iv3 * nbv3 + t * nbv2 + iv1 * nbv1);
 
-            const float beta_val = *(const float *)((const char *)src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
+            float beta_val = *(const float *)((const char *)src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
+            if (raw_gates) beta_val = 1.0f / (1.0f + expf(-beta_val));
             const float * g_d    =  (const float *)((const char *)src_g->data    + iv3 * nbg3 + t * nbg2 + iv1 * nbg1);
+            float fused_g;
+            if (raw_gates) { fused_g = ggml_compute_softplus_f32(g_d[0] + raw_dt[iv1]) * raw_a[iv1]; g_d = &fused_g; }
 
             // state is stored transposed: s_out[j*S_v + i] = S[i][j]
             // so row j of s_out = column j of S (contiguous access)
@@ -16438,6 +16444,9 @@ static bool ggml_compute_forward_gated_delta_net_rowtile_avx512(
     ggml_tensor * src_g     = dst->src[3];
     ggml_tensor * src_beta  = dst->src[4];
     ggml_tensor * src_state = dst->src[5];
+    const bool raw_gates = ggml_get_op_params_i32(dst, 4) == 1;
+    const float * raw_a = raw_gates ? (const float *) dst->src[8]->data : nullptr;
+    const float * raw_dt = raw_gates ? (const float *) dst->src[9]->data : nullptr;
 
     const int64_t S_v      = src_v->ne[0];
     const int64_t H        = src_v->ne[1];
@@ -16549,8 +16558,11 @@ static bool ggml_compute_forward_gated_delta_net_rowtile_avx512(
             const float * q_d = (const float *)((const char *)src_q->data + iq3 * nbq3 + iq1 * nbq1);
             const float * k_d = (const float *)((const char *)src_k->data + ik3 * nbk3 + ik1 * nbk1);
             const float * v_d = (const float *)((const char *)src_v->data + iv3 * nbv3 + iv1 * nbv1);
-            const float beta_val = *(const float *)((const char *)src_beta->data + iv3 * nbb3 + iv1 * nbb1);
+            float beta_val = *(const float *)((const char *)src_beta->data + iv3 * nbb3 + iv1 * nbb1);
+            if (raw_gates) beta_val = 1.0f / (1.0f + expf(-beta_val));
             const float * g_d    =  (const float *)((const char *)src_g->data    + iv3 * nbg3 + iv1 * nbg1);
+            float fused_g;
+            if (raw_gates) { fused_g = ggml_compute_softplus_f32(g_d[0] + raw_dt[iv1]) * raw_a[iv1]; g_d = &fused_g; }
             const __m512 vdecay  = _mm512_set1_ps(expf(g_d[0]));
 
             float * dst_state = s_out_k1;
@@ -16663,7 +16675,7 @@ static bool ggml_compute_forward_gated_delta_net_rowtile_avx512(
         if (use_decay_cache) {
             for (int64_t t = 0; t < n_tokens; ++t) {
                 const float * g_d = (const float *)((const char *)src_g->data + iv3 * nbg3 + t * nbg2 + iv1 * nbg1);
-                decay_cache[t] = expf(g_d[0]);
+                decay_cache[t] = expf(raw_gates ? ggml_compute_softplus_f32(g_d[0] + raw_dt[iv1]) * raw_a[iv1] : g_d[0]);
             }
         }
 
@@ -16677,10 +16689,11 @@ static bool ggml_compute_forward_gated_delta_net_rowtile_avx512(
                 const float * q_d = (const float *)((const char *)src_q->data + iq3 * nbq3 + t * nbq2 + iq1 * nbq1);
                 const float * k_d = (const float *)((const char *)src_k->data + ik3 * nbk3 + t * nbk2 + ik1 * nbk1);
                 const float * v_d = (const float *)((const char *)src_v->data + iv3 * nbv3 + t * nbv2 + iv1 * nbv1);
-                const float beta_val = *(const float *)((const char *)src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
+                float beta_val = *(const float *)((const char *)src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
+                if (raw_gates) beta_val = 1.0f / (1.0f + expf(-beta_val));
                 const float decay = use_decay_cache
                     ? decay_cache[t]
-                    : expf(*(const float *)((const char *)src_g->data + iv3 * nbg3 + t * nbg2 + iv1 * nbg1));
+                    : expf(raw_gates ? ggml_compute_softplus_f32(*(const float *)((const char *)src_g->data + iv3 * nbg3 + t * nbg2 + iv1 * nbg1) + raw_dt[iv1]) * raw_a[iv1] : *(const float *)((const char *)src_g->data + iv3 * nbg3 + t * nbg2 + iv1 * nbg1));
                 const __m512 vdecay = _mm512_set1_ps(decay);
 
                 const float * sr0 = (t == 0) ? (s_in + (j + 0) * S_v) : tr0;

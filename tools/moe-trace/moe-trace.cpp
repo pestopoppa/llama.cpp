@@ -268,6 +268,7 @@ int main(int argc, char ** argv) {
     auto * model = llama_init->model();
     auto * ctx   = llama_init->context();
     if (!model || !ctx) { LOG_ERR("failed to init model/context\n"); return RC_ERROR; }
+    d.st.model_n_layer = llama_model_n_layer(model);
     if (llama_n_ctx(ctx) < (uint32_t) (d.chunk + d.decode_tokens)) { LOG_ERR("context %u < b + decode tokens\n", llama_n_ctx(ctx)); return RC_ERROR; }
 
     char buf[256];

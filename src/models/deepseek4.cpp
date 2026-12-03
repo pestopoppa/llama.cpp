@@ -1346,6 +1346,9 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
         ggml_tensor * exp_probs_b = layer.ffn_exp_probs_b;
         if ((uint32_t) il < hparams.dsv4_hash_layer_count) {
             selected_experts = ggml_get_rows(ctx0, layer.ffn_gate_tid2eid, res->t_inp_tokens);
+            if (selected_experts->type != GGML_TYPE_I32) {
+                selected_experts = ggml_cast(ctx0, selected_experts, GGML_TYPE_I32);
+            }
             exp_probs_b = nullptr;
         }
 
