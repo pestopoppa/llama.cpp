@@ -64,6 +64,10 @@ std::unique_ptr<llama_kv_mirror> llama_kv_mirror::create(
             err = "transposed V (no flash attention) is not supported: the mirror needs one row per cell";
             return nullptr;
         }
+        if (m->kv->get_head_major()) {
+            err = "LLAMA_KV_HEAD_MAJOR=1 is not supported: the mirror needs one row per cell";
+            return nullptr;
+        }
         m->kv->get_mirror_tensors(kv_tensors);
         m->kv_size  = m->kv->get_size();
         m->n_stream = m->kv->get_n_stream();

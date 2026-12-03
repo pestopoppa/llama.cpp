@@ -1,6 +1,7 @@
 #include "llama-kv-compress.h"
 #include "llama-kv-cache.h"
 #include "llama-memory-hybrid.h"
+#include "llama-impl.h"
 
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -231,6 +232,11 @@ static llama_kv_cache * get_kv_cache(llama_context * ctx) {
     if (!kvc) {
         auto * hybrid = dynamic_cast<llama_memory_hybrid *>(mem);
         if (hybrid) kvc = hybrid->get_mem_attn();
+    }
+    if (kvc && kvc->get_head_major()) {
+        // extract_layer_kv_f32 reads one [n_embd_gqa] row per cell; the head-major layout has none
+        LLAMA_LOG_WARN("%s: KV compression is not supported with LLAMA_KV_HEAD_MAJOR=1\n", __func__);
+        return nullptr;
     }
     return kvc;
 }

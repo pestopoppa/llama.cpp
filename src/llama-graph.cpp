@@ -3224,7 +3224,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * v_mla,
                float   kq_scale,
                  int   il) const {
-    const bool v_trans = v->nb[1] > v->nb[2];
+    // note: with flash attention the V cache is never transposed; the LLAMA_KV_HEAD_MAJOR=1 V view also
+    // has nb[1] > nb[2] (head stride > cell stride) and must not be mistaken for a transposed V
+    const bool v_trans = !cparams.flash_attn && v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
     const auto n_stream = k->ne[3];
@@ -3741,7 +3743,9 @@ ggml_tensor * llm_graph_context::build_attn_dca(
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
 
-    const bool v_trans = v->nb[1] > v->nb[2];
+    // note: with flash attention the V cache is never transposed; the LLAMA_KV_HEAD_MAJOR=1 V view also
+    // has nb[1] > nb[2] (head stride > cell stride) and must not be mistaken for a transposed V
+    const bool v_trans = !cparams.flash_attn && v->nb[1] > v->nb[2];
     const int64_t n_stream = k->ne[3];
 
     k = ggml_permute(ctx0, k, 0, 2, 1, 3);

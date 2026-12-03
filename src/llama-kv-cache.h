@@ -198,6 +198,10 @@ public:
     void get_mirror_tensors(std::vector<ggml_tensor *> & out) const;
 
     bool get_v_trans()      const { return v_trans; }
+
+    // RF6-E: LLAMA_KV_HEAD_MAJOR=1 -> each stream of k_l/v_l is stored per-head contiguous,
+    // i.e. the [n_embd_gqa, kv_size] storage is laid out as [n_embd_head, kv_size, n_head_kv]
+    bool get_head_major()   const { return head_major; }
     bool get_shares_cells() const { return other != nullptr; }
 
     // state_write() keeps only cells with pos <= cap when cap >= 0 (a lag-mode mirror save); -1 = all cells
@@ -388,6 +392,11 @@ private:
 
     bool v_trans = true;  // the value tensor is transposed
 
+    // RF6-E: per-head contiguous K/V (opt-in, LLAMA_KV_HEAD_MAJOR=1). The tensors keep their
+    // [n_embd_gqa, kv_size, n_stream] shape (same bytes); only the in-stream layout changes to
+    // [n_embd_head, kv_size, n_head_kv]. Requires !v_trans, n_stream == 1 and !MLA.
+    bool head_major = false;
+
     const uint32_t n_seq_max = 1;
     const uint32_t n_stream  = 1;
 
@@ -482,6 +491,8 @@ private:
 
     void state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id = -1) const;
     void state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const;
+    void state_write_rows_head_major(llama_io_write_i & io, ggml_tensor * t, uint32_t n_head_kv, uint32_t c0, uint32_t c1) const;
+    void state_read_rows_head_major (llama_io_read_i  & io, ggml_tensor * t, uint32_t n_head_kv, uint32_t cell_count, const slot_info & sinfo) const;
 
     // sinfo_in, when set, replaces the find_slot call: the cells are given by the caller
     bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,       slot_info & sinfo, llama_seq_id dest_seq_id = -1, const slot_info * sinfo_in = nullptr, bool cont = false);
