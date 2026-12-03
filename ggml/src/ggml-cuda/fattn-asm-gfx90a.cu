@@ -145,6 +145,12 @@ bool fa_ck_hd256_co_enabled() {
 #endif
 }
 
+// Wave 35B: q8_0 K + q4_0 V on the CK hd256 path (V dequantized by fa_q4_0_cvt_vec_launch)
+static bool fa_ck_hd256_q4v_enabled() {
+    static const bool e = fa_asm_env_flag("GGML_HIP_FA_CK_HD256_Q4V", true);
+    return e;
+}
+
 bool fa_ck_hd256_q8_enabled() {
     static const bool enabled = fa_asm_env_flag("GGML_HIP_FA_CK_HD256_Q8", true);
     return enabled;
@@ -318,8 +324,18 @@ bool fa_asm_shape_ok(int device, const ggml_tensor * dst, const char ** why) {
     if (D == FA_CK_D) {
         // the CK instances read f16 K and V in place with 16-byte vector loads along D; q8_0 K/V (C8-4-H18) are
         // dequantized to an f16 BSHD scratch first
-        FA_ASM_REQUIRE(K->type == V->type && (K->type == GGML_TYPE_F16 || (K->type == GGML_TYPE_Q8_0 && fa_ck_hd256_q8_enabled())),
-                       "hd256: K/V not both f16 or both q8_0 (GGML_HIP_FA_CK_HD256_Q8 != 0)");
+        // Wave 35B: q8_0 K / q4_0 V is also admitted (both dequantized to the f16 scratch)
+        const bool ck_f16  = K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16;
+        const bool ck_q8   = K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 && fa_ck_hd256_q8_enabled();
+        const bool ck_q8q4 = K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q4_0 && fa_ck_hd256_q8_enabled() &&
+                             fa_ck_hd256_q4v_enabled();
+        FA_ASM_REQUIRE(ck_f16 || ck_q8 || ck_q8q4,
+                       "hd256: K/V not f16/f16, q8_0/q8_0 or q8_0/q4_0 (GGML_HIP_FA_CK_HD256_Q8 / _Q4V)");
+        // the vectorized q8_0/q4_0 converters read 2-byte words: blocks must be 2-byte aligned
+        FA_ASM_REQUIRE(K->type == GGML_TYPE_F16 ||
+                       ((uintptr_t) K->data % 2 == 0 && (uintptr_t) V->data % 2 == 0 &&
+                        K->nb[1] % 2 == 0 && K->nb[2] % 2 == 0 && V->nb[1] % 2 == 0 && V->nb[2] % 2 == 0),
+                       "hd256: quantized K/V not 2-byte aligned");
         FA_ASM_REQUIRE(K->type != GGML_TYPE_F16 ||
                        ((uintptr_t) K->data % 16 == 0 && (uintptr_t) V->data % 16 == 0 &&
                         K->nb[1] % 16 == 0 && K->nb[2] % 16 == 0 && V->nb[1] % 16 == 0 && V->nb[2] % 16 == 0),
@@ -631,6 +647,56 @@ static void fa_q8_0_cvt_vec_launch(const char * src, const int64_t nb1, const in
     fa_q8_0_cvt_bshd_vec<D, BF16><<<grid, 256, 0, stream>>>(src, nb1, nb2, n_heads, dst);
 }
 
+// Wave 35B: vectorized q4_0 -> f16/bf16 BSHD. 1 thread = 4 consecutive elements j0..j0+3, j0 = 4*(lane&7) of block lane>>3.
+// GGML split-half layout: j < 16 -> qs[j] & 0xF, j >= 16 -> qs[j-16] >> 4, value = (code - 8) * d. The 4 elements share one
+// half (j0 % 4 == 0), so their codes are 4 consecutive qs bytes qs[j0&15 .. +3] (byte offset 2 + (j0&15) in an 18-B block:
+// 2-byte aligned only -> read as two uint16).
+static_assert(sizeof(block_q4_0) == 18, "fa_q4_0_cvt_bshd_vec assumes an 18-byte block_q4_0");
+template <int D, bool BF16>
+static __global__ void __launch_bounds__(256, 4) fa_q4_0_cvt_bshd_vec(
+        const char * __restrict__ src, const int64_t nb1, const int64_t nb2, const int n_heads, void * __restrict__ dst_) {
+    constexpr int TPR = D / 4;
+    constexpr int HPB = 256 / TPR;
+    const int     lane = threadIdx.x % TPR;
+    const int     h    = (int) blockIdx.y * HPB + (int) threadIdx.x / TPR;
+    if (h >= n_heads) {
+        return;
+    }
+    const int64_t s   = blockIdx.x;
+    const char *  blk = src + s*nb1 + (int64_t) h*nb2 + (int64_t) (lane >> 3) * (int64_t) sizeof(block_q4_0);
+    const uint16_t * w = (const uint16_t *) blk;       // w[0] = d, w[1 + i] = qs[2i], qs[2i+1]
+    const int      j0   = 4 * (lane & 7);              // 0..28
+    const int      b0   = j0 & 15;                     // first qs byte (0,4,8,12): bytes 2+b0 .. 5+b0 <= 17
+    const int      nsh  = (j0 >> 4) * 4;               // 0: low nibbles, 4: high nibbles
+    const uint32_t u    = (uint32_t) w[1 + b0/2] | ((uint32_t) w[2 + b0/2] << 16);
+    const float    scale = __half2float(__ushort_as_half(w[0]));
+    uint32_t r[2];
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const float a = (float) ((int) ((u >> (16*k     + nsh)) & 0xFu) - 8);
+        const float b = (float) ((int) ((u >> (16*k + 8 + nsh)) & 0xFu) - 8);
+        if constexpr (BF16) {
+            r[k] = (uint32_t) fa_asm_f32_to_bf16_rne(scale * a) | ((uint32_t) fa_asm_f32_to_bf16_rne(scale * b) << 16);
+        } else {
+            r[k] = (uint32_t) __half_as_ushort(__float2half_rn(scale * a)) |
+                   ((uint32_t) __half_as_ushort(__float2half_rn(scale * b)) << 16);
+        }
+    }
+    uint2 * out = (uint2 *) ((char *) dst_ + (((int64_t) s*n_heads + h) * D + (int64_t) lane*4) * 2);
+    *out = make_uint2(r[0], r[1]);
+}
+
+template <int D, bool BF16>
+static void fa_q4_0_cvt_vec_launch(const char * src, const int64_t nb1, const int64_t nb2, const int n_heads,
+                                   const int64_t n_rows, void * dst, cudaStream_t stream) {
+    if (n_rows <= 0 || n_heads <= 0) {
+        return;
+    }
+    constexpr int HPB = 256 / (D / 4);
+    const dim3 grid((unsigned) n_rows, (unsigned) ((n_heads + HPB - 1) / HPB));
+    fa_q4_0_cvt_bshd_vec<D, BF16><<<grid, 256, 0, stream>>>(src, nb1, nb2, n_heads, dst);
+}
+
 static bool fa_cvt_vec_enabled() {
     static const bool e = fa_asm_env_flag("GGML_HIP_FA_CVT_VEC", true);
     return e;
@@ -851,9 +917,14 @@ static bool fa_ck_hd256_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
         const dim3 grid((unsigned) fa_asm_cvt_blocks(n));
         if (fa_cvt_vec_enabled()) {
             fa_q8_0_cvt_vec_launch<FA_CK_D, false>((const char *) K->data, K->nb[1], K->nb[2], (int) H_kv, L, k_f16.ptr, stream);
-            fa_q8_0_cvt_vec_launch<FA_CK_D, false>((const char *) V->data, V->nb[1], V->nb[2], (int) H_kv, L, v_f16.ptr, stream);
         } else {
             fa_ck_q8_0_to_f16_bshd<<<grid, FA_ASM_CVT_BLOCK, 0, stream>>>((const char *) K->data, K->nb[1], K->nb[2], (int) H_kv, n, k_f16.ptr);
+        }
+        if (V->type == GGML_TYPE_Q4_0) {  // Wave 35B
+            fa_q4_0_cvt_vec_launch<FA_CK_D, false>((const char *) V->data, V->nb[1], V->nb[2], (int) H_kv, L, v_f16.ptr, stream);
+        } else if (fa_cvt_vec_enabled()) {
+            fa_q8_0_cvt_vec_launch<FA_CK_D, false>((const char *) V->data, V->nb[1], V->nb[2], (int) H_kv, L, v_f16.ptr, stream);
+        } else {
             fa_ck_q8_0_to_f16_bshd<<<grid, FA_ASM_CVT_BLOCK, 0, stream>>>((const char *) V->data, V->nb[1], V->nb[2], (int) H_kv, n, v_f16.ptr);
         }
         CUDA_CHECK(cudaGetLastError());

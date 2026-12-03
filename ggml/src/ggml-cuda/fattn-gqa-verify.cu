@@ -26,6 +26,7 @@
 #include <cstring>
 #include <cstdint>
 #include <cfloat>
+#include <type_traits>
 
 #define GV_D        256
 #define GV_KC       32                  // keys per chunk
@@ -1598,6 +1599,144 @@ static __device__ __forceinline__ void gv7_pv32(const gv7_vraw & r, const float 
         }
     }
 }
+
+// ---------------- Wave 35B: V = Q4_0 (K stays Q8_0) ----------------
+typedef gv7_u32x2 gv7_u32x2_a4 __attribute__((aligned(4)));
+
+// lane (li = l%16, q = li&3, m = li>>2), key t = 4kq + t: dwords [36m + 8q, 36m + 8q + 12) of the V row
+// (D = 256: max 36*3 + 8*3 + 12 = 144 = 8 * sizeof(block_q4_0) = nb21, all offsets 4-byte aligned)
+struct gv7_vraw_q4 {
+    gv7_u32x2 a[4];   // dw0, dw1
+    uint32_t  c[4];   // dw2
+};
+static_assert(sizeof(block_q4_0) == 18, "Q4_0 block");
+
+static __device__ __forceinline__ uint32_t gv7_q4_voff(const int vm_pair, const int vq_lane) {
+    return (uint32_t) (36 * vm_pair + 8 * vq_lane);
+}
+
+static __device__ __forceinline__ void gv7_load_v(gv7_vraw_q4 & r, const char * __restrict__ vc, const int64_t nb21,
+        const uint32_t vwoff, const uint32_t /*vboff (unused)*/) {
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const char * p = vc + t * nb21 + vwoff;
+        r.a[t] = *(const gv7_u32x2_a4 *) p;
+        r.c[t] = *(const uint32_t *) (p + 8);
+    }
+}
+
+// own qs word I (I=0: qs[8*(q&1) + 0..3], I=1: qs[8*(q&1) + 4..7]) of key t
+template <int I>
+static __device__ __forceinline__ uint32_t gv7_q4_own(const gv7_vraw_q4 & r, const int t, const int vq_lane, const int vshift) {
+    const uint32_t dw0 = r.a[t].x;
+    const uint32_t dw1 = r.a[t].y;
+    const uint32_t dw2 = r.c[t];
+    const bool     lo2 = vq_lane < 2;
+    const uint32_t lo  = lo2 ? dw0 : dw1;
+    const uint32_t mid = lo2 ? dw1 : dw2;
+    if constexpr (I == 0) {
+        return __builtin_amdgcn_alignbyte(mid, lo, vshift);
+    } else {
+        return __builtin_amdgcn_alignbyte(dw2, mid, vshift);
+    }
+}
+
+static __device__ __forceinline__ void gv7_unpack_v_scales(
+        const gv7_vraw_q4 & r, const int vq_lane, gv7_halfx2 & vs01, gv7_halfx2 & vs23) {
+    const bool odd = (vq_lane & 1) != 0;
+    uint16_t sc[4];
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const uint32_t own = r.a[t].x;
+        const uint32_t par = (uint32_t) __builtin_amdgcn_mov_dpp((int) own, 0xB1, 0xf, 0xf, true);  // quad_perm [1,0,3,2]
+        const uint32_t src = odd ? par : own;
+        sc[t] = (uint16_t) ((vq_lane < 2) ? (src & 0xffffu) : (src >> 16));
+    }
+    vs01 = __builtin_bit_cast(gv7_halfx2, (uint32_t) sc[0] | ((uint32_t) sc[1] << 16));
+    vs23 = __builtin_bit_cast(gv7_halfx2, (uint32_t) sc[2] | ((uint32_t) sc[3] << 16));
+}
+
+// vq_w[t] byte k = 4-bit code (0..15) of element 16*(q&1) + 4W + k of key t (same contract as the Q8 path, unsigned)
+template <int W>
+static __device__ __forceinline__ void gv7_unpack_v_word(
+        const gv7_vraw_q4 & r, const int vq_lane, const int vshift, uint32_t (&vq_w)[4]) {
+    const bool     odd     = (vq_lane & 1) != 0;
+    const bool     use_own = (odd == (W >= 2));   // even lane owns qs[0..7] (W 0,1), odd owns qs[8..15] (W 2,3)
+    const uint32_t nsh     = odd ? 4u : 0u;       // even: low nibbles (elems 0..15), odd: high (16..31)
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const uint32_t own = gv7_q4_own<W & 1>(r, t, vq_lane, vshift);
+        const uint32_t par = (uint32_t) __builtin_amdgcn_mov_dpp((int) own, 0xB1, 0xf, 0xf, true);
+        const uint32_t src = use_own ? own : par;
+        vq_w[t] = (src >> nsh) & 0x0F0F0F0Fu;
+    }
+}
+
+// 4 keys' word W -> 4 MFMA A fragments (n = 4W + b); (1024 + nib) - 1032 = nib - 8 exact, one rounding in * d
+static __device__ __forceinline__ void gv7_q4_va(const uint32_t (&vq_w)[4], const gv7_halfx2 vs01, const gv7_halfx2 vs23,
+        gv_halfx4 (&va)[4]) {
+    const gv7_halfx2 off = {(_Float16) 1032.0f, (_Float16) 1032.0f};
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const uint32_t sel = (uint32_t) b | 0x0c00u | ((uint32_t) (4 + b) << 16) | 0x0c000000u;
+        const uint32_t x01 = __builtin_amdgcn_perm(vq_w[1], vq_w[0], sel) | 0x64006400u;
+        const uint32_t x23 = __builtin_amdgcn_perm(vq_w[3], vq_w[2], sel) | 0x64006400u;
+        const gv7_halfx2 a01 = (__builtin_bit_cast(gv7_halfx2, x01) - off) * vs01;
+        const gv7_halfx2 a23 = (__builtin_bit_cast(gv7_halfx2, x23) - off) * vs23;
+        va[b] = (gv_halfx4) {a01.x, a01.y, a23.x, a23.y};
+    }
+}
+
+template <int W>
+static __device__ __forceinline__ void gv7_pv_word_q4(const gv7_vraw_q4 & r, const gv7_halfx2 vs01, const gv7_halfx2 vs23,
+        const gv_halfx4 pb, gv_floatx4 (&o)[GV_D / 16], const int vq_lane, const int vshift) {
+    uint32_t vq_w[4];
+    gv7_unpack_v_word<W>(r, vq_lane, vshift, vq_w);
+    gv_halfx4 va[4];
+    gv7_q4_va(vq_w, vs01, vs23, va);
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        o[4 * W + b] = __builtin_amdgcn_mfma_f32_16x16x16f16(va[b], pb, o[4 * W + b], 0, 0, 0);
+    }
+}
+
+static __device__ __forceinline__ void gv7_pv(const gv7_vraw_q4 & r, const gv_halfx4 pb, const float alpha,
+        gv_floatx4 (&o)[GV_D / 16], const int vq_lane, const int vshift) {
+    gv7_halfx2 vs01, vs23;
+    gv7_unpack_v_scales(r, vq_lane, vs01, vs23);
+    if (__any(alpha != 1.0f)) {
+#pragma unroll
+        for (int n = 0; n < GV_D / 16; ++n) {
+            o[n] *= alpha;
+        }
+    }
+    gv7_pv_word_q4<0>(r, vs01, vs23, pb, o, vq_lane, vshift);
+    gv7_pv_word_q4<1>(r, vs01, vs23, pb, o, vq_lane, vshift);
+    gv7_pv_word_q4<2>(r, vs01, vs23, pb, o, vq_lane, vshift);
+    gv7_pv_word_q4<3>(r, vs01, vs23, pb, o, vq_lane, vshift);
+}
+
+// PREC 1/2 (f32 MFMA) variant: only so gv7_kernel<1|2, true> compiles; the dispatcher instantiates VQ4 for PREC 0 only
+static __device__ __forceinline__ void gv7_pv32(const gv7_vraw_q4 & r, const float (&p)[4], const float alpha,
+        gv_floatx4 (&o)[GV_D / 16], const int vq_lane, const int vshift) {
+    gv7_halfx2 vs01, vs23;
+    gv7_unpack_v_scales(r, vq_lane, vs01, vs23);
+    const float sc[4] = {(float) vs01.x, (float) vs01.y, (float) vs23.x, (float) vs23.y};
+    uint32_t vq[4][4];   // [W][t]
+    gv7_unpack_v_word<0>(r, vq_lane, vshift, vq[0]);
+    gv7_unpack_v_word<1>(r, vq_lane, vshift, vq[1]);
+    gv7_unpack_v_word<2>(r, vq_lane, vshift, vq[2]);
+    gv7_unpack_v_word<3>(r, vq_lane, vshift, vq[3]);
+#pragma unroll
+    for (int n = 0; n < GV_D / 16; ++n) {
+        o[n] *= alpha;
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const float va = (float) ((int) ((vq[n / 4][t] >> (8 * (n % 4))) & 0xFu) - 8) * sc[t];
+            o[n] = __builtin_amdgcn_mfma_f32_16x16x4f32(va, p[t], o[n], 0, 0, 0);
+        }
+    }
+}
 #endif // defined(GGML_USE_HIP) && defined(AMD_MFMA_AVAILABLE)
 
 #define GV7_QSTR32 (GV_D + 4)    // PREC 2 sQ row stride (floats): 1040 B, 16-byte aligned rows
@@ -1606,7 +1745,7 @@ static __device__ __forceinline__ void gv7_pv32(const gv7_vraw & r, const float 
 
 // grid (row tile, split, n_vseq * KV head), 4 waves, 2 WG per CU (8 waves/CU; launch_bounds 3 keeps PREC==0 <=168 VGPR / Occ=3).
 // Opart rows: (((split * n_vseq + vs) * n_head_kv + hkv) * R + r), MLpart = (max, sum).
-template <int PREC>
+template <int PREC, bool VQ4 = false>
 static __global__ void __launch_bounds__(64 * GV7_WAVES, PREC == 0 ? 3 : 2) gv7_kernel(
         const char * __restrict__ Q, const char * __restrict__ K, const char * __restrict__ V,
         const char * __restrict__ mask, float * __restrict__ Opart, float2 * __restrict__ MLpart,
@@ -1696,7 +1835,9 @@ static __global__ void __launch_bounds__(64 * GV7_WAVES, PREC == 0 ? 3 : 2) gv7_
     const int vm_pair = li >> 2;
     const int vshift  = (vq_lane < 2) ? 2 : 0;
     const uint32_t vrow  = (uint32_t) (4 * kq) * (uint32_t) nb21;
-    const uint32_t vwoff = vrow + (uint32_t) (68 * vm_pair + 16 * vq_lane + ((vq_lane & 2) ? 4 : 0));
+    using gv7_vraw_t = typename std::conditional<VQ4, gv7_vraw_q4, gv7_vraw>::type;
+    const uint32_t vwoff = vrow + (VQ4 ? gv7_q4_voff(vm_pair, vq_lane)
+                                       : (uint32_t) (68 * vm_pair + 16 * vq_lane + ((vq_lane & 2) ? 4 : 0)));
     const uint32_t vboff = (uint32_t) (4 * kq + vq_lane) * (uint32_t) nb21 + (uint32_t) (68 * vm_pair + 32);
     const uint32_t koff  = (uint32_t) li * (uint32_t) nb11 + 68u * (uint32_t) kq;
     const uint32_t moff  = (uint32_t) qm * (uint32_t) nb31 + 8u * (uint32_t) kq;
@@ -1710,7 +1851,7 @@ static __global__ void __launch_bounds__(64 * GV7_WAVES, PREC == 0 ? 3 : 2) gv7_
     const int64_t v_step = (int64_t) GV7_WAVES * GV7_KC * nb21;
     const int64_t m_step = (int64_t) GV7_WAVES * GV7_KC * 2;
     gv7_kraw rk;
-    gv7_vraw rv;
+    gv7_vraw_t rv;
     int c = cb + w;
     const char * kc = Kh + (int64_t) c * GV7_KC * nb11;
     const char * vc = Vh + (int64_t) c * GV7_KC * nb21;
@@ -1922,6 +2063,14 @@ static __device__ __forceinline__ void gv7_pv_mt_word(
     }
 }
 
+// Wave 35A TRIM-1: pin 128-bit AGPR tuple in-place inside the rescale branch so LLVM cannot hoist
+// v_accvgpr_read out of the branch AND keeps o[mt][n] coalesced in a[N:N+3] (0 v_accvgpr_mov, packed v_pk_mul_f32).
+static __device__ __forceinline__ void gv7_scale_agpr4(gv_floatx4 & o4, const float s) {
+    asm volatile("" : "+a"(o4));
+    o4 *= s;
+    asm volatile("" : "+a"(o4));
+}
+
 template <int NT>
 static __device__ __forceinline__ void gv7_pv_mt(
         const gv7_vraw & r, const gv_halfx4 (&pb)[NT], const float (&alpha)[NT],
@@ -1929,24 +2078,105 @@ static __device__ __forceinline__ void gv7_pv_mt(
     gv7_halfx2 vs01, vs23;
     gv7_unpack_v_scales(r, vq_lane, vs01, vs23);
     const gv7_halfx2 off = {(_Float16) 1152.0f, (_Float16) 1152.0f};
+    // Wave 35A TRIM-1: one wave-uniform rescale branch (x1.0 is exact for tiles whose max did not move).
+    bool need = false;
 #pragma unroll
     for (int mt = 0; mt < NT; ++mt) {
-        const float am = alpha[mt];
-        if (__any(am != 1.0f)) {
+        need |= (alpha[mt] != 1.0f);
+    }
+    if constexpr (NT == 3) {
+        if (__any(need)) {
+            // AGPR-resident rescale; asm volatile("+a") keeps o[mt][n] in AGPRs across the branch entry/exit
 #pragma unroll
-            for (int n = 0; n < GV_D / 16; ++n) {
-                o[mt][n] *= am;
+            for (int mt = 0; mt < NT; ++mt) {
+#pragma unroll
+                for (int n = 0; n < GV_D / 16; ++n) {
+                    gv7_scale_agpr4(o[mt][n], alpha[mt]);
+                }
+            }
+        }
+    } else {
+        // NT==2: o lives in VGPRs (256-reg budget, no AGPR tax) -> keep the C++ form
+        if (__any(need)) {
+#pragma unroll
+            for (int mt = 0; mt < NT; ++mt) {
+#pragma unroll
+                for (int n = 0; n < GV_D / 16; ++n) {
+                    o[mt][n] *= alpha[mt];
+                }
             }
         }
     }
+    __builtin_amdgcn_sched_barrier(0); // nothing from PV may migrate above the rescale join
     gv7_pv_mt_word<NT, 0>(r, vs01, vs23, off, pb, alpha, o, vq_lane, vshift);
     gv7_pv_mt_word<NT, 1>(r, vs01, vs23, off, pb, alpha, o, vq_lane, vshift);
     gv7_pv_mt_word<NT, 2>(r, vs01, vs23, off, pb, alpha, o, vq_lane, vshift);
     gv7_pv_mt_word<NT, 3>(r, vs01, vs23, off, pb, alpha, o, vq_lane, vshift);
 }
-#endif // defined(GGML_USE_HIP) && defined(AMD_MFMA_AVAILABLE)
+
+// Wave 35B: Q4_0-V multi-tile PV, same Wave 35A TRIM-1 rescale (AGPR-pinned for NT==3) as the Q8 overload above
+template <int NT, int W>
+static __device__ __forceinline__ void gv7_pv_mt_word_q4(const gv7_vraw_q4 & r, const gv7_halfx2 vs01, const gv7_halfx2 vs23,
+        const gv_halfx4 (&pb)[NT], gv_floatx4 (&o)[NT][GV_D / 16], const int vq_lane, const int vshift) {
+    uint32_t vq_w[4];
+    gv7_unpack_v_word<W>(r, vq_lane, vshift, vq_w);
+    gv_halfx4 va[4];
+    gv7_q4_va(vq_w, vs01, vs23, va);
+#pragma unroll
+    for (int mt = 0; mt < NT; ++mt) {
+        const gv_halfx4 pm = pb[mt];
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const int n = 4 * W + b;
+            o[mt][n] = __builtin_amdgcn_mfma_f32_16x16x16f16(va[b], pm, o[mt][n], 0, 0, 0);
+        }
+        if constexpr (NT != 2) {
+            __builtin_amdgcn_sched_barrier(0);
+        }
+    }
+}
 
 template <int NT>
+static __device__ __forceinline__ void gv7_pv_mt(
+        const gv7_vraw_q4 & r, const gv_halfx4 (&pb)[NT], const float (&alpha)[NT],
+        gv_floatx4 (&o)[NT][GV_D / 16], const int vq_lane, const int vshift) {
+    gv7_halfx2 vs01, vs23;
+    gv7_unpack_v_scales(r, vq_lane, vs01, vs23);
+    bool need = false;
+#pragma unroll
+    for (int mt = 0; mt < NT; ++mt) {
+        need |= (alpha[mt] != 1.0f);
+    }
+    if constexpr (NT == 3) {
+        if (__any(need)) {
+#pragma unroll
+            for (int mt = 0; mt < NT; ++mt) {
+#pragma unroll
+                for (int n = 0; n < GV_D / 16; ++n) {
+                    gv7_scale_agpr4(o[mt][n], alpha[mt]);
+                }
+            }
+        }
+    } else {
+        if (__any(need)) {
+#pragma unroll
+            for (int mt = 0; mt < NT; ++mt) {
+#pragma unroll
+                for (int n = 0; n < GV_D / 16; ++n) {
+                    o[mt][n] *= alpha[mt];
+                }
+            }
+        }
+    }
+    __builtin_amdgcn_sched_barrier(0); // nothing from PV may migrate above the rescale join
+    gv7_pv_mt_word_q4<NT, 0>(r, vs01, vs23, pb, o, vq_lane, vshift);
+    gv7_pv_mt_word_q4<NT, 1>(r, vs01, vs23, pb, o, vq_lane, vshift);
+    gv7_pv_mt_word_q4<NT, 2>(r, vs01, vs23, pb, o, vq_lane, vshift);
+    gv7_pv_mt_word_q4<NT, 3>(r, vs01, vs23, pb, o, vq_lane, vshift);
+}
+#endif // defined(GGML_USE_HIP) && defined(AMD_MFMA_AVAILABLE)
+
+template <int NT, bool VQ4 = false>
 static __global__ void __launch_bounds__(64 * GV7_WAVES, NT == 2 ? 2 : 1) gv7_mt_kernel(
         const char * __restrict__ Q, const char * __restrict__ K, const char * __restrict__ V,
         const char * __restrict__ mask, float * __restrict__ Opart, float2 * __restrict__ MLpart,
@@ -2025,7 +2255,9 @@ static __global__ void __launch_bounds__(64 * GV7_WAVES, NT == 2 ? 2 : 1) gv7_mt
     const int vm_pair = li >> 2;
     const int vshift  = (vq_lane < 2) ? 2 : 0;
     const uint32_t vrow  = (uint32_t) (4 * kq) * (uint32_t) nb21;
-    const uint32_t vwoff = vrow + (uint32_t) (68 * vm_pair + 16 * vq_lane + ((vq_lane & 2) ? 4 : 0));
+    using gv7_vraw_t = typename std::conditional<VQ4, gv7_vraw_q4, gv7_vraw>::type;
+    const uint32_t vwoff = vrow + (VQ4 ? gv7_q4_voff(vm_pair, vq_lane)
+                                       : (uint32_t) (68 * vm_pair + 16 * vq_lane + ((vq_lane & 2) ? 4 : 0)));
     const uint32_t vboff = (uint32_t) (4 * kq + vq_lane) * (uint32_t) nb21 + (uint32_t) (68 * vm_pair + 32);
     const uint32_t koff  = (uint32_t) li * (uint32_t) nb11 + 68u * (uint32_t) kq;
 
@@ -2034,33 +2266,43 @@ static __global__ void __launch_bounds__(64 * GV7_WAVES, NT == 2 ? 2 : 1) gv7_mt
     const int cb = split * chunks_per_split;
     const int ce = min(cb + chunks_per_split, n_chunks);
 
-    gv7_konly rk;
-    gv7_vraw  rv;
     int c = cb + w;
+#define GV7_KC_PTR(C_) (Kh + (int64_t) (C_) * GV7_KC * nb11)
+#define GV7_VC_PTR(C_) (Vh + (int64_t) (C_) * GV7_KC * nb21)
+#define GV7_MC_PTR(C_) (Ms + (int64_t) (C_) * GV7_KC * 2)
     if constexpr (NT == 2) {
+        gv7_konly rk;
+        gv7_vraw_t rv;
         const int64_t k_step = (int64_t) GV7_WAVES * GV7_KC * nb11;
         const int64_t v_step = (int64_t) GV7_WAVES * GV7_KC * nb21;
         const int64_t m_step = (int64_t) GV7_WAVES * GV7_KC * 2;
         const char * kc = Kh + (int64_t) c * GV7_KC * nb11;
         const char * vc = Vh + (int64_t) c * GV7_KC * nb21;
         const char * mc = Ms + (int64_t) c * GV7_KC * 2;
+        // Wave 35A TRIM-2: mask prefetched 1 chunk ahead, issued after K(next) and before V(next)
+        gv7_u32x2 mcur[NT];
         if (c < ce) {
             gv7_load_k_only(rk, kc, koff);
-            gv7_load_v(rv, vc, nb21, vwoff, vboff);
-        }
-        for (; c < ce; c += GV7_WAVES) {
-            const bool has_next = (c + GV7_WAVES) < ce;
-            gv7_u32x2 mcur[NT];
 #pragma unroll
             for (int mt = 0; mt < NT; ++mt) {
                 mcur[mt] = *(const gv7_u32x2 *) (mc + moff[mt]);
             }
+            gv7_load_v(rv, vc, nb21, vwoff, vboff);
+        }
+        for (; c < ce; c += GV7_WAVES) {
+            const bool has_next = (c + GV7_WAVES) < ce;
             kc += has_next ? k_step : 0;
             vc += has_next ? v_step : 0;
             mc += has_next ? m_step : 0;
             gv_floatx4 S[NT];
             gv7_qk_mt<NT>(rk, sq0, S);
             gv7_load_k_only(rk, kc, koff);
+            gv7_u32x2 mnext[NT];
+#pragma unroll
+            for (int mt = 0; mt < NT; ++mt) {
+                mnext[mt] = *(const gv7_u32x2 *) (mc + moff[mt]);
+            }
+            __builtin_amdgcn_sched_barrier(0); // pin issue order: K(n), M(n) before softmax / V
             float     alpha[NT];
             gv_halfx4 pb[NT];
             float     pf_unused[4];
@@ -2070,26 +2312,37 @@ static __global__ void __launch_bounds__(64 * GV7_WAVES, NT == 2 ? 2 : 1) gv7_mt
             }
             gv7_pv_mt<NT>(rv, pb, alpha, o, vq_lane, vshift);
             gv7_load_v(rv, vc, nb21, vwoff, vboff);
+#pragma unroll
+            for (int mt = 0; mt < NT; ++mt) {
+                mcur[mt] = mnext[mt];
+            }
         }
     } else {
-#define GV7_KC_PTR(C_) (Kh + (int64_t) (C_) * GV7_KC * nb11)
-#define GV7_VC_PTR(C_) (Vh + (int64_t) (C_) * GV7_KC * nb21)
-#define GV7_MC_PTR(C_) (Ms + (int64_t) (C_) * GV7_KC * 2)
+        gv7_konly rk;
+        gv7_vraw_t rv;
+        // Wave 35A TRIM-2: mask prefetched 1 chunk ahead, issued after K(next) and before V(next)
+        gv7_u32x2 mcur[NT];
         if (c < ce) {
             gv7_load_k_only(rk, GV7_KC_PTR(c), koff);
+            const char * mc0 = GV7_MC_PTR(c);
+#pragma unroll
+            for (int mt = 0; mt < NT; ++mt) {
+                mcur[mt] = *(const gv7_u32x2 *) (mc0 + moff[mt]);
+            }
             gv7_load_v(rv, GV7_VC_PTR(c), nb21, vwoff, vboff);
         }
         for (; c < ce; c += GV7_WAVES) {
             const int cn = (c + GV7_WAVES < ce) ? (c + GV7_WAVES) : c;
-            gv7_u32x2 mcur[NT];
-            const char * mc = GV7_MC_PTR(c);
-#pragma unroll
-            for (int mt = 0; mt < NT; ++mt) {
-                mcur[mt] = *(const gv7_u32x2 *) (mc + moff[mt]);
-            }
             gv_floatx4 S[NT];
             gv7_qk_mt<NT>(rk, sq0, S);
             gv7_load_k_only(rk, GV7_KC_PTR(cn), koff);
+            gv7_u32x2 mnext[NT];
+            const char * mcn = GV7_MC_PTR(cn);
+#pragma unroll
+            for (int mt = 0; mt < NT; ++mt) {
+                mnext[mt] = *(const gv7_u32x2 *) (mcn + moff[mt]);
+            }
+            __builtin_amdgcn_sched_barrier(0); // pin issue order: K(n), M(n) before softmax / V
             float     alpha[NT];
             gv_halfx4 pb[NT];
             float     pf_unused[4];
@@ -2099,11 +2352,15 @@ static __global__ void __launch_bounds__(64 * GV7_WAVES, NT == 2 ? 2 : 1) gv7_mt
             }
             gv7_pv_mt<NT>(rv, pb, alpha, o, vq_lane, vshift);
             gv7_load_v(rv, GV7_VC_PTR(cn), nb21, vwoff, vboff);
+#pragma unroll
+            for (int mt = 0; mt < NT; ++mt) {
+                mcur[mt] = mnext[mt];
+            }
         }
+    }
 #undef GV7_KC_PTR
 #undef GV7_VC_PTR
 #undef GV7_MC_PTR
-    }
 
     // Deterministic per-tile combine reusing sbuf (all waves done with sQ after the first barrier)
     // MUST unroll so o[mt][n] stays in VGPR/AGPR instead of spilling 768 B to private scratch!
@@ -2236,8 +2493,23 @@ static __device__ __forceinline__ void gv7_rows_load_v(
     }
     r.vb = *(const uint32_t *) (Vh + (vr_vb * nb21_u32 + vboff_inrow));
 }
+
+static __device__ __forceinline__ void gv7_rows_load_v(
+        gv7_vraw_q4 & r, const char * __restrict__ Vh, const uint32_t nb21_u32,
+        const uint32_t vwoff_inrow, const uint32_t /*vboff_inrow*/,
+        const int kq, const int /*vq_lane*/, const int32_t rr) {
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const int32_t  rt = __shfl(rr, 4 * kq + t, 16);
+        const uint32_t vr = (rt < 0) ? 0u : (uint32_t) rt;
+        const char * p = Vh + (vr * nb21_u32 + vwoff_inrow);
+        r.a[t] = *(const gv7_u32x2_a4 *) p;
+        r.c[t] = *(const uint32_t *) (p + 8);
+    }
+}
 #endif // defined(GGML_USE_HIP) && defined(AMD_MFMA_AVAILABLE)
 
+template <bool VQ4 = false>
 static __global__ void __launch_bounds__(64 * GV7_WAVES, 3) gv7_rows_kernel(
         const char * __restrict__ Q, const char * __restrict__ K, const char * __restrict__ V,
         const char * __restrict__ mask, float * __restrict__ Opart, float2 * __restrict__ MLpart,
@@ -2305,7 +2577,9 @@ static __global__ void __launch_bounds__(64 * GV7_WAVES, 3) gv7_rows_kernel(
     const int vq_lane = li & 3;
     const int vm_pair = li >> 2;
     const int vshift  = (vq_lane < 2) ? 2 : 0;
-    const uint32_t vwoff_inrow = (uint32_t) (68 * vm_pair + 16 * vq_lane + ((vq_lane & 2) ? 4 : 0));
+    using gv7_vraw_t = typename std::conditional<VQ4, gv7_vraw_q4, gv7_vraw>::type;
+    const uint32_t vwoff_inrow = VQ4 ? gv7_q4_voff(vm_pair, vq_lane)
+                                     : (uint32_t) (68 * vm_pair + 16 * vq_lane + ((vq_lane & 2) ? 4 : 0));
     const uint32_t vboff_inrow = (uint32_t) (68 * vm_pair + 32);
     const uint32_t koff_inrow  = 68u * (uint32_t) kq;
     const uint32_t moff  = (uint32_t) qm * (uint32_t) nb31 + 8u * (uint32_t) kq;
@@ -2323,7 +2597,7 @@ static __global__ void __launch_bounds__(64 * GV7_WAVES, 3) gv7_rows_kernel(
         }
         const char * mc = Ms + (int64_t) c * GV7_KC * 2;
         gv7_kraw rk;
-        gv7_vraw rv;
+        gv7_vraw_t rv;
         gv7_rows_load_k(rk, Kh, (uint32_t) nb11, koff_inrow, mc, moff, rr);
         gv7_rows_load_v(rv, Vh, (uint32_t) nb21, vwoff_inrow, vboff_inrow, kq, vq_lane, rr);
         const gv_floatx4 S = gv7_qk(rk, sq);
@@ -2410,7 +2684,7 @@ static __global__ void __launch_bounds__(64 * GV7_WAVES, 3) gv7_rows_kernel(
 #endif // defined(GGML_USE_HIP) && defined(AMD_MFMA_AVAILABLE)
 }
 
-template <int NT>
+template <int NT, bool VQ4 = false>
 static __global__ void __launch_bounds__(64 * GV7_WAVES, 1) gv7_rows_mt_kernel(
         const char * __restrict__ Q, const char * __restrict__ K, const char * __restrict__ V,
         const char * __restrict__ mask, float * __restrict__ Opart, float2 * __restrict__ MLpart,
@@ -2488,7 +2762,9 @@ static __global__ void __launch_bounds__(64 * GV7_WAVES, 1) gv7_rows_mt_kernel(
     const int vq_lane = li & 3;
     const int vm_pair = li >> 2;
     const int vshift  = (vq_lane < 2) ? 2 : 0;
-    const uint32_t vwoff_inrow = (uint32_t) (68 * vm_pair + 16 * vq_lane + ((vq_lane & 2) ? 4 : 0));
+    using gv7_vraw_t = typename std::conditional<VQ4, gv7_vraw_q4, gv7_vraw>::type;
+    const uint32_t vwoff_inrow = VQ4 ? gv7_q4_voff(vm_pair, vq_lane)
+                                     : (uint32_t) (68 * vm_pair + 16 * vq_lane + ((vq_lane & 2) ? 4 : 0));
     const uint32_t vboff_inrow = (uint32_t) (68 * vm_pair + 32);
     const uint32_t koff_inrow  = 68u * (uint32_t) kq;
 
@@ -2498,22 +2774,53 @@ static __global__ void __launch_bounds__(64 * GV7_WAVES, 1) gv7_rows_mt_kernel(
     const int cb = split * chunks_per_split;
     const int ce = min(cb + chunks_per_split, n_chunks);
 
-    for (int c = cb + w; c < ce; c += GV7_WAVES) {
+    // Wave 35A TRIM-2 (NT==3): mask of chunk c is carried from the previous iteration and the mask of the next chunk
+    // (cn, clamped to c on the last one, so always < ce <= n_chunks) is issued after QK and before the V loads.
+    int c = cb + w;
+    gv7_u32x2 mcur[NT];
+    if constexpr (NT == 3) {
+        if (c < ce) {
+            const char * mc0 = Ms + (int64_t) c * GV7_KC * 2;
+#pragma unroll
+            for (int mt = 0; mt < NT; ++mt) {
+                mcur[mt] = *(const gv7_u32x2 *) (mc0 + moff[mt]);
+            }
+        }
+    }
+    for (; c < ce; c += GV7_WAVES) {
+        const int cn = (c + GV7_WAVES < ce) ? (c + GV7_WAVES) : c;
         const int32_t rr = rows_s[c * GV7_KC + li];
         if (__all(rr < 0)) {
+            if constexpr (NT == 3) {
+                const char * mcn = Ms + (int64_t) cn * GV7_KC * 2;
+#pragma unroll
+                for (int mt = 0; mt < NT; ++mt) {
+                    mcur[mt] = *(const gv7_u32x2 *) (mcn + moff[mt]);
+                }
+            }
             continue;
         }
         gv7_konly rk;
         gv7_rows_load_k_only(rk, Kh, (uint32_t) nb11, koff_inrow, rr);
-        gv7_u32x2 mcur[NT];
-        const char * mc = Ms + (int64_t) c * GV7_KC * 2;
+        if constexpr (NT != 3) {
+            const char * mc = Ms + (int64_t) c * GV7_KC * 2;
 #pragma unroll
-        for (int mt = 0; mt < NT; ++mt) {
-            mcur[mt] = *(const gv7_u32x2 *) (mc + moff[mt]);
+            for (int mt = 0; mt < NT; ++mt) {
+                mcur[mt] = *(const gv7_u32x2 *) (mc + moff[mt]);
+            }
         }
         gv_floatx4 S[NT];
         gv7_qk_mt<NT>(rk, sq0, S);
-        gv7_vraw rv;
+        gv7_u32x2 mnext[NT];
+        if constexpr (NT == 3) {
+            const char * mcn = Ms + (int64_t) cn * GV7_KC * 2;
+#pragma unroll
+            for (int mt = 0; mt < NT; ++mt) {
+                mnext[mt] = *(const gv7_u32x2 *) (mcn + moff[mt]);
+            }
+            __builtin_amdgcn_sched_barrier(0); // pin issue order: K(n), M(n+1) before V(n) / softmax
+        }
+        gv7_vraw_t rv;
         gv7_rows_load_v(rv, Vh, (uint32_t) nb21, vwoff_inrow, vboff_inrow, kq, vq_lane, rr);
         float     alpha[NT];
         gv_halfx4 pb[NT];
@@ -2523,6 +2830,12 @@ static __global__ void __launch_bounds__(64 * GV7_WAVES, 1) gv7_rows_mt_kernel(
             pb[mt] = gv7_softmax(S[mt], mcur[mt], m_run[mt], l_run[mt], scale, alpha[mt], pf_unused);
         }
         gv7_pv_mt<NT>(rv, pb, alpha, o, vq_lane, vshift);
+        if constexpr (NT == 3) {
+#pragma unroll
+            for (int mt = 0; mt < NT; ++mt) {
+                mcur[mt] = mnext[mt];
+            }
+        }
     }
 
 #pragma unroll
@@ -2863,8 +3176,30 @@ bool ggml_cuda_fattn_gqa_verify_applicable(const int device, const ggml_tensor *
     if (Q->ne[0] != GV_D || K->ne[0] != GV_D || V->ne[0] != GV_D) {
         return gv_reject(dst, "head dim != 256");
     }
-    if (K->type != V->type || (K->type != GGML_TYPE_F16 && K->type != GGML_TYPE_Q8_0)) {
-        return gv_reject(dst, "K/V type not equal f16/q8_0");
+    const bool kv_same = K->type == V->type && (K->type == GGML_TYPE_F16 || K->type == GGML_TYPE_Q8_0);
+    // Wave 35B: K=Q8_0 / V=Q4_0 runs only on the RF7 wave-stream kernels (the legacy gv kernel assumes K->type == V->type),
+    // so admit it only when gv_run's rf7 predicate is guaranteed to hold; otherwise fattn.cu falls back to vec / CK.
+    const bool kv_q8q4 = K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q4_0 && gv_env_int("GGML_HIP_GV_Q4V", 1) != 0;
+    if (!kv_same && !kv_q8q4) {
+        return gv_reject(dst, "K/V type not f16/f16, q8_0/q8_0 or q8_0/q4_0");
+    }
+    if (kv_q8q4) {
+        const int64_t nq_  = Q->ne[1];
+        const int64_t gqa_ = K->ne[2] > 0 ? Q->ne[2] / K->ne[2] : 0;
+        const int     g0_  = gv_group_rows((int) nq_, (int) gqa_, ggml_flash_attn_ext_get_n_seq_inline(dst));
+        const int64_t R_   = gqa_ * (g0_ > 0 ? g0_ : nq_);
+        // rows-list (KPF-41) calls additionally need RF7_ROWS on and nb2 < 2^31; checked unconditionally (conservative)
+        const bool rf7_ok = gv_vattn_rf7() && gv_env_int("GGML_HIP_VATTN_RF7_PREC", 0) == 0 &&
+            gv_env_int("GGML_HIP_VATTN_RF7_ROWS", 1) != 0 && R_ <= 192 &&
+            K->nb[2] < (1LL << 31) && V->nb[2] < (1LL << 31) &&
+            K->nb[1] % 4 == 0 && K->nb[2] % 4 == 0 && K->nb[3] % 4 == 0 &&
+            V->nb[1] % 4 == 0 && V->nb[2] % 4 == 0 && V->nb[3] % 4 == 0 &&
+            (uintptr_t) K->data % 4 == 0 && (uintptr_t) V->data % 4 == 0 &&
+            mask != nullptr && mask->nb[1] % 8 == 0 && mask->nb[3] % 8 == 0 && (uintptr_t) mask->data % 8 == 0 &&
+            Q->nb[1] % 16 == 0 && Q->nb[2] % 16 == 0 && Q->nb[3] % 16 == 0 && (uintptr_t) Q->data % 16 == 0;
+        if (!rf7_ok) {
+            return gv_reject(dst, "q8_0/q4_0 K/V requires the RF7 PREC=0 path (R<=192, aligned views)");
+        }
     }
     if (mask == nullptr || mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || sinks != nullptr) {
         return gv_reject(dst, "mask missing/not f16/ne2!=1 or sinks");
@@ -2884,7 +3219,7 @@ bool ggml_cuda_fattn_gqa_verify_applicable(const int device, const ggml_tensor *
     // C8-1-LCATTN: multi-sequence verify batches (n_q > 16 or gqa*n_q > 192) run as row groups
     const int n_grp_rows = n_q <= gv_multiseq_max_nq() ?
         gv_group_rows((int) n_q, (int) gqa, ggml_flash_attn_ext_get_n_seq_inline(dst)) : 0;
-    if (n_q < gv_min_nq(K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0) || n_q < 1 || (n_q > GV_MAX_NQ && n_grp_rows == 0)) {
+    if (n_q < gv_min_nq(K->type == GGML_TYPE_Q8_0 && (V->type == GGML_TYPE_Q8_0 || V->type == GGML_TYPE_Q4_0)) || n_q < 1 || (n_q > GV_MAX_NQ && n_grp_rows == 0)) {
         return gv_reject(dst, "n_q outside [MIN_NQ,16] (multiseq off or > MAX_NQ)");
     }
     if (n_grp_rows == 0 && gqa * n_q > GV_MAX_ROWS) {
@@ -2962,13 +3297,17 @@ static void gv_run(
     static const int rf7_rows_env = gv_env_int("GGML_HIP_VATTN_RF7_ROWS", 1);
     const bool rf7_rows_ok = (rows == nullptr) || (rf7_rows_env != 0 && rf7_prec_env == 0 &&
                      K->nb[2] < (1LL << 31) && V->nb[2] < (1LL << 31));
+    const bool vq4 = (V->type == GGML_TYPE_Q4_0);
     const bool rf7 = gv_vattn_rf7() && rf7_rows_ok && R <= 192 &&
-                     K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 &&
+                     K->type == GGML_TYPE_Q8_0 && (V->type == GGML_TYPE_Q8_0 || (vq4 && rf7_prec_env == 0)) &&
                      K->nb[1] % 4 == 0 && K->nb[2] % 4 == 0 && (rows != nullptr || K->nb[3] % 4 == 0) &&
                      V->nb[1] % 4 == 0 && V->nb[2] % 4 == 0 && (rows != nullptr || V->nb[3] % 4 == 0) &&
                      (uintptr_t) K->data % 4 == 0 && (uintptr_t) V->data % 4 == 0 &&
                      mask->nb[1] % 8 == 0 && mask->nb[3] % 8 == 0 && (uintptr_t) mask->data % 8 == 0 &&
                      Q->nb[1] % 16 == 0 && Q->nb[2] % 16 == 0 && Q->nb[3] % 16 == 0 && (uintptr_t) Q->data % 16 == 0;
+    // Wave 35B: q8_0/q4_0 is admitted by ggml_cuda_fattn_gqa_verify_applicable only when rf7 holds; the legacy gv
+    // kernel below assumes K->type == V->type
+    GGML_ASSERT(rf7 || !vq4);
     if (rf7) {
         const int nrt      = (R + 15) / 16;
         const int n_chunks = n_kv / GV7_KC;
@@ -3009,40 +3348,60 @@ static void gv_run(
         ggml_cuda_pool_alloc<float>  Opart(ctx.pool(), n_rows_part * GV_D);
         ggml_cuda_pool_alloc<float2> MLpart(ctx.pool(), n_rows_part);
         cudaStream_t stream = ctx.stream();
-#define GV7_LAUNCH(P_) gv7_kernel<P_><<<dim3(nrt, n_splits, n_head_kv * n_vseq), dim3(64 * GV7_WAVES), 0, stream>>>( \
+#define GV7_LAUNCH(P_, VQ_) gv7_kernel<P_, VQ_><<<dim3(nrt, n_splits, n_head_kv * n_vseq), dim3(64 * GV7_WAVES), 0, stream>>>( \
             (const char *) Q->data, (const char *) K->data, (const char *) V->data, (const char *) mask->data, \
             Opart.get(), MLpart.get(), scale, n_q, G, n_grp, n_vseq, ne33_rf7, gqa, n_head_kv, chunks_per_split, n_chunks, \
             Q->nb[1], Q->nb[2], Q->nb[3], K->nb[1], K->nb[2], K->nb[3], V->nb[1], V->nb[2], V->nb[3], mask->nb[1], mask->nb[3])
-#define GV7_MT_LAUNCH(NT_) gv7_mt_kernel<NT_><<<dim3(nrt_grid, n_splits, n_head_kv * n_vseq), dim3(64 * GV7_WAVES), 0, stream>>>( \
+#define GV7_MT_LAUNCH(NT_, VQ_) gv7_mt_kernel<NT_, VQ_><<<dim3(nrt_grid, n_splits, n_head_kv * n_vseq), dim3(64 * GV7_WAVES), 0, stream>>>( \
             (const char *) Q->data, (const char *) K->data, (const char *) V->data, (const char *) mask->data, \
             Opart.get(), MLpart.get(), scale, n_q, G, n_grp, n_vseq, ne33_rf7, gqa, n_head_kv, chunks_per_split, n_chunks, \
             Q->nb[1], Q->nb[2], Q->nb[3], K->nb[1], K->nb[2], K->nb[3], V->nb[1], V->nb[2], V->nb[3], mask->nb[1], mask->nb[3])
-#define GV7_ROWS_MT_LAUNCH(NT_) gv7_rows_mt_kernel<NT_><<<dim3(nrt_grid, n_splits, n_head_kv * n_vseq), dim3(64 * GV7_WAVES), 0, stream>>>( \
+#define GV7_ROWS_MT_LAUNCH(NT_, VQ_) gv7_rows_mt_kernel<NT_, VQ_><<<dim3(nrt_grid, n_splits, n_head_kv * n_vseq), dim3(64 * GV7_WAVES), 0, stream>>>( \
             (const char *) Q->data, (const char *) K->data, (const char *) V->data, (const char *) mask->data, \
             Opart.get(), MLpart.get(), scale, n_q, G, n_grp, n_vseq, ne33_rf7, gqa, n_head_kv, chunks_per_split, n_chunks, \
             Q->nb[1], Q->nb[2], Q->nb[3], K->nb[1], K->nb[2], V->nb[1], V->nb[2], mask->nb[1], mask->nb[3], rows, rows_s1)
-        if (rows != nullptr) {
-            if (mt == 3) {
-                GV7_ROWS_MT_LAUNCH(3);
+#define GV7_ROWS_LAUNCH(VQ_) gv7_rows_kernel<VQ_><<<dim3(nrt, n_splits, n_head_kv * n_vseq), dim3(64 * GV7_WAVES), 0, stream>>>( \
+            (const char *) Q->data, (const char *) K->data, (const char *) V->data, (const char *) mask->data, \
+            Opart.get(), MLpart.get(), scale, n_q, G, n_grp, n_vseq, ne33_rf7, gqa, n_head_kv, chunks_per_split, n_chunks, \
+            Q->nb[1], Q->nb[2], Q->nb[3], K->nb[1], K->nb[2], V->nb[1], V->nb[2], mask->nb[1], mask->nb[3], rows, rows_s1)
+        if (vq4) {
+            // Wave 35B: K=Q8_0 / V=Q4_0, PREC 0 only (rf7 above requires rf7_prec_env == 0 for vq4)
+            GGML_ASSERT(prec == 0);
+            if (rows != nullptr) {
+                if (mt == 3) {
+                    GV7_ROWS_MT_LAUNCH(3, true);
+                } else if (mt == 2) {
+                    GV7_ROWS_MT_LAUNCH(2, true);
+                } else {
+                    GV7_ROWS_LAUNCH(true);
+                }
+            } else if (mt == 3) {
+                GV7_MT_LAUNCH(3, true);
             } else if (mt == 2) {
-                GV7_ROWS_MT_LAUNCH(2);
+                GV7_MT_LAUNCH(2, true);
             } else {
-                gv7_rows_kernel<<<dim3(nrt, n_splits, n_head_kv * n_vseq), dim3(64 * GV7_WAVES), 0, stream>>>(
-                    (const char *) Q->data, (const char *) K->data, (const char *) V->data, (const char *) mask->data,
-                    Opart.get(), MLpart.get(), scale, n_q, G, n_grp, n_vseq, ne33_rf7, gqa, n_head_kv, chunks_per_split, n_chunks,
-                    Q->nb[1], Q->nb[2], Q->nb[3], K->nb[1], K->nb[2], V->nb[1], V->nb[2], mask->nb[1], mask->nb[3], rows, rows_s1);
+                GV7_LAUNCH(0, true);
+            }
+        } else if (rows != nullptr) {
+            if (mt == 3) {
+                GV7_ROWS_MT_LAUNCH(3, false);
+            } else if (mt == 2) {
+                GV7_ROWS_MT_LAUNCH(2, false);
+            } else {
+                GV7_ROWS_LAUNCH(false);
             }
         } else if (mt == 3) {
-            GV7_MT_LAUNCH(3);
+            GV7_MT_LAUNCH(3, false);
         } else if (mt == 2) {
-            GV7_MT_LAUNCH(2);
+            GV7_MT_LAUNCH(2, false);
         } else if (prec == 2) {
-            GV7_LAUNCH(2);
+            GV7_LAUNCH(2, false);
         } else if (prec == 1) {
-            GV7_LAUNCH(1);
+            GV7_LAUNCH(1, false);
         } else {
-            GV7_LAUNCH(0);
+            GV7_LAUNCH(0, false);
         }
+#undef GV7_ROWS_LAUNCH
 #undef GV7_ROWS_MT_LAUNCH
 #undef GV7_MT_LAUNCH
 #undef GV7_LAUNCH
@@ -3060,10 +3419,10 @@ static void gv_run(
         CUDA_CHECK(cudaGetLastError());
         static int n_rf7_calls = 0;
         if (n_rf7_calls++ == 0) {
-            fprintf(stderr, "ggml_cuda_fattn_gqa_verify: GGML_HIP_VATTN_RF=7 wave-stream launch ran (prec=%d mt=%d splits=%d tiles=%d/%d n_vseq=%d R=%d chunks/split=%d)\n",
-                prec, mt, n_splits, nrt, nrt_grid, n_vseq, R, chunks_per_split);
-            GGML_LOG_INFO("ggml_cuda_fattn_gqa_verify: GGML_HIP_VATTN_RF=7 wave-stream launch ran (prec=%d mt=%d splits=%d tiles=%d/%d n_vseq=%d R=%d chunks/split=%d)\n",
-                prec, mt, n_splits, nrt, nrt_grid, n_vseq, R, chunks_per_split);
+            fprintf(stderr, "ggml_cuda_fattn_gqa_verify: GGML_HIP_VATTN_RF=7 wave-stream launch ran (prec=%d mt=%d splits=%d tiles=%d/%d n_vseq=%d R=%d chunks/split=%d vq4=%d)\n",
+                prec, mt, n_splits, nrt, nrt_grid, n_vseq, R, chunks_per_split, (int) vq4);
+            GGML_LOG_INFO("ggml_cuda_fattn_gqa_verify: GGML_HIP_VATTN_RF=7 wave-stream launch ran (prec=%d mt=%d splits=%d tiles=%d/%d n_vseq=%d R=%d chunks/split=%d vq4=%d)\n",
+                prec, mt, n_splits, nrt, nrt_grid, n_vseq, R, chunks_per_split, (int) vq4);
         }
         return;
     }

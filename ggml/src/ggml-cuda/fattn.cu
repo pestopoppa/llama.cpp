@@ -489,6 +489,7 @@ static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_t
     FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q4_0, GGML_TYPE_Q4_0)
     FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0)
     FATTN_VEC_CASES_ALL_D(GGML_TYPE_BF16, GGML_TYPE_BF16)
+    FATTN_VEC_CASE(256, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0) // Wave 35B: asym q8_0 K / q4_0 V, D=256 only
 #endif // GGML_CUDA_FA_ALL_QUANTS
 
     GGML_ABORT("fatal error");
@@ -660,7 +661,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_ex(const int device, co
     }
 
 #ifndef GGML_CUDA_FA_ALL_QUANTS
-    if (K->type != V->type && !ggml_cuda_fattn_mma_q_applies(device, dst)) {
+    // Wave 35B: narrow exception for q8_0 K / q4_0 V at D=256 (vec instance compiled unconditionally)
+    if (K->type != V->type && !ggml_cuda_fattn_mma_q_applies(device, dst) &&
+        !(K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q4_0 && Q->ne[0] == 256)) {
         return BEST_FATTN_KERNEL_NONE;
     }
 #endif // GGML_CUDA_FA_ALL_QUANTS
@@ -696,7 +699,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_ex(const int device, co
         Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0 &&
         !(GGML_CUDA_CC_IS_AMD(cc) && (K->type == GGML_TYPE_BF16 || V->type == GGML_TYPE_BF16))
 #ifndef GGML_CUDA_FA_ALL_QUANTS
-        && (K->type == V->type)
+        && (K->type == V->type || (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q4_0 && Q->ne[0] == 256))
 #endif
         ;
 
