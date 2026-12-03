@@ -486,6 +486,7 @@ if (NOT LLAMA_SANITIZE_ADDRESS AND NOT GGML_SCHED_NO_REALLOC)
 endif()
 llama_build_and_test(test-backend-ops.cpp)
 if (GGML_HIP)
+    llama_build_and_test(test-ssm-conv-fusion-hip.cpp)
     add_executable(test-i8pc-f16-direct test-i8pc-f16-direct.cpp)
     target_link_libraries(test-i8pc-f16-direct PRIVATE ggml ggml-hip)
     llama_test_cmd(${CMAKE_COMMAND} NAME test-i8pc-f16-direct LABEL gpu ARGS

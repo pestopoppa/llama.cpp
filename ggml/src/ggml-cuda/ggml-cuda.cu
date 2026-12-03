@@ -3016,6 +3016,7 @@ static bool ggml_cuda_compute_forward_impl(ggml_backend_cuda_context & ctx, stru
             ggml_cuda_op_mean_d1(ctx, dst);
             break;
         case GGML_OP_SSM_CONV:
+            ggml_cuda_ssm_conv_stats_add(GGML_CUDA_SSM_CONV_STAT_MISS);   // unfused execution
             ggml_cuda_op_ssm_conv(ctx, dst);
             break;
         case GGML_OP_SSM_SCAN:
@@ -6023,14 +6024,28 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return 1;
     }
 
-    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_ADD, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
-        ggml_cuda_op_ssm_conv(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
-        return 2;
-    }
-
-    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
-        ggml_cuda_op_ssm_conv(*cuda_ctx, node, /*bias_add_node=*/ nullptr, cgraph->nodes[i + 1]);
-        return 1;
+    // [INK2-GDN-FUSION-AUDIT] SSM_CONV(+ADD)+SILU never went through ggml_cuda_check_fusion_memory_ranges, so an
+    // aliased placement was neither rejected nor protected. Classify the fused output against the non-elided inputs:
+    // no overlap -> fuse; the per-thread self-window placement -> fuse with the alias-safe register-window kernel;
+    // anything else (incl. the contiguous out == conv window placement, a cross-thread hazard) -> run unfused.
+    if (node->op == GGML_OP_SSM_CONV) {
+        const bool add_silu = ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_ADD, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU });
+        if (add_silu || ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
+            ggml_tensor * add_n  = add_silu ? cgraph->nodes[i + 1] : nullptr;
+            ggml_tensor * silu_n = cgraph->nodes[i + (add_silu ? 2 : 1)];
+            const ggml_tensor * bias = add_n ? (add_n->src[0] == node ? add_n->src[1] : add_n->src[0]) : nullptr;
+            const ggml_cuda_ssm_conv_alias alias = ggml_cuda_ssm_conv_classify_alias(node, bias, silu_n);
+            if (alias == GGML_CUDA_SSM_CONV_ALIAS_UNSAFE) {
+                ggml_cuda_ssm_conv_stats_add(GGML_CUDA_SSM_CONV_STAT_ALIAS_REJECT);
+            } else {
+                ggml_cuda_ssm_conv_stats_add(add_silu ? GGML_CUDA_SSM_CONV_STAT_HIT_ADD_SILU : GGML_CUDA_SSM_CONV_STAT_HIT_SILU);
+                if (alias == GGML_CUDA_SSM_CONV_ALIAS_INPLACE_SAFE) {
+                    ggml_cuda_ssm_conv_stats_add(GGML_CUDA_SSM_CONV_STAT_HIT_INPLACE);
+                }
+                ggml_cuda_op_ssm_conv(*cuda_ctx, node, add_n, silu_n);
+                return add_silu ? 2 : 1;
+            }
+        }
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||
@@ -6065,6 +6080,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 }
 
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
+    ggml_cuda_ssm_conv_stats_on_graph_eval();   // INK2-GDN-FUSION-AUDIT: no-op unless GGML_HIP_SSM_CONV_FUSION_STATS=1
     bool graph_evaluated_or_captured = false;
 
     // flag used to determine whether it is an integrated_gpu
@@ -8143,6 +8159,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     // C26-GDN-SUBLAYER test witness: fused 10-op GDN decode/verify sub-layer launches since process start
     if (strcmp(name, "ggml_backend_cuda_gdn_sublayer_n_calls") == 0) {
         return (void *)ggml_cuda_gdn_sublayer_n_calls;
+    }
+    // INK2-GDN-FUSION-AUDIT test witness: void fn(uint64_t out[GGML_CUDA_SSM_CONV_STAT_COUNT]) (counts need
+    // GGML_HIP_SSM_CONV_FUSION_STATS=1): hit_silu, hit_add_silu, hit_inplace, alias_reject, miss, vec4, scalar
+    if (strcmp(name, "ggml_backend_cuda_ssm_conv_fusion_stats") == 0) {
+        return (void *)ggml_cuda_ssm_conv_fusion_stats;
     }
     // EVL-02 INK2-FUSE test witness: fused Inkling-2 micro-kernel launches since process start
     if (strcmp(name, "ggml_backend_cuda_ink2_fuse_n_calls") == 0) {
