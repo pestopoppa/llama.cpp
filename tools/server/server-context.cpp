@@ -2471,7 +2471,9 @@ private:
         }
         // keep the capacity bound: drop the oldest unpinned first
         while (dst.prompt.checkpoints.size() > (size_t) std::max(1, params_base.n_ctx_checkpoints)) {
-            auto it = std::find_if(dst.prompt.checkpoints.begin(), dst.prompt.checkpoints.end(),
+            // keep the oldest checkpoint (shared-prefix anchor, index 0) when capacity > 1
+            const bool keep_anchor = params_base.n_ctx_checkpoints > 1;
+            auto it = std::find_if(std::next(dst.prompt.checkpoints.begin(), keep_anchor ? 1 : 0), dst.prompt.checkpoints.end(),
                     [](const common_prompt_checkpoint & cur) { return !cur.pinned; });
             if (it == dst.prompt.checkpoints.end()) {
                 break;
@@ -3864,9 +3866,10 @@ private:
             if (victim == slot.prompt.checkpoints.begin() && slot.prompt.checkpoints.size() > 1 && params_base.n_ctx_checkpoints > 1) {
                 auto next = std::find_if(std::next(victim), slot.prompt.checkpoints.end(),
                         [](const common_prompt_checkpoint & c) { return !c.pinned; });
-                if (next != slot.prompt.checkpoints.end()) {
-                    victim = next;
+                if (next == slot.prompt.checkpoints.end()) {
+                    break; // all non-anchor checkpoints are pinned: keep the anchor (index 0) intact
                 }
+                victim = next;
             }
             const auto & cur = *victim;
 
