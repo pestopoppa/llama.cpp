@@ -1119,6 +1119,15 @@ static void mul_mat_iq3s_q8_K_reuse(int n, const void * vx, size_t bx, const Dat
         for (int iy = 0; iy < nrc_y; ++iy) info.store(ix, iy, hsum_float_8(accd[iy]));
     }
 }
+// NEW-6(a): opt-in 16-column func16 for plain IQ3_S direct prefill (default OFF).
+static bool iqk_iq_func16_enabled_iq() {
+    static const bool on = []() {
+        const char * s = getenv("GGML_IQK_IQ_FUNC16");
+        return s != nullptr && s[0] != '\0' && atoi(s) != 0;
+    }();
+    return on;
+}
+
 static bool iqk_iq3s_reuse_enabled() {
     static const bool e = []() {
         const char * s = getenv("GGML_IQK_IQ3S_REUSE");
@@ -1683,7 +1692,9 @@ alignas(64) static const uint8_t k_iq3s_place[2][64] = {
 
 template <int nrc_y>
 static void mul_mat_iq3_s_q8_K_vbmi(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
-    static_assert(nrc_y >= 1 && nrc_y <= 8, "mul_mat_iq3_s_q8_K_vbmi expects nrc_y in 1..8");
+    // NEW-6(a): nrc_y == 16 is the opt-in func16 instantiation (GGML_IQK_IQ_FUNC16=1): the
+    // vpermi2b-decoded superblock (g0..g3 + sv[4]) is reused across 16 Q8_K columns.
+    static_assert((nrc_y >= 1 && nrc_y <= 8) || nrc_y == 16, "mul_mat_iq3_s_q8_K_vbmi expects nrc_y in 1..8 or 16");
     assert(n % QK_K == 0);
     const int nb = n / QK_K;
     Q8<nrc_y> q8(info);
@@ -3638,6 +3649,13 @@ bool iqk_set_kernels_iquants(int ne00, int typeA, int typeB, std::array<mul_mat_
                 kernels[0] = mul_mat_iq3_s_q8_K_vbmi<1>;
             }
 #endif
+            if (iqk_iq_func16_enabled_iq()) {
+#if defined(__AVX512VBMI__)
+                func16 = mul_mat_iq3_s_q8_K_vbmi<16>;
+#else
+                func16 = mul_mat_qX_K_q8_K_IQ<DequantizerIQ3S, 16>;
+#endif
+            }
 #endif
             break;
         case GGML_TYPE_IQ2_XXS_R4:

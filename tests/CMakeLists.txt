@@ -718,6 +718,12 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     # K27: x86 AVX-512 VNNI Q8_0_4x8 repack GEMV/GEMM correctness & microbench
     llama_build_and_test(test-k27-x86-q8-repack.cpp)
     target_include_directories(test-k27-x86-q8-repack PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cpu)
+    # K27 Part 2 + DS41-W-25: x86 AVX-512 VNNI Q5_0_4x8 repack GEMV/GEMM + CPU_REPACK mbind interleave
+    llama_build_and_test(test-k27-q5-0-repack.cpp)
+    target_include_directories(test-k27-q5-0-repack PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cpu)
+    # NEW-6(a)+(b): iqk 16-wide IQ4_XS/IQ3_S func16 prefill + IQ2/IQ3 Q8_K_R16 opt-in repack verification
+    llama_build_and_test(test-new6-iqk-prefill.cpp)
+    target_include_directories(test-new6-iqk-prefill PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cpu ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cpu/iqk)
 endif()
 
 llama_build(test-export-graph-ops.cpp)

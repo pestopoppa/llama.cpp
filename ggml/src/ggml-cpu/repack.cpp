@@ -21,6 +21,13 @@
 #include <cassert>
 #include <cstdio>  // for GGML_ASSERT
 
+#if defined(__linux__)
+#include <sys/mman.h>     // [DS41-W-25] opt-in mmap + mbind interleave for CPU_REPACK buffers
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <cerrno>
+#endif
+
 #include "repack.h"
 
 #ifdef GGML_USE_OPENMP
@@ -3882,6 +3889,137 @@ static int repack_mxfp4_to_mxfp4_8_bl(struct ggml_tensor * t, int interleave_blo
     GGML_UNUSED(data_size);
 }
 
+// [K27-Q5] Lossless Q5_0 -> Q5_0_4x8 repack (4 rows interleaved, blocklen 8, 88 B == 4 x block_q5_0).
+//   d[j]             = fp16 scale of row j (j = 0..3)
+//   qs[(k2*4+j)*8+i] = low nibble: low4(u[j][8*k2+i]); high nibble: low4(u[j][16+8*k2+i])   (k2 = 0..1, i = 0..7)
+//   qh[0..7]  (LE u64) bit p=(k2*4+j)*8+i = bit4 of u[j][8*k2+i]       -> byte p of "w0" (chunks k=0,1)
+//   qh[8..15] (LE u64) bit p                = bit4 of u[j][16+8*k2+i] -> byte p of "w1" (chunks k=2,3)
+// u = unsigned 5-bit quant (0..31), w = u - 16. Unpacked w0|w1 byte order == block_q8_0x4 blocklen-8 order,
+// so the K27 Q8_0_4x8 VNNI fold applies unchanged: dot(w, a) = dpbusd(u, a) - 16 * sum(a), exact in int32.
+namespace {
+struct block_q5_0x4 {
+    ggml_half d[4];
+    uint8_t   qs[64];
+    uint8_t   qh[16];
+};
+static_assert(sizeof(block_q5_0x4) == 4 * sizeof(block_q5_0), "wrong block_q5_0x4 size/padding");
+
+static inline int k27q5_src_u(const block_q5_0 & b, int e) {
+    uint32_t qh;
+    memcpy(&qh, b.qh, sizeof(qh));
+    const int lo = e < 16 ? (b.qs[e] & 0x0F) : (b.qs[e - 16] >> 4);
+    return lo | (int) (((qh >> e) & 1u) << 4);
+}
+
+static inline int k27q5_x4_u(const block_q5_0x4 & b, int j, int e) {
+    const int k = e >> 3, i = e & 7, half = k >> 1, k2 = k & 1;
+    const int p = (k2 * 4 + j) * 8 + i;
+    const int nib = half ? (b.qs[p] >> 4) : (b.qs[p] & 0x0F);
+    const int hb  = (b.qh[half * 8 + (p >> 3)] >> (p & 7)) & 1;
+    return nib | (hb << 4);
+}
+
+static block_q5_0x4 make_block_q5_0x4(const block_q5_0 * in) {
+    block_q5_0x4 out;
+    memset(&out, 0, sizeof(out));
+    for (int j = 0; j < 4; ++j) {
+        out.d[j] = in[j].d;
+        for (int k2 = 0; k2 < 2; ++k2) {
+            for (int i = 0; i < 8; ++i) {
+                const int p  = (k2 * 4 + j) * 8 + i;
+                const int u0 = k27q5_src_u(in[j], 8 * k2 + i);
+                const int u1 = k27q5_src_u(in[j], 16 + 8 * k2 + i);
+                out.qs[p] = (uint8_t) ((u0 & 0x0F) | ((u1 & 0x0F) << 4));
+                if (u0 & 0x10) { out.qh[p >> 3]       |= (uint8_t) (1u << (p & 7)); }
+                if (u1 & 0x10) { out.qh[8 + (p >> 3)] |= (uint8_t) (1u << (p & 7)); }
+            }
+        }
+    }
+    return out;
+}
+} // namespace
+
+extern "C" {
+// Packs nrows x ne0 Q5_0 (row-major blocks) into Q5_0_4x8; returns -1 if nrows % 4 or ne0 % QK5_0.
+GGML_BACKEND_API int ggml_repack_q5_0_to_q5_0_4x8(void * GGML_RESTRICT dst, const void * GGML_RESTRICT src, int64_t nrows, int64_t ne0);
+GGML_BACKEND_API void ggml_gemv_q5_0_4x8_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+GGML_BACKEND_API void ggml_gemm_q5_0_4x8_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+// arch/x86/repack.cpp (falls back to the generic kernels when not built with AVX-512 VNNI)
+void ggml_gemv_q5_0_4x8_q8_0_avx512vnni(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+void ggml_gemm_q5_0_4x8_q8_0_avx512vnni(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+}
+
+int ggml_repack_q5_0_to_q5_0_4x8(void * GGML_RESTRICT dst, const void * GGML_RESTRICT src, int64_t nrows, int64_t ne0) {
+    if (nrows % 4 != 0 || ne0 % QK5_0 != 0) {
+        return -1;
+    }
+    const int64_t      nblocks = ne0 / QK5_0;
+    block_q5_0x4 *     d       = (block_q5_0x4 *) dst;
+    const block_q5_0 * x       = (const block_q5_0 *) src;
+    block_q5_0         tmp[4];
+    for (int64_t r = 0; r < nrows; r += 4) {
+        for (int64_t b = 0; b < nblocks; ++b) {
+            for (int j = 0; j < 4; ++j) {
+                tmp[j] = x[(r + j) * nblocks + b];
+            }
+            *d++ = make_block_q5_0x4(tmp);
+        }
+    }
+    return 0;
+}
+
+void ggml_gemv_q5_0_4x8_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    const int nb = n / QK8_0;
+    assert(n % QK8_0 == 0);
+    assert(nc % 4 == 0);
+    GGML_UNUSED(bs);
+    GGML_UNUSED(nr);
+    const block_q8_0   * a = (const block_q8_0 *) vy;
+    const block_q5_0x4 * b = (const block_q5_0x4 *) vx;
+    for (int g = 0; g < nc / 4; ++g) {
+        const block_q5_0x4 * bg = b + (int64_t) g * nb;
+        for (int j = 0; j < 4; ++j) {
+            float acc = 0.0f;
+            for (int l = 0; l < nb; ++l) {
+                int sumi = 0;
+                for (int e = 0; e < QK8_0; ++e) {
+                    sumi += (k27q5_x4_u(bg[l], j, e) - 16) * a[l].qs[e];
+                }
+                acc += (float) sumi * (GGML_CPU_FP16_TO_FP32(bg[l].d[j]) * GGML_CPU_FP16_TO_FP32(a[l].d));
+            }
+            s[g * 4 + j] = acc;
+        }
+    }
+}
+
+void ggml_gemm_q5_0_4x8_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    const int nb = n / QK8_0;
+    assert(n % QK8_0 == 0);
+    assert(nr % 4 == 0);
+    assert(nc % 4 == 0);
+    const block_q5_0x4 * b = (const block_q5_0x4 *) vx;
+    for (int y = 0; y < nr / 4; ++y) {
+        const block_q8_0x4 * a = (const block_q8_0x4 *) vy + (int64_t) y * nb;
+        for (int g = 0; g < nc / 4; ++g) {
+            const block_q5_0x4 * bg = b + (int64_t) g * nb;
+            for (int m = 0; m < 4; ++m) {
+                for (int j = 0; j < 4; ++j) {
+                    float acc = 0.0f;
+                    for (int l = 0; l < nb; ++l) {
+                        int sumi = 0;
+                        for (int e = 0; e < QK8_0; ++e) {
+                            // activation interleave (ggml_quantize_mat_q8_0_4x8): qs[(k*4+m)*8+i] = row m, elem 8k+i
+                            sumi += (k27q5_x4_u(bg[l], j, e) - 16) * a[l].qs[((e >> 3) * 4 + m) * 8 + (e & 7)];
+                        }
+                        acc += (float) sumi * (GGML_CPU_FP16_TO_FP32(bg[l].d[j]) * GGML_CPU_FP16_TO_FP32(a[l].d[m]));
+                    }
+                    s[(int64_t) (y * 4 + m) * bs + g * 4 + j] = acc;
+                }
+            }
+        }
+    }
+}
+
 namespace ggml::cpu::repack {
 // repack
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS>
@@ -3955,6 +4093,14 @@ template <> int repack<block_q8_0, 4, 4>(struct ggml_tensor * t, const void * da
 
 template <> int repack<block_q8_0, 8, 4>(struct ggml_tensor * t, const void * data, size_t data_size) {
     return repack_q8_0_to_q8_0_4_bl(t, 8, data, data_size);
+}
+
+// [K27-Q5] lossless Q5_0_4x8 (x86 AVX-512 VNNI, opt-in GGML_CPU_K27_Q5_REPACK=1)
+template <> int repack<block_q5_0, 8, 4>(struct ggml_tensor * t, const void * data, size_t data_size) {
+    GGML_ASSERT(t->type == GGML_TYPE_Q5_0);
+    const int64_t nrow = ggml_nrows(t);
+    GGML_ASSERT(data_size == (size_t) (nrow * (t->ne[0] / QK5_0)) * sizeof(block_q5_0));
+    return ggml_repack_q5_0_to_q5_0_4x8(t->data, data, nrow, t->ne[0]);
 }
 
 #if defined __riscv_zvfh
@@ -4050,6 +4196,14 @@ template <> void gemv<block_mxfp4, 8, 8, GGML_TYPE_Q8_0>(int n, float * s, size_
 extern "C" {
 void ggml_gemv_q8_0_4x8_q8_0_avx512vnni(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
 void ggml_gemm_q8_0_4x8_q8_0_avx512vnni(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+}
+
+template <> void gemv<block_q5_0, 8, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+    ggml_gemv_q5_0_4x8_q8_0_avx512vnni(n, s, bs, vx, vy, nr, nc); // [K27-Q5]
+#else
+    ggml_gemv_q5_0_4x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
+#endif
 }
 
 template <> void gemv<block_q8_0, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
@@ -4151,6 +4305,14 @@ template <> void gemm<block_mxfp4, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_
 
 template <> void gemm<block_mxfp4, 8, 8, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
     ggml_gemm_mxfp4_8x8_q8_0(n, s, bs, vx, vy, nr, nc);
+}
+
+template <> void gemm<block_q5_0, 8, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+    ggml_gemm_q5_0_4x8_q8_0_avx512vnni(n, s, bs, vx, vy, nr, nc); // [K27-Q5]
+#else
+    ggml_gemm_q5_0_4x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
+#endif
 }
 
 template <> void gemm<block_q8_0, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
@@ -4797,6 +4959,9 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
     static const ggml::cpu::repack::tensor_traits<block_q8_0, 4, 4, GGML_TYPE_Q8_0> q8_0_4x4_q8_0;
     static const ggml::cpu::repack::tensor_traits<block_q8_0, 8, 4, GGML_TYPE_Q8_0> q8_0_4x8_q8_0;
 
+    // [K27-Q5] instance for Q5_0 (lossless Q5_0_4x8, x86 AVX-512 VNNI)
+    static const ggml::cpu::repack::tensor_traits<block_q5_0, 8, 4, GGML_TYPE_Q8_0> q5_0_4x8_q8_0;
+
     // instances for RISC-V
     //
     // These implement outer-product style matrix multiplication kernels with
@@ -4935,6 +5100,18 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
                 return &mxfp4_4x4_q8_0;
             }
         }
+    } else if (cur->type == GGML_TYPE_Q5_0) {
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+        // [K27-Q5] opt-in (GGML_CPU_K27_Q5_REPACK=1): lossless Q5_0_4x8 AVX-512 VNNI repack. Default OFF:
+        // Q5_0 stays on the vec_dot path (no repack trait), identical to the pre-K27-Q5 behaviour.
+        {
+            static const bool k27q5_on = []() { const char * e = getenv("GGML_CPU_K27_Q5_REPACK"); return e && atoi(e) != 0; }();
+            if (k27q5_on && ggml_cpu_has_avx512_vnni() && cur->ne[1] % 4 == 0 && cur->ne[0] % QK5_0 == 0) {
+                return &q5_0_4x8_q8_0;
+            }
+        }
+#endif
+        GGML_UNUSED(q5_0_4x8_q8_0);
     } else if (cur->type == GGML_TYPE_Q8_0) {
 #if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
         // [K27] opt-in (GGML_CPU_K27_Q8_REPACK=1): x86 AVX-512 VNNI Q8_0_4x8 repack. Default OFF: x86 Q8_0
@@ -4997,7 +5174,98 @@ static const char * ggml_backend_cpu_repack_buffer_type_get_name(ggml_backend_bu
     GGML_UNUSED(buft);
 }
 
+// [DS41-W-25] opt-in explicit NUMA interleave for CPU_REPACK buffers (GGML_CPU_REPACK_NUMA_INTERLEAVE=1, Linux).
+// Buffer = anonymous private mmap (page-rounded) + raw SYS_mbind(MPOL_INTERLEAVE, online nodes, MPOL_MF_STRICT)
+// before first touch, so repacked weights are page-interleaved across nodes regardless of which thread repacks.
+// No libnuma dependency. Default OFF: the legacy CPU (aligned_malloc) buffer path below is untouched.
+#if defined(__linux__)
+#ifndef MPOL_INTERLEAVE
+#define MPOL_INTERLEAVE 3
+#endif
+#ifndef MPOL_MF_STRICT
+#define MPOL_MF_STRICT (1 << 0)
+#endif
+
+struct ggml_cpu_repack_numa_ctx {
+    void * base;
+    size_t mmap_size;
+    size_t req_size;
+    bool   is_mmap;
+};
+
+static bool ggml_cpu_repack_numa_interleave_enabled(void) {
+    static const bool on = []() { const char * e = getenv("GGML_CPU_REPACK_NUMA_INTERLEAVE"); return e && atoi(e) != 0; }();
+    return on;
+}
+
+// Parses /sys/devices/system/node/online ("0-3", "0,2-3", ...) into a 64-bit node mask; fallback 0xF.
+static unsigned long ggml_cpu_repack_numa_online_mask(void) {
+    unsigned long mask = 0;
+    FILE * f = fopen("/sys/devices/system/node/online", "r");
+    if (f) {
+        char buf[256] = {0};
+        if (fgets(buf, sizeof(buf), f)) {
+            const char * p = buf;
+            while (*p) {
+                char * end = nullptr;
+                long lo = strtol(p, &end, 10);
+                if (end == p) { break; }
+                long hi = lo;
+                p = end;
+                if (*p == '-') {
+                    hi = strtol(p + 1, &end, 10);
+                    if (end == p + 1) { break; }
+                    p = end;
+                }
+                for (long n = lo; n <= hi && n < 64; ++n) {
+                    if (n >= 0) { mask |= 1ul << n; }
+                }
+                if (*p == ',') { ++p; } else { break; }
+            }
+        }
+        fclose(f);
+    }
+    return mask ? mask : 0xFul;
+}
+
+static void ggml_cpu_repack_numa_free_buffer(ggml_backend_buffer_t buffer) {
+    auto * ctx = (ggml_cpu_repack_numa_ctx *) buffer->context;
+    if (ctx) {
+        if (ctx->is_mmap && ctx->base) {
+            munmap(ctx->base, ctx->mmap_size); // never free() an mmap region
+        }
+        delete ctx;
+    }
+}
+
+static void * ggml_cpu_repack_numa_get_base(ggml_backend_buffer_t buffer) {
+    return ((ggml_cpu_repack_numa_ctx *) buffer->context)->base;
+}
+
+static void ggml_cpu_repack_numa_memset_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
+    GGML_ASSERT(tensor);
+    memset((char *) tensor->data + offset, value, size);
+    GGML_UNUSED(buffer);
+}
+
+static void ggml_cpu_repack_numa_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+    auto * ctx = (ggml_cpu_repack_numa_ctx *) buffer->context;
+    memset(ctx->base, value, ctx->req_size);
+}
+
+static ggml_backend_buffer_t ggml_backend_cpu_repack_numa_alloc(ggml_backend_buffer_type_t buft, size_t size);
+#endif
+
 static ggml_backend_buffer_t ggml_backend_cpu_repack_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+#if defined(__linux__)
+    if (ggml_cpu_repack_numa_interleave_enabled()) {
+        ggml_backend_buffer_t nb = ggml_backend_cpu_repack_numa_alloc(buft, size);
+        if (nb != nullptr) {
+            return nb;
+        }
+        // mmap failure: fall through to the legacy path
+    }
+#endif
     ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
 
     if (buffer == nullptr) {
@@ -5011,6 +5279,48 @@ static ggml_backend_buffer_t ggml_backend_cpu_repack_buffer_type_alloc_buffer(gg
     buffer->iface.cpy_tensor  = nullptr;
     return buffer;
 }
+
+#if defined(__linux__)
+static ggml_backend_buffer_t ggml_backend_cpu_repack_numa_alloc(ggml_backend_buffer_type_t buft, size_t size) {
+    const long   pg_l      = sysconf(_SC_PAGESIZE);
+    const size_t pg        = pg_l > 0 ? (size_t) pg_l : 4096;
+    const size_t req       = size ? size : 1;
+    const size_t mmap_size = (req + pg - 1) / pg * pg;
+
+    void * ptr = mmap(nullptr, mmap_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (ptr == MAP_FAILED) {
+        GGML_LOG_WARN("%s: mmap(%zu) failed (errno %d), using legacy CPU_REPACK allocation\n", __func__, mmap_size, errno);
+        return nullptr;
+    }
+
+    unsigned long nodemask = ggml_cpu_repack_numa_online_mask();
+    const unsigned long maxnode = sizeof(nodemask) * 8 + 1; // kernel consumes maxnode-1 bits
+    if (syscall(SYS_mbind, ptr, mmap_size, MPOL_INTERLEAVE, &nodemask, maxnode, MPOL_MF_STRICT) != 0) {
+        GGML_LOG_WARN("%s: mbind(MPOL_INTERLEAVE, mask=0x%lx) failed (errno %d); buffer keeps default policy\n",
+                      __func__, nodemask, errno);
+    }
+
+    auto * ctx = new ggml_cpu_repack_numa_ctx{ ptr, mmap_size, size, true };
+
+    ggml_backend_buffer_i iface = {};
+    iface.free_buffer   = ggml_cpu_repack_numa_free_buffer;
+    iface.get_base      = ggml_cpu_repack_numa_get_base;
+    iface.init_tensor   = ggml_backend_cpu_repack_buffer_init_tensor;
+    iface.memset_tensor = ggml_cpu_repack_numa_memset_tensor;
+    iface.set_tensor    = ggml_backend_cpu_repack_buffer_set_tensor;
+    iface.get_tensor    = nullptr;
+    iface.cpy_tensor    = nullptr;
+    iface.clear         = ggml_cpu_repack_numa_clear;
+    iface.reset         = nullptr;
+
+    ggml_backend_buffer_t buffer = ggml_backend_buffer_init(buft, iface, ctx, size);
+    if (buffer == nullptr) {
+        munmap(ptr, mmap_size);
+        delete ctx;
+    }
+    return buffer;
+}
+#endif
 
 static size_t ggml_backend_cpu_repack_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
     return TENSOR_ALIGNMENT;

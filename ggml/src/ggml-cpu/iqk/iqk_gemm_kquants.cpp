@@ -480,6 +480,64 @@ static void mul_mat_iqX_k_q8_K_AVX512(int n, const void * vx, size_t bx, const D
     }
 }
 
+// NEW-6(a): 16-column IQ4_XS x Q8_K direct kernel (func16, opt-in GGML_IQK_IQ_FUNC16=1).
+// Each 256-weight superblock is decoded ONCE (4 ZMM of unsigned iq4nl+128 codes + 4 ZMM of
+// int32 sub-block scales) and reused across 16 Q8_K activation columns held in 16 ZMM fp32
+// accumulators. The -128 offset correction is folded into the int32 domain per block
+// (sumi -= 128 * sum_j s_j * bsum_j) so no separate __m256 min-accumulators are needed.
+// Overflow budget per int32 lane per block: |p_k| <= 4*241*127 = 122428, * |s| <= 32 -> 3.92M,
+// 4 terms -> 15.7M; correction 128 * 2 * 32 * 16*127 = 16.6M; total < 33M << 2^31.
+static void mul_mat_iq4_xs_q8_K_func16(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
+    constexpr int nrc_y = 16;
+    assert(n % QK_K == 0);
+    const int nb = n / QK_K;
+
+    Q8<nrc_y> q8(info);
+    DequantizerIQ4XS deq(vx, bx);
+    const Scales8KBase s8k;
+
+    __m512 accd[nrc_y];
+    __m512i sc[4];
+
+    for (int ix = 0; ix < nrc_x; ++ix) {
+
+        for (int iy = 0; iy < nrc_y; ++iy) accd[iy] = _mm512_setzero_ps();
+
+        deq.new_row(ix);
+
+        for (int i = 0; i < nb; ++i) {
+            const float d = GGML_FP16_TO_FP32(deq.x[i].d);
+            deq.prepare(deq.x[i].qs);
+            uint32_t scales_l;
+            std::memcpy(&scales_l, deq.x[i].scales_l, sizeof(scales_l));
+            const __m128i scales128 = deq.siq4.make_scales(scales_l, deq.x[i].scales_h);
+            const __m256i mins = s8k.shuffle(scales128);  // 16 x int16, aligned with Q8_K bsums[16]
+            const __m256i scales256 = MM256_SET_M128I(scales128, scales128);
+            const __m512i all_scales = _mm512_inserti32x8(_mm512_castsi256_si512(scales256), scales256, 1);
+            for (int k = 0; k < 4; ++k) {
+                sc[k] = _mm512_srai_epi32(_mm512_shuffle_epi8(all_scales, deq.shuffles[k]), 16);
+            }
+
+            for (int iy = 0; iy < nrc_y; ++iy) {
+                const __m512i p1 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), deq.bits.values[0], q8.load_quants64(iy, i, 0));
+                const __m512i p2 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), deq.bits.values[1], q8.load_quants64(iy, i, 1));
+                const __m512i p3 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), deq.bits.values[2], q8.load_quants64(iy, i, 2));
+                const __m512i p4 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), deq.bits.values[3], q8.load_quants64(iy, i, 3));
+                __m512i sumi = _mm512_add_epi32(
+                        _mm512_add_epi32(_mm512_mullo_epi32(p1, sc[0]), _mm512_mullo_epi32(p2, sc[1])),
+                        _mm512_add_epi32(_mm512_mullo_epi32(p3, sc[2]), _mm512_mullo_epi32(p4, sc[3])));
+                const __m256i m = _mm256_madd_epi16(mins, q8.load_bsums(iy, i));
+                sumi = _mm512_sub_epi32(sumi, _mm512_zextsi256_si512(_mm256_slli_epi32(m, 7)));
+                accd[iy] = _mm512_fmadd_ps(_mm512_set1_ps(d*q8.scale(iy, i)), _mm512_cvtepi32_ps(sumi), accd[iy]);
+            }
+        }
+
+        for (int iy = 0; iy < nrc_y; ++iy) {
+            info.store(ix, iy, _mm512_reduce_add_ps(accd[iy]));
+        }
+    }
+}
+
 #else
 //====================================== AVX2 ==================================================
 
@@ -2294,6 +2352,17 @@ static void mul_mat_q6_k_r4_q8_k(int n, const void * vx, size_t bx, const DataIn
 }
 
 #ifdef HAVE_FANCY_SIMD
+// NEW-6(a): opt-in 16-column func16 for plain IQ4_XS direct prefill (default OFF).
+static inline bool iqk_iq_func16_enabled_kq() {
+    static const bool on = []() {
+        const char * s = getenv("GGML_IQK_IQ_FUNC16");
+        return s != nullptr && s[0] != '\0' && atoi(s) != 0;
+    }();
+    return on;
+}
+#endif
+
+#ifdef HAVE_FANCY_SIMD
 // Wave9A: Zero-spill L1d-prepared AVX-512 VNNI IQ4_XS kernel (ny=1..8, R_ROWS=1).
 // Pre-deinterleaves Q8_K once into L1d (2.92 KB/tok @ K=2560), eliminating 4x cross-lane
 // permutex2var_epi64, 4x 512-bit scale shuffles, 4x ZMM vpmulld, and separate accum_mins.
@@ -3826,6 +3895,11 @@ bool iqk_set_kernels_kquants(int ne00, int typeA, int typeB, std::array<mul_mat_
             break;
         case GGML_TYPE_IQ4_XS:
             set_functions<DequantizerIQ4XS>(kernels);
+#ifdef HAVE_FANCY_SIMD
+            if (iqk_iq_func16_enabled_kq()) {
+                func16 = mul_mat_iq4_xs_q8_K_func16;
+            }
+#endif
             break;
         case GGML_TYPE_Q2_K_R4:
             IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_q2_k_r4_q8_k, kernels)

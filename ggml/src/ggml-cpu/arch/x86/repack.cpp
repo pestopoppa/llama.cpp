@@ -6984,3 +6984,152 @@ void ggml_gemm_q8_0_4x8_q8_0_avx512vnni(int n, float * GGML_RESTRICT s, size_t b
     ggml_gemm_q8_0_4x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
 #endif
 }
+
+// [K27-Q5] AVX-512 VNNI lossless Q5_0_4x8 GEMV/GEMM (layout: see repack.cpp block_q5_0x4).
+// Unpack per column group: v = qs[64]; w0 = (v & 0xF) + 16*qh_mask0, w1 = ((v >> 4) & 0xF) + 16*qh_mask1 -> unsigned
+// u in [0,31] in exactly the block_q8_0x4 blocklen-8 byte order, so k27_dot16 is reused unchanged.
+// dot(u - 16, a) = vpdpbusd(u, a) - 16 * sum(a): each lane sum <= 4*31*128, total per block <= 32*16*128 -> no
+// overflow; the per-block int32 dot is bit-exact vs scalar. Float: acc += float(sumi) * (dw * da) (generic order).
+extern "C" {
+GGML_BACKEND_API void ggml_gemv_q5_0_4x8_q8_0_avx512vnni(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+GGML_BACKEND_API void ggml_gemm_q5_0_4x8_q8_0_avx512vnni(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+void ggml_gemv_q5_0_4x8_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+void ggml_gemm_q5_0_4x8_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+}
+
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+namespace {
+
+struct block_q5_0x4 {
+    ggml_half d[4];
+    uint8_t   qs[64];
+    uint8_t   qh[16];
+};
+static_assert(sizeof(block_q5_0x4) == 4 * sizeof(block_q5_0), "wrong block_q5_0x4 size/padding");
+
+static inline void k27q5_load_w(const block_q5_0x4 * const * bp, int64_t l, __m512i * w) {
+    const __m512i m4  = _mm512_set1_epi8(0x0F);
+    const __m512i h16 = _mm512_set1_epi8(0x10);
+    for (int g = 0; g < 4; ++g) {
+        const __m512i v = _mm512_loadu_si512((const void *) bp[g][l].qs);
+        uint64_t m0, m1;
+        memcpy(&m0, bp[g][l].qh + 0, sizeof(m0));
+        memcpy(&m1, bp[g][l].qh + 8, sizeof(m1));
+        const __m512i lo = _mm512_and_si512(v, m4);
+        const __m512i hi = _mm512_and_si512(_mm512_srli_epi16(v, 4), m4);
+        w[2*g + 0] = _mm512_mask_add_epi8(lo, _cvtu64_mask64(m0), lo, h16);
+        w[2*g + 1] = _mm512_mask_add_epi8(hi, _cvtu64_mask64(m1), hi, h16);
+    }
+}
+
+static inline __m512 k27q5_load_d16(const block_q5_0x4 * const * bp, int64_t l) {
+    const __m128i lo = _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i *) bp[0][l].d), _mm_loadl_epi64((const __m128i *) bp[1][l].d));
+    const __m128i hi = _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i *) bp[2][l].d), _mm_loadl_epi64((const __m128i *) bp[3][l].d));
+    return _mm512_cvtph_ps(_mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1));
+}
+
+} // namespace
+#endif
+
+void ggml_gemv_q5_0_4x8_q8_0_avx512vnni(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+    const int qk = QK8_0;
+    const int nb = n / qk;
+    assert(n % qk == 0);
+    assert(nc % 4 == 0);
+    UNUSED(bs);
+    UNUSED(nr);
+
+    const block_q8_0   * a_ptr  = (const block_q8_0 *) vy;
+    const block_q5_0x4 * b_base = (const block_q5_0x4 *) vx;
+    const int ngroups = nc / 4;
+
+    const __m512i idx0 = _mm512_setr_epi64(0, 0, 0, 0, 1, 1, 1, 1);
+    const __m512i idx1 = _mm512_setr_epi64(2, 2, 2, 2, 3, 3, 3, 3);
+    const __m256i c16  = _mm256_set1_epi8(16);
+
+    for (int g0 = 0; g0 < ngroups; g0 += 4) {
+        const int gcnt = ngroups - g0 < 4 ? ngroups - g0 : 4;
+        const block_q5_0x4 * bp[4];
+        for (int g = 0; g < 4; ++g) {
+            bp[g] = b_base + (int64_t) (g0 + (g < gcnt ? g : gcnt - 1)) * nb;
+        }
+        __m512 acc = _mm512_setzero_ps();
+        for (int64_t l = 0; l < nb; ++l) {
+            const __m256i a256 = _mm256_loadu_si256((const __m256i *) a_ptr[l].qs);
+            const __m512i a512 = _mm512_castsi256_si512(a256);
+            const __m512i A0 = _mm512_permutexvar_epi64(idx0, a512);
+            const __m512i A1 = _mm512_permutexvar_epi64(idx1, a512);
+            // bias = 16 * sum(a)
+            const __m256i b8 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), c16, a256);
+            __m128i b4 = _mm_add_epi32(_mm256_castsi256_si128(b8), _mm256_extracti128_si256(b8, 1));
+            b4 = _mm_add_epi32(b4, _mm_shuffle_epi32(b4, 0x4E));
+            b4 = _mm_add_epi32(b4, _mm_shuffle_epi32(b4, 0xB1));
+
+            __m512i w[8];
+            k27q5_load_w(bp, l, w);
+            const __m512i sumi = _mm512_sub_epi32(k27_dot16(w, A0, A1), _mm512_broadcastd_epi32(b4));
+            const __m512 dd = _mm512_mul_ps(k27q5_load_d16(bp, l), _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(a_ptr[l].d)));
+            acc = _mm512_add_ps(acc, _mm512_mul_ps(_mm512_cvtepi32_ps(sumi), dd));
+        }
+        const __mmask16 m = (__mmask16) ((1u << (4 * gcnt)) - 1u);
+        _mm512_mask_storeu_ps(s + (int64_t) g0 * 4, m, acc);
+    }
+#else
+    ggml_gemv_q5_0_4x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
+#endif
+}
+
+void ggml_gemm_q5_0_4x8_q8_0_avx512vnni(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+    const int qk = QK8_0;
+    const int nb = n / qk;
+    assert(n % qk == 0);
+    assert(nr % 4 == 0);
+    assert(nc % 4 == 0);
+
+    const block_q5_0x4 * b_base = (const block_q5_0x4 *) vx;
+    const int ngroups = nc / 4;
+    const __m512i c16 = _mm512_set1_epi8(16);
+
+    for (int y = 0; y < nr / 4; ++y) {
+        const block_q8_0x4 * a_ptr = (const block_q8_0x4 *) vy + (int64_t) y * nb;
+        for (int g0 = 0; g0 < ngroups; g0 += 4) {
+            const int gcnt = ngroups - g0 < 4 ? ngroups - g0 : 4;
+            const block_q5_0x4 * bp[4];
+            for (int g = 0; g < 4; ++g) {
+                bp[g] = b_base + (int64_t) (g0 + (g < gcnt ? g : gcnt - 1)) * nb;
+            }
+            __m512 acc[4] = { _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps() };
+            for (int64_t l = 0; l < nb; ++l) {
+                const __m512i Q0 = _mm512_loadu_si512((const void *) (a_ptr[l].qs +  0));
+                const __m512i Q1 = _mm512_loadu_si512((const void *) (a_ptr[l].qs + 64));
+                __m512i bv = _mm512_dpbusd_epi32(_mm512_setzero_si512(), c16, Q0);
+                bv = _mm512_dpbusd_epi32(bv, c16, Q1);
+                __m256i b8 = _mm256_add_epi32(_mm512_castsi512_si256(bv), _mm512_extracti64x4_epi64(bv, 1));
+                alignas(32) int32_t bias8[8];
+                _mm256_store_si256((__m256i *) bias8, b8);
+
+                __m512i w[8];
+                k27q5_load_w(bp, l, w);
+                const __m512 db = k27q5_load_d16(bp, l);
+                for (int m = 0; m < 4; ++m) {
+                    const __m512i im0 = _mm512_setr_epi64(m, m, m, m, 4 + m, 4 + m, 4 + m, 4 + m);
+                    const __m512i A0 = _mm512_permutexvar_epi64(im0, Q0);
+                    const __m512i A1 = _mm512_permutexvar_epi64(im0, Q1);
+                    const __m512i sumi = _mm512_sub_epi32(k27_dot16(w, A0, A1),
+                                                          _mm512_set1_epi32(bias8[2*m] + bias8[2*m + 1]));
+                    const __m512 dd = _mm512_mul_ps(db, _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(a_ptr[l].d[m])));
+                    acc[m] = _mm512_add_ps(acc[m], _mm512_mul_ps(_mm512_cvtepi32_ps(sumi), dd));
+                }
+            }
+            const __mmask16 msk = (__mmask16) ((1u << (4 * gcnt)) - 1u);
+            for (int m = 0; m < 4; ++m) {
+                _mm512_mask_storeu_ps(s + (int64_t) (y * 4 + m) * bs + (int64_t) g0 * 4, msk, acc[m]);
+            }
+        }
+    }
+#else
+    ggml_gemm_q5_0_4x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
+#endif
+}
