@@ -811,20 +811,30 @@ ggml_tensor * llama_model_deepseek41::graph::build_v41_candidate_mask(
     }
 
     // scatter zeros onto a -inf plane, exactly as build_top_k_mask does for positions
-    ggml_tensor * all = ggml_fill(ctx0, ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, n_blk, nt, 1, ns), -INFINITY);
+    // PR #33495: fill a computed node (same shape as `pooled`), not a new leaf -- a leaf stays
+    // allocated for the whole graph.
+    ggml_tensor * all = ggml_fill(ctx0, pooled, -INFINITY);
     all = ggml_view_4d(ctx0, all, 1, all->ne[0], all->ne[1], all->ne[3],
             all->nb[0], all->nb[1], all->nb[2], 0);
 
     ggml_tensor * top3 = ggml_view_4d(ctx0, top, top->ne[0], top->ne[1], top->ne[3], 1,
             top->nb[1], top->nb[2], top->ne[3]*top->nb[3], 0);
 
-    ggml_tensor * zeros = ggml_fill(ctx0,
+    ggml_tensor * zeros = ggml_fill_inplace(ctx0,
             ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, top3->ne[0], top3->ne[1], top3->ne[2]), 0.0f);
 
     ggml_tensor * keep = ggml_set_rows(ctx0, all, zeros, top3);
     keep = ggml_view_4d(ctx0, keep, keep->ne[1], keep->ne[2], 1, keep->ne[3],
             keep->nb[2], keep->nb[3], keep->nb[3], 0);
     keep = ggml_cont(ctx0, keep);
+
+    if (n_blk*block == n_comp) {
+        // PR #33495: return the per-block mask [1, n_blk, nt, ns]; consumers add it with an in-place
+        // broadcast instead of materializing a [n_comp, nt] mask that lives across all layers.
+        keep = ggml_reshape_4d(ctx0, keep, 1, n_blk, nt, ns);
+        cb(keep, "cand_mask", il);
+        return keep;
+    }
 
     // repeat_interleave(block) then crop back to n_comp (model.py:610)
     keep = ggml_reshape_4d(ctx0, keep, 1, n_blk, nt, ns);
@@ -996,7 +1006,18 @@ ggml_tensor * llama_model_deepseek41::graph::build_v41_lid_top_k(
         if (il == cand_src) {
             shared_candidates = build_v41_candidate_mask(indexer_score, inp_idx.n_visible, il, use_fused_lid);
         } else if (il > cand_src && !use_cand_compact && shared_candidates) {
-            indexer_score = ggml_add(ctx0, indexer_score, shared_candidates);
+            if (!ggml_are_same_shape(indexer_score, shared_candidates)) {
+                // block-level mask: in-place broadcast add over the block dim (bit-identical)
+                const int64_t n_blk = shared_candidates->ne[1];
+                const int64_t blk   = indexer_score->ne[0] / n_blk;
+                GGML_ASSERT(blk*n_blk == indexer_score->ne[0] && ggml_is_contiguous(indexer_score));
+                GGML_ASSERT(indexer_score->ne[2] == 1);
+                ggml_tensor * s4 = ggml_reshape_4d(ctx0, indexer_score, blk, n_blk, indexer_score->ne[1], indexer_score->ne[3]);
+                s4 = ggml_add_inplace(ctx0, s4, shared_candidates);
+                indexer_score = ggml_reshape_4d(ctx0, s4, blk*n_blk, s4->ne[2], 1, s4->ne[3]);
+            } else {
+                indexer_score = ggml_add(ctx0, indexer_score, shared_candidates);
+            }
             cb(indexer_score, "lid_score_candidates", il);
         }
     }

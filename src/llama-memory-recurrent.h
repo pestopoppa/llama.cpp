@@ -7,7 +7,15 @@
 #include <map>
 #include <set>
 #include <unordered_map>
+#include <cstddef>
+#include <cstdint>
 #include <vector>
+
+// KPF-DASC: opt-in host-only compression of recurrent S-state checkpoints (LLAMA_RS_CKPT_COMP=bf16|int8)
+enum llama_rs_ckpt_comp_mode { LLAMA_RS_CKPT_COMP_OFF = 0, LLAMA_RS_CKPT_COMP_BF16 = 1, LLAMA_RS_CKPT_COMP_INT8 = 2 };
+llama_rs_ckpt_comp_mode llama_rs_ckpt_comp_from_env();
+bool llama_rs_ckpt_compress_f32(const float * src, size_t n_rows, size_t row_len, llama_rs_ckpt_comp_mode mode, std::vector<uint8_t> & out);
+bool llama_rs_ckpt_decompress_f32(const uint8_t * data, size_t len, size_t expected_floats, std::vector<float> & out);
 
 //
 // llama_memory_recurrent
@@ -163,10 +171,10 @@ private:
     size_t size_p_bytes() const;
 
     void state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id = -1) const;
-    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const;
+    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_state_seq_flags flags = 0) const;
 
     bool state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id = -1);
-    bool state_read_data(llama_io_read_i & io, uint32_t cell_count);
+    bool state_read_data(llama_io_read_i & io, uint32_t cell_count, llama_state_seq_flags flags = 0);
 };
 
 class llama_memory_recurrent_context : public llama_memory_context_i {

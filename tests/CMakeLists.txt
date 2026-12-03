@@ -710,6 +710,14 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     llama_build_and_test(test-cafe5-gdn-rows.cpp)
     # RT-10: DS41 hash-layer I32 ffn_moe_topk & trunk-layer MTP filter tap test
     llama_build_and_test(test-rt10-ds41-tap.cpp)
+    # DS41-INDEXER-MASK-MEM-1: PR #33495 indexer candidate mask memory reduction & bit-exact parity
+    llama_build_and_test(test-ds41-indexer-mask-mem.cpp)
+    # KPF-DASC-INT8-CKPT-SMOKE: opt-in BF16/INT8 + DASC sparse GDN recurrent checkpoint compression
+    llama_build_and_test(test-kpf-dasc-int8-ckpt.cpp)
+    target_include_directories(test-kpf-dasc-int8-ckpt PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    # K27: x86 AVX-512 VNNI Q8_0_4x8 repack GEMV/GEMM correctness & microbench
+    llama_build_and_test(test-k27-x86-q8-repack.cpp)
+    target_include_directories(test-k27-x86-q8-repack PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cpu)
 endif()
 
 llama_build(test-export-graph-ops.cpp)

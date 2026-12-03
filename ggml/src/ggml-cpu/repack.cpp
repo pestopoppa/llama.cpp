@@ -4046,12 +4046,22 @@ template <> void gemv<block_mxfp4, 8, 8, GGML_TYPE_Q8_0>(int n, float * s, size_
     ggml_gemv_mxfp4_8x8_q8_0(n, s, bs, vx, vy, nr, nc);
 }
 
+// [K27] x86 AVX-512 VNNI Q8_0_4x8 kernels (arch/x86/repack.cpp); fall back to generic when not compiled in.
+extern "C" {
+void ggml_gemv_q8_0_4x8_q8_0_avx512vnni(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+void ggml_gemm_q8_0_4x8_q8_0_avx512vnni(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+}
+
 template <> void gemv<block_q8_0, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
     ggml_gemv_q8_0_4x4_q8_0(n, s, bs, vx, vy, nr, nc);
 }
 
 template <> void gemv<block_q8_0, 8, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+    ggml_gemv_q8_0_4x8_q8_0_avx512vnni(n, s, bs, vx, vy, nr, nc); // [K27]
+#else
     ggml_gemv_q8_0_4x8_q8_0(n, s, bs, vx, vy, nr, nc);
+#endif
 }
 
 #if defined __riscv_zvfh
@@ -4148,7 +4158,11 @@ template <> void gemm<block_q8_0, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t
 }
 
 template <> void gemm<block_q8_0, 8, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+    ggml_gemm_q8_0_4x8_q8_0_avx512vnni(n, s, bs, vx, vy, nr, nc); // [K27]
+#else
     ggml_gemm_q8_0_4x8_q8_0(n, s, bs, vx, vy, nr, nc);
+#endif
 }
 
 #if defined __riscv_zvfh
@@ -4922,6 +4936,16 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
             }
         }
     } else if (cur->type == GGML_TYPE_Q8_0) {
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+        // [K27] opt-in (GGML_CPU_K27_Q8_REPACK=1): x86 AVX-512 VNNI Q8_0_4x8 repack. Default OFF: x86 Q8_0
+        // otherwise stays on the vec_dot path; promotion requires pinned-library canonical benches.
+        {
+            static const bool k27_on = []() { const char * e = getenv("GGML_CPU_K27_Q8_REPACK"); return e && atoi(e) != 0; }();
+            if (k27_on && ggml_cpu_has_avx512_vnni() && cur->ne[1] % 4 == 0) {
+                return &q8_0_4x8_q8_0;
+            }
+        }
+#endif
         if (ggml_cpu_has_neon() && ggml_cpu_has_matmul_int8()) {
             if (cur->ne[1] % 4 == 0) {
                 return &q8_0_4x8_q8_0;
