@@ -6514,7 +6514,10 @@ static void ggml_compute_forward_group_norm_f32(
 
     GGML_TENSOR_UNARY_OP_LOCALS
 
-    // TODO: optimize
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    static std::atomic<int> cached{-1};
+    const bool avx512 = ne00 >= 16 && !params->use_ref && ggml_opt_enabled(cached, "GGML_CPU_GROUP_NORM_AVX512");
+#endif
 
     float eps;
     memcpy(&eps, dst->op_params + 1, sizeof(float));
@@ -6537,7 +6540,19 @@ static void ggml_compute_forward_group_norm_f32(
                     const float * x = (float *)((char *) src0->data + i01 * nb01 + i02 * nb02 + i03 * nb03);
 
                     ggml_float sumr = 0.0;
-                    for (int64_t i00 = 0; i00 < ne00; i00++) {
+                    int64_t i00 = 0;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+                    if (avx512) {
+                        __m512d lo = _mm512_setzero_pd(), hi = _mm512_setzero_pd();
+                        for (; i00 + 16 <= ne00; i00 += 16) {
+                            const __m512 v = _mm512_loadu_ps(x + i00);
+                            lo = _mm512_add_pd(lo, _mm512_cvtps_pd(_mm512_castps512_ps256(v)));
+                            hi = _mm512_add_pd(hi, _mm512_cvtps_pd(_mm512_extractf32x8_ps(v, 1)));
+                        }
+                        sumr = _mm512_reduce_add_pd(_mm512_add_pd(lo, hi));
+                    }
+#endif
+                    for (; i00 < ne00; i00++) {
                         sumr += (ggml_float)x[i00];
                     }
                     sum += sumr;
@@ -6553,7 +6568,22 @@ static void ggml_compute_forward_group_norm_f32(
                     float * y = (float *)((char *) dst->data + i01 * nb1 + i02 * nb2 + i03 * nb3);
 
                     ggml_float sumr = 0.0;
-                    for (int64_t i00 = 0; i00 < ne00; i00++) {
+                    int64_t i00 = 0;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+                    if (avx512) {
+                        __m512d lo = _mm512_setzero_pd(), hi = _mm512_setzero_pd();
+                        const __m512 vm = _mm512_set1_ps(mean);
+                        for (; i00 + 16 <= ne00; i00 += 16) {
+                            const __m512 v = _mm512_sub_ps(_mm512_loadu_ps(x + i00), vm);
+                            _mm512_storeu_ps(y + i00, v);
+                            const __m512 sq = _mm512_mul_ps(v, v);
+                            lo = _mm512_add_pd(lo, _mm512_cvtps_pd(_mm512_castps512_ps256(sq)));
+                            hi = _mm512_add_pd(hi, _mm512_cvtps_pd(_mm512_extractf32x8_ps(sq, 1)));
+                        }
+                        sumr = _mm512_reduce_add_pd(_mm512_add_pd(lo, hi));
+                    }
+#endif
+                    for (; i00 < ne00; i00++) {
                         float v = x[i00] - mean;
                         y[i00] = v;
                         sumr += (ggml_float)(v * v);
@@ -6567,6 +6597,18 @@ static void ggml_compute_forward_group_norm_f32(
             for (int64_t i02 = start; i02 < end; i02++) {
                 for (int64_t i01 = 0; i01 < ne01; i01++) {
                     float * y = (float *)((char *) dst->data + i01 * nb1 + i02 * nb2 + i03 * nb3);
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+                    if (avx512) {
+                        const __m512 vs = _mm512_set1_ps(scale);
+                        int64_t i00 = 0;
+                        for (; i00 + 16 <= ne00; i00 += 16) {
+                            _mm512_storeu_ps(y + i00, _mm512_mul_ps(_mm512_loadu_ps(y + i00), vs));
+                        }
+                        for (; i00 < ne00; i00++) {
+                            y[i00] *= scale;
+                        }
+                    } else
+#endif
                     ggml_vec_scale_f32(ne00, y, scale);
                 }
             }
