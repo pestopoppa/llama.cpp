@@ -1154,6 +1154,12 @@ struct FlashQKV {
                         vh.load(l+k, i+2, vv[4*k+2], vv[4*k+3]);
                     }
                     for (int j = 0; j < nq1; ++j) {
+                        {
+                            // OPT-73 (Sol P2): a row whose 4 weights are all 0 (masked -inf) must not touch V:
+                            // 0*NaN/Inf would leak non-finite V into a row that cannot see it.
+                            const float * w = fms.cache + k_step*j + l;
+                            if (w[0] == 0.0f && w[1] == 0.0f && w[2] == 0.0f && w[3] == 0.0f) continue;
+                        }
                         auto R = qkv_cache + D*j;
                         auto s1 = F16::load(R + F16::block_size*(i+0));
                         auto s2 = F16::load(R + F16::block_size*(i+1));
@@ -1183,6 +1189,12 @@ struct FlashQKV {
                 vh.load(l+2, i, v[2], v[6]);
                 vh.load(l+3, i, v[3], v[7]);
                 for (int j = 0; j < nq1; ++j) {
+                    {
+                        // OPT-73 (Sol P2): a row whose 4 weights are all 0 (masked -inf) must not touch V:
+                        // 0*NaN/Inf would leak non-finite V into a row that cannot see it.
+                        const float * w = fms.cache + k_step*j + l;
+                        if (w[0] == 0.0f && w[1] == 0.0f && w[2] == 0.0f && w[3] == 0.0f) continue;
+                    }
                     auto R = qkv_cache + D*j;
                     auto s1 = F16::load(R + F16::block_size*(i+0));
                     auto s2 = F16::load(R + F16::block_size*(i+1));
