@@ -863,12 +863,154 @@ void dequantize_row_q4_0(const block_q4_0 * GGML_RESTRICT x, float * GGML_RESTRI
     }
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define GGML_DEQUANT_ZOO4_AVX512 1
+// OPT-151: env-gated (GGML_CPU_DEQUANT_ZOO4_AVX512=1) bit-exact AVX-512 dequant for Q4_K/Q3_K/Q4_1/Q5_1.
+// target attributes + runtime CPUID so it works in ggml-base built without -march=native.
+// fp-contract=off keeps mul then add/sub separately rounded, matching the scalar reference.
+static int ggml_dequant_zoo4_avx512_enabled(void) {
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_DEQUANT_ZOO4_AVX512");
+        __builtin_cpu_init();
+        v = (e && atoi(e) == 1 && __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")) ? 1 : 0;
+        __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+
+#if defined(__clang__)
+#define GGML_ZOO4_TARGET __attribute__((target("avx512f,avx512bw")))
+#else
+#define GGML_ZOO4_TARGET __attribute__((target("avx512f,avx512bw"), optimize("fp-contract=off")))
+#endif
+
+GGML_ZOO4_TARGET
+static void dequantize_row_q4_1_zoo4_avx512(const block_q4_1 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t nb) {
+    const __m512i m4 = _mm512_set1_epi32(0x0F);
+    for (int64_t i = 0; i < nb; i++) {
+        // d and m are adjacent fp16: convert both with one vcvtph2ps (exact for all inputs incl. NaN/Inf/subnormal)
+        int32_t dm;
+        memcpy(&dm, &x[i].d, sizeof(dm));
+        const __m512 dmf = _mm512_cvtph_ps(_mm256_castsi128_si256(_mm_cvtsi32_si128(dm)));
+        const __m512 d = _mm512_permutexvar_ps(_mm512_setzero_si512(), dmf);
+        const __m512 m = _mm512_permutexvar_ps(_mm512_set1_epi32(1), dmf);
+        const __m512i b = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)x[i].qs));
+        _mm512_storeu_ps(y + 32*i +  0, _mm512_add_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_and_si512(b, m4)), d), m));
+        _mm512_storeu_ps(y + 32*i + 16, _mm512_add_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_srli_epi32(b, 4)), d), m));
+    }
+}
+
+GGML_ZOO4_TARGET
+static void dequantize_row_q5_1_zoo4_avx512(const block_q5_1 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t nb) {
+    const __m512i m4  = _mm512_set1_epi32(0x0F);
+    const __m512i v16 = _mm512_set1_epi32(16);
+    for (int64_t i = 0; i < nb; i++) {
+        const __m512 d = _mm512_set1_ps(GGML_FP16_TO_FP32(x[i].d));
+        const __m512 m = _mm512_set1_ps(GGML_FP16_TO_FP32(x[i].m));
+        uint32_t qh;
+        memcpy(&qh, x[i].qh, sizeof(qh));
+        const __m512i b = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)x[i].qs));
+        __m512i lo = _mm512_and_si512(b, m4);
+        __m512i hi = _mm512_srli_epi32(b, 4);
+        lo = _mm512_mask_add_epi32(lo, (__mmask16)(qh & 0xFFFF), lo, v16);
+        hi = _mm512_mask_add_epi32(hi, (__mmask16)(qh >> 16),    hi, v16);
+        _mm512_storeu_ps(y + 32*i +  0, _mm512_add_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(lo), d), m));
+        _mm512_storeu_ps(y + 32*i + 16, _mm512_add_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(hi), d), m));
+    }
+}
+
+GGML_ZOO4_TARGET
+static void dequantize_row_q4_K_zoo4_avx512(const block_q4_K * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t nb) {
+    const __m512i m4 = _mm512_set1_epi32(0x0F);
+    for (int64_t i = 0; i < nb; i++) {
+        const uint8_t * q = x[i].qs;
+        const uint8_t * s = x[i].scales;
+        int32_t dm;
+        memcpy(&dm, &x[i].d, sizeof(dm));
+        const __m512 dmf = _mm512_cvtph_ps(_mm256_castsi128_si256(_mm_cvtsi32_si128(dm)));
+        const float d   = _mm512_cvtss_f32(dmf);
+        const float min = _mm512_cvtss_f32(_mm512_permutexvar_ps(_mm512_set1_epi32(1), dmf));
+        for (int is = 0; is < QK_K/32; is += 2) {
+            uint8_t sc[2], mn[2];
+            for (int t = 0; t < 2; ++t) {
+                const int j = is + t;
+                if (j < 4) { sc[t] = s[j] & 63; mn[t] = s[j + 4] & 63; }
+                else { sc[t] = (s[j+4] & 0xF) | ((s[j-4] >> 6) << 4); mn[t] = (s[j+4] >> 4) | ((s[j-0] >> 6) << 4); }
+            }
+            const __m512 d1 = _mm512_set1_ps(d * sc[0]), m1 = _mm512_set1_ps(min * mn[0]);
+            const __m512 d2 = _mm512_set1_ps(d * sc[1]), m2 = _mm512_set1_ps(min * mn[1]);
+            const __m512i b0 = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(q +  0)));
+            const __m512i b1 = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(q + 16)));
+            _mm512_storeu_ps(y +  0, _mm512_sub_ps(_mm512_mul_ps(d1, _mm512_cvtepi32_ps(_mm512_and_si512(b0, m4))), m1));
+            _mm512_storeu_ps(y + 16, _mm512_sub_ps(_mm512_mul_ps(d1, _mm512_cvtepi32_ps(_mm512_and_si512(b1, m4))), m1));
+            _mm512_storeu_ps(y + 32, _mm512_sub_ps(_mm512_mul_ps(d2, _mm512_cvtepi32_ps(_mm512_srli_epi32(b0, 4))), m2));
+            _mm512_storeu_ps(y + 48, _mm512_sub_ps(_mm512_mul_ps(d2, _mm512_cvtepi32_ps(_mm512_srli_epi32(b1, 4))), m2));
+            y += 64; q += 32;
+        }
+    }
+}
+
+GGML_ZOO4_TARGET
+static void dequantize_row_q3_K_zoo4_avx512(const block_q3_K * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t nb) {
+    const uint32_t kmask1 = 0x03030303;
+    const uint32_t kmask2 = 0x0f0f0f0f;
+    const __m512i m3 = _mm512_set1_epi32(3);
+    const __m512i v4 = _mm512_set1_epi32(4);
+    for (int64_t i = 0; i < nb; i++) {
+        const float d_all = GGML_FP16_TO_FP32(x[i].d);
+        uint32_t aux[4];
+        memcpy(aux, x[i].scales, 12);
+        const uint32_t tmp = aux[2];
+        aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+        aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+        aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
+        aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+        int8_t scales[16];
+        memcpy(scales, aux, 16);
+        const __m512i h0 = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(x[i].hmask +  0)));
+        const __m512i h1 = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(x[i].hmask + 16)));
+        const uint8_t * q = x[i].qs;
+        int is = 0;
+        uint32_t m = 1;
+        for (int n = 0; n < QK_K; n += 128) {
+            const __m512i q0 = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(q +  0)));
+            const __m512i q1 = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(q + 16)));
+            for (int j = 0; j < 4; ++j) {
+                const int shift = 2*j;
+                const __m512i mv = _mm512_set1_epi32((int)m);
+                __m512i v0 = _mm512_and_si512(_mm512_srli_epi32(q0, shift), m3);
+                __m512i v1 = _mm512_and_si512(_mm512_srli_epi32(q1, shift), m3);
+                v0 = _mm512_mask_sub_epi32(v0, _mm512_testn_epi32_mask(h0, mv), v0, v4);
+                v1 = _mm512_mask_sub_epi32(v1, _mm512_testn_epi32_mask(h1, mv), v1, v4);
+                const __m512 dl0 = _mm512_set1_ps(d_all * (scales[is++] - 32));
+                const __m512 dl1 = _mm512_set1_ps(d_all * (scales[is++] - 32));
+                _mm512_storeu_ps(y +  0, _mm512_mul_ps(dl0, _mm512_cvtepi32_ps(v0)));
+                _mm512_storeu_ps(y + 16, _mm512_mul_ps(dl1, _mm512_cvtepi32_ps(v1)));
+                y += 32;
+                m <<= 1;
+            }
+            q += 32;
+        }
+    }
+}
+#endif
+
 void dequantize_row_q4_1(const block_q4_1 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK4_1;
 
     assert(k % qk == 0);
 
     const int nb = k / qk;
+
+#ifdef GGML_DEQUANT_ZOO4_AVX512
+    if (ggml_dequant_zoo4_avx512_enabled()) {
+        dequantize_row_q4_1_zoo4_avx512(x, y, nb);
+        return;
+    }
+#endif
 
     for (int i = 0; i < nb; i++) {
         const float d = GGML_FP16_TO_FP32(x[i].d);
@@ -981,6 +1123,13 @@ void dequantize_row_q5_1(const block_q5_1 * GGML_RESTRICT x, float * GGML_RESTRI
     assert(k % qk == 0);
 
     const int nb = k / qk;
+
+#ifdef GGML_DEQUANT_ZOO4_AVX512
+    if (ggml_dequant_zoo4_avx512_enabled()) {
+        dequantize_row_q5_1_zoo4_avx512(x, y, nb);
+        return;
+    }
+#endif
 
     for (int i = 0; i < nb; i++) {
         const float d = GGML_FP16_TO_FP32(x[i].d);
@@ -1833,6 +1982,13 @@ void dequantize_row_q3_K(const block_q3_K * GGML_RESTRICT x, float * GGML_RESTRI
     uint32_t aux[4];
     const int8_t * scales = (const int8_t*)aux;
 
+#ifdef GGML_DEQUANT_ZOO4_AVX512
+    if (ggml_dequant_zoo4_avx512_enabled()) {
+        dequantize_row_q3_K_zoo4_avx512(x, y, nb);
+        return;
+    }
+#endif
+
     for (int i = 0; i < nb; i++) {
 
         const float d_all = GGML_FP16_TO_FP32(x[i].d);
@@ -2149,6 +2305,13 @@ static void dequantize_row_iq2_xxs_avx512(const block_iq2_xxs * GGML_RESTRICT x,
 void dequantize_row_q4_K(const block_q4_K * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     assert(k % QK_K == 0);
     const int nb = k / QK_K;
+
+#ifdef GGML_DEQUANT_ZOO4_AVX512
+    if (ggml_dequant_zoo4_avx512_enabled()) {
+        dequantize_row_q4_K_zoo4_avx512(x, y, nb);
+        return;
+    }
+#endif
 
     for (int i = 0; i < nb; i++) {
         const uint8_t * q = x[i].qs;
