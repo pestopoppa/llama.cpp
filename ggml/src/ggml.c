@@ -501,21 +501,123 @@ ggml_bf16_t ggml_fp32_to_bf16(float x) {
     return GGML_FP32_TO_BF16(x);
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define GGML_ROWCVT_AVX512 1
+// OPT-145: env-gated (GGML_CPU_FP16_BF16_ROW_AVX512=1) AVX-512 FP16/BF16 row converters, bit-exact
+// with the scalar GGML_* macros. ggml-base is built without -mavx512f -> target attr + runtime CPUID.
+static int ggml_rowcvt_avx512_enabled(void) {
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_FP16_BF16_ROW_AVX512");
+        __builtin_cpu_init();
+        v = (e && atoi(e) == 1 && __builtin_cpu_supports("avx512f")) ? 1 : 0;
+        __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+
+__attribute__((target("avx512f")))
+static void ggml_fp16_to_fp32_row_avx512(const ggml_fp16_t * x, float * y, int64_t n) {
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        _mm512_storeu_ps(y + i, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(x + i))));
+    }
+    if (i < n) {
+        const __mmask16 m = (__mmask16)((1u << (n - i)) - 1);
+        uint16_t tmp[16] = {0};
+        memcpy(tmp, x + i, (size_t)(n - i) * sizeof(uint16_t));
+        _mm512_mask_storeu_ps(y + i, m, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)tmp)));
+    }
+}
+
+__attribute__((target("avx512f")))
+static inline __m256i ggml_cvt16_fp32_to_fp16_avx512(__m512 v) {
+    // hardware RNE; scalar ref canonicalizes NaN to sign|0x7E00
+    const __m512i w   = _mm512_castps_si512(v);
+    const __m512i abs = _mm512_and_si512(w, _mm512_set1_epi32(0x7fffffff));
+    const __mmask16 nan = _mm512_cmpgt_epu32_mask(abs, _mm512_set1_epi32(0x7f800000));
+    __m512i h = _mm512_cvtepu16_epi32(_mm512_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    const __m512i qn = _mm512_or_si512(_mm512_srli_epi32(_mm512_andnot_si512(abs, w), 16), _mm512_set1_epi32(0x7E00));
+    h = _mm512_mask_mov_epi32(h, nan, qn);
+    return _mm512_cvtepi32_epi16(h);
+}
+
+__attribute__((target("avx512f")))
+static void ggml_fp32_to_fp16_row_avx512(const float * x, ggml_fp16_t * y, int64_t n) {
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        _mm256_storeu_si256((__m256i *)(y + i), ggml_cvt16_fp32_to_fp16_avx512(_mm512_loadu_ps(x + i)));
+    }
+    if (i < n) {
+        const __mmask16 m = (__mmask16)((1u << (n - i)) - 1);
+        uint16_t tmp[16];
+        _mm256_storeu_si256((__m256i *)tmp, ggml_cvt16_fp32_to_fp16_avx512(_mm512_maskz_loadu_ps(m, x + i)));
+        memcpy(y + i, tmp, (size_t)(n - i) * sizeof(uint16_t));
+    }
+}
+
+__attribute__((target("avx512f")))
+static void ggml_bf16_to_fp32_row_avx512(const ggml_bf16_t * x, float * y, int64_t n) {
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m512i w = _mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *)(x + i)));
+        _mm512_storeu_si512((void *)(y + i), _mm512_slli_epi32(w, 16));
+    }
+    for (; i < n; ++i) {
+        y[i] = GGML_BF16_TO_FP32(x[i]);
+    }
+}
+
+__attribute__((target("avx512f")))
+static inline __m256i ggml_cvt16_fp32_to_bf16_avx512(__m512 v) {
+    const __m512i w   = _mm512_castps_si512(v);
+    const __m512i abs = _mm512_and_si512(w, _mm512_set1_epi32(0x7fffffff));
+    const __mmask16 nan = _mm512_cmpgt_epu32_mask(abs, _mm512_set1_epi32(0x7f800000));
+    const __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(w, 16), _mm512_set1_epi32(1));
+    __m512i r = _mm512_srli_epi32(_mm512_add_epi32(w, _mm512_add_epi32(lsb, _mm512_set1_epi32(0x7fff))), 16);
+    const __m512i q = _mm512_or_si512(_mm512_srli_epi32(w, 16), _mm512_set1_epi32(64));
+    r = _mm512_mask_mov_epi32(r, nan, q);
+    return _mm512_cvtepi32_epi16(r);
+}
+
+__attribute__((target("avx512f")))
+static void ggml_fp32_to_bf16_row_avx512(const float * x, ggml_bf16_t * y, int64_t n) {
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        _mm256_storeu_si256((__m256i *)(y + i), ggml_cvt16_fp32_to_bf16_avx512(_mm512_loadu_ps(x + i)));
+    }
+    for (; i < n; ++i) {
+        y[i] = GGML_FP32_TO_BF16(x[i]);
+    }
+}
+#endif
+
 void ggml_fp16_to_fp32_row(const ggml_fp16_t * x, float * y, int64_t n) {
+#ifdef GGML_ROWCVT_AVX512
+    if (ggml_rowcvt_avx512_enabled()) { ggml_fp16_to_fp32_row_avx512(x, y, n); return; }
+#endif
     for (int64_t i = 0; i < n; i++) {
         y[i] = GGML_FP16_TO_FP32(x[i]);
     }
 }
 
 void ggml_fp32_to_fp16_row(const float * x, ggml_fp16_t * y, int64_t n) {
-    int i = 0;
+#ifdef GGML_ROWCVT_AVX512
+    if (ggml_rowcvt_avx512_enabled()) { ggml_fp32_to_fp16_row_avx512(x, y, n); return; }
+#endif
+    int64_t i = 0;
     for (; i < n; ++i) {
         y[i] = GGML_FP32_TO_FP16(x[i]);
     }
 }
 
 void ggml_bf16_to_fp32_row(const ggml_bf16_t * x, float * y, int64_t n) {
-    int i = 0;
+#ifdef GGML_ROWCVT_AVX512
+    if (ggml_rowcvt_avx512_enabled()) { ggml_bf16_to_fp32_row_avx512(x, y, n); return; }
+#endif
+    int64_t i = 0;
     for (; i < n; ++i) {
         y[i] = GGML_BF16_TO_FP32(x[i]);
     }
@@ -528,6 +630,9 @@ void ggml_fp32_to_bf16_row_ref(const float * x, ggml_bf16_t * y, int64_t n) {
 }
 
 void ggml_fp32_to_bf16_row(const float * x, ggml_bf16_t * y, int64_t n) {
+#if defined(GGML_ROWCVT_AVX512) && !defined(__AVX512BF16__)
+    if (ggml_rowcvt_avx512_enabled()) { ggml_fp32_to_bf16_row_avx512(x, y, n); return; }
+#endif
   int i = 0;
 #if defined(__AVX512BF16__)
   // subnormals are flushed to zero on this platform
