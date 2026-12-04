@@ -1754,6 +1754,11 @@ static bool fused_weights_supported(const struct llama_model_qwen4exp & model, c
         for (const auto * t : plain) {
             if (!fused_tensor_plain(t)) { *why = t->name; return false; }
         }
+        // the fused transcription reads the separate weights; merged #31028 GGUFs take the graph
+        const struct ggml_tensor * merged[] = { L.hc_attn_down_inject, L.hc_ffn_down_inject, L.wqkv_z, L.ssm_beta_alpha_cat };
+        for (const auto * t : merged) {
+            if (t != nullptr) { *why = t->name; return false; }
+        }
         if (!fused_tensor_plain(L.ffn_down_exps) && L.ffn_down_exps->type != GGML_TYPE_IQ4_NL) {
             *why = L.ffn_down_exps->name; return false;
         }

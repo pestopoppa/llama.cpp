@@ -2397,14 +2397,17 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * w_down,
                     ggml_tensor * w_up,
                     ggml_tensor * w_inject,
+                    ggml_tensor * w_down_inject, // [w_down | w_inject] in one weight, can be null
                     ggml_tensor ** inject,
                             int   il);
 
+        // inject_scaled: the merged [down | inject] path already applied the 1/hc scale
         ggml_tensor * build_hc_combine(
                     ggml_tensor * residual,
                     ggml_tensor * block_out,
                     ggml_tensor * inject,
-                            int   il);
+                            int   il,
+                            bool  inject_scaled = false);
 
         ggml_tensor * build_layer_attn(
               llm_graph_input_attn_kv * inp_attn,
