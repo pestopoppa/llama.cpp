@@ -653,7 +653,9 @@ struct common_speculative_impl_draft_tree : public common_speculative_impl {
         std::priority_queue<frontier_node> heap;
 
         // sample root candidates from id_last's logits (batch index 0)
+        common_sampler_fast_greedy_block(root_smpl, true); // OPT-170: tree needs full candidate probs
         common_sampler_sample(root_smpl, ctx_dft, 0, true);
+        common_sampler_fast_greedy_block(root_smpl, false);
         const auto * cur_p = common_sampler_get_candidates(root_smpl, true);
         if (cur_p->size == 0) {
             return;
@@ -729,7 +731,9 @@ struct common_speculative_impl_draft_tree : public common_speculative_impl {
             for (size_t w = 0; w < wave.size() && tree.n_nodes < budget; ++w) {
                 frontier_node & fn = wave[w];
 
+                common_sampler_fast_greedy_block(fn.smpl, true); // OPT-170: tree needs full candidate probs
                 common_sampler_sample(fn.smpl, ctx_dft, (int) w, true);
+                common_sampler_fast_greedy_block(fn.smpl, false);
                 const auto * cands = common_sampler_get_candidates(fn.smpl, true);
                 if (cands->size == 0) {
                     continue;

@@ -204,6 +204,11 @@ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl);
 // the .sorted flag of the result indicates whether the returned candidates are sorted
 llama_token_data_array * common_sampler_get_candidates(struct common_sampler * gsmpl, bool do_sort);
 
+// OPT-170: disable (block=true) / re-enable the LLAMA_SAMPLER_FAST_GREEDY path for callers that need the full
+// candidate array (probabilities) after common_sampler_sample. Calls must be balanced.
+void     common_sampler_fast_greedy_block(struct common_sampler * gsmpl, bool block);
+uint64_t common_sampler_fast_greedy_hits(void);
+
 // get the last accepted token
 llama_token common_sampler_last(const struct common_sampler * gsmpl);
 

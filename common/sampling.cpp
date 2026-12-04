@@ -630,12 +630,47 @@ static bool fast_greedy_enabled() {
     return v == 1;
 }
 
+static std::atomic<uint64_t> g_fast_greedy_hits{0};
+
+// OPT-170: pure-greedy eligibility. The old guard required top_k <= 0 AND greedy_fast_params_ok (which needs
+// top_k > 0) and was therefore unreachable. Accept only chains whose result is the first strict maximum of the raw
+// logits: temp <= 0, no logit bias, no grammar (checked by caller), every other sampler a no-op or max-preserving.
+// Rows with ties/NaN/all -inf fall back (common_argmax_unique_f32 returns -1), so parity is exact. Callers that
+// read more than cur_p->data[0] (draft tree) must wrap sampling in common_sampler_fast_greedy_block.
+static bool fast_greedy_params_ok(const common_params_sampling & p) {
+    if (p.top_k > 0 || p.has_logit_bias() || p.mirostat != 0 || p.n_probs != 0) {
+        return false;
+    }
+    if (!(p.temp <= 0.0f) || !(p.dynatemp_range <= 0.0f)) {
+        return false;
+    }
+    bool has_temp = false;
+    for (const auto type : p.samplers) {
+        switch (type) {
+            case COMMON_SAMPLER_TYPE_PENALTIES:
+                if (!(p.penalty_last_n == 0 ||
+                      (p.penalty_repeat == 1.0f && p.penalty_freq == 0.0f && p.penalty_present == 0.0f))) { return false; }
+                break;
+            case COMMON_SAMPLER_TYPE_DRY:         if (p.dry_multiplier != 0.0f)      { return false; } break;
+            case COMMON_SAMPLER_TYPE_TOP_N_SIGMA: if (!(p.top_n_sigma <= 0.0f))      { return false; } break;
+            case COMMON_SAMPLER_TYPE_TOP_K:       break; // top_k <= 0: no-op
+            case COMMON_SAMPLER_TYPE_TYPICAL_P:   if (!(p.typ_p >= 1.0f))            { return false; } break;
+            case COMMON_SAMPLER_TYPE_TOP_P:       if (!std::isfinite(p.top_p))       { return false; } break;
+            case COMMON_SAMPLER_TYPE_MIN_P:       if (!std::isfinite(p.min_p))       { return false; } break;
+            case COMMON_SAMPLER_TYPE_XTC:         if (!(p.xtc_probability <= 0.0f))  { return false; } break;
+            case COMMON_SAMPLER_TYPE_TEMPERATURE: has_temp = true; break;
+            default: return false; // INFILL, ADAPTIVE_P, future samplers
+        }
+    }
+    return has_temp;
+}
+
 static llama_token fast_greedy_try(struct common_sampler * gsmpl, struct llama_context * ctx, int idx) {
     if (gsmpl->fast_greedy_block > 0 || gsmpl->grmr != nullptr || gsmpl->rbudget != nullptr) {
         return LLAMA_TOKEN_NULL;
     }
     const auto & p = gsmpl->params;
-    if (p.top_k > 0 || p.has_logit_bias() || !greedy_fast_params_ok(p)) {
+    if (!fast_greedy_params_ok(p)) {
         return LLAMA_TOKEN_NULL;
     }
     if (llama_get_sampled_probs_ith(ctx, idx) != nullptr || llama_get_sampled_logits_ith(ctx, idx) != nullptr ||
@@ -653,7 +688,14 @@ static llama_token fast_greedy_try(struct common_sampler * gsmpl, struct llama_c
     }
     gsmpl->fast_greedy_cur = llama_token_data{arg, logits[arg], 1.0f};
     gsmpl->cur_p = { &gsmpl->fast_greedy_cur, 1, 0, true };
+    g_fast_greedy_hits.fetch_add(1, std::memory_order_relaxed);
     return arg;
+}
+
+uint64_t common_sampler_fast_greedy_hits() { return g_fast_greedy_hits.load(std::memory_order_relaxed); }
+
+void common_sampler_fast_greedy_block(struct common_sampler * gsmpl, bool block) {
+    if (gsmpl) { gsmpl->fast_greedy_block += block ? 1 : -1; }
 }
 
 struct fast_greedy_block_guard {
