@@ -2735,6 +2735,44 @@ void ggml_compute_forward_count_equal(
 
 // ggml_compute_forward_repeat
 
+// OPT-101: GGML_CPU_REPEAT_CONCAT_MT=1 (default OFF) multi-threads repeat_f16 / repeat_f32 fallback
+// and concat_any. Pure byte copies into disjoint destinations -> bit-identical to the legacy paths.
+static bool ggml_repeat_concat_mt_enabled(const ggml_compute_params * params) {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_REPEAT_CONCAT_MT");
+        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 1 && !params->use_ref;
+}
+
+// rows = all (i3,k3,i2,k2,i1,k1) destination rows, split contiguously; each row = nr0 memcpys of ne00*ts bytes
+static void ggml_repeat_rows_mt(const ggml_compute_params * params, const ggml_tensor * src0, ggml_tensor * dst, size_t ts) {
+    GGML_TENSOR_UNARY_OP_LOCALS
+    const int64_t nr0 = ne0/ne00, nr1 = ne1/ne01, nr2 = ne2/ne02, nr3 = ne3/ne03;
+    const int64_t nrows = nr3*ne03*nr2*ne02*nr1*ne01;
+    const int64_t dr = (nrows + params->nth - 1)/params->nth;
+    const int64_t r0 = dr*params->ith;
+    const int64_t r1 = MIN(r0 + dr, nrows);
+    const size_t  rb = (size_t) ne00*ts;
+    for (int64_t r = r0; r < r1; ++r) {
+        int64_t u = r;
+        const int64_t k1 = u % ne01; u /= ne01;
+        const int64_t i1 = u % nr1;  u /= nr1;
+        const int64_t k2 = u % ne02; u /= ne02;
+        const int64_t i2 = u % nr2;  u /= nr2;
+        const int64_t k3 = u % ne03; u /= ne03;
+        const int64_t i3 = u;
+        const char * x = (const char *) src0->data + k3*nb03 + k2*nb02 + k1*nb01;
+        char * y = (char *) dst->data + (i3*ne03 + k3)*nb3 + (i2*ne02 + k2)*nb2 + (i1*ne01 + k1)*nb1;
+        for (int64_t i0 = 0; i0 < nr0; ++i0) {
+            memcpy(y + i0*rb, x, rb);
+        }
+    }
+}
+
 static void ggml_compute_forward_repeat_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -2786,6 +2824,11 @@ static void ggml_compute_forward_repeat_f32(
         return;
     }
 
+    if (ggml_repeat_concat_mt_enabled(params)) {
+        ggml_repeat_rows_mt(params, src0, dst, sizeof(float));
+        return;
+    }
+
     if (params->ith != 0) {
         return;
     }
@@ -2815,6 +2858,13 @@ static void ggml_compute_forward_repeat_f16(
         ggml_tensor * dst) {
 
     const ggml_tensor * src0 = dst->src[0];
+
+    if (ggml_repeat_concat_mt_enabled(params) &&
+        src0->nb[0] == sizeof(ggml_fp16_t) && dst->nb[0] == sizeof(ggml_fp16_t)) {
+        GGML_ASSERT(ggml_can_repeat(src0, dst));
+        ggml_repeat_rows_mt(params, src0, dst, sizeof(ggml_fp16_t));
+        return;
+    }
 
     if (params->ith != 0) {
         return;
@@ -3109,6 +3159,41 @@ static void ggml_compute_forward_concat_any(
         o[dim] = src0->ne[dim]/ggml_blck_size(src0->type);
     } else {
         o[dim] = src0->ne[dim];
+    }
+
+    if (ggml_repeat_concat_mt_enabled(params)) {
+        // OPT-101: flatten (i1,i2,i3) rows across threads; copy contiguous runs with a single memcpy
+        const int64_t ne0b  = ne0/ggml_blck_size(dst->type);
+        const int64_t ne00b = ne00/ggml_blck_size(src0->type);
+        const int64_t nrows = ne1*ne2*ne3;
+        const int64_t dr = (nrows + nth - 1)/nth;
+        const int64_t r0 = dr*ith;
+        const int64_t r1 = MIN(r0 + dr, nrows);
+        for (int64_t r = r0; r < r1; ++r) {
+            const int64_t i1 = r % ne1;
+            const int64_t i2 = (r / ne1) % ne2;
+            const int64_t i3 = r / (ne1*ne2);
+            char * y = (char *) dst->data + i1*nb1 + i2*nb2 + i3*nb3;
+            int64_t a = 0; // elements [0,a) come from src0
+            if (i1 < ne01 && i2 < ne02 && i3 < ne03) {
+                a = ne00b;
+                const char * x = (const char *) src0->data + i1*nb01 + i2*nb02 + i3*nb03;
+                if (nb0 == len && nb00 == len) {
+                    memcpy(y, x, a*len);
+                } else {
+                    for (int64_t i0 = 0; i0 < a; ++i0) memcpy(y + i0*nb0, x + i0*nb00, len);
+                }
+            }
+            if (a < ne0b) {
+                const char * x = (const char *) src1->data + (a - o[0])*nb10 + (i1 - o[1])*nb11 + (i2 - o[2])*nb12 + (i3 - o[3])*nb13;
+                if (nb0 == len && nb10 == len) {
+                    memcpy(y + a*len, x, (ne0b - a)*len);
+                } else {
+                    for (int64_t i0 = 0; i0 < ne0b - a; ++i0) memcpy(y + (a + i0)*nb0, x + i0*nb10, len);
+                }
+            }
+        }
+        return;
     }
 
     const char * x;
