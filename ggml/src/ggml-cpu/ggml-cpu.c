@@ -1599,6 +1599,9 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     assert(ne12 % ne02 == 0);
     assert(ne13 % ne03 == 0);
 
+    ggml_vec_dot_t const float_dot_4 = !params->use_ref && num_rows_per_vec_dot == 1 && ne11 <= 8
+        ? ggml_vec_dot_float_multirow(type) : NULL;
+
     // block-tiling attempt
     const int64_t blck_0 = 16;
     const int64_t blck_1 = 16;
@@ -1681,7 +1684,13 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                                 src0_row + ir0 * nb01, nb01, src1_col, src1_col_stride, 2);
                     }
                 } else {
-                    for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ir0 += num_rows_per_vec_dot) {
+                    int64_t ir0 = iir0;
+                    if (float_dot_4) {
+                        for (; ir0 + 4 <= MIN(iir0 + blck_0, ir0_end); ir0 += 4) {
+                            float_dot_4(ne00, &tmp[ir0 - iir0], 0, src0_row + ir0 * nb01, nb01, src1_col, 0, 4);
+                        }
+                    }
+                    for (; ir0 < iir0 + blck_0 && ir0 < ir0_end; ir0 += num_rows_per_vec_dot) {
                         vec_dot(ne00, &tmp[ir0 - iir0], (num_rows_per_vec_dot > 1 ? 16 : 0), src0_row + ir0 * nb01, (num_rows_per_vec_dot > 1 ? nb01 : 0), src1_col, (num_rows_per_vec_dot > 1 ? src1_col_stride : 0), num_rows_per_vec_dot);
                     }
 

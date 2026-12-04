@@ -1,6 +1,67 @@
 #include "vec.h"
 
 #include <cassert>
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
+
+#if defined(__AVX512F__) && defined(__F16C__) && !defined(__AVX512FP16__)
+static void ggml_vec_dot_f16_4(int n, float * GGML_RESTRICT s, size_t bs,
+        const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 4);
+    GGML_UNUSED(nrc);
+    GGML_UNUSED(bs);
+    GGML_UNUSED(by);
+    const ggml_fp16_t * x[4];
+    for (int r = 0; r < 4; ++r) {
+        x[r] = (const ggml_fp16_t *) ((const char *) vx + r * bx);
+    }
+    const ggml_fp16_t * y = (const ggml_fp16_t *) vy;
+    GGML_F16_VEC sum[4][GGML_F16_ARR] = {};
+    const int np = n & ~(GGML_F16_STEP - 1);
+    for (int i = 0; i < np; i += GGML_F16_STEP) {
+        for (int j = 0; j < GGML_F16_ARR; ++j) {
+            const ggml_fp16_t * p = y + i + j * GGML_F16_EPR;
+            const GGML_F16_VEC ay = GGML_F16_VEC_LOAD(p, 0);
+            for (int r = 0; r < 4; ++r) {
+                p = x[r] + i + j * GGML_F16_EPR;
+                sum[r][j] = GGML_F16_VEC_FMA(sum[r][j], GGML_F16_VEC_LOAD(p, 0), ay);
+            }
+        }
+    }
+    #if defined(__GNUC__)
+    #pragma GCC unroll 4
+    #endif
+    for (int r = 0; r < 4; ++r) {
+        ggml_float sumf = 0;
+        // Match the single-row reduction and scalar tail, including accumulator precision.
+        GGML_F16_VEC_REDUCE(sumf, sum[r]);
+        for (int i = np; i < n; ++i) {
+            sumf += (ggml_float) (GGML_CPU_FP16_TO_FP32(x[r][i]) * GGML_CPU_FP16_TO_FP32(y[i]));
+        }
+        s[r] = sumf;
+    }
+}
+#endif
+
+ggml_vec_dot_t ggml_vec_dot_float_multirow(enum ggml_type type) {
+    static std::atomic<int> enabled{-1};
+    int value = enabled.load(std::memory_order_relaxed);
+    if (value < 0) {
+        const char * env = std::getenv("GGML_CPU_FLOAT_MULTIROW_DOT");
+        value = env && std::strcmp(env, "1") == 0;
+        enabled.store(value, std::memory_order_relaxed);
+    }
+    if (value) {
+#if defined(__AVX512F__) && defined(__F16C__) && !defined(__AVX512FP16__)
+        if (type == GGML_TYPE_F16) {
+            return ggml_vec_dot_f16_4;
+        }
+#endif
+    }
+    GGML_UNUSED(type);
+    return nullptr;
+}
 
 // precomputed gelu table for f16 (128 KB)
 ggml_fp16_t ggml_table_gelu_f16[1 << 16];

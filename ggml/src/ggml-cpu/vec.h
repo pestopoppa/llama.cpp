@@ -68,6 +68,9 @@ extern ggml_fp16_t ggml_table_gelu_quick_f16[1 << 16];
 // fundamental operations
 //
 
+// Returns a four-output-row dot kernel when explicitly enabled and supported.
+ggml_vec_dot_t ggml_vec_dot_float_multirow(enum ggml_type type);
+
 void ggml_vec_dot_f32(int n, float * GGML_RESTRICT s, size_t bs, const float * GGML_RESTRICT x, size_t bx, const float * GGML_RESTRICT y, size_t by, int nrc);
 void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * GGML_RESTRICT x, size_t bx, ggml_bf16_t * GGML_RESTRICT y, size_t by, int nrc);
 // AK-CPU-ROUTER-BF16 (GGML_ROUTER_BF16): x is BF16 storage of an F32 tensor whose every value is exactly
