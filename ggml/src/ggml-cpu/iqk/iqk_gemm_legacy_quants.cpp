@@ -2164,7 +2164,7 @@ static IQK_Q8_ZMM_NOINLINE void mul_mat_q8_0_q8_2H_zmm_fused(
     }
 }
 
-template <int R>
+template <int R, bool FP16 = true>
 static IQK_Q8_ZMM_NOINLINE void mul_mat_q8_0_r16u_q8_2H(
         int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
     static_assert(R >= 1 && R <= 6, "mul_mat_q8_0_r16u_q8_2H expects R in 1..6");
@@ -2234,7 +2234,12 @@ static IQK_Q8_ZMM_NOINLINE void mul_mat_q8_0_r16u_q8_2H(
             float   da_4[R][4];
             int32_t comp_4[R][4];
             for (int c = 0; c < R; ++c) {
-                _mm_storeu_ps(da_4[c], _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *) q8.y[c][i4].d)));
+                const __m128i d = _mm_loadl_epi64((const __m128i *) q8.y[c][i4].d);
+                if constexpr (FP16) {
+                    _mm_storeu_ps(da_4[c], _mm_cvtph_ps(d));
+                } else {
+                    _mm_storeu_ps(da_4[c], _mm_castsi128_ps(_mm_slli_epi32(_mm_cvtepu16_epi32(d), 16)));
+                }
                 for (int k = 0; k < 4; ++k) {
                     comp_4[c][k] = -128 * (int32_t)(int16_t) q8.y[c][i4].d[k + 4];
                 }
@@ -2257,7 +2262,7 @@ static IQK_Q8_ZMM_NOINLINE void mul_mat_q8_0_r16u_q8_2H(
             const int8_t * ay_k[R];
             for (int c = 0; c < R; ++c) {
                 const block_q8_2 * qy = (const block_q8_2 *) q8.y[c];
-                da_k[c]   = GGML_FP16_TO_FP32(qy[ib].d);
+                da_k[c]   = FP16 ? GGML_FP16_TO_FP32(qy[ib].d) : GGML_BF16_TO_FP32(ggml_bf16_t{qy[ib].d});
                 comp_k[c] = -128 * (int32_t)(int16_t) qy[ib].s;
                 ay_k[c]   = qy[ib].qs;
             }
@@ -2276,7 +2281,12 @@ static IQK_Q8_ZMM_NOINLINE void mul_mat_q8_0_r16u_q8_2H(
             float   da_4[R][4];
             int32_t comp_4[R][4];
             for (int c = 0; c < R; ++c) {
-                _mm_storeu_ps(da_4[c], _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *) q8.y[c][i4].d)));
+                const __m128i d = _mm_loadl_epi64((const __m128i *) q8.y[c][i4].d);
+                if constexpr (FP16) {
+                    _mm_storeu_ps(da_4[c], _mm_cvtph_ps(d));
+                } else {
+                    _mm_storeu_ps(da_4[c], _mm_castsi128_ps(_mm_slli_epi32(_mm_cvtepu16_epi32(d), 16)));
+                }
                 for (int k = 0; k < 4; ++k) {
                     comp_4[c][k] = -128 * (int32_t)(int16_t) q8.y[c][i4].d[k + 4];
                 }
@@ -2299,7 +2309,7 @@ static IQK_Q8_ZMM_NOINLINE void mul_mat_q8_0_r16u_q8_2H(
             const int8_t * ay_k[R];
             for (int c = 0; c < R; ++c) {
                 const block_q8_2 * qy = (const block_q8_2 *) q8.y[c];
-                da_k[c]   = GGML_FP16_TO_FP32(qy[ib].d);
+                da_k[c]   = FP16 ? GGML_FP16_TO_FP32(qy[ib].d) : GGML_BF16_TO_FP32(ggml_bf16_t{qy[ib].d});
                 comp_k[c] = -128 * (int32_t)(int16_t) qy[ib].s;
                 ay_k[c]   = qy[ib].qs;
             }
@@ -5353,6 +5363,18 @@ bool iqk_set_kernels_legacy_quants(int ne00, int typeA, int typeB, std::array<mu
         case GGML_TYPE_Q6_0_R4:
             IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_q6_0_r4_q8_2, kernels)
             break;
+#ifdef HAVE_FANCY_SIMD
+        case GGML_TYPE_Q8_0_R16U:
+            kernels[0] = mul_mat_q8_0_r16u_q8_2H<1, false>;
+            kernels[1] = mul_mat_q8_0_r16u_q8_2H<2, false>;
+            kernels[2] = mul_mat_q8_0_r16u_q8_2H<3, false>;
+            kernels[3] = mul_mat_q8_0_r16u_q8_2H<4, false>;
+            kernels[4] = mul_mat_q8_0_r16u_q8_2H<5, false>;
+            kernels[5] = mul_mat_q8_0_r16u_q8_2H<6, false>;
+            kernels[6] = nullptr;
+            kernels[7] = nullptr;
+            break;
+#endif
         case GGML_TYPE_Q8_0_R8:
             IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_q8_0_r8_q8_2, kernels)
             break;

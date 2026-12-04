@@ -11,6 +11,7 @@
 
 #if defined IQK_IMPLEMENT
 
+#include <atomic>
 #include <cstring>
 #include <cstdlib>
 #include <type_traits>
@@ -75,6 +76,19 @@ static inline bool iqk_dequant_enabled() {
     }
     return f != 0;
 }
+
+#ifdef __AVX512F__
+static inline bool iqk_kq_prefill_r16u_enabled() {
+    static std::atomic<int> enabled{-1};
+    int value = enabled.load(std::memory_order_relaxed);
+    if (value < 0) {
+        const char * s = std::getenv("GGML_IQK_KQ_PREFILL_R16U");
+        value = s && std::atoi(s) == 1;
+        enabled.store(value, std::memory_order_relaxed);
+    }
+    return value != 0;
+}
+#endif
 
 // CPU-NT-WEIGHT-STREAM (autokernel-akx-program.md, triage 2026-11-24): GGML_IQK_PREFETCH_NTA=<bytes>
 // issues prefetchnta over the decode-path weight stream <bytes> ahead of the rows about to be
@@ -336,6 +350,13 @@ struct MulMat {
 #else
         auto q8_k_type = GGML_TYPE_Q8_K_R8;
 #endif
+#if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
+        // Requantization only amortizes at large batches; Q6_K already has a fast R8 converter.
+        if (nrc_y >= 256 && iqk_kq_prefill_r16u_enabled() &&
+            (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K)) {
+            return GGML_TYPE_Q8_0_R16U;
+        }
+#endif
         switch (int(type)) {
             // The native iquant-to-repacked-Q8 converters produce incorrect
             // results for some large-Ny dense and MoE shapes on Zen 4. Keep
@@ -557,6 +578,26 @@ bool iqk_convert_repack(int typeA, int dequant_type, int n, const void * vx, siz
         iqk_convert_mxfp4_q80_r16u(n, vx, bx, vy, nrc_x);
         return true;
     }
+
+#if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
+    if (dequant_type == GGML_TYPE_Q8_0_R16U &&
+        (typeA == GGML_TYPE_Q4_K || typeA == GGML_TYPE_Q5_K)) {
+        GGML_ASSERT(nrc_x % 16 == 0);
+        std::vector<float> row(n);
+        const size_t row_size = ggml_row_size(GGML_TYPE_Q8_0, n);
+        std::vector<block_q8_0> q8(16 * (n / QK8_0));
+        const auto dequantize = ggml_get_type_traits(ggml_type(typeA))->to_float;
+        for (int ix = 0; ix < nrc_x; ix += 16) {
+            for (int r = 0; r < 16; ++r) {
+                dequantize((const char *) vx + (ix + r) * bx, row.data(), n);
+                quantize_row_q8_0(row.data(), q8.data() + r * (n / QK8_0), n);
+            }
+            iqk_convert_q80_q80_r16u(n, q8.data(), row_size,
+                (char *) vy + ix * row_size, 16);
+        }
+        return true;
+    }
+#endif
 
     switch (typeA) {
         //case GGML_TYPE_F16:
