@@ -8,6 +8,7 @@
 bool llama_gdn_snap_inplace_enabled(); // [Q38FN-GDN-SNAP] src/models/delta-net-base.cpp
 #include "llama-batch.h"
 #include "llama-io.h"
+#include "llama-ckpt-mt.h"
 #include "llama-kv-host-mirror-bind.h"
 #include "llama-kv-cache.h"
 #include "llama-kvq-dump.h"
@@ -3845,8 +3846,19 @@ if (llama_state_fast_copy(winfos, /*to_host=*/true)) {
         }
 #else
         // TODO: add backend support to batch tensor_get? or some other way to speed this up
-        for (const auto & winfo : winfos) {
-            ggml_backend_tensor_get(winfo.tensor, winfo.ptr, winfo.offset, winfo.size);
+        bool done_mt = false;
+        if (llama_ckpt_mt_threads() > 1) { // OPT-277: LLAMA_RECURRENT_CKPT_MT
+            std::vector<llama_ckpt_mt_job> jobs;
+            jobs.reserve(winfos.size());
+            for (const auto & winfo : winfos) {
+                jobs.push_back({winfo.tensor, winfo.ptr, winfo.size, winfo.offset});
+            }
+            done_mt = llama_ckpt_mt_copy(jobs, /*to_host =*/ true);
+        }
+        if (!done_mt) {
+            for (const auto & winfo : winfos) {
+                ggml_backend_tensor_get(winfo.tensor, winfo.ptr, winfo.offset, winfo.size);
+            }
         }
 #endif
         committed = true;
@@ -3949,8 +3961,19 @@ if (llama_state_fast_copy(rinfos, /*to_host=*/false)) {
         }
 #else
         // flush the reads
-        for (const auto & rinfo : rinfos) {
-            ggml_backend_tensor_set(rinfo.tensor, rinfo.ptr, rinfo.offset, rinfo.size);
+        bool done_mt = false;
+        if (llama_ckpt_mt_threads() > 1) { // OPT-277: LLAMA_RECURRENT_CKPT_MT
+            std::vector<llama_ckpt_mt_job> jobs;
+            jobs.reserve(rinfos.size());
+            for (const auto & rinfo : rinfos) {
+                jobs.push_back({rinfo.tensor, const_cast<uint8_t *>(rinfo.ptr), rinfo.size, rinfo.offset});
+            }
+            done_mt = llama_ckpt_mt_copy(jobs, /*to_host =*/ false);
+        }
+        if (!done_mt) {
+            for (const auto & rinfo : rinfos) {
+                ggml_backend_tensor_set(rinfo.tensor, rinfo.ptr, rinfo.offset, rinfo.size);
+            }
         }
 #endif
         committed = true;
