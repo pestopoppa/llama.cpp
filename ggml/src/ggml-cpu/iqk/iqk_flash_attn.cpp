@@ -28,6 +28,8 @@ extern "C" unsigned long long lb49_route_count(int z) { return g_lb49_routes[z].
 #include <cstring>
 #include <cmath>
 #include <unordered_set>
+#include <atomic>
+#include <cstdlib>
 
 namespace {
 inline uint32_t simple_gcd(uint32_t a, uint32_t b) {
@@ -57,6 +59,22 @@ inline void accumulate_qkv(int Dv, float& M, float& S, float Mj, float Sj, float
 }
 }
 
+// OPT-38: env-gated GGML_IQK_FA_BALANCED_SPLIT=1 (default OFF). Decode GQA split-KV (P3) partitions the
+// flattened nek2 x ceil(nek1/32) block space into nth contiguous ranges (floor(t*B/nth)), so every thread
+// gets floor or ceil of B/nth 32-row blocks, cut at head boundaries. The partials ("pieces") are numbered
+// in kv order, slot = t + h - ov(h) (ov(h) = head starts 1..h that coincide with a thread start): exactly
+// 0..P-1 with P <= min(B, nth + nek2 - 1), inside the existing sizer's min(nek2*ceil(nek1/32), 4*nth + nek2).
+static bool iqk_fa_balanced_split_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_IQK_FA_BALANCED_SPLIT");
+        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+}
+
 // AKX-ALL-LB4.6: ik_llama #2442 (GQA, nek2 > 1) + #2710 (MLA/MQA, nek2 == 1) verbatim, i.e. ik master
 // c12b5ac L50-L90 without the ik-only indexer pre-block. The old formula sized the split-KV partials
 // from the untrimmed K->ne[1], while the kernel re-partitions on the nek1 the -inf range trim leaves
@@ -71,7 +89,9 @@ size_t iqk_fa_work_buffer_size(const struct ggml_tensor * dst, int nth) {
     if (Q->ne[1] >= 8 && K->type == GGML_TYPE_Q8_0) {
         size = ggml_row_size(GGML_TYPE_Q8_0, K->ne[0]) * K->ne[1]*K->ne[2]*K->ne[3];
     }
-    if (Q->ne[1] == 1 && Q->ne[3] == 1 && Q->ne[2]/K->ne[2] > 1 && nth >= 1 && K->ne[1]/32 > 1) {
+    // OPT-38: K->ne[1] >= 32, not /32 > 1: at n_kv == 32 the P3 split (nek2*32 >= 32*nth) still writes
+    // nek2 partial slots (both default and balanced split), and the old guard reserved none.
+    if (Q->ne[1] == 1 && Q->ne[3] == 1 && Q->ne[2]/K->ne[2] > 1 && nth >= 1 && K->ne[1] >= 32) {
         if (K->ne[2] > 1) {
             // Cover any nek1 that iqk_flash_attn_noalibi narrows to at run time.
             int nstep_k = K->ne[2]*((K->ne[1] + 31)/32);
@@ -395,6 +415,75 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
     if (neq3 == 1 && rk2 > 1 && rk2 == rv2 && neq1 == 1 && nth >= 1 && nek2*nek1 >= 32*nth) {
         LB49_ROUTE(2);
         auto result_size = (Dv + 16)*rk2*sizeof(float);
+        if (iqk_fa_balanced_split_enabled()) {
+            // B >= nth here (nek2*nek1 >= 32*nth), so every thread owns >= 1 block and hits the barrier once.
+            const int     nb = (nek1 + 31)/32;
+            const int64_t B  = int64_t(nek2)*nb;
+            auto tstart = [B, nth](int64_t t) { return t*B/nth; };
+            auto owner  = [B, nth](int64_t b) { return int(((b + 1)*nth - 1)/B); };
+            auto ov     = [&](int h) {
+                int c = 0;
+                for (int hh = 1; hh <= h; ++hh) {
+                    const int64_t H = int64_t(hh)*nb;
+                    if (tstart(owner(H)) == H) ++c;
+                }
+                return c;
+            };
+            const int64_t b1 = tstart(ith + 1);
+            for (int64_t b = tstart(ith); b < b1; ) {
+                const int     h  = int(b/nb);
+                const int64_t be = std::min(b1, int64_t(h + 1)*nb);
+                const int ik01    = int(32*(b - int64_t(h)*nb));
+                const int this_nk = std::min(nek1, int(32*(be - int64_t(h)*nb))) - ik01;
+                const int slot    = ith + h - ov(h);
+                auto this_result = (float *)((char *)work_buffer + size_t(slot)*result_size);
+                auto this_q = (const float *)((const char *)q + h*rk2*nbq2);
+                auto this_k = (const char *)k + ik01*stride_k + h*nbk2;
+                auto this_v = (const char *)v + ik01*stride_v + h*nbv2;
+                auto this_m = mask ? (const char *)mask + ik01*sizeof(uint16_t) : nullptr;
+                if (!iqk_flash_attn_impl(int_type_k, int_type_v,
+                         Dk, Dv, rk2, this_nk, nbq2, stride_k, stride_v, 0, Dv,
+                         this_q, (const void *)this_k, (const void *)this_v, (const void *)this_m, nullptr, 0,
+                         scale, softcap, this_result, this_result + (Dv+0)*rk2, this_result + (Dv+1)*rk2)) return false;
+                b = be;
+            }
+
+            barrier(barrier_data);
+
+            for (int iq2 = ith; iq2 < neq2; iq2 += nth) {
+                const int ik02 = iq2/rk2;
+                const int il   = iq2 - ik02*rk2;
+                const int t0   = owner(int64_t(ik02)*nb);
+                const int t1   = owner(int64_t(ik02 + 1)*nb - 1);
+                const int base = ik02 - ov(ik02);
+                auto Racc = qkv + iq2*nb1/sizeof(float);
+                float M = -INFINITY, S = 0;
+                for (int t = t0; t <= t1; ++t) {
+                    auto this_result = (const float *)((const char *)work_buffer + size_t(t + base)*result_size);
+                    const float * R  = this_result + il*Dv;
+                    const float * Mj = this_result + Dv*rk2;
+                    const float * Sj = Mj + rk2;
+                    accumulate_qkv(Dv, M, S, Mj[il], Sj[il], Racc, R);
+                }
+                if (M == -INFINITY) {
+                    std::memset(Racc, 0, Dv*sizeof(float));
+                    continue;
+                }
+                if (sinks) {
+                    float s = ((const float *)sinks)[iq2];
+                    if (s > M) {
+                        float m = expf(M - s);
+                        for (int i = 0; i < Dv; ++i) Racc[i] *= m;
+                        S = S*m + 1;
+                    } else {
+                        S += expf(s - M);
+                    }
+                }
+                float norm = S > 0 ? 1/S : 1;
+                for (int i = 0; i < Dv; ++i) Racc[i] *= norm;
+            }
+            return true;
+        }
         int gcd = simple_gcd(nek2, nth);
         int nth_k  = nth/gcd;
         int nek2_k = nek2/gcd;
