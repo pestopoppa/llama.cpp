@@ -16023,10 +16023,11 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     // say: an FP16-accumulating oracle disagrees with any FP32-accurate path beyond ~24k cells (V11-086).
     const bool vkq_f16_first = v->type == GGML_TYPE_F16 && fa_vkq_mode != FA_VKQ_F32 && !params->use_ref;
     const bool vkq_check     = v->type == GGML_TYPE_F16 && fa_vkq_mode != FA_VKQ_F16 && fa_vkq_mode != FA_VKQ_F32 && !params->use_ref;
+#if defined(__AVX512F__)
+    const bool v_bf16_fused = v->type == GGML_TYPE_BF16 && !params->use_ref && ggml_cpu_w66_vec_fa_pack_enabled();
+#endif
 #if defined(__AVX512F__) && defined(__AVX512BW__)
     static std::atomic<int> v_q80_cached{-1};
-    const bool v_bf16_fused = v->type == GGML_TYPE_BF16 && !params->use_ref && ggml_cpu_w66_vec_fa_pack_enabled();
-    GGML_UNUSED(v_bf16_fused);
     const bool v_q80_fused = v->type == GGML_TYPE_Q8_0 && DV % QK8_0 == 0 && !params->use_ref &&
         ggml_opt_enabled(v_q80_cached, "GGML_CPU_FA_V_Q80_FUSED_AVX512");
     static std::atomic<int> v_q40_cached{-1};
