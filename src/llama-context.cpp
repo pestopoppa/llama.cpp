@@ -613,6 +613,7 @@ llama_context::llama_context(
 }
 
 static bool llama_device_accept_enabled(); // AK-GAP-1-SAMPLE, defined below
+static bool llama_lazy_verify_argmax_enabled(); // OPT-195, defined below
 
 llama_context::~llama_context() {
     if (graph_cache_slots > 1) {
@@ -622,6 +623,11 @@ llama_context::~llama_context() {
     if (llama_device_accept_enabled()) {
         fprintf(stderr, "llama_device_accept: lazy_skipped=%lld flushed=%lld\n",
                 (long long) n_logits_lazy_skip, (long long) n_logits_lazy_flush);
+    }
+    if (llama_lazy_verify_argmax_enabled() && n_logits_lazy_skip > 0) {
+        fprintf(stderr, "lazy_verify_argmax [OPT-195]: lazy_batches=%lld rows_copied_ith=%lld flushes=%lld rows_discarded=%lld\n",
+                (long long) n_logits_lazy_skip, (long long) n_logits_lazy_rows, (long long) n_logits_lazy_flush,
+                (long long) n_logits_lazy_discard_rows);
     }
     if (!model.hparams.no_alloc) {
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
@@ -1070,6 +1076,22 @@ void llama_context::logits_lazy_flush() {
         ggml_backend_synchronize(b);
     }
     n_logits_lazy_flush++;
+}
+
+void llama_context::logits_lazy_discard() {
+    if (logits_lazy_t == nullptr) {
+        return;
+    }
+    synchronize();
+    int64_t unread = logits_lazy_n;
+    for (int64_t r = 0; r < logits_lazy_n && r < 64; ++r) {
+        if (logits_lazy_copied & (1ull << r)) unread--;
+    }
+    n_logits_lazy_discard_rows += unread;
+    logits_lazy_t = nullptr;
+    logits_lazy_backend = nullptr;
+    logits_lazy_n = 0;
+    logits_lazy_copied = 0;
 }
 
 float * llama_context::get_logits() {
@@ -2252,6 +2274,9 @@ int llama_context::encode(const llama_batch & batch_inp) {
     // TODO: this clear of the buffer can easily be forgotten - need something better
     embd_seq.clear();
 
+    // OPT-195: new encode invalidates previous outputs -> discard unread lazy rows instead of flushing
+    logits_lazy_discard();
+
     sched_reserve();
 
     n_queued_tokens += n_tokens;
@@ -2613,6 +2638,10 @@ int llama_context::decode(const llama_batch & batch_inp) {
     embd_seq.clear();
     output_swaps.clear();
 
+    // OPT-195: this decode rewrites every output row -> unread rows of the previous decode are dead; discard them
+    // BEFORE sched_reserve()/memory_update()/output_reserve() would otherwise flush (memcpy) them pointlessly
+    logits_lazy_discard();
+
     sched_reserve();
 
     bool did_optimize = false;
@@ -2664,12 +2693,6 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
         break;
     }
-
-    // this decode rewrites every output row: the previous decode's deferred logits are dead
-    logits_lazy_t = nullptr;
-    logits_lazy_backend = nullptr;
-    logits_lazy_n = 0;
-    logits_lazy_copied = 0;
 
     // reserve output buffer
     if (output_reserve(n_outputs_all) < n_outputs_all) {

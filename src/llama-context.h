@@ -101,6 +101,7 @@ struct llama_context {
     int64_t n_lazy_skipped() const { return n_logits_lazy_skip; }
     int64_t n_lazy_flushed() const { return n_logits_lazy_flush; }
     int64_t n_lazy_rows() const { return n_logits_lazy_rows; }
+    int64_t n_lazy_discarded_rows() const { return n_logits_lazy_discard_rows; }
     int64_t n_sync_executed() const { return sync_tracker.n_executed; }
     int64_t n_sync_skipped()  const { return sync_tracker.n_skipped;  }
 
@@ -393,8 +394,10 @@ private:
     int64_t        n_logits_lazy_rows  = 0;
     int64_t        n_logits_lazy_skip  = 0;
     int64_t        n_logits_lazy_flush = 0;
+    int64_t        n_logits_lazy_discard_rows = 0;
 
     void logits_lazy_flush();
+    void logits_lazy_discard(); // OPT-195: drop unread rows when a new decode/encode invalidates them
 
     struct swap_info {
         uint32_t i0;
