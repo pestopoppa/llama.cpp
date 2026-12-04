@@ -618,6 +618,23 @@ typedef pthread_mutex_t    ggml_mutex_t;
 
 // Threadpool def
 #define GGML_CONV_FWD_MAX 256
+
+// OPT-3: per-CCD group of the hierarchical barrier (8 threads = one Zen CCD).
+#define GGML_CCD_BAR_GROUP      8
+#define GGML_CCD_BAR_MIN_THREADS 16   // n_threads <= this always uses the stock barrier
+#define GGML_CCD_BAR_MAX_GROUPS ((GGML_MAX_N_THREADS + GGML_CCD_BAR_GROUP - 1) / GGML_CCD_BAR_GROUP)
+struct ggml_ccd_bar_grp {
+    atomic_int GGML_CACHE_ALIGN count; // arrivals this round (written by group members only)
+    atomic_int GGML_CACHE_ALIGN gen;   // generation; group peers spin here (L3-local line)
+};
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#define GGML_CCD_TLS __declspec(thread)
+#else
+#define GGML_CCD_TLS _Thread_local
+#endif
+// compute-thread index for the current graph; set on entry to ggml_graph_compute_thread
+static GGML_CCD_TLS int ggml_ccd_bar_tid = -1;
 struct ggml_threadpool {
     ggml_mutex_t mutex;       // mutex for cond.var
     ggml_cond_t  cond;        // cond.var for waiting for new work
@@ -630,6 +647,12 @@ struct ggml_threadpool {
     atomic_int GGML_CACHE_ALIGN n_barrier;
     atomic_int GGML_CACHE_ALIGN n_barrier_passed;
     atomic_int GGML_CACHE_ALIGN current_chunk; // currently processing chunk during Mat_Mul, shared between all the threads.
+
+    // OPT-3 (GGML_CPU_CCD_BARRIER=1): 2-level per-CCD barrier state; each field on its own 64B line
+    int ccd_barrier;          // 0 = stock barrier (default), 1 = hierarchical for n_threads > 16
+    atomic_int GGML_CACHE_ALIGN ccd_root_count;
+    atomic_int GGML_CACHE_ALIGN ccd_root_gen;
+    struct ggml_ccd_bar_grp ccd_grp[GGML_CCD_BAR_MAX_GROUPS];
 
     // these are atomic as an annotation for thread-sanitizer
     atomic_bool stop;         // Used for stopping the threadpool altogether
@@ -737,6 +760,62 @@ struct ggml_state {
 
 static struct ggml_state g_state = {0};
 
+// OPT-3: 2-level hierarchical sense-reversing (generation) barrier.
+// Threads [8g, 8g+8) form group g.  Each thread snapshots its group gen, then arrives on the
+// group counter.  The LAST arriver of a group (not a fixed leader: avoids an extra handoff wait)
+// is the group's representative: it resets the group counter, snapshots root gen, and arrives on
+// the root counter.  The last representative resets the root counter and bumps root gen; every
+// other representative spins on root gen.  Each representative then bumps its group gen, which
+// releases the <=7 peers spinning on that CCD-local line.  Counters are reset (relaxed) strictly
+// before the seq_cst gen bump that releases anyone who could re-arrive, so the next round always
+// sees count == 0.  Gens only need to differ from the snapshot (no ABA): a gen cannot advance
+// again until every member of that group -- including the spinner -- has arrived once more.
+static void ggml_barrier_ccd(struct ggml_threadpool * tp, int n_threads) {
+    const int tid = ggml_ccd_bar_tid;
+    GGML_ASSERT(tid >= 0 && tid < n_threads);
+
+    const int g        = tid / GGML_CCD_BAR_GROUP;
+    const int n_groups = (n_threads + GGML_CCD_BAR_GROUP - 1) / GGML_CCD_BAR_GROUP;
+    const int g_size   = MIN(GGML_CCD_BAR_GROUP, n_threads - g * GGML_CCD_BAR_GROUP);
+    struct ggml_ccd_bar_grp * grp = &tp->ccd_grp[g];
+
+    const int g_gen = atomic_load_explicit(&grp->gen, memory_order_relaxed);
+
+    // level 1: arrive on the CCD-local counter (full seq-cst fence)
+    if (atomic_fetch_add_explicit(&grp->count, 1, memory_order_seq_cst) == g_size - 1) {
+        atomic_store_explicit(&grp->count, 0, memory_order_relaxed);
+
+        // level 2: group representative arrives on the root
+        const int r_gen = atomic_load_explicit(&tp->ccd_root_gen, memory_order_relaxed);
+        if (atomic_fetch_add_explicit(&tp->ccd_root_count, 1, memory_order_seq_cst) == n_groups - 1) {
+            atomic_store_explicit(&tp->ccd_root_count, 0, memory_order_relaxed);
+            atomic_fetch_add_explicit(&tp->ccd_root_gen, 1, memory_order_seq_cst);
+        } else {
+            while (atomic_load_explicit(&tp->ccd_root_gen, memory_order_relaxed) == r_gen) {
+                ggml_thread_cpu_relax();
+            }
+            #ifdef GGML_TSAN_ENABLED
+            atomic_fetch_add_explicit(&tp->ccd_root_gen, 0, memory_order_seq_cst);
+            #else
+            atomic_thread_fence(memory_order_seq_cst);
+            #endif
+        }
+
+        // release the CCD-local peers (full seq-cst fence)
+        atomic_fetch_add_explicit(&grp->gen, 1, memory_order_seq_cst);
+        return;
+    }
+
+    while (atomic_load_explicit(&grp->gen, memory_order_relaxed) == g_gen) {
+        ggml_thread_cpu_relax();
+    }
+    #ifdef GGML_TSAN_ENABLED
+    atomic_fetch_add_explicit(&grp->gen, 0, memory_order_seq_cst);
+    #else
+    atomic_thread_fence(memory_order_seq_cst);
+    #endif
+}
+
 void ggml_barrier(struct ggml_threadpool * tp) {
     int n_threads = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
 #ifdef GGML_CPU_PROF
@@ -747,6 +826,11 @@ void ggml_barrier(struct ggml_threadpool * tp) {
 #endif
 #endif
     if (n_threads == 1) {
+        return;
+    }
+
+    if (tp->ccd_barrier && n_threads > GGML_CCD_BAR_MIN_THREADS) {
+        ggml_barrier_ccd(tp, n_threads);
         return;
     }
 
@@ -8132,6 +8216,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     const struct ggml_cgraph * cgraph = tp->cgraph;
     const struct ggml_cplan  * cplan  = tp->cplan;
 
+    ggml_ccd_bar_tid = state->ith; // OPT-3: thread index for ggml_barrier_ccd
+
 #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
     ggml_backend_cpu_riscv64_spacemit_set_numa_thread_affinity(state->ith);
 #else
@@ -8581,6 +8667,16 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         threadpool->n_graph          = 0;
         threadpool->n_barrier        = 0;
         threadpool->n_barrier_passed = 0;
+        {
+            const char * env = getenv("GGML_CPU_CCD_BARRIER");
+            threadpool->ccd_barrier = (env && atoi(env) != 0) ? 1 : 0;
+            atomic_store_explicit(&threadpool->ccd_root_count, 0, memory_order_relaxed);
+            atomic_store_explicit(&threadpool->ccd_root_gen,   0, memory_order_relaxed);
+            for (int i = 0; i < GGML_CCD_BAR_MAX_GROUPS; i++) {
+                atomic_store_explicit(&threadpool->ccd_grp[i].count, 0, memory_order_relaxed);
+                atomic_store_explicit(&threadpool->ccd_grp[i].gen,   0, memory_order_relaxed);
+            }
+        }
         threadpool->current_chunk    = 0;
         threadpool->stop             = false;
         threadpool->pause            = tpp->paused;
