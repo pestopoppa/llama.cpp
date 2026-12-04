@@ -9208,6 +9208,39 @@ static void ggml_compute_forward_diag_mask_f32(
 
     GGML_ASSERT(n_past >= 0);
 
+#if defined(__AVX512F__)
+    static std::atomic<int> opt156_dm_cached{-1};
+    if (!params->use_ref && ggml_opt_enabled(opt156_dm_cached, "GGML_CPU_DIAG_MASK_PAD_AVX512") &&
+        src0->ne[1] >= 32 &&
+        dst->nb[0] == sizeof(float) && src0->nb[0] == sizeof(float) &&
+        (inplace || (2*(int64_t) n_past < src0->ne[0] && ggml_is_contiguous(dst) && ggml_is_contiguous(src0) &&
+                     ggml_nelements(dst) == ggml_nelements(src0)))) {
+        // OPT-156: per-row (thread-owned, no barrier) copy of the unmasked prefix, then
+        // fill [max(n_past, n_past+j+1), nc) with value using 16-wide stores + masked tail.
+        const int64_t nc_ = src0->ne[0];
+        const int64_t nr_ = src0->ne[1];
+        const int64_t nz_ = ggml_nrows(src0)/nr_;
+        const __m512 vv = _mm512_set1_ps(value);
+        for (int64_t k = 0; k < nz_; k++) {
+            for (int64_t j = ith; j < nr_; j += nth) {
+                float * row = (float *)((char *) dst->data + k*dst->nb[2] + j*dst->nb[1]);
+                const int64_t i0 = MIN(nc_, (int64_t) n_past + j + 1);
+                if (!inplace) {
+                    memcpy(row, (const char *) src0->data + (k*nr_ + j)*nc_*sizeof(float), (size_t) i0*sizeof(float));
+                }
+                int64_t i = i0;
+                for (; i + 16 <= nc_; i += 16) {
+                    _mm512_storeu_ps(row + i, vv);
+                }
+                if (i < nc_) {
+                    _mm512_mask_storeu_ps(row + i, (__mmask16) ((1u << (nc_ - i)) - 1u), vv);
+                }
+            }
+        }
+        return;
+    }
+#endif
+
     if (!inplace) {
         if (ith == 0) {
             // memcpy needs to be synchronized across threads to avoid race conditions.
@@ -12581,6 +12614,35 @@ static void ggml_compute_forward_pad_f32(
                     }
                     if (rp0 > 0) {
                         memset(drow + body1, 0, (size_t) rp0 * sizeof(float));
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    if constexpr (circular_t) {
+        // OPT-156: circular pad as contiguous wrapped-run memcpy per dst row (bit-exact copy).
+        static std::atomic<int> opt156_pad_cached{-1};
+        if (!params->use_ref && nb00 == sizeof(float) &&
+            ggml_opt_enabled(opt156_pad_cached, "GGML_CPU_DIAG_MASK_PAD_AVX512")) {
+            const int64_t si0 = ggml_wrap_around(0 - lp0, ne00);
+            for (int64_t i3 = 0; i3 < ne3; ++i3) {
+                for (int64_t i2 = 0; i2 < ne2; ++i2) {
+                    for (int64_t i1 = ith; i1 < ne1; i1 += nth) {
+                        float * drow = dst_ptr + i3*(ne0*ne1*ne2) + i2*(ne0*ne1) + i1*ne0;
+                        const float * srow = (const float *)((const char *) src0->data +
+                            ggml_wrap_around(i3 - lp3, ne03)*nb03 +
+                            ggml_wrap_around(i2 - lp2, ne02)*nb02 +
+                            ggml_wrap_around(i1 - lp1, ne01)*nb01);
+                        int64_t i0 = 0;
+                        int64_t s  = si0;
+                        while (i0 < ne0) {
+                            const int64_t run = MIN(ne0 - i0, ne00 - s);
+                            memcpy(drow + i0, srow + s, (size_t) run * sizeof(float));
+                            i0 += run;
+                            s = 0;
+                        }
                     }
                 }
             }
