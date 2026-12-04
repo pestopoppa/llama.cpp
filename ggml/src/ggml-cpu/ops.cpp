@@ -19286,7 +19286,7 @@ static bool ggml_ssm_scan_mamba2_chunk64(const ggml_compute_params * params, ggm
     }
     const float * A = (const float *) src3->data;
     for (int64_t h = 0; h < nh; ++h) {
-        if (!(A[h] <= 0.0f)) { return false; } // also rejects NaN
+        if (!std::isfinite(A[h]) || A[h] > 0.0f) { return false; }
     }
     if (ih0 >= ih1) { return true; }
 
@@ -19372,6 +19372,26 @@ static bool ggml_ssm_scan_mamba2_chunk64(const ggml_compute_params * params, ggm
                 }
                 for (int t = q; t < Q; ++t) { L[t] = 0.0f; dts[t] = 0.0f; }
                 const float Lq = L[q - 1];
+                if (!std::isfinite(Lq) || Lq < -60.0f) {
+                    for (int t = 0; t < q; ++t) {
+                        const float decay = expf(dts[t] * Ah);
+                        const float * xs = (const float *) (xb + (t0 + t)*src1->nb[2]) + h*NR;
+                        const float * Bs = (const float *) (bb + (t0 + t)*src4->nb[2]) + g*NC;
+                        const float * Ct = (const float *) (cb + (t0 + t)*src5->nb[2]) + g*NC;
+                        float * yt = yb + (t0 + t)*nh*NR + h*NR;
+                        for (int d = 0; d < NR; ++d) {
+                            const float xdt = xs[d] * dts[t];
+                            float sum = 0.0f;
+                            for (int n = 0; n < NC; ++n) {
+                                const float state = ST[n*NR + d] * decay + Bs[n] * xdt;
+                                ST[n*NR + d] = state;
+                                sum += state * Ct[n];
+                            }
+                            yt[d] = sum;
+                        }
+                    }
+                    continue;
+                }
                 for (int t = 0; t < q; ++t) {
                     eL[t] = expf(L[t]);
                     w[t]  = expf(Lq - L[t]);
@@ -19401,7 +19421,7 @@ static bool ggml_ssm_scan_mamba2_chunk64(const ggml_compute_params * params, ggm
                 int t = 0;
                 for (; t + 1 < q; t += 2) {
                     __m512 a0 = _mm512_setzero_ps(), a1 = a0, a2 = a0, a3 = a0, b0 = a0, b1 = a0, b2 = a0, b3 = a0;
-                    for (int sx = 0; sx <= t + 1; ++sx) {
+                    for (int sx = 0; sx <= t; ++sx) {
                         const __m512 ma = _mm512_set1_ps(M[t*Q + sx]);
                         const __m512 mb = _mm512_set1_ps(M[(t + 1)*Q + sx]);
                         const float * xr = Xdt + sx*NR;
@@ -19410,6 +19430,12 @@ static bool ggml_ssm_scan_mamba2_chunk64(const ggml_compute_params * params, ggm
                         a2 = _mm512_fmadd_ps(ma, x2, a2); a3 = _mm512_fmadd_ps(ma, x3, a3);
                         b0 = _mm512_fmadd_ps(mb, x0, b0); b1 = _mm512_fmadd_ps(mb, x1, b1);
                         b2 = _mm512_fmadd_ps(mb, x2, b2); b3 = _mm512_fmadd_ps(mb, x3, b3);
+                    }
+                    {
+                        const __m512 mb = _mm512_set1_ps(M[(t + 1)*Q + t + 1]);
+                        const float * xr = Xdt + (t + 1)*NR;
+                        b0 = _mm512_fmadd_ps(mb, _mm512_load_ps(xr), b0); b1 = _mm512_fmadd_ps(mb, _mm512_load_ps(xr + 16), b1);
+                        b2 = _mm512_fmadd_ps(mb, _mm512_load_ps(xr + 32), b2); b3 = _mm512_fmadd_ps(mb, _mm512_load_ps(xr + 48), b3);
                     }
                     for (int n = 0; n < NC; ++n) {
                         const __m512 ma = _mm512_set1_ps(Ce[t*NC + n]);
