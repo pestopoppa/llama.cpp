@@ -9766,22 +9766,8 @@ static void ggml_compute_forward_soft_max_f32(
     // sinks
     const float * sk = src2 ? (float *)((char *) src2->data) : nullptr;
 
-    // OPT-279: default visits i01 = ith, ith+nth, ... for every (i02,i03) (unchanged row set);
-    // shard_3d assigns each thread a balanced contiguous range of flattened rows.
     const bool shard_3d = !params->use_ref && ggml_softmax_shard_3d_enabled();
-    const int64_t nr = ne01*ne02*ne03;
-    const int64_t r0 = shard_3d ? (nr*ith)/nth     : 0;
-    const int64_t r1 = shard_3d ? (nr*(ith + 1))/nth : nr;
-
-    for (int64_t r = r0; r < r1; r++) {
-        {
-            {
-                const int64_t i01 = r % ne01;
-                const int64_t i02 = (r / ne01) % ne02;
-                const int64_t i03 = r / (ne01*ne02);
-                if (!shard_3d && i01 % nth != ith) {
-                    continue;
-                }
+    const auto process_row = [&](int64_t i01, int64_t i02, int64_t i03) {
                 const int64_t i11 = i01;
                 const int64_t i12 = i02%ne12;
                 const int64_t i13 = i03%ne13;
@@ -9904,7 +9890,31 @@ static void ggml_compute_forward_soft_max_f32(
                     assert(!isinf(dp[i]));
                 }
 #endif // NDEBUG
+    };
+
+    if (!shard_3d) {
+        for (int64_t i03 = 0; i03 < ne03; i03++) {
+            for (int64_t i02 = 0; i02 < ne02; i02++) {
+                for (int64_t i01 = ith; i01 < ne01; i01 += nth) {
+                    process_row(i01, i02, i03);
+                }
             }
+        }
+    } else {
+        GGML_ASSERT(ne01 >= 0 && ne02 >= 0 && ne03 >= 0);
+        if (ne01 == 0 || ne02 == 0 || ne03 == 0) {
+            return;
+        }
+        GGML_ASSERT(ne01 <= INT64_MAX / ne02);
+        const int64_t plane = ne01 * ne02;
+        GGML_ASSERT(plane <= INT64_MAX / ne03);
+        const int64_t nr = plane * ne03;
+        const int64_t base = nr / nth;
+        const int64_t rem = nr % nth;
+        const int64_t r0 = base * ith + MIN((int64_t) ith, rem);
+        const int64_t r1 = r0 + base + (ith < rem);
+        for (int64_t r = r0; r < r1; r++) {
+            process_row(r % ne01, (r / ne01) % ne02, r / plane);
         }
     }
 }
