@@ -349,7 +349,12 @@ static void ggml_vec_tanh_f32_avx512(const int n, float * y, const float * x) {
         __m512 r = _mm512_div_ps(_mm512_sub_ps(one, e), _mm512_add_ps(one, e));
         r = _mm512_mask_mov_ps(r, _mm512_cmp_ps_mask(ax, nine, _CMP_GE_OQ), one);
         r = _mm512_or_ps(r, _mm512_and_ps(vx, sign));
-        r = _mm512_mask_mov_ps(r, _mm512_cmp_ps_mask(ax, _mm512_setzero_ps(), _CMP_EQ_OQ), vx);
+        const __mmask16 small = _mm512_cmp_ps_mask(ax, _mm512_set1_ps(0.0625f), _CMP_LT_OQ);
+        const __m512 sx = _mm512_maskz_mov_ps(small, vx);
+        const __m512 x2 = _mm512_mul_ps(sx, sx);
+        const __m512 p = _mm512_add_ps(one, _mm512_mul_ps(x2, _mm512_add_ps(
+            _mm512_set1_ps(-1.0f/3.0f), _mm512_mul_ps(x2, _mm512_set1_ps(2.0f/15.0f)))));
+        r = _mm512_mask_mov_ps(r, small, _mm512_mul_ps(sx, p));
         r = _mm512_mask_mov_ps(r, _mm512_cmp_ps_mask(vx, vx, _CMP_UNORD_Q), vx);
         _mm512_storeu_ps(y + i, r);
     }
