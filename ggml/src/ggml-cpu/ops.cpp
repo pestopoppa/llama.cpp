@@ -13561,6 +13561,13 @@ static bool ggml_cpu_try_flash_attn_ext_mqa512_f16(
         return e != nullptr && strcmp(e, "1") == 0;
     }();
 
+#if defined(FA_SP_HAVE_Q8_SCORES)
+    static const bool q8_k2tile = []() {
+        const char * e = getenv("GGML_CPU_MQA512_Q8_K2TILE");
+        return e != nullptr && strcmp(e, "1") == 0;
+    }();
+#endif
+
     const ggml_tensor * q     = dst->src[0];
     const ggml_tensor * k     = dst->src[1];
     const ggml_tensor * v     = dst->src[2];
@@ -13922,6 +13929,70 @@ static bool ggml_cpu_try_flash_attn_ext_mqa512_f16(
                     }
                 }
             }
+#if defined(FA_SP_HAVE_Q8_SCORES)
+            if (q8_k2tile && is_q8) {
+                for (; m + 1 < nv; m += 2) {
+                    const fa_sp_q8blk * kb[2] = {
+                        (const fa_sp_q8blk *) krows[m], (const fa_sp_q8blk *) krows[m + 1]
+                    };
+                    const __m512i v128 = _mm512_set1_epi8((char) 0x80);
+                    __m512 s[2][8];
+                    for (int r = 0; r < 2; ++r) {
+                        for (int h = 0; h < 8; ++h) {
+                            s[r][h] = _mm512_setzero_ps();
+                        }
+                    }
+                    for (int bp = 0; bp < 8; ++bp) {
+                        const int b = bp * 2;
+                        __m512i uk[2];
+                        __m512 dk[2];
+                        for (int r = 0; r < 2; ++r) {
+                            const __m512i kv = _mm512_inserti32x8(
+                                _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *) kb[r][b].qs)),
+                                _mm256_loadu_si256((const __m256i *) kb[r][b + 1].qs), 1);
+                            uk[r] = _mm512_xor_si512(kv, v128);
+                            dk[r] = _mm512_mask_blend_ps(0xFF00,
+                                _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(kb[r][b].d)),
+                                _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(kb[r][b + 1].d)));
+                        }
+                        for (int h = 0; h < 8; ++h) {
+                            const __m512i qv = _mm512_load_si512((const void *) (qq_qs[h] + b * 32));
+                            const __m512i seed = qq_seed_v[h][bp];
+                            const __m512 qd = qq_d_v[h][bp];
+                            for (int r = 0; r < 2; ++r) {
+                                const __m512i dot = _mm512_dpbusd_epi32(seed, uk[r], qv);
+                                const __m512 sc = _mm512_mul_ps(dk[r], qd);
+                                s[r][h] = _mm512_fmadd_ps(sc, _mm512_cvtepi32_ps(dot), s[r][h]);
+                            }
+                        }
+                    }
+                    float dots[2][8];
+                    for (int r = 0; r < 2; ++r) {
+                        const __m256 a0 = _mm256_add_ps(_mm512_castps512_ps256(s[r][0]), _mm512_extractf32x8_ps(s[r][0], 1));
+                        const __m256 a1 = _mm256_add_ps(_mm512_castps512_ps256(s[r][1]), _mm512_extractf32x8_ps(s[r][1], 1));
+                        const __m256 a2 = _mm256_add_ps(_mm512_castps512_ps256(s[r][2]), _mm512_extractf32x8_ps(s[r][2], 1));
+                        const __m256 a3 = _mm256_add_ps(_mm512_castps512_ps256(s[r][3]), _mm512_extractf32x8_ps(s[r][3], 1));
+                        const __m256 a4 = _mm256_add_ps(_mm512_castps512_ps256(s[r][4]), _mm512_extractf32x8_ps(s[r][4], 1));
+                        const __m256 a5 = _mm256_add_ps(_mm512_castps512_ps256(s[r][5]), _mm512_extractf32x8_ps(s[r][5], 1));
+                        const __m256 a6 = _mm256_add_ps(_mm512_castps512_ps256(s[r][6]), _mm512_extractf32x8_ps(s[r][6], 1));
+                        const __m256 a7 = _mm256_add_ps(_mm512_castps512_ps256(s[r][7]), _mm512_extractf32x8_ps(s[r][7], 1));
+                        const __m256 q0123 = _mm256_hadd_ps(_mm256_hadd_ps(a0, a1), _mm256_hadd_ps(a2, a3));
+                        const __m256 q4567 = _mm256_hadd_ps(_mm256_hadd_ps(a4, a5), _mm256_hadd_ps(a6, a7));
+                        _mm_storeu_ps(dots[r],     _mm_add_ps(_mm256_castps256_ps128(q0123), _mm256_extractf128_ps(q0123, 1)));
+                        _mm_storeu_ps(dots[r] + 4, _mm_add_ps(_mm256_castps256_ps128(q4567), _mm256_extractf128_ps(q4567, 1)));
+                    }
+                    for (int h = 0; h < 8; ++h) {
+                        for (int r = 0; r < 2; ++r) {
+                            if (logit_softcap != 0.0f) {
+                                scores[h][m + r] = logit_softcap * tanhf(dots[r][h] * scale) + mv_buf[m + r];
+                            } else {
+                                scores[h][m + r] = dots[r][h] * scale + mv_buf[m + r];
+                            }
+                        }
+                    }
+                }
+            }
+#endif
             for (; m < nv; ++m) {
                 if (m + 4 < nv) {
                     const char * pf = krows[m + 4];
