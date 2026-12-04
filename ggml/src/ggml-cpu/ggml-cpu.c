@@ -7152,8 +7152,8 @@ static int ggml_cpu_qkv_sib_group(const struct ggml_cgraph * cgraph, int node_n,
             return 0;
         }
         for (int j = 0; j < k; j++) {
-            if (j != i && (sib[j]->src[0] == sib[i] || ggml_cpu_mm_ranges_overlap(sib[i], sib[j]) ||
-                           ggml_cpu_mm_ranges_overlap(sib[i], sib[j]->src[0]))) {
+            if ((j != i && (sib[j]->src[0] == sib[i] || ggml_cpu_mm_ranges_overlap(sib[i], sib[j]))) ||
+                ggml_cpu_mm_ranges_overlap(sib[i], sib[j]->src[0])) {
                 return 0;
             }
         }
