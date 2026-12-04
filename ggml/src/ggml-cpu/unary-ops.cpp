@@ -1,6 +1,9 @@
 #include "unary-ops.h"
 #include "vec.h"
 
+#include <atomic>
+#include <cstdlib>
+
 static inline float op_abs(float x) {
     return fabsf(x);
 }
@@ -369,7 +372,51 @@ void ggml_compute_forward_expm1(const ggml_compute_params * params, ggml_tensor 
     unary_op<op_expm1>(params, dst);
 }
 
+// OPT-31b: env-gated GGML_CPU_FUSE_EXPF_AVX512=1 (default OFF) AVX-512 softplus:
+// max(x,0) + log1p(exp(-|x|)) via atanh series; x > 20 returns x exactly (matches scalar).
+static bool ggml_cpu_fuse_expf_avx512_enabled_u() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_FUSE_EXPF_AVX512");
+        v = (e && atoi(e) != 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+static void ggml_vec_softplus_f32_opt31(const int n, float * y, const float * x) {
+    int i = 0;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    const __m512 vzero = _mm512_setzero_ps(), vtwo = _mm512_set1_ps(2.0f), vone = _mm512_set1_ps(1.0f);
+    const __m512 c3 = _mm512_set1_ps(1.0f/3), c5 = _mm512_set1_ps(1.0f/5), c7 = _mm512_set1_ps(1.0f/7);
+    const __m512 c9 = _mm512_set1_ps(1.0f/9), c11 = _mm512_set1_ps(1.0f/11), c20 = _mm512_set1_ps(20.0f);
+    for (; i + 16 <= n; i += 16) {
+        const __m512 vx = _mm512_loadu_ps(x + i);
+        const __m512 vu = ggml_v_expf(_mm512_sub_ps(vzero, _mm512_abs_ps(vx)));
+        const __m512 vz = _mm512_div_ps(vu, _mm512_add_ps(vtwo, vu));
+        const __m512 z2 = _mm512_mul_ps(vz, vz);
+        __m512 p = _mm512_fmadd_ps(z2, c11, c9);
+        p = _mm512_fmadd_ps(z2, p, c7);
+        p = _mm512_fmadd_ps(z2, p, c5);
+        p = _mm512_fmadd_ps(z2, p, c3);
+        p = _mm512_fmadd_ps(z2, p, vone);
+        const __m512 sp = _mm512_add_ps(_mm512_max_ps(vx, vzero), _mm512_mul_ps(_mm512_mul_ps(vtwo, vz), p));
+        _mm512_storeu_ps(y + i, _mm512_mask_blend_ps(_mm512_cmp_ps_mask(vx, c20, _CMP_GT_OQ), sp, vx));
+    }
+#endif
+    for (; i < n; ++i) {
+        y[i] = op_softplus(x[i]);
+    }
+}
+
 void ggml_compute_forward_softplus(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    if (ggml_cpu_fuse_expf_avx512_enabled_u() && src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous_rows(src0) && ggml_is_contiguous_rows(dst) && ggml_are_same_shape(src0, dst)) {
+        apply_unary_op_rowfn<ggml_vec_softplus_f32_opt31>(params, dst);
+        return;
+    }
     unary_op<op_softplus>(params, dst);
 }
 

@@ -4865,6 +4865,18 @@ void ggml_compute_forward_norm(
 
 // fusion kinds that can be combined with the rms_norm computation in a single pass.
 // extend this enum when adding new fused variants (e.g. FUSE_ADD, FUSE_MUL_ADD, ...).
+// OPT-31b: env-gated GGML_CPU_FUSE_EXPF_AVX512=1 (default OFF) AVX-512 sigmoid in fused RMS_NORM*MUL*SIGMOID*MUL.
+static bool ggml_cpu_fuse_expf_avx512_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_FUSE_EXPF_AVX512");
+        v = (e && atoi(e) != 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
 enum ggml_rms_norm_fuse_op {
     GGML_RMS_NORM_FUSE_OP_NONE,
     GGML_RMS_NORM_FUSE_OP_MUL,
@@ -5054,7 +5066,17 @@ static void ggml_compute_forward_rms_norm_f32(
             const float * w = (float *) ((char *) src1->data + i11*nb11 + i12*nb12 + i13*nb13);
             const float * z = (const float *) ((const char *) gate_z->data + i01*gate_z->nb[1] + i02*gate_z->nb[2] + i03*gate_z->nb[3]);
 
-            for (int64_t i00 = 0; i00 < ne00; i00++) {
+            int64_t i00 = 0;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+            if (ggml_cpu_fuse_expf_avx512_enabled()) {
+                const __m512 vscale = _mm512_set1_ps(scale);
+                for (; i00 + 16 <= ne00; i00 += 16) {
+                    const __m512 nw = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(x + i00), vscale), _mm512_loadu_ps(w + i00));
+                    _mm512_storeu_ps(y + i00, _mm512_mul_ps(nw, ggml_v_sigmoid(_mm512_loadu_ps(z + i00))));
+                }
+            }
+#endif
+            for (; i00 < ne00; i00++) {
                 const float norm_w = x[i00] * scale * w[i00];
                 const float sig_z  = 1.0f / (1.0f + expf(-z[i00]));
                 y[i00] = norm_w * sig_z;
