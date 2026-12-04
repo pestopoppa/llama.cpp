@@ -9811,6 +9811,43 @@ static void rotate_pairs(const int64_t n, const int64_t n_offset, const float * 
 }
 
 #if defined(__AVX512F__)
+static bool ggml_rope_f16_avx512_enabled() {
+    static std::atomic<int> cached{-1};
+    return ggml_opt_enabled(cached, "GGML_CPU_ROPE_F16_AVX512");
+}
+
+static void rotate_pairs_f16_avx512(const int64_t n, const int64_t n_offset, const float * cache,
+                                    const ggml_fp16_t * src, ggml_fp16_t * dst, const int scale) {
+    const __m512i even = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+    const __m512i odd  = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+    const __m512i lo   = _mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+    const __m512i hi   = _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        const __m512 c0 = _mm512_loadu_ps(cache + i);
+        const __m512 c1 = _mm512_loadu_ps(cache + i + 16);
+        const __m512 c = _mm512_permutex2var_ps(c0, even, c1);
+        const __m512 s = _mm512_permutex2var_ps(c0, odd, c1);
+        __m512 x0, x1;
+        if (scale == 1) {
+            const __m512 a = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (src + i)));
+            const __m512 b = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (src + i + 16)));
+            x0 = _mm512_permutex2var_ps(a, even, b);
+            x1 = _mm512_permutex2var_ps(a, odd, b);
+        } else {
+            x0 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (src + i/2)));
+            x1 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (src + i/2 + n_offset)));
+        }
+        const __m512 y0 = _mm512_fmsub_ps(x0, c, _mm512_mul_ps(x1, s));
+        const __m512 y1 = _mm512_fmadd_ps(x0, s, _mm512_mul_ps(x1, c));
+        const __m512 a = scale == 1 ? _mm512_permutex2var_ps(y0, lo, y1) : y0;
+        const __m512 b = scale == 1 ? _mm512_permutex2var_ps(y0, hi, y1) : y1;
+        _mm256_storeu_si256((__m256i *) (dst + i/scale), _mm512_cvtps_ph(a, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        _mm256_storeu_si256((__m256i *) (dst + i/scale + (scale == 1 ? 16 : n_offset)), _mm512_cvtps_ph(b, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    }
+    rotate_pairs<ggml_fp16_t>(n - i, n_offset, cache + i, src + i/scale, dst + i/scale, scale);
+}
+
 static void rotate_pairs_f32_avx512(const int64_t n, const int64_t n_offset, const float * cache,
                                     const float * src, float * dst, const int scale) {
     const __m512i even = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
@@ -9912,6 +9949,9 @@ static void ggml_compute_forward_rope_flt(
     const bool mrope_used = mode & GGML_ROPE_TYPE_MROPE;  // ggml_rope_multi, note: also true for vision (24 & 8 == true) and for imrope
     const bool is_vision = mode == GGML_ROPE_TYPE_VISION;
     const bool rope_avx512 = ggml_rope_avx512_enabled();
+#if defined(__AVX512F__)
+    const bool rope_f16_avx512 = src0->type == GGML_TYPE_F16 && !params->use_ref && ggml_rope_f16_avx512_enabled();
+#endif
 
     if (mrope_used) {
         GGML_ASSERT(sections[0] > 0 || sections[1] > 0 || sections[2] > 0);
@@ -9967,7 +10007,13 @@ static void ggml_compute_forward_rope_flt(
                 T * dst_data  = (T *)((char *)  dst->data + i3*nb3  + i2*nb2  + i1*nb1);
 
 #if defined(__AVX512F__)
-                if (rope_avx512 && (mode == GGML_ROPE_TYPE_NORMAL || mode == GGML_ROPE_TYPE_NEOX ||
+                if (rope_f16_avx512 &&
+                    (mode == GGML_ROPE_TYPE_NORMAL || mode == GGML_ROPE_TYPE_NEOX ||
+                     mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE)) {
+                    const int scale = mode == GGML_ROPE_TYPE_NORMAL ? 1 : 2;
+                    rotate_pairs_f16_avx512(n_dims, scale == 1 ? 1 : n_dims/2, cache,
+                                            (const ggml_fp16_t *) src, (ggml_fp16_t *) dst_data, scale);
+                } else if (rope_avx512 && (mode == GGML_ROPE_TYPE_NORMAL || mode == GGML_ROPE_TYPE_NEOX ||
                                     mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE) &&
                     src0->type == GGML_TYPE_F32) {
                     const int scale = mode == GGML_ROPE_TYPE_NORMAL ? 1 : 2;
