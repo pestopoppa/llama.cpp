@@ -299,7 +299,7 @@ static inline float hsum_float_4x4(const __m128 a, const __m128 b, const __m128 
 #endif // __AVX__ || __AVX2__ || __AVX512F__
 #endif // defined(__AVX__) || defined(__AVX2__) || defined(__AVX512F__) || defined(__SSSE3__)
 
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__F16C__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__F16C__)
 // OPT-45: GGML_CPU_Q8_QUANT_ZMM=1 enables the AVX-512 (ZMM) Q8_0 activation quantizer.
 // Default OFF (unset / anything but "1" -> existing AVX2 path, zero behaviour change).
 // Bit-exact vs the AVX2 path for all non-NaN inputs (same IEEE ops: abs-max, max/127,
@@ -354,7 +354,7 @@ void quantize_row_q8_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
 
 #if defined(__AVX2__) || defined(__AVX__)
     int i = 0;
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__F16C__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__F16C__)
     if (ggml_q8_quant_zmm_enabled()) {
         for (; i + 8 <= nb; i += 8) {
             ggml_quantize_q8_0_zmm_x8(x, y + i);

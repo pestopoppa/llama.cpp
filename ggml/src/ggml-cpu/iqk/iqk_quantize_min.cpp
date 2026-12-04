@@ -35,7 +35,7 @@ static inline int hsum_i32_8(const __m256i a) {
 }
 #endif
 
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__F16C__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__F16C__)
 // OPT-45: GGML_CPU_Q8_QUANT_ZMM=1 enables AVX-512 (ZMM) Q8_1_x4 / Q8_2_x4 / Q8_K{,32,R8}
 // activation quantizers. Default OFF (unset / anything but "1" -> existing AVX2 paths).
 // Bit-exact vs the AVX2 paths for all non-NaN inputs (identical IEEE ops / rounding).
@@ -184,7 +184,7 @@ void quantize_row_q8_1_x4_T(const float * x, Block * y, int64_t k) {
     }
 #else
     int i = 0;
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__F16C__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__F16C__)
     if (iqk_q8_quant_zmm_enabled()) {
         for (; i + 8 <= nb4; i += 8) {
             quantize_q8_1_x4_zmm_x8<Block, Block_x4>(x, y4 + i/4);
