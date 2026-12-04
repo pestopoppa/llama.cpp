@@ -27,6 +27,7 @@ static void ak_log_once(std::atomic<bool> & flag, const char * what, const ggml_
     static const bool do_log = getenv("GGML_CUDA_AK_FUSE_LOG") != nullptr && atoi(getenv("GGML_CUDA_AK_FUSE_LOG")) != 0;
     if (do_log && !flag.exchange(true)) {
         GGML_LOG_INFO("ggml_cuda_ak: %s fused (first hit at node %s)\n", what, t->name);
+        fprintf(stderr, "ggml_cuda_ak: %s fused (first hit at node %s)\n", what, t->name);
     }
 }
 
