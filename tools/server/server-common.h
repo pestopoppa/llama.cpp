@@ -9,6 +9,7 @@
 #define JSON_ASSERT GGML_ASSERT
 #include <nlohmann/json.hpp>
 
+#include <array>
 #include <string>
 #include <vector>
 #include <cinttypes>
@@ -312,6 +313,18 @@ std::vector<std::pair<size_t, size_t>> find_control_spellings_in_spans(
         const std::string & prompt,
         const std::vector<std::pair<size_t, size_t>> & input_spans);
 
+// OPT-307 (W65-05): core control-spelling scanner over already-coalesced spans. Identical output for
+// simd = false (byte-by-byte reference loop) and simd = true (64B AVX-512BW / 32B AVX2 first-byte-set
+// prefilter; the unchanged longest-first matcher runs only at candidate positions).
+std::vector<std::pair<size_t, size_t>> find_control_spellings_in_merged(
+        const std::array<std::vector<std::string>, 256> & by_first_byte,
+        const std::string & prompt,
+        const std::vector<std::pair<size_t, size_t>> & merged,
+        bool simd);
+
+// LLAMA_SERVER_W65_CONTROL_SCAN_SIMD=1 (default off, cached)
+bool server_w65_control_scan_simd_enabled();
+
 // tokenize a chat-templated prompt (add_special = true, parse_special = true) except that control-token
 // spellings inside input_spans become literal text; mctx may be null (text-only)
 server_tokens tokenize_chat_prompt(
@@ -381,6 +394,14 @@ std::string tokens_to_str(const llama_vocab * vocab, const llama_tokens & tokens
 
 // format incomplete utf-8 multibyte character for output
 std::string tokens_to_output_formatted_string(const llama_context * ctx, const llama_token token);
+
+// OPT-307 (W65-03): LLAMA_SERVER_FAST_SSE_DELTA=1 (default off, cached)
+bool server_fast_sse_delta_enabled();
+
+// append s as a JSON string literal (with quotes), byte-identical to
+// json(s).dump(-1, ' ', false, json::error_handler_t::replace) for valid UTF-8 input.
+// returns false (out unspecified) if s is not strictly valid UTF-8, so the caller can fall back.
+bool server_json_append_string(std::string & out, const char * s, size_t n);
 
 // format server-sent event (SSE), return the formatted string to send
 // note: if data is a json array, it will be sent as multiple events, one per item

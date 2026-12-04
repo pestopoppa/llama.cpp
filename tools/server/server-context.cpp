@@ -7287,6 +7287,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                         dynamic_cast<server_task_result_cmpl_partial*>(result.get()) != nullptr
                         || dynamic_cast<server_task_result_cmpl_final*>(result.get()) != nullptr
                     );
+                    // OPT-307 (W65-03): LLAMA_SERVER_FAST_SSE_DELTA=1 direct serialization of plain chat deltas
+                    if (res_type == TASK_RESPONSE_TYPE_OAI_CHAT && result->to_sse_direct(output)) {
+                        return true;
+                    }
                     json res_json = result->to_json();
                     if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
                         output = format_anthropic_sse(res_json);

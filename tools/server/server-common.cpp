@@ -11,6 +11,11 @@
 
 #include "server-common.h"
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define OPT307_X86_DISPATCH 1
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
@@ -19,6 +24,9 @@
 #include <immintrin.h>
 #endif
 #include <array>
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -1026,25 +1034,291 @@ static const control_token_index & get_control_token_index(const llama_vocab * v
     return *entry;
 }
 
-std::vector<std::pair<size_t, size_t>> find_control_spellings_in_spans(
-        const llama_vocab * vocab,
+//
+// OPT-307 (W65-05): control-spelling scanner with an optional SIMD first-byte-set prefilter
+//
+
+static bool opt307_env_flag(const char * name, std::atomic<int> & cache) {
+    int v = cache.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = std::getenv(name);
+        v = (e != nullptr && e[0] == '1' && e[1] == '\0') ? 1 : 0;
+        cache.store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+}
+
+bool server_w65_control_scan_simd_enabled() {
+    static std::atomic<int> cache{-1};
+    return opt307_env_flag("LLAMA_SERVER_W65_CONTROL_SCAN_SIMD", cache);
+}
+
+bool server_fast_sse_delta_enabled() {
+    static std::atomic<int> cache{-1};
+    return opt307_env_flag("LLAMA_SERVER_FAST_SSE_DELTA", cache);
+}
+
+namespace {
+// nibble tables for an arbitrary 256-entry byte set: byte b is in the set iff
+// (hi(b) < 8 ? lo_tab[lo(b)] : hi_tab[lo(b)]) & (1 << (hi(b) & 7))
+struct opt307_byte_set {
+    alignas(16) uint8_t lo_tab[16] = {};
+    alignas(16) uint8_t hi_tab[16] = {};
+    bool member[256] = {};
+    int  n_members = 0;
+};
+
+static void opt307_byte_set_init(opt307_byte_set & bs, const std::array<std::vector<std::string>, 256> & by_first_byte) {
+    for (int b = 0; b < 256; ++b) {
+        if (by_first_byte[b].empty()) {
+            continue;
+        }
+        bs.member[b] = true;
+        bs.n_members++;
+        const int lo = b & 0x0F;
+        const int hi = b >> 4;
+        if (hi < 8) {
+            bs.lo_tab[lo] |= (uint8_t) (1u << hi);
+        } else {
+            bs.hi_tab[lo] |= (uint8_t) (1u << (hi - 8));
+        }
+    }
+}
+
+static inline int opt307_ctz64(uint64_t m) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctzll(m);
+#else
+    int k = 0;
+    while (!(m & 1)) { m >>= 1; k++; }
+    return k;
+#endif
+}
+
+static size_t opt307_next_hit_scalar(const opt307_byte_set & bs, const uint8_t * p, size_t pos, size_t end) {
+    while (pos < end && !bs.member[p[pos]]) {
+        pos++;
+    }
+    return pos;
+}
+
+#ifdef OPT307_X86_DISPATCH
+__attribute__((target("avx512f,avx512bw")))
+static size_t opt307_next_hit_avx512(const opt307_byte_set & bs, const uint8_t * p, size_t pos, size_t end) {
+    const __m512i lo_tab = _mm512_broadcast_i32x4(_mm_load_si128((const __m128i *) bs.lo_tab));
+    const __m512i hi_tab = _mm512_broadcast_i32x4(_mm_load_si128((const __m128i *) bs.hi_tab));
+    const __m512i bits   = _mm512_broadcast_i32x4(_mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, (char) 128,
+                                                                1, 2, 4, 8, 16, 32, 64, (char) 128));
+    const __m512i nib    = _mm512_set1_epi8(0x0F);
+    const __m512i eight  = _mm512_set1_epi8(8);
+    while (pos < end) {
+        const size_t n = end - pos;
+        __m512i v;
+        __mmask64 valid;
+        if (n >= 64) {
+            v     = _mm512_loadu_si512((const void *) (p + pos));
+            valid = ~(__mmask64) 0;
+        } else {
+            valid = (((__mmask64) 1) << n) - 1; // masked load never touches bytes past the span
+            v     = _mm512_maskz_loadu_epi8(valid, (const void *) (p + pos));
+        }
+        const __m512i lo   = _mm512_and_si512(v, nib);
+        const __m512i hi   = _mm512_and_si512(_mm512_srli_epi16(v, 4), nib);
+        const __mmask64 hh = _mm512_cmpge_epu8_mask(hi, eight);
+        const __m512i row  = _mm512_mask_blend_epi8(hh, _mm512_shuffle_epi8(lo_tab, lo), _mm512_shuffle_epi8(hi_tab, lo));
+        const __m512i sel  = _mm512_shuffle_epi8(bits, hi);
+        const __mmask64 m  = _mm512_test_epi8_mask(row, sel) & valid;
+        if (m) {
+            return pos + (size_t) __builtin_ctzll((unsigned long long) m);
+        }
+        if (n < 64) {
+            return end;
+        }
+        pos += 64;
+    }
+    return end;
+}
+
+__attribute__((target("avx2")))
+static size_t opt307_next_hit_avx2(const opt307_byte_set & bs, const uint8_t * p, size_t pos, size_t end) {
+    const __m256i lo_tab = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i *) bs.lo_tab));
+    const __m256i hi_tab = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i *) bs.hi_tab));
+    const __m256i bits   = _mm256_setr_epi8(1, 2, 4, 8, 16, 32, 64, (char) 128, 1, 2, 4, 8, 16, 32, 64, (char) 128,
+                                            1, 2, 4, 8, 16, 32, 64, (char) 128, 1, 2, 4, 8, 16, 32, 64, (char) 128);
+    const __m256i nib    = _mm256_set1_epi8(0x0F);
+    const __m256i seven  = _mm256_set1_epi8(7);
+    const __m256i zero   = _mm256_setzero_si256();
+    while (end - pos >= 32) {
+        const __m256i v   = _mm256_loadu_si256((const __m256i *) (p + pos));
+        const __m256i lo  = _mm256_and_si256(v, nib);
+        const __m256i hi  = _mm256_and_si256(_mm256_srli_epi16(v, 4), nib);
+        const __m256i hh  = _mm256_cmpgt_epi8(hi, seven); // hi in [0,15]: signed compare is safe
+        const __m256i row = _mm256_blendv_epi8(_mm256_shuffle_epi8(lo_tab, lo), _mm256_shuffle_epi8(hi_tab, lo), hh);
+        const __m256i sel = _mm256_shuffle_epi8(bits, hi);
+        const __m256i hit = _mm256_cmpeq_epi8(_mm256_and_si256(row, sel), zero);
+        const uint32_t m  = ~(uint32_t) _mm256_movemask_epi8(hit);
+        if (m) {
+            return pos + (size_t) __builtin_ctz(m);
+        }
+        pos += 32;
+    }
+    return opt307_next_hit_scalar(bs, p, pos, end);
+}
+#endif
+
+enum opt307_isa { OPT307_ISA_SCALAR = 0, OPT307_ISA_AVX2 = 1, OPT307_ISA_AVX512BW = 2 };
+
+static opt307_isa opt307_detect_isa() {
+#if defined(OPT307_FORCE_ISA) // test-only: differential testing of the AVX2 / scalar paths
+    return (opt307_isa) OPT307_FORCE_ISA;
+#elif defined(OPT307_X86_DISPATCH)
+    static const opt307_isa isa = []() {
+        __builtin_cpu_init();
+        if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")) {
+            return OPT307_ISA_AVX512BW;
+        }
+        if (__builtin_cpu_supports("avx2")) {
+            return OPT307_ISA_AVX2;
+        }
+        return OPT307_ISA_SCALAR;
+    }();
+    return isa;
+#else
+    return OPT307_ISA_SCALAR;
+#endif
+}
+} // namespace
+
+std::vector<std::pair<size_t, size_t>> find_control_spellings_in_merged(
+        const std::array<std::vector<std::string>, 256> & by_first_byte,
         const std::string & prompt,
-        const std::vector<std::pair<size_t, size_t>> & input_spans) {
+        const std::vector<std::pair<size_t, size_t>> & merged,
+        bool simd) {
     std::vector<std::pair<size_t, size_t>> found;
-    if (input_spans.empty() || prompt.empty()) {
+
+    // longest-first matcher at one position (unchanged semantics)
+    auto match_at = [&](size_t pos, size_t span_end) -> size_t {
+        for (const auto & text : by_first_byte[(uint8_t) prompt[pos]]) {
+            if (text.size() <= span_end - pos && prompt.compare(pos, text.size(), text) == 0) {
+                return text.size();
+            }
+        }
+        return 0;
+    };
+
+    if (!simd) {
+        for (const auto & [span_begin, span_end] : merged) {
+            size_t pos = span_begin;
+            while (pos < span_end) {
+                const size_t len = match_at(pos, span_end);
+                if (len > 0) {
+                    found.emplace_back(pos, pos + len);
+                    pos += len;
+                } else {
+                    pos++;
+                }
+            }
+        }
         return found;
     }
-    const auto merged = coalesce_input_spans(input_spans, prompt.size());
-    const auto & index = get_control_token_index(vocab);
+
+    opt307_byte_set bs;
+    opt307_byte_set_init(bs, by_first_byte);
+    if (bs.n_members == 0) {
+        return found; // no control spellings at all: the reference loop can never match
+    }
+
+    // second-byte candidate filter: cand[slot(b0)*256 + b1] = bitmask of bucket entries (bucket order, i.e.
+    // longest first) whose second byte is b1 (single-byte entries match any b1). Visiting only those
+    // entries in bucket order yields exactly the first match of the reference loop.
+    // Only used for small sets/buckets; otherwise the reference matcher runs at hit positions.
+    int16_t slot[256];
+    std::vector<uint64_t> cand;
+    bool use_cand = bs.n_members <= 16;
+    if (use_cand) {
+        for (int b = 0; b < 256; ++b) {
+            if (by_first_byte[b].size() > 64) {
+                use_cand = false;
+            }
+        }
+    }
+    // 8-byte prefix word + mask per bucket entry (little-endian load order irrelevant: same load for both)
+    std::array<std::vector<std::pair<uint64_t, uint64_t>>, 256> pref;
+    if (use_cand) {
+        for (int b = 0; b < 256; ++b) {
+            for (const auto & text : by_first_byte[b]) {
+                uint64_t w = 0, m = 0;
+                const size_t k = std::min<size_t>(8, text.size());
+                std::memcpy(&w, text.data(), k);
+                std::memset(&m, 0xFF, k);
+                pref[b].emplace_back(w, m);
+            }
+        }
+    }
+    if (use_cand) {
+        int n_slot = 0;
+        for (int b = 0; b < 256; ++b) {
+            slot[b] = bs.member[b] ? (int16_t) n_slot++ : (int16_t) -1;
+        }
+        cand.assign((size_t) n_slot * 256, 0);
+        for (int b = 0; b < 256; ++b) {
+            if (slot[b] < 0) {
+                continue;
+            }
+            uint64_t * row = cand.data() + (size_t) slot[b] * 256;
+            const auto & bucket = by_first_byte[b];
+            for (size_t k = 0; k < bucket.size(); ++k) {
+                if (bucket[k].size() == 1) {
+                    for (int b1 = 0; b1 < 256; ++b1) {
+                        row[b1] |= 1ull << k;
+                    }
+                } else {
+                    row[(uint8_t) bucket[k][1]] |= 1ull << k;
+                }
+            }
+        }
+    }
+
+    // a byte outside the set has an empty bucket, so the reference loop would just do pos++ there:
+    // jumping to the next member byte is equivalent; at a member byte we run the same matcher.
+    const uint8_t * p = (const uint8_t *) prompt.data();
+    const opt307_isa isa = opt307_detect_isa();
     for (const auto & [span_begin, span_end] : merged) {
         size_t pos = span_begin;
         while (pos < span_end) {
-            size_t len = 0;
-            for (const auto & text : index.by_first_byte[(uint8_t) prompt[pos]]) {
-                if (text.size() <= span_end - pos && prompt.compare(pos, text.size(), text) == 0) {
-                    len = text.size();
+            if (!bs.member[p[pos]]) {
+                switch (isa) {
+#ifdef OPT307_X86_DISPATCH
+                    case OPT307_ISA_AVX512BW: pos = opt307_next_hit_avx512(bs, p, pos, span_end); break;
+                    case OPT307_ISA_AVX2:     pos = opt307_next_hit_avx2  (bs, p, pos, span_end); break;
+#endif
+                    default:                  pos = opt307_next_hit_scalar(bs, p, pos, span_end); break;
+                }
+                if (pos >= span_end) {
                     break;
                 }
+            }
+            size_t len = 0;
+            if (use_cand) {
+                const auto & bucket = by_first_byte[p[pos]];
+                const auto & pw     = pref[p[pos]];
+                const size_t avail  = span_end - pos;
+                uint64_t w8 = 0;
+                std::memcpy(&w8, p + pos, std::min<size_t>(8, avail)); // never reads past the span
+                // with avail == 1 only single-byte entries can match; they are set in every row, use row[0]
+                uint64_t m = cand[(size_t) slot[p[pos]] * 256 + (avail > 1 ? p[pos + 1] : 0)];
+                while (m) {
+                    const int k = opt307_ctz64(m);
+                    m &= m - 1;
+                    const std::string & text = bucket[k];
+                    if (text.size() <= avail && (w8 & pw[k].second) == pw[k].first &&
+                        (text.size() <= 8 || std::memcmp(p + pos + 8, text.data() + 8, text.size() - 8) == 0)) {
+                        len = text.size();
+                        break;
+                    }
+                }
+            } else {
+                len = match_at(pos, span_end);
             }
             if (len > 0) {
                 found.emplace_back(pos, pos + len);
@@ -1055,6 +1329,98 @@ std::vector<std::pair<size_t, size_t>> find_control_spellings_in_spans(
         }
     }
     return found;
+}
+
+//
+// OPT-307 (W65-03): exact JSON string serializer (nlohmann dump(-1, ' ', false, replace) compatible)
+//
+
+bool server_json_append_string(std::string & out, const char * s, size_t n) {
+    // 0 = copy, 1 = needs escape, 2 = non-ASCII (validate)
+    static const auto cls = []() {
+        std::array<uint8_t, 256> t{};
+        for (int c = 0; c < 0x20; ++c) {
+            t[c] = 1;
+        }
+        t['"']  = 1;
+        t['\\'] = 1;
+        for (int c = 0x80; c < 0x100; ++c) {
+            t[c] = 2;
+        }
+        return t;
+    }();
+    static const char hex[] = "0123456789abcdef";
+
+    const uint8_t * p = (const uint8_t *) s;
+    out.reserve(out.size() + n + 2);
+    out.push_back('"');
+    size_t run = 0; // start of pending verbatim run
+    size_t i   = 0;
+    while (i < n) {
+        const uint8_t c = p[i];
+        const uint8_t k = cls[c];
+        if (k == 0) {
+            i++;
+            continue;
+        }
+        if (k == 2) {
+            // strict UTF-8 validation (same acceptance as nlohmann's decoder)
+            size_t len;
+            uint8_t lo2 = 0x80, hi2 = 0xBF;
+            if (c >= 0xC2 && c <= 0xDF)      { len = 2; }
+            else if (c == 0xE0)              { len = 3; lo2 = 0xA0; }
+            else if (c >= 0xE1 && c <= 0xEC) { len = 3; }
+            else if (c == 0xED)              { len = 3; hi2 = 0x9F; }
+            else if (c >= 0xEE && c <= 0xEF) { len = 3; }
+            else if (c == 0xF0)              { len = 4; lo2 = 0x90; }
+            else if (c >= 0xF1 && c <= 0xF3) { len = 4; }
+            else if (c == 0xF4)              { len = 4; hi2 = 0x8F; }
+            else                             { return false; }
+            if (n - i < len || p[i + 1] < lo2 || p[i + 1] > hi2) {
+                return false;
+            }
+            for (size_t j = 2; j < len; ++j) {
+                if ((p[i + j] & 0xC0) != 0x80) {
+                    return false;
+                }
+            }
+            i += len;
+            continue;
+        }
+        // escape
+        out.append(s + run, i - run);
+        switch (c) {
+            case '"':  out.append("\\\"", 2); break;
+            case '\\': out.append("\\\\", 2); break;
+            case '\b': out.append("\\b", 2);  break;
+            case '\t': out.append("\\t", 2);  break;
+            case '\n': out.append("\\n", 2);  break;
+            case '\f': out.append("\\f", 2);  break;
+            case '\r': out.append("\\r", 2);  break;
+            default: {
+                const char u[6] = { '\\', 'u', '0', '0', hex[c >> 4], hex[c & 0xF] };
+                out.append(u, 6);
+            } break;
+        }
+        i++;
+        run = i;
+    }
+    out.append(s + run, n - run);
+    out.push_back('"');
+    return true;
+}
+
+std::vector<std::pair<size_t, size_t>> find_control_spellings_in_spans(
+        const llama_vocab * vocab,
+        const std::string & prompt,
+        const std::vector<std::pair<size_t, size_t>> & input_spans) {
+    std::vector<std::pair<size_t, size_t>> found;
+    if (input_spans.empty() || prompt.empty()) {
+        return found;
+    }
+    const auto merged = coalesce_input_spans(input_spans, prompt.size());
+    const auto & index = get_control_token_index(vocab);
+    return find_control_spellings_in_merged(index.by_first_byte, prompt, merged, server_w65_control_scan_simd_enabled());
 }
 
 server_tokens tokenize_chat_prompt(
