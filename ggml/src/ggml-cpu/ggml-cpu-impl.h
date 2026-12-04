@@ -546,12 +546,15 @@ void ggml_barrier(struct ggml_threadpool * tp);
 #define GGML_CPU_TFLAG_HC_SKIP   (1 << 27)
 #define GGML_CPU_TFLAG_HC_ANCHOR (1 << 28)
 #define GGML_CPU_TFLAG_GDN_FWD   (1 << 29)
+#define GGML_CPU_TFLAG_SSM_FWD   (1 << 30)
 // returns true and sets R (the skipped GET_ROWS) when concat reads its src0 rows from the cache
 bool ggml_cpu_conv_fwd_lookup(const struct ggml_compute_params * params, const struct ggml_tensor * concat,
                               const struct ggml_tensor ** R);
 // Wave 20A (GGML_CPU_GDN_STATE_FWD): returns true and sets R_in (skipped GET_ROWS) and/or dst_out (elided K=1 CPY dst)
 bool ggml_cpu_gdn_fwd_lookup(const struct ggml_compute_params * params, const struct ggml_tensor * gdn,
                              const struct ggml_tensor ** R_in, const struct ggml_tensor ** dst_out);
+// OPT-131 (GGML_CPU_MAMBA2_STATE_FWD=1): returns the cache destination SSM_SCAN writes its state slots to, or NULL
+const struct ggml_tensor * ggml_cpu_ssm_fwd_lookup(const struct ggml_compute_params * params, const struct ggml_tensor * scan);
 // [C25-CPU-HC-FUSE] hyper-connection seam fusion hooks (implemented in hc-fuse-cpu.cpp)
 void ggml_cpu_hc_fuse_setup(void ** plan_slot, struct ggml_cgraph * g);
 void ggml_cpu_hc_fuse_teardown(void * plan_ptr);

@@ -18483,9 +18483,15 @@ static void ggml_compute_forward_ssm_scan_f32(
     const bool ssm_avx512 = !params->use_ref && ggml_opt_enabled(ssm_scan_cached, "GGML_CPU_SSM_SCAN_EXPF_AVX512");
 #endif
 
+    // OPT-131 (GGML_CPU_MAMBA2_STATE_FWD=1): state slot k of seq i3 goes straight to the cache row of the
+    // elided CPY (fwd_out->data + i3*nb[1] + k*nb[2]) instead of dst's state region.
+    const ggml_tensor * fwd_out = ggml_cpu_ssm_fwd_lookup(params, dst);
+
     for (int i3 = 0; i3 < ns; ++i3) {
         const float * s0 = (const float *) ((const char *) src0->data + ids[i3]*(src0->nb[3])); // {d_state, dim, nh, ns}
-              float * s  = (      float *) ((      char *) dst->data  + i3*(src0->nb[3]) + s_off); // {d_state, dim, nh, ns}
+              float * s  = fwd_out != nullptr
+                  ? (float *) ((char *) fwd_out->data + (size_t) i3*fwd_out->nb[1])
+                  : (float *) ((char *) dst->data  + i3*(src0->nb[3]) + s_off); // {d_state, dim, nh, ns}
 
         for (int i2 = 0; i2 < nt; ++i2) {
             const float * x  = (const float *) ((const char *) src1->data + i2*(src1->nb[2]) + i3*(src1->nb[3])); // {dim, nh, nt, ns}
@@ -18668,7 +18674,9 @@ static void ggml_compute_forward_ssm_scan_f32(
             }
             const int64_t slot = nt - 1 - i2;
             if (K > 1 && slot > 0 && slot < K) {
-                float * s_snapshot = (float *) ((char *) dst->data + s_off + (slot*ns + i3)*(src0->nb[3]));
+                float * s_snapshot = fwd_out != nullptr
+                    ? (float *) ((char *) fwd_out->data + (size_t) i3*fwd_out->nb[1] + (size_t) slot*fwd_out->nb[2])
+                    : (float *) ((char *) dst->data + s_off + (slot*ns + i3)*(src0->nb[3]));
                 for (int h = ih0; h < ih1; ++h) {
                     memcpy((char *) s_snapshot + h*src0->nb[2], (char *) s + h*src0->nb[2], src0->nb[2]);
                 }
