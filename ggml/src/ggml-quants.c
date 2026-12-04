@@ -2302,6 +2302,130 @@ static void dequantize_row_iq2_xxs_avx512(const block_iq2_xxs * GGML_RESTRICT x,
     }
 }
 #endif
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#define GGML_DEQUANT_IQZOO_AVX512 1
+// OPT-152: env-gated (GGML_CPU_DEQUANT_IQ_ZOO_AVX512=1) bit-exact AVX-512 dequant for IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S.
+// Sign applied via sign-bit XOR, matching how GCC/clang lower the scalar `* (c ? -1.f : 1.f)` (bit-exact incl. NaN/Inf).
+static int ggml_dequant_iqzoo_avx512_enabled(void) {
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_DEQUANT_IQ_ZOO_AVX512");
+        __builtin_cpu_init();
+        v = (e && atoi(e) == 1 &&
+             __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")) ? 1 : 0;
+        __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+
+#if defined(__clang__)
+#define GGML_IQZOO_TARGET __attribute__((target("avx512f,avx512bw")))
+#else
+#define GGML_IQZOO_TARGET __attribute__((target("avx512f,avx512bw"), optimize("fp-contract=off")))
+#endif
+
+// y[0..15] = (db * grid_bytes), sign-flipped where mask bit set
+GGML_IQZOO_TARGET
+static inline void ggml_iqzoo_emit16(float * GGML_RESTRICT y, __m128i g8, __m512 db, __mmask16 sm) {
+    const __m512 v  = _mm512_mul_ps(db, _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(g8)));
+    const __m512i vi = _mm512_castps_si512(v);
+    _mm512_storeu_ps(y, _mm512_castsi512_ps(_mm512_mask_xor_epi32(vi, sm, vi, _mm512_set1_epi32((int)0x80000000u))));
+}
+
+GGML_IQZOO_TARGET
+static void ggml_iqzoo_dequant_iq2_xs(const block_iq2_xs * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t nb) {
+    for (int64_t i = 0; i < nb; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        const uint16_t * qs = x[i].qs;
+        for (int ib32 = 0; ib32 < QK_K/32; ++ib32) {
+            for (int h = 0; h < 2; ++h) {
+                const uint8_t sc = h ? (x[i].scales[ib32] >> 4) : (x[i].scales[ib32] & 0xf);
+                const __m512 db = _mm512_set1_ps(d * (0.5f + sc) * 0.25f);
+                const uint16_t q0 = qs[4*ib32 + 2*h], q1 = qs[4*ib32 + 2*h + 1];
+                const __m128i g = _mm_set_epi64x((long long)iq2xs_grid[q1 & 511], (long long)iq2xs_grid[q0 & 511]);
+                const __mmask16 sm = (__mmask16)(ksigns_iq2xs[q0 >> 9] | (ksigns_iq2xs[q1 >> 9] << 8));
+                ggml_iqzoo_emit16(y, g, db, sm);
+                y += 16;
+            }
+        }
+    }
+}
+
+GGML_IQZOO_TARGET
+static void ggml_iqzoo_dequant_iq2_s(const block_iq2_s * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t nb) {
+    for (int64_t i = 0; i < nb; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        const uint8_t * qs = x[i].qs;
+        const uint8_t * qh = x[i].qh;
+        const uint8_t * signs = qs + QK_K/8;
+        for (int ib32 = 0; ib32 < QK_K/32; ++ib32) {
+            for (int h = 0; h < 2; ++h) {
+                const uint8_t sc = h ? (x[i].scales[ib32] >> 4) : (x[i].scales[ib32] & 0xf);
+                const __m512 db = _mm512_set1_ps(d * (0.5f + sc) * 0.25f);
+                const int l = 2*h;
+                const __m128i g = _mm_set_epi64x(
+                    (long long)iq2s_grid[qs[l+1] | (qh[ib32] << (8-2*(l+1)) & 0x300)],
+                    (long long)iq2s_grid[qs[l+0] | (qh[ib32] << (8-2*l) & 0x300)]);
+                const __mmask16 sm = (__mmask16)(signs[l] | (signs[l+1] << 8));
+                ggml_iqzoo_emit16(y, g, db, sm);
+                y += 16;
+            }
+            qs += 4;
+            signs += 4;
+        }
+    }
+}
+
+GGML_IQZOO_TARGET
+static void ggml_iqzoo_dequant_iq3_xxs(const block_iq3_xxs * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t nb) {
+    for (int64_t i = 0; i < nb; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        const uint8_t * qs = x[i].qs;
+        const uint8_t * scales_and_signs = qs + QK_K/4;
+        for (int ib32 = 0; ib32 < QK_K/32; ++ib32) {
+            uint32_t aux32;
+            memcpy(&aux32, scales_and_signs + 4*ib32, sizeof(uint32_t));
+            const __m512 db = _mm512_set1_ps(d * (0.5f + (aux32 >> 28)) * 0.5f);
+            for (int l = 0; l < 4; l += 2) {
+                const __m128i g = _mm_set_epi32((int)iq3xxs_grid[qs[2*l+3]], (int)iq3xxs_grid[qs[2*l+2]],
+                                                (int)iq3xxs_grid[qs[2*l+1]], (int)iq3xxs_grid[qs[2*l+0]]);
+                const __mmask16 sm = (__mmask16)(ksigns_iq2xs[(aux32 >> 7*l) & 127] |
+                                                 (ksigns_iq2xs[(aux32 >> 7*(l+1)) & 127] << 8));
+                ggml_iqzoo_emit16(y, g, db, sm);
+                y += 16;
+            }
+            qs += 8;
+        }
+    }
+}
+
+GGML_IQZOO_TARGET
+static void ggml_iqzoo_dequant_iq3_s(const block_iq3_s * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t nb) {
+    for (int64_t i = 0; i < nb; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        const uint8_t * qs = x[i].qs;
+        const uint8_t * qh = x[i].qh;
+        const uint8_t * signs = x[i].signs;
+        for (int ib32 = 0; ib32 < QK_K/32; ++ib32) {
+            const uint8_t s4 = (ib32 & 1) ? (x[i].scales[ib32/2] >> 4) : (x[i].scales[ib32/2] & 0xf);
+            const __m512 db = _mm512_set1_ps(d * (1 + 2*s4));
+            // idx[k] = qs[k] | (((qh >> k) & 1) << 8), k = 0..7 (same as scalar shift/mask pattern)
+            uint64_t q8;
+            memcpy(&q8, qs, sizeof(q8));
+            const __m256i hbv = _mm256_set1_epi32(qh[ib32]);
+            const __m256i hi  = _mm256_and_si256(_mm256_sllv_epi32(hbv, _mm256_setr_epi32(8, 7, 6, 5, 4, 3, 2, 1)), _mm256_set1_epi32(256));
+            const __m256i idx = _mm256_or_si256(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)q8)), hi);
+            const __m256i g   = _mm256_i32gather_epi32((const int *)iq3s_grid, idx, 4);
+            ggml_iqzoo_emit16(y,      _mm256_castsi256_si128(g),      db, (__mmask16)(signs[0] | (signs[1] << 8)));
+            ggml_iqzoo_emit16(y + 16, _mm256_extracti128_si256(g, 1), db, (__mmask16)(signs[2] | (signs[3] << 8)));
+            y += 32;
+            qs += 8;
+            signs += 4;
+        }
+    }
+}
+#endif
 void dequantize_row_q4_K(const block_q4_K * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     assert(k % QK_K == 0);
     const int nb = k / QK_K;
@@ -3318,6 +3442,13 @@ void dequantize_row_iq2_xs(const block_iq2_xs * GGML_RESTRICT x, float * GGML_RE
     assert(k % QK_K == 0);
     const int64_t nb = k / QK_K;
 
+#ifdef GGML_DEQUANT_IQZOO_AVX512
+    if (ggml_dequant_iqzoo_avx512_enabled()) {
+        ggml_iqzoo_dequant_iq2_xs(x, y, nb);
+        return;
+    }
+#endif
+
     float db[2];
 
     for (int i = 0; i < nb; i++) {
@@ -3344,6 +3475,13 @@ void dequantize_row_iq2_xs(const block_iq2_xs * GGML_RESTRICT x, float * GGML_RE
 void dequantize_row_iq2_s(const block_iq2_s * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     assert(k % QK_K == 0);
     const int64_t nb = k / QK_K;
+
+#ifdef GGML_DEQUANT_IQZOO_AVX512
+    if (ggml_dequant_iqzoo_avx512_enabled()) {
+        ggml_iqzoo_dequant_iq2_s(x, y, nb);
+        return;
+    }
+#endif
 
     float db[2];
 
@@ -3377,6 +3515,13 @@ void dequantize_row_iq3_xxs(const block_iq3_xxs * GGML_RESTRICT x, float * GGML_
     assert(k % QK_K == 0);
     const int64_t nb = k / QK_K;
 
+#ifdef GGML_DEQUANT_IQZOO_AVX512
+    if (ggml_dequant_iqzoo_avx512_enabled()) {
+        ggml_iqzoo_dequant_iq3_xxs(x, y, nb);
+        return;
+    }
+#endif
+
     uint32_t aux32;
 
     for (int i = 0; i < nb; i++) {
@@ -3408,6 +3553,13 @@ void dequantize_row_iq3_xxs(const block_iq3_xxs * GGML_RESTRICT x, float * GGML_
 void dequantize_row_iq3_s(const block_iq3_s * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     assert(k % QK_K == 0);
     const int64_t nb = k / QK_K;
+
+#ifdef GGML_DEQUANT_IQZOO_AVX512
+    if (ggml_dequant_iqzoo_avx512_enabled()) {
+        ggml_iqzoo_dequant_iq3_s(x, y, nb);
+        return;
+    }
+#endif
 
     for (int i = 0; i < nb; i++) {
 
