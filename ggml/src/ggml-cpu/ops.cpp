@@ -8340,6 +8340,19 @@ void ggml_compute_forward_diag_mask_zero(
 
 // ggml_compute_forward_soft_max
 
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+static bool ggml_softmax_fused_enabled() {
+    static std::atomic<int> cached{-1};
+    int enabled = cached.load(std::memory_order_relaxed);
+    if (enabled < 0) {
+        const char * env = getenv("GGML_CPU_SOFTMAX_FUSED");
+        enabled = env && strcmp(env, "1") == 0;
+        cached.store(enabled, std::memory_order_relaxed);
+    }
+    return enabled != 0;
+}
+#endif
+
 static void ggml_compute_forward_soft_max_f32(
         const ggml_compute_params * params,
               ggml_tensor * dst) {
@@ -8380,6 +8393,9 @@ static void ggml_compute_forward_soft_max_f32(
     float * wp = (float *) params->wdata + (ne00 + CACHE_LINE_SIZE_F32) * ith;
 
     const bool use_f16 = (src1 && src1->type == GGML_TYPE_F16);
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    const bool fused = ggml_softmax_fused_enabled();
+#endif
 
     // sinks
     const float * sk = src2 ? (float *)((char *) src2->data) : nullptr;
@@ -8402,41 +8418,103 @@ static void ggml_compute_forward_soft_max_f32(
                 ggml_fp16_t * mp_f16 = src1 ? (ggml_fp16_t *)((char *) src1->data + i11*nb11 + i12*nb12 + i13*nb13) : NULL;
                 float       * mp_f32 = src1 ? (float       *)((char *) src1->data + i11*nb11 + i12*nb12 + i13*nb13) : NULL;
 
-                ggml_vec_cpy_f32  (ne00, wp, sp);
-                ggml_vec_scale_f32(ne00, wp, scale);
-                if (mp_f32) {
-                    if (use_f16) {
-                        for (int i = 0; i < ne00; ++i) {
-                            wp[i] += slope*GGML_CPU_FP16_TO_FP32(mp_f16[i]);
+                float max = -INFINITY;
+                float * values = wp;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+                if (fused) {
+                    values = dp;
+                    const __m512 vscale = _mm512_set1_ps(scale);
+                    const __m512 vslope = _mm512_set1_ps(slope);
+                    __m512 vmax = _mm512_set1_ps(-INFINITY);
+                    bool has_nan = false;
+                    int64_t i = 0;
+                    for (; i + 15 < ne00; i += 16) {
+                        __m512 v = _mm512_mul_ps(_mm512_loadu_ps(sp + i), vscale);
+                        if (mp_f32) {
+                            const __m512 mask = use_f16
+                                ? _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (mp_f16 + i)))
+                                : _mm512_loadu_ps(mp_f32 + i);
+                            v = _mm512_fmadd_ps(mask, vslope, v);
                         }
-                    } else {
-                        for (int i = 0; i < ne00; ++i) {
-                            wp[i] += slope*mp_f32[i];
+                        _mm512_storeu_ps(dp + i, v);
+                        has_nan |= _mm512_cmp_ps_mask(v, v, _CMP_UNORD_Q) != 0;
+                        vmax = _mm512_max_ps(vmax, v);
+                    }
+                    max = _mm512_reduce_max_ps(vmax);
+                    for (; i < ne00; ++i) {
+                        float v = sp[i]*scale;
+                        if (mp_f32) {
+                            v = fmaf(slope, use_f16 ? GGML_CPU_FP16_TO_FP32(mp_f16[i]) : mp_f32[i], v);
+                        }
+                        dp[i] = v;
+                        has_nan |= isnan(v);
+                        max = MAX(max, v);
+                    }
+                    // Preserve the reference maximum and assertions for exceptional rows.
+                    if (has_nan) {
+                        ggml_vec_max_f32(ne00, &max, dp);
+                    }
+                } else
+#endif
+                {
+                    ggml_vec_cpy_f32  (ne00, wp, sp);
+                    ggml_vec_scale_f32(ne00, wp, scale);
+                    if (mp_f32) {
+                        if (use_f16) {
+                            for (int i = 0; i < ne00; ++i) {
+                                wp[i] += slope*GGML_CPU_FP16_TO_FP32(mp_f16[i]);
+                            }
+                        } else {
+                            for (int i = 0; i < ne00; ++i) {
+                                wp[i] += slope*mp_f32[i];
+                            }
                         }
                     }
+                    ggml_vec_max_f32(ne00, &max, wp);
                 }
 
 #ifndef NDEBUG
                 for (int i = 0; i < ne00; ++i) {
                     //printf("p[%d] = %f\n", i, p[i]);
-                    assert(!isnan(wp[i]));
+                    assert(!isnan(values[i]));
                 }
 #endif // NDEBUG
-
-                float max = -INFINITY;
-                ggml_vec_max_f32(ne00, &max, wp);
 
                 // if we have sinks, make a correction as if they were included in the softmax
                 if (sk) {
                     max = MAX(max, sk[i02]);
                 }
 
-                ggml_float sum = ggml_vec_soft_max_f32(ne00, dp, wp, max);
-                assert(sum > 0.0);
-
+                ggml_float sum = 0.0;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+                if (fused && std::isfinite(max)) {
+                    const __m512 vmax = _mm512_set1_ps(max);
+                    const __m512 cutoff = _mm512_set1_ps(-88.0f);
+                    __m512d vsum = _mm512_setzero_pd();
+                    int64_t i = 0;
+                    for (; i + 15 < ne00; i += 16) {
+                        const __m512 v = _mm512_sub_ps(_mm512_loadu_ps(dp + i), vmax);
+                        const __mmask16 active = _mm512_cmp_ps_mask(v, cutoff, _CMP_NLT_UQ);
+                        const __m512 e = _mm512_maskz_mov_ps(active, ggml_v_expf(_mm512_maskz_mov_ps(active, v)));
+                        _mm512_storeu_ps(dp + i, e);
+                        vsum = _mm512_add_pd(vsum, _mm512_cvtps_pd(_mm512_castps512_ps256(e)));
+                        vsum = _mm512_add_pd(vsum, _mm512_cvtps_pd(_mm512_extractf32x8_ps(e, 1)));
+                    }
+                    sum = _mm512_reduce_add_pd(vsum);
+                    for (; i < ne00; ++i) {
+                        const float v = dp[i] - max;
+                        dp[i] = v < -88.0f ? 0.0f : expf(v);
+                        sum += (ggml_float) dp[i];
+                    }
+                } else
+#endif
+                {
+                    sum = ggml_vec_soft_max_f32(ne00, dp, values, max);
+                }
                 if (sk) {
                     sum += (ggml_float) expf(sk[i02] - max);
                 }
+                assert(sum > 0.0);
 
                 sum = 1.0/sum;
                 ggml_vec_scale_f32(ne00, dp, sum);
