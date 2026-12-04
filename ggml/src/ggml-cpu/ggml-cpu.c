@@ -689,6 +689,10 @@ struct ggml_threadpool {
     struct ggml_tensor * qsa_skip[256];
     // C25-CPU-HC-FUSE: opaque non-owning ggml_cpu_hc_entry* active for this graph evaluation
     void * hc_plan;
+    // OPT-242 (GGML_CPU_GRAPH_DISPATCH_PLAN=1): per-node dispatch flag bytes, rebuilt every evaluation
+    uint8_t * dplan;          // active plan for this evaluation; NULL = live predicates (knob off / use_ref)
+    uint8_t * dplan_buf;      // owned storage, dplan_cap bytes
+    int       dplan_cap;
     // DS41 OPT-2 HiNa-MoE (GGML_CPU_HINA_MOE=1): immutable ith -> (cpu, NUMA node) table,
     // filled once at threadpool creation (single-threaded) so every worker derives the SAME
     // row partition. hina_ok == false => stock partition.
@@ -3964,12 +3968,14 @@ static bool ggml_cpu_node_is_solo_impl(const struct ggml_tensor * node, bool use
     // Wave 24B (GGML_CPU_SOLO_EXT, default ON, =0 kill-switch): allow already-single-task or
     // bit-exact tiny barrier-free ops (ARGSORT nr==1, MOE_TOPK_NORM nr==1, SET_ROWS <=16KB,
     // GET_ROWS <=16KB, MEAN_D1, REPEAT) to coalesce into tiny_solo runs without breaking barrier elision.
-    static int solo_ext_cached = -1;
-    if (solo_ext_cached < 0) {
+    static _Atomic int solo_ext_cached = -1;
+    int solo_ext = atomic_load_explicit(&solo_ext_cached, memory_order_relaxed);
+    if (solo_ext < 0) {
         const char * s = getenv("GGML_CPU_SOLO_EXT");
-        solo_ext_cached = (s == NULL || atoi(s) != 0) ? 1 : 0;
+        solo_ext = (s == NULL || atoi(s) != 0) ? 1 : 0;
+        atomic_store_explicit(&solo_ext_cached, solo_ext, memory_order_relaxed);
     }
-    if (solo_ext_cached) {
+    if (solo_ext) {
         if (node->op == GGML_OP_SOFT_MAX && node->src[0] &&
             node->src[1] == NULL && node->src[2] == NULL &&
             node->src[0]->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
@@ -4045,7 +4051,7 @@ static bool ggml_cpu_node_is_solo_impl(const struct ggml_tensor * node, bool use
             return true;
         case GGML_OP_MEAN_D1:
         case GGML_OP_REPEAT:
-            return solo_ext_cached != 0;
+            return solo_ext != 0;
         case GGML_OP_CONCAT:
             return node->src[1] && ggml_nrows(node->src[1]) <= max_rows;
         case GGML_OP_CPY:
@@ -5497,6 +5503,9 @@ void ggml_threadpool_free(struct ggml_threadpool* threadpool) {
 
     ggml_cpu_hc_fuse_free(threadpool->hc_plan);
     threadpool->hc_plan = NULL;
+    free(threadpool->dplan_buf);
+    threadpool->dplan_buf = NULL;
+    threadpool->dplan     = NULL;
 
     const size_t workers_size = sizeof(struct ggml_compute_state) * n_threads;
     ggml_aligned_free(threadpool->workers, workers_size);
@@ -10488,6 +10497,61 @@ static bool ggml_cpu_dbe_independent(const struct ggml_tensor * b, const struct 
     return true;
 }
 
+// Rebuilt each evaluation after forwarding setup; fusion and dependency checks stay live.
+enum {
+    GGML_CPU_DP_SKIP       = 1,   // top-of-loop skip (== ggml_cpu_next_exec_node transparency)
+    GGML_CPU_DP_SKIP_EMPTY = 2,   // skipped by the empty_skip rule only (profiler counter)
+    GGML_CPU_DP_SOLO_RUN   = 4,   // loop_node_is_solo && !ds41/add_rms/moe_sig fusion head (tiny_solo && nth>1 only)
+    GGML_CPU_DP_LOOP_SOLO  = 8,   // raw ggml_cpu_loop_node_is_solo (tiny_solo && nth>1 only)
+    GGML_CPU_DP_BARRIER    = 16,  // ggml_cpu_need_barrier_after
+};
+
+static int ggml_cpu_graph_dispatch_plan_enabled(void) {
+    static _Atomic int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
+        const char * s = getenv("GGML_CPU_GRAPH_DISPATCH_PLAN");
+        v = (s != NULL && atoi(s) != 0) ? 1 : 0;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
+    }
+    return v;
+}
+
+static void ggml_cpu_dplan_fill(uint8_t * dp, const struct ggml_cgraph * cgraph, const struct ggml_cplan * cplan,
+        int i0, int i1, bool solo_live) {
+    const bool use_ref          = cplan->use_ref;
+    const bool solo_fusion_live = !ggml_cpu_disable_fusion && !use_ref;
+    const bool add_rms_live     = ggml_cpu_add_rms_norm_fuse_enabled() && !ggml_cpu_disable_fusion && !use_ref;
+    for (int i = i0; i < i1; i++) {
+        const struct ggml_tensor * node = cgraph->nodes[i];
+        uint8_t f = 0;
+        if (ggml_op_is_empty(node->op) || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+            ggml_cpu_node_conv_skipped(node)) {
+            f |= GGML_CPU_DP_SKIP;
+        } else if (ggml_cpu_empty_skip && ggml_nelements(node) == 0) {
+            f |= GGML_CPU_DP_SKIP | GGML_CPU_DP_SKIP_EMPTY;
+        }
+        if (solo_live && ggml_cpu_loop_node_is_solo(cgraph, i, solo_fusion_live, use_ref)) {
+            f |= GGML_CPU_DP_LOOP_SOLO;
+            const bool ds41 = node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SOFTPLUS &&
+                i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_SQRT;
+            const bool add_rms = node->op == GGML_OP_ADD && add_rms_live && ggml_cpu_add_rms_norm_match(cgraph, i) > 0;
+            const bool opt205 = solo_fusion_live && ggml_cpu_opt205_enabled() && ggml_cpu_opt205_sig_match(cgraph, i);
+            const bool add3 = node->op == GGML_OP_ADD && solo_fusion_live && ggml_cpu_add3_resid_enabled() &&
+                ggml_cpu_add3_resid_match(cgraph, i, &(const struct ggml_tensor *){NULL}) != NULL;
+            const bool g4_post = node->op == GGML_OP_UNARY && solo_fusion_live &&
+                ggml_cpu_gemma4_post_fuse_enabled() && ggml_cpu_gemma4_post_match(cgraph, i) > 0;
+            if (!ds41 && !add_rms && !opt205 && !add3 && !g4_post && !ggml_cpu_moe_sig_route_head(cgraph, i, use_ref)) {
+                f |= GGML_CPU_DP_SOLO_RUN;
+            }
+        }
+        if (ggml_cpu_need_barrier_after(cgraph, i, use_ref)) {
+            f |= GGML_CPU_DP_BARRIER;
+        }
+        dp[i] = f;
+    }
+}
+
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
     struct ggml_threadpool    * tp    = state->threadpool;
@@ -10576,63 +10640,102 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     const struct ggml_tensor * dbe_chain[GGML_CPU_DBE_CHAIN_MAX];
     int  dbe_n          = 0;       // executed nodes since the last graph barrier (all eligible)
 
+    // OPT-242: tp->dplan is set (or NULL) by ggml_graph_compute before kickoff -> same for every thread.
+    const uint8_t * dp = tp->dplan;
+    if (dp != NULL) {
+        const int nn  = cgraph->n_nodes;
+        const int i0 = (int) ((int64_t) nn * params.ith / params.nth);
+        const int i1 = (int) ((int64_t) nn * (params.ith + 1) / params.nth);
+        ggml_cpu_dplan_fill(tp->dplan, cgraph, cplan, i0, i1, ggml_cpu_tiny_solo && params.nth > 1);
+        if (params.nth > 1) {
+            ggml_barrier(state->threadpool);
+        }
+    }
+
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
 
-        if (ggml_op_is_empty(node->op)) {
-            // skip NOPs
-            continue;
-        }
-
-        if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
-            continue;
-        }
-
-        // AK-CPU-CONV-STATE-FWD: a forwarded conv-state GET_ROWS -- the CONCAT reads the cache rows itself.
-        // The flag is set before the team starts, so every thread skips it (and its barrier) alike.
-        if (ggml_cpu_node_conv_skipped(node)) {
-            continue;
-        }
-
-        // INF-70 SYNC-2: a node with zero elements writes nothing at all -- ggml_compute_forward()
-        // already returns immediately on ggml_is_empty() -- yet it still pays a full graph barrier.
-        // 219/token here (the recurrent-state rollback SCALE/GET_ROWS/CPY triples and SYNC-3's 72
-        // zero-sized build_rs nodes), ~2.4 us each.  There is no publication to order, so drop the
-        // barrier outright.  Every thread evaluates the same predicate, so the team stays in step.
-        if (ggml_cpu_empty_skip && ggml_nelements(node) == 0) {
-#ifdef GGML_CPU_PROF
-            if (state->ith == 0 && ggml_cpu_prof_is_enabled() && prof_acc) {
-                ggml_cpu_prof_empty_skipped++;
-            }
-#endif
-            continue;
-        }
-
-        // INF-70 SYNC-2: collapse a maximal run of solo nodes into ONE barrier.  Every thread
-        // computes the same run bounds from graph metadata, so the number of ggml_barrier()
-        // calls stays identical across the team.
-        // Wave 21A: do not let tiny_solo intercept SOFTPLUS->SQRT DS41 MoE routing before ggml_cpu_try_fuse_ops.
-        const bool is_ds41_route_head = (node->op == GGML_OP_UNARY &&
-            ggml_get_unary_op(node) == GGML_UNARY_OP_SOFTPLUS &&
-            node_n + 1 < cgraph->n_nodes && cgraph->nodes[node_n + 1]->op == GGML_OP_SQRT);
-        // OPT-29: keep an ADD->RMS_NORM fusion head out of tiny_solo so ggml_cpu_try_fuse_ops sees it.
-        // OPT-162: keep a SIGMOID MoE router head out of tiny_solo so ggml_cpu_try_fuse_ops sees it.
-        const bool is_moe_sig_head = ggml_cpu_moe_sig_route_head(cgraph, node_n, cplan->use_ref);
-        const bool is_add_rms_head = (node->op == GGML_OP_ADD && ggml_cpu_add_rms_norm_fuse_enabled() &&
-            !ggml_cpu_disable_fusion && !cplan->use_ref && ggml_cpu_add_rms_norm_match(cgraph, node_n) > 0);
         const bool solo_fusion_live = !ggml_cpu_disable_fusion && !cplan->use_ref;
-        // OPT-205: keep GDN dt / sigmoid-mul fusion heads out of tiny_solo
-        const bool is_opt205_head = solo_fusion_live && ggml_cpu_opt205_enabled() &&
-            ggml_cpu_opt205_sig_match(cgraph, node_n);
-        const bool is_add3_head = (node->op == GGML_OP_ADD && solo_fusion_live && ggml_cpu_add3_resid_enabled() &&
-            ggml_cpu_add3_resid_match(cgraph, node_n, &(const struct ggml_tensor *){NULL}) != NULL);
-        // OPT-208: keep a GELU->MUL fusion head out of tiny_solo.
-        const bool is_g4_post_head = (node->op == GGML_OP_UNARY && solo_fusion_live &&
-            ggml_cpu_gemma4_post_fuse_enabled() && ggml_cpu_gemma4_post_match(cgraph, node_n) > 0);
-        if (ggml_cpu_tiny_solo && params.nth > 1 && ggml_cpu_loop_node_is_solo(cgraph, node_n, solo_fusion_live, cplan->use_ref) && !is_ds41_route_head && !is_add_rms_head && !is_moe_sig_head && !is_opt205_head && !is_add3_head && !is_g4_post_head) {
+        bool solo_head;
+        if (dp != NULL) {
+            // OPT-242: one flag byte replaces the skip / solo-head predicates below (same values).
+            const uint8_t f = dp[node_n];
+            if (f & GGML_CPU_DP_SKIP) {
+#ifdef GGML_CPU_PROF
+                if ((f & GGML_CPU_DP_SKIP_EMPTY) && state->ith == 0 && ggml_cpu_prof_is_enabled() && prof_acc) {
+                    ggml_cpu_prof_empty_skipped++;
+                }
+#endif
+                continue;
+            }
+            solo_head = ggml_cpu_tiny_solo && params.nth > 1 && (f & GGML_CPU_DP_SOLO_RUN) != 0;
+        } else {
+            if (ggml_op_is_empty(node->op)) {
+                // skip NOPs
+                continue;
+            }
+
+            if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                continue;
+            }
+
+            // AK-CPU-CONV-STATE-FWD: a forwarded conv-state GET_ROWS -- the CONCAT reads the cache rows itself.
+            // The flag is set before the team starts, so every thread skips it (and its barrier) alike.
+            if (ggml_cpu_node_conv_skipped(node)) {
+                continue;
+            }
+
+            // INF-70 SYNC-2: a node with zero elements writes nothing at all -- ggml_compute_forward()
+            // already returns immediately on ggml_is_empty() -- yet it still pays a full graph barrier.
+            // 219/token here (the recurrent-state rollback SCALE/GET_ROWS/CPY triples and SYNC-3's 72
+            // zero-sized build_rs nodes), ~2.4 us each.  There is no publication to order, so drop the
+            // barrier outright.  Every thread evaluates the same predicate, so the team stays in step.
+            if (ggml_cpu_empty_skip && ggml_nelements(node) == 0) {
+#ifdef GGML_CPU_PROF
+                if (state->ith == 0 && ggml_cpu_prof_is_enabled() && prof_acc) {
+                    ggml_cpu_prof_empty_skipped++;
+                }
+#endif
+                continue;
+            }
+
+            // INF-70 SYNC-2: collapse a maximal run of solo nodes into ONE barrier.  Every thread
+            // computes the same run bounds from graph metadata, so the number of ggml_barrier()
+            // calls stays identical across the team.
+            // Wave 21A: do not let tiny_solo intercept SOFTPLUS->SQRT DS41 MoE routing before ggml_cpu_try_fuse_ops.
+            const bool is_ds41_route_head = (node->op == GGML_OP_UNARY &&
+                ggml_get_unary_op(node) == GGML_UNARY_OP_SOFTPLUS &&
+                node_n + 1 < cgraph->n_nodes && cgraph->nodes[node_n + 1]->op == GGML_OP_SQRT);
+            // OPT-29: keep an ADD->RMS_NORM fusion head out of tiny_solo so ggml_cpu_try_fuse_ops sees it.
+            // OPT-162: keep a SIGMOID MoE router head out of tiny_solo so ggml_cpu_try_fuse_ops sees it.
+            const bool is_moe_sig_head = ggml_cpu_moe_sig_route_head(cgraph, node_n, cplan->use_ref);
+            const bool is_add_rms_head = (node->op == GGML_OP_ADD && ggml_cpu_add_rms_norm_fuse_enabled() &&
+                !ggml_cpu_disable_fusion && !cplan->use_ref && ggml_cpu_add_rms_norm_match(cgraph, node_n) > 0);
+            // OPT-205: keep GDN dt / sigmoid-mul fusion heads out of tiny_solo
+            const bool is_opt205_head = solo_fusion_live && ggml_cpu_opt205_enabled() &&
+                ggml_cpu_opt205_sig_match(cgraph, node_n);
+            const bool is_add3_head = (node->op == GGML_OP_ADD && solo_fusion_live && ggml_cpu_add3_resid_enabled() &&
+                ggml_cpu_add3_resid_match(cgraph, node_n, &(const struct ggml_tensor *){NULL}) != NULL);
+            // OPT-208: keep a GELU->MUL fusion head out of tiny_solo.
+            const bool is_g4_post_head = (node->op == GGML_OP_UNARY && solo_fusion_live &&
+                ggml_cpu_gemma4_post_fuse_enabled() && ggml_cpu_gemma4_post_match(cgraph, node_n) > 0);
+            solo_head = ggml_cpu_tiny_solo && params.nth > 1 && ggml_cpu_loop_node_is_solo(cgraph, node_n, solo_fusion_live, cplan->use_ref) && !is_ds41_route_head && !is_add_rms_head && !is_moe_sig_head && !is_opt205_head && !is_add3_head && !is_g4_post_head;
+        }
+        if (solo_head) {
             ggml_cpu_sib_next(NULL);   // OPT-4: solo run (possibly multi-node, thread 0 only) -> no reuse across it
             int last = node_n;
             for (;;) {
+                if (dp != NULL) {
+                    int nx = last + 1;
+                    while (nx < cgraph->n_nodes && (dp[nx] & GGML_CPU_DP_SKIP)) {
+                        nx++;
+                    }
+                    if (nx >= cgraph->n_nodes || !(dp[nx] & GGML_CPU_DP_SOLO_RUN)) {
+                        break;
+                    }
+                    last = nx;
+                    continue;
+                }
                 const int nx = ggml_cpu_next_exec_node(cgraph, last + 1);
                 if (nx >= cgraph->n_nodes || !ggml_cpu_loop_node_is_solo(cgraph, nx, solo_fusion_live, cplan->use_ref)) {
                     break;
@@ -10671,8 +10774,10 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
                     sp.nth = 1;
                     for (int k = node_n; k <= last; k++) {
                         struct ggml_tensor * nk = cgraph->nodes[k];
-                        if (ggml_op_is_empty(nk->op) || (nk->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
-                            (ggml_cpu_empty_skip && ggml_nelements(nk) == 0) || ggml_cpu_node_conv_skipped(nk)) {
+                        const bool skip_k = dp != NULL ? (dp[k] & GGML_CPU_DP_SKIP) != 0 :
+                            (ggml_op_is_empty(nk->op) || (nk->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+                             (ggml_cpu_empty_skip && ggml_nelements(nk) == 0) || ggml_cpu_node_conv_skipped(nk));
+                        if (skip_k) {
                             continue;
                         }
                         ggml_compute_forward(&sp, nk);
@@ -10692,7 +10797,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
                 node_n = last;
 
-                if (ggml_cpu_need_barrier_after(cgraph, node_n, cplan->use_ref)) {
+                if (dp != NULL ? (dp[node_n] & GGML_CPU_DP_BARRIER) != 0 : ggml_cpu_need_barrier_after(cgraph, node_n, cplan->use_ref)) {
                     if (dbe) {
                         dbe_n = 0;
                         if (state->ith == 0) {
@@ -10764,7 +10869,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             tp->ec    = GGML_STATUS_ABORTED;
         }
 
-        if (ggml_cpu_need_barrier_after(cgraph, node_n, cplan->use_ref)) {
+        if (dp != NULL ? (dp[node_n] & GGML_CPU_DP_BARRIER) != 0 : ggml_cpu_need_barrier_after(cgraph, node_n, cplan->use_ref)) {
             bool elide = false;
             if (dbe) {
                 // Do not carry chains across skipped nodes, views, or fusion groups.
@@ -10772,7 +10877,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
                     dbe_chain[dbe_n++] = node;
                     struct ggml_tensor * nb = cgraph->nodes[node_n + 1];
                     elide = ggml_cpu_dbe_eligible(nb, cplan, params.nth) &&
-                            !(ggml_cpu_tiny_solo && params.nth > 1 && ggml_cpu_loop_node_is_solo(cgraph, node_n + 1, solo_fusion_live, cplan->use_ref)) &&
+                            !(ggml_cpu_tiny_solo && params.nth > 1 &&
+                              (dp != NULL ? (dp[node_n + 1] & GGML_CPU_DP_LOOP_SOLO) != 0 :
+                                            ggml_cpu_loop_node_is_solo(cgraph, node_n + 1, solo_fusion_live, cplan->use_ref))) &&
                             ggml_cpu_dbe_independent(nb, dbe_chain, dbe_n);
                 }
                 if (state->ith == 0) {
@@ -11011,6 +11118,9 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
     {
         threadpool->cgraph           = cgraph;
         threadpool->cplan            = cplan;
+        threadpool->dplan            = NULL;
+        threadpool->dplan_buf        = NULL;
+        threadpool->dplan_cap        = 0;
         threadpool->n_graph          = 0;
         threadpool->n_barrier        = 0;
         threadpool->n_barrier_passed = 0;
@@ -11139,6 +11249,20 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     ggml_cpu_qsa_mask_elide_setup(threadpool, cgraph, cplan);
     // C25-CPU-HC-FUSE: single-threaded hyper-connection seam fusion plan (no-op with the knob off)
     ggml_cpu_hc_fuse_setup(&threadpool->hc_plan, cgraph);
+    // Workers rebuild the dispatch flags after all forwarding and fusion setup scans.
+    threadpool->dplan = NULL;
+    if (ggml_cpu_graph_dispatch_plan_enabled() && !cplan->use_ref && cgraph->n_nodes > 0) {
+        if (threadpool->dplan_cap < cgraph->n_nodes) {
+            uint8_t * nb = (uint8_t *) realloc(threadpool->dplan_buf, (size_t) cgraph->n_nodes);
+            if (nb != NULL) {
+                threadpool->dplan_buf = nb;
+                threadpool->dplan_cap = cgraph->n_nodes;
+            }
+        }
+        if (threadpool->dplan_cap >= cgraph->n_nodes) {
+            threadpool->dplan = threadpool->dplan_buf;
+        }
+    }
 
 #ifdef GGML_USE_OPENMP
     if (n_threads > 1) {
@@ -11182,6 +11306,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 
     ggml_cpu_hc_fuse_teardown(threadpool->hc_plan);
     threadpool->hc_plan = NULL;
+    threadpool->dplan   = NULL;
     ggml_cpu_qsa_mask_elide_teardown(threadpool);
     ggml_cpu_ssm_fwd_teardown(threadpool);
     ggml_cpu_gdn_fwd_teardown(threadpool);
