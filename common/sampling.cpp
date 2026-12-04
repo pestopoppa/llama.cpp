@@ -683,7 +683,7 @@ static llama_token fast_greedy_try(struct common_sampler * gsmpl, struct llama_c
         return LLAMA_TOKEN_NULL;
     }
     const int32_t arg = common_argmax_unique_f32(logits, n_vocab);
-    if (arg < 0) {
+    if (arg < 0 || !std::isfinite(logits[arg])) { // +Inf max: defer to scalar chain (softmax/assert parity)
         return LLAMA_TOKEN_NULL;
     }
     gsmpl->fast_greedy_cur = llama_token_data{arg, logits[arg], 1.0f};
