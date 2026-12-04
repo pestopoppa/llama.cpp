@@ -6613,6 +6613,68 @@ static bool ggml_cpu_mm_ranges_overlap(const struct ggml_tensor * a, const struc
     return a0 < b1 && b0 < a1;
 }
 
+// OPT-29: GGML_CPU_ADD_RMS_NORM_FUSE=1 (default OFF) residual ADD(a, b) -> RMS_NORM(add) -> [MUL(gamma)] fusion.
+// add stays materialized (any use_count, may be OUTPUT); rms (3-node form) must be use_count==1 and not OUTPUT.
+static bool ggml_cpu_add_rms_norm_fuse_enabled(void) {
+    static atomic_int v = -1;
+    int c = (int) atomic_load(&v);
+    if (c < 0) {
+        const char * env = getenv("GGML_CPU_ADD_RMS_NORM_FUSE");
+        c = (env != NULL && atoi(env) != 0) ? 1 : 0;
+        atomic_store(&v, c);
+    }
+    return c == 1;
+}
+
+// dst may alias src only as an exact same-start alias (identical contiguous shape -> element-wise in-place).
+static bool ggml_cpu_add_rms_alias_ok(const struct ggml_tensor * dst, const struct ggml_tensor * src) {
+    return dst->data == src->data || !ggml_cpu_mm_ranges_overlap(dst, src);
+}
+
+static bool ggml_cpu_add_rms_f32c(const struct ggml_tensor * t) {
+    return t != NULL && t->type == GGML_TYPE_F32 && t->data != NULL && ggml_is_contiguous(t) &&
+        (t->flags & (GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR)) == 0;
+}
+
+// returns 3 (ADD+RMS_NORM+MUL), 2 (ADD+RMS_NORM) or 0. Pure graph metadata -> every thread agrees.
+static int ggml_cpu_add_rms_norm_match(const struct ggml_cgraph * cgraph, int node_n) {
+    const struct ggml_tensor * add = cgraph->nodes[node_n];
+    if (add->op != GGML_OP_ADD || node_n + 1 >= cgraph->n_nodes) {
+        return 0;
+    }
+    const struct ggml_tensor * rms = cgraph->nodes[node_n + 1];
+    const struct ggml_tensor * a   = add->src[0];
+    const struct ggml_tensor * b   = add->src[1];
+    if (rms->op != GGML_OP_RMS_NORM || rms->src[0] != add ||
+        !ggml_cpu_add_rms_f32c(add) || !ggml_cpu_add_rms_f32c(rms) ||
+        !ggml_cpu_add_rms_f32c(a) || !ggml_cpu_add_rms_f32c(b) ||
+        !ggml_are_same_shape(a, add) || !ggml_are_same_shape(b, add) || !ggml_are_same_shape(rms, add) ||
+        !ggml_cpu_add_rms_alias_ok(add, a) || !ggml_cpu_add_rms_alias_ok(add, b)) {
+        return 0;
+    }
+    if (node_n + 2 < cgraph->n_nodes) {
+        const struct ggml_tensor * mul = cgraph->nodes[node_n + 2];
+        if (mul->op == GGML_OP_MUL && ((mul->src[0] == rms) != (mul->src[1] == rms))) {
+            const struct ggml_tensor * gamma = (mul->src[0] == rms) ? mul->src[1] : mul->src[0];
+            if (ggml_node_get_use_count(cgraph, node_n + 1) == 1 &&
+                (rms->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                ggml_cpu_add_rms_f32c(mul) && ggml_cpu_add_rms_f32c(gamma) &&
+                ggml_are_same_shape(mul, add) &&
+                gamma->ne[0] == add->ne[0] && ggml_nrows(gamma) == 1 &&
+                ggml_cpu_add_rms_alias_ok(mul, a) && ggml_cpu_add_rms_alias_ok(mul, b) &&
+                ggml_cpu_add_rms_alias_ok(mul, add) &&
+                !ggml_cpu_mm_ranges_overlap(mul, gamma) && !ggml_cpu_mm_ranges_overlap(add, gamma)) {
+                return 3;
+            }
+        }
+    }
+    if (ggml_cpu_add_rms_alias_ok(rms, a) && ggml_cpu_add_rms_alias_ok(rms, b) &&
+        ggml_cpu_add_rms_alias_ok(rms, add)) {
+        return 2;
+    }
+    return 0;
+}
+
 // number of adjacent sibling MUL_MAT nodes starting at node_n (>= 2 to fuse), 0 otherwise.
 // Every thread evaluates the same predicate on the same graph metadata, so the team agrees.
 static int ggml_cpu_mm_sibling_group(
@@ -7957,6 +8019,16 @@ static int ggml_cpu_try_fuse_ops(
         }
     }
 
+    // OPT-29: residual ADD -> RMS_NORM -> [MUL(gamma)] (GGML_CPU_ADD_RMS_NORM_FUSE=1, default OFF; bit-exact add & mul).
+    if (node->op == GGML_OP_ADD && ggml_cpu_add_rms_norm_fuse_enabled()) {
+        const int m = ggml_cpu_add_rms_norm_match(cgraph, node_n);
+        if (m > 0) {
+            ggml_compute_forward_add_rms_norm_mul_fused(params, node, cgraph->nodes[node_n + 1],
+                                                        m == 3 ? cgraph->nodes[node_n + 2] : NULL);
+            return m - 1;
+        }
+    }
+
     // Wave 19A: Pure-CPU Q38FN GDN gate 3-op AVX-512 fusion:
     //   ADD(alpha, ssm_dt) -> SOFTPLUS -> MUL(ssm_a)
     if (node->op == GGML_OP_ADD && !cplan->use_ref && node_n + 2 < cgraph->n_nodes) {
@@ -8616,7 +8688,10 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         const bool is_ds41_route_head = (node->op == GGML_OP_UNARY &&
             ggml_get_unary_op(node) == GGML_UNARY_OP_SOFTPLUS &&
             node_n + 1 < cgraph->n_nodes && cgraph->nodes[node_n + 1]->op == GGML_OP_SQRT);
-        if (ggml_cpu_tiny_solo && params.nth > 1 && ggml_cpu_node_is_solo(node) && !is_ds41_route_head) {
+        // OPT-29: keep an ADD->RMS_NORM fusion head out of tiny_solo so ggml_cpu_try_fuse_ops sees it.
+        const bool is_add_rms_head = (node->op == GGML_OP_ADD && ggml_cpu_add_rms_norm_fuse_enabled() &&
+            !ggml_cpu_disable_fusion && !cplan->use_ref && ggml_cpu_add_rms_norm_match(cgraph, node_n) > 0);
+        if (ggml_cpu_tiny_solo && params.nth > 1 && ggml_cpu_node_is_solo(node) && !is_ds41_route_head && !is_add_rms_head) {
             ggml_cpu_sib_next(NULL);   // OPT-4: solo run (possibly multi-node, thread 0 only) -> no reuse across it
             int last = node_n;
             for (;;) {
@@ -8627,6 +8702,10 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
                 if (cgraph->nodes[nx]->op == GGML_OP_UNARY &&
                     ggml_get_unary_op(cgraph->nodes[nx]) == GGML_UNARY_OP_SOFTPLUS &&
                     nx + 1 < cgraph->n_nodes && cgraph->nodes[nx + 1]->op == GGML_OP_SQRT) {
+                    break;
+                }
+                if (cgraph->nodes[nx]->op == GGML_OP_ADD && ggml_cpu_add_rms_norm_fuse_enabled() &&
+                    !ggml_cpu_disable_fusion && !cplan->use_ref && ggml_cpu_add_rms_norm_match(cgraph, nx) > 0) {
                     break;
                 }
                 last = nx;

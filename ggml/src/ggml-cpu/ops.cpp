@@ -5157,6 +5157,194 @@ void ggml_compute_forward_rms_norm_mul_sigmoid_mul_fused(
     }
 }
 
+// OPT-29: fused multi-output residual ADD(a, b) -> RMS_NORM(add) -> [MUL(gamma)].
+// add is still materialized (residual skip), rms is never written (dst = mul), or dst = rms when mul == nullptr.
+// Reproduces ggml_compute_forward_rms_norm_f32 bit-for-bit: same K-split predicate/order (AVX-512 FP64 FMA of
+// exact float squares, per-split partials summed in order) and same row-path 8-lane (double)(x*x) accumulation.
+// a/b/add/dst are contiguous F32 with identical shapes; gamma (if any) is a contiguous [ne0] F32 row.
+void ggml_compute_forward_add_rms_norm_mul_fused(
+        const ggml_compute_params * params,
+        ggml_tensor * dst_add,
+        ggml_tensor * dst_rms_norm,
+        ggml_tensor * dst_mul) {
+
+    const ggml_tensor * srca = dst_add->src[0];
+    const ggml_tensor * srcb = dst_add->src[1];
+    const ggml_tensor * gamma = nullptr;
+    ggml_tensor       * dst   = dst_rms_norm;
+    if (dst_mul != nullptr) {
+        gamma = (dst_mul->src[0] == dst_rms_norm) ? dst_mul->src[1] : dst_mul->src[0];
+        dst   = dst_mul;
+    }
+    GGML_ASSERT(dst_rms_norm->src[0] == dst_add);
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t ne00 = dst_add->ne[0];
+    const int64_t nr   = ggml_nrows(dst_add);
+
+    float eps;
+    memcpy(&eps, dst_rms_norm->op_params, sizeof(float));
+    GGML_ASSERT(eps >= 0.0f);
+
+    const float * A = (const float *) srca->data;
+    const float * B = (const float *) srcb->data;
+    float       * S = (float *) dst_add->data;
+    float       * Y = (float *) dst->data;
+    const float * W = gamma ? (const float *) gamma->data : nullptr;
+
+#if defined(__AVX512F__)
+    if (!params->use_ref && ne00 >= 4096 && nr > 0 && nr <= 16 && nth >= 2 * nr &&
+            params->wdata != nullptr && params->wsize >= (size_t) nth * sizeof(double)) {
+        const int64_t k_splits = nth / nr;
+        const int64_t n_active = nr * k_splits;
+        double * partials = (double *) params->wdata;
+        if (ith < n_active) {
+            const int64_t ir = ith / k_splits;
+            const int64_t ks = ith % k_splits;
+            const float * a = A + ir * ne00;
+            const float * b = B + ir * ne00;
+            float       * s = S + ir * ne00;
+            const int64_t k0 = (ne00 * ks) / k_splits;
+            const int64_t k1 = (ne00 * (ks + 1)) / k_splits;
+            __m512d vsum0 = _mm512_setzero_pd();
+            __m512d vsum1 = _mm512_setzero_pd();
+            int64_t k = k0;
+            for (; k + 15 < k1; k += 16) {
+                const __m256 lo = _mm256_add_ps(_mm256_loadu_ps(a + k),     _mm256_loadu_ps(b + k));
+                const __m256 hi = _mm256_add_ps(_mm256_loadu_ps(a + k + 8), _mm256_loadu_ps(b + k + 8));
+                _mm256_storeu_ps(s + k,     lo);
+                _mm256_storeu_ps(s + k + 8, hi);
+                const __m512d d0 = _mm512_cvtps_pd(lo);
+                const __m512d d1 = _mm512_cvtps_pd(hi);
+                vsum0 = _mm512_fmadd_pd(d0, d0, vsum0);
+                vsum1 = _mm512_fmadd_pd(d1, d1, vsum1);
+            }
+            double sum_local = _mm512_reduce_add_pd(_mm512_add_pd(vsum0, vsum1));
+            for (; k < k1; ++k) {
+                const float x = a[k] + b[k];
+                s[k] = x;
+                sum_local += (double) x * (double) x;
+            }
+            partials[ith] = sum_local;
+        }
+        ggml_barrier(params->threadpool);
+        if (ith < n_active) {
+            const int64_t ir = ith / k_splits;
+            const int64_t ks = ith % k_splits;
+            const float * x = S + ir * ne00;
+            float       * y = Y + ir * ne00;
+            double sum = 0.0;
+            for (int64_t sp = 0; sp < k_splits; ++sp) {
+                sum += partials[ir * k_splits + sp];
+            }
+            const float mean  = (float) (sum / ne00);
+            const float scale = 1.0f / sqrtf(mean + eps);
+            assert(scale > 0.0f);
+            const int64_t k0 = (ne00 * ks) / k_splits;
+            const int64_t k1 = (ne00 * (ks + 1)) / k_splits;
+            const __m512 vscale = _mm512_set1_ps(scale);
+            int64_t k = k0;
+            if (W) {
+                for (; k + 15 < k1; k += 16) {
+                    const __m512 vx = _mm512_loadu_ps(x + k);
+                    _mm512_storeu_ps(y + k, _mm512_mul_ps(_mm512_mul_ps(vx, vscale), _mm512_loadu_ps(W + k)));
+                }
+                for (; k < k1; ++k) {
+                    y[k] = x[k] * scale * W[k];
+                }
+            } else {
+                for (; k + 15 < k1; k += 16) {
+                    _mm512_storeu_ps(y + k, _mm512_mul_ps(_mm512_loadu_ps(x + k), vscale));
+                }
+                for (; k < k1; ++k) {
+                    y[k] = x[k] * scale;
+                }
+            }
+        }
+        return;
+    }
+#endif
+
+    // row-parallel: 0 internal barriers; per-row arithmetic identical to the rms_norm_f32 row path.
+    const int64_t ir0 = (nr * ith) / nth;
+    const int64_t ir1 = (nr * (ith + 1)) / nth;
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const float * a = A + ir * ne00;
+        const float * b = B + ir * ne00;
+        float       * x = S + ir * ne00;
+        float       * y = Y + ir * ne00;
+
+        // lane j of the 8 FP64 accumulators == sum<j> of rms_norm_f32 (elements i00 + j, in order).
+        double lane[8] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+        int64_t i00 = 0;
+#if defined(__AVX512F__)
+        {
+            __m512d acc = _mm512_setzero_pd();
+            for (; i00 + 15 < ne00; i00 += 16) {
+                const __m256 lo = _mm256_add_ps(_mm256_loadu_ps(a + i00),     _mm256_loadu_ps(b + i00));
+                const __m256 hi = _mm256_add_ps(_mm256_loadu_ps(a + i00 + 8), _mm256_loadu_ps(b + i00 + 8));
+                _mm256_storeu_ps(x + i00,     lo);
+                _mm256_storeu_ps(x + i00 + 8, hi);
+                acc = _mm512_add_pd(acc, _mm512_cvtps_pd(_mm256_mul_ps(lo, lo)));
+                acc = _mm512_add_pd(acc, _mm512_cvtps_pd(_mm256_mul_ps(hi, hi)));
+            }
+            _mm512_storeu_pd(lane, acc);
+        }
+#endif
+        for (; i00 + 7 < ne00; i00 += 8) {
+            for (int j = 0; j < 8; ++j) {
+                const float v = a[i00 + j] + b[i00 + j];
+                x[i00 + j] = v;
+                lane[j] += (double)(v * v);
+            }
+        }
+        ggml_float sum = lane[0];
+        sum += lane[1];
+        sum += lane[2];
+        sum += lane[3];
+        sum += lane[4];
+        sum += lane[5];
+        sum += lane[6];
+        sum += lane[7];
+        for (; i00 < ne00; i00++) {
+            const float v = a[i00] + b[i00];
+            x[i00] = v;
+            sum += (ggml_float)(v * v);
+        }
+
+        const float mean  = sum/ne00;
+        const float scale = 1.0f/sqrtf(mean + eps);
+        assert(scale > 0.0f);
+
+        int64_t k = 0;
+#if defined(__AVX512F__)
+        {
+            const __m512 vscale = _mm512_set1_ps(scale);
+            if (W) {
+                for (; k + 15 < ne00; k += 16) {
+                    _mm512_storeu_ps(y + k, _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(x + k), vscale), _mm512_loadu_ps(W + k)));
+                }
+            } else {
+                for (; k + 15 < ne00; k += 16) {
+                    _mm512_storeu_ps(y + k, _mm512_mul_ps(_mm512_loadu_ps(x + k), vscale));
+                }
+            }
+        }
+#endif
+        if (W) {
+            for (; k < ne00; k++) {
+                y[k] = x[k] * scale * W[k];
+            }
+        } else {
+            for (; k < ne00; k++) {
+                y[k] = x[k] * scale;
+            }
+        }
+    }
+}
+
 // Wave 17B: Pure-CPU Inkling-2-Mini clip() fusion:
 //   [MUL(x, scale)] -> SQR -> SUM_ROWS -> SQRT -> SCALE(s, b) -> FILL(thr) -> DIV -> CLAMP(cmin, cmax) -> MUL(cur, clamp)
 // Eliminates 7-8 OMP barriers per call (~960 barriers/tok across 48 looped layer visits).
