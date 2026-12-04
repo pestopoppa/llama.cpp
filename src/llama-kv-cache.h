@@ -438,6 +438,12 @@ private:
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
     std::vector<uint32_t> v_heads;
 
+    struct recent_cell {
+        uint32_t idx;
+        llama_pos pos;
+    };
+    std::unordered_map<llama_seq_id, std::vector<recent_cell>> recent_cells;
+
     // TODO: temporary until we refactor to be able to share the same cells between 2 kv caches [TAG_KV_CACHE_SHARE_CELLS]
     llama_kv_cache * other;
 
