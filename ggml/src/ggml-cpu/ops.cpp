@@ -21861,6 +21861,38 @@ void ggml_compute_forward_custom(
 
 // ggml_compute_forward_cross_entropy_loss
 
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+// OPT-179: AVX-512 row kernel for cross_entropy_loss: returns sum_i (x_i - max - lse) * y_i
+// (same per-element float math as the scalar path; double accumulation like ggml_vec_*).
+static double ggml_opt179_xent_row(int64_t n, const float * x, const float * y) {
+    __m512 vm = _mm512_set1_ps(-INFINITY);
+    int64_t i = 0;
+    for (; i <= n - 16; i += 16) vm = _mm512_max_ps(vm, _mm512_loadu_ps(x + i));
+    float mx = _mm512_reduce_max_ps(vm);
+    for (; i < n; ++i) mx = MAX(mx, x[i]);
+    const __m512 vmx = _mm512_set1_ps(mx);
+    __m512d a0 = _mm512_setzero_pd(), a1 = _mm512_setzero_pd();
+    for (i = 0; i <= n - 16; i += 16) {
+        const __m512 e = ggml_v_expf(_mm512_sub_ps(_mm512_loadu_ps(x + i), vmx));
+        a0 = _mm512_add_pd(a0, _mm512_cvtps_pd(_mm512_castps512_ps256(e)));
+        a1 = _mm512_add_pd(a1, _mm512_cvtps_pd(_mm512_extractf32x8_ps(e, 1)));
+    }
+    double sum = _mm512_reduce_add_pd(_mm512_add_pd(a0, a1));
+    for (; i < n; ++i) sum += (double) expf(x[i] - mx);
+    const float lse = (float) log(sum);
+    const __m512 vl = _mm512_set1_ps(lse);
+    a0 = _mm512_setzero_pd(); a1 = _mm512_setzero_pd();
+    for (i = 0; i <= n - 16; i += 16) {
+        const __m512 v = _mm512_mul_ps(_mm512_sub_ps(_mm512_sub_ps(_mm512_loadu_ps(x + i), vmx), vl), _mm512_loadu_ps(y + i));
+        a0 = _mm512_add_pd(a0, _mm512_cvtps_pd(_mm512_castps512_ps256(v)));
+        a1 = _mm512_add_pd(a1, _mm512_cvtps_pd(_mm512_extractf32x8_ps(v, 1)));
+    }
+    double r = _mm512_reduce_add_pd(_mm512_add_pd(a0, a1));
+    for (; i < n; ++i) r += (double) (((x[i] - mx) - lse) * y[i]);
+    return r;
+}
+#endif
+
 static void ggml_compute_forward_cross_entropy_loss_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -21896,9 +21928,24 @@ static void ggml_compute_forward_cross_entropy_loss_f32(
     const int64_t ir0 = dr*ith;
     const int64_t ir1 = MIN(ir0 + dr, nr);
 
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    static std::atomic<int> opt179_cached{-1};
+    const bool opt179 = !params->use_ref && ggml_opt_enabled(opt179_cached, "GGML_CPU_XENT_WIN_AVX512");
+#else
+    const bool opt179 = false;
+#endif
+
     for (int64_t i1 = ir0; i1 < ir1; ++i1) {
         const float * s0 = (const float *)((const char *) src0->data + i1*src0->nb[1]);
         const float * s1 = (const float *)((const char *) src1->data + i1*src1->nb[1]);
+
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+        if (opt179) {
+            sum_thread += (float) ggml_opt179_xent_row(nc, s0, s1);
+            continue;
+        }
+#endif
+        GGML_UNUSED(opt179);
 
 #ifndef NDEBUG
         for (int64_t i = 0; i < nc; ++i) {
