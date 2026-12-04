@@ -1805,6 +1805,86 @@ long long ggml_cpu_router_bf16_count(void) {
     return atomic_load_explicit(&ggml_cpu_router_bf16_hits, memory_order_relaxed);
 }
 
+// OPT-4 (GGML_CPU_SIBLING_GEMV=1, default OFF): sibling-GEMV src1 quant cache.
+//
+// Decode (ne[1]==1) wq/wk/wv and ffn_up/ffn_gate are consecutive MUL_MAT nodes reading the
+// SAME F32 activation. On the INF-70 D1 batch-1 path every thread converts the whole row into
+// its private slice wdata + ith*nbw1, so the sibling re-quantizes an identical row into the
+// identical slot. This per-thread cache lets the sibling reuse it.
+//
+// Safety: a hit requires that the ONLY thing this thread executed since the cached quantize
+// was that one MUL_MAT node. ggml_cpu_sib_seq is bumped (a) at every graph-eval entry, (b) at
+// every executed node / fused group / solo run in the graph loop -- by EVERY thread, including
+// the ones idling through a solo run whose thread 0 may have scribbled over all of wdata. NOPs
+// (VIEW/RESHAPE/...) and zero-element skips write neither wdata nor tensor data, so they do not
+// bump. The record is only taken when dst is the top-level node of the current seq (not a
+// mul_mat nested in a fused op / HC anchor / extra-buffer op) and only after the generic
+// vec_dot path returned normally. Key: src1 ptr, src1->data, ne[0..3], nb[1..3], vec_dot_type,
+// wdata, wsize, ith, nth. The cached node's dst range must not overlap src1's bytes.
+static bool ggml_cpu_sibling_gemv = false;   // set once in ggml_cpu_init(), read-only after
+
+#if defined(_MSC_VER)
+#define GGML_CPU_TLS_ATTR __declspec(thread)
+#else
+#define GGML_CPU_TLS_ATTR _Thread_local
+#endif
+
+static GGML_CPU_TLS_ATTR uint64_t                   ggml_cpu_sib_seq      = 1;
+static GGML_CPU_TLS_ATTR const struct ggml_tensor * ggml_cpu_sib_top_node = NULL;
+
+typedef struct {
+    uint64_t                   seq;     // ggml_cpu_sib_seq of the node that quantized; 0 = invalid
+    const struct ggml_tensor * src1;
+    const void *               data;
+    int64_t                    ne[4];
+    size_t                     nb[4];
+    enum ggml_type             vdt;
+    const void *               wdata;
+    size_t                     wsize;
+    int                        ith, nth;
+} ggml_cpu_sib_cache_t;
+
+static GGML_CPU_TLS_ATTR ggml_cpu_sib_cache_t ggml_cpu_sib_cache;
+
+static inline void ggml_cpu_sib_next(const struct ggml_tensor * top) {
+    ggml_cpu_sib_seq++;
+    ggml_cpu_sib_top_node = top;
+}
+
+static inline bool ggml_cpu_sib_ranges_overlap(const void * a, size_t na, const void * b, size_t nb) {
+    const uintptr_t a0 = (uintptr_t) a, b0 = (uintptr_t) b;
+    return a0 < b0 + nb && b0 < a0 + na;
+}
+
+static bool ggml_cpu_sib_hit(const struct ggml_compute_params * params, const struct ggml_tensor * dst,
+                             const struct ggml_tensor * src1, enum ggml_type vdt) {
+    const ggml_cpu_sib_cache_t * c = &ggml_cpu_sib_cache;
+    return ggml_cpu_sibling_gemv && dst == ggml_cpu_sib_top_node &&
+           c->seq != 0 && c->seq + 1 == ggml_cpu_sib_seq &&
+           c->src1 == src1 && c->data == src1->data && c->vdt == vdt &&
+           c->ne[0] == src1->ne[0] && c->ne[1] == src1->ne[1] && c->ne[2] == src1->ne[2] && c->ne[3] == src1->ne[3] &&
+           c->nb[1] == src1->nb[1] && c->nb[2] == src1->nb[2] && c->nb[3] == src1->nb[3] && c->nb[0] == src1->nb[0] &&
+           c->wdata == params->wdata && c->wsize == params->wsize &&
+           c->ith == params->ith && c->nth == params->nth;
+}
+
+static void ggml_cpu_sib_record(const struct ggml_compute_params * params, const struct ggml_tensor * dst,
+                                const struct ggml_tensor * src1, enum ggml_type vdt) {
+    ggml_cpu_sib_cache_t * c = &ggml_cpu_sib_cache;
+    c->seq = 0;
+    if (!ggml_cpu_sibling_gemv || dst != ggml_cpu_sib_top_node ||
+        ggml_cpu_sib_ranges_overlap(dst->data, ggml_nbytes(dst), src1->data, ggml_nbytes(src1))) {
+        return;
+    }
+    c->src1 = src1; c->data = src1->data; c->vdt = vdt;
+    for (int i = 0; i < 4; i++) { c->ne[i] = src1->ne[i]; c->nb[i] = src1->nb[i]; }
+    c->wdata = params->wdata; c->wsize = params->wsize;
+    c->ith = params->ith; c->nth = params->nth;
+    c->seq = ggml_cpu_sib_seq;
+}
+
+static _Atomic long long ggml_cpu_sib_hits = 0;
+
 void ggml_compute_forward_mul_mat(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -1954,6 +2034,7 @@ UseGgmlGemm1:;
          params->wsize >= (size_t) nth * ggml_row_size(vec_dot_type, ne10));
 
     const void * src1_wdata = params->wdata;
+    bool sib_quantized = false;   // OPT-4: this thread's private slice holds from_float(src1)
 
     if (src1->type != vec_dot_type) {
         char * wdata = params->wdata;
@@ -1971,7 +2052,15 @@ UseGgmlGemm1:;
         } else if (mm_batch1) {
             // ne11 == ne12 == ne13 == 1, so the whole of src1 is one row at offset 0.
             char * wdata_priv = wdata + (size_t) ith * nbw1;
-            from_float((const float *) src1->data, (void *) wdata_priv, ne10);
+            if (ggml_cpu_sib_hit(params, dst, src1, vec_dot_type)) {
+                // OPT-4: this thread's slice already holds from_float(src1) from the sibling node.
+                if (ith == 0) {
+                    atomic_fetch_add_explicit(&ggml_cpu_sib_hits, 1, memory_order_relaxed);
+                }
+            } else {
+                from_float((const float *) src1->data, (void *) wdata_priv, ne10);
+            }
+            sib_quantized = true;
             src1_wdata = wdata_priv;
         } else {
 
@@ -2083,6 +2172,11 @@ UseGgmlGemm2:;
         }
 
         current_chunk = atomic_fetch_add_explicit(&params->threadpool->current_chunk, 1, memory_order_relaxed);
+    }
+    if (sib_quantized) {
+        ggml_cpu_sib_record(params, dst, src1, vec_dot_type);
+    } else {
+        ggml_cpu_sib_cache.seq = 0;
     }
 #ifdef GGML_CPU_PROF
     if (mm_t0 != 0 && ith == 0) {
@@ -7586,6 +7680,10 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         /*.disable_rowexact =*/ cplan->disable_rowexact,
     };
 
+    // OPT-4: new graph evaluation = new generation; nothing quantized before survives.
+    ggml_cpu_sib_next(NULL);
+    ggml_cpu_sib_cache.seq = 0;
+
 #ifdef GGML_USE_OPENMP
     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p\n", state->ith, (const void *)cplan);
 #else
@@ -7679,6 +7777,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             ggml_get_unary_op(node) == GGML_UNARY_OP_SOFTPLUS &&
             node_n + 1 < cgraph->n_nodes && cgraph->nodes[node_n + 1]->op == GGML_OP_SQRT);
         if (ggml_cpu_tiny_solo && params.nth > 1 && ggml_cpu_node_is_solo(node) && !is_ds41_route_head) {
+            ggml_cpu_sib_next(NULL);   // OPT-4: solo run (possibly multi-node, thread 0 only) -> no reuse across it
             int last = node_n;
             for (;;) {
                 const int nx = ggml_cpu_next_exec_node(cgraph, last + 1);
@@ -7759,11 +7858,14 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
         // Try fused ops, fall back to normal compute
+        ggml_cpu_sib_next(NULL);   // OPT-4: fused group is never a cache producer/consumer
         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
         if (n_fused > 0) {
             node_n += n_fused;
         } else {
+            ggml_cpu_sib_top_node = node;   // same seq: try_fuse_ops returned 0 and computed nothing
             ggml_compute_forward(&params, node);
+            ggml_cpu_sib_top_node = NULL;
         }
 
 #ifdef GGML_CPU_PROF
@@ -8662,6 +8764,12 @@ void ggml_cpu_init(void) {
             // INF-70 CHAMPION-1: tiny-op barrier elision, DEFAULT ON; set the var to 0 to disable
             const char * env = getenv("GGML_TINY_SOLO");
             ggml_cpu_tiny_solo = (env == NULL || *env == '\0') ? true : (atoi(env) != 0);
+
+            const char * envs = getenv("GGML_CPU_SIBLING_GEMV");
+            ggml_cpu_sibling_gemv = (envs != NULL && *envs != '\0' && atoi(envs) != 0);   // OPT-4, default OFF
+            if (ggml_cpu_sibling_gemv) {
+                fprintf(stderr, "[ggml-cpu] OPT-4 GGML_CPU_SIBLING_GEMV=1: sibling GEMV src1 quant cache ON\n");
+            }
 
             const char * enve = getenv("GGML_EMPTY_SKIP");
             ggml_cpu_empty_skip = (enve == NULL || *enve == '\0') ? true : (atoi(enve) != 0);
