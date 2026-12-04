@@ -4709,10 +4709,24 @@ static void ggml_cpu_ssm_fwd_setup(struct ggml_threadpool * tp, struct ggml_cgra
                     for (int q = 0; q < tp->n_conv_fwd; q++) {
                         if (tp->conv_fwd[q].concat == m) {
                             const struct ggml_tensor * R = tp->conv_fwd[q].R;
-                            const int rpos = ggml_cpu_graph_find_back(g, k, R, g->n_nodes);
                             ok = R != NULL && R->src[0] != NULL &&
-                                 !ggml_cpu_ssm_fwd_reads(g, rpos < 0 ? k : rpos, R, 0, D, ns, nw, row_bytes) &&
-                                 !ggml_cpu_ssm_fwd_reads(g, rpos < 0 ? k : rpos, R, 1, D, ns, nw, row_bytes);
+                                 !ggml_cpu_ssm_fwd_reads(g, k, R, 0, D, ns, nw, row_bytes) &&
+                                 !ggml_cpu_ssm_fwd_reads(g, k, R, 1, D, ns, nw, row_bytes);
+                            break;
+                        }
+                    }
+                }
+                // a GDN_FWD node reads cache rows via its skipped GET_ROWS R_in and writes straight to dst_out
+                if (ok && (m->flags & GGML_CPU_TFLAG_GDN_FWD) != 0) {
+                    ok = false;
+                    for (int q = 0; q < tp->n_gdn_fwd; q++) {
+                        if (tp->gdn_fwd[q].gdn == m) {
+                            const struct ggml_tensor * R  = tp->gdn_fwd[q].R_in;
+                            const struct ggml_tensor * DO = tp->gdn_fwd[q].dst_out;
+                            ok = R != NULL && R->src[0] != NULL && DO != NULL && DO->data != NULL &&
+                                 !ggml_cpu_ssm_fwd_reads(g, k, R, 0, D, ns, nw, row_bytes) &&
+                                 !ggml_cpu_ssm_fwd_reads(g, k, R, 1, D, ns, nw, row_bytes) &&
+                                 !ggml_cpu_ssm_fwd_hits(D, ns, nw, row_bytes, (const char *) DO->data, ggml_nbytes(DO));
                             break;
                         }
                     }
