@@ -262,7 +262,7 @@ static __device__ __forceinline__ void gdn_sl_preq_emit(const gdn_sublayer_param
 //   block = (256, 1, 1)
 // -----------------------------------------------------------------------------
 
-template <int S_v, bool keep_rs_t, typename state_t, int C, bool NT>
+template <int S_v, bool keep_rs_t, typename state_t, int C, bool NT, bool SINGLE = false>
 __global__ void __launch_bounds__(GDN_SL_THREADS, 2)
 gdn_sublayer_cuda(const gdn_sublayer_params<state_t> p) {
     constexpr int TPB  = GDN_SL_THREADS; // 256
@@ -271,7 +271,7 @@ gdn_sublayer_cuda(const gdn_sublayer_params<state_t> p) {
     constexpr int CTAS = S_v / CPB;      // 1 or 2
     constexpr int RPL  = S_v / LPC;      // 16 (S_v=128) or 8 (S_v=64)
     constexpr int NCH  = RPL / 4;        // 4 or 2
-    constexpr int CH   = GDN_SL_CH;      // 8
+    constexpr int CH   = SINGLE ? 1 : GDN_SL_CH;      // 8
     constexpr int WARP = ggml_cuda_get_physical_warp_size();
     constexpr int NW   = TPB / WARP;     // 4 on gfx90a (wave64)
     constexpr int WPG  = S_v / WARP;     // 2 (S_v=128) or 1 (S_v=64) on gfx90a
@@ -285,8 +285,8 @@ gdn_sublayer_cuda(const gdn_sublayer_params<state_t> p) {
     __shared__ float v_s[CH][CPB];
     __shared__ float o_s[CH][CPB];
     __shared__ float kq_s[CH];
-    __shared__ float eg_s[GDN_SUBLAYER_TMAX];
-    __shared__ float b_s[GDN_SUBLAYER_TMAX];
+    __shared__ float eg_s[SINGLE ? 1 : GDN_SUBLAYER_TMAX];
+    __shared__ float b_s[SINGLE ? 1 : GDN_SUBLAYER_TMAX];
     __shared__ float red_s[CH][NW];
     __shared__ int   s_flag;
 
@@ -301,7 +301,8 @@ gdn_sublayer_cuda(const gdn_sublayer_params<state_t> p) {
     const int      col0     = (int) bidz * CPB;
     const int      col      = col0 + cl * C;
     const uint32_t hk       = fastmodulo(h_idx, p.hk_magic);
-    const int      n_tokens = p.n_tokens;
+    // WAVE11B: identical arithmetic and CTA mapping; only specialize the token extent.
+    const int      n_tokens = SINGLE ? 1 : p.n_tokens;
 
     const float * qkv_seq = p.qkv + (int64_t) sequence * p.qkv_s2;
     const int64_t conv_row = p.conv_idx ? (int64_t) p.conv_idx[sequence] : (int64_t) sequence;
@@ -968,26 +969,56 @@ static void gdn_sublayer_launch_typed(ggml_backend_cuda_context & ctx, const ggm
     cudaStream_t stream = ctx.stream();
     const bool keep_rs = an.K_state > 1;
 
+    static const bool wave11b = [] {
+        const char * e = getenv("GGML_HIP_GDN_WAVE11B");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    const bool single = wave11b && an.T == 1;
+
     if (an.S_v == 128) {
         if (ctas == 2) {
             if (keep_rs) {
-                gdn_sublayer_cuda<128, true,  state_t, 2, true ><<<grid, block, 0, stream>>>(p);
+                if (single) {
+                    gdn_sublayer_cuda<128, true,  state_t, 2, true , true><<<grid, block, 0, stream>>>(p);
+                } else {
+                    gdn_sublayer_cuda<128, true,  state_t, 2, true ><<<grid, block, 0, stream>>>(p);
+                }
             } else {
-                gdn_sublayer_cuda<128, false, state_t, 2, false><<<grid, block, 0, stream>>>(p);
+                if (single) {
+                    gdn_sublayer_cuda<128, false, state_t, 2, false, true><<<grid, block, 0, stream>>>(p);
+                } else {
+                    gdn_sublayer_cuda<128, false, state_t, 2, false><<<grid, block, 0, stream>>>(p);
+                }
             }
         } else {
             if (keep_rs) {
-                gdn_sublayer_cuda<128, true,  state_t, 4, true ><<<grid, block, 0, stream>>>(p);
+                if (single) {
+                    gdn_sublayer_cuda<128, true,  state_t, 4, true , true><<<grid, block, 0, stream>>>(p);
+                } else {
+                    gdn_sublayer_cuda<128, true,  state_t, 4, true ><<<grid, block, 0, stream>>>(p);
+                }
             } else {
-                gdn_sublayer_cuda<128, false, state_t, 4, false><<<grid, block, 0, stream>>>(p);
+                if (single) {
+                    gdn_sublayer_cuda<128, false, state_t, 4, false, true><<<grid, block, 0, stream>>>(p);
+                } else {
+                    gdn_sublayer_cuda<128, false, state_t, 4, false><<<grid, block, 0, stream>>>(p);
+                }
             }
         }
     } else {
         // S_v == 64: CTAS == 1 (C == 2, all 64 cols in one WG)
         if (keep_rs) {
-            gdn_sublayer_cuda<64, true,  state_t, 2, true ><<<grid, block, 0, stream>>>(p);
+            if (single) {
+                gdn_sublayer_cuda<64, true,  state_t, 2, true , true><<<grid, block, 0, stream>>>(p);
+            } else {
+                gdn_sublayer_cuda<64, true,  state_t, 2, true ><<<grid, block, 0, stream>>>(p);
+            }
         } else {
-            gdn_sublayer_cuda<64, false, state_t, 2, false><<<grid, block, 0, stream>>>(p);
+            if (single) {
+                gdn_sublayer_cuda<64, false, state_t, 2, false, true><<<grid, block, 0, stream>>>(p);
+            } else {
+                gdn_sublayer_cuda<64, false, state_t, 2, false><<<grid, block, 0, stream>>>(p);
+            }
         }
     }
     CUDA_CHECK(cudaGetLastError());

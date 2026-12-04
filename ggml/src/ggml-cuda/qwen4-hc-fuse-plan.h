@@ -93,6 +93,7 @@ struct ggml_cuda_q4hc_opts {
     bool    allow_q8 = true;
     int64_t max_t    = 8;
     bool    fold     = false;  // Wave9D
+    bool    fold_t   = false;  // Wave13C: also fold at 2 <= T <= 8 (k_q4hc_cmix6)
 };
 
 namespace ggml_q4hc_detail {
@@ -481,12 +482,13 @@ inline void fold_combines(const q4_ctx & c, ggml_cuda_q4hc_plan & plan, bool che
     for (auto & kv : plan.anchors) {
         const ggml_tensor *     m  = kv.first;
         ggml_cuda_q4hc_anchor & an = kv.second;
-        if (an.kind != Q4HC_MIX || an.T != 1 || an.R != 256) continue;
+        if (an.kind != Q4HC_MIX) continue;
+        if (an.T == 1 ? an.R != 256 : !(c.opts.fold_t && an.T <= 8)) continue;  // T > 1: Wave13C k_q4hc_cmix6
         auto ic = plan.anchors.find(an.x);
         if (ic == plan.anchors.end() || ic->second.kind != Q4HC_COMBINE || ic->second.folded) continue;
         const ggml_cuda_q4hc_anchor & cn = ic->second;
         const ggml_tensor * cd = ic->first;
-        if (cn.experts || cn.T != 1 || cn.E != an.E || cn.H != an.H || !ggml_is_contiguous(cd)) continue;
+        if (cn.experts || cn.T != an.T || cn.E != an.E || cn.H != an.H || !ggml_is_contiguous(cd)) continue;
         if (cn.inj->nb[0] != sizeof(float)) continue;
         const int cpos = c.pos.at(cd), mpos = c.pos.at(m);
         if (cpos >= mpos) continue;

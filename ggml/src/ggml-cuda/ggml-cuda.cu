@@ -46,6 +46,7 @@
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/moe-weighted-reduction.cuh"
 #include "ggml-cuda/norm.cuh"
+#include "ggml-cuda/q36-norm-w13b.cuh"
 #include "ggml-cuda/ak-tf2.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
@@ -5011,15 +5012,38 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                     if (snm.x->ne[1] == 1 && snm.w->ne[0] <= 2048 && (snm.w->ne[0] & 1023) == 0) {
                         ggml_cuda_q8_m1_preq_claim(*cuda_ctx, snm.dst_norm->data, (int) (snm.w->ne[0] / 32), &aq, &ad);
                     }
-                    k_moe_red_shexp_add_rms_norm_mul_f32<<<(unsigned) snm.x->ne[1], 512, 0, cuda_ctx->stream()>>>(
-                        (const float *) match.experts->data,
-                        match.expert_scale ? (const float *) match.expert_scale->data : nullptr,
-                        (const float *) match.weights->data,
-                        (const float *) snm.w->data, (const float *) snm.x->data,
-                        (const float *) snm.shexp_out->data, (const float *) snm.residual->data,
-                        (const float *) snm.norm_w->data,
-                        (float *) snm.dst_res->data, (float *) snm.dst_norm->data,
-                        (int) snm.w->ne[0], (int) match.experts->ne[1], snm.eps, aq, ad);
+                    if (snm.x->ne[1] == 1 && snm.w->ne[0] == 2048 && match.experts->ne[1] == 8 &&
+                            q36_norm_w13b_enabled() && GGML_CUDA_CC_IS_CDNA2(cc)) {
+                        bool wide = true;
+                        for (const ggml_tensor * out : { snm.dst_res, snm.dst_norm }) {
+                            for (const ggml_tensor * in : std::initializer_list<const ggml_tensor *> { match.experts, match.weights, snm.w, snm.x,
+                                                           snm.shexp_out, snm.residual, snm.norm_w }) {
+                                wide &= q36_norm_w13b_disjoint(out->data, ggml_nbytes(out), in->data, ggml_nbytes(in));
+                            }
+                            if (match.expert_scale != nullptr) {
+                                wide &= q36_norm_w13b_disjoint(out->data, ggml_nbytes(out),
+                                    match.expert_scale->data, ggml_nbytes(match.expert_scale));
+                            }
+                        }
+                        k_q36_moe_norm_w13b<<<wide ? 8 : 1, 256, 0, cuda_ctx->stream()>>>(
+                            (const float *) match.experts->data,
+                            match.expert_scale ? (const float *) match.expert_scale->data : nullptr,
+                            (const float *) match.weights->data,
+                            (const float *) snm.w->data, (const float *) snm.x->data,
+                            (const float *) snm.shexp_out->data, (const float *) snm.residual->data,
+                            (const float *) snm.norm_w->data,
+                            (float *) snm.dst_res->data, (float *) snm.dst_norm->data, snm.eps, aq, ad);
+                    } else {
+                        k_moe_red_shexp_add_rms_norm_mul_f32<<<(unsigned) snm.x->ne[1], 512, 0, cuda_ctx->stream()>>>(
+                            (const float *) match.experts->data,
+                            match.expert_scale ? (const float *) match.expert_scale->data : nullptr,
+                            (const float *) match.weights->data,
+                            (const float *) snm.w->data, (const float *) snm.x->data,
+                            (const float *) snm.shexp_out->data, (const float *) snm.residual->data,
+                            (const float *) snm.norm_w->data,
+                            (float *) snm.dst_res->data, (float *) snm.dst_norm->data,
+                            (int) snm.w->ne[0], (int) match.experts->ne[1], snm.eps, aq, ad);
+                    }
                     return total_nodes - 1;
                 }
             }

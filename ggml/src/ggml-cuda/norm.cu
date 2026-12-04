@@ -2,6 +2,7 @@
 #include "mmvq.cuh"
 #include "mmq-q8-m1.cuh"
 #include "q8-preq-emit.cuh"
+#include "q36-norm-w13b.cuh"
 #include "ak-tf2.cuh"
 #include <atomic>
 #include <cstdint>
@@ -1035,6 +1036,24 @@ void ggml_cuda_op_ak_add_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_te
         GGML_LOG_INFO("%s: AK-RF-27B-TAIL-FUSE G1 add+rms_norm+mul fused path ran (call 1, ncols=%d, nrows=%d)\n",
                       __func__, ncols, nrows);
     }
+
+#if defined(GGML_USE_HIP)
+    if (ncols == 2048 && nrows == 1 && ggml_nrows(w) == 1 && q36_norm_w13b_enabled() &&
+            GGML_CUDA_CC_IS_CDNA2(ggml_cuda_info().devices[ctx.device].cc)) {
+        bool wide = true;
+        for (const void * out : { (const void *) sum_d, (const void *) dst_d }) {
+            for (const void * in : { (const void *) a_d, (const void *) b_d, (const void *) w_d }) {
+                wide &= q36_norm_w13b_disjoint(out, 2048 * sizeof(float), in, 2048 * sizeof(float));
+            }
+        }
+        int32_t * aq = nullptr;
+        float * ad = nullptr;
+        ggml_cuda_q8_m1_preq_claim(ctx, dst_d, 2048 / 32, &aq, &ad);
+        k_q36_add_norm_w13b<<<wide ? 8 : 1, 1024, 0, stream>>>(a_d, b_d, sum_d, dst_d, w_d, eps, aq, ad);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+#endif
 
     if (ggml_nrows(w) == 4) {
         ak_add_rms_norm_mul_f32<1024, true><<<nrows, 1024, 32 * sizeof(float), stream>>>(

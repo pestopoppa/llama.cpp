@@ -1355,11 +1355,42 @@ static __global__ void flash_attn_combine_results(
     dst[tid] = fattn_div_rowsum(VKQ_numerator, VKQ_denominator);
 }
 
+// KV split count (gridDim.y) for the non-stream-k kernels: start at the occupancy limit and grow while the tail
+// efficiency of the last wave of blocks improves. Shared by launch_fattn and the Wave 11A exact-split mode.
+static int ggml_cuda_fattn_parallel_blocks(const int ntiles_dst, const int ntiles_KV, const int max_blocks_per_sm, const int nsm) {
+    // parallel_blocks must not be larger than what the tensor size allows:
+    int parallel_blocks = std::min(max_blocks_per_sm, ntiles_KV);
+
+    // If ntiles_total % blocks_per_wave != 0 then some efficiency is lost due to tail effects.
+    // Test whether parallel_blocks can be set to a higher value for better efficiency.
+    const int blocks_per_wave = nsm * max_blocks_per_sm;
+    int nwaves_best = 0;
+    int efficiency_percent_best = 0;
+    for (int parallel_blocks_test = parallel_blocks; parallel_blocks_test <= ntiles_KV; ++parallel_blocks_test) {
+        const int nblocks_total = ntiles_dst * parallel_blocks_test;
+        const int nwaves = (nblocks_total + blocks_per_wave - 1) / blocks_per_wave;
+        const int efficiency_percent = 100 * nblocks_total / (nwaves*blocks_per_wave);
+
+        // Stop trying configurations with more waves if we already have good efficiency to avoid excessive overhead.
+        if (efficiency_percent_best >= 95 && nwaves > nwaves_best) {
+            break;
+        }
+
+        if (efficiency_percent > efficiency_percent_best) {
+            nwaves_best = nwaves;
+            efficiency_percent_best = efficiency_percent;
+            parallel_blocks = parallel_blocks_test;
+        }
+    }
+    return parallel_blocks;
+}
+
 template <int DV, int ncols1, int ncols2>
 void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel, const int nwarps, const size_t nbytes_shared,
     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const int warp_size = WARP_SIZE,
-    const bool kv_skip_supported = true // false if the kernel cannot skip dead KV blocks (see flash_attn_mask_to_KV_live)
+    const bool kv_skip_supported = true, // false if the kernel cannot skip dead KV blocks (see flash_attn_mask_to_KV_live)
+    const int parallel_blocks_fixed = 0  // > 0: use this KV split count (clamped to ntiles_KV) instead of the heuristic
 ) {
     constexpr int ncols = ncols1 * ncols2;
 
@@ -1551,30 +1582,7 @@ void launch_fattn(
             dst_tmp_meta.alloc((size_t(blocks_num.x) * ncols * (2 + DV/2)));
         }
     } else {
-        // parallel_blocks must not be larger than what the tensor size allows:
-        parallel_blocks = std::min(parallel_blocks, ntiles_KV);
-
-        // If ntiles_total % blocks_per_wave != 0 then some efficiency is lost due to tail effects.
-        // Test whether parallel_blocks can be set to a higher value for better efficiency.
-        const int blocks_per_wave = nsm * max_blocks_per_sm;
-        int nwaves_best = 0;
-        int efficiency_percent_best = 0;
-        for (int parallel_blocks_test = parallel_blocks; parallel_blocks_test <= ntiles_KV; ++parallel_blocks_test) {
-            const int nblocks_total = ntiles_dst * parallel_blocks_test;
-            const int nwaves = (nblocks_total + blocks_per_wave - 1) / blocks_per_wave;
-            const int efficiency_percent = 100 * nblocks_total / (nwaves*blocks_per_wave);
-
-            // Stop trying configurations with more waves if we already have good efficiency to avoid excessive overhead.
-            if (efficiency_percent_best >= 95 && nwaves > nwaves_best) {
-                break;
-            }
-
-            if (efficiency_percent > efficiency_percent_best) {
-                nwaves_best = nwaves;
-                efficiency_percent_best = efficiency_percent;
-                parallel_blocks = parallel_blocks_test;
-            }
-        }
+        parallel_blocks = ggml_cuda_fattn_parallel_blocks(ntiles_dst, ntiles_KV, max_blocks_per_sm, nsm);
 
 #if defined(GGML_USE_HIP)
         // C8-1-LCATTN (b): single-token decode at long context reads the KV with too few blocks in flight (~8% of HBM peak
@@ -1600,6 +1608,10 @@ void launch_fattn(
             }
         }
 #endif // defined(GGML_USE_HIP)
+
+        if (parallel_blocks_fixed > 0) {
+            parallel_blocks = std::min(parallel_blocks_fixed, ntiles_KV);
+        }
 
         blocks_num.x = ntiles_x;
         blocks_num.y = parallel_blocks;
