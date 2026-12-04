@@ -7488,6 +7488,7 @@ private:
                     // inside its own loop (pre- or post-sampling, as the request asks).
                     accepted = sample_and_accept_dspark_serial(slot, serial_first.at(slot.id), want_probs || pit_diag ? &serial_probs : nullptr);
                     GGML_ASSERT(!want_probs || serial_probs.size() == accepted.size());
+                    common_speculative_log_round(spec.get(), slot.id, n_draft, accepted.size() - 1);
                 } else if (zos2_phase1 && zos2_pre.at(slot.id).valid) {
                     // GPU-ZOS-2 C3 phase 2: phase 1 cloned (unless lazy-save) and sampled exactly as the branch below
                     // would; want_probs is false and spec_exact is off under the overlap predicate
@@ -7496,6 +7497,7 @@ private:
                     accepted  = std::move(pre.accepted);
                     pre.valid = false;
                     slot.spec_i_batch.clear();
+                    common_speculative_log_round(spec.get(), slot.id, n_draft, accepted.size() - 1);
                 } else {
                     if (zos2.lazy_save && !zos2_need_save(slot, n_draft)) {
                         // GPU-ZOS-2 C1: no path below can read smpl_save this round -- the checkpoint restore needs
@@ -7549,6 +7551,7 @@ private:
                     }
                     }
                     slot.spec_i_batch.clear();
+                    common_speculative_log_round(spec.get(), slot.id, n_draft, accepted.size() - 1);
 
                     if (spec_exact == SPEC_EXACT_DROP || spec_exact == SPEC_EXACT_REDECODE) {
                         exact_handled = spec_exact_bonus(slot, accepted, smpl_save);
