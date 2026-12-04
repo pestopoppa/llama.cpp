@@ -12185,6 +12185,17 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
     static constexpr int Q_TILE_SZ  = ggml_fa_tile_config::Q;
     static constexpr int KV_TILE_SZ = ggml_fa_tile_config::KV;
 
+    // OPT-7 (default OFF): GGML_CPU_FA_SKIP_MASKED_BLOCKS=1 compacts, per KV tile, the query rows whose mask is
+    // all -INF over that tile out of both GEMMs, the softmax update and the V accumulation (dense-masked CSA2
+    // prefill: most (query, 64-KV block) pairs are dead even when the 64x64 tile is not). Rows are permuted in
+    // place (slot_row maps slot -> tile row); simd_gemm computes every C row independently with the same k-order,
+    // so each live row is bit-identical to the un-compacted path and a dead row is left untouched instead of
+    // receiving +0*V (exact for finite V).
+    static const bool fa_skip_masked_blocks = []() {
+        const char * e = getenv("GGML_CPU_FA_SKIP_MASKED_BLOCKS");
+        return e != nullptr && atoi(e) != 0;
+    }();
+
     int ir = ir0;
     while (ir < ir1) {
         // q indices for the start of this tile
@@ -12251,9 +12262,56 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
         memset(K_f32, 0, DK * KV_TILE_SZ * sizeof(float));
         memset(V32,   0, KV_TILE_SZ * DV * sizeof(float));
 
+        // OPT-7 slot permutation (identity unless fa_skip_masked_blocks compacts rows)
+        int slot_row[Q_TILE_SZ];
+        for (int s = 0; s < Q_TILE_SZ; ++s) {
+            slot_row[s] = s;
+        }
+        const bool compact_rows = fa_skip_masked_blocks && mask != nullptr;
+
         for (int64_t ic = 0; ic < nek1; ic += KV_TILE_SZ) {
             const int kv_tile = (int)std::min((int64_t)KV_TILE_SZ, nek1 - ic);
 
+            int gemm_rows = Q_TILE_SZ;  // rows (slots) fed to the GEMMs / softmax
+            int mask_rows = tile_rows;  // rows (slots) the mask is added to
+
+            if (compact_rows) {
+                // partition slots so rows with >= 1 non -INF mask value in [ic, ic + kv_tile) come first
+                int n_live = 0;
+                for (int s = 0; s < Q_TILE_SZ; ++s) {
+                    const int tq = slot_row[s];
+                    if (tq >= tile_rows) {
+                        continue;
+                    }
+                    const ggml_fp16_t * mp_row = (const ggml_fp16_t *)((const char *) mask->data + (iq1 + tq)*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]);
+                    if (ggml_fa_mask_run_is_neginf(mp_row + ic, kv_tile)) {
+                        continue;
+                    }
+                    if (s != n_live) {
+                        float * Qf = (float *) Q_q;
+                        std::swap_ranges(Qf + s * DK, Qf + (s + 1) * DK, Qf + n_live * DK);
+                        std::swap_ranges(VKQ32 + s * DV, VKQ32 + (s + 1) * DV, VKQ32 + n_live * DV);
+                        std::swap(M[s], M[n_live]);
+                        std::swap(S[s], S[n_live]);
+                        std::swap(slot_row[s], slot_row[n_live]);
+                    }
+                    ++n_live;
+                }
+                if (n_live == 0) {
+                    continue;
+                }
+                for (int s = 0; s < n_live; ++s) {
+                    const ggml_fp16_t * mp_row = (const ggml_fp16_t *)((const char *) mask->data + (iq1 + slot_row[s])*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]);
+                    for (int tk = 0; tk < kv_tile; tk++) {
+                        mask32[s * KV_TILE_SZ + tk] = slope * GGML_CPU_FP16_TO_FP32(mp_row[ic + tk]);
+                    }
+                    for (int tk = kv_tile; tk < KV_TILE_SZ; tk++) {
+                        mask32[s * KV_TILE_SZ + tk] = -INFINITY;
+                    }
+                }
+                gemm_rows = n_live;
+                mask_rows = n_live;
+            } else
             // skip the tile entirely if all the masks are -inf
             if (mask) {
                 // fast check on the raw fp16 values first (e.g. cells of other sequences in a unified KV cache)
@@ -12323,12 +12381,12 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                 }
             }
             memset(KQ, 0, Q_TILE_SZ * KV_TILE_SZ * sizeof(float));
-            simd_gemm(KQ, (const float *)Q_q, K_f32, Q_TILE_SZ, DK, KV_TILE_SZ);
-            ggml_vec_scale_f32(Q_TILE_SZ * KV_TILE_SZ, KQ, scale);
+            simd_gemm(KQ, (const float *)Q_q, K_f32, gemm_rows, DK, KV_TILE_SZ);
+            ggml_vec_scale_f32(gemm_rows * KV_TILE_SZ, KQ, scale);
 
             // Set padded KQ entries to -inf so softmax gives them zero weight
             if (kv_tile < KV_TILE_SZ) {
-                for (int tq = 0; tq < Q_TILE_SZ; tq++) {
+                for (int tq = 0; tq < gemm_rows; tq++) {
                     for (int tk = kv_tile; tk < KV_TILE_SZ; tk++) {
                         KQ[tq * KV_TILE_SZ + tk] = -INFINITY;
                     }
@@ -12336,17 +12394,17 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
             }
 
             if (logit_softcap != 0.0f) {
-                ggml_vec_tanh_f32(Q_TILE_SZ * KV_TILE_SZ, KQ, KQ);
-                ggml_vec_scale_f32(Q_TILE_SZ * KV_TILE_SZ, KQ, logit_softcap);
+                ggml_vec_tanh_f32(gemm_rows * KV_TILE_SZ, KQ, KQ);
+                ggml_vec_scale_f32(gemm_rows * KV_TILE_SZ, KQ, logit_softcap);
             }
 
             if (mask) {
-                ggml_vec_add_f32(tile_rows * KV_TILE_SZ, KQ, KQ, mask32);
+                ggml_vec_add_f32(mask_rows * KV_TILE_SZ, KQ, KQ, mask32);
             }
 
             bool skip[Q_TILE_SZ] = {};
 
-            for (int tq = 0; tq < Q_TILE_SZ; tq++) {
+            for (int tq = 0; tq < gemm_rows; tq++) {
                 float * kq_row = KQ + tq * KV_TILE_SZ;
 
                 float tile_max;
@@ -12381,19 +12439,22 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                     memcpy(V32 + tk * DV, v_data, DV * sizeof(float));
                 }
             }
-            for (int tq = 0; tq < Q_TILE_SZ; tq++) {
+            for (int tq = 0; tq < gemm_rows; tq++) {
                 if (skip[tq]) {
                     memset(KQ + tq * KV_TILE_SZ, 0, KV_TILE_SZ * sizeof(float));
                 }
             }
-            simd_gemm(VKQ32, KQ, V32, Q_TILE_SZ, KV_TILE_SZ, DV);
+            simd_gemm(VKQ32, KQ, V32, gemm_rows, KV_TILE_SZ, DV);
         }
 
-        // sinks (apply only to valid rows in the tile)
+        // sinks (apply only to valid rows in the tile); tq indexes slots, slot_row[tq] the tile row
         if (sinks) {
             const float s = ((float *)((char *) sinks->data))[h];
 
-            for (int tq = 0; tq < tile_rows; tq++) {
+            for (int tq = 0; tq < Q_TILE_SZ; tq++) {
+                if (slot_row[tq] >= tile_rows) {
+                    continue;
+                }
                 float ms = 1.0f;
                 float vs = 1.0f;
 
@@ -12408,13 +12469,16 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
             }
         }
 
-        for (int tq = 0; tq < tile_rows; tq++) {
+        for (int tq = 0; tq < Q_TILE_SZ; tq++) {
+            if (slot_row[tq] >= tile_rows) {
+                continue;
+            }
             // V /= S
             const float S_inv = S[tq] == 0.0f ? 0.0f : 1.0f / S[tq];
             ggml_vec_scale_f32(DV, VKQ32 + tq * DV, S_inv);
 
             // dst indices
-            const int i1 = iq1 + tq;
+            const int i1 = iq1 + slot_row[tq];
             const int i2 = iq2;
             const int i3 = iq3;
 
@@ -13486,7 +13550,15 @@ static bool ggml_cpu_try_flash_attn_ext_mqa512_f16(
     int64_t n_splits = 1;
     if (n_groups < nth && n_tot >= 256) {
         // Use ceil(nth / n_groups) so nt = 2..11 on 48T/96T engages all cores (fallback to floor if scratch is tight)
-        const int64_t max_sp = std::min<int64_t>(16, (n_tot + 127) / 128);
+        // OPT-7 (default OFF): GGML_CPU_FA_KV_SPLIT64=1 allows 64-row KV splits (cap 32) instead of 128 (cap 16)
+        // so sparse decode/verify (n_tot = 128 + 512 = 640) fills 48T/96T: nt=1 -> 6 splits @48T, 10 @96T.
+        // Changes the partial-merge grouping -> deterministic for fixed nth but NOT bit-identical to SPLIT64=0.
+        static const bool kv_split64 = []() {
+            const char * e = getenv("GGML_CPU_FA_KV_SPLIT64");
+            return e != nullptr && atoi(e) != 0;
+        }();
+        const int64_t max_sp = kv_split64 ? std::min<int64_t>(32, (n_tot + 63) / 64)
+                                          : std::min<int64_t>(16, (n_tot + 127) / 128);
         int64_t cand = std::min<int64_t>((nth + n_groups - 1) / n_groups, max_sp);
         size_t  need = (size_t) (n_groups * 8 * cand * PARTIAL_STRIDE) * sizeof(float);
         if (cand >= 2 && need > params->wsize) {
