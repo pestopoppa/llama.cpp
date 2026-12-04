@@ -4091,12 +4091,62 @@ static int ggml_cpu_graph_find_back(const struct ggml_cgraph * g, int from, cons
     return -1;
 }
 
-static void ggml_cpu_conv_fwd_setup(struct ggml_threadpool * tp, struct ggml_cgraph * g) {
+// OPT-243 (GGML_CPU_GRAPH_SETUP_FUSE=1, default OFF): one pre-pass over g->nodes collects, in graph order,
+// the indices of the only ops each serial setup pass can act on (CONCAT, GATED_DELTA_NET, SSM_SCAN,
+// FLASH_ATTN_EXT) plus MEAN_D1 presence (the HC planner's precondition). Each setup then visits just its
+// list (same order, same per-node body) and hc_fuse_setup is skipped when no MEAN_D1 exists (its planner
+// returns no anchors then, so *plan_slot stays NULL either way). Rebuilt every compute: no cached state.
+// A list that overflows its cap falls back to the full scan (list == NULL).
+#define GGML_CPU_SETUP_SCAN_CAP 1024
+struct ggml_cpu_setup_scan {
+    int  n_concat, n_gdn, n_ssm, n_fa;
+    bool has_mean_d1;
+    int  concat[GGML_CPU_SETUP_SCAN_CAP];
+    int  gdn   [GGML_CPU_SETUP_SCAN_CAP];
+    int  ssm   [GGML_CPU_SETUP_SCAN_CAP];
+    int  fa    [GGML_CPU_SETUP_SCAN_CAP];
+};
+
+static int ggml_cpu_graph_setup_fuse_enabled(void) {
+    static atomic_int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_GRAPH_SETUP_FUSE");
+        v = (e != NULL && atoi(e) != 0) ? 1 : 0;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
+    }
+    return v;
+}
+
+static void ggml_cpu_setup_scan_build(struct ggml_cpu_setup_scan * sc, const struct ggml_cgraph * g) {
+    int nc = 0, ng = 0, ns = 0, nf = 0;
+    bool md = false;
+    for (int i = 0; i < g->n_nodes; i++) {
+        switch (g->nodes[i]->op) {
+            case GGML_OP_CONCAT:          if (nc < GGML_CPU_SETUP_SCAN_CAP) { sc->concat[nc] = i; } nc++; break;
+            case GGML_OP_GATED_DELTA_NET: if (ng < GGML_CPU_SETUP_SCAN_CAP) { sc->gdn[ng]    = i; } ng++; break;
+            case GGML_OP_SSM_SCAN:        if (ns < GGML_CPU_SETUP_SCAN_CAP) { sc->ssm[ns]    = i; } ns++; break;
+            case GGML_OP_FLASH_ATTN_EXT:  if (nf < GGML_CPU_SETUP_SCAN_CAP) { sc->fa[nf]     = i; } nf++; break;
+            case GGML_OP_MEAN_D1:         md = true; break;
+            default: break;
+        }
+    }
+    sc->n_concat = nc; sc->n_gdn = ng; sc->n_ssm = ns; sc->n_fa = nf;
+    sc->has_mean_d1 = md;
+}
+
+// loop helpers: ix == NULL -> full scan (original behaviour); else visit listed node indices in order
+#define GGML_CPU_SETUP_N(ix, n_ix, g)    ((ix) ? (n_ix) : (g)->n_nodes)
+#define GGML_CPU_SETUP_I(ix, k)          ((ix) ? (ix)[k] : (k))
+#define GGML_CPU_SETUP_LIST(sc, arr, n)  ((sc) && (sc)->n <= GGML_CPU_SETUP_SCAN_CAP ? (sc)->arr : NULL)
+
+static void ggml_cpu_conv_fwd_setup(struct ggml_threadpool * tp, struct ggml_cgraph * g, const int * sidx, int n_sidx) {
     tp->n_conv_fwd = 0;
     if (!ggml_cpu_conv_state_fwd) {
         return;
     }
-    for (int i = 0; i < g->n_nodes && tp->n_conv_fwd < GGML_CONV_FWD_MAX; i++) {
+    for (int k_ = 0; k_ < GGML_CPU_SETUP_N(sidx, n_sidx, g) && tp->n_conv_fwd < GGML_CONV_FWD_MAX; k_++) {
+        const int i = GGML_CPU_SETUP_I(sidx, k_);
         struct ggml_tensor * C = g->nodes[i];
         if (C->op != GGML_OP_CONCAT || (C->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_get_op_params_i32(C, 0) != 0 ||
             C->type != GGML_TYPE_F32 || C->src[0] == NULL || C->src[1] == NULL || C->src[1]->type != GGML_TYPE_F32) {
@@ -4195,12 +4245,14 @@ static const struct ggml_tensor * ggml_cpu_strip_views(const struct ggml_tensor 
 // Wave10: When FA_SPARSE_TOPK handles a QSA FLASH_ATTN_EXT node (reading src[5]=top_k and src[6]=base_mask
 // directly), the 4-op O(n_kv) dense mask build chain FILL(-inf) -> SET_ROWS(FILL(0), top_k) -> ADD(base_mask)
 // feeding src[3] is completely dead. Elide those 4 nodes (48 ops + 48 barriers/tok on Q38FN) safely.
-static void ggml_cpu_qsa_mask_elide_setup(struct ggml_threadpool * tp, struct ggml_cgraph * g, const struct ggml_cplan * cplan) {
+static void ggml_cpu_qsa_mask_elide_setup(struct ggml_threadpool * tp, struct ggml_cgraph * g, const struct ggml_cplan * cplan,
+                                          const int * sidx, int n_sidx) {
     tp->n_qsa_skip = 0;
     if (!cplan || cplan->use_ref || !ggml_cpu_fa_sparse_topk_enabled_c()) {
         return;
     }
-    for (int i = 0; i < g->n_nodes; i++) {
+    for (int k_ = 0; k_ < GGML_CPU_SETUP_N(sidx, n_sidx, g); k_++) {
+        const int i = GGML_CPU_SETUP_I(sidx, k_);
         const struct ggml_tensor * fa = g->nodes[i];
         if (fa->op != GGML_OP_FLASH_ATTN_EXT) continue;
         const struct ggml_tensor * q    = fa->src[0];
@@ -4286,7 +4338,8 @@ long long ggml_cpu_conv_state_fwd_count(void) {
 // Wave 20A (GGML_CPU_GDN_STATE_FWD, default ON, =0 disables):
 //   1) Forward GDN input state read straight from ssm_states_all (eliding GET_ROWS, -216 MiB/tok & -36 bar/tok)
 //   2) On K==1 (!keep, !replay, !src_snap), write GDN output state directly to ssm_states_all (eliding CPY, -216 MiB/tok & -36 bar/tok)
-static void ggml_cpu_gdn_fwd_setup(struct ggml_threadpool * tp, struct ggml_cgraph * g, const struct ggml_cplan * cplan) {
+static void ggml_cpu_gdn_fwd_setup(struct ggml_threadpool * tp, struct ggml_cgraph * g, const struct ggml_cplan * cplan,
+                                   const int * sidx, int n_sidx) {
     tp->n_gdn_fwd = 0;
     static int gdn_state_fwd_cached = -1;
     if (gdn_state_fwd_cached < 0) {
@@ -4296,7 +4349,8 @@ static void ggml_cpu_gdn_fwd_setup(struct ggml_threadpool * tp, struct ggml_cgra
     if (!gdn_state_fwd_cached || (cplan && cplan->use_ref)) {
         return;
     }
-    for (int i = 0; i < g->n_nodes && tp->n_gdn_fwd < 128; i++) {
+    for (int k_ = 0; k_ < GGML_CPU_SETUP_N(sidx, n_sidx, g) && tp->n_gdn_fwd < 128; k_++) {
+        const int i = GGML_CPU_SETUP_I(sidx, k_);
         struct ggml_tensor * G = g->nodes[i];
         if (G->op != GGML_OP_GATED_DELTA_NET || (G->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
             G->type != GGML_TYPE_F32 || G->src[0] == NULL || G->src[2] == NULL || G->src[5] == NULL) {
@@ -4616,7 +4670,8 @@ long long ggml_cpu_ssm_state_fwd_count(void) {
     return atomic_load_explicit(&ggml_cpu_ssm_fwd_total, memory_order_relaxed);
 }
 
-static void ggml_cpu_ssm_fwd_setup(struct ggml_threadpool * tp, struct ggml_cgraph * g, const struct ggml_cplan * cplan) {
+static void ggml_cpu_ssm_fwd_setup(struct ggml_threadpool * tp, struct ggml_cgraph * g, const struct ggml_cplan * cplan,
+                                   const int * sidx, int n_sidx) {
     tp->n_ssm_fwd = 0;
     static atomic_int ssm_state_fwd_cached = -1;
     int en = atomic_load_explicit(&ssm_state_fwd_cached, memory_order_relaxed);
@@ -4629,7 +4684,8 @@ static void ggml_cpu_ssm_fwd_setup(struct ggml_threadpool * tp, struct ggml_cgra
         return;
     }
     const uint32_t skipf = GGML_CPU_TFLAG_CONV_SKIP | GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR;
-    for (int i = 0; i < g->n_nodes && tp->n_ssm_fwd < 128; i++) {
+    for (int k_ = 0; k_ < GGML_CPU_SETUP_N(sidx, n_sidx, g) && tp->n_ssm_fwd < 128; k_++) {
+        const int i = GGML_CPU_SETUP_I(sidx, k_);
         struct ggml_tensor * G = g->nodes[i];
         if (G->op != GGML_OP_SSM_SCAN || (G->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
             (G->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || (G->flags & skipf) != 0 ||
@@ -11239,16 +11295,28 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         threadpool->ec               = GGML_STATUS_SUCCESS;
     }
 
+    // OPT-243 (GGML_CPU_GRAPH_SETUP_FUSE=1): single op-index pre-pass feeding the setup passes below
+    struct ggml_cpu_setup_scan * sc = NULL;
+    if (!cplan->use_ref && ggml_cpu_graph_setup_fuse_enabled()) {
+        static _Thread_local struct ggml_cpu_setup_scan sc_tls;
+        sc = &sc_tls;
+        ggml_cpu_setup_scan_build(sc, cgraph);
+    }
+
     // AK-CPU-CONV-STATE-FWD: single-threaded plan-time forwarding analysis (no-op with the knob off)
-    ggml_cpu_conv_fwd_setup(threadpool, cgraph);
+    ggml_cpu_conv_fwd_setup(threadpool, cgraph, GGML_CPU_SETUP_LIST(sc, concat, n_concat), sc ? sc->n_concat : 0);
     // Wave 20A (GGML_CPU_GDN_STATE_FWD): direct ssm_states_all read & K=1 write-back
-    ggml_cpu_gdn_fwd_setup(threadpool, cgraph, cplan);
+    ggml_cpu_gdn_fwd_setup(threadpool, cgraph, cplan, GGML_CPU_SETUP_LIST(sc, gdn, n_gdn), sc ? sc->n_gdn : 0);
     // OPT-131 (GGML_CPU_MAMBA2_STATE_FWD=1): SSM_SCAN writes its output state straight into the cache
-    ggml_cpu_ssm_fwd_setup(threadpool, cgraph, cplan);
+    ggml_cpu_ssm_fwd_setup(threadpool, cgraph, cplan, GGML_CPU_SETUP_LIST(sc, ssm, n_ssm), sc ? sc->n_ssm : 0);
     // Wave10: elide dead QSA FILL/SET_ROWS/ADD mask chains when FA_SPARSE_TOPK consumes src[5]/src[6]
-    ggml_cpu_qsa_mask_elide_setup(threadpool, cgraph, cplan);
+    ggml_cpu_qsa_mask_elide_setup(threadpool, cgraph, cplan, GGML_CPU_SETUP_LIST(sc, fa, n_fa), sc ? sc->n_fa : 0);
     // C25-CPU-HC-FUSE: single-threaded hyper-connection seam fusion plan (no-op with the knob off)
-    ggml_cpu_hc_fuse_setup(&threadpool->hc_plan, cgraph);
+    if (sc && !sc->has_mean_d1) {
+        threadpool->hc_plan = NULL; // HC planner needs a MEAN_D1 node: no anchors possible -> identical NULL plan
+    } else {
+        ggml_cpu_hc_fuse_setup(&threadpool->hc_plan, cgraph);
+    }
     // Workers rebuild the dispatch flags after all forwarding and fusion setup scans.
     threadpool->dplan = NULL;
     if (ggml_cpu_graph_dispatch_plan_enabled() && !cplan->use_ref && cgraph->n_nodes > 0) {
