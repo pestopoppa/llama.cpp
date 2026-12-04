@@ -1821,6 +1821,174 @@ static void mul_mat_iq3_k_r4_q8_k(int n, const void * vx, size_t bx, const DataI
     }
 }
 
+#if defined(HAVE_FANCY_SIMD) && defined(__F16C__) && defined(__FMA__)
+#define IQK_HAVE_IQ23K_R4_ZMM 1
+
+// Each ZMM half preserves the YMM lane layout and FP accumulation order.
+static bool iqk_iq23k_r4_zmm_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * s = getenv("GGML_IQK_IQ23K_R4_ZMM");
+        v = (s && std::strcmp(s, "1") == 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+template <bool is_iq3, int nrc_y>
+static void mul_mat_iq23_k_r4_q8_k_zmm(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
+    GGML_ASSERT(nrc_x%4 == 0);
+    Q8<nrc_y, block_q8_K> q8(info);
+    const __m512i m4  = _mm512_set1_epi8(0xf);
+    const __m512i ms  = _mm512_set1_epi8(is_iq3 ? 8 : 4);
+    const __m512i m03 = _mm512_set1_epi8(0x03);
+    const __m512i m04 = _mm512_set1_epi8(0x04);
+    const __m512i smask = _mm512_broadcast_i64x4(_mm256_set_epi64x(0x0808080808080808, 0x0404040404040404, 0x0202020202020202, 0x0101010101010101));
+    const __m512i shift_shuffle = _mm512_broadcast_i64x4(_mm256_set_epi64x(0x0707070706060606, 0x0505050504040404, 0x0303030302020202, 0x0101010100000000));
+    static const uint8_t k_shuff[16] = {0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15};
+    const __m512i shuff = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)k_shuff));
+    __m512i values;
+    if constexpr (is_iq3) {
+        values = _mm512_add_epi8(_mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)iq3nl_values)), _mm512_set1_epi8(64));
+    } else {
+        static const uint8_t kvalues_iq2nl[16] = {1, 19, 33, 49, 6, 24, 38, 54, 1, 19, 33, 49, 6, 24, 38, 54};
+        values = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)kvalues_iq2nl));
+    }
+    const __m512i perm_lo_hi = _mm512_setr_epi64(0, 1, 4, 5, 2, 3, 6, 7);
+    const __m512i perm_pair  = _mm512_setr_epi64(0, 4, 1, 5, 2, 6, 3, 7);
+    const __m512i perm_s13   = _mm512_setr_epi64(0, 1, 8, 9, 4, 5, 12, 13);
+    const __m512i perm_s24   = _mm512_setr_epi64(2, 3, 10, 11, 6, 7, 14, 15);
+    const __m512i vmin = _mm512_set1_epi16(is_iq3 ? -64 : -32);
+    using block_type = std::conditional_t<is_iq3, block_iq3_k_r4, block_iq2_k_r4>;
+    const int nbl = n / QK_K;
+    __m512  acc[nrc_y];
+    __m512i isum[nrc_y];
+    __m512i qx[4];
+    alignas(64) uint64_t st[16];
+    const int nrc_x8 = nrc_x & ~7;
+    for (int ix = 0; ix < nrc_x8; ix += 8) {
+        const char * ca = (const char *)vx + (ix+0)*bx;
+        const char * cb = (const char *)vx + (ix+4)*bx;
+        for (int iy = 0; iy < nrc_y; ++iy) acc[iy] = _mm512_setzero_ps();
+        for (int ibl = 0; ibl < nbl; ++ibl) {
+            const auto & a = ((const block_type *)ca)[ibl];
+            const auto & b = ((const block_type *)cb)[ibl];
+            const uint8_t * sa;
+            const uint8_t * sb;
+            if constexpr (is_iq3) {
+                sa = a.scales_l;
+                sb = b.scales_l;
+            } else {
+                sa = a.scales;
+                sb = b.scales;
+            }
+            uint64_t dA, dB, xA, xB;
+            memcpy(&dA, a.d, 8);
+            memcpy(&dB, b.d, 8);
+            memcpy(&xA, a.extra, 8);
+            memcpy(&xB, b.extra, 8);
+            auto d4 = _mm512_cvtph_ps(_mm256_set_epi64x(dB, dB, dA, dA));
+            auto extra = _mm512_set_epi64(xB, xB, xB, xB, xA, xA, xA, xA);
+            auto slbits = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *)sa)),
+                    _mm256_loadu_si256((const __m256i *)sb), 1);
+            __m512i i8s1, i8s2;
+            if constexpr (is_iq3) {
+                auto sl1 = _mm512_add_epi8(_mm512_slli_epi16(_mm512_and_si512(slbits, m4), 1), _mm512_set1_epi8(1));
+                auto sl2 = _mm512_add_epi8(_mm512_slli_epi16(_mm512_and_si512(_mm512_srli_epi16(slbits, 4), m4), 1), _mm512_set1_epi8(1));
+                uint64_t hA, hB;
+                memcpy(&hA, a.scales_h, 8);
+                memcpy(&hB, b.scales_h, 8);
+                auto sh = _mm512_set_epi64(hB, hB, hB, hB, hA, hA, hA, hA);
+                auto k1 = _mm512_test_epi8_mask(sh, smask);
+                auto k2 = _mm512_test_epi8_mask(_mm512_srli_epi16(sh, 4), smask);
+                i8s1 = _mm512_mask_sub_epi8(sl1, k1, _mm512_setzero_si512(), sl1);
+                i8s2 = _mm512_mask_sub_epi8(sl2, k2, _mm512_setzero_si512(), sl2);
+            } else {
+                i8s1 = _mm512_add_epi8(_mm512_and_si512(slbits, m4), _mm512_set1_epi8(-8));
+                i8s2 = _mm512_add_epi8(_mm512_and_si512(_mm512_srli_epi16(slbits, 4), m4), _mm512_set1_epi8(-8));
+            }
+            _mm512_store_si512((__m512i *)st + 0, _mm512_permutexvar_epi64(perm_pair, i8s1));
+            _mm512_store_si512((__m512i *)st + 1, _mm512_permutexvar_epi64(perm_pair, i8s2));
+            {
+                // Minimum correction for both independent R4 groups.
+                auto p1 = _mm512_permutexvar_epi64(perm_lo_hi, i8s1);
+                auto p2 = _mm512_permutexvar_epi64(perm_lo_hi, i8s2);
+                auto t1 = _mm512_shuffle_epi8(_mm512_cvtepi8_epi16(_mm512_castsi512_si256(p1)), shuff);
+                auto t2 = _mm512_shuffle_epi8(_mm512_cvtepi8_epi16(_mm512_extracti64x4_epi64(p1, 1)), shuff);
+                auto t3 = _mm512_shuffle_epi8(_mm512_cvtepi8_epi16(_mm512_castsi512_si256(p2)), shuff);
+                auto t4 = _mm512_shuffle_epi8(_mm512_cvtepi8_epi16(_mm512_extracti64x4_epi64(p2, 1)), shuff);
+                auto s1 = _mm512_mullo_epi16(vmin, _mm512_permutex2var_epi64(t1, perm_s13, t3));
+                auto s2 = _mm512_mullo_epi16(vmin, _mm512_permutex2var_epi64(t1, perm_s24, t3));
+                auto s3 = _mm512_mullo_epi16(vmin, _mm512_permutex2var_epi64(t2, perm_s13, t4));
+                auto s4 = _mm512_mullo_epi16(vmin, _mm512_permutex2var_epi64(t2, perm_s24, t4));
+                for (int iy = 0; iy < nrc_y; ++iy) {
+                    auto bsums = _mm512_broadcast_i64x4(q8.load_bsums(iy, ibl));
+                    auto s = _mm512_dpwssd_epi32(_mm512_setzero_si512(), s1, _mm512_shuffle_epi32(bsums, _MM_PERM_AAAA));
+                    s = _mm512_dpwssd_epi32(s, s2, _mm512_shuffle_epi32(bsums, _MM_PERM_BBBB));
+                    s = _mm512_dpwssd_epi32(s, s3, _mm512_shuffle_epi32(bsums, _MM_PERM_CCCC));
+                    isum[iy] = _mm512_dpwssd_epi32(s, s4, _mm512_shuffle_epi32(bsums, _MM_PERM_DDDD));
+                }
+            }
+            for (int ib = 0; ib < QK_K/32; ++ib) {
+                auto scales = _mm512_cvtepi8_epi32(_mm_load_si128((const __m128i *)(st + 2*ib)));
+                auto lb = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *)a.qs + ib)),
+                        _mm256_loadu_si256((const __m256i *)b.qs + ib), 1);
+                auto shift = _mm512_and_si512(ms, _mm512_slli_epi16(extra, is_iq3 ? 3 : 2)); extra = _mm512_srli_epi16(extra, 1);
+                shift = _mm512_shuffle_epi8(shift, shift_shuffle);
+                if constexpr (is_iq3) {
+                    auto ha = _mm_loadu_si128((const __m128i *)a.qh + ib);
+                    auto hb128 = _mm_loadu_si128((const __m128i *)b.qh + ib);
+                    auto h = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_broadcastsi128_si256(ha)), _mm256_broadcastsi128_si256(hb128), 1);
+                    auto hb = _mm512_mask_slli_epi16(h, 0x00FF00FF, h, 4);
+                    qx[0] = _mm512_or_si512(_mm512_and_si512(lb, m03),                       _mm512_and_si512(m04, _mm512_srli_epi16(hb, 2)));
+                    qx[1] = _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(lb, 2), m03), _mm512_and_si512(m04, _mm512_srli_epi16(hb, 3)));
+                    qx[2] = _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(lb, 4), m03), _mm512_and_si512(m04, _mm512_srli_epi16(hb, 4)));
+                    qx[3] = _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(lb, 6), m03), _mm512_and_si512(m04, _mm512_srli_epi16(hb, 5)));
+                } else {
+                    qx[0] = _mm512_and_si512(lb, m03);
+                    qx[1] = _mm512_and_si512(_mm512_srli_epi16(lb, 2), m03);
+                    qx[2] = _mm512_and_si512(_mm512_srli_epi16(lb, 4), m03);
+                    qx[3] = _mm512_and_si512(_mm512_srli_epi16(lb, 6), m03);
+                }
+                qx[0] = _mm512_shuffle_epi8(values, _mm512_add_epi8(qx[0], shift));
+                qx[1] = _mm512_shuffle_epi8(values, _mm512_add_epi8(qx[1], shift));
+                qx[2] = _mm512_shuffle_epi8(values, _mm512_add_epi8(qx[2], shift));
+                qx[3] = _mm512_shuffle_epi8(values, _mm512_add_epi8(qx[3], shift));
+                for (int iy = 0; iy < nrc_y; ++iy) {
+                    auto y = _mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i*)q8.y[iy][ibl].qs+ib));
+                    auto sumi = _mm512_dpbusd_epi32(_mm512_setzero_si512(), qx[0], _mm512_shuffle_epi32(y, _MM_PERM_AAAA));
+                    sumi = _mm512_dpbusd_epi32(sumi, qx[1], _mm512_shuffle_epi32(y, _MM_PERM_BBBB));
+                    sumi = _mm512_dpbusd_epi32(sumi, qx[2], _mm512_shuffle_epi32(y, _MM_PERM_CCCC));
+                    sumi = _mm512_dpbusd_epi32(sumi, qx[3], _mm512_shuffle_epi32(y, _MM_PERM_DDDD));
+                    isum[iy] = _mm512_add_epi32(isum[iy], _mm512_mullo_epi32(scales, sumi));
+                }
+            }
+            for (int iy = 0; iy < nrc_y; ++iy) {
+                acc[iy] = _mm512_fmadd_ps(_mm512_mul_ps(d4, _mm512_set1_ps(q8.scale(iy, ibl))), _mm512_cvtepi32_ps(isum[iy]), acc[iy]);
+            }
+        }
+        for (int iy = 0; iy < nrc_y; ++iy) {
+            auto lo = _mm512_shuffle_f32x4(acc[iy], acc[iy], 0x08);
+            auto hi = _mm512_shuffle_f32x4(acc[iy], acc[iy], 0x0d);
+            info.store(ix, iy, _mm256_add_ps(_mm512_castps512_ps256(lo), _mm512_castps512_ps256(hi)));
+        }
+    }
+    if (nrc_x8 < nrc_x) {
+        DataInfo tail = info;
+        tail.s += nrc_x8;
+        if constexpr (is_iq3) mul_mat_iq3_k_r4_q8_k<nrc_y>(n, (const char *)vx + nrc_x8*bx, bx, tail, nrc_x - nrc_x8);
+        else                  mul_mat_iq2_k_r4_q8_k<nrc_y>(n, (const char *)vx + nrc_x8*bx, bx, tail, nrc_x - nrc_x8);
+    }
+}
+template <int nrc_y> static void mul_mat_iq2_k_r4_q8_k_zmm(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
+    mul_mat_iq23_k_r4_q8_k_zmm<false, nrc_y>(n, vx, bx, info, nrc_x);
+}
+template <int nrc_y> static void mul_mat_iq3_k_r4_q8_k_zmm(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
+    mul_mat_iq23_k_r4_q8_k_zmm<true, nrc_y>(n, vx, bx, info, nrc_x);
+}
+#endif
+
 template <int nrc_y>
 static void mul_mat_iq4_k_r4_q8_k(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
     GGML_ASSERT(nrc_x%4 == 0);
@@ -3710,9 +3878,19 @@ bool iqk_set_kernels_iqk_quants(int ne00, int typeA, int typeB, std::array<mul_m
             break;
         case GGML_TYPE_IQ2_K_R4:
             IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_iq2_k_r4_q8_k, kernels);
+#ifdef IQK_HAVE_IQ23K_R4_ZMM
+            if (iqk_iq23k_r4_zmm_enabled()) {
+                IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_iq2_k_r4_q8_k_zmm, kernels);
+            }
+#endif
             break;
         case GGML_TYPE_IQ3_K_R4:
             IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_iq3_k_r4_q8_k, kernels);
+#ifdef IQK_HAVE_IQ23K_R4_ZMM
+            if (iqk_iq23k_r4_zmm_enabled()) {
+                IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_iq3_k_r4_q8_k_zmm, kernels);
+            }
+#endif
 #ifdef HAVE_FANCY_SIMD
             func16 = mul_mat_iq3_k_r4_q8_k<16>;
 #endif
