@@ -1155,6 +1155,13 @@ extern "C" {
     // returns NULL for invalid ids.
     LLAMA_API float * llama_get_logits_ith(struct llama_context * ctx, int32_t i);
 
+    // OPT-262: read-only variant of llama_get_logits_ith() for immediate consumers (samplers).
+    // With LLAMA_VERIFY_BORROW_HOST_LOGITS=1 and a deferred (lazy) logits download whose source tensor is
+    // host-resident, contiguous F32, this returns the row directly from the compute buffer (no n_vocab memcpy).
+    // The pointer must NOT be written through and is valid only until the next call that touches the context
+    // (decode/encode/memory update/graph reserve/state/llama_get_logits). Otherwise identical to llama_get_logits_ith().
+    LLAMA_API const float * llama_get_logits_ith_ro(struct llama_context * ctx, int32_t i);
+
     // Get all output token embeddings.
     // when pooling_type == LLAMA_POOLING_TYPE_NONE or when using a generative model,
     // the embeddings for which llama_batch.logits[i] != 0 are stored contiguously

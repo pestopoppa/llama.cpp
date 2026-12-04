@@ -622,8 +622,8 @@ llama_context::~llama_context() {
                 __func__, graph_cache_slots, n_reused, n_graph_cache_hits, n_graph_cache_miss);
     }
     if (llama_device_accept_enabled()) {
-        fprintf(stderr, "llama_device_accept: lazy_skipped=%lld flushed=%lld\n",
-                (long long) n_logits_lazy_skip, (long long) n_logits_lazy_flush);
+        fprintf(stderr, "llama_device_accept: lazy_skipped=%lld flushed=%lld borrowed=%lld\n",
+                (long long) n_logits_lazy_skip, (long long) n_logits_lazy_flush, (long long) n_logits_borrow);
     }
     if (llama_lazy_verify_argmax_enabled() && n_logits_lazy_skip > 0) {
         fprintf(stderr, "lazy_verify_argmax [OPT-195]: lazy_batches=%lld rows_copied_ith=%lld flushes=%lld rows_discarded=%lld\n",
@@ -1172,6 +1172,50 @@ float * llama_context::get_logits_ith(int32_t i) {
         return nullptr;
 #endif
     }
+}
+
+// OPT-262: LLAMA_VERIFY_BORROW_HOST_LOGITS=1 (default OFF) lets read-only samplers read a deferred host logits row
+// straight from the compute buffer instead of flushing (memcpy) all n_outputs x n_vocab floats into the output buffer.
+static bool llama_verify_borrow_host_logits_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("LLAMA_VERIFY_BORROW_HOST_LOGITS");
+        v = (e != nullptr && e[0] == '1') ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+        if (v) {
+            fprintf(stderr, "llama_verify_borrow_host_logits: ENABLED (LLAMA_VERIFY_BORROW_HOST_LOGITS=1)\n");
+        }
+    }
+    return v == 1;
+}
+
+const float * llama_context::get_logits_ith_ro(int32_t i) {
+    // reorder first: with pending swaps it materializes the lazy rows itself (logits_lazy_t -> nullptr)
+    output_reorder();
+
+    // Borrow only while the lazy download is still pending. Its invariants (single ubatch, n_outputs_prev == 0,
+    // so tensor row j == output row j) are established in decode(); every path that reuses/rebuilds the compute
+    // buffer (process_ubatch, graph_compute, output_reserve, graph_reserve, state I/O) flushes or drops it first.
+    const ggml_tensor * t = logits_lazy_t;
+    if (t != nullptr && llama_verify_borrow_host_logits_enabled()) {
+        const int64_t n_vocab = model.vocab.n_tokens();
+        if (t->data != nullptr && t->buffer != nullptr && ggml_backend_buffer_is_host(t->buffer) &&
+            t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && t->ne[0] == n_vocab && t->ne[1] >= logits_lazy_n) {
+            int64_t j = -1;
+            try {
+                j = output_resolve_row(i);
+            } catch (const std::exception &) {
+                j = -1; // fall through: get_logits_ith() logs the error
+            }
+            if (j >= 0 && j < logits_lazy_n) {
+                n_logits_borrow++;
+                return (const float *) t->data + j*n_vocab;
+            }
+        }
+    }
+
+    return get_logits_ith(i);
 }
 
 llama_token llama_context::get_argmax_ith(int32_t i) {
@@ -3366,8 +3410,9 @@ ggml_cgraph * llama_context::graph_reserve(
         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
     }
 
-    // a deferred logits download must complete before the compute buffers are reset/reallocated
-    if (llama_lazy_verify_argmax_enabled() && logits_lazy_t != nullptr) {
+    // OPT-262: a reserve may reallocate the compute buffer that a deferred logits download (and its
+    // borrowed host rows) points into -> materialize the pending rows into the output buffer first
+    if (logits_lazy_t != nullptr) {
         synchronize();
         logits_lazy_flush();
     }
@@ -5227,6 +5272,18 @@ float * llama_get_logits_ith(llama_context * ctx, int32_t i) {
 
     if (!res) {
         res = ctx->get_logits_ith(i);
+    }
+
+    return res;
+}
+
+const float * llama_get_logits_ith_ro(llama_context * ctx, int32_t i) {
+    ctx->synchronize();
+
+    const float * res = ctx->get_sampled_logits_ith(i);
+
+    if (!res) {
+        res = ctx->get_logits_ith_ro(i);
     }
 
     return res;

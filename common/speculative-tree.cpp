@@ -373,7 +373,7 @@ int32_t common_dtree_greedy_accept_len(
         if (am != LLAMA_TOKEN_NULL) {
             g_dtree_dev_rows.fetch_add(1, std::memory_order_relaxed);
         } else {
-            const float * l = llama_get_logits_ith(ctx, rows[i]);
+            const float * l = llama_get_logits_ith_ro(ctx, rows[i]);
             if (l == nullptr) {
                 break;
             }

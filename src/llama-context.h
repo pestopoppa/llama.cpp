@@ -97,6 +97,7 @@ struct llama_context {
 
     float * get_logits();
     float * get_logits_ith(int32_t i);
+    const float * get_logits_ith_ro(int32_t i); // OPT-262
     llama_token get_argmax_ith(int32_t i);
     int64_t n_lazy_skipped() const { return n_logits_lazy_skip; }
     int64_t n_lazy_flushed() const { return n_logits_lazy_flush; }
@@ -395,6 +396,7 @@ private:
     int64_t        n_logits_lazy_skip  = 0;
     int64_t        n_logits_lazy_flush = 0;
     int64_t        n_logits_lazy_discard_rows = 0;
+    int64_t        n_logits_borrow     = 0; // OPT-262
 
     void logits_lazy_flush();
     void logits_lazy_discard(); // OPT-195: drop unread rows when a new decode/encode invalidates them

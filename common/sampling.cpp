@@ -168,7 +168,7 @@ struct common_sampler {
                 cur[i] = llama_token_data{sampled_ids[i], sampled_logits[i], 0.0f};
             }
         } else {
-            const auto * logits = llama_get_logits_ith(ctx, idx);
+            const auto * logits = llama_get_logits_ith_ro(ctx, idx);
             GGML_ASSERT(logits != nullptr);
             // OPT-149: zero-copy fill with exactly the array the chain's leading top_k would leave
             // (sorted, size k); top_k then is a no-op. Falls back on NaN / ties (see sampling-fast-topk.h).
@@ -1049,7 +1049,7 @@ llama_token common_sampler_dspark_host_argmax(struct common_sampler * gsmpl, str
     }
 
     const auto tm = gsmpl->tm();
-    const float * logits = llama_get_logits_ith(ctx, idx);
+    const float * logits = llama_get_logits_ith_ro(ctx, idx);
     if (logits == nullptr) {
         return LLAMA_TOKEN_NULL;
     }
@@ -1159,7 +1159,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_greedy_fast(
                 }
             }
 
-            const llama_token id = common_sampler_greedy_fast_select(gsmpl->params, llama_get_logits_ith(ctx, idx), n_vocab);
+            const llama_token id = common_sampler_greedy_fast_select(gsmpl->params, llama_get_logits_ith_ro(ctx, idx), n_vocab);
             if (id != LLAMA_TOKEN_NULL) {
                 if (n_fast) {
                     (*n_fast)++;

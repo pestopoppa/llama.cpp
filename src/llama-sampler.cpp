@@ -1039,7 +1039,7 @@ llama_token llama_sampler_sample(struct llama_sampler * smpl, struct llama_conte
             cur[i] = llama_token_data{sampled_ids[i], sampled_logits[i], 0.0f};
         }
     } else {
-        const auto * logits = llama_get_logits_ith(ctx, idx);
+        const auto * logits = llama_get_logits_ith_ro(ctx, idx);
         GGML_ASSERT(logits != nullptr);
         cur.resize(n_vocab);
         for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
