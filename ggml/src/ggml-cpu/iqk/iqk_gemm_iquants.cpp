@@ -8,6 +8,7 @@
 #include "ggml-common.h"
 
 #include <cstring>
+#include <atomic>
 
 static inline float iqk_sat_fp16(float v) { return v > 65504.f ? 65504.f : (v < -65504.f ? -65504.f : v); }
 
@@ -1463,8 +1464,23 @@ static void mul_mat_iq2_s_q8_K_vbmi(int n, const void * vx, size_t bx, const Dat
 //   16 loop-invariant constants (tl0..3, th0..3, lv, pl0, pl1, ptab, sfield, m1e, m01, zero)
 //   + 4 decoded weights (g0..g3) + 1 dx + nrc_y accd + 3 per-iy temps (sumi1, sumi2, q8/dot)
 //   = 24 + nrc_y -> 25..28 ZMMs for nrc_y = 1..4 (0 spills, 4-7 spare ZMMs).
-//   Capped at nrc_y <= 4 (kernels[4..7] = nullptr) so MulMat::mul_mat_NxM splits Ny >= 5 into <=4 passes
+//   Default: capped at nrc_y <= 4 (kernels[4..7] = nullptr) so MulMat::mul_mat_NxM splits Ny >= 5 into <=4 passes
 //   inside 64-row L1D tiles without spilling the 16 in-register LUT ZMMs.
+//   OPT-292 (GGML_IQK_IQ3XXS_VBMI_NY8=1, default OFF): also installs nrc_y = 5..8 instantiations of the same
+//   kernel so 5-8 token speculative verify / small prefill streams each IQ3_XXS weight row once (Ny >= 9 then
+//   splits into <=8 passes). Bit-identical to the <=4-pass split; Zen 5 1T 1.19-1.51x for Ny = 5..64.
+//   A <16> func16 was measured (spills: 1.16-1.52x) and rejected in favour of 2 x <8>.
+static bool iqk_iq3xxs_vbmi_ny8_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * s = getenv("GGML_IQK_IQ3XXS_VBMI_NY8");
+        v = (s != nullptr && *s != '\0' && atoi(s) != 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+        if (v) fprintf(stderr, "[iqk] INFO: GGML_IQK_IQ3XXS_VBMI_NY8=1 (OPT-292: IQ3_XXS VBMI ny=5..8)\n");
+    }
+    return v != 0;
+}
 template <int nrc_y>
 static void mul_mat_iq3_xxs_q8_K_vbmi(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
     assert(n % QK_K == 0);
@@ -3615,6 +3631,12 @@ bool iqk_set_kernels_iquants(int ne00, int typeA, int typeB, std::array<mul_mat_
                 kernels[5] = nullptr;
                 kernels[6] = nullptr;
                 kernels[7] = nullptr;
+                if (iqk_iq3xxs_vbmi_ny8_enabled()) {
+                    kernels[4] = mul_mat_iq3_xxs_q8_K_vbmi<5>;
+                    kernels[5] = mul_mat_iq3_xxs_q8_K_vbmi<6>;
+                    kernels[6] = mul_mat_iq3_xxs_q8_K_vbmi<7>;
+                    kernels[7] = mul_mat_iq3_xxs_q8_K_vbmi<8>;
+                }
             }
 #endif
             break;
