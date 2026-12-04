@@ -1260,7 +1260,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_compressed_attention(
             const char * e = std::getenv("LLAMA_DSV41_SPARSE_CHUNK_PREALLOC");
             return (e && std::atoi(e) == 1) ? 1 : 0;
         }()};
-        const bool use_prealloc = prealloc_env.load(std::memory_order_relaxed) == 1 && nt > chunk_sz;
+        const bool use_prealloc = prealloc_env.load(std::memory_order_relaxed) == 1 && nt > 3*chunk_sz;
         for (int64_t start = 0; start < nt; start += chunk_sz) {
             const int64_t count = std::min(chunk_sz, nt - start);
             ggml_tensor * q_chunk = ggml_view_4d(ctx0, q, q->ne[0], q->ne[1], count, 1,
