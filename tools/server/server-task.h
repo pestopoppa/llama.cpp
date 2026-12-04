@@ -457,7 +457,11 @@ struct server_task_result_cmpl_final : server_task_result {
 
     virtual void update(task_result_state & state) override {
         is_updated = true;
-        oaicompat_msg = state.update_chat_msg(content, false, oaicompat_msg_diffs);
+        // raw native /completion does not use oaicompat_msg; skip chat parsing so unparseable
+        // output (e.g. high-T gibberish) cannot throw an HTTP 500
+        if (res_type != TASK_RESPONSE_TYPE_NONE) {
+            oaicompat_msg = state.update_chat_msg(content, false, oaicompat_msg_diffs);
+        }
 
         oai_resp_id = state.oai_resp_id;
         oai_resp_reasoning_id = state.oai_resp_reasoning_id;

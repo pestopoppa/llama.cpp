@@ -27,6 +27,7 @@ static void ak_log_once(std::atomic<bool> & flag, const char * what, const ggml_
     static const bool do_log = getenv("GGML_CUDA_AK_FUSE_LOG") != nullptr && atoi(getenv("GGML_CUDA_AK_FUSE_LOG")) != 0;
     if (do_log && !flag.exchange(true)) {
         GGML_LOG_INFO("ggml_cuda_ak: %s fused (first hit at node %s)\n", what, t->name);
+        fprintf(stderr, "ggml_cuda_ak: %s fused (first hit at node %s)\n", what, t->name);
     }
 }
 
@@ -687,4 +688,265 @@ int ggml_cuda_ak_h15_try(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, 
     ak_h15_pending_conv   = conv;
     ak_h15_pending_cgraph = cgraph;
     return j_first_tail_search - 1 - i;
+}
+
+// ---------------------------------------------------------------------------------------------
+// DFLASH2-DRAFT-FLOOR-FUSE: dflash2 grouped causal conv (cont + repeat + add + pad + K x (mul [+ add]))
+// ---------------------------------------------------------------------------------------------
+
+struct ak_df2_conv_params {
+    const char * coef; int64_t c0, c1, c2;          // coeffs_side [n_groups, K, n_tokens] (bytes)
+    const char * base; int64_t b0, b1, b2;          // base_side   [group_size, n_groups, K, 1] (bytes)
+    const char * hid;  int64_t h0, h1, h2;          // blocks      [hidden, block_size, n_blocks] (bytes)
+    float * dst;                                     // contiguous  [hidden, block_size, n_blocks]
+    int64_t hidden, block_size, n_total;
+    int group_size, K;
+};
+
+static __global__ void ak_df2_conv_kernel(const ak_df2_conv_params p) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= p.n_total) {
+        return;
+    }
+    const int64_t h   = idx % p.hidden;
+    const int64_t tok = idx / p.hidden;
+    const int64_t t   = tok % p.block_size;
+    const int64_t blk = tok / p.block_size;
+    const int64_t g   = h / p.group_size;
+    const int64_t gs  = h % p.group_size;
+
+    float acc = 0.0f;
+    for (int tap = 0; tap < p.K; ++tap) {
+        const float c = *(const float *) (p.coef + g*p.c0 + tap*p.c1 + tok*p.c2);
+        const float b = *(const float *) (p.base + gs*p.b0 + g*p.b1 + tap*p.b2);
+        const float w = __fadd_rn(c, b);                              // ADD(repeat(coeff), base_side)
+        const float v = t >= tap ? *(const float *) (p.hid + h*p.h0 + (t - tap)*p.h1 + blk*p.h2) : 0.0f; // PAD_EXT zeros
+        const float term = __fmul_rn(w, v);                           // MUL(w_tap, values)
+        acc = tap == 0 ? term : __fadd_rn(acc, term);                 // ADD(result, term)
+    }
+    p.dst[idx] = acc;
+}
+
+static bool ak_df2_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    const char * a0 = (const char *) a->data; const char * a1 = a0 + ggml_nbytes(a);
+    const char * b0 = (const char *) b->data; const char * b1 = b0 + ggml_nbytes(b);
+    return a0 < b1 && b0 < a1;
+}
+
+bool ggml_cuda_ak_df2_conv_enabled() {
+    static const bool enabled = ak_env_opt_in("GGML_CUDA_AK_DF2_CONV_FUSE");
+    return enabled;
+}
+
+bool ggml_cuda_ak_df2_sel_enabled() {
+    static const bool enabled = ak_env_opt_in("GGML_CUDA_AK_DF2_SELECTOR_FUSE");
+    return enabled;
+}
+
+// one stderr line per distinct reject reason when GGML_CUDA_AK_FUSE_LOG=1 (NO_FIRE triage)
+static void ak_df2_log_reject(const char * tag, const char * why) {
+    static const bool do_log = getenv("GGML_CUDA_AK_FUSE_LOG") != nullptr && atoi(getenv("GGML_CUDA_AK_FUSE_LOG")) != 0;
+    static std::vector<const char *> seen;
+    if (!do_log || why == nullptr) {
+        return;
+    }
+    for (const char * w : seen) {
+        if (w == why) {
+            return;
+        }
+    }
+    seen.push_back(why);
+    fprintf(stderr, "[%s] not fused: %s\n", tag, why);
+}
+
+void ggml_cuda_ak_df2_graph_optimize(ggml_cgraph * cgraph, void (*add_alloc_dep)(void *, ggml_tensor *, ggml_tensor *),
+                                     void * user_data) {
+    ak_df2_plan_alloc_deps(cgraph, ggml_cuda_ak_df2_conv_enabled(), ggml_cuda_ak_df2_sel_enabled(), add_alloc_dep, user_data);
+}
+
+int ggml_cuda_ak_df2_conv_try(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+    static std::atomic<bool> logged{false};
+    if (!ggml_cuda_ak_df2_conv_enabled()) {
+        return 0;
+    }
+
+    ak_df2_conv_match m;
+    if (!ak_df2_conv_match_at(cgraph, i, m)) {
+        if (m.why && strcmp(m.why, "node is not an F32 CONT") != 0 && strcmp(m.why, "CONT src is not a 3d F32 tensor") != 0 &&
+            strcmp(m.why, "K out of range / CONT shape") != 0) {
+            ak_df2_log_reject("AK_DF2_CONV", m.why);
+        }
+        return 0;
+    }
+    ggml_tensor * dst = m.dst;
+
+    // the fused kernel reads the external inputs while writing dst: reject any aliasing
+    if (!dst->data || ak_df2_overlap(dst, m.coef) || ak_df2_overlap(dst, m.base) || ak_df2_overlap(dst, m.blocks)) {
+        ak_df2_log_reject("AK_DF2_CONV", "dst aliases an input buffer (missing alloc dep?)");
+        return 0;
+    }
+
+    ak_df2_conv_params p;
+    p.coef = (const char *) m.coef->data;   p.c0 = m.coef->nb[0];   p.c1 = m.coef->nb[1];   p.c2 = m.coef->nb[2];
+    p.base = (const char *) m.base->data;   p.b0 = m.base->nb[0];   p.b1 = m.base->nb[1];   p.b2 = m.base->nb[2];
+    p.hid  = (const char *) m.blocks->data; p.h0 = m.blocks->nb[0]; p.h1 = m.blocks->nb[1]; p.h2 = m.blocks->nb[2];
+    p.dst  = (float *) dst->data;
+    p.hidden     = m.hidden;
+    p.block_size = m.block_size;
+    p.n_total    = m.hidden * m.n_tokens;
+    p.group_size = (int) m.group_size;
+    p.K          = m.K;
+
+    const int bs = 256;
+    const int64_t nblk = (p.n_total + bs - 1) / bs;
+    ak_df2_conv_kernel<<<(unsigned) nblk, bs, 0, ctx.stream()>>>(p);
+    CUDA_CHECK(cudaGetLastError());
+
+    ak_log_once(logged, "DF2 conv (cont+repeat+add+pad+mul/add taps)", dst);
+    return m.end - i;
+}
+
+// ---------------------------------------------------------------------------------------------
+// DFLASH2 selector lattice: gather + conditioned dot scores + unary add + id cast + pack, all positions, one launch
+// ---------------------------------------------------------------------------------------------
+
+struct ak_df2_sel_params {
+    const char * ids[AK_DF2_SEL_MAX_P + 1];  // I32 [K, NB] per position (index 1..P)
+    const char * un [AK_DF2_SEL_MAX_P + 1];  // F32 [K, NB]
+    const char * hid[AK_DF2_SEL_MAX_P + 1];  // F32 [R, NB]
+    int64_t ids0, ids1, un0, un1, hid0, hid1;
+    const char * anchor; int64_t anc0;       // I32 [NB]
+    const char * tnext; int64_t tn1; int tn_type;
+    const char * tprev; int64_t tp1; int tp_type;
+    float * dst;                             // [E, P + 1, NB] contiguous
+    int P, K, R;
+    int64_t NB, E;
+};
+
+// == k_get_rows + dequantize_{f32,f16,q8_0}: v = (float) q * d for Q8_0 (dfloat = float), exact widen for F16
+static __device__ __forceinline__ float ak_df2_sel_load(const char * t, int64_t nb1, int type, int32_t row, int r) {
+    const char * rp = t + (int64_t) row * nb1;
+    if (type == GGML_TYPE_F32) {
+        return ((const float *) rp)[r];
+    }
+    if (type == GGML_TYPE_F16) {
+        return __half2float(((const half *) rp)[r]);
+    }
+    const block_q8_0 * b = (const block_q8_0 *) rp + r / QK8_0;
+    return __fmul_rn((float) b->qs[r % QK8_0], __half2float(b->d));
+}
+
+static __global__ void ak_df2_sel_kernel(const ak_df2_sel_params p) {
+    extern __shared__ float ak_df2_sel_smem[];
+    const int     pos = blockIdx.x % (p.P + 1);
+    const int64_t n   = blockIdx.x / (p.P + 1);
+    float * out = p.dst + (n*(p.P + 1) + pos)*p.E;
+
+    if (pos == 0) { // FILL(packed, 0)
+        for (int64_t e = threadIdx.x; e < p.E; e += blockDim.x) {
+            out[e] = 0.0f;
+        }
+        return;
+    }
+
+    const int K  = p.K;
+    const int R  = p.R;
+    const int Kp = pos == 1 ? 1 : K;
+    const int RS = R + 1;               // padded LDS row stride
+    float * succ = ak_df2_sel_smem;     // [K][RS]   GET_ROWS(next, ids_pos)
+    float * cond = succ + K*RS;         // [Kp][RS]  MUL(GET_ROWS(prev, anchor | ids_{pos-1}), REPEAT(hidden_pos))
+
+    const char * ids  = p.ids[pos] + n*p.ids1;
+    for (int idx = threadIdx.x; idx < K*R; idx += blockDim.x) {
+        const int a = idx / R, r = idx % R;
+        const int32_t id = *(const int32_t *) (ids + a*p.ids0);
+        succ[a*RS + r] = ak_df2_sel_load(p.tnext, p.tn1, p.tn_type, id, r);
+    }
+    const char * hid = p.hid[pos] + n*p.hid1;
+    for (int idx = threadIdx.x; idx < Kp*R; idx += blockDim.x) {
+        const int b = idx / R, r = idx % R;
+        const int32_t id = pos == 1 ? *(const int32_t *) (p.anchor + n*p.anc0)
+                                    : *(const int32_t *) (p.ids[pos - 1] + n*p.ids1 + b*p.ids0);
+        const float h = *(const float *) (hid + r*p.hid0);
+        cond[b*RS + r] = __fmul_rn(ak_df2_sel_load(p.tprev, p.tp1, p.tp_type, id, r), h);
+    }
+    __syncthreads();
+
+    const char * un = p.un[pos] + n*p.un1;
+    const int L = K + K*K;
+    for (int64_t e = threadIdx.x; e < p.E; e += blockDim.x) {
+        float v = 0.0f;                                                       // PAD zeros
+        if (e < K) {
+            v = (float) *(const int32_t *) (ids + e*p.ids0);                  // CPY(I32 -> F32)
+        } else if (e < L) {
+            const int q = (int) e - K;
+            const int a = q % K;                                              // scores[a, b] at a + K*b
+            const int b = Kp == 1 ? 0 : q / K;                                // REPEAT_4D at pos 1
+            const float * sa = succ + a*RS;
+            const float * cb = cond + b*RS;
+            float acc = 0.0f;
+            for (int r = 0; r < R; ++r) {                                     // MUL_MAT (sequential order)
+                acc = __fadd_rn(acc, __fmul_rn(sa[r], cb[r]));
+            }
+            v = __fadd_rn(acc, *(const float *) (un + a*p.un0));              // ADD(scores, REPEAT(unary))
+        }
+        out[e] = v;
+    }
+}
+
+int ggml_cuda_ak_df2_sel_try(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+    if (!ggml_cuda_ak_df2_sel_enabled()) {
+        return 0;
+    }
+    ak_df2_sel_match m;
+    if (!ak_df2_sel_match_at(cgraph, i, m)) {
+        if (m.why && strcmp(m.why, "node is not a zero F32 FILL [E, 1, NB]") != 0) {
+            ak_df2_log_reject("AK_DF2_SELECTOR", m.why);
+        }
+        return 0;
+    }
+    ggml_tensor * dst = m.dst;
+    const size_t smem = (size_t) (2*m.K) * (m.R + 1) * sizeof(float);
+    if (!dst->data || smem > 48*1024) {
+        ak_df2_log_reject("AK_DF2_SELECTOR", "no dst data / LDS budget");
+        return 0;
+    }
+    for (int p = 1; p <= m.P; ++p) {
+        if (ak_df2_overlap(dst, m.ids_v[p]) || ak_df2_overlap(dst, m.un_v[p]) || ak_df2_overlap(dst, m.hid_v[p])) {
+            ak_df2_log_reject("AK_DF2_SELECTOR", "dst aliases an input buffer (missing alloc dep?)");
+            return 0;
+        }
+    }
+    if (ak_df2_overlap(dst, m.anchor) || ak_df2_overlap(dst, m.next) || ak_df2_overlap(dst, m.prev)) {
+        ak_df2_log_reject("AK_DF2_SELECTOR", "dst aliases an input buffer (missing alloc dep?)");
+        return 0;
+    }
+
+    ak_df2_sel_params p;
+    for (int k = 0; k <= AK_DF2_SEL_MAX_P; ++k) {
+        p.ids[k] = p.un[k] = p.hid[k] = nullptr;
+    }
+    for (int k = 1; k <= m.P; ++k) {
+        p.ids[k] = (const char *) m.ids_v[k]->data;
+        p.un [k] = (const char *) m.un_v [k]->data;
+        p.hid[k] = (const char *) m.hid_v[k]->data;
+    }
+    p.ids0 = m.ids_v[1]->nb[0]; p.ids1 = m.ids_v[1]->nb[1];
+    p.un0  = m.un_v [1]->nb[0]; p.un1  = m.un_v [1]->nb[1];
+    p.hid0 = m.hid_v[1]->nb[0]; p.hid1 = m.hid_v[1]->nb[1];
+    p.anchor = (const char *) m.anchor->data; p.anc0 = m.anchor->nb[0];
+    p.tnext = (const char *) m.next->data; p.tn1 = m.next->nb[1]; p.tn_type = m.next->type;
+    p.tprev = (const char *) m.prev->data; p.tp1 = m.prev->nb[1]; p.tp_type = m.prev->type;
+    p.dst = (float *) dst->data;
+    p.P = m.P; p.K = m.K; p.R = m.R; p.NB = m.NB; p.E = m.E;
+
+    ak_df2_sel_kernel<<<(unsigned) (m.NB*(m.P + 1)), 256, smem, ctx.stream()>>>(p);
+    CUDA_CHECK(cudaGetLastError());
+
+    static std::atomic<bool> witnessed{false};
+    if (!witnessed.exchange(true)) {
+        fprintf(stderr, "[AK_DF2_SELECTOR] fused selector lattice active (P %d, K %d, rank %d, n_blocks %lld, %d nodes -> 1 launch)\n",
+                m.P, m.K, m.R, (long long) m.NB, m.end - i + 1);
+    }
+    return m.end - i;
 }

@@ -374,6 +374,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 auto & result = *dp.result;
 
                 result.push_back(id);
+                if (dp.result_p) { dp.result_p->push_back(cur_p->data[0].p); }
 
                 if ((params.n_max <= (int) result.size()) ||
                     (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
@@ -1206,6 +1207,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
                 auto & result = *dp.result;
 
                 result.push_back(id);
+                if (dp.result_p) { dp.result_p->push_back(cur_p->data[0].p); }
 
                 if (params.n_max <= (int) result.size()) {
                     drafting[seq_id] = false;
@@ -1382,6 +1384,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     bool               specfit_enabled     = false;
     bool               specfit_cumulative  = true;
     std::vector<float> specfit_costs;
+    float              specfit_d0_sunk     = 0.0f; // DS41-VERIFY-0: sunk DSpark draft cost charged to d=0
     size_t             specfit_cycles      = 0;
     size_t             specfit_early_stops = 0;
     size_t             specfit_sum_d       = 0;
@@ -1609,17 +1612,41 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             if (env_cum != nullptr && env_cum[0] != '\0') {
                 specfit_cumulative = std::atoi(env_cum) != 0;
             }
-            specfit_costs = llama_specfit_parse_costs(getenv("LLAMA_DSPARK_SPECFIT_COSTS"));
-            if (specfit_costs.size() < 2) {
+            // DS41-VERIFY-0-SPECFIT-AUDIT-1: fail-closed, depth-keyed cost table. The built-in default is
+            // used ONLY when the env var is unset/empty; a set-but-malformed or short table aborts
+            // instead of silently falling back or truncating the reachable depth.
+            const char * env_costs = getenv("LLAMA_DSPARK_SPECFIT_COSTS");
+            const bool   costs_set = env_costs != nullptr && env_costs[0] != '\0';
+            specfit_costs = llama_specfit_parse_costs(env_costs);
+            if (!costs_set) {
                 // Default calibrated relative verify+draft step costs for hybrid -ncmoe 37 DS41+DSpark
                 // (d = 0..8; d=0 is 1-token verify, d=k is (1+k)-token verify + DSpark draft).
                 specfit_costs = { 1.00f, 1.38f, 1.72f, 2.04f, 2.34f, 2.63f, 2.91f, 3.18f, 3.45f };
             }
+            // d=0 sunk DSpark draft latency: the draft forward (llama_decode(ctx_dft, batch) in draft())
+            // runs BEFORE confidences exist, so stopping at d=0 does not refund it. Unset -> charge the
+            // conservative upper bound c1 - c0 (whole d=1 increment attributed to the draft).
+            const int32_t sf_kmax = std::min<int32_t>(this->params.n_max, 16);
+            const float   d0_fallback = specfit_costs.size() >= 2 && std::isfinite(specfit_costs[0]) && std::isfinite(specfit_costs[1])
+                    ? std::max(0.0f, specfit_costs[1] - specfit_costs[0]) : 0.0f;
+            specfit_d0_sunk = llama_specfit_parse_d0_sunk(getenv("LLAMA_DSPARK_SPECFIT_D0_SUNK"), d0_fallback);
+            if (specfit_enabled && !llama_specfit_costs_valid(specfit_costs.data(), (int32_t) specfit_costs.size(),
+                                                              sf_kmax, specfit_d0_sunk)) {
+                LOG_ERR("%s: SpecFit cost table invalid for n_max=%d: need finite > 0 costs for EVERY depth d=0..%d "
+                        "(got %zu slots from LLAMA_DSPARK_SPECFIT_COSTS='%s', d0_sunk=%f); use depth-keyed '0:c0,1:c1,...,%d:c%d'\n",
+                        __func__, sf_kmax, sf_kmax, specfit_costs.size(), costs_set ? env_costs : "<default>",
+                        (double) specfit_d0_sunk, sf_kmax, sf_kmax);
+                GGML_ABORT("DS41-VERIFY-0: SpecFit cost table rejected (fail-closed)");
+            }
             if (specfit_enabled) {
-                LOG_INF("%s: - SpecFit O(K) adaptive depth stopper ENABLED (cum=%d, n_costs=%zu, c0=%.2f, c1=%.2f, c4=%.2f)\n",
-                        __func__, (int) specfit_cumulative, specfit_costs.size(),
-                        specfit_costs[0], specfit_costs[1],
-                        specfit_costs[std::min<size_t>(4, specfit_costs.size() - 1)]);
+                std::string costs_str;
+                for (int32_t d = 0; d <= sf_kmax; ++d) {
+                    char buf[32];
+                    snprintf(buf, sizeof(buf), "%s%d:%.3f", d ? "," : "", d, (double) specfit_costs[d]);
+                    costs_str += buf;
+                }
+                LOG_INF("%s: - SpecFit O(K) adaptive depth stopper ENABLED (cum=%d, K=%d, costs={%s}, d0_sunk_draft=%.3f)\n",
+                        __func__, (int) specfit_cumulative, sf_kmax, costs_str.c_str(), (double) specfit_d0_sunk);
             }
         }
 
@@ -2419,18 +2446,20 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                             break;
                         }
                         main_idx.push_back(predecessor);
+                        if (dp.result_p) { dp.result_p->push_back(dist.probs[predecessor]); }
                         result.push_back(dist.ids[predecessor]);
                         dp.dists->push_back(std::move(dist));
                     } else {
                         const float * max_it = std::max_element(scores, scores + selector_top_k);
                         predecessor = (int32_t) std::distance(scores, max_it);
-                        if (params.p_min > 0.0f) {
+                        if (params.p_min > 0.0f || dp.result_p) {
                             const float max_score = *max_it;
                             float sum = 0.0f;
                             for (int32_t k = 0; k < selector_top_k; ++k) {
                                 sum += std::exp(scores[k] - max_score);
                             }
-                            if (1.0f / sum < params.p_min) {
+                            if (dp.result_p && !(params.p_min > 0.0f && 1.0f / sum < params.p_min)) { dp.result_p->push_back(1.0f / sum); }
+                            if (params.p_min > 0.0f && 1.0f / sum < params.p_min) {
                                 break;
                             }
                         }
@@ -2483,6 +2512,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     if (greedy && !paths.empty()) {
                         // keep main chain (result) strictly synchronized with paths[0]
                         result.clear();
+                        if (dp.result_p) { dp.result_p->clear(); } // SPEC-CONF.1: tree rebuild -> p no longer aligned
                         result.reserve(paths[0].size());
                         for (size_t j = 0; j < paths[0].size(); ++j) {
                             result.push_back((llama_token) lattice[(size_t) (beg + j + 1) * n_embd_dec + paths[0][j]]);
@@ -2530,7 +2560,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         d_limit = llama_specfit_select_depth(
                                 probs, k_cap, params.n_min,
                                 specfit_costs.data(), (int32_t) specfit_costs.size(),
-                                specfit_cumulative);
+                                specfit_cumulative, specfit_d0_sunk);
+                        // Validated at init for K=min(n_max,16) >= k_cap; -1 here is an invariant breach.
+                        GGML_ASSERT(d_limit >= 0 && "DS41-VERIFY-0: SpecFit cost table does not cover k_cap");
                         ++specfit_cycles;
                         specfit_sum_d     += (size_t) d_limit;
                         specfit_sum_max_d += (size_t) k_cap;
@@ -2570,6 +2602,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     common_sampler_accept(smpl, id, true);
 
                     result.push_back(id);
+                    if (dp.result_p) { dp.result_p->push_back(conf ? conf[(size_t) idx * n_embd_dec] : cur_p->data[0].p); }
                 }
 
                 // DS41-B13 / DESIGN.md 3.4. model.py:1066-1067 CONCATENATES the block's own KV
@@ -2602,6 +2635,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     common_sampler_accept(smpl, id, true);
 
                     result.push_back(id);
+                    if (dp.result_p) { dp.result_p->push_back(cur_p->data[0].p); }
                 }
             }
 
@@ -2683,13 +2717,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
                 predecessor = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + lilicorr_top_k));
-                if (params.p_min > 0.0f) {
+                if (params.p_min > 0.0f || dp.result_p) {
                     // softmax(scores) at the argmax, i.e. 1 / sum(exp(s_k - s_max))
                     float sum = 0.0f;
                     for (int32_t k = 0; k < lilicorr_top_k; ++k) {
                         sum += std::exp(scores[k] - scores[predecessor]);
                     }
-                    if (1.0f / sum < params.p_min) {
+                    if (dp.result_p && !(params.p_min > 0.0f && 1.0f / sum < params.p_min)) { dp.result_p->push_back(1.0f / sum); }
+                    if (params.p_min > 0.0f && 1.0f / sum < params.p_min) {
                         break;
                     }
                 }
@@ -2833,6 +2868,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     common_sampler_accept(smpl, id, true);
                 }
                 result.push_back(id);
+                if (dp.result_p) { dp.result_p->push_back(common_sampler_get_candidates(smpl, true)->data[0].p); }
             }
 
             // Drop the temporary draft-block KV cells so the drafter cache holds only
@@ -3245,6 +3281,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 auto & result = *dp.result;
 
                 result.push_back(id);
+                if (dp.result_p) { dp.result_p->push_back(cur_p->data[0].p); }
 
                 if (params.n_max <= (int) result.size()) {
                     drafting[seq_id] = false;
@@ -3952,6 +3989,18 @@ void common_speculative_cap_draft(llama_tokens & draft, std::vector<common_specu
     draft.resize(cap);
 }
 
+int32_t common_speculative_conf_budget(const common_params_speculative * spec) {
+    if (spec && spec->conf_budget > 0) {
+        return spec->conf_budget;
+    }
+    const char * env = getenv("LLAMA_SPEC_CONF_BUDGET");
+    if (env && *env) {
+        const int v = atoi(env);
+        return v > 0 ? v : 0;
+    }
+    return 0;
+}
+
 int32_t common_speculative_ngram_mod_width(const common_params_speculative * spec) {
     // 0 => not widened (legacy: every impl capped by draft.n_max)
     if (!spec->ngram_mod.n_max_set || spec->draft.n_max <= 0) {
@@ -4375,6 +4424,10 @@ void common_speculative_draft(common_speculative * spec) {
 
             if (dp.drafting) {
                 n_drafting++;
+                // SPEC-CONF.1: per-token top-1 probabilities are rebuilt on every draft call
+                if (dp.result_p) {
+                    dp.result_p->clear();
+                }
             }
         }
 
@@ -4410,7 +4463,16 @@ void common_speculative_draft(common_speculative * spec) {
                         // SPEC-DISTS-TRUNC: keep the draft distributions aligned, else the verify step loses
                         // rejection sampling (dists.size() != draft.size()) on every capped (tail) round
                         common_speculative_cap_draft(result, dp.dists, cap);
+                        if (dp.result_p && dp.result_p->size() > result.size()) {
+                            dp.result_p->resize(result.size());
+                        }
                     }
+                }
+
+                // SPEC-CONF.1: an impl that does not report per-token probabilities (or trimmed its draft
+                // without trimming them) leaves result_p misaligned -> drop it so consumers skip this seq
+                if (dp.result_p && dp.result_p->size() != result.size()) {
+                    dp.result_p->clear();
                 }
 
                 if (!result.empty()) {
@@ -4439,6 +4501,10 @@ void common_speculative_draft(common_speculative * spec) {
             }
 
             if (dp.drafting) {
+                // still drafting -> this impl produced nothing; discard any stale probabilities it pushed
+                if (dp.result_p) {
+                    dp.result_p->clear();
+                }
                 n_drafting++;
             }
         }

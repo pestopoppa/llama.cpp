@@ -599,6 +599,7 @@ struct server_slot {
 
     llama_tokens spec_draft;
     std::vector<common_speculative_token_dist> spec_dists;
+    std::vector<float> spec_draft_p; // SPEC-CONF.1: per-token drafter top-1 probability (budget on only)
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
@@ -1592,6 +1593,8 @@ private:
 
     common_params params_base;
 
+    int32_t spec_conf_budget = 0; // SPEC-CONF.1: effective cross-slot draft budget (0 = off)
+
     // note: keep these alive - they determine the lifetime of the model, context, etc.
     common_init_result_ptr llama_init;
 
@@ -1783,6 +1786,11 @@ private:
                     params_base.speculative.tree_seqs_per_slot(),
                     params_base.n_parallel * params_base.speculative.tree_seqs_per_slot());
             SRV_INF("draft tree policy: %s (LLAMA_DTREE_POLICY)\n", common_dtree_policy() == 1 ? "greedy" : "static");
+        }
+
+        spec_conf_budget = common_speculative_conf_budget(&params_base.speculative);
+        if (spec_conf_budget > 0) {
+            SRV_INF("SPEC-CONF.1: cross-slot draft confidence budget = %d tokens/step (chain drafts only)\n", spec_conf_budget);
         }
 
         const bool has_mmproj = !params.mmproj.path.empty();
@@ -5532,9 +5540,12 @@ private:
                             /* .prompt   = */ &slot.spec_prompt,
                             /* .result   = */ &slot.spec_draft,
                             /* .dists    = */ &slot.spec_dists,
+                            /* .result_p = */ spec_conf_budget > 0 ? &slot.spec_draft_p : nullptr,
                             /* .temperature = */ slot.task->params.sampling.temp,
                             /* .seed     = */ common_sampler_get_seed(slot.smpl.get()),
                         };
+
+                        slot.spec_draft_p.clear();
 
                         // AK-DTREE-1: tree width of this round (0 = chain)
                         slot.spec_tree_alts.clear();
@@ -5557,6 +5568,34 @@ private:
         // generate the actual drafts (if any)
         {
             common_speculative_draft(spec.get());
+        }
+
+        // SPEC-CONF.1: cross-slot cumulative-confidence budget cut (chain drafts only), before stats/ckpt/batch
+        if (spec_conf_budget > 0) {
+            std::vector<server_slot *> elig;
+            std::vector<const std::vector<float> *> probs;
+            std::vector<int32_t> ids;
+            for (server_slot * sp : drafting) {
+                server_slot & slot = *sp;
+                common_speculative_get_draft_params(spec.get(), slot.id).result_p = nullptr;
+                if (slot.spec_tree_alts.empty() && !use_serial_speculative_verify(slot) &&
+                        !slot.spec_draft.empty() && slot.spec_draft_p.size() == slot.spec_draft.size()) {
+                    elig.push_back(&slot);
+                    probs.push_back(&slot.spec_draft_p);
+                    ids.push_back(slot.id);
+                }
+            }
+            const std::vector<size_t> keep = common_speculative_conf_budget_cut(probs, ids, spec_conf_budget);
+            for (size_t s = 0; s < elig.size(); ++s) {
+                server_slot & slot = *elig[s];
+                if (keep[s] < slot.spec_draft.size()) {
+                    slot.spec_draft.resize(keep[s]);
+                    slot.spec_draft_p.resize(keep[s]);
+                    if (slot.spec_dists.size() > keep[s]) {
+                        slot.spec_dists.erase(slot.spec_dists.begin() + keep[s], slot.spec_dists.end()); // keep rejection-sampling dists aligned
+                    }
+                }
+            }
         }
 
         // make checkpoints if needed

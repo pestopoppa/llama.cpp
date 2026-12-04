@@ -402,6 +402,11 @@ struct common_params_speculative {
     // verify plumbing of the tree (common_dtree_mode): 0 = paths (one sequence per path), 1 = batch (AK-DTREE-2)
     int32_t draft_tree_mode  = 0;
 
+    // SPEC-CONF.1 (--spec-conf-budget): cross-slot cumulative-confidence draft budget. 0 = off (default).
+    // N > 0: per decode step keep at most N drafted tokens across all chain-drafting slots, ranked by the
+    // drafter's cumulative top-1 probability. Env override LLAMA_SPEC_CONF_BUDGET (used when this is 0).
+    int32_t conf_budget = 0;
+
     // sequences per server slot needed by the tree verify (main + alternatives)
     int32_t tree_seqs_per_slot() const {
         // the batch mode verifies the whole tree in the slot's own sequence

@@ -33,6 +33,49 @@ void common_speculative_cap_draft(llama_tokens & draft, std::vector<common_specu
 int32_t common_speculative_n_max(const common_params_speculative * spec);
 int32_t common_speculative_ngram_mod_width(const common_params_speculative * spec);
 
+// SPEC-CONF.1: effective cross-slot draft budget: --spec-conf-budget if > 0, else LLAMA_SPEC_CONF_BUDGET (int >= 0),
+// else 0 (off)
+int32_t common_speculative_conf_budget(const common_params_speculative * spec);
+
+// SPEC-CONF.1: rank-and-cut. probs[s] = per-token top-1 draft probabilities of eligible slot s, ids[s] its slot id.
+// cum[s][j] = prod_{k<=j} clamp(probs[s][k], 0, 1); the `budget` largest entries over all slots are kept
+// (ties: lower position first, then lower slot id). Returns the kept count per slot -- always a prefix, since cum is
+// non-increasing along a slot. budget <= 0 -> no cut (every slot keeps its full length).
+inline std::vector<size_t> common_speculative_conf_budget_cut(
+        const std::vector<const std::vector<float> *> & probs, const std::vector<int32_t> & ids, int32_t budget) {
+    std::vector<size_t> keep(probs.size(), 0);
+    size_t total = 0;
+    for (size_t s = 0; s < probs.size(); ++s) {
+        keep[s] = probs[s]->size();
+        total  += keep[s];
+    }
+    if (budget <= 0 || total <= (size_t) budget) {
+        return keep;
+    }
+    struct entry { float cum; int32_t pos; int32_t id; size_t s; };
+    std::vector<entry> all;
+    all.reserve(total);
+    for (size_t s = 0; s < probs.size(); ++s) {
+        float cum = 1.0f;
+        for (size_t j = 0; j < probs[s]->size(); ++j) {
+            float p = (*probs[s])[j];
+            p = p != p ? 0.0f : (p < 0.0f ? 0.0f : (p > 1.0f ? 1.0f : p)); // NaN -> 0
+            cum *= p;
+            all.push_back({ cum, (int32_t) j, ids[s], s });
+        }
+    }
+    std::sort(all.begin(), all.end(), [](const entry & a, const entry & b) {
+        if (a.cum != b.cum) { return a.cum > b.cum; }
+        if (a.pos != b.pos) { return a.pos < b.pos; }
+        return a.id < b.id;
+    });
+    std::fill(keep.begin(), keep.end(), 0);
+    for (size_t i = 0; i < (size_t) budget; ++i) {
+        keep[all[i].s]++;
+    }
+    return keep;
+}
+
 common_params common_base_params_to_speculative(const common_params & params);
 
 common_speculative * common_speculative_init(common_params_speculative & params, uint32_t n_seq);
@@ -64,6 +107,11 @@ struct common_speculative_draft_params {
 
     // optional sparse proposal distributions, one per draft token
     std::vector<common_speculative_token_dist> * dists = nullptr;
+
+    // SPEC-CONF.1: optional per-token top-1 draft probability (drafter confidence), aligned with *result
+    // (result_p->size() == result->size() after a successful draft; cleared when an impl cannot report it).
+    // nullptr (default) -> not collected, zero overhead.
+    std::vector<float> * result_p = nullptr;
 
     float temperature = 0.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
