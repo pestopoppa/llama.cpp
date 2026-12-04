@@ -7539,6 +7539,18 @@ static int ggml_cpu_try_fuse_inkling_dynconv(
     return js - node_n;
 }
 
+// OPT-119: GGML_CPU_RMS_ROPE_FUSE=1 (default OFF) fused QK-norm RMS_NORM -> MUL(w) -> ROPE.
+static bool ggml_cpu_rms_rope_fuse_enabled(void) {
+    static atomic_int enabled = ATOMIC_VAR_INIT(-1);
+    int v = atomic_load_explicit(&enabled, memory_order_relaxed);
+    if (v < 0) {
+        const char * env = getenv("GGML_CPU_RMS_ROPE_FUSE");
+        v = env && strcmp(env, "1") == 0;
+        atomic_store_explicit(&enabled, v, memory_order_relaxed);
+    }
+    return v != 0;
+}
+
 static int ggml_cpu_try_fuse_ops(
         const struct ggml_cgraph * cgraph,
         const int node_n,
@@ -8454,6 +8466,44 @@ static int ggml_cpu_try_fuse_ops(
                             params, node, mul_w_node, sig_node->src[0], mul_g_node);
                         return 3 + skip_empty;
                     }
+                }
+            }
+        }
+
+        // OPT-119 (GGML_CPU_RMS_ROPE_FUSE=1, default OFF): QK-norm RMS_NORM -> MUL(w) -> ROPE(NORMAL/NEOX) per head
+        // in one dispatch (bit-exact; drops the barrier between the fused norm*w and ROPE, MUL never written).
+        if (ggml_cpu_rms_rope_fuse_enabled() && node_n + 2 < cgraph->n_nodes) {
+            const enum ggml_op ops3[] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE };
+            struct ggml_tensor * mul  = cgraph->nodes[node_n + 1];
+            struct ggml_tensor * rope = cgraph->nodes[node_n + 2];
+            if (ggml_can_fuse(cgraph, node_n, ops3, 3) && rope->src[0] == mul) {
+                const struct ggml_tensor * x  = node->src[0];
+                const struct ggml_tensor * w  = (mul->src[0] == node) ? mul->src[1] : mul->src[0];
+                const struct ggml_tensor * ps = rope->src[1];
+                const struct ggml_tensor * ff = rope->src[2];
+                const int32_t * rp = (const int32_t *) rope->op_params;
+                const int n_dims = rp[1];
+                const int mode   = rp[2];
+                const int skip   = GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR;
+                const bool x_ok  = !ggml_cpu_mm_ranges_overlap(rope, x) ||
+                                   (rope->data == x->data && ggml_are_same_stride(rope, x));
+                if (x && w && ps && w != node &&
+                    ((mul->flags | rope->flags) & skip) == 0 &&
+                    (mul->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && (rope->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+                    !ggml_cpu_node_conv_skipped(mul) && !ggml_cpu_node_conv_skipped(rope) &&
+                    x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
+                    mul->type == GGML_TYPE_F32 && rope->type == GGML_TYPE_F32 && ps->type == GGML_TYPE_I32 &&
+                    (ff == NULL || (ff->type == GGML_TYPE_F32 && ff->ne[0] >= n_dims/2 &&
+                                    !ggml_cpu_mm_ranges_overlap(rope, ff))) &&
+                    ggml_are_same_shape(x, node) && ggml_are_same_shape(x, mul) && ggml_are_same_shape(x, rope) &&
+                    ggml_can_repeat(w, mul) && w->ne[0] == x->ne[0] &&
+                    x->nb[0] == sizeof(float) && w->nb[0] == sizeof(float) && rope->nb[0] == sizeof(float) &&
+                    x->ne[0] <= 512 && (x->ne[0] % 2) == 0 && ps->ne[0] >= x->ne[2] &&
+                    (mode == GGML_ROPE_TYPE_NORMAL || mode == GGML_ROPE_TYPE_NEOX) &&
+                    n_dims > 0 && n_dims <= x->ne[0] && (n_dims % 2) == 0 &&
+                    x_ok && !ggml_cpu_mm_ranges_overlap(rope, w) && !ggml_cpu_mm_ranges_overlap(rope, ps)) {
+                    ggml_compute_forward_rms_norm_mul_rope_fused(params, node, mul, rope);
+                    return 2;
                 }
             }
         }

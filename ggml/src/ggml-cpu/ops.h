@@ -71,6 +71,7 @@ void ggml_compute_forward_gdn_conv_scatter_fused(const struct ggml_compute_param
 void ggml_compute_forward_shexp_gate_add_fused(const struct ggml_compute_params * params, const struct ggml_tensor * src_z, const struct ggml_tensor * src_a, const struct ggml_tensor * src_b, struct ggml_tensor * dst);
 void ggml_compute_forward_qsa_idxk_pool_fused(const struct ggml_compute_params * params, const struct ggml_tensor * members, struct ggml_tensor * dst, int r, float scale);
 void ggml_compute_forward_ds41_moe_route_fused(const struct ggml_compute_params * params, const struct ggml_tensor * logits, const struct ggml_tensor * bias, struct ggml_tensor * ids_dst, struct ggml_tensor * w_dst, int clamp_mode, float clamp_min, float clamp_max, float eps_scale, float w_scale);
+void ggml_compute_forward_rms_norm_mul_rope_fused(const struct ggml_compute_params * params, const struct ggml_tensor * rms, const struct ggml_tensor * mul, struct ggml_tensor * rope);
 void ggml_compute_forward_rope_concat_fused(const struct ggml_compute_params * params, const struct ggml_tensor * rope_node, const struct ggml_tensor * nope_src, struct ggml_tensor * concat_dst, int forward);
 void ggml_compute_forward_rms_norm_back(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_group_norm(const struct ggml_compute_params * params, struct ggml_tensor * dst);

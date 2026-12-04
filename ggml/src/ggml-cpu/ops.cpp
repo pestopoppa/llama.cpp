@@ -10189,6 +10189,154 @@ void ggml_compute_forward_rope(
     }
 }
 
+// OPT-119 (GGML_CPU_RMS_ROPE_FUSE=1): fused QK-norm RMS_NORM(x) -> MUL(w) -> ROPE (NORMAL/NEOX, F32).
+// Each head row is normalized into an L1 scratch row with the exact arithmetic of
+// ggml_compute_forward_rms_norm_f32<MUL> (row path; ne00 <= 512 never takes the K-split path) and rotated with
+// the exact cache/rotate code of ggml_compute_forward_rope_flt<float>, so the result is bit-identical while the
+// intermediate MUL tensor is never written and one graph barrier is dropped.  Caller guarantees: same shapes,
+// F32, ne0 <= 512, src/dst rows either disjoint or identical (same data & strides), w/pos/ff disjoint from dst.
+void ggml_compute_forward_rms_norm_mul_rope_fused(
+        const ggml_compute_params * params,
+        const ggml_tensor * rms,
+        const ggml_tensor * mul,
+        ggml_tensor * rope) {
+    const ggml_tensor * x0 = rms->src[0];
+    const ggml_tensor * w0 = (mul->src[0] == rms) ? mul->src[1] : mul->src[0];
+    const ggml_tensor * ps = rope->src[1];
+    const ggml_tensor * ff = rope->src[2];
+
+    float eps;
+    memcpy(&eps, rms->op_params, sizeof(float));
+
+    float freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow;
+    const int n_dims     = ((const int32_t *) rope->op_params)[1];
+    const int mode       = ((const int32_t *) rope->op_params)[2];
+    const int n_ctx_orig = ((const int32_t *) rope->op_params)[4];
+    memcpy(&freq_base,   (const int32_t *) rope->op_params +  5, sizeof(float));
+    memcpy(&freq_scale,  (const int32_t *) rope->op_params +  6, sizeof(float));
+    memcpy(&ext_factor,  (const int32_t *) rope->op_params +  7, sizeof(float));
+    memcpy(&attn_factor, (const int32_t *) rope->op_params +  8, sizeof(float));
+    memcpy(&beta_fast,   (const int32_t *) rope->op_params +  9, sizeof(float));
+    memcpy(&beta_slow,   (const int32_t *) rope->op_params + 10, sizeof(float));
+
+    GGML_ASSERT(mode == GGML_ROPE_TYPE_NORMAL || mode == GGML_ROPE_TYPE_NEOX);
+    GGML_ASSERT(n_dims <= rope->ne[0] && n_dims % 2 == 0 && rope->ne[0] <= 512);
+
+    const int64_t ne0 = x0->ne[0], ne1 = x0->ne[1], ne2 = x0->ne[2], ne3 = x0->ne[3];
+    const int64_t ne11 = w0->ne[1], ne12 = w0->ne[2], ne13 = w0->ne[3];
+    const int64_t nr = ne1 * ne2 * ne3;
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const int64_t ir0 = (nr * ith) / nth;
+    const int64_t ir1 = (nr * (ith + 1)) / nth;
+
+    const float theta_scale = powf(freq_base, -2.0f/n_dims);
+    float corr_dims[2];
+    ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, corr_dims);
+    const bool rope_avx512 = ggml_rope_avx512_enabled();
+    const float * freq_factors = ff ? (const float *) ff->data : NULL;
+    const int32_t * pos = (const int32_t *) ps->data;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    const bool zmm = !params->use_ref && ggml_cpu_rms_norm_zmm_enabled();
+#endif
+
+    alignas(64) float tmp[512];
+    alignas(64) float cache[512];
+    int64_t last_i2 = -1;
+
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t i3  = ir / (ne1 * ne2);
+        const int64_t rem = ir - i3 * ne1 * ne2;
+        const int64_t i2  = rem / ne1;
+        const int64_t i1  = rem - i2 * ne1;
+        const float * x = (const float *) ((const char *) x0->data + i1*x0->nb[1] + i2*x0->nb[2] + i3*x0->nb[3]);
+        const float * w = (const float *) ((const char *) w0->data + (i1 % ne11)*w0->nb[1] + (i2 % ne12)*w0->nb[2] + (i3 % ne13)*w0->nb[3]);
+        float * y = (float *) ((char *) rope->data + i1*rope->nb[1] + i2*rope->nb[2] + i3*rope->nb[3]);
+
+        // ---- RMS_NORM * w (bit-identical to ggml_compute_forward_rms_norm_f32<MUL> row path) ----
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+        if (zmm) {
+            __m512d a0 = _mm512_setzero_pd(), a1 = a0, a2 = a0, a3 = a0;
+            int64_t i = 0;
+            for (; i + 32 <= ne0; i += 32) {
+                __m512 v = _mm512_loadu_ps(x + i);
+                __m512 u = _mm512_loadu_ps(x + i + 16);
+                v = _mm512_mul_ps(v, v);
+                u = _mm512_mul_ps(u, u);
+                a0 = _mm512_add_pd(a0, _mm512_cvtps_pd(_mm512_castps512_ps256(v)));
+                a1 = _mm512_add_pd(a1, _mm512_cvtps_pd(_mm512_extractf32x8_ps(v, 1)));
+                a2 = _mm512_add_pd(a2, _mm512_cvtps_pd(_mm512_castps512_ps256(u)));
+                a3 = _mm512_add_pd(a3, _mm512_cvtps_pd(_mm512_extractf32x8_ps(u, 1)));
+            }
+            for (; i + 8 <= ne0; i += 8) {
+                const __m256 q = _mm256_loadu_ps(x + i);
+                a0 = _mm512_add_pd(a0, _mm512_cvtps_pd(_mm256_mul_ps(q, q)));
+            }
+            ggml_float sum = _mm512_reduce_add_pd(_mm512_add_pd(_mm512_add_pd(a0, a1), _mm512_add_pd(a2, a3)));
+            for (; i < ne0; ++i) {
+                sum += (ggml_float)(x[i] * x[i]);
+            }
+            const float mean  = sum/ne0;
+            const float scale = 1.0f/sqrtf(mean + eps);
+            const __m512 vs = _mm512_set1_ps(scale);
+            int64_t k = 0;
+            for (; k + 16 <= ne0; k += 16) {
+                _mm512_store_ps(tmp + k, _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(x + k), vs), _mm512_loadu_ps(w + k)));
+            }
+            for (; k < ne0; ++k) {
+                tmp[k] = x[k] * scale * w[k];
+            }
+        } else
+#endif
+        {
+            double sum0 = 0.0, sum1 = 0.0, sum2 = 0.0, sum3 = 0.0;
+            double sum4 = 0.0, sum5 = 0.0, sum6 = 0.0, sum7 = 0.0;
+            int64_t i00 = 0;
+            for (; i00 + 7 < ne0; i00 += 8) {
+                sum0 += (double)(x[i00 + 0] * x[i00 + 0]);
+                sum1 += (double)(x[i00 + 1] * x[i00 + 1]);
+                sum2 += (double)(x[i00 + 2] * x[i00 + 2]);
+                sum3 += (double)(x[i00 + 3] * x[i00 + 3]);
+                sum4 += (double)(x[i00 + 4] * x[i00 + 4]);
+                sum5 += (double)(x[i00 + 5] * x[i00 + 5]);
+                sum6 += (double)(x[i00 + 6] * x[i00 + 6]);
+                sum7 += (double)(x[i00 + 7] * x[i00 + 7]);
+            }
+            ggml_float sum = sum0;
+            sum += sum1; sum += sum2; sum += sum3; sum += sum4; sum += sum5; sum += sum6; sum += sum7;
+            for (; i00 < ne0; i00++) {
+                sum += (ggml_float)(x[i00] * x[i00]);
+            }
+            const float mean  = sum/ne0;
+            const float scale = 1.0f/sqrtf(mean + eps);
+            for (int64_t k = 0; k < ne0; k++) {
+                tmp[k] = x[k] * scale * w[k];
+            }
+        }
+
+        // ---- ROPE (bit-identical to ggml_compute_forward_rope_flt<float>, forward) ----
+        if (last_i2 != i2) {
+            ggml_rope_cache_init(pos[i2], freq_scale, freq_factors, corr_dims, rope_avx512 ? MIN(ne0, n_dims) : ne0,
+                                 ext_factor, attn_factor, cache, 1.0f, theta_scale);
+            last_i2 = i2;
+        }
+#if defined(__AVX512F__)
+        if (rope_avx512) {
+            const int scale = mode == GGML_ROPE_TYPE_NORMAL ? 1 : 2;
+            rotate_pairs_f32_avx512(n_dims, scale == 1 ? 1 : n_dims/2, cache, tmp, y, scale);
+        } else
+#endif
+        if (mode == GGML_ROPE_TYPE_NORMAL) {
+            rotate_pairs<float>(n_dims, 1, cache, tmp, y, 1);
+        } else {
+            rotate_pairs<float>(n_dims, n_dims/2, cache, tmp, y);
+        }
+        if (ne0 > n_dims) {
+            memcpy(y + n_dims, tmp + n_dims, (ne0 - n_dims)*sizeof(float));
+        }
+    }
+}
+
 // ggml_compute_forward_rope_back
 
 void ggml_compute_forward_rope_back(
