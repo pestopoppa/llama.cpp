@@ -12044,7 +12044,8 @@ static void ggml_compute_forward_conv_transpose_2d_impl(
     GGML_ASSERT(nb00 == ggml_type_size(src0->type));
     GGML_ASSERT(nb10 == sizeof(float));
 
-    if (!params->use_ref && ggml_conv_t2d_fast_enabled()) {
+    if (!params->use_ref && ggml_conv_t2d_fast_enabled() && dst->ne[3] == 1 &&
+        ggml_disjoint(dst, src0) && ggml_disjoint(dst, src1)) {
         ggml_compute_forward_conv_transpose_2d_fast<kernel_t>(params, dst);
         return;
     }
