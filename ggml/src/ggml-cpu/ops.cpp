@@ -11868,6 +11868,160 @@ void ggml_compute_forward_conv_3d(
     ggml_compute_forward_conv_3d_impl(params, src0, src1, dst, src0->type);
 }
 
+// OPT-199: env-gated GGML_CPU_CONV_TRANSPOSE_2D_GEMM=1 -- thread-sharded prologue
+// (kernel/src permute + per-thread dst zeroing) and a register-blocked inner kernel
+// that computes up to 8 taps per src pixel while streaming Cin once. Same wdata layout/wsize.
+static bool ggml_conv_t2d_fast_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_CONV_TRANSPOSE_2D_GEMM");
+        v = (e && atoi(e) != 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+}
+
+template <typename kernel_t>
+static inline float conv_t2d_ld(const kernel_t * p) {
+    if constexpr (std::is_same_v<kernel_t, ggml_fp16_t>) { return GGML_CPU_FP16_TO_FP32(*p); } else { return *p; }
+}
+
+#if defined(__AVX512F__)
+template <typename kernel_t>
+static inline __m512 conv_t2d_ld16(const kernel_t * p) {
+    if constexpr (std::is_same_v<kernel_t, ggml_fp16_t>) {
+        return _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) p));
+    } else {
+        return _mm512_loadu_ps((const float *) p);
+    }
+}
+#endif
+
+// out[p*4 + t] = dot(s + p*n, k + t*n) for p < np_ (<=4), t < nt (<=4)
+template <typename kernel_t>
+static inline void conv_t2d_tile(const kernel_t * s, const kernel_t * k, int64_t n, int np_, int nt, float * out) {
+    int64_t i = 0;
+    float acc[16] = {0};
+#if defined(__AVX512F__)
+    if (np_ == 4 && nt == 4) {
+        __m512 a[16];
+        for (int j = 0; j < 16; j++) a[j] = _mm512_setzero_ps();
+        for (; i + 16 <= n; i += 16) {
+            const __m512 k0 = conv_t2d_ld16(k + 0*n + i);
+            const __m512 k1 = conv_t2d_ld16(k + 1*n + i);
+            const __m512 k2 = conv_t2d_ld16(k + 2*n + i);
+            const __m512 k3 = conv_t2d_ld16(k + 3*n + i);
+            for (int p = 0; p < 4; p++) {
+                const __m512 vs = conv_t2d_ld16(s + p*n + i);
+                a[p*4+0] = _mm512_fmadd_ps(vs, k0, a[p*4+0]);
+                a[p*4+1] = _mm512_fmadd_ps(vs, k1, a[p*4+1]);
+                a[p*4+2] = _mm512_fmadd_ps(vs, k2, a[p*4+2]);
+                a[p*4+3] = _mm512_fmadd_ps(vs, k3, a[p*4+3]);
+            }
+        }
+        for (int j = 0; j < 16; j++) acc[j] = _mm512_reduce_add_ps(a[j]);
+    } else {
+        __m512 a[16];
+        for (int j = 0; j < 16; j++) a[j] = _mm512_setzero_ps();
+        for (; i + 16 <= n; i += 16) {
+            for (int p = 0; p < np_; p++) {
+                const __m512 vs = conv_t2d_ld16(s + p*n + i);
+                for (int t = 0; t < nt; t++) {
+                    a[p*4+t] = _mm512_fmadd_ps(vs, conv_t2d_ld16(k + t*n + i), a[p*4+t]);
+                }
+            }
+        }
+        for (int p = 0; p < np_; p++) for (int t = 0; t < nt; t++) acc[p*4+t] = _mm512_reduce_add_ps(a[p*4+t]);
+    }
+#endif
+    for (; i < n; i++) {
+        for (int p = 0; p < np_; p++) {
+            const float vs = conv_t2d_ld(s + p*n + i);
+            for (int t = 0; t < nt; t++) acc[p*4+t] += vs*conv_t2d_ld(k + t*n + i);
+        }
+    }
+    for (int j = 0; j < 16; j++) out[j] = acc[j];
+}
+
+template <typename kernel_t>
+static void ggml_compute_forward_conv_transpose_2d_fast(
+    const ggml_compute_params * params,
+          ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    GGML_TENSOR_BINARY_OP_LOCALS
+    const int ith = params->ith;
+    const int nth = params->nth;
+    const int64_t nk = ne00*ne01*ne02*ne03;
+
+    kernel_t * const wdata     = (kernel_t *) params->wdata;
+    kernel_t * const wdata_src = wdata + nk;
+
+    // kernel permute (Kw x Kh x Cout x Cin) -> (Cout x Kh x Kw x Cin), sharded over Cout
+    for (int64_t i02 = ith; i02 < ne02; i02 += nth) {
+        kernel_t * dd = wdata + i02*ne01*ne00*ne03;
+        for (int64_t i03 = 0; i03 < ne03; i03++) {
+            const kernel_t * src = (const kernel_t *)((const char *) src0->data + i03*nb03 + i02*nb02);
+            for (int64_t i01 = 0; i01 < ne01; i01++) {
+                for (int64_t i00 = 0; i00 < ne00; i00++) {
+                    dd[i01*ne00*ne03 + i00*ne03 + i03] = src[i01*ne00 + i00];
+                }
+            }
+        }
+    }
+    // src permute (W x H x Cin) -> (H x W x Cin), sharded over H rows
+    for (int64_t i11 = ith; i11 < ne11; i11 += nth) {
+        kernel_t * dd = wdata_src + i11*ne10*ne12;
+        for (int64_t i12 = 0; i12 < ne12; i12++) {
+            const float * src = (const float *)((const char *) src1->data + i12*nb12 + i11*nb11);
+            for (int64_t i10 = 0; i10 < ne10; i10++) {
+                if constexpr (std::is_same_v<kernel_t, ggml_fp16_t>) {
+                    dd[i10*ne12 + i12] = GGML_CPU_FP32_TO_FP16(src[i10]);
+                } else {
+                    dd[i10*ne12 + i12] = src[i10];
+                }
+            }
+        }
+    }
+
+    const int32_t stride = ggml_get_op_params_i32(dst, 0);
+    const int64_t np  = ne2;
+    const int64_t dp  = (np + nth - 1)/nth;
+    const int64_t ip0 = dp*ith;
+    const int64_t ip1 = MIN(ip0 + dp, np);
+
+    // each thread zeroes only the dst planes it owns
+    for (int64_t i2 = ip0; i2 < ip1; i2++) {
+        memset((char *) dst->data + i2*nb2, 0, nb2);
+    }
+    ggml_barrier(params->threadpool);
+
+    const int64_t ntap = ne00*ne01;
+    float v[16];
+    for (int64_t i2 = ip0; i2 < ip1; i2++) {
+        float * dst_data = (float *)((char *) dst->data + i2*nb2);
+        const kernel_t * wk = wdata + i2*ntap*ne03;
+        for (int64_t i11 = 0; i11 < ne11; i11++) {
+            for (int64_t i10 = 0; i10 < ne10; i10 += 4) {
+                const int np_ = (int) MIN((int64_t) 4, ne10 - i10);
+                const kernel_t * s = wdata_src + (i11*ne10 + i10)*ne12;
+                for (int64_t t0 = 0; t0 < ntap; t0 += 4) {
+                    const int nt = (int) MIN((int64_t) 4, ntap - t0);
+                    conv_t2d_tile(s, wk + t0*ne03, ne03, np_, nt, v);
+                    for (int p = 0; p < np_; p++) {
+                        for (int t = 0; t < nt; t++) {
+                            const int64_t i01 = (t0 + t) / ne00;
+                            const int64_t i00 = (t0 + t) % ne00;
+                            dst_data[(i11*stride + i01)*ne0 + (i10 + p)*stride + i00] += v[p*4 + t];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 template <typename kernel_t>
 static void ggml_compute_forward_conv_transpose_2d_impl(
     const ggml_compute_params * params,
@@ -11889,6 +12043,11 @@ static void ggml_compute_forward_conv_transpose_2d_impl(
 
     GGML_ASSERT(nb00 == ggml_type_size(src0->type));
     GGML_ASSERT(nb10 == sizeof(float));
+
+    if (!params->use_ref && ggml_conv_t2d_fast_enabled()) {
+        ggml_compute_forward_conv_transpose_2d_fast<kernel_t>(params, dst);
+        return;
+    }
 
     if (ith == 0) {
         memset(params->wdata, 0, params->wsize);
