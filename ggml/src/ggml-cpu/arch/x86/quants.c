@@ -1174,6 +1174,53 @@ void ggml_vec_dot_q4_1_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const voi
 #endif
 }
 
+// OPT-97: GGML_CPU_VEC_DOT_MXFP4_ZMM=1 enables AVX-512 VNNI ZMM vec_dot for MXFP4/IQ4_NL x Q8_0
+// (2 blocks / 64 elems per iteration). Default OFF -> zero diff. Per-lane integer sums
+// (4 consecutive bytes) and lane->accumulator mapping match the AVX2 path, so bit-exact.
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+#define GGML_VEC_DOT_MXFP4_ZMM_AVAILABLE 1
+static int ggml_vec_dot_mxfp4_zmm_flag = -1;
+static inline int ggml_vec_dot_mxfp4_zmm_enabled(void) {
+    int f = __atomic_load_n(&ggml_vec_dot_mxfp4_zmm_flag, __ATOMIC_RELAXED);
+    if (__builtin_expect(f < 0, 0)) {
+        const char * e = getenv("GGML_CPU_VEC_DOT_MXFP4_ZMM");
+        f = (e != NULL && e[0] == '1' && e[1] == '\0') ? 1 : 0;
+        __atomic_store_n(&ggml_vec_dot_mxfp4_zmm_flag, f, __ATOMIC_RELAXED);
+    }
+    return f;
+}
+// lanes 0-7: block 0 dword sums, lanes 8-15: block 1 (same grouping as AVX2 maddubs+madd)
+static inline __m512i ggml_q4lut_q8_0_x2_lanes(const uint8_t * GGML_RESTRICT q0, const uint8_t * GGML_RESTRICT q1,
+                                               const int8_t * GGML_RESTRICT y0, const int8_t * GGML_RESTRICT y1, __m512i lut) {
+    const __m256i qq = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i *) q0)),
+                                               _mm_loadu_si128((const __m128i *) q1), 1);
+    __m512i z = _mm512_permutexvar_epi64(_mm512_set_epi64(3, 2, 3, 2, 1, 0, 1, 0), _mm512_castsi256_si512(qq));
+    z = _mm512_mask_srli_epi16(z, (__mmask32) 0xFF00FF00u, z, 4);
+    const __m512i w  = _mm512_shuffle_epi8(lut, _mm512_and_si512(z, _mm512_set1_epi8(0x0f)));
+    const __m512i y  = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *) y0)),
+                                          _mm256_loadu_si256((const __m256i *) y1), 1);
+    const __m512i ys = _mm512_mask_sub_epi8(y, _mm512_movepi8_mask(w), _mm512_setzero_si512(), y);
+    return _mm512_dpbusd_epi32(_mm512_setzero_si512(), _mm512_abs_epi8(w), ys);
+}
+#define GGML_Q4LUT_ZMM_LOOP(LUT, SCALE)                                                              \
+    if (ggml_vec_dot_mxfp4_zmm_enabled()) {                                                         \
+        const __m512i zlut = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *) (LUT)));     \
+        __m512 zacc = _mm512_setzero_ps();                                                          \
+        for (; ib + 1 < nb; ib += 2) {                                                              \
+            const __m512i p = ggml_q4lut_q8_0_x2_lanes(x[ib].qs, x[ib + 1].qs, y[ib].qs, y[ib + 1].qs, zlut); \
+            const __m512 sc = _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_set1_ps(SCALE(ib))), \
+                                                 _mm256_set1_ps(SCALE(ib + 1)), 1);                 \
+            zacc = _mm512_fmadd_ps(sc, _mm512_cvtepi32_ps(p), zacc);                                \
+        }                                                                                           \
+        accum1 = _mm512_castps512_ps256(zacc);                                                      \
+        accum2 = _mm512_extractf32x8_ps(zacc, 1);                                                   \
+    }
+#else
+#define GGML_Q4LUT_ZMM_LOOP(LUT, SCALE)
+#endif
+#define GGML_MXFP4_SCALE(i) (GGML_CPU_FP16_TO_FP32(y[i].d)*GGML_CPU_E8M0_TO_FP32_HALF(x[i].e))
+#define GGML_IQ4NL_SCALE(i) (GGML_CPU_FP16_TO_FP32(y[i].d)*GGML_CPU_FP16_TO_FP32(x[i].d))
+
 void ggml_vec_dot_mxfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
     UNUSED(nrc);
@@ -1199,6 +1246,7 @@ void ggml_vec_dot_mxfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
 
     __m256 accum1 = _mm256_setzero_ps();
     __m256 accum2 = _mm256_setzero_ps();
+    GGML_Q4LUT_ZMM_LOOP(kvalues_fp4, GGML_MXFP4_SCALE)
 
     for (; ib + 1 < nb; ib += 2) {
         const __m128i q4bits_1 = _mm_loadu_si128((const __m128i*)x[ib + 0].qs);
@@ -4746,6 +4794,7 @@ void ggml_vec_dot_iq4_nl_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const v
 
     __m256 accum1 = _mm256_setzero_ps();
     __m256 accum2 = _mm256_setzero_ps();
+    GGML_Q4LUT_ZMM_LOOP(kvalues_iq4nl, GGML_IQ4NL_SCALE)
     for (; ib + 1 < nb; ib += 2) {
         const __m128i q4bits_1 = _mm_loadu_si128((const __m128i*)x[ib + 0].qs);
         const __m128i q4bits_2 = _mm_loadu_si128((const __m128i*)x[ib + 1].qs);
