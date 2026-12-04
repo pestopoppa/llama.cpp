@@ -36,7 +36,7 @@
 #define GGML_F32Cx8_REARRANGE_LOAD(x, arrangeMask)     _mm256_cvtph_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i *) x), arrangeMask))
 #else
 #if defined(__AVX512F__)
-static inline __m512 __avx512_f32cx8x2_load(ggml_fp16_t *x, ggml_fp16_t *y) {
+static inline __m512 __avx512_f32cx8x2_load(const ggml_fp16_t *x, const ggml_fp16_t *y) {
     float tmp[16];
 
     for (int i = 0; i < 8; i++) {
@@ -64,7 +64,7 @@ static inline __m512 __avx512_repeat_f32cx16_load(__m128i x) {
     return _mm512_loadu_ps(tmp);
 }
 #endif
-static inline __m256 __avx_f32cx8_load(ggml_fp16_t *x) {
+static inline __m256 __avx_f32cx8_load(const ggml_fp16_t *x) {
     float tmp[8];
 
     for (int i = 0; i < 8; i++) {
@@ -73,7 +73,7 @@ static inline __m256 __avx_f32cx8_load(ggml_fp16_t *x) {
 
     return _mm256_loadu_ps(tmp);
 }
-static inline __m256 __avx_repeat_f32cx8_load(ggml_fp16_t *x) {
+static inline __m256 __avx_repeat_f32cx8_load(const ggml_fp16_t *x) {
     float tmp[8];
 
     for (int i = 0; i < 4; i++) {
@@ -83,7 +83,7 @@ static inline __m256 __avx_repeat_f32cx8_load(ggml_fp16_t *x) {
 
     return _mm256_loadu_ps(tmp);
 }
-static inline __m256 __avx_rearranged_f32cx8_load(ggml_fp16_t *x, __m128i arrangeMask) {
+static inline __m256 __avx_rearranged_f32cx8_load(const ggml_fp16_t *x, __m128i arrangeMask) {
     uint16_t tmphalf[8];
     float tmp[8];
 
@@ -6832,16 +6832,15 @@ void ggml_gemm_q2_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 // repacked Q5_K / Q6_K 8x8 (block_q{5,6}_Kx8 x Q8_K) GEMV/GEMM, which previously had no x86 SIMD kernel.
 // Same per-k float accumulation order as the *_generic references (int dot -> *d[j] -> *a.d), so the
 // results match the scalar path to rounding of the float multiply/add only.
-// With the knob unset (or without the ISA) every entry point is exactly the *_generic scalar code.
+// With both knobs unset (or without the ISA) every entry point uses the *_generic scalar code.
 #include <atomic>
 
-int ggml_cpu_repack_q5k_q6k_avx512_enabled(void) {
-    static std::atomic<int> cached{-1};
+static int opt187_env_cached(std::atomic<int> & cached, const char * name) {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
-        const char * e = getenv("GGML_CPU_REPACK_Q5K_Q6K_AVX512");
+        const char * e = getenv(name);
         v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
-#if !(defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__))
+#if !(defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__) && defined(__F16C__))
         v = 0; // no kernel compiled in -> never route Q5_K/Q6_K to repack on x86
 #endif
         cached.store(v, std::memory_order_relaxed);
@@ -6849,7 +6848,24 @@ int ggml_cpu_repack_q5k_q6k_avx512_enabled(void) {
     return v;
 }
 
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+// Selects Q5_K -> 8x8 repack (e2e: 1.31-2.18x vs IQK, M=1..64).
+int ggml_cpu_repack_q5k_avx512_select(void) {
+    static std::atomic<int> cached{-1};
+    return opt187_env_cached(cached, "GGML_CPU_REPACK_Q5K_Q6K_AVX512");
+}
+
+// Selects Q6_K -> 8x8 repack: separate opt-in (e2e: 0.27-0.72x vs IQK ZMM, regression).
+int ggml_cpu_repack_q6k_avx512_select(void) {
+    static std::atomic<int> cached{-1};
+    return opt187_env_cached(cached, "GGML_CPU_REPACK_Q6K_AVX512");
+}
+
+// SIMD kernels active if either opt-in is set (Q6_K_8x8 may also be used manually).
+int ggml_cpu_repack_q5k_q6k_avx512_enabled(void) {
+    return ggml_cpu_repack_q5k_avx512_select() || ggml_cpu_repack_q6k_avx512_select();
+}
+
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__) && defined(__F16C__)
 // 16 int32 lanes = {col j: lanes 2j (i=0..3), 2j+1 (i=4..7)} -> 8 int32 per-column sums.
 static inline __m256i opt187_pairsum(__m512i x) {
     x = _mm512_add_epi32(x, _mm512_shuffle_epi32(x, (_MM_PERM_ENUM) 0xB1));
@@ -7057,10 +7073,10 @@ static void opt187_gemm_q6_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
         }
     }
 }
-#endif // __AVX512F__ && __AVX512BW__ && __AVX512VNNI__
+#endif // __AVX512F__ && __AVX512BW__ && __AVX512VNNI__ && __F16C__
 
 void ggml_gemv_q5_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__) && defined(__F16C__)
     if (ggml_cpu_repack_q5k_q6k_avx512_enabled()) {
         opt187_gemv_q5_K(n, s, vx, vy, nc);
         return;
@@ -7070,7 +7086,7 @@ void ggml_gemv_q5_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 }
 
 void ggml_gemm_q5_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__) && defined(__F16C__)
     if (ggml_cpu_repack_q5k_q6k_avx512_enabled()) {
         opt187_gemm_q5_K(n, s, bs, vx, vy, nr, nc);
         return;
@@ -7080,7 +7096,7 @@ void ggml_gemm_q5_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 }
 
 void ggml_gemv_q6_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__) && defined(__F16C__)
     if (ggml_cpu_repack_q5k_q6k_avx512_enabled()) {
         opt187_gemv_q6_K(n, s, vx, vy, nc);
         return;
@@ -7090,7 +7106,7 @@ void ggml_gemv_q6_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 }
 
 void ggml_gemm_q6_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__) && defined(__F16C__)
     if (ggml_cpu_repack_q5k_q6k_avx512_enabled()) {
         opt187_gemm_q6_K(n, s, bs, vx, vy, nr, nc);
         return;
