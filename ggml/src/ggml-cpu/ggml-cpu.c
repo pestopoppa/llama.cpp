@@ -7213,7 +7213,8 @@ static int ggml_cpu_ink_next_ne(const struct ggml_cgraph * cgraph, int i) {
 static bool ggml_cpu_ink_inner_ok(const struct ggml_cgraph * cgraph, int i) {
     const struct ggml_tensor * t = cgraph->nodes[i];
     return ggml_node_get_use_count(cgraph, i) == 1 && (t->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
-           (t->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && t->type == GGML_TYPE_F32;
+           (t->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && t->type == GGML_TYPE_F32 &&
+           (t->flags & (GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR | GGML_CPU_TFLAG_CONV_SKIP)) == 0;
 }
 
 #define GGML_CPU_INK_MAX_LAGS 8
@@ -7286,7 +7287,8 @@ static int ggml_cpu_try_fuse_inkling_dynconv(
     }
     const struct ggml_tensor * fa = cgraph->nodes[j];
     if (n_lags < 2 || fa->op != GGML_OP_ADD || !ggml_cpu_ink_inner_ok(cgraph, j) ||
-        !(fa->src[0] == prev || fa->src[1] == prev) || fa->src[0] == fa->src[1]) {
+        !(fa->src[0] == prev || fa->src[1] == prev) || fa->src[0] == fa->src[1] ||
+        !ggml_are_same_shape(prev, fa)) {
         return 0;
     }
     const struct ggml_tensor * cur = fa->src[0] == prev ? fa->src[1] : fa->src[0];
@@ -7297,7 +7299,9 @@ static int ggml_cpu_try_fuse_inkling_dynconv(
     if (sc->op != GGML_OP_SCALE || sc->src[0] != fa || sc->type != GGML_TYPE_F32 ||
         !ggml_is_contiguous(sc) || !ggml_are_same_shape(sc, fa) ||
         !cur || cur->type != GGML_TYPE_F32 || !ggml_is_contiguous(cur) || !ggml_are_same_shape(cur, fa) ||
-        (sc->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+        (sc->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+        (sc->flags & (GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR | GGML_CPU_TFLAG_CONV_SKIP)) != 0 ||
+        !ggml_are_same_shape(prev, cur)) {
         return 0;
     }
     memcpy(&s,    (const float *) sc->op_params + 0, sizeof(float));
@@ -7309,6 +7313,9 @@ static int ggml_cpu_try_fuse_inkling_dynconv(
     // empty views of fused intermediates must have no consumer outside the chain
     for (int k = node_n; k < js; ++k) {
         const struct ggml_tensor * t = cgraph->nodes[k];
+        if ((t->flags & (GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR | GGML_CPU_TFLAG_CONV_SKIP)) != 0) {
+            return 0;
+        }
         if (!ggml_op_is_empty(t->op)) continue;
         for (int q = 0; q < n_inner; ++q) {
             if (t->src[0] == inner[q] || t->view_src == inner[q]) {

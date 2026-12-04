@@ -21527,6 +21527,9 @@ void ggml_compute_forward_ink2_dynconv_fused(
         int n_lags,
         ggml_tensor * dst,
         float s) {
+#if defined(__clang__)
+#pragma clang fp contract(off)  // scoped to this function body
+#endif
 
     const int64_t C   = dst->ne[0];
     const int64_t N   = dst->ne[1];
