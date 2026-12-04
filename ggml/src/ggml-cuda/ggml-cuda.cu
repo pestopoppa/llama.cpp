@@ -5246,6 +5246,17 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
 #if defined(GGML_USE_HIP)
+    // WAVE 16A: piggyback the adjacent natural sibling pair on its packed GEMV.
+    if (node->op == GGML_OP_MUL_MAT && i + 2 < cgraph->n_nodes) {
+        const int out_idxs[3] = { i, i + 1, i + 2 };
+        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        if (ggml_cuda_q8mf_triple_w16a_supported(node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], cc) &&
+            ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out_idxs, 3) &&
+            ggml_cuda_q8mf_triple_w16a_try(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2])) {
+            return 2;
+        }
+    }
+
     // WAVE 23C (GGML_HIP_Q8_M1_PAIR=1): fuse two adjacent small-N (N <= 512) natural-Q8_0 M==1 MUL_MAT ops
     // sharing the same src1 (e.g. ssm_alpha+ssm_beta on 35B/27B, attn_k+attn_v on 35B) into 1 launch (grid.y=2).
     if (node->op == GGML_OP_MUL_MAT && i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT) {
@@ -7003,6 +7014,28 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 params->add_alloc_dep(params->user_data, sm.shexp_out, sm.dst);
                 params->add_alloc_dep(params->user_data, sm.moe_out,   sm.dst);
                 i += 3;
+            }
+        }
+
+        // WAVE 16A: preserve all three outputs and the shared activation across the fused launch.
+        {
+            const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+            for (int i = 0; i + 2 < cgraph->n_nodes; ++i) {
+                ggml_tensor * a = cgraph->nodes[i];
+                ggml_tensor * b = cgraph->nodes[i + 1];
+                ggml_tensor * c = cgraph->nodes[i + 2];
+                if (!ggml_cuda_q8mf_triple_w16a_supported(a, b, c, cc)) {
+                    continue;
+                }
+                for (ggml_tensor * dst : { a, b, c }) {
+                    for (ggml_tensor * src : { a->src[0], b->src[0], c->src[0], a->src[1] }) {
+                        params->add_alloc_dep(params->user_data, src, dst);
+                    }
+                }
+                params->add_alloc_dep(params->user_data, a, b);
+                params->add_alloc_dep(params->user_data, a, c);
+                params->add_alloc_dep(params->user_data, b, c);
+                i += 2;
             }
         }
 

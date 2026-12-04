@@ -29,6 +29,12 @@ bool ggml_cuda_q8_m1_pair_try(
     ggml_tensor * mm0,
     ggml_tensor * mm1);
 
+// WAVE 16A: non-launching twin of ggml_cuda_q8_m1_pair_try's gate (pair would fire on q8m1_gemv_pair).
+bool ggml_cuda_q8_m1_pair_eligible(
+    const ggml_backend_cuda_context & ctx,
+    const ggml_tensor * mm0,
+    const ggml_tensor * mm1);
+
 // MMID-Q8-PAIR (GGML_HIP_MMID_Q8_PAIR, default ON): persistent wave64 Q8_0 MoE MUL_MAT_ID for n_tokens <= 16 ONLY
 // (src1->ne[2] <= 16; n > 16 / prefill is never touched). n_tokens == 1 reads ids directly (zero compaction launch);
 // n_tokens in [2, 16] reuses the graph-epoch-cached mmid_compact_pairs_kernel output (expert weights streamed once

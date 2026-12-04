@@ -717,8 +717,10 @@ bool ggml_cuda_q8_m1_pair_supported(const ggml_tensor * mm0, const ggml_tensor *
 #endif
 }
 
-bool ggml_cuda_q8_m1_pair_try(ggml_backend_cuda_context & ctx, ggml_tensor * mm0, ggml_tensor * mm1) {
 #if defined(GGML_USE_HIP)
+// Shared (non-launching) eligibility for q8m1_gemv_pair: support + alignment + launch plan (yt == 1).
+static bool q8m1_pair_plan(const ggml_backend_cuda_context & ctx, const ggml_tensor * mm0, const ggml_tensor * mm1,
+                           q8m1_launch_plan & plan) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (!ggml_cuda_q8_m1_pair_supported(mm0, mm1, cc)) {
         return false;
@@ -732,12 +734,34 @@ bool ggml_cuda_q8_m1_pair_try(ggml_backend_cuda_context & ctx, ggml_tensor * mm0
     }
     const int ncu = ggml_cuda_info().devices[ctx.device].nsm;
     const q8m1_cfg & cfg = q8m1_get_cfg();
-    const q8m1_launch_plan plan = q8m1_make_plan(
+    plan = q8m1_make_plan(
         w0->ne[0], w0->ne[1], w0->nb[1], (uintptr_t) w0->data,
         0u, false, (uintptr_t) x->data, ncu, cfg.enabled, 1);
-    if (!plan.eligible || plan.yt != 1) {
+    return plan.eligible && plan.yt == 1;
+}
+#endif
+
+// WAVE 16A: true iff ggml_cuda_q8_m1_pair_try(ctx, mm0, mm1) would launch q8m1_gemv_pair (no launch, no side effects).
+bool ggml_cuda_q8_m1_pair_eligible(const ggml_backend_cuda_context & ctx, const ggml_tensor * mm0, const ggml_tensor * mm1) {
+#if defined(GGML_USE_HIP)
+    q8m1_launch_plan plan;
+    return q8m1_pair_plan(ctx, mm0, mm1, plan);
+#else
+    GGML_UNUSED(ctx); GGML_UNUSED(mm0); GGML_UNUSED(mm1);
+    return false;
+#endif
+}
+
+bool ggml_cuda_q8_m1_pair_try(ggml_backend_cuda_context & ctx, ggml_tensor * mm0, ggml_tensor * mm1) {
+#if defined(GGML_USE_HIP)
+    q8m1_launch_plan plan;
+    if (!q8m1_pair_plan(ctx, mm0, mm1, plan)) {
         return false;
     }
+    const ggml_tensor * w0 = mm0->src[0];
+    const ggml_tensor * w1 = mm1->src[0];
+    const ggml_tensor * x  = mm0->src[1];
+    const q8m1_cfg & cfg = q8m1_get_cfg();
     cudaStream_t stream = ctx.stream();
     const dim3 grid((unsigned) plan.G, 2u, 1u);
     if (cfg.slc != 0) {
