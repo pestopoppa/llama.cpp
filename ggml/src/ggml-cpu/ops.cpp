@@ -18603,6 +18603,75 @@ void ggml_compute_forward_gla(
     }
 }
 
+#if defined(__AVX512F__)
+// OPT-111 KERNEL BEGIN
+// Forward substitution for NS 16-column slabs of X at once (columns c0 .. c0+16*NS-1;
+// the last slab is masked by tail). 4 independent accumulator chains over t for ILP,
+// each A[i,t] broadcast feeds NS FMAs. X rows t<i stay hot in L1.
+template <int NS>
+static inline void ggml_solve_tri_avx512_slabs(const float * A, int64_t lda, const float * B, int64_t ldb,
+                                               float * X, int64_t ldx, int64_t n, int64_t c0, __mmask16 tail) {
+    __mmask16 m[NS];
+    for (int s = 0; s < NS; ++s) {
+        m[s] = s == NS - 1 ? tail : (__mmask16) 0xFFFF;
+    }
+    float * Xc = X + c0;
+    const float * Bc = B + c0;
+    for (int64_t i = 0; i < n; ++i) {
+        const float * Ai = A + i*lda;
+        __m512 acc[4][NS];
+        for (int j = 0; j < 4; ++j) {
+            for (int s = 0; s < NS; ++s) {
+                acc[j][s] = _mm512_setzero_ps();
+            }
+        }
+        int64_t t = 0;
+        for (; t + 3 < i; t += 4) {
+            for (int j = 0; j < 4; ++j) {
+                const __m512 a = _mm512_set1_ps(Ai[t + j]);
+                const float * xr = Xc + (t + j)*ldx;
+                for (int s = 0; s < NS; ++s) {
+                    acc[j][s] = _mm512_fmadd_ps(a, _mm512_maskz_loadu_ps(m[s], xr + 16*s), acc[j][s]);
+                }
+            }
+        }
+        for (int j = 0; t < i; ++t, ++j) {
+            const __m512 a = _mm512_set1_ps(Ai[t]);
+            const float * xr = Xc + t*ldx;
+            for (int s = 0; s < NS; ++s) {
+                acc[j][s] = _mm512_fmadd_ps(a, _mm512_maskz_loadu_ps(m[s], xr + 16*s), acc[j][s]);
+            }
+        }
+        const __m512 diag = _mm512_set1_ps(Ai[i]);
+        const float * br = Bc + i*ldb;
+        float * xo = Xc + i*ldx;
+        for (int s = 0; s < NS; ++s) {
+            const __m512 sum = _mm512_add_ps(_mm512_add_ps(acc[0][s], acc[1][s]), _mm512_add_ps(acc[2][s], acc[3][s]));
+            const __m512 x = _mm512_div_ps(_mm512_sub_ps(_mm512_maskz_loadu_ps(m[s], br + 16*s), sum), diag);
+            _mm512_mask_storeu_ps(xo + 16*s, m[s], x);
+        }
+    }
+}
+
+// one work unit = (batch matrix, group of up to 4 slabs of 16 columns)
+static void ggml_solve_tri_avx512_unit(const float * A, int64_t lda, const float * B, int64_t ldb,
+                                       float * X, int64_t ldx, int64_t n, int64_t k, int64_t g) {
+    const int64_t nslabs = (k + 15)/16;
+    const int64_t s0 = g*4;
+    const int ns = (int) MIN((int64_t) 4, nslabs - s0);
+    const int64_t c0 = s0*16;
+    const int64_t rem = k - (s0 + ns - 1)*16; // columns in last slab: 1..16
+    const __mmask16 tail = (__mmask16) (rem >= 16 ? 0xFFFF : ((1u << rem) - 1));
+    switch (ns) {
+        case 1: ggml_solve_tri_avx512_slabs<1>(A, lda, B, ldb, X, ldx, n, c0, tail); break;
+        case 2: ggml_solve_tri_avx512_slabs<2>(A, lda, B, ldb, X, ldx, n, c0, tail); break;
+        case 3: ggml_solve_tri_avx512_slabs<3>(A, lda, B, ldb, X, ldx, n, c0, tail); break;
+        default: ggml_solve_tri_avx512_slabs<4>(A, lda, B, ldb, X, ldx, n, c0, tail); break;
+    }
+}
+// OPT-111 KERNEL END
+#endif
+
 static void ggml_compute_forward_solve_tri_f32(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
     const struct ggml_tensor * src0 = dst->src[0];  // A (lower triangular)
     const struct ggml_tensor * src1 = dst->src[1];  // B (RHS)
@@ -18637,6 +18706,29 @@ static void ggml_compute_forward_solve_tri_f32(const struct ggml_compute_params 
     const float * A = (const float *) src0->data;  // [n, n, B1, B2]
     const float * B = (const float *) src1->data;  // [n, k, B1, B2]
           float * X = (      float *) dst->data;   // [n, k, B1, B2]
+
+#if defined(__AVX512F__)
+    static std::atomic<int> opt111_cached{-1};
+    if (!params->use_ref && ggml_opt_enabled(opt111_cached, "GGML_CPU_SOLVE_TRI_AVX512") &&
+        nb00 == sizeof(float) && nb10 == sizeof(float) && nb0 == sizeof(float)) {
+        // OPT-111: parallelize over (batch, 64-column group); vectorize across columns
+        const int64_t ng = ((k + 15)/16 + 3)/4;
+        const int64_t nu = ne02*ne03*ng;
+        const int64_t du = (nu + nth - 1)/nth;
+        const int64_t iu0 = du*ith;
+        const int64_t iu1 = MIN(iu0 + du, nu);
+        for (int64_t iu = iu0; iu < iu1; ++iu) {
+            const int64_t g   = iu % ng;
+            const int64_t i02 = (iu / ng) % ne02;
+            const int64_t i03 = iu / (ng*ne02);
+            ggml_solve_tri_avx512_unit(
+                (const float *) ((const char *) src0->data + i02*nb02 + i03*nb03), nb01/sizeof(float),
+                (const float *) ((const char *) src1->data + i02*nb12 + i03*nb13), nb11/sizeof(float),
+                (float *) ((char *) dst->data + i02*nb2 + i03*nb3), nb1/sizeof(float), n, k, g);
+        }
+        return;
+    }
+#endif
 
     for (int64_t ir = ir0; ir < ir1; ++ir) {
         const int64_t i03 = ir/(ne02*k);
