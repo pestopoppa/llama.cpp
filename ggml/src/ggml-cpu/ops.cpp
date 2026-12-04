@@ -14349,6 +14349,64 @@ static void ggml_compute_forward_timestep_embedding_f32(
 
     int half = dim / 2;
 
+#if defined(__AVX512F__)
+    // OPT-283: 16-wide AVX-512F cos/sin (Cody-Waite 3-part pi/2 reduction + cephes minimax
+    // polys); freq is computed with the same scalar expf/logf expression as the reference.
+    static std::atomic<int> opt283_te_cached{-1};
+    if (!params->use_ref && half >= 16 && ggml_opt_enabled(opt283_te_cached, "GGML_CPU_PAD_DIAGMASK_AVX512")) {
+        const int nblk = (half + 15) / 16;
+        const float lmp = logf(max_period);
+        for (int b = ith; b < nblk; b += nth) {
+            const int j0 = b*16;
+            const int n  = MIN(16, half - j0);
+            const __mmask16 m = (__mmask16) ((n == 16) ? 0xFFFFu : ((1u << n) - 1u));
+            alignas(64) float fr[16] = {0};
+            for (int t = 0; t < n; t++) {
+                fr[t] = (float) expf(-lmp * (j0 + t) / half);
+            }
+            const __m512 vf = _mm512_load_ps(fr);
+            for (int64_t i = 0; i < ne00; i++) {
+                float * embed_data = (float *)((char *) dst->data + i*nb1);
+                const __m512 x = _mm512_mul_ps(_mm512_set1_ps(((const float *) src0->data)[i]), vf);
+                // k = round(x * 2/pi); r = x - k*pi/2
+                const __m512 kf = _mm512_roundscale_ps(_mm512_mul_ps(x, _mm512_set1_ps(0.63661977236758134f)),
+                                                       _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+                const __m512i k = _mm512_cvtps_epi32(kf);
+                __m512 r = _mm512_fnmadd_ps(kf, _mm512_set1_ps(1.5703125f), x);
+                r = _mm512_fnmadd_ps(kf, _mm512_set1_ps(4.837512969970703125e-4f), r);
+                r = _mm512_fnmadd_ps(kf, _mm512_set1_ps(7.54978995489188216e-8f), r);
+                const __m512 z = _mm512_mul_ps(r, r);
+                // sin(r), cos(r) on [-pi/4, pi/4]
+                __m512 sp = _mm512_fmadd_ps(_mm512_set1_ps(-1.9515295891e-4f), z, _mm512_set1_ps(8.3321608736e-3f));
+                sp = _mm512_fmadd_ps(sp, z, _mm512_set1_ps(-1.6666654611e-1f));
+                sp = _mm512_fmadd_ps(_mm512_mul_ps(sp, z), r, r);
+                __m512 cp = _mm512_fmadd_ps(_mm512_set1_ps(2.443315711809948e-5f), z, _mm512_set1_ps(-1.388731625493765e-3f));
+                cp = _mm512_fmadd_ps(cp, z, _mm512_set1_ps(4.166664568298827e-2f));
+                cp = _mm512_mul_ps(_mm512_mul_ps(cp, z), z);
+                cp = _mm512_add_ps(_mm512_fnmadd_ps(_mm512_set1_ps(0.5f), z, _mm512_set1_ps(1.0f)), cp);
+                // quadrant q = k & 3: sin = [s, c, -s, -c][q]; cos = [c, -s, -c, s][q]
+                const __m512i q = _mm512_and_si512(k, _mm512_set1_epi32(3));
+                const __mmask16 swap = _mm512_test_epi32_mask(q, _mm512_set1_epi32(1));
+                const __m512 vs = _mm512_mask_blend_ps(swap, sp, cp);
+                const __m512 vc = _mm512_mask_blend_ps(swap, cp, sp);
+                const __mmask16 sneg = _mm512_test_epi32_mask(q, _mm512_set1_epi32(2));
+                const __mmask16 cneg = _mm512_test_epi32_mask(_mm512_add_epi32(q, _mm512_set1_epi32(1)), _mm512_set1_epi32(2));
+                const __m512 sgn = _mm512_set1_ps(-0.0f);
+                const __m512 os = _mm512_mask_xor_ps(vs, sneg, vs, sgn);
+                const __m512 oc = _mm512_mask_xor_ps(vc, cneg, vc, sgn);
+                _mm512_mask_storeu_ps(embed_data + j0, m, oc);
+                _mm512_mask_storeu_ps(embed_data + j0 + half, m, os);
+            }
+        }
+        if (dim % 2 != 0 && ith == 0) {
+            for (int64_t i = 0; i < ne00; i++) {
+                ((float *)((char *) dst->data + i*nb1))[2 * half] = 0.f;
+            }
+        }
+        return;
+    }
+#endif
+
     for (int64_t i = 0; i < ne00; i++) {
         float * embed_data = (float *)((char *)  dst->data +  i*nb1);
         for (int64_t j = ith; j < half; j += nth) {
