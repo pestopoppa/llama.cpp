@@ -19367,9 +19367,15 @@ void ggml_compute_forward_add_rel_pos(
 // all head_size rows: no per-row dst RMW, no serial zeroing pass, no barrier.
 // Bit-exact: identical per-element FMA sequence (starting from +0.0f).
 #if defined(__AVX512F__)
-static bool ggml_wkv6_gla_colblock_enabled(const ggml_compute_params * params, int64_t head_size) {
+static bool ggml_wkv6_gla_colblock_enabled(const ggml_compute_params * params, int64_t head_size,
+        int64_t HEADS, int64_t n_seqs, int64_t T) {
     static std::atomic<int> cached{-1};
-    return !params->use_ref && head_size % 16 == 0 && ggml_opt_enabled(cached, "GGML_CPU_WKV6_GLA_COLBLOCK_AVX512");
+    // Terra audit P1: reject zero/negative dims and non-divisible T (no div-by-zero / OOB state).
+    if (params->use_ref || HEADS <= 0 || n_seqs <= 0 || T <= 0 || T % n_seqs != 0 ||
+        head_size <= 0 || head_size % 16 != 0 || T / n_seqs <= 0) {
+        return false;
+    }
+    return ggml_opt_enabled(cached, "GGML_CPU_WKV6_GLA_COLBLOCK_AVX512");
 }
 
 // is_gla: a0 = scaled q (GLA) / r (WKV6); a1 = g (GLA) / time_decay (WKV6); tf = time_faaaa (WKV6 only)
@@ -19455,7 +19461,7 @@ static void ggml_compute_forward_rwkv_wkv6_f32(
     size_t h_stride_2d = head_size * head_size;
 
 #if defined(__AVX512F__)
-    if (ggml_wkv6_gla_colblock_enabled(params, head_size)) {
+    if (ggml_wkv6_gla_colblock_enabled(params, head_size, HEADS, n_seqs, T)) {
         ggml_wkv6_gla_colblock_avx512<false>(params, T, C, HEADS, n_seqs, dst_data, state, (const float *) dst->src[5]->data,
                 k, v, r, time_decay, time_faaaa, 1.0f);
         return;
@@ -19674,7 +19680,7 @@ static void ggml_compute_forward_gla_f32(
     size_t h_stride_2d = head_size * head_size;
 
 #if defined(__AVX512F__)
-    if (ggml_wkv6_gla_colblock_enabled(params, head_size)) {
+    if (ggml_wkv6_gla_colblock_enabled(params, head_size, HEADS, n_seqs, T)) {
         ggml_wkv6_gla_colblock_avx512<true>(params, T, C, HEADS, n_seqs, dst_data, state, (const float *) dst->src[4]->data,
                 k, v, q, g, nullptr, scale);
         return;
