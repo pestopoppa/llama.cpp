@@ -1,6 +1,7 @@
 #include "sampling.h"
 #include "speculative-tree.h"
 #include "rng-poskey.h"
+#include "sampling-fast-topk.h"
 
 #include "common.h"
 #include "fit.h"
@@ -131,6 +132,8 @@ struct common_sampler {
     std::mt19937 speculative_rng;
     uint64_t n_accepted = 0; // SPEC-RNG.1: absolute position (tokens accepted so far)
 
+    int fast_topk_k = 0; // OPT-149: > 0 when the chain starts (modulo provable no-ops) with top_k(fast_topk_k)
+
     void reset() {
         prev.clear();
         n_accepted = 0;
@@ -164,6 +167,17 @@ struct common_sampler {
         } else {
             const auto * logits = llama_get_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
+            // OPT-149: zero-copy fill with exactly the array the chain's leading top_k would leave
+            // (sorted, size k); top_k then is a no-op. Falls back on NaN / ties (see sampling-fast-topk.h).
+            if (fast_topk_k > 0 && opt149::enabled() && llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL) {
+                if (cur.size() < (size_t) fast_topk_k) {
+                    cur.resize(fast_topk_k);
+                }
+                if (opt149::fast_topk(logits, n_vocab, fast_topk_k, cur.data())) {
+                    cur_p = { cur.data(), (size_t) fast_topk_k, -1, true };
+                    return;
+                }
+            }
             cur.resize(n_vocab);
             for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
                 cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
@@ -445,6 +459,25 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
         /* .n_accepted       = */ 0,
     };
 
+    // OPT-149: eligible when nothing before top_k in the chain can change any logit
+    if (grmr == nullptr && rbudget == nullptr && params.mirostat == 0 && !params.has_logit_bias() &&
+        params.top_k >= 1 && params.top_k <= opt149::MAX_K) {
+        for (const auto type : params.samplers) {
+            if (type == COMMON_SAMPLER_TYPE_TOP_K) {
+                result->fast_topk_k = params.top_k;
+                break;
+            }
+            const bool noop =
+                (type == COMMON_SAMPLER_TYPE_PENALTIES && (params.penalty_last_n == 0 ||
+                    (params.penalty_repeat == 1.0f && params.penalty_freq == 0.0f && params.penalty_present == 0.0f))) ||
+                (type == COMMON_SAMPLER_TYPE_DRY && params.dry_multiplier == 0.0f) ||
+                (type == COMMON_SAMPLER_TYPE_TOP_N_SIGMA && params.top_n_sigma <= 0.0f);
+            if (!noop) {
+                break;
+            }
+        }
+    }
+
     return result;
 }
 
@@ -519,6 +552,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .speculative_seed = */ gsmpl->speculative_seed,
         /* .speculative_rng  = */ gsmpl->speculative_rng,
         /* .n_accepted       = */ gsmpl->n_accepted,
+        /* .fast_topk_k      = */ gsmpl->fast_topk_k,
     };
 }
 
