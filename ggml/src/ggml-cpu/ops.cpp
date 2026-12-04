@@ -3957,6 +3957,40 @@ static void ggml_compute_forward_tri_f32(const ggml_compute_params * params, ggm
         default: GGML_ABORT("invalid tri type");
     }
 
+    // OPT-313 (W69-06): env-gated GGML_CPU_W69_TRI_RUNS=1 -> each row is one kept run + +0.0 runs.
+    static std::atomic<int> w69_tri_cached{-1};
+    if (!params->use_ref && ggml_opt_enabled(w69_tri_cached, "GGML_CPU_W69_TRI_RUNS") && ggml_is_contiguous(dst)) {
+        const size_t nbytes = ggml_nbytes(dst);
+        const char * s0 = (const char *) src0->data;
+        const char * d0 = (const char *) dst->data;
+        const bool same     = s0 == d0;
+        const bool disjoint = s0 + nbytes <= d0 || d0 + nbytes <= s0;
+        if (same || disjoint) {
+            for (int64_t ir = ir0; ir < ir1; ++ir) {
+                const int64_t i03 = ir/(ne02*ne01);
+                const int64_t i02 = (ir - i03*ne02*ne01)/ne01;
+                const int64_t i01 = (ir - i03*ne02*ne01 - i02*ne01);
+                const float * src_ptr = (const float *) ((const char *) src0->data + i03*nb03 + i02*nb02 + i01*nb01);
+                      float * dst_ptr = (      float *) ((      char *) dst->data  + i03*nb3  + i02*nb2  + i01*nb1);
+                // kept interval [k0, k1) clamped to [0, ne0]
+                int64_t k0 = 0, k1 = ne0;
+                switch (ttype) {
+                    case GGML_TRI_TYPE_LOWER:      k1 = MIN(i01,     ne0); break;
+                    case GGML_TRI_TYPE_LOWER_DIAG: k1 = MIN(i01 + 1, ne0); break;
+                    case GGML_TRI_TYPE_UPPER:      k0 = MIN(i01 + 1, ne0); break;
+                    case GGML_TRI_TYPE_UPPER_DIAG: k0 = MIN(i01,     ne0); break;
+                    default: GGML_ABORT("invalid tri type");
+                }
+                if (k1 > k0 && !same) {
+                    memcpy(dst_ptr + k0, src_ptr + k0, (size_t)(k1 - k0)*sizeof(float));
+                }
+                if (k0 > 0)   { memset(dst_ptr, 0, (size_t) k0*sizeof(float)); }
+                if (k1 < ne0) { memset(dst_ptr + k1, 0, (size_t)(ne0 - k1)*sizeof(float)); }
+            }
+            return;
+        }
+    }
+
     for (int64_t ir = ir0; ir < ir1; ++ir) {
         const int64_t i03 = ir/(ne02*ne01);
         const int64_t i02 = (ir - i03*ne02*ne01)/ne01;

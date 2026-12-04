@@ -450,6 +450,42 @@ static void quantize_row_mxfp4_avx512(const float * GGML_RESTRICT x, block_mxfp4
         _mm_storeu_si128((__m128i *) y[i].qs, _mm512_cvtepi32_epi8(_mm512_or_si512(q0, _mm512_slli_epi32(q1, 4))));
     }
 }
+
+// OPT-313 (W69-02): env-gated (GGML_CPU_W69_NVFP4_QUANT_SIMD=1) AVX-512 quantize_row_nvfp4_ref, bit-exact vs scalar.
+static int ggml_w69_nvfp4_quant_simd_enabled(void) {
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_W69_NVFP4_QUANT_SIMD");
+        __builtin_cpu_init();
+        v = (e && atoi(e) == 1 && __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")) ? 1 : 0;
+        __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+
+__attribute__((target("avx512f,avx512bw")))
+static void quantize_row_nvfp4_avx512(const float * GGML_RESTRICT x, block_nvfp4 * GGML_RESTRICT y, int nb) {
+    const __m512i sm = _mm512_set1_epi32(0x7FFFFFFF);
+    const __m512i perm = _mm512_set_epi32(15, 7, 14, 6, 13, 5, 12, 4, 11, 3, 10, 2, 9, 1, 8, 0);
+    for (int i = 0; i < nb; i++) {
+        for (int s = 0; s < QK_NVFP4/QK_NVFP4_SUB; s++) {
+            const __m512 a = _mm512_loadu_ps(x + i*QK_NVFP4 + s*QK_NVFP4_SUB);
+            // scalar amax: NaN never wins `amax < fabsf(v)`, so mask NaN lanes to 0
+            const __m512 aa = _mm512_maskz_mov_ps(_mm512_cmp_ps_mask(a, a, _CMP_ORD_Q),
+                    _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(a), sm)));
+            const float amax = _mm512_reduce_max_ps(aa);
+            const uint8_t ue = ggml_fp32_to_ue4m3(amax / 6.0f);
+            y[i].d[s] = ue;
+            const float d = ggml_ue4m3_to_fp32(ue);
+            // lanes j and j+8 pair into byte j: interleave halves, then fold odd lane into even lane's high nibble
+            const __m512i q = _mm512_permutexvar_epi32(perm, ggml_qref2_mxfp4_idx(a, d));
+            const __m512i p = _mm512_or_si512(q, _mm512_srli_epi64(q, 28));
+            const __m512i bytes = _mm512_and_si512(p, _mm512_set1_epi64(0xFF));
+            _mm_storel_epi64((__m128i *) (y[i].qs + s*(QK_NVFP4_SUB/2)), _mm512_cvtepi64_epi8(bytes));
+        }
+    }
+}
 #pragma GCC pop_options
 #endif
 
@@ -615,6 +651,9 @@ void quantize_row_mxfp4_ref(const float * GGML_RESTRICT x, block_mxfp4 * GGML_RE
 }
 
 void quantize_row_nvfp4_ref(const float * GGML_RESTRICT x, block_nvfp4 * GGML_RESTRICT y, int64_t k) {
+#ifdef GGML_QUANT_REF2_AVX512
+    if (ggml_w69_nvfp4_quant_simd_enabled()) { quantize_row_nvfp4_avx512(x, y, (int)(k / QK_NVFP4)); return; }
+#endif
     static const int qk = QK_NVFP4;
     static const int qk_sub = QK_NVFP4_SUB;
     static const int n_sub = QK_NVFP4 / QK_NVFP4_SUB;
