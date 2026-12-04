@@ -178,6 +178,136 @@ static void ggml_compute_forward_dup_same_cont(
     }
 }
 
+#if defined(__AVX512F__)
+static void ggml_dup_transpose_16x16(const char * src, size_t stride, float * dst, size_t dst_stride) {
+    __m512 r[16];
+    for (int i = 0; i < 16; ++i) {
+        r[i] = _mm512_loadu_ps((const float *) (src + i*stride));
+    }
+    const __m512i lo0 = _mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+    const __m512i hi0 = _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
+    const __m512 a0_0 = _mm512_permutex2var_ps(r[0], lo0, r[1]);
+    r[1] = _mm512_permutex2var_ps(r[0], hi0, r[1]);
+    r[0] = a0_0;
+    const __m512 a0_2 = _mm512_permutex2var_ps(r[2], lo0, r[3]);
+    r[3] = _mm512_permutex2var_ps(r[2], hi0, r[3]);
+    r[2] = a0_2;
+    const __m512 a0_4 = _mm512_permutex2var_ps(r[4], lo0, r[5]);
+    r[5] = _mm512_permutex2var_ps(r[4], hi0, r[5]);
+    r[4] = a0_4;
+    const __m512 a0_6 = _mm512_permutex2var_ps(r[6], lo0, r[7]);
+    r[7] = _mm512_permutex2var_ps(r[6], hi0, r[7]);
+    r[6] = a0_6;
+    const __m512 a0_8 = _mm512_permutex2var_ps(r[8], lo0, r[9]);
+    r[9] = _mm512_permutex2var_ps(r[8], hi0, r[9]);
+    r[8] = a0_8;
+    const __m512 a0_10 = _mm512_permutex2var_ps(r[10], lo0, r[11]);
+    r[11] = _mm512_permutex2var_ps(r[10], hi0, r[11]);
+    r[10] = a0_10;
+    const __m512 a0_12 = _mm512_permutex2var_ps(r[12], lo0, r[13]);
+    r[13] = _mm512_permutex2var_ps(r[12], hi0, r[13]);
+    r[12] = a0_12;
+    const __m512 a0_14 = _mm512_permutex2var_ps(r[14], lo0, r[15]);
+    r[15] = _mm512_permutex2var_ps(r[14], hi0, r[15]);
+    r[14] = a0_14;
+    const __m512i lo1 = _mm512_setr_epi32(0, 1, 16, 17, 2, 3, 18, 19, 4, 5, 20, 21, 6, 7, 22, 23);
+    const __m512i hi1 = _mm512_setr_epi32(8, 9, 24, 25, 10, 11, 26, 27, 12, 13, 28, 29, 14, 15, 30, 31);
+    const __m512 a1_0 = _mm512_permutex2var_ps(r[0], lo1, r[2]);
+    r[2] = _mm512_permutex2var_ps(r[0], hi1, r[2]);
+    r[0] = a1_0;
+    const __m512 a1_1 = _mm512_permutex2var_ps(r[1], lo1, r[3]);
+    r[3] = _mm512_permutex2var_ps(r[1], hi1, r[3]);
+    r[1] = a1_1;
+    const __m512 a1_4 = _mm512_permutex2var_ps(r[4], lo1, r[6]);
+    r[6] = _mm512_permutex2var_ps(r[4], hi1, r[6]);
+    r[4] = a1_4;
+    const __m512 a1_5 = _mm512_permutex2var_ps(r[5], lo1, r[7]);
+    r[7] = _mm512_permutex2var_ps(r[5], hi1, r[7]);
+    r[5] = a1_5;
+    const __m512 a1_8 = _mm512_permutex2var_ps(r[8], lo1, r[10]);
+    r[10] = _mm512_permutex2var_ps(r[8], hi1, r[10]);
+    r[8] = a1_8;
+    const __m512 a1_9 = _mm512_permutex2var_ps(r[9], lo1, r[11]);
+    r[11] = _mm512_permutex2var_ps(r[9], hi1, r[11]);
+    r[9] = a1_9;
+    const __m512 a1_12 = _mm512_permutex2var_ps(r[12], lo1, r[14]);
+    r[14] = _mm512_permutex2var_ps(r[12], hi1, r[14]);
+    r[12] = a1_12;
+    const __m512 a1_13 = _mm512_permutex2var_ps(r[13], lo1, r[15]);
+    r[15] = _mm512_permutex2var_ps(r[13], hi1, r[15]);
+    r[13] = a1_13;
+    const __m512i lo2 = _mm512_setr_epi32(0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23);
+    const __m512i hi2 = _mm512_setr_epi32(8, 9, 10, 11, 24, 25, 26, 27, 12, 13, 14, 15, 28, 29, 30, 31);
+    const __m512 a2_0 = _mm512_permutex2var_ps(r[0], lo2, r[4]);
+    r[4] = _mm512_permutex2var_ps(r[0], hi2, r[4]);
+    r[0] = a2_0;
+    const __m512 a2_1 = _mm512_permutex2var_ps(r[1], lo2, r[5]);
+    r[5] = _mm512_permutex2var_ps(r[1], hi2, r[5]);
+    r[1] = a2_1;
+    const __m512 a2_2 = _mm512_permutex2var_ps(r[2], lo2, r[6]);
+    r[6] = _mm512_permutex2var_ps(r[2], hi2, r[6]);
+    r[2] = a2_2;
+    const __m512 a2_3 = _mm512_permutex2var_ps(r[3], lo2, r[7]);
+    r[7] = _mm512_permutex2var_ps(r[3], hi2, r[7]);
+    r[3] = a2_3;
+    const __m512 a2_8 = _mm512_permutex2var_ps(r[8], lo2, r[12]);
+    r[12] = _mm512_permutex2var_ps(r[8], hi2, r[12]);
+    r[8] = a2_8;
+    const __m512 a2_9 = _mm512_permutex2var_ps(r[9], lo2, r[13]);
+    r[13] = _mm512_permutex2var_ps(r[9], hi2, r[13]);
+    r[9] = a2_9;
+    const __m512 a2_10 = _mm512_permutex2var_ps(r[10], lo2, r[14]);
+    r[14] = _mm512_permutex2var_ps(r[10], hi2, r[14]);
+    r[10] = a2_10;
+    const __m512 a2_11 = _mm512_permutex2var_ps(r[11], lo2, r[15]);
+    r[15] = _mm512_permutex2var_ps(r[11], hi2, r[15]);
+    r[11] = a2_11;
+    const __m512i lo3 = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23);
+    const __m512i hi3 = _mm512_setr_epi32(8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31);
+    const __m512 a3_0 = _mm512_permutex2var_ps(r[0], lo3, r[8]);
+    r[8] = _mm512_permutex2var_ps(r[0], hi3, r[8]);
+    r[0] = a3_0;
+    const __m512 a3_1 = _mm512_permutex2var_ps(r[1], lo3, r[9]);
+    r[9] = _mm512_permutex2var_ps(r[1], hi3, r[9]);
+    r[1] = a3_1;
+    const __m512 a3_2 = _mm512_permutex2var_ps(r[2], lo3, r[10]);
+    r[10] = _mm512_permutex2var_ps(r[2], hi3, r[10]);
+    r[2] = a3_2;
+    const __m512 a3_3 = _mm512_permutex2var_ps(r[3], lo3, r[11]);
+    r[11] = _mm512_permutex2var_ps(r[3], hi3, r[11]);
+    r[3] = a3_3;
+    const __m512 a3_4 = _mm512_permutex2var_ps(r[4], lo3, r[12]);
+    r[12] = _mm512_permutex2var_ps(r[4], hi3, r[12]);
+    r[4] = a3_4;
+    const __m512 a3_5 = _mm512_permutex2var_ps(r[5], lo3, r[13]);
+    r[13] = _mm512_permutex2var_ps(r[5], hi3, r[13]);
+    r[5] = a3_5;
+    const __m512 a3_6 = _mm512_permutex2var_ps(r[6], lo3, r[14]);
+    r[14] = _mm512_permutex2var_ps(r[6], hi3, r[14]);
+    r[6] = a3_6;
+    const __m512 a3_7 = _mm512_permutex2var_ps(r[7], lo3, r[15]);
+    r[15] = _mm512_permutex2var_ps(r[7], hi3, r[15]);
+    r[7] = a3_7;
+    _mm512_storeu_ps(dst + 0*dst_stride, r[0]);
+    _mm512_storeu_ps(dst + 1*dst_stride, r[8]);
+    _mm512_storeu_ps(dst + 2*dst_stride, r[4]);
+    _mm512_storeu_ps(dst + 3*dst_stride, r[12]);
+    _mm512_storeu_ps(dst + 4*dst_stride, r[2]);
+    _mm512_storeu_ps(dst + 5*dst_stride, r[10]);
+    _mm512_storeu_ps(dst + 6*dst_stride, r[6]);
+    _mm512_storeu_ps(dst + 7*dst_stride, r[14]);
+    _mm512_storeu_ps(dst + 8*dst_stride, r[1]);
+    _mm512_storeu_ps(dst + 9*dst_stride, r[9]);
+    _mm512_storeu_ps(dst + 10*dst_stride, r[5]);
+    _mm512_storeu_ps(dst + 11*dst_stride, r[13]);
+    _mm512_storeu_ps(dst + 12*dst_stride, r[3]);
+    _mm512_storeu_ps(dst + 13*dst_stride, r[11]);
+    _mm512_storeu_ps(dst + 14*dst_stride, r[7]);
+    _mm512_storeu_ps(dst + 15*dst_stride, r[15]);
+}
+
+#endif
+
 template<typename src_t, typename dst_t>
 static void ggml_compute_forward_dup_flt(
         const ggml_compute_params * params,
@@ -555,6 +685,37 @@ static void ggml_compute_forward_dup_bytes(
                 }
             }
         } else {
+#if defined(__AVX512F__)
+            static std::atomic<int> enabled{-1};
+            if (src0->type == GGML_TYPE_F32 && !params->use_ref && nb01 == sizeof(float) && nb0 == sizeof(float) &&
+                dst != src0 && ggml_disjoint(dst, src0) &&
+                ggml_opt_enabled(enabled, "GGML_CPU_DUP_TRANSPOSE_AVX512")) {
+                for (int64_t i03 = 0; i03 < ne03; ++i03) {
+                    for (int64_t i02 = 0; i02 < ne02; ++i02) {
+                        const char * src = (const char *) src0->data + i02*nb02 + i03*nb03;
+                        float * out = (float *) dst->data + (i03*ne02 + i02)*ne01*ne00;
+                        int64_t y = ir0;
+                        for (; y + 16 <= ir1; y += 16) {
+                            int64_t x = 0;
+                            for (; x + 16 <= ne00; x += 16) {
+                                ggml_dup_transpose_16x16(src + x*nb00 + y*nb01, nb00, out + y*ne00 + x, ne00);
+                            }
+                            for (int64_t j = y; j < y + 16; ++j) {
+                                for (int64_t i = x; i < ne00; ++i) {
+                                    memcpy(out + j*ne00 + i, src + i*nb00 + j*nb01, sizeof(float));
+                                }
+                            }
+                        }
+                        for (; y < ir1; ++y) {
+                            for (int64_t x = 0; x < ne00; ++x) {
+                                memcpy(out + y*ne00 + x, src + x*nb00 + y*nb01, sizeof(float));
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+#endif
             //printf("%s: this is not optimal - fix me\n", __func__);
 
             for (int64_t i03 = 0; i03 < ne03; i03++) {
