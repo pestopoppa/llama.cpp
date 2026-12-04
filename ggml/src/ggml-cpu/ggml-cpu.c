@@ -8501,7 +8501,14 @@ static int ggml_cpu_try_fuse_ops(
                     x->ne[0] <= 512 && (x->ne[0] % 2) == 0 && ps->ne[0] >= x->ne[2] &&
                     (mode == GGML_ROPE_TYPE_NORMAL || mode == GGML_ROPE_TYPE_NEOX) &&
                     n_dims > 0 && n_dims <= x->ne[0] && (n_dims % 2) == 0 &&
-                    x_ok && !ggml_cpu_mm_ranges_overlap(rope, w) && !ggml_cpu_mm_ranges_overlap(rope, ps)) {
+                    x_ok && !ggml_cpu_mm_ranges_overlap(rope, w) && !ggml_cpu_mm_ranges_overlap(rope, ps) &&
+                    // Terra P2: intermediates must be fresh non-view buffers disjoint from every fused input
+                    // (e.g. rms_norm_inplace(x) -> mul(rms, x) must stay unfused: unfused RMS overwrites x first).
+                    node->view_src == NULL && mul->view_src == NULL &&
+                    !ggml_cpu_mm_ranges_overlap(node, x) && !ggml_cpu_mm_ranges_overlap(node, w) &&
+                    !ggml_cpu_mm_ranges_overlap(node, ps) && !ggml_cpu_mm_ranges_overlap(mul, x) &&
+                    !ggml_cpu_mm_ranges_overlap(mul, w) && !ggml_cpu_mm_ranges_overlap(mul, ps) &&
+                    (ff == NULL || (!ggml_cpu_mm_ranges_overlap(node, ff) && !ggml_cpu_mm_ranges_overlap(mul, ff)))) {
                     ggml_compute_forward_rms_norm_mul_rope_fused(params, node, mul, rope);
                     return 2;
                 }
