@@ -1880,6 +1880,57 @@ void ggml_vec_dot_q5_1_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const voi
 #endif
 }
 
+// OPT-299 (W63-03): GGML_CPU_W63_Q80_NRC2_ZMM=1 enables a 512-bit VNNI 2x2 Q8_0 x Q8_0 kernel
+// for nrc==2. Default OFF -> zero diff. ZMM halves hold x0|x1 against y0|y0 and y1|y1; the int32
+// lane sums equal the AVX2 maddubs/madd sums (same sign-trick -128 wrap), and each half keeps the
+// identical per-output F32 FMA chain and hsum -> bit-exact vs the YMM nrc==2 path.
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__) && defined(__AVX512DQ__)
+#define GGML_OPT299_AVAILABLE 1
+static _Atomic int ggml_opt299_flag = -1;
+static inline int ggml_opt299_enabled(void) {
+    int f = __atomic_load_n(&ggml_opt299_flag, __ATOMIC_RELAXED);
+    if (__builtin_expect(f < 0, 0)) {
+        const char * e = getenv("GGML_CPU_W63_Q80_NRC2_ZMM");
+        f = (e != NULL && e[0] == '1' && e[1] == '\0') ? 1 : 0;
+        __atomic_store_n(&ggml_opt299_flag, f, __ATOMIC_RELAXED);
+    }
+    return f;
+}
+static void ggml_opt299_q8_0_nrc2(int nb, float * GGML_RESTRICT s, size_t bs,
+        const block_q8_0 * GGML_RESTRICT x0, const block_q8_0 * GGML_RESTRICT x1,
+        const block_q8_0 * GGML_RESTRICT y0, const block_q8_0 * GGML_RESTRICT y1) {
+    const __m512i zero = _mm512_setzero_si512();
+    __m512 accA = _mm512_setzero_ps(); // acc00 | acc10
+    __m512 accB = _mm512_setzero_ps(); // acc01 | acc11
+    for (int ib = 0; ib < nb; ++ib) {
+        const __m512i qx = _mm512_inserti32x8(_mm512_castsi256_si512(
+                _mm256_loadu_si256((const __m256i *) x0[ib].qs)), _mm256_loadu_si256((const __m256i *) x1[ib].qs), 1);
+        const __m256i qy0 = _mm256_loadu_si256((const __m256i *) y0[ib].qs);
+        const __m256i qy1 = _mm256_loadu_si256((const __m256i *) y1[ib].qs);
+        const __m512i ax = _mm512_abs_epi8(qx);
+        const __mmask64 neg = _mm512_movepi8_mask(qx);
+        const __m512i sy0 = _mm512_mask_sub_epi8(_mm512_inserti32x8(_mm512_castsi256_si512(qy0), qy0, 1), neg, zero,
+                _mm512_inserti32x8(_mm512_castsi256_si512(qy0), qy0, 1));
+        const __m512i qy1z = _mm512_inserti32x8(_mm512_castsi256_si512(qy1), qy1, 1);
+        const __m512i sy1 = _mm512_mask_sub_epi8(qy1z, neg, zero, qy1z);
+        const __m512 qA = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(zero, ax, sy0));
+        const __m512 qB = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(zero, ax, sy1));
+        const float dx0 = GGML_CPU_FP16_TO_FP32(x0[ib].d);
+        const float dx1 = GGML_CPU_FP16_TO_FP32(x1[ib].d);
+        const float dy0 = GGML_CPU_FP16_TO_FP32(y0[ib].d);
+        const float dy1 = GGML_CPU_FP16_TO_FP32(y1[ib].d);
+        const __m512 dA = _mm512_insertf32x8(_mm512_set1_ps(dx0 * dy0), _mm256_set1_ps(dx1 * dy0), 1);
+        const __m512 dB = _mm512_insertf32x8(_mm512_set1_ps(dx0 * dy1), _mm256_set1_ps(dx1 * dy1), 1);
+        accA = _mm512_fmadd_ps(dA, qA, accA);
+        accB = _mm512_fmadd_ps(dB, qB, accB);
+    }
+    s[0]      = hsum_float_8(_mm512_castps512_ps256(accA));
+    s[1]      = hsum_float_8(_mm512_extractf32x8_ps(accA, 1));
+    s[bs]     = hsum_float_8(_mm512_castps512_ps256(accB));
+    s[bs + 1] = hsum_float_8(_mm512_extractf32x8_ps(accB, 1));
+}
+#endif
+
 void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     const int qk = QK8_0;
     const int nb = n / qk;
@@ -1901,6 +1952,12 @@ void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
         const block_q8_0 * GGML_RESTRICT x1 = (const block_q8_0 *) ((const char *) vx + bx);
         const block_q8_0 * GGML_RESTRICT y0 = vy;
         const block_q8_0 * GGML_RESTRICT y1 = (const block_q8_0 *) ((const char *) vy + by);
+#if defined(GGML_OPT299_AVAILABLE)
+        if (ggml_opt299_enabled()) {
+            ggml_opt299_q8_0_nrc2(nb, s, bs, x0, x1, y0, y1);
+            return;
+        }
+#endif
 
         __m256 acc00 = _mm256_setzero_ps();
         __m256 acc01 = _mm256_setzero_ps();
