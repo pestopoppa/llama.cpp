@@ -116,6 +116,8 @@ class ServerProcess:
     cache_ram: int | None = None
     no_cache_idle_slots: bool = False
     rng_poskey: str | None = None  # SPEC-RNG.1: --rng-poskey on|off
+    slot_fork_min_tokens: int | None = None  # [KPF-11]
+    ctx_checkpoints: int | None = None
     log_path: str | None = None
     prefill_budget_decoding: int | None = None
     prefill_budget_target_ms: int | None = None
@@ -282,6 +284,10 @@ class ServerProcess:
             server_args.extend(["--prefill-budget-decoding", self.prefill_budget_decoding])
         if self.prefill_budget_target_ms is not None:
             server_args.extend(["--prefill-budget-target-ms", self.prefill_budget_target_ms])
+        if self.slot_fork_min_tokens is not None:
+            server_args.extend(["--slot-fork-min-tokens", self.slot_fork_min_tokens])
+        if self.ctx_checkpoints is not None:
+            server_args.extend(["--ctx-checkpoints", self.ctx_checkpoints])
         if self.no_cache_idle_slots:
             server_args.append("--no-cache-idle-slots")
         if self.rng_poskey is not None:

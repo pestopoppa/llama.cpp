@@ -676,6 +676,7 @@ struct common_params {
     int32_t prefill_budget_target_ms = 0; // adaptive prefill budget: size it so an iteration with decoding slots takes about this long (0 = off)
     bool    prefill_order_srpf       = false; // fill pending prompts shortest-remaining first instead of by slot index
     int32_t prefill_contend_cap      = 512;   // with prefill_order_srpf: max prompt tokens per iteration while >= 2 prompts are pending (0 = off)
+    int32_t slot_fork_min_tokens = 0;    // [KPF-11] min shared-prefix tokens for a cross-slot prefix fork (0 = off)
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     int32_t cache_ram_copy_min  = 512;   // PFXC-A2: copy-load a cache entry below f_keep 0.25 when its LCP >= N tokens (0 = off)
     int32_t chunk_store_mib     = 0;     // chunk-KV reuse store budget in MiB (experimental, attention-only memory); 0 = feature off
@@ -1007,6 +1008,10 @@ void common_context_seq_rm (llama_context * ctx, llama_seq_id seq_id, llama_pos 
 void common_context_seq_add(llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta);
 void common_context_seq_cp (llama_context * ctx, llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1);
 
+// [KPF-12] attention-only zero-copy share (LLAMA_MEMORY_SEQ_CP_FLAGS_ATTN_ONLY); returns false, changing nothing,
+// if the context's memory cannot do it
+bool common_context_seq_cp_attn(llama_context * ctx, llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1);
+
 //
 // Batch utils
 //
@@ -1165,6 +1170,10 @@ struct common_prompt_checkpoint {
     // (optional) speculative-decoding implementation state stashed with the checkpoint
     // (e.g. eagle3's deferred-boundary g_embd row)
     std::vector<uint8_t> data_spec;
+
+    // [KPF-15] requested through the `checkpoint_at` request field: never evicted by the capacity or
+    // min-step erase loops (only invalidation, pos_max > pos_next, removes it)
+    bool pinned = false;
 
     size_t size() const;
 
