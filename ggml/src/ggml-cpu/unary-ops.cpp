@@ -363,7 +363,7 @@ inline static __m512 ggml_v_logf_opt139(__m512 x) {
 static void ggml_vec_log_f32_opt139(const int n, float * y, const float * x) {
     int i = 0;
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
-    for (; i + 16 <= n; i += 16) {
+    for (; i <= n - 16; i += 16) {
         _mm512_storeu_ps(y + i, ggml_v_logf_opt139(_mm512_loadu_ps(x + i)));
     }
     if (i < n) {
@@ -400,7 +400,7 @@ inline static __m512 ggml_v_elu_opt139(__m512 vx) {
 static void ggml_vec_softplus_f32_opt139(const int n, float * y, const float * x) {
     int i = 0;
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
-    for (; i + 16 <= n; i += 16) {
+    for (; i <= n - 16; i += 16) {
         _mm512_storeu_ps(y + i, ggml_v_softplus_opt139(_mm512_loadu_ps(x + i)));
     }
     if (i < n) {
@@ -417,7 +417,7 @@ static void ggml_vec_softplus_f32_opt139(const int n, float * y, const float * x
 static void ggml_vec_elu_f32_opt139(const int n, float * y, const float * x) {
     int i = 0;
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
-    for (; i + 16 <= n; i += 16) {
+    for (; i <= n - 16; i += 16) {
         _mm512_storeu_ps(y + i, ggml_v_elu_opt139(_mm512_loadu_ps(x + i)));
     }
     if (i < n) {
