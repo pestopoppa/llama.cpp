@@ -2,9 +2,25 @@
 
 #include "llama.h"
 
+#include <atomic>
+#include <cstdint>
+#include <cstdlib>
 #include <unordered_map>
 #include <string>
 #include <vector>
+
+// OPT-302: LLAMA_W64_NGRAM_FAST=1 (default OFF). Read once per process and cached, so every n-gram container
+// sees one fixed hash function for its whole lifetime (the gate can never toggle under a live table).
+inline bool common_ngram_fast_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("LLAMA_W64_NGRAM_FAST");
+        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+}
 
 #define LLAMA_NGRAM_MIN    1
 #define LLAMA_NGRAM_MAX    4
@@ -46,6 +62,18 @@ struct common_token_hash_function {
 
 struct common_ngram_hash_function {
     size_t operator()(const common_ngram & ngram) const {
+        if (common_ngram_fast_enabled()) {
+            // OPT-302 (W64-03): order-sensitive multiply/mix. The stock XOR fold below makes every permutation
+            // of a token multiset collide, and [a, b, x, x] collide with [a, b, NULL, NULL] for any x.
+            // Only outer-map iteration order changes; operator== stays authoritative, inner parts untouched.
+            uint64_t h = 0x9e3779b97f4a7c15ull;
+            for (int i = 0; i < LLAMA_NGRAM_MAX; ++i) {
+                h = (h ^ (uint32_t) ngram.tokens[i]) * 0xff51afd7ed558ccdull;
+                h ^= h >> 29;
+            }
+            h ^= h >> 32;
+            return (size_t) h;
+        }
         size_t hash = common_token_hash_function{}(ngram.tokens[0]);
         for (int i = 1; i < LLAMA_NGRAM_MAX; ++i) {
             hash ^= common_token_hash_function{}(ngram.tokens[i]);

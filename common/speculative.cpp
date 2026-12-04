@@ -3414,20 +3414,27 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     // shared across all sequences
     common_ngram_simple_config config;
 
+    // OPT-302 (W64-04): per-sequence incremental n-gram index (used only with LLAMA_W64_NGRAM_FAST=1)
+    std::vector<common_ngram_simple_index> index;
+
     common_speculative_impl_ngram_simple(
             const common_params_speculative & params, uint32_t n_seq,
             common_ngram_simple_config config)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE, n_seq)
         , params(params.ngram_simple)
         , config(config)
+        , index(n_seq)
     {
         SPC_TRC("%s", "adding speculative implementation 'ngram-simple'\n");
         SPC_TRC("- size_n=%d, size_m=%d, min_hits=%d\n",
                 this->params.size_n, this->params.size_m, this->params.min_hits);
     }
 
-    void begin(llama_seq_id /*seq_id*/, const llama_tokens & /*prompt*/) override {
-        // noop
+    void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
+        // OPT-302: new history -> drop the index (rebuilt lazily on the next draft)
+        if (seq_id >= 0 && (size_t) seq_id < index.size()) {
+            index[seq_id].reset();
+        }
     }
 
     bool process(const llama_batch & /*batch*/) override {
@@ -3438,13 +3445,15 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     void draft(common_speculative_draft_params_vec & dparams) override {
         assert(dparams.size() == n_seq);
 
+        const bool fast = common_ngram_map_fast_enabled();
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
                 continue;
             }
 
-            *dp.result = common_ngram_simple_draft(config, *dp.prompt, dp.id_last);
+            *dp.result = fast ? common_ngram_simple_draft_indexed(config, index[seq_id], *dp.prompt, dp.id_last)
+                              : common_ngram_simple_draft(config, *dp.prompt, dp.id_last);
         }
     }
 

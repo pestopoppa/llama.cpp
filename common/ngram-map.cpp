@@ -2,7 +2,11 @@
 #include "log.h"
 #include "ngram-map.h"
 
+#include "ngram-cache.h"
+
+#include <algorithm>
 #include <cinttypes>
+#include <cstring>
 #include <cstdint>
 #include <cstdio>
 #include <sstream>
@@ -103,6 +107,221 @@ llama_tokens common_ngram_simple_draft(
     LOG_DBG("%s: #tokens = %zu: found matching pattern at pos %zu, length %zu, draft length %zu\n",
             __func__, cur_len,
             match_pos, pattern.size(), copy_max);
+
+    draft_tokens.reserve(copy_max);
+    for (size_t j = 0; j < copy_max; ++j) {
+        draft_tokens.push_back(tokens[match_pos + n_draft_min + j]);
+    }
+    return draft_tokens;
+}
+
+
+bool common_ngram_map_fast_enabled() {
+    return common_ngram_fast_enabled();
+}
+
+// OPT-302 (W64-04): 64-bit order-sensitive hash of n tokens (never 0: 0 marks an empty table slot).
+static uint64_t common_ngram_simple_hash(const llama_token * t, size_t n) {
+    uint64_t h = 0x9e3779b97f4a7c15ull;
+    for (size_t i = 0; i < n; ++i) {
+        h = (h ^ (uint32_t) t[i]) * 0xff51afd7ed558ccdull;
+        h ^= h >> 29;
+    }
+    return h == 0 ? 1 : h;
+}
+
+void common_ngram_simple_index::reset() {
+    hist.clear();
+    n_pos = 1;
+    hashes.clear();
+    prev.clear();
+    tab.clear();
+    tab_used = 0;
+}
+
+// table key of a hash (never 0). Distinct n-grams may share a key; chains are verified token by token.
+static inline uint32_t common_ngram_simple_key(uint64_t h) {
+    const uint32_t k = (uint32_t) (h >> 32);
+    return k == 0 ? 1 : k;
+}
+
+static size_t common_ngram_simple_slot(const common_ngram_simple_index & idx, uint64_t h) {
+    const size_t   mask = idx.tab.size() - 1;
+    const uint32_t key  = common_ngram_simple_key(h);
+    size_t i = (size_t) h & mask;
+    while (idx.tab[i].key != 0 && idx.tab[i].key != key) {
+        i = (i + 1) & mask;
+    }
+    return i;
+}
+
+static void common_ngram_simple_tab_reserve(common_ngram_simple_index & idx, size_t n_keys) {
+    size_t cap = idx.tab.size();
+    if (cap != 0 && 2 * n_keys <= cap) {
+        return;
+    }
+    size_t new_cap = 1024;
+    while (new_cap < 2 * n_keys) {
+        new_cap *= 2;
+    }
+    // rehash from the chain heads: every live key's head position j carries its full hash in hashes[j].
+    std::vector<common_ngram_simple_index::slot> old = std::move(idx.tab);
+    idx.tab.assign(new_cap, common_ngram_simple_index::slot{0, 0});
+    idx.tab_used = 0;
+    for (const auto & o : old) {
+        if (o.key != 0 && o.head != 0) {
+            const size_t s = common_ngram_simple_slot(idx, idx.hashes[o.head]);
+            idx.tab[s] = o;
+            idx.tab_used++;
+        }
+    }
+}
+
+// Drop indexed positions >= new_n_pos (newest first, which restores the chain heads exactly).
+static void common_ngram_simple_index_truncate_pos(common_ngram_simple_index & idx, size_t new_n_pos) {
+    if (new_n_pos <= 1) {
+        // full rebuild is cheaper than unlinking every position
+        idx.n_pos = 1;
+        idx.hashes.resize(1);
+        idx.prev.resize(1);
+        std::fill(idx.tab.begin(), idx.tab.end(), common_ngram_simple_index::slot{0, 0});
+        idx.tab_used = 0;
+        return;
+    }
+    while (idx.n_pos > new_n_pos) {
+        const size_t j = --idx.n_pos;
+        idx.tab[common_ngram_simple_slot(idx, idx.hashes[j])].head = idx.prev[j]; // key stays, head may become 0
+    }
+    idx.hashes.resize(idx.n_pos);
+    idx.prev.resize(idx.n_pos);
+}
+
+// index of the first mismatch between a[0..n) and b[0..n) (n if equal); memcmp per block, then scalar.
+static size_t common_ngram_simple_mismatch(const llama_token * a, const llama_token * b, size_t n) {
+    constexpr size_t B = 1024;
+    size_t i = 0;
+    while (i + B <= n && memcmp(a + i, b + i, B * sizeof(llama_token)) == 0) {
+        i += B;
+    }
+    while (i < n && a[i] == b[i]) {
+        ++i;
+    }
+    return i;
+}
+
+// Bring the index in sync with `tokens`: keep only the common prefix, then index all positions
+// j in [1, tokens.size() - n] (n-gram fully inside the history).
+static void common_ngram_simple_index_sync(common_ngram_simple_index & idx, size_t n, const llama_tokens & tokens) {
+    if (idx.size_ngram != n) {
+        idx.reset();
+        idx.size_ngram = (uint16_t) n;
+    }
+    const size_t cur_len = tokens.size();
+
+    // length of the prefix shared with the indexed history. Contract (same as ngram-map): between begin()
+    // calls the history is append-only apart from shrinks. Shrinks are exact; replacements are detected by
+    // re-checking a window at the start and at the end of the shared prefix (covers rollback + regrow and
+    // context shifts); any mismatch falls back to an exact prefix compare.
+    size_t keep = std::min(idx.hist.size(), cur_len);
+    if (keep > 0) {
+        constexpr size_t W = 64;
+        const size_t head_n = std::min(keep, W);
+        const size_t tail_a = keep > W ? keep - W : 0;
+        if (memcmp(idx.hist.data(), tokens.data(), head_n * sizeof(llama_token)) != 0 ||
+            memcmp(idx.hist.data() + tail_a, tokens.data() + tail_a, (keep - tail_a) * sizeof(llama_token)) != 0) {
+            keep = common_ngram_simple_mismatch(idx.hist.data(), tokens.data(), keep);
+        }
+    }
+
+    // positions whose n-gram extends past `keep` are invalid.
+    const size_t valid_pos = keep >= n ? keep - n + 1 : 1;
+    if (idx.n_pos > valid_pos) {
+        common_ngram_simple_index_truncate_pos(idx, valid_pos);
+    }
+    idx.hist.resize(keep);
+    idx.hist.insert(idx.hist.end(), tokens.begin() + keep, tokens.end());
+
+    if (idx.hashes.empty()) {
+        idx.hashes.resize(1);
+        idx.prev.resize(1);
+    }
+    if (cur_len < n + 1) {
+        return;
+    }
+    const size_t end_pos = cur_len - n + 1;
+    if (idx.n_pos >= end_pos) {
+        return;
+    }
+    idx.hashes.resize(end_pos);
+    idx.prev.resize(end_pos);
+    common_ngram_simple_tab_reserve(idx, idx.tab_used + (end_pos - idx.n_pos));
+    for (size_t j = idx.n_pos; j < end_pos; ++j) {
+        const uint64_t h = common_ngram_simple_hash(tokens.data() + j, n);
+        idx.hashes[j] = h;
+        auto & sl = idx.tab[common_ngram_simple_slot(idx, h)];
+        if (sl.key == 0) {
+            sl.key = common_ngram_simple_key(h);
+            idx.tab_used++;
+        }
+        idx.prev[j] = sl.head;
+        sl.head     = (int32_t) j;
+    }
+    idx.n_pos = end_pos;
+}
+
+llama_tokens common_ngram_simple_draft_indexed(
+        const common_ngram_simple_config & config,
+        common_ngram_simple_index & index,
+        const llama_tokens & tokens, llama_token sampled) {
+    const size_t cur_len = tokens.size();
+
+    const size_t n_draft_min = config.size_ngram;
+    const size_t n_draft_max = config.size_mgram;
+
+    llama_tokens draft_tokens;
+
+    if (n_draft_min == 0) {
+        return common_ngram_simple_draft(config, tokens, sampled); // degenerate config: keep stock path
+    }
+    if (cur_len <= static_cast<size_t>(n_draft_min + n_draft_max + 1)) {
+        return draft_tokens;
+    }
+
+    common_ngram_simple_index_sync(index, n_draft_min, tokens);
+
+    // pattern = tokens[cur_len - n + 1 .. cur_len) + sampled
+    llama_tokens pattern;
+    pattern.reserve(n_draft_min);
+    for (size_t j = cur_len - n_draft_min + 1; j < cur_len; ++j) {
+        pattern.push_back(tokens[j]);
+    }
+    pattern.push_back(sampled);
+
+    // stock search: newest j in [1, cur_len - n - 1] with tokens[j .. j + n) == pattern.
+    const size_t j_max = cur_len - n_draft_min - 1;
+    size_t match_pos = 0;
+    if (!index.tab.empty()) {
+        const size_t s = common_ngram_simple_slot(index, common_ngram_simple_hash(pattern.data(), n_draft_min));
+        for (size_t j = (size_t) index.tab[s].head; j > 0; j = (size_t) index.prev[j]) {
+            if (j > j_max) {
+                continue;
+            }
+            if (std::equal(pattern.begin(), pattern.end(), tokens.begin() + j)) {
+                match_pos = j;
+                break;
+            }
+        }
+    }
+    if (match_pos == 0) {
+        return draft_tokens;
+    }
+
+    const size_t copy_max = std::min(n_draft_max, cur_len - (match_pos + n_draft_min));
+    if (copy_max < n_draft_min) {
+        return draft_tokens;
+    }
+    LOG_DBG("%s: #tokens = %zu: found matching pattern at pos %zu, length %zu, draft length %zu\n",
+            __func__, cur_len, match_pos, pattern.size(), copy_max);
 
     draft_tokens.reserve(copy_max);
     for (size_t j = 0; j < copy_max; ++j) {
