@@ -476,8 +476,9 @@ struct MulMat {
             // iqk port: dequant/repack path RE-ENABLED — the crash was an OOB type_traits[]
             // read from passing these ik-only dequant targets to v6's ggml_row_size; fixed
             // by routing the dequant row-size through iqk_row_size() (see call sites below).
-            case GGML_TYPE_Q4_K   : return nrc_y >= 32 ? (typeB == GGML_TYPE_Q8_2_X4 ? GGML_TYPE_Q8_1 : q8_k_type) : type;
-            case GGML_TYPE_Q5_K   : return nrc_y >= 32 ? (typeB == GGML_TYPE_Q8_2_X4 ? GGML_TYPE_Q8_1 : q8_k_type) : type;
+            // These converters emit Q8_1, not Q8_K repack storage.
+            case GGML_TYPE_Q4_K   : return nrc_y >= 32 && typeB == GGML_TYPE_Q8_2_X4 ? GGML_TYPE_Q8_1 : type;
+            case GGML_TYPE_Q5_K   : return nrc_y >= 32 && typeB == GGML_TYPE_Q8_2_X4 ? GGML_TYPE_Q8_1 : type;
             case GGML_TYPE_Q6_K   : return nrc_y >= 64
                                            ? ((iqk_q6_k_r16u_enabled() && (typeB == GGML_TYPE_Q8_2_X4 || typeB == GGML_TYPE_Q8_2_X4_H))
                                               ? GGML_TYPE_Q8_0_R16U : GGML_TYPE_Q8_0_R8)
@@ -843,20 +844,22 @@ static bool iqk_skinny_balance_enabled() {
 // is fetched from L3 once per panel. Per-output dot products are unchanged.
 // Tuning: GGML_IQK_PREFILL_Y_BLOCK_XSTEP (panel rows, default 128), _NY (y block, default 64).
 static int iqk_prefill_y_block_enabled() {
-    static std::atomic<int> enabled{-1};
-    int value = enabled.load(std::memory_order_relaxed);
-    if (value < 0) {
+    static const std::atomic<int> enabled{[]() {
         const char * s = std::getenv("GGML_IQK_PREFILL_Y_BLOCK");
-        value = s != nullptr && std::atoi(s) == 1;
-        enabled.store(value, std::memory_order_relaxed);
-    }
-    return value;
+        return s != nullptr && std::strcmp(s, "1") == 0 ? 1 : 0;
+    }()};
+    return enabled.load(std::memory_order_relaxed);
 }
 static int iqk_prefill_y_block_param(const char * name, int def, int mult) {
     const char * s = std::getenv(name);
-    int v = s ? std::atoi(s) : def;
-    if (v < mult) v = mult;
-    return (v / mult) * mult;
+    if (!s || !*s) return def;
+    constexpr int limit = 4096;
+    int v = 0;
+    for (; *s; ++s) {
+        if (*s < '0' || *s > '9') return def;
+        v = std::min(limit, v * 10 + (*s - '0'));
+    }
+    return (std::max(v, mult) / mult) * mult;
 }
 
 static bool iqk_skinny_repack_reuse_enabled() {
@@ -1021,6 +1024,7 @@ static bool iqk_mul_mat_impl(long Nx, long Ny, long ne00,
         if (first_x + nrc_x > Nx/num_rows) nrc_x = Nx/num_rows - first_x;
         first_x *= num_rows;
         nrc_x   *= num_rows;
+        if (nrc_x <= 0) return true;
 
         size_t row_size_qx = iqk_row_size(dequant_type, ne00); // iqk port: ik-only-type-safe row size (was ggml_row_size -> OOB)
         size_t row_size_qy = strideB;
@@ -1033,18 +1037,24 @@ static bool iqk_mul_mat_impl(long Nx, long Ny, long ne00,
         if (iqk_prefill_y_block_enabled()) {
             static const int yb_x  = iqk_prefill_y_block_param("GGML_IQK_PREFILL_Y_BLOCK_XSTEP", 128, 32);
             static const int yb_ny = iqk_prefill_y_block_param("GGML_IQK_PREFILL_Y_BLOCK_NY",     64, 16);
-            for (int ix = 0; ix < nrc_x; ix += yb_x) {
-                int this_nrc_x = ix + yb_x <= nrc_x ? yb_x : nrc_x - ix;
+            // Ragged y dimensions must retain the original kernel-width partition.
+            const long y_step = Ny % 16 == 0 && dequant_type != GGML_TYPE_Q8_0_R16U ? yb_ny : Ny;
+            for (long ix = 0; ix < nrc_x;) {
+                int this_nrc_x = std::min<long>(yb_x, nrc_x - ix);
+                GGML_ASSERT(row_size_qx <= f.max_size() / this_nrc_x);
                 if (f.size() < row_size_qx*this_nrc_x) f.resize(row_size_qx*this_nrc_x);
                 if (!iqk_convert_repack(typeA, dequant_type, ne00, (const char *)A + (first_x + ix)*strideA, strideA, f.data(), ne00, this_nrc_x)) {
                     GGML_ABORT("Fatal error");
                 }
-                for (int iy = 0; iy < Ny; iy += yb_ny) {
+                for (long iy = 0; iy < Ny;) {
+                    const long y_end = iy + std::min(y_step, Ny - iy);
                     auto this_info = info;
                     this_info.s += ix;
                     this_info.cur_y = iy;
-                    mm.mul_mat_NxM(ne00, f.data(), row_size_qx, this_info, this_nrc_x, std::min<int>(iy + yb_ny, Ny));
+                    mm.mul_mat_NxM(ne00, f.data(), row_size_qx, this_info, this_nrc_x, y_end);
+                    iy = y_end;
                 }
+                ix += this_nrc_x;
             }
             return true;
         }
