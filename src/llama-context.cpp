@@ -2800,6 +2800,23 @@ int llama_context::decode(const llama_batch & batch_inp) {
         return -2;
     };
 
+    // Restrict pruning to a contiguous single-sequence prefill with at most a final-row output.
+    int64_t ced_batch_tail = 0;
+    if (model.arch == LLM_ARCH_DEEPSEEK41 && n_tokens_all > 1 && !cparams.embeddings &&
+            cparams.causal_attn && !batch_inp.parent) {
+        const char * e = std::getenv("LLAMA_DSV41_CED_TAIL");
+        const auto & batch = balloc->get_batch();
+        if (e && n_outputs_all <= 1 && (n_outputs_all == 0 || batch.logits[n_tokens_all - 1])) {
+            ced_batch_tail = std::max<int64_t>(0, std::strtoll(e, nullptr, 10));
+            for (uint32_t i = 0; ced_batch_tail && i < n_tokens_all; ++i) {
+                if (batch.n_seq_id[i] != 1 || batch.seq_id[i][0] != batch.seq_id[0][0] ||
+                        (i > 0 && (int64_t) batch.pos[i] != (int64_t) batch.pos[i - 1] + 1)) {
+                    ced_batch_tail = 0;
+                }
+            }
+        }
+    }
+
     int64_t n_outputs_prev = 0;
     int64_t n_tokens_prev  = 0;
     size_t  embd_nextn_floats_prev = 0;
@@ -2856,7 +2873,12 @@ int llama_context::decode(const llama_batch & batch_inp) {
             }
         }
 
+        ced_tail = ced_batch_tail;
+        ced_n_tokens_after = ced_tail > 0 ? n_tokens_all - n_tokens_prev - ubatch.n_tokens : 0;
+
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        ced_n_tokens_after = 0;
+        ced_tail = 0;
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
@@ -3589,6 +3611,8 @@ llm_graph_params llama_context::graph_params(
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
         /*.exl3_aux    =*/ &model.exl3_aux,
+        /*.n_tokens_after =*/ ced_n_tokens_after,
+        /*.ced_tail    =*/ ced_tail,
     };
 }
 

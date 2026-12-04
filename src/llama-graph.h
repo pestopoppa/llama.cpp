@@ -859,6 +859,11 @@ struct llm_graph_params {
 
     const llama_exl3_aux_map * exl3_aux = nullptr;
 
+    // DS41-CED.1: prompt tokens of the same decode call that follow this ubatch. Non-zero only when
+    // LLAMA_DSV41_CED_TAIL is set (default off), so graph reuse is unchanged otherwise.
+    int32_t n_tokens_after = 0;
+    int64_t ced_tail = 0;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -895,6 +900,10 @@ struct llm_graph_params {
         }
 
         if (n_outputs != other.n_outputs) {
+            return false;
+        }
+
+        if (ced_tail > 0 || other.ced_tail > 0 || n_tokens_after != other.n_tokens_after) {
             return false;
         }
 

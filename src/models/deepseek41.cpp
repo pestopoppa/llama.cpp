@@ -1107,8 +1107,10 @@ ggml_tensor * llama_model_deepseek41::graph::build_compressed_attention(
         // SPEC.md 4.1: ratio 1 is ungated and has no attn_compressor_gate tensor at all.
         GGML_ASSERT((ratio == 1) == (layer.attn_comp_wgate == nullptr));
 
-        ggml_tensor * comp_kv    = build_lora_mm(layer.attn_comp_wkv, cur);
-        ggml_tensor * comp_score = layer.attn_comp_wgate ? build_lora_mm(layer.attn_comp_wgate, cur) : nullptr;
+        // DS41-CED.1: on the CED layer the KV-source path still sees EVERY prompt row
+        ggml_tensor * src_cur    = (il == ced_src_il && ced_src_cur) ? ced_src_cur : cur;
+        ggml_tensor * comp_kv    = build_lora_mm(layer.attn_comp_wkv, src_cur);
+        ggml_tensor * comp_score = layer.attn_comp_wgate ? build_lora_mm(layer.attn_comp_wgate, src_cur) : nullptr;
         // SPEC.md 4.2: NO absolute-position term. V4 adds attn_comp_ape[pos%ratio] to the gate
         // (deepseek4.cpp:995-997); V4.1 has no such tensor and model.py:465 adds nothing.
         cb(comp_kv, "comp_kv", il);
@@ -1206,6 +1208,11 @@ ggml_tensor * llama_model_deepseek41::graph::build_compressed_attention(
                     comp_state->cpy_score(ctx0, persist_score, inp_comp.state_persist_dst_idxs, il));
         }
         // ratio 1 completes a group at every token, so there is never a partial group to carry.
+    }
+
+    if (ced_comp_only) {
+        // DS41-CED.1: no tail row in this ubatch, only the KV-source publish was wanted
+        return nullptr;
     }
 
     // =========================================================================================
@@ -1644,6 +1651,52 @@ llama_model_deepseek41::graph::graph(const llama_model & model, const llm_graph_
     // nullptr stands for that one-hot; every later layer carries its predecessor's ffn_pre.
     ggml_tensor * pre_mix = nullptr;
 
+    // DS41-CED.1 -- CED-aware prefill spike, default OFF. LLAMA_DSV41_CED_TAIL=K keeps only the
+    // last K prompt rows (counted over the whole decode call, see llm_graph_params::n_tokens_after)
+    // for the decoder layers >= LLAMA_DSV41_CED_LAYER (default 20), while that layer's KV-source
+    // path (compressor, index K, shared compressed plane) still runs on every row. K = 20*128+128
+    // = 2688 is the decoder SWA receptive field (exact for the last 128 rows); smaller K is the
+    // approximate bounded replay. Decoder raw-SWA rows before the tail are never written.
+    int     ced_il   = -1;
+    int64_t ced_keep = n_tokens;
+    {
+        const int64_t tail = params.ced_tail;
+        if (tail > 0) {
+            const char * le = std::getenv("LLAMA_DSV41_CED_LAYER");
+            const int64_t L = le ? std::strtoll(le, nullptr, 10) : 20;
+            bool ok = L > 0 && L < n_layer && hparams.dsv41_is_kv_source[L] && hparams.dsv41_is_index_source[L] &&
+                    (!hparams.dsv41_candidate_block_size || hparams.dsv41_candidate_source_layer >= L) &&
+                    (tail < 2688 || tail > (n_layer - L)*(int64_t) hparams.n_swa) &&
+                    hparams.dsv4_compress_ratios[L] != 0 &&
+                    inp_out_ids != nullptr && ubatch.output != nullptr && ubatch.n_seqs_unq == 1 &&
+                    ubatch.parent == nullptr &&
+                    !cparams.embeddings_nextn &&
+                    inp_dsv4->get_raw()->get_kq_mask()->ne[3] == 1;
+            for (int j = L; ok && j < n_layer; ++j) {
+                ok = hparams.dsv41_engram_rows[j] == 0 &&
+                     hparams.dsv4_compress_ratios[j] == hparams.dsv4_compress_ratios[L] &&
+                     (j == L || !hparams.dsv41_is_kv_source[j]) &&
+                     !((size_t) j < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[j]);
+            }
+            ok = ok && !((size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer]);
+            const int64_t keep = std::max<int64_t>(0, std::min<int64_t>(n_tokens, tail - params.n_tokens_after));
+            for (int64_t i = 0; ok && i < n_tokens - keep; ++i) {
+                ok = ubatch.output[i] == 0; // every output row must lie in the tail
+            }
+            if (ok && keep < n_tokens) {
+                ced_il   = L;
+                ced_keep = keep;
+            }
+        }
+    }
+    llm_graph_input_dsv4_raw * ced_raw = inp_dsv4->get_raw();
+    ggml_tensor * ced_save_k_idxs = ced_raw->self_k_idxs;
+    ggml_tensor * ced_save_mask   = ced_raw->self_kq_mask_cnv;
+    llm_graph_input_dsv4::comp_input ced_save_comp[4] = {
+        inp_dsv4->inp_csa, inp_dsv4->inp_hca, inp_dsv4->inp_lid, inp_dsv4->inp_lid_b };
+    ggml_tensor * ced_prefix_inpL = nullptr;
+    ggml_tensor * ced_prefix_mix  = nullptr;
+
     for (int il = 0; il < n_layer; ++il) {
         const auto & layer = model.layers[il];
 
@@ -1651,6 +1704,51 @@ llama_model_deepseek41::graph::graph(const llama_model & model, const llm_graph_
         // layer body, BEFORE the MTP target capture at model.py:1265-1266. Identity on a layer
         // with no Engram tables (DS41-B8).
         inpL = build_engram(model, inp_engram, inpL, il);
+
+        if (il == ced_il) {
+            // KV-source input on ALL rows: the same hc_pre + attn_norm the full path computes
+            ggml_tensor * src = build_hc_pre(inpL, pre_mix, il);
+            src = build_norm(src, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
+            cb(src, "ced_src_attn_norm", il);
+            ced_src_cur = src;
+            ced_src_il  = il;
+
+            if (ced_keep == 0) {
+                // no output and no tail row here: publish the plane/index K and stop
+                ced_comp_only = true;
+                build_compressed_attention(&model, inp_dsv4, nullptr, nullptr, nullptr, src, inp_pos, 1.0f, il);
+                ced_comp_only = false;
+                break;
+            }
+
+            const int64_t off = n_tokens - ced_keep;
+            if (!ggml_is_contiguous(inpL)) {
+                inpL = ggml_cont(ctx0, inpL);
+            }
+            ced_prefix_inpL = inpL;
+            ced_prefix_mix  = pre_mix;
+            inpL    = ggml_view_3d(ctx0, inpL, inpL->ne[0], inpL->ne[1], ced_keep, inpL->nb[1], inpL->nb[2], off*inpL->nb[2]);
+            pre_mix = ggml_view_2d(ctx0, pre_mix, pre_mix->ne[0], ced_keep, pre_mix->nb[1], off*pre_mix->nb[1]);
+            inp_pos = ggml_view_1d(ctx0, inp_pos, ced_keep, off*ggml_element_size(inp_pos));
+            cb(inpL, "ced_tail_inp", il);
+
+            auto rows = [&](ggml_tensor * t) -> ggml_tensor * {
+                if (!t) {
+                    return t;
+                }
+                GGML_ASSERT(t->ne[1] == n_tokens && t->ne[2] == 1 && t->ne[3] == 1);
+                return ggml_view_4d(ctx0, t, t->ne[0], ced_keep, 1, 1, t->nb[1], t->nb[1]*ced_keep,
+                        t->nb[1]*ced_keep, off*t->nb[1]);
+            };
+            GGML_ASSERT(ced_raw->self_k_idxs->ne[0] == n_tokens);
+            ced_raw->self_k_idxs = ggml_view_1d(ctx0, ced_raw->self_k_idxs, ced_keep,
+                    off*ggml_element_size(ced_raw->self_k_idxs));
+            ced_raw->self_kq_mask_cnv = rows(ced_raw->self_kq_mask_cnv);
+            for (auto * ci : { &inp_dsv4->inp_csa, &inp_dsv4->inp_hca, &inp_dsv4->inp_lid, &inp_dsv4->inp_lid_b }) {
+                ci->kq_mask   = rows(ci->kq_mask);
+                ci->n_visible = rows(ci->n_visible);
+            }
+        }
 
         if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
             // model.py:1265-1266 -- the MTP target layers read the MEAN of the streams
@@ -1737,6 +1835,28 @@ llama_model_deepseek41::graph::graph(const llama_model & model, const llm_graph_
         // model.py:994 -- carried to the next block's attention, and, after the last layer, to
         // the head collapse
         pre_mix = ffn_pre;
+    }
+
+    if (ced_il >= 0) {
+        // restore the full-row inputs (set_input writes into these) and re-expand the tail into the
+        // full row layout; rows before the tail are never selected (every output lies in the tail)
+        ced_raw->self_k_idxs      = ced_save_k_idxs;
+        ced_raw->self_kq_mask_cnv = ced_save_mask;
+        inp_dsv4->inp_csa   = ced_save_comp[0];
+        inp_dsv4->inp_hca   = ced_save_comp[1];
+        inp_dsv4->inp_lid   = ced_save_comp[2];
+        inp_dsv4->inp_lid_b = ced_save_comp[3];
+        ced_src_cur = nullptr;
+        ced_src_il  = -1;
+        if (ced_keep > 0) {
+            const int64_t off = n_tokens - ced_keep;
+            ggml_tensor * head_l = ggml_view_3d(ctx0, ced_prefix_inpL, ced_prefix_inpL->ne[0], ced_prefix_inpL->ne[1], off,
+                    ced_prefix_inpL->nb[1], ced_prefix_inpL->nb[2], 0);
+            ggml_tensor * head_m = ggml_view_2d(ctx0, ced_prefix_mix, ced_prefix_mix->ne[0], off, ced_prefix_mix->nb[1], 0);
+            inpL    = ggml_concat(ctx0, head_l, inpL, 2);
+            pre_mix = ggml_concat(ctx0, head_m, pre_mix, 1);
+            cb(inpL, "ced_full", -1);
+        }
     }
 
     if ((size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer]) {

@@ -298,6 +298,9 @@ public:
     void set_allow_pos_holes(bool value);
 
 private:
+    int32_t ced_n_tokens_after = 0;
+    int64_t ced_tail = 0;
+
     llm_graph_params graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,

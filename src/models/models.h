@@ -1352,6 +1352,11 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
         // DS41F #35c (LLAMA_DSV41_SPARSE=0 disables): sorted top-k sparse gather shared across
         // consumer layers per (storage layer, index source layer).
         bool sparse = true;
+        // DS41-CED.1 (default off, LLAMA_DSV41_CED_TAIL): the CED layer's compressor (KV-source path)
+        // reads every prompt row from ced_src_cur while the rest of the decoder runs on the tail only.
+        mutable ggml_tensor * ced_src_cur  = nullptr;
+        mutable int32_t       ced_src_il   = -1;
+        mutable bool          ced_comp_only = false;
         mutable std::map<int32_t, ggml_tensor *>                     gather_sel_of;
         mutable std::map<std::pair<int32_t, int32_t>, ggml_tensor *> gather_k_of;
         mutable std::map<int32_t, ggml_tensor *>                     gather_mask_of;
