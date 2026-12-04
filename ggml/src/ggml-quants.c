@@ -388,10 +388,11 @@ static void quantize_row_q5_1_avx512(const float * GGML_RESTRICT x, block_q5_1 *
         const __mmask16 oa = _mm512_cmp_ps_mask(a, a, _CMP_ORD_Q), ob = _mm512_cmp_ps_mask(b, b, _CMP_ORD_Q);
         float min = FLT_MAX, max = -FLT_MAX;
         if (oa | ob) {
-            min = _mm512_reduce_min_ps(_mm512_min_ps(_mm512_mask_mov_ps(_mm512_set1_ps(FLT_MAX), oa, a),
-                                                     _mm512_mask_mov_ps(_mm512_set1_ps(FLT_MAX), ob, b)));
-            max = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_mask_mov_ps(_mm512_set1_ps(-FLT_MAX), oa, a),
-                                                     _mm512_mask_mov_ps(_mm512_set1_ps(-FLT_MAX), ob, b)));
+            // clamp to scalar init (+-FLT_MAX): all-+Inf keeps min=FLT_MAX, all--Inf keeps max=-FLT_MAX
+            min = _mm512_reduce_min_ps(_mm512_min_ps(_mm512_set1_ps(FLT_MAX), _mm512_min_ps(_mm512_mask_mov_ps(_mm512_set1_ps(FLT_MAX), oa, a),
+                                                     _mm512_mask_mov_ps(_mm512_set1_ps(FLT_MAX), ob, b))));
+            max = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_set1_ps(-FLT_MAX), _mm512_max_ps(_mm512_mask_mov_ps(_mm512_set1_ps(-FLT_MAX), oa, a),
+                                                     _mm512_mask_mov_ps(_mm512_set1_ps(-FLT_MAX), ob, b))));
             // equal non-zero values are bit-identical; only +-0 needs scalar first-occurrence selection
             if (min == 0.0f || max == 0.0f) {
                 const uint32_t zm = (uint32_t) _mm512_cmp_ps_mask(a, z, _CMP_EQ_OQ) | ((uint32_t) _mm512_cmp_ps_mask(b, z, _CMP_EQ_OQ) << 16);
@@ -453,6 +454,7 @@ static void quantize_row_mxfp4_avx512(const float * GGML_RESTRICT x, block_mxfp4
 #endif
 
 void quantize_row_q5_1_ref(const float * GGML_RESTRICT x, block_q5_1 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK5_1 == 0);
 #ifdef GGML_QUANT_REF2_AVX512
     if (ggml_quant_ref2_avx512_enabled()) { quantize_row_q5_1_avx512(x, y, (int)(k / QK5_1)); return; }
 #endif
@@ -575,6 +577,7 @@ static inline int best_index_mxfp4(float x, float e) {
 }
 
 void quantize_row_mxfp4_ref(const float * GGML_RESTRICT x, block_mxfp4 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_MXFP4 == 0);
 #ifdef GGML_QUANT_REF2_AVX512
     if (ggml_quant_ref2_avx512_enabled()) { quantize_row_mxfp4_avx512(x, y, (int)(k / QK_MXFP4)); return; }
 #endif
