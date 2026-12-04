@@ -4509,8 +4509,13 @@ struct ggml_cplan ggml_graph_plan(
                             if (e && atoi(e) != 0) {
                                 size_t iqk_act = (size_t) (node->src[1]->ne[0]/32) * 36 *
                                     (size_t) (node->src[1]->ne[1]*node->src[1]->ne[2]*node->src[1]->ne[3]);
-                                if (node->src[1]->ne[1]*node->src[1]->ne[2]*node->src[1]->ne[3] == 1) {
-                                    iqk_act *= n_tasks;
+                                // P3: also cover the DS41F #35h ne11=2..4 private-quant path
+                                // (iqk_priv_small, opt-in via GGML_IQK_PRIV_MAX_ELEMS); scratch only.
+                                if (node->src[1]->ne[1]*node->src[1]->ne[2]*node->src[1]->ne[3] == 1 ||
+                                        (node->src[1]->ne[2] == 1 && node->src[1]->ne[3] == 1 &&
+                                         node->src[1]->ne[1] <= 4 &&
+                                         node->src[1]->ne[0] * node->src[1]->ne[1] <= 32768)) {
+                                    iqk_act *= (size_t) n_tasks;
                                 }
                                 cur = MAX(cur, iqk_act);
                             }
@@ -6019,7 +6024,7 @@ static void ggml_compute_forward_mul_mat_siblings(
 }
 
 // ---------------------------------------------------------------------------------------------
-// AK-CPU-MOE-WSUM-FOLD (GGML_MOE_WSUM_FOLD, default OFF). The MoE tail is
+// AK-CPU-MOE-WSUM-FOLD (GGML_MOE_WSUM_FOLD, default ON; =0 disables). The MoE tail is
 //   X = MUL_MAT_ID(down)  [n_embd, n_used, n_tok]
 //   M = MUL(X, w)         w = [1, n_used, n_tok]   ("ffn_moe_weighted")
 //   V_k = VIEW(M, expert k), A_1 = ADD(V_0, V_1), A_k = ADD(A_{k-1}, V_k)  ("ffn_moe_out" = A_{n_used-1})
