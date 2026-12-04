@@ -1023,7 +1023,7 @@ void ggml_vec_dot_q4_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     __m256 acc = _mm256_setzero_ps();
 
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
-    if (nb >= 4 && ggml_vec_dot_q50_zmm_enabled()) {
+    if (nb >= 16 && ggml_vec_dot_q50_zmm_enabled()) {
         const __m512i off = _mm512_set1_epi8(8);
         __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
         for (; ib + 3 < nb; ib += 4) {
@@ -1611,7 +1611,7 @@ void ggml_vec_dot_q5_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     __m256 acc = _mm256_setzero_ps();
 
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
-    if (nb >= 4 && ggml_vec_dot_q50_zmm_enabled()) {
+    if (nb >= 16 && ggml_vec_dot_q50_zmm_enabled()) {
         const __m512i off = _mm512_set1_epi8(16);
         __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
         for (; ib + 3 < nb; ib += 4) {
