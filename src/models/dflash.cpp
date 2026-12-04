@@ -865,6 +865,12 @@ static ggml_tensor * build_dflash2_conv(
         if (!ggml_is_contiguous(dynamic) || dynamic->ne[1] != n_tokens) {
             dynamic = ggml_cont_2d(ctx0, dynamic, dynamic->ne[0], n_tokens);
         }
+        // DFLASH2-DRAFT-FLOOR-FUSE: pin the producers of hidden/dynamic so the conv nodes are contiguous in the graph
+        // (CONT, RESHAPE, REPEAT, VIEW, ADD, VIEW, RESHAPE, PAD, ...). Without this the side=1 hidden (attention / FFN
+        // output) and its whole producer subgraph is first visited between the weight ADD and the PAD, which breaks
+        // the GGML_CUDA_AK_DF2_CONV_FUSE matcher. Only the topological order changes; the arithmetic is identical.
+        ggml_build_forward_expand(g.gf, hidden);
+        ggml_build_forward_expand(g.gf, dynamic);
         ggml_tensor * blocks = ggml_reshape_3d(ctx0, hidden, hidden_size, block_size, n_blocks);
         ggml_tensor * coeffs = ggml_reshape_4d(ctx0, dynamic, n_groups, kernel_size, 2, n_tokens);
         ggml_tensor * coeffs_side = ggml_view_3d(ctx0, coeffs, n_groups, kernel_size, n_tokens,
@@ -1532,6 +1538,20 @@ void llama_model_dflash::graph<is_enc>::build_post_sampling() const {
     ggml_tensor * anchor_ids = ggml_view_2d(ctx0, tokens, 1, n_blocks,
             tokens_per_block * tokens->nb[0], 0);
     anchor_ids = ggml_cont_1d(ctx0, anchor_ids, n_blocks);
+
+    // GGML_CUDA_AK_DF2_SELECTOR_FUSE=1 (default off): pin the lattice's external inputs (TOP_K, unary GET_ROWS,
+    // selector_hidden matmul, anchor ids) so FILL .. last CONCAT is a contiguous node range the HIP backend can
+    // replace with one launch. Only the topological order changes; the arithmetic is identical.
+    static const bool ak_df2_sel_pin = [] {
+        const char * v = getenv("GGML_CUDA_AK_DF2_SELECTOR_FUSE");
+        return v != nullptr && atoi(v) != 0;
+    }();
+    if (ak_df2_sel_pin) {
+        ggml_build_forward_expand(gf, candidates);
+        ggml_build_forward_expand(gf, unary);
+        ggml_build_forward_expand(gf, hidden);
+        ggml_build_forward_expand(gf, anchor_ids);
+    }
 
     ggml_tensor * packed = ggml_fill(ctx0,
             ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, 1, n_blocks), 0.0f);

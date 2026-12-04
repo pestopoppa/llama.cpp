@@ -4885,6 +4885,14 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+    // DFLASH2 selector lattice: all build_post_sampling positions in one launch (GGML_CUDA_AK_DF2_SELECTOR_FUSE=1, default off)
+    if (node->op == GGML_OP_FILL) {
+        const int n_skip = ggml_cuda_ak_df2_sel_try(*cuda_ctx, cgraph, i);
+        if (n_skip > 0) {
+            return n_skip;
+        }
+    }
+
     // AK-ASM-H15: concat + conv-state cpy + ssm_conv + silu + q/k l2_norm (default off since C19; GGML_CUDA_AK_H15=1 enables)
     // (at SSM_CONV it only skips a tail the fused kernel already computed at the CONCAT position)
     if (node->op == GGML_OP_CONCAT || node->op == GGML_OP_SSM_CONV) {
@@ -6652,6 +6660,11 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 }
             }
         }
+    }
+
+    // DFLASH2-DRAFT-FLOOR-FUSE / DF2 selector: keep the fused kernels' external inputs live until their dst is written
+    if (params != nullptr) {
+        ggml_cuda_ak_df2_graph_optimize(cgraph, params->add_alloc_dep, params->user_data);
     }
 
     // #25952: keep MoE weighted reduction inputs live until the fused dst is written via add_alloc_dep

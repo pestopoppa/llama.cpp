@@ -694,8 +694,6 @@ int ggml_cuda_ak_h15_try(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, 
 // DFLASH2-DRAFT-FLOOR-FUSE: dflash2 grouped causal conv (cont + repeat + add + pad + K x (mul [+ add]))
 // ---------------------------------------------------------------------------------------------
 
-#define AK_DF2_MAX_K 16
-
 struct ak_df2_conv_params {
     const char * coef; int64_t c0, c1, c2;          // coeffs_side [n_groups, K, n_tokens] (bytes)
     const char * base; int64_t b0, b1, b2;          // base_side   [group_size, n_groups, K, 1] (bytes)
@@ -729,197 +727,75 @@ static __global__ void ak_df2_conv_kernel(const ak_df2_conv_params p) {
     p.dst[idx] = acc;
 }
 
-static bool ak_df2_is_view_op(const ggml_tensor * t) {
-    return t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE ||
-           t->op == GGML_OP_TRANSPOSE || t->op == GGML_OP_NONE;
-}
-
 static bool ak_df2_overlap(const ggml_tensor * a, const ggml_tensor * b) {
     const char * a0 = (const char *) a->data; const char * a1 = a0 + ggml_nbytes(a);
     const char * b0 = (const char *) b->data; const char * b1 = b0 + ggml_nbytes(b);
     return a0 < b1 && b0 < a1;
 }
 
-int ggml_cuda_ak_df2_conv_try(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+bool ggml_cuda_ak_df2_conv_enabled() {
     static const bool enabled = ak_env_opt_in("GGML_CUDA_AK_DF2_CONV_FUSE");
+    return enabled;
+}
+
+bool ggml_cuda_ak_df2_sel_enabled() {
+    static const bool enabled = ak_env_opt_in("GGML_CUDA_AK_DF2_SELECTOR_FUSE");
+    return enabled;
+}
+
+// one stderr line per distinct reject reason when GGML_CUDA_AK_FUSE_LOG=1 (NO_FIRE triage)
+static void ak_df2_log_reject(const char * tag, const char * why) {
+    static const bool do_log = getenv("GGML_CUDA_AK_FUSE_LOG") != nullptr && atoi(getenv("GGML_CUDA_AK_FUSE_LOG")) != 0;
+    static std::vector<const char *> seen;
+    if (!do_log || why == nullptr) {
+        return;
+    }
+    for (const char * w : seen) {
+        if (w == why) {
+            return;
+        }
+    }
+    seen.push_back(why);
+    fprintf(stderr, "[%s] not fused: %s\n", tag, why);
+}
+
+void ggml_cuda_ak_df2_graph_optimize(ggml_cgraph * cgraph, void (*add_alloc_dep)(void *, ggml_tensor *, ggml_tensor *),
+                                     void * user_data) {
+    ak_df2_plan_alloc_deps(cgraph, ggml_cuda_ak_df2_conv_enabled(), ggml_cuda_ak_df2_sel_enabled(), add_alloc_dep, user_data);
+}
+
+int ggml_cuda_ak_df2_conv_try(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
     static std::atomic<bool> logged{false};
-    if (!enabled) {
+    if (!ggml_cuda_ak_df2_conv_enabled()) {
         return 0;
     }
 
-    ggml_tensor * c_cont = cgraph->nodes[i];
-    if (c_cont->op != GGML_OP_CONT || c_cont->type != GGML_TYPE_F32) {
+    ak_df2_conv_match m;
+    if (!ak_df2_conv_match_at(cgraph, i, m)) {
+        if (m.why && strcmp(m.why, "node is not an F32 CONT") != 0 && strcmp(m.why, "CONT src is not a 3d F32 tensor") != 0 &&
+            strcmp(m.why, "K out of range / CONT shape") != 0) {
+            ak_df2_log_reject("AK_DF2_CONV", m.why);
+        }
         return 0;
     }
-    const ggml_tensor * coef = c_cont->src[0];
-    if (!coef || coef->type != GGML_TYPE_F32 || coef->ne[3] != 1) {
-        return 0;
-    }
-    const int64_t n_groups = coef->ne[0];
-    const int     K        = (int) coef->ne[1];
-    const int64_t n_tokens = coef->ne[2];
-    if (K < 2 || K > AK_DF2_MAX_K || !ggml_are_same_shape(coef, c_cont)) {
-        return 0;
-    }
-
-    // collect the compute nodes after the CONT, skipping view-like nodes; any foreign compute node -> reject
-    const int n_compute = 4 + 2*(K - 1); // REPEAT, ADD, PAD, MUL0, (MUL, ADD) x (K-1)
-    ggml_tensor * cn[4 + 2*(AK_DF2_MAX_K - 1)];
-    int nc = 0;
-    int end = -1;
-    for (int j = i + 1; j < cgraph->n_nodes && j <= i + 8*n_compute + 16; ++j) {
-        ggml_tensor * n = cgraph->nodes[j];
-        if (ak_df2_is_view_op(n)) {
-            continue;
-        }
-        cn[nc++] = n;
-        if (nc == n_compute) {
-            end = j;
-            break;
-        }
-    }
-    if (end < 0) {
-        return 0;
-    }
-
-    ggml_tensor * rep  = cn[0];
-    ggml_tensor * wadd = cn[1];
-    ggml_tensor * pad  = cn[2];
-
-    // REPEAT(RESHAPE(c_cont) [1, ng, K, nt]) -> [gs, ng, K, nt]
-    const ggml_tensor * c4 = rep->src[0];
-    if (rep->op != GGML_OP_REPEAT || rep->type != GGML_TYPE_F32 || !c4 || c4->op != GGML_OP_RESHAPE ||
-        c4->src[0] != c_cont || c4->view_src != c_cont || c4->ne[0] != 1 || c4->ne[1] != n_groups ||
-        c4->ne[2] != K || c4->ne[3] != n_tokens || rep->ne[1] != n_groups || rep->ne[2] != K || rep->ne[3] != n_tokens) {
-        return 0;
-    }
-    const int64_t group_size = rep->ne[0];
-    const int64_t hidden     = group_size * n_groups;
-
-    // ADD(rep, base_side [gs, ng, K, 1])
-    const ggml_tensor * base = wadd->src[1];
-    if (wadd->op != GGML_OP_ADD || wadd->type != GGML_TYPE_F32 || wadd->src[0] != rep || !base ||
-        base->type != GGML_TYPE_F32 || base->ne[0] != group_size || base->ne[1] != n_groups || base->ne[2] != K ||
-        base->ne[3] != 1 || !ggml_are_same_shape(wadd, rep) || !ggml_is_contiguous(wadd)) {
-        return 0;
-    }
-
-    // PAD_EXT(blocks [hidden, B, NB], lp1 = K-1)
-    const ggml_tensor * blocks = pad->src[0];
-    if (pad->op != GGML_OP_PAD || pad->type != GGML_TYPE_F32 || !blocks || blocks->type != GGML_TYPE_F32 ||
-        blocks->ne[0] != hidden || blocks->ne[3] != 1 || blocks->ne[1]*blocks->ne[2] != n_tokens || !ggml_is_contiguous(pad)) {
-        return 0;
-    }
-    {
-        const int32_t * pp = (const int32_t *) pad->op_params;
-        const int32_t want[9] = { 0, 0, K - 1, 0, 0, 0, 0, 0, 0 };
-        for (int k = 0; k < 9; ++k) {
-            if (pp[k] != want[k]) {
-                return 0;
-            }
-        }
-    }
-    const int64_t block_size = blocks->ne[1];
-    const int64_t n_blocks   = blocks->ne[2];
-
-    // taps
-    ggml_tensor * result = nullptr;
-    for (int tap = 0; tap < K; ++tap) {
-        ggml_tensor * term = cn[tap == 0 ? 3 : 2 + 2*tap];
-        if (term->op != GGML_OP_MUL || term->type != GGML_TYPE_F32 || !ggml_is_contiguous(term)) {
-            return 0;
-        }
-        const ggml_tensor * wt = term->src[0];
-        const ggml_tensor * vl = term->src[1];
-        if (!wt || wt->op != GGML_OP_VIEW || wt->src[0] != wadd || wt->view_src != wadd ||
-            wt->ne[0] != hidden || wt->ne[1] != block_size || wt->ne[2] != n_blocks || wt->ne[3] != 1 ||
-            wt->nb[0] != sizeof(float) || wt->nb[1] != wadd->nb[3] || wt->nb[2] != wadd->nb[3]*block_size ||
-            wt->view_offs != (size_t) tap*wadd->nb[2]) {
-            return 0;
-        }
-        if (!vl || vl->op != GGML_OP_VIEW || vl->src[0] != pad || vl->view_src != pad ||
-            !ggml_are_same_shape(vl, wt) || vl->nb[0] != sizeof(float) || vl->nb[1] != pad->nb[1] ||
-            vl->nb[2] != pad->nb[2] || vl->view_offs != (size_t) (K - 1 - tap)*pad->nb[1] ||
-            !ggml_are_same_shape(term, wt)) {
-            return 0;
-        }
-        if (tap == 0) {
-            result = term;
-        } else {
-            ggml_tensor * add = cn[3 + 2*tap];
-            if (add->op != GGML_OP_ADD || add->type != GGML_TYPE_F32 || add->src[0] != result || add->src[1] != term ||
-                !ggml_are_same_shape(add, term) || !ggml_is_contiguous(add)) {
-                return 0;
-            }
-            result = add;
-        }
-    }
-    ggml_tensor * dst = result;
-    GGML_ASSERT(dst == cgraph->nodes[end]);
-
-    // every intermediate (computed node or view of one) in [i, end) must be consumed only inside [i, end]
-    {
-        std::vector<const ggml_tensor *> internal;
-        internal.push_back(c_cont);
-        for (int k = 0; k < nc - 1; ++k) {
-            internal.push_back(cn[k]);
-        }
-        auto is_internal = [&](const ggml_tensor * t) {
-            for (; t; t = t->view_src) {
-                for (const ggml_tensor * x : internal) {
-                    if (x == t) {
-                        return true;
-                    }
-                }
-                if (!ak_df2_is_view_op(t)) {
-                    return false;
-                }
-            }
-            return false;
-        };
-        for (int j = i; j < end; ++j) {
-            const ggml_tensor * n = cgraph->nodes[j];
-            if (!ak_df2_is_view_op(n) && (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
-                return 0;
-            }
-            if (!is_internal(n)) {
-                continue; // view of an external tensor (e.g. blocks): no-op, safe to skip
-            }
-            if (n->flags & GGML_TENSOR_FLAG_OUTPUT) {
-                return 0;
-            }
-            int uses = 0;
-            for (int k = j + 1; k <= end; ++k) {
-                for (int s = 0; s < GGML_MAX_SRC; ++s) {
-                    if (cgraph->nodes[k]->src[s] == n) {
-                        uses++;
-                    }
-                }
-            }
-            if (uses != ggml_node_get_use_count(cgraph, j)) {
-                return 0;
-            }
-        }
-        if ((dst->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
-            return 0;
-        }
-    }
+    ggml_tensor * dst = m.dst;
 
     // the fused kernel reads the external inputs while writing dst: reject any aliasing
-    if (!dst->data || ak_df2_overlap(dst, coef) || ak_df2_overlap(dst, base) || ak_df2_overlap(dst, blocks)) {
+    if (!dst->data || ak_df2_overlap(dst, m.coef) || ak_df2_overlap(dst, m.base) || ak_df2_overlap(dst, m.blocks)) {
+        ak_df2_log_reject("AK_DF2_CONV", "dst aliases an input buffer (missing alloc dep?)");
         return 0;
     }
 
     ak_df2_conv_params p;
-    p.coef = (const char *) coef->data;   p.c0 = coef->nb[0];   p.c1 = coef->nb[1];   p.c2 = coef->nb[2];
-    p.base = (const char *) base->data;   p.b0 = base->nb[0];   p.b1 = base->nb[1];   p.b2 = base->nb[2];
-    p.hid  = (const char *) blocks->data; p.h0 = blocks->nb[0]; p.h1 = blocks->nb[1]; p.h2 = blocks->nb[2];
+    p.coef = (const char *) m.coef->data;   p.c0 = m.coef->nb[0];   p.c1 = m.coef->nb[1];   p.c2 = m.coef->nb[2];
+    p.base = (const char *) m.base->data;   p.b0 = m.base->nb[0];   p.b1 = m.base->nb[1];   p.b2 = m.base->nb[2];
+    p.hid  = (const char *) m.blocks->data; p.h0 = m.blocks->nb[0]; p.h1 = m.blocks->nb[1]; p.h2 = m.blocks->nb[2];
     p.dst  = (float *) dst->data;
-    p.hidden     = hidden;
-    p.block_size = block_size;
-    p.n_total    = hidden * n_tokens;
-    p.group_size = (int) group_size;
-    p.K          = K;
+    p.hidden     = m.hidden;
+    p.block_size = m.block_size;
+    p.n_total    = m.hidden * m.n_tokens;
+    p.group_size = (int) m.group_size;
+    p.K          = m.K;
 
     const int bs = 256;
     const int64_t nblk = (p.n_total + bs - 1) / bs;
@@ -927,5 +803,150 @@ int ggml_cuda_ak_df2_conv_try(ggml_backend_cuda_context & ctx, ggml_cgraph * cgr
     CUDA_CHECK(cudaGetLastError());
 
     ak_log_once(logged, "DF2 conv (cont+repeat+add+pad+mul/add taps)", dst);
-    return end - i;
+    return m.end - i;
+}
+
+// ---------------------------------------------------------------------------------------------
+// DFLASH2 selector lattice: gather + conditioned dot scores + unary add + id cast + pack, all positions, one launch
+// ---------------------------------------------------------------------------------------------
+
+struct ak_df2_sel_params {
+    const char * ids[AK_DF2_SEL_MAX_P + 1];  // I32 [K, NB] per position (index 1..P)
+    const char * un [AK_DF2_SEL_MAX_P + 1];  // F32 [K, NB]
+    const char * hid[AK_DF2_SEL_MAX_P + 1];  // F32 [R, NB]
+    int64_t ids0, ids1, un0, un1, hid0, hid1;
+    const char * anchor; int64_t anc0;       // I32 [NB]
+    const char * tnext; int64_t tn1; int tn_type;
+    const char * tprev; int64_t tp1; int tp_type;
+    float * dst;                             // [E, P + 1, NB] contiguous
+    int P, K, R;
+    int64_t NB, E;
+};
+
+// == k_get_rows + dequantize_{f32,f16,q8_0}: v = (float) q * d for Q8_0 (dfloat = float), exact widen for F16
+static __device__ __forceinline__ float ak_df2_sel_load(const char * t, int64_t nb1, int type, int32_t row, int r) {
+    const char * rp = t + (int64_t) row * nb1;
+    if (type == GGML_TYPE_F32) {
+        return ((const float *) rp)[r];
+    }
+    if (type == GGML_TYPE_F16) {
+        return __half2float(((const half *) rp)[r]);
+    }
+    const block_q8_0 * b = (const block_q8_0 *) rp + r / QK8_0;
+    return __fmul_rn((float) b->qs[r % QK8_0], __half2float(b->d));
+}
+
+static __global__ void ak_df2_sel_kernel(const ak_df2_sel_params p) {
+    extern __shared__ float ak_df2_sel_smem[];
+    const int     pos = blockIdx.x % (p.P + 1);
+    const int64_t n   = blockIdx.x / (p.P + 1);
+    float * out = p.dst + (n*(p.P + 1) + pos)*p.E;
+
+    if (pos == 0) { // FILL(packed, 0)
+        for (int64_t e = threadIdx.x; e < p.E; e += blockDim.x) {
+            out[e] = 0.0f;
+        }
+        return;
+    }
+
+    const int K  = p.K;
+    const int R  = p.R;
+    const int Kp = pos == 1 ? 1 : K;
+    const int RS = R + 1;               // padded LDS row stride
+    float * succ = ak_df2_sel_smem;     // [K][RS]   GET_ROWS(next, ids_pos)
+    float * cond = succ + K*RS;         // [Kp][RS]  MUL(GET_ROWS(prev, anchor | ids_{pos-1}), REPEAT(hidden_pos))
+
+    const char * ids  = p.ids[pos] + n*p.ids1;
+    for (int idx = threadIdx.x; idx < K*R; idx += blockDim.x) {
+        const int a = idx / R, r = idx % R;
+        const int32_t id = *(const int32_t *) (ids + a*p.ids0);
+        succ[a*RS + r] = ak_df2_sel_load(p.tnext, p.tn1, p.tn_type, id, r);
+    }
+    const char * hid = p.hid[pos] + n*p.hid1;
+    for (int idx = threadIdx.x; idx < Kp*R; idx += blockDim.x) {
+        const int b = idx / R, r = idx % R;
+        const int32_t id = pos == 1 ? *(const int32_t *) (p.anchor + n*p.anc0)
+                                    : *(const int32_t *) (p.ids[pos - 1] + n*p.ids1 + b*p.ids0);
+        const float h = *(const float *) (hid + r*p.hid0);
+        cond[b*RS + r] = __fmul_rn(ak_df2_sel_load(p.tprev, p.tp1, p.tp_type, id, r), h);
+    }
+    __syncthreads();
+
+    const char * un = p.un[pos] + n*p.un1;
+    const int L = K + K*K;
+    for (int64_t e = threadIdx.x; e < p.E; e += blockDim.x) {
+        float v = 0.0f;                                                       // PAD zeros
+        if (e < K) {
+            v = (float) *(const int32_t *) (ids + e*p.ids0);                  // CPY(I32 -> F32)
+        } else if (e < L) {
+            const int q = (int) e - K;
+            const int a = q % K;                                              // scores[a, b] at a + K*b
+            const int b = Kp == 1 ? 0 : q / K;                                // REPEAT_4D at pos 1
+            const float * sa = succ + a*RS;
+            const float * cb = cond + b*RS;
+            float acc = 0.0f;
+            for (int r = 0; r < R; ++r) {                                     // MUL_MAT (sequential order)
+                acc = __fadd_rn(acc, __fmul_rn(sa[r], cb[r]));
+            }
+            v = __fadd_rn(acc, *(const float *) (un + a*p.un0));              // ADD(scores, REPEAT(unary))
+        }
+        out[e] = v;
+    }
+}
+
+int ggml_cuda_ak_df2_sel_try(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+    if (!ggml_cuda_ak_df2_sel_enabled()) {
+        return 0;
+    }
+    ak_df2_sel_match m;
+    if (!ak_df2_sel_match_at(cgraph, i, m)) {
+        if (m.why && strcmp(m.why, "node is not a zero F32 FILL [E, 1, NB]") != 0) {
+            ak_df2_log_reject("AK_DF2_SELECTOR", m.why);
+        }
+        return 0;
+    }
+    ggml_tensor * dst = m.dst;
+    const size_t smem = (size_t) (2*m.K) * (m.R + 1) * sizeof(float);
+    if (!dst->data || smem > 48*1024) {
+        ak_df2_log_reject("AK_DF2_SELECTOR", "no dst data / LDS budget");
+        return 0;
+    }
+    for (int p = 1; p <= m.P; ++p) {
+        if (ak_df2_overlap(dst, m.ids_v[p]) || ak_df2_overlap(dst, m.un_v[p]) || ak_df2_overlap(dst, m.hid_v[p])) {
+            ak_df2_log_reject("AK_DF2_SELECTOR", "dst aliases an input buffer (missing alloc dep?)");
+            return 0;
+        }
+    }
+    if (ak_df2_overlap(dst, m.anchor) || ak_df2_overlap(dst, m.next) || ak_df2_overlap(dst, m.prev)) {
+        ak_df2_log_reject("AK_DF2_SELECTOR", "dst aliases an input buffer (missing alloc dep?)");
+        return 0;
+    }
+
+    ak_df2_sel_params p;
+    for (int k = 0; k <= AK_DF2_SEL_MAX_P; ++k) {
+        p.ids[k] = p.un[k] = p.hid[k] = nullptr;
+    }
+    for (int k = 1; k <= m.P; ++k) {
+        p.ids[k] = (const char *) m.ids_v[k]->data;
+        p.un [k] = (const char *) m.un_v [k]->data;
+        p.hid[k] = (const char *) m.hid_v[k]->data;
+    }
+    p.ids0 = m.ids_v[1]->nb[0]; p.ids1 = m.ids_v[1]->nb[1];
+    p.un0  = m.un_v [1]->nb[0]; p.un1  = m.un_v [1]->nb[1];
+    p.hid0 = m.hid_v[1]->nb[0]; p.hid1 = m.hid_v[1]->nb[1];
+    p.anchor = (const char *) m.anchor->data; p.anc0 = m.anchor->nb[0];
+    p.tnext = (const char *) m.next->data; p.tn1 = m.next->nb[1]; p.tn_type = m.next->type;
+    p.tprev = (const char *) m.prev->data; p.tp1 = m.prev->nb[1]; p.tp_type = m.prev->type;
+    p.dst = (float *) dst->data;
+    p.P = m.P; p.K = m.K; p.R = m.R; p.NB = m.NB; p.E = m.E;
+
+    ak_df2_sel_kernel<<<(unsigned) (m.NB*(m.P + 1)), 256, smem, ctx.stream()>>>(p);
+    CUDA_CHECK(cudaGetLastError());
+
+    static std::atomic<bool> witnessed{false};
+    if (!witnessed.exchange(true)) {
+        fprintf(stderr, "[AK_DF2_SELECTOR] fused selector lattice active (P %d, K %d, rank %d, n_blocks %lld, %d nodes -> 1 launch)\n",
+                m.P, m.K, m.R, (long long) m.NB, m.end - i + 1);
+    }
+    return m.end - i;
 }
