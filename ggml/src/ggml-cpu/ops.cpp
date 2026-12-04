@@ -14540,6 +14540,198 @@ static inline void ggml_fa_vec_mad_f32_q5_1_avx512(const int64_t n, float * GGML
 #undef FA_RN
 #endif
 
+// OPT-184: GGML_CPU_FA_K_4ROW_AVX512=1 (default OFF, never under use_ref) -- non-IQK FA K-dot over 4 KV rows per
+// call instead of one indirect kq_vec_dot per row: Q is loaded once per block for 4 rows, two rows share a zmm
+// (row r in the low 256 bits, row r+1 in the high 256 bits) and the next K rows are prefetched. Every lane runs the
+// same int8 dot / FP32 FMA sequence as the per-row x86 kernel it replaces (ggml_vec_dot_q8_0_q8_0 VNNI path,
+// ggml_vec_dot_q4_0_q8_0 nb < 16 path, ggml_vec_dot_f16 non-FP16 path), and the per-row horizontal sums use the same
+// op order, so every score is bit-identical to kq_vec_dot.
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512DQ__) && defined(__AVX512VNNI__) && defined(__F16C__)
+#define GGML_OPT184_K4ROW 1
+enum { OPT184_K_NONE = 0, OPT184_K_Q8_0 = 1, OPT184_K_Q4_0 = 2, OPT184_K_F16 = 3 };
+static constexpr int     OPT184_ROWS  = 4;
+static constexpr int64_t OPT184_TILE  = 16; // KV rows scored per fill (multiple of OPT184_ROWS)
+static constexpr int64_t OPT184_PF    = 16; // prefetch distance in KV rows
+
+// identical op order to hsum_float_8 in arch/x86/quants.c
+static inline float opt184_hsum8(const __m256 x) {
+    __m128 res = _mm256_extractf128_ps(x, 1);
+    res = _mm_add_ps(res, _mm256_castps256_ps128(x));
+    res = _mm_add_ps(res, _mm_movehl_ps(res, res));
+    res = _mm_add_ss(res, _mm_movehdup_ps(res));
+    return _mm_cvtss_f32(res);
+}
+
+static inline void opt184_hsum_pair(const __m512 acc, float * s) {
+    s[0] = opt184_hsum8(_mm512_castps512_ps256(acc));
+    s[1] = opt184_hsum8(_mm512_extractf32x8_ps(acc, 1));
+}
+
+// signed int8 x int8 dot of 4-byte groups (exact), as in the per-row kernels
+static inline __m512 opt184_i8dot(const __m512i qx, const __m512i qy) {
+    const __m512i   zero = _mm512_setzero_si512();
+    const __m512i   ax   = _mm512_abs_epi8(qx);
+    const __mmask64 neg  = _mm512_cmp_epi8_mask(qx, zero, _MM_CMPINT_LT);
+    const __m512i   sy   = _mm512_mask_sub_epi8(qy, neg, zero, qy);
+    return _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(zero, ax, sy));
+}
+
+static inline __m512 opt184_dpair(const float da, const float db) {
+    return _mm512_insertf32x8(_mm512_set1_ps(da), _mm256_set1_ps(db), 1);
+}
+
+static void opt184_kq4_q8_0(const int nb, float * GGML_RESTRICT s, const char * GGML_RESTRICT k, const size_t ks,
+        const block_q8_0 * GGML_RESTRICT y) {
+    const block_q8_0 * x0 = (const block_q8_0 *) (k);
+    const block_q8_0 * x1 = (const block_q8_0 *) (k + ks);
+    const block_q8_0 * x2 = (const block_q8_0 *) (k + 2*ks);
+    const block_q8_0 * x3 = (const block_q8_0 *) (k + 3*ks);
+    __m512 a01 = _mm512_setzero_ps();
+    __m512 a23 = _mm512_setzero_ps();
+    for (int ib = 0; ib < nb; ++ib) {
+        const __m512i qy = _mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i *) y[ib].qs));
+        const float   dy = GGML_CPU_FP16_TO_FP32(y[ib].d);
+        const __m512i q01 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *) x0[ib].qs)),
+                                               _mm256_loadu_si256((const __m256i *) x1[ib].qs), 1);
+        const __m512i q23 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *) x2[ib].qs)),
+                                               _mm256_loadu_si256((const __m256i *) x3[ib].qs), 1);
+        a01 = _mm512_fmadd_ps(opt184_dpair(GGML_CPU_FP16_TO_FP32(x0[ib].d) * dy, GGML_CPU_FP16_TO_FP32(x1[ib].d) * dy),
+                              opt184_i8dot(q01, qy), a01);
+        a23 = _mm512_fmadd_ps(opt184_dpair(GGML_CPU_FP16_TO_FP32(x2[ib].d) * dy, GGML_CPU_FP16_TO_FP32(x3[ib].d) * dy),
+                              opt184_i8dot(q23, qy), a23);
+    }
+    opt184_hsum_pair(a01, s);
+    opt184_hsum_pair(a23, s + 2);
+}
+
+// two Q4_0 rows -> [lo nibbles a | hi nibbles a | lo nibbles b | hi nibbles b] - 8, the bytes_from_nibbles_32 layout
+static inline __m512i opt184_q4_pair(const uint8_t * a, const uint8_t * b) {
+    const __m128i la = _mm_loadu_si128((const __m128i *) a);
+    const __m128i lb = _mm_loadu_si128((const __m128i *) b);
+    __m512i t = _mm512_castsi128_si512(la);
+    t = _mm512_inserti32x4(t, la, 1);
+    t = _mm512_inserti32x4(t, lb, 2);
+    t = _mm512_inserti32x4(t, lb, 3);
+    t = _mm512_mask_srli_epi16(t, (__mmask32) 0xFF00FF00u, t, 4);
+    return _mm512_sub_epi8(_mm512_and_si512(t, _mm512_set1_epi8(0xF)), _mm512_set1_epi8(8));
+}
+
+static void opt184_kq4_q4_0(const int nb, float * GGML_RESTRICT s, const char * GGML_RESTRICT k, const size_t ks,
+        const block_q8_0 * GGML_RESTRICT y) {
+    const block_q4_0 * x0 = (const block_q4_0 *) (k);
+    const block_q4_0 * x1 = (const block_q4_0 *) (k + ks);
+    const block_q4_0 * x2 = (const block_q4_0 *) (k + 2*ks);
+    const block_q4_0 * x3 = (const block_q4_0 *) (k + 3*ks);
+    __m512 a01 = _mm512_setzero_ps();
+    __m512 a23 = _mm512_setzero_ps();
+    for (int ib = 0; ib < nb; ++ib) {
+        const __m512i qy = _mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i *) y[ib].qs));
+        const float   dy = GGML_CPU_FP16_TO_FP32(y[ib].d);
+        a01 = _mm512_fmadd_ps(opt184_dpair(GGML_CPU_FP16_TO_FP32(x0[ib].d) * dy, GGML_CPU_FP16_TO_FP32(x1[ib].d) * dy),
+                              opt184_i8dot(opt184_q4_pair(x0[ib].qs, x1[ib].qs), qy), a01);
+        a23 = _mm512_fmadd_ps(opt184_dpair(GGML_CPU_FP16_TO_FP32(x2[ib].d) * dy, GGML_CPU_FP16_TO_FP32(x3[ib].d) * dy),
+                              opt184_i8dot(opt184_q4_pair(x2[ib].qs, x3[ib].qs), qy), a23);
+    }
+    opt184_hsum_pair(a01, s);
+    opt184_hsum_pair(a23, s + 2);
+}
+
+#if !defined(__AVX512FP16__)
+// ggml_vec_dot_f16 (GGML_F32Cx16 path, n % 64 == 0): 4 accumulators per row, REDUCE x0+=x2, x1+=x3, x0+=x1
+static void opt184_kq4_f16(const int n, float * GGML_RESTRICT s, const char * GGML_RESTRICT k, const size_t ks,
+        const ggml_fp16_t * GGML_RESTRICT y) {
+    __m512 acc[OPT184_ROWS][4];
+    for (int r = 0; r < OPT184_ROWS; ++r) {
+        for (int j = 0; j < 4; ++j) {
+            acc[r][j] = _mm512_setzero_ps();
+        }
+    }
+    for (int i = 0; i < n; i += 64) {
+        for (int j = 0; j < 4; ++j) {
+            const __m512 ay = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (y + i + 16*j)));
+            for (int r = 0; r < OPT184_ROWS; ++r) {
+                const ggml_fp16_t * x = (const ggml_fp16_t *) (k + r*ks);
+                const __m512 ax = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (x + i + 16*j)));
+                acc[r][j] = _mm512_fmadd_ps(ax, ay, acc[r][j]);
+            }
+        }
+    }
+    for (int r = 0; r < OPT184_ROWS; ++r) {
+        __m512 x0 = _mm512_add_ps(acc[r][0], acc[r][2]);
+        const __m512 x1 = _mm512_add_ps(acc[r][1], acc[r][3]);
+        x0 = _mm512_add_ps(x0, x1);
+        const ggml_float sumf = (ggml_float) _mm512_reduce_add_ps(x0);
+        s[r] = sumf;
+    }
+}
+#endif
+
+// K-row kind usable by the 4-row kernels for this op, OPT184_K_NONE otherwise
+static inline int opt184_k_kind(const ggml_tensor * k, const int64_t DK) {
+    if (k->type == GGML_TYPE_Q8_0 && DK % QK8_0 == 0) {
+        return OPT184_K_Q8_0;
+    }
+    if (k->type == GGML_TYPE_Q4_0 && DK % QK4_0 == 0 && DK/QK4_0 < 16) { // nb >= 16 may take the q50 zmm path
+        return OPT184_K_Q4_0;
+    }
+#if !defined(__AVX512FP16__)
+    if (k->type == GGML_TYPE_F16 && DK % 64 == 0) {
+        return OPT184_K_F16;
+    }
+#endif
+    return OPT184_K_NONE;
+}
+
+// fill sc[] with the scores of KV rows [ic, ic + n), n = OPT184_TILE / OPT184_ROWS / 1 depending on the rows left
+// before ic_end, and set [lo, hi)
+static void __attribute__((noinline)) opt184_fill(const int kind, const int64_t ic, const int64_t ic_end,
+        const char * kbase, const size_t nbk1, const void * Q_q, const int64_t DK, ggml_vec_dot_t kq_vec_dot,
+        const size_t row_bytes, float * sc, int64_t & lo, int64_t & hi) {
+    const char * k0 = kbase + ic*nbk1;
+    lo = ic;
+    if (ic + OPT184_ROWS > ic_end) {
+        kq_vec_dot((int) DK, sc, 0, k0, 0, Q_q, 0, 1);
+        hi = ic + 1;
+        return;
+    }
+    const int64_t n = ic + OPT184_TILE <= ic_end ? OPT184_TILE : OPT184_ROWS;
+    for (int64_t r = ic + OPT184_PF; r < std::min(ic + OPT184_PF + n, ic_end); ++r) {
+        const char * p = kbase + r*nbk1;
+        for (size_t o = 0; o < row_bytes; o += 64) {
+            _mm_prefetch(p + o, _MM_HINT_T0);
+        }
+    }
+    for (int64_t j = 0; j < n; j += OPT184_ROWS) {
+        const char * kj = k0 + j*nbk1;
+        switch (kind) {
+            case OPT184_K_Q8_0: opt184_kq4_q8_0((int) (DK/QK8_0), sc + j, kj, nbk1, (const block_q8_0 *) Q_q); break;
+            case OPT184_K_Q4_0: opt184_kq4_q4_0((int) (DK/QK4_0), sc + j, kj, nbk1, (const block_q8_0 *) Q_q); break;
+#if !defined(__AVX512FP16__)
+            case OPT184_K_F16:  opt184_kq4_f16((int) DK, sc + j, kj, nbk1, (const ggml_fp16_t *) Q_q); break;
+#endif
+            default: GGML_ABORT("opt184: bad kind");
+        }
+    }
+    hi = ic + n;
+}
+
+// s = score of KV row ic_ (served from the 4-row tile, refilled on a miss)
+#define OPT184_KQ(s_, ic_, k_data_)                                                                           \
+    do {                                                                                                      \
+        if (k4_kind != OPT184_K_NONE) {                                                                       \
+            if ((ic_) >= k4_hi || (ic_) < k4_lo) {                                                            \
+                opt184_fill(k4_kind, (ic_), ic_end, k4_base, nbk1, Q_q, DK, kq_vec_dot, k4_row_bytes, k4_s,   \
+                            k4_lo, k4_hi);                                                                    \
+            }                                                                                                 \
+            (s_) = k4_s[(ic_) - k4_lo];                                                                       \
+        } else {                                                                                              \
+            kq_vec_dot(DK, &(s_), 0, (k_data_), 0, Q_q, 0, 1);                                                \
+        }                                                                                                     \
+    } while (0)
+#else
+#define OPT184_KQ(s_, ic_, k_data_) kq_vec_dot(DK, &(s_), 0, (k_data_), 0, Q_q, 0, 1)
+#endif
+
 static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const ggml_compute_params * params,
         ggml_tensor * dst,
@@ -14676,6 +14868,13 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     const bool v_q4x_fused = (v->type == GGML_TYPE_Q4_1 || v->type == GGML_TYPE_Q5_0 || v->type == GGML_TYPE_Q5_1) &&
         DV % 32 == 0 && !params->use_ref && ggml_opt_enabled(v_q4x_cached, "GGML_CPU_FA_V_Q41_Q50_FUSED_AVX512");
 #endif
+#if defined(GGML_OPT184_K4ROW)
+    static std::atomic<int> k4_cached{-1};
+    const int k4_kind = params->use_ref ? (int) OPT184_K_NONE :
+        (opt184_k_kind(k, DK) != OPT184_K_NONE && ggml_opt_enabled(k4_cached, "GGML_CPU_FA_K_4ROW_AVX512")) ?
+        opt184_k_kind(k, DK) : (int) OPT184_K_NONE;
+    const size_t k4_row_bytes = ggml_row_size(k->type, DK);
+#endif
 
     int ith = params->ith;
 
@@ -14712,6 +14911,14 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const float * pq = (const float *) ((char *) q->data + (iq1*nbq1 + iq2*nbq2 + iq3*nbq3));
         q_to_vec_dot(pq, Q_q, DK);
 
+#if defined(GGML_OPT184_K4ROW)
+        // OPT-184 4-row score tile, rows [k4_lo, k4_hi) (empty at the start of every row)
+        const char * k4_base = (const char *) k->data + (ik2*nbk2 + ik3*nbk3);
+        float   k4_s[OPT184_TILE];
+        int64_t k4_lo = 0;
+        int64_t k4_hi = 0;
+#endif
+
         // online softmax / attention over [ic_start, ic_end), FP16 or FP32 VKQ accumulator; result in VKQ32
         // ref: https://arxiv.org/pdf/2112.05682.pdf
         auto accumulate = [&](const bool use_f16) __attribute__((noinline)) {
@@ -14739,7 +14946,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
                 float s; // KQ value
 
                 const char * k_data = (const char *) k->data + ( ic*nbk1 + ik2*nbk2 + ik3*nbk3);
-                kq_vec_dot(DK, &s, 0, k_data, 0, Q_q, 0, 1);
+                OPT184_KQ(s, ic, k_data);
 
                 s = s*scale; // scale KQ value
 
@@ -14853,7 +15060,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
                     }
                     float s;
                     const char * k_data = (const char *) k->data + (ic*nbk1 + ik2*nbk2 + ik3*nbk3);
-                    kq_vec_dot(DK, &s, 0, k_data, 0, Q_q, 0, 1);
+                    OPT184_KQ(s, ic, k_data);
                     s = s*scale;
                     if (sc_vec) {
                         sb[n] = s;
@@ -14952,7 +15159,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
                 float s; // KQ value
 
                 const char * k_data = (const char *) k->data + ( ic*nbk1 + ik2*nbk2 + ik3*nbk3);
-                kq_vec_dot(DK, &s, 0, k_data, 0, Q_q, 0, 1);
+                OPT184_KQ(s, ic, k_data);
 
                 s = s*scale; // scale KQ value
 
