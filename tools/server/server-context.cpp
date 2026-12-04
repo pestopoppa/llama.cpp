@@ -4801,7 +4801,11 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        if (common_spec_reuse_checkpoint_buf()) {
+                            slot.prompt.tokens.get_text_tokens(slot.spec_prompt); // OPT-202: reuse capacity
+                        } else {
+                            slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        }
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting = */ true,

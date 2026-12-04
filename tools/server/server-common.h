@@ -203,6 +203,9 @@ public:
 
     llama_tokens get_text_tokens() const;
 
+    // OPT-202: same as get_text_tokens() but reuses dst capacity (no allocation)
+    void get_text_tokens(llama_tokens & dst) const;
+
     // for compatibility with speculative decoding
     void set_token(llama_pos pos, llama_token id);
 
