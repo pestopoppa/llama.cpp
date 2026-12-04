@@ -16,6 +16,9 @@
 #include "nlohmann/json.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <memory>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -3119,13 +3122,147 @@ static size_t pfxc_tool_call_start(const std::string & s) {
     return std::min(a, b);
 }
 
+// OPT-320: LLAMA_W69_PEG_INCREMENTAL_PARSE=1 enables incremental PEG parsing of streamed
+// (partial) assistant output. Default OFF.
+static bool opt320_peg_incremental_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("LLAMA_W69_PEG_INCREMENTAL_PARSE");
+        v = (e && atoi(e) == 1) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+}
+
+namespace {
+const common_peg_arena & opt320_content_parser() {
+    static const common_peg_arena arena =
+        build_chat_peg_parser([](common_chat_peg_builder & p) { return p.content(p.rest()) + p.end(); });
+    return arena;
+}
+
+// Per-thread cache of incremental parse sessions. A session is reused only when the
+// parser arena identity and flags match and its input is a prefix of the new input;
+// the parse result is a pure function of (arena, flags, input), so any matching
+// session (e.g. from another slot with an identical prefix) yields identical output.
+struct opt320_peg_session {
+    uint64_t                                      arena_uid = 0;
+    common_peg_parse_flags                        flags     = COMMON_PEG_PARSE_FLAG_NONE;
+    std::unique_ptr<common_peg_parse_context>     ctx;
+    std::unique_ptr<common_peg_incremental_state> state;
+    size_t                                        base_nodes = 0;  // AST size after the first (fresh) parse
+    uint64_t                                      last_use   = 0;
+
+    void reset() {
+        ctx->ast.clear();
+        ctx->input.clear();
+        state->clear();
+        base_nodes = 0;
+    }
+};
+
+constexpr size_t OPT320_MAX_SESSIONS = 8;
+// Per-session hard caps: inputs above this size bypass the cache (plain full parse), and a session
+// whose memo/AST grows past these bounds is dropped, so pathological streams never retain unbounded RAM.
+constexpr size_t OPT320_MAX_INPUT_BYTES  = 256 * 1024;
+constexpr size_t OPT320_MAX_MEMO_ENTRIES = 32768;
+constexpr size_t OPT320_MAX_AST_NODES    = 262144;
+
+struct opt320_peg_sessions {
+    std::vector<opt320_peg_session> sessions;
+    uint64_t                        clock = 0;
+
+    static bool is_prefix(const std::string & prefix, const std::string & s) {
+        return prefix.size() <= s.size() && std::memcmp(prefix.data(), s.data(), prefix.size()) == 0;
+    }
+
+    // Drop sessions that the given (final) input completes.
+    void release(uint64_t uid, const std::string & input) {
+        for (size_t i = 0; i < sessions.size();) {
+            if (sessions[i].arena_uid == uid && is_prefix(sessions[i].ctx->input, input)) {
+                sessions.erase(sessions.begin() + i);
+            } else {
+                i++;
+            }
+        }
+    }
+
+    common_peg_parse_context & acquire(uint64_t uid, common_peg_parse_flags flags, const std::string & input) {
+        opt320_peg_session * best = nullptr;
+        for (auto & s : sessions) {
+            if (s.arena_uid == uid && s.flags == flags && is_prefix(s.ctx->input, input) &&
+                (!best || s.ctx->input.size() > best->ctx->input.size())) {
+                best = &s;
+            }
+        }
+        if (!best) {
+            if (sessions.size() >= OPT320_MAX_SESSIONS) {
+                auto lru = std::min_element(sessions.begin(), sessions.end(),
+                    [](const opt320_peg_session & a, const opt320_peg_session & b) { return a.last_use < b.last_use; });
+                sessions.erase(lru);
+            }
+            sessions.emplace_back();
+            best            = &sessions.back();
+            best->arena_uid = uid;
+            best->flags     = flags;
+            best->ctx       = std::make_unique<common_peg_parse_context>(flags);
+            best->state     = std::make_unique<common_peg_incremental_state>();
+            best->ctx->inc  = best->state.get();
+        } else if (best->ctx->ast.size() > 8 * best->base_nodes + 65536) {
+            // bound the garbage left by re-parsed (end-of-input dependent) sub-trees
+            best->reset();
+        }
+        best->last_use = ++clock;
+
+        auto & ctx = *best->ctx;
+        const char * old_data = ctx.input.data();
+        ctx.input.append(input, ctx.input.size(), std::string::npos);
+        if (ctx.input.data() != old_data) {
+            ctx.ast.rebase_text(ctx.input);
+        }
+        ctx.eof_hit     = false;
+        ctx.parse_depth = 0;
+        return ctx;
+    }
+
+    // Must be called once the caller no longer needs ctx (it may be destroyed here).
+    void after_parse(common_peg_parse_context & ctx) {
+        for (size_t i = 0; i < sessions.size(); i++) {
+            auto & s = sessions[i];
+            if (s.ctx.get() != &ctx) {
+                continue;
+            }
+            if (s.state->memo.size() > OPT320_MAX_MEMO_ENTRIES || ctx.ast.size() > OPT320_MAX_AST_NODES ||
+                ctx.input.size() > OPT320_MAX_INPUT_BYTES) {
+                sessions.erase(sessions.begin() + i);
+                return;
+            }
+            if (s.base_nodes == 0) {
+                s.base_nodes = ctx.ast.size();
+            }
+            return;
+        }
+    }
+};
+
+thread_local opt320_peg_sessions opt320_sessions;
+} // namespace
+
 common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_parser,
                                       const std::string &               input,
                                       bool                              is_partial,
                                       const common_chat_parser_params & params) {
-    const common_peg_arena & parser = src_parser.empty() ?
-        build_chat_peg_parser([](common_chat_peg_builder & p) { return p.content(p.rest()) + p.end(); }) :
-        src_parser;
+    const bool incremental = opt320_peg_incremental_enabled() && !params.debug;
+    // incremental: bind directly (no per-call arena copy); otherwise unchanged behavior
+    std::optional<common_peg_arena> parser_copy;
+    if (!incremental) {
+        parser_copy.emplace(src_parser.empty() ?
+            build_chat_peg_parser([](common_chat_peg_builder & p) { return p.content(p.rest()) + p.end(); }) :
+            src_parser);
+    }
+    const common_peg_arena & parser = !incremental ? *parser_copy :
+        (src_parser.empty() ? opt320_content_parser() : src_parser);
 
     if (src_parser.empty()) {
         LOG_DBG("No parser definition detected, assuming pure content parser.");
@@ -3142,7 +3279,25 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
         flags |= COMMON_PEG_PARSE_FLAG_DEBUG;
     }
 
-    common_peg_parse_context ctx(effective_input, flags);
+    std::optional<common_peg_parse_context> local_ctx;
+    common_peg_parse_context * ctx_ptr = nullptr;
+    const bool use_session = incremental && is_partial && effective_input.size() <= OPT320_MAX_INPUT_BYTES;
+    if (use_session) {
+        ctx_ptr = &opt320_sessions.acquire(parser.uid(), flags, effective_input);
+    } else {
+        if (incremental) {
+            // final (non-partial) output: always a fresh full parse; drop the stream's session
+            opt320_sessions.release(parser.uid(), effective_input);
+        }
+        local_ctx.emplace(effective_input, flags);
+        ctx_ptr = &*local_ctx;
+    }
+    common_peg_parse_context & ctx = *ctx_ptr;
+    // run after the last use of ctx on every return path (may drop an over-cap session)
+    struct opt320_after_parse_guard {
+        common_peg_parse_context * c;
+        ~opt320_after_parse_guard() { if (c) { opt320_sessions.after_parse(*c); } }
+    } opt320_guard{ use_session ? &ctx : nullptr };
     auto result = parser.parse(ctx);
 
     if (result.fail()) {

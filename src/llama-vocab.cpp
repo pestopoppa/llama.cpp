@@ -8,6 +8,8 @@
 #include "unicode.h"
 
 #include <algorithm>
+#include <atomic>
+#include <string_view>
 #include <cassert>
 #include <cctype>
 #include <cfloat>
@@ -608,7 +610,34 @@ struct llm_tokenizer_bpe_session {
         symbols_final.clear();
         auto tok_pre = vocab.get_pre_type();
 
+        // OPT-223: per-call word -> merged-piece cache (LLAMA_BPE_WORD_CACHE=1, default off)
+        static const int bpe_word_cache_env = [] {
+            const char * e = getenv("LLAMA_BPE_WORD_CACHE");
+            return (e && atoi(e) != 0) ? 1 : 0;
+        }();
+        static std::atomic<int> bpe_word_cache_on{bpe_word_cache_env};
+        const bool use_wcache = bpe_word_cache_on.load(std::memory_order_relaxed) != 0;
+        std::unordered_map<std::string_view, std::vector<std::pair<uint16_t, uint16_t>>> wcache;
+        if (use_wcache) {
+            wcache.reserve(1024);
+        }
+
         for (const auto & word : word_collection) {
+            const bool cacheable = use_wcache && word.size() <= 64 && !word.empty();
+            if (cacheable) {
+                auto it = wcache.find(std::string_view(word));
+                if (it != wcache.end()) {
+                    for (const auto & pc : it->second) {
+                        llm_symbol sym{final_prev_index, -1, word.c_str() + pc.first, pc.second};
+                        if (final_prev_index != -1) {
+                            symbols_final[final_prev_index].next = symbols_final.size();
+                        }
+                        symbols_final.emplace_back(sym);
+                        final_prev_index = symbols_final.size() - 1;
+                    }
+                    continue;
+                }
+            }
             work_queue = llm_bigram_bpe::queue();
             symbols.clear();
 
@@ -680,6 +709,15 @@ struct llm_tokenizer_bpe_session {
                     symbols_final.emplace_back(sym);
                     final_prev_index = symbols_final.size() - 1;
                 }
+            }
+            if (cacheable && wcache.size() < 4096) {
+                std::vector<std::pair<uint16_t, uint16_t>> pieces;
+                for (const auto & sym : symbols) {
+                    if (sym.n > 0) {
+                        pieces.emplace_back((uint16_t) (sym.text - word.c_str()), (uint16_t) sym.n);
+                    }
+                }
+                wcache.emplace(std::string_view(word), std::move(pieces));
             }
         }
 

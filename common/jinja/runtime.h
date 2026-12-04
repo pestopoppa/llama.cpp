@@ -214,6 +214,7 @@ struct for_statement : public statement {
 
     std::string type() const override { return "For"; }
     value execute_impl(context & ctx) override;
+    value execute_simple_array_loop(context & ctx, context & scope, value & iterable_val); // OPT-312 W69-03
     void visit(context & ctx) override {
         ctx.visitor(false, this, {
             {"loopvar", {loopvar.get()}},

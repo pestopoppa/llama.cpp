@@ -185,6 +185,13 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_greedy_fast(
 // no grammar and no reasoning-budget sampler.
 llama_token common_sampler_greedy_fast_select(const struct common_params_sampling & params, const float * logits, int32_t n_vocab);
 
+// OPT-55 (LLAMA_DSPARK_HOST_ARGMAX=1, default OFF): for a DSpark/draft proposal chain that is exactly
+// {TOP_K, k > 0} (no grammar, reasoning budget, logit bias, mirostat or n_probs) and a host logits row,
+// returns the token the chain leaves at candidates data[0] (its unique max) from one SIMD scan, or
+// LLAMA_TOKEN_NULL (disabled / ineligible / tied max / NaN / all -inf / backend-sampled row) -- then the
+// caller must run common_sampler_sample. Candidates are NOT populated and the dist RNG is not advanced.
+llama_token common_sampler_dspark_host_argmax(struct common_sampler * gsmpl, struct llama_context * ctx, int idx);
+
 uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
 
 // force the reasoning budget sampler (if any) to begin forcing its end sequence now.
@@ -209,6 +216,10 @@ bool common_spec_pit_diag_enabled();
 // sum_smaller + U * p_tok (U ~ U(0,1)) is exactly U(0,1) when the token is drawn from cur_p.
 // Returns false (outputs untouched) when cur_p is empty or sampled_id is not a candidate.
 bool common_sampler_compute_pit(const llama_token_data_array * cur_p, llama_token sampled_id, float * out_prob, float * out_sum_smaller);
+// OPT-170: disable (block=true) / re-enable the LLAMA_SAMPLER_FAST_GREEDY path for callers that need the full
+// candidate array (probabilities) after common_sampler_sample. Calls must be balanced.
+void     common_sampler_fast_greedy_block(struct common_sampler * gsmpl, bool block);
+uint64_t common_sampler_fast_greedy_hits(void);
 
 // get the last accepted token
 llama_token common_sampler_last(const struct common_sampler * gsmpl);

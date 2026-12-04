@@ -68,6 +68,9 @@ extern ggml_fp16_t ggml_table_gelu_quick_f16[1 << 16];
 // fundamental operations
 //
 
+// Returns a four-output-row dot kernel when explicitly enabled and supported.
+ggml_vec_dot_t ggml_vec_dot_float_multirow(enum ggml_type type);
+
 void ggml_vec_dot_f32(int n, float * GGML_RESTRICT s, size_t bs, const float * GGML_RESTRICT x, size_t bx, const float * GGML_RESTRICT y, size_t by, int nrc);
 void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * GGML_RESTRICT x, size_t bx, ggml_bf16_t * GGML_RESTRICT y, size_t by, int nrc);
 // AK-CPU-ROUTER-BF16 (GGML_ROUTER_BF16): x is BF16 storage of an F32 tensor whose every value is exactly
@@ -80,6 +83,7 @@ void ggml_vec_dot_f16(int n, float * GGML_RESTRICT s, size_t bs, ggml_fp16_t * G
 
 void ggml_vec_silu_f32(const int n, float * y, const float * x);
 ggml_float ggml_vec_cvar_f32(const int n, float * y, const float * x, const float mean); //it will also center y ( y = y - mean )
+bool ggml_cpu_w66_vec_fa_pack_enabled(void); // [OPT-306]
 ggml_float ggml_vec_soft_max_f32(const int n, float * y, const float * x, float max);
 ggml_float ggml_vec_log_soft_max_f32(const int n, float * y, const float * x, float max);
 
@@ -1032,6 +1036,12 @@ inline static float ggml_gelu_f32(float x) {
     return 0.5f*x*(1.0f + tanhf(SQRT_2_OVER_PI*x*(1.0f + GELU_COEF_A*x*x)));
 }
 
+// OPT-264: env-gated GGML_CPU_F16_ACTIVATION_ZMM=1 (default OFF) AVX-512 exact table gather for F16
+// GEGLU (gather of the GELU table + fp32 mul + RNE). GELU/GELU_QUICK stay scalar: measured gather
+// slower than a scalar 16-bit lookup (0.77-0.88x). Returns 1 when enabled and compiled with AVX512F+BW+F16C; defined in vec.cpp.
+int  ggml_cpu_f16_act_zmm_enabled(void);
+int  ggml_vec_geglu_f16_opt264(int n, ggml_fp16_t * y, const ggml_fp16_t * x, const ggml_fp16_t * g);
+
 inline static void ggml_vec_gelu_f16(const int n, ggml_fp16_t * y, const ggml_fp16_t * x) {
     const uint16_t * i16 = (const uint16_t *) x;
     for (int i = 0; i < n; ++i) {
@@ -1569,7 +1579,8 @@ inline static void ggml_vec_geglu_f32(const int n, float * y, const float * x, c
 
 inline static void ggml_vec_geglu_f16(const int n, ggml_fp16_t * y, const ggml_fp16_t * x, const ggml_fp16_t * g) {
     const uint16_t * i16 = (const uint16_t *) x;
-    for (int i = 0; i < n; ++i) {
+    int i = ggml_cpu_f16_act_zmm_enabled() ? ggml_vec_geglu_f16_opt264(n, y, x, g) : 0;
+    for (; i < n; ++i) {
         float v = GGML_CPU_FP16_TO_FP32(g[i]);
         y[i] = GGML_CPU_FP32_TO_FP16(GGML_CPU_FP16_TO_FP32(ggml_table_gelu_f16[i16[i]]) * v);
     }

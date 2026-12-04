@@ -205,56 +205,129 @@ static inline void conv_range(const gdn_fuse_plan & p, int64_t s, int64_t t, int
     }
 }
 
+#if defined(__AVX512F__)
+static void conv_range_t4(const gdn_fuse_plan & p, int64_t s, int64_t t, int64_t ch0, int64_t n, float out[4][512]) {
+    const ggml_tensor * sx = p.conv->src[0]; const ggml_tensor * w = p.conv->src[1];
+    const float * sp = (const float *) ((const char *) sx->data + s*sx->nb[2] + ch0*sx->nb[1]) + t;
+    const float * cp = (const float *) ((const char *) w->data + ch0*w->nb[1]);
+    const __m512i idx = _mm512_set_epi32(15, 11, 7, 3, 14, 10, 6, 2, 13, 9, 5, 1, 12, 8, 4, 0);
+    auto transpose = [](__m512 z0, __m512 z1, __m512 z2, __m512 z3,
+                        __m512 & c0, __m512 & c1, __m512 & c2, __m512 & c3) {
+        const __m512 a = _mm512_unpacklo_ps(z0, z1), b = _mm512_unpackhi_ps(z0, z1);
+        const __m512 c = _mm512_unpacklo_ps(z2, z3), d = _mm512_unpackhi_ps(z2, z3);
+        c0 = _mm512_shuffle_ps(a, c, 0x44); c1 = _mm512_shuffle_ps(a, c, 0xEE);
+        c2 = _mm512_shuffle_ps(b, d, 0x44); c3 = _mm512_shuffle_ps(b, d, 0xEE);
+    };
+    const bool last = t + 7 >= p.ncs;
+    auto load4 = [&](int64_t base, int offset) -> __m512 {
+        auto load = [&](int64_t channel) -> __m128 {
+            const float * src = sp + channel*p.ncs + offset;
+            return offset == 4 && last ? _mm_maskz_loadu_ps(7, src) : _mm_loadu_ps(src);
+        };
+        __m512 v = _mm512_castps128_ps512(load(base));
+        v = _mm512_insertf32x4(v, load(base + 1), 1);
+        v = _mm512_insertf32x4(v, load(base + 2), 2);
+        return _mm512_insertf32x4(v, load(base + 3), 3);
+    };
+    int64_t i = 0;
+    for (; i + 15 < n; i += 16) {
+        __m512 c0, c1, c2, c3, s0, s1, s2, s3, s4, s5, s6, unused;
+        transpose(_mm512_loadu_ps(cp + (i + 0)*4), _mm512_loadu_ps(cp + (i + 4)*4),
+                  _mm512_loadu_ps(cp + (i + 8)*4), _mm512_loadu_ps(cp + (i + 12)*4), c0, c1, c2, c3);
+        transpose(load4(i, 0), load4(i + 4, 0), load4(i + 8, 0), load4(i + 12, 0), s0, s1, s2, s3);
+        transpose(load4(i, 4), load4(i + 4, 4), load4(i + 8, 4), load4(i + 12, 4), s4, s5, s6, unused);
+        auto store = [&](int k, __m512 a, __m512 b, __m512 c, __m512 d) {
+            __m512 acc = _mm512_mul_ps(a, c0);
+            acc = _mm512_fmadd_ps(b, c1, acc);
+            acc = _mm512_fmadd_ps(c, c2, acc);
+            acc = _mm512_fmadd_ps(d, c3, acc);
+            _mm512_storeu_ps(out[k] + i, _mm512_permutexvar_ps(idx, acc));
+        };
+        store(0, s0, s1, s2, s3); store(1, s1, s2, s3, s4);
+        store(2, s2, s3, s4, s5); store(3, s3, s4, s5, s6);
+    }
+    for (int k = 0; k < 4; ++k) {
+        for (int64_t j = i; j < n; ++j) {
+            const float * si = sp + j*p.ncs + k; const float * ci = cp + j*4;
+            out[k][j] = ((si[0]*ci[0] + si[1]*ci[1]) + si[2]*ci[2]) + si[3]*ci[3];
+        }
+    }
+}
+#endif
+
 static void gdn_fuse_run(const gdn_fuse_plan & p, int ith, int nth) {
     const int64_t H = p.Hq + p.Hk;
     const int64_t per = H + p.nvc;
-    const int64_t total = p.S*p.T*per;
-    alignas(64) float raw[512]; // D <= 512 (guarded), CHUNK <= 512
+    bool tiled = false;
+#if defined(__AVX512F__)
+    static std::atomic<int> t4_flag{-1};
+    int t4 = t4_flag.load(std::memory_order_relaxed);
+    if (t4 < 0) {
+        const char * e = getenv("GGML_CPU_GDN_CONV_T4");
+        t4 = e && strcmp(e, "1") == 0;
+        t4_flag.store(t4, std::memory_order_relaxed);
+    }
+    tiled = p.nc == 4 && p.T >= 4 && t4;
+#endif
+    const int64_t blocks = tiled ? (p.T + 3)/4 : p.T;
+    const int64_t total = p.S*blocks*per;
+    alignas(64) float raw4[4][512]; // D <= 512 (guarded), CHUNK <= 512
     alignas(64) float act[512];
     const bool d_fits = p.D <= 512;
     for (int64_t it = ith; it < total; it += nth) {
         const int64_t st = it / per, r = it % per;
-        const int64_t s = st / p.T, t = st % p.T;
-        if (r < H) {
-            if (!d_fits) { // cannot happen: guarded in try_fuse
-                continue;
-            }
-            const bool isq = r < p.Hq;
-            const int64_t h = isq ? r : r - p.Hq;
-            const int64_t ch0 = r*p.D; // q heads then k heads are contiguous channel blocks
-            conv_range(p, s, t, ch0, p.D, raw);
-            ggml_vec_silu_f32((int) p.D, act, raw);
-            ggml_float sum = 0.0;
-            int64_t i = 0;
+        const int64_t s = st / blocks;
+        const int64_t t0 = (st % blocks)*(tiled ? 4 : 1);
+        const int64_t count = tiled ? std::min<int64_t>(4, p.T - t0) : 1;
+        const int64_t ch0_tile = r < H ? r*p.D : p.qk + (r - H)*CHUNK;
+        const int64_t n_tile = r < H ? p.D : std::min<int64_t>(CHUNK, p.nr - ch0_tile);
 #if defined(__AVX512F__)
-            __m512 vsum = _mm512_setzero_ps();
-            for (; i + 15 < p.D; i += 16) {
-                const __m512 va = _mm512_load_ps(act + i);
-                vsum = _mm512_fmadd_ps(va, va, vsum);
-            }
-            sum = (ggml_float) _mm512_reduce_add_ps(vsum);
+        if (tiled && count == 4) conv_range_t4(p, s, t0, ch0_tile, n_tile, raw4);
 #endif
-            for (; i < p.D; ++i) sum += (ggml_float)(act[i]*act[i]);
-            const float eps = isq ? p.eps_q : p.eps_k;
-            const float scale = 1.0f/fmaxf(sqrtf(sum), eps);
-            const ggml_tensor * dst = isq ? p.lq : p.lk;
-            const int64_t Hn = isq ? p.Hq : p.Hk;
-            float * y = (float *) dst->data + ((s*p.T + t)*Hn + h)*p.D;
-            i = 0;
-#if defined(__AVX512F__)
-            const __m512 vscale = _mm512_set1_ps(scale);
-            for (; i + 15 < p.D; i += 16) {
-                _mm512_storeu_ps(y + i, _mm512_mul_ps(_mm512_load_ps(act + i), vscale));
+        for (int64_t tt = 0; tt < count; ++tt) {
+            const int64_t t = t0 + tt;
+            float * raw = raw4[tt];
+            if (r < H) {
+                if (!d_fits) { // cannot happen: guarded in try_fuse
+                    continue;
+                }
+                const bool isq = r < p.Hq;
+                const int64_t h = isq ? r : r - p.Hq;
+                const int64_t ch0 = r*p.D; // q heads then k heads are contiguous channel blocks
+                if (!tiled || count != 4) conv_range(p, s, t, ch0, p.D, raw);
+                ggml_vec_silu_f32((int) p.D, act, raw);
+                ggml_float sum = 0.0;
+                int64_t i = 0;
+    #if defined(__AVX512F__)
+                __m512 vsum = _mm512_setzero_ps();
+                for (; i + 15 < p.D; i += 16) {
+                    const __m512 va = _mm512_load_ps(act + i);
+                    vsum = _mm512_fmadd_ps(va, va, vsum);
+                }
+                sum = (ggml_float) _mm512_reduce_add_ps(vsum);
+    #endif
+                for (; i < p.D; ++i) sum += (ggml_float)(act[i]*act[i]);
+                const float eps = isq ? p.eps_q : p.eps_k;
+                const float scale = 1.0f/fmaxf(sqrtf(sum), eps);
+                const ggml_tensor * dst = isq ? p.lq : p.lk;
+                const int64_t Hn = isq ? p.Hq : p.Hk;
+                float * y = (float *) dst->data + ((s*p.T + t)*Hn + h)*p.D;
+                i = 0;
+    #if defined(__AVX512F__)
+                const __m512 vscale = _mm512_set1_ps(scale);
+                for (; i + 15 < p.D; i += 16) {
+                    _mm512_storeu_ps(y + i, _mm512_mul_ps(_mm512_load_ps(act + i), vscale));
+                }
+    #endif
+                for (; i < p.D; ++i) y[i] = act[i]*scale;
+            } else {
+                const int64_t c = r - H;
+                const int64_t ch0 = p.qk + c*CHUNK;
+                const int64_t n = std::min<int64_t>(CHUNK, p.nr - ch0);
+                if (!tiled || count != 4) conv_range(p, s, t, ch0, n, raw);
+                float * y = (float *) p.silu->data + (s*p.T + t)*p.nr + ch0;
+                ggml_vec_silu_f32((int) n, y, raw);
             }
-#endif
-            for (; i < p.D; ++i) y[i] = act[i]*scale;
-        } else {
-            const int64_t c = r - H;
-            const int64_t ch0 = p.qk + c*CHUNK;
-            const int64_t n = std::min<int64_t>(CHUNK, p.nr - ch0);
-            conv_range(p, s, t, ch0, n, raw);
-            float * y = (float *) p.silu->data + (s*p.T + t)*p.nr + ch0;
-            ggml_vec_silu_f32((int) n, y, raw);
         }
     }
 }

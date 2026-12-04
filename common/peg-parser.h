@@ -2,6 +2,8 @@
 
 #include <nlohmann/json_fwd.hpp>
 
+#include <atomic>
+#include <cstdint>
 #include <memory>
 #include <set>
 #include <unordered_map>
@@ -113,6 +115,14 @@ class common_peg_ast_arena {
 
     void clear() { nodes_.clear(); }
 
+    // OPT-320: re-point every node's text view into `input` (used when the
+    // incremental parse context's input buffer is reallocated on append).
+    void rebase_text(std::string_view input) {
+        for (auto & n : nodes_) {
+            n.text = n.start < input.size() ? input.substr(n.start, n.end - n.start) : std::string_view();
+        }
+    }
+
     void visit(common_peg_ast_id id, const common_peg_ast_visitor & visitor) const;
     void visit(const common_peg_parse_result & result, const common_peg_ast_visitor & visitor) const;
 
@@ -164,12 +174,39 @@ inline common_peg_parse_flags operator~(common_peg_parse_flags a) {
     return static_cast<common_peg_parse_flags>(~int(a));
 }
 
+// OPT-320 (LLAMA_W69_PEG_INCREMENTAL_PARSE=1): state retained across parses of a
+// growing (append-only) input with the same arena and flags. Every entry was
+// produced by a sub-parse that never observed the end of input, so its result
+// depends only on bytes that are identical in any extension of the input.
+struct common_peg_incremental_state {
+    struct rep_checkpoint {
+        size_t pos;
+        int    count;
+        std::vector<common_peg_ast_id> nodes;
+    };
+    // (parser id, start) -> EOF-independent result
+    std::unordered_map<uint64_t, common_peg_parse_result> memo;
+    // (parser id, start) -> scan position before which until/string scanning is EOF-independent
+    std::unordered_map<uint64_t, size_t> scan_resume;
+    // (parser id, start) -> repetition state after its last EOF-independent iteration
+    std::unordered_map<uint64_t, rep_checkpoint> rep_resume;
+
+    static uint64_t key(size_t id, size_t start) { return (uint64_t(start) << 32) ^ uint64_t(id); }
+
+    void clear() { memo.clear(); scan_resume.clear(); rep_resume.clear(); }
+};
+
 struct common_peg_parse_context {
     std::string input;
     common_peg_parse_flags flags;
     common_peg_ast_arena ast;
 
     int parse_depth;
+
+    // OPT-320: non-null only for incremental parsing; eof_hit is set by any
+    // primitive whose outcome depended on the end of input.
+    common_peg_incremental_state * inc = nullptr;
+    bool eof_hit = false;
 
     common_peg_parse_context(common_peg_parse_flags flags = COMMON_PEG_PARSE_FLAG_NONE)
         : flags(flags), parse_depth(0) {}
@@ -309,10 +346,21 @@ class common_peg_arena {
     std::vector<common_peg_parser_variant> parsers_;
     std::unordered_map<std::string, common_peg_parser_id> rules_;
     common_peg_parser_id root_ = COMMON_PEG_INVALID_PARSER_ID;
+    // OPT-320: identity of this arena's content; copies share it, any mutation renews it.
+    uint64_t uid_ = next_uid();
+
+    static uint64_t next_uid() {
+        static std::atomic<uint64_t> counter{1};
+        return counter.fetch_add(1, std::memory_order_relaxed);
+    }
 
   public:
     const common_peg_parser_variant & get(common_peg_parser_id id) const { return parsers_.at(id); }
-    common_peg_parser_variant & get(common_peg_parser_id id) { return parsers_.at(id); }
+    // OPT-320: no mutable accessor -- a non-const reference escaping after uid() was observed would
+    // let the incremental session cache serve results for a changed arena. All mutation goes through
+    // arena methods (add/set_root/resolve_refs) that renew uid_.
+
+    uint64_t uid() const { return uid_; }
 
     size_t size() const { return parsers_.size(); }
     bool empty() const { return parsers_.empty(); }
@@ -321,7 +369,7 @@ class common_peg_arena {
     bool has_rule(const std::string & name) const { return rules_.find(name) != rules_.end(); }
 
     common_peg_parser_id root() const { return root_; }
-    void set_root(common_peg_parser_id id) { root_ = id; }
+    void set_root(common_peg_parser_id id) { root_ = id; uid_ = next_uid(); }
 
     common_peg_parse_result parse(common_peg_parse_context & ctx, size_t start = 0) const;
     common_peg_parse_result parse(common_peg_parser_id id, common_peg_parse_context & ctx, size_t start) const;

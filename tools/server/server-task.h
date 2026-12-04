@@ -371,6 +371,11 @@ struct server_task_result {
         // only used by server_task_result_cmpl_*
     }
     virtual json to_json() = 0;
+    // OPT-307: optionally write the complete SSE payload directly (byte-identical to format_oai_sse(to_json())).
+    // returns false when the result is not eligible; the caller then uses the json path.
+    virtual bool to_sse_direct(std::string & /*out*/) {
+        return false;
+    }
     virtual ~server_task_result() = default;
     virtual server_task_result * clone() const {
         GGML_ABORT("not implemented for this task type");
@@ -540,6 +545,11 @@ struct server_task_result_cmpl_partial : server_task_result {
     json to_json_oaicompat();
 
     json to_json_oaicompat_chat();
+
+    // OPT-307 (W65-03): LLAMA_SERVER_FAST_SSE_DELTA=1 direct serializer for plain content/reasoning chat deltas
+    bool to_sse_oaicompat_chat_direct(std::string & out);
+
+    virtual bool to_sse_direct(std::string & out) override;
 
     json to_json_oaicompat_resp();
 

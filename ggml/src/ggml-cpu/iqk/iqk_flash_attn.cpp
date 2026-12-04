@@ -57,6 +57,11 @@ extern "C" unsigned long long iqk_fa_multi_stream_n_calls(void) {
 #include <cstring>
 #include <cmath>
 #include <unordered_set>
+#include <atomic>
+#include <cstdlib>
+#if defined(__AVX512F__)
+#include <immintrin.h>
+#endif
 
 namespace {
 inline uint32_t simple_gcd(uint32_t a, uint32_t b) {
@@ -86,6 +91,187 @@ inline void accumulate_qkv(int Dv, float& M, float& S, float Mj, float Sj, float
 }
 }
 
+// OPT-38: env-gated GGML_IQK_FA_BALANCED_SPLIT=1 (default OFF). Decode GQA split-KV (P3) partitions the
+// flattened nek2 x ceil(nek1/32) block space into nth contiguous ranges (floor(t*B/nth)), so every thread
+// gets floor or ceil of B/nth 32-row blocks, cut at head boundaries. The partials ("pieces") are numbered
+// in kv order, slot = t + h - ov(h) (ov(h) = head starts 1..h that coincide with a thread start): exactly
+// 0..P-1 with P <= min(B, nth + nek2 - 1), inside the existing sizer's min(nek2*ceil(nek1/32), 4*nth + nek2).
+static bool iqk_fa_balanced_split_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_IQK_FA_BALANCED_SPLIT");
+        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+}
+
+// OPT-235: env-gated GGML_IQK_FA_MLA_MERGE_AVX512=1 (default OFF). MLA (nek2 == 1) decode split-KV:
+// (a) the post-barrier merge of the nth partials is sharded over (head, 16-col chunk) tiles instead of
+// heads (rk2=128 over 48T left a 3-vs-2 head straggler), with one global max per head, one expf weight
+// per live shard (M == -inf / S == 0 shards skipped) and a single AVX-512 FMA pass (scalar fallback);
+// (b) the split-KV gate drops from >= 4 to >= 2 KV blocks per thread (kv 4096..6143 at 48T).
+// The partial slot count stays nth. Slots get kMlaMergeSlotPad extra bytes (sized for in
+// iqk_fa_work_buffer_size under the same flag): (512+16)*128*4 is a multiple of 4 KiB, so the 48 partials
+// a merge tile reads at the same offset alias to the same cache sets (1.7x slower merge, synthetic).
+static constexpr size_t kMlaMergeSlotPad = 64;
+static bool iqk_fa_mla_merge_avx512_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_IQK_FA_MLA_MERGE_AVX512");
+        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+}
+
+namespace {
+// Partial layout per shard (size_thread bytes): R[rk2][Dv], M[rk2], S[rk2]; R is unnormalized.
+// Fills the live shards of head j with w = exp(M_s - Mt), Mt = max(max_s M_s, sink); returns false
+// when every shard is fully masked (the caller then writes zeros, as the head-strided merge does).
+inline bool mla_merge_weights(const char * rb, size_t size_thread, int Dv, int rk2, int nth, int j,
+                              const float * sinks, int * act, float * w, int & nact, float & norm) {
+    float Mmax = -INFINITY;
+    for (int s = 0; s < nth; ++s) {
+        const float * Ms = (const float *)(rb + s*size_thread) + Dv*rk2;
+        if (Ms[j] > Mmax) Mmax = Ms[j];
+    }
+    nact = 0;
+    if (Mmax == -INFINITY) return false;
+    float Mt = Mmax;
+    if (sinks && sinks[j] > Mt) Mt = sinks[j];
+    float S = 0;
+    for (int s = 0; s < nth; ++s) {
+        const float * Ms = (const float *)(rb + s*size_thread) + Dv*rk2;
+        float Sj = Ms[rk2 + j];
+        if (Ms[j] == -INFINITY || Sj == 0) continue;
+        float ws = expf(Ms[j] - Mt);
+        if (ws == 0) continue;
+        act[nact] = s; w[nact] = ws; ++nact;
+        S += ws*Sj;
+    }
+    if (sinks) S += expf(sinks[j] - Mt);
+    norm = S > 0 ? 1/S : 1;
+    return true;
+}
+// out[c0..c1) = norm * sum_a w[a] * R_{act[a]}[j][c0..c1)
+inline void mla_merge_cols(const char * rb, size_t size_thread, int Dv, int j, const int * act, const float * w,
+                           int nact, float norm, int c0, int c1, float * out) {
+    int c = c0;
+#if defined(__AVX512F__)
+    const __m512 vn = _mm512_set1_ps(norm);
+    for (; c + 64 <= c1; c += 64) {
+        // two shard-parity accumulator sets: 8 independent FMA chains over the nact shards
+        __m512 a0 = _mm512_setzero_ps(), a1 = a0, a2 = a0, a3 = a0, b0 = a0, b1 = a0, b2 = a0, b3 = a0;
+        int a = 0;
+        for (; a + 1 < nact; a += 2) {
+            const float * R = (const float *)(rb + act[a+0]*size_thread) + j*Dv + c;
+            const float * Q = (const float *)(rb + act[a+1]*size_thread) + j*Dv + c;
+            __m512 vw = _mm512_set1_ps(w[a+0]);
+            __m512 vu = _mm512_set1_ps(w[a+1]);
+            a0 = _mm512_fmadd_ps(vw, _mm512_loadu_ps(R +  0), a0);
+            a1 = _mm512_fmadd_ps(vw, _mm512_loadu_ps(R + 16), a1);
+            a2 = _mm512_fmadd_ps(vw, _mm512_loadu_ps(R + 32), a2);
+            a3 = _mm512_fmadd_ps(vw, _mm512_loadu_ps(R + 48), a3);
+            b0 = _mm512_fmadd_ps(vu, _mm512_loadu_ps(Q +  0), b0);
+            b1 = _mm512_fmadd_ps(vu, _mm512_loadu_ps(Q + 16), b1);
+            b2 = _mm512_fmadd_ps(vu, _mm512_loadu_ps(Q + 32), b2);
+            b3 = _mm512_fmadd_ps(vu, _mm512_loadu_ps(Q + 48), b3);
+        }
+        if (a < nact) {
+            const float * R = (const float *)(rb + act[a]*size_thread) + j*Dv + c;
+            __m512 vw = _mm512_set1_ps(w[a]);
+            a0 = _mm512_fmadd_ps(vw, _mm512_loadu_ps(R +  0), a0);
+            a1 = _mm512_fmadd_ps(vw, _mm512_loadu_ps(R + 16), a1);
+            a2 = _mm512_fmadd_ps(vw, _mm512_loadu_ps(R + 32), a2);
+            a3 = _mm512_fmadd_ps(vw, _mm512_loadu_ps(R + 48), a3);
+        }
+        a0 = _mm512_add_ps(a0, b0); a1 = _mm512_add_ps(a1, b1);
+        a2 = _mm512_add_ps(a2, b2); a3 = _mm512_add_ps(a3, b3);
+        _mm512_storeu_ps(out + c +  0, _mm512_mul_ps(a0, vn));
+        _mm512_storeu_ps(out + c + 16, _mm512_mul_ps(a1, vn));
+        _mm512_storeu_ps(out + c + 32, _mm512_mul_ps(a2, vn));
+        _mm512_storeu_ps(out + c + 48, _mm512_mul_ps(a3, vn));
+    }
+    for (; c < c1; c += 16) {
+        const __mmask16 m = c + 16 <= c1 ? (__mmask16)0xffff : (__mmask16)((1u << (c1 - c)) - 1);
+        __m512 a0 = _mm512_setzero_ps();
+        for (int a = 0; a < nact; ++a) {
+            const float * R = (const float *)(rb + act[a]*size_thread) + j*Dv + c;
+            a0 = _mm512_fmadd_ps(_mm512_set1_ps(w[a]), _mm512_maskz_loadu_ps(m, R), a0);
+        }
+        _mm512_mask_storeu_ps(out + c, m, _mm512_mul_ps(a0, vn));
+    }
+#else
+    for (int i = c; i < c1; ++i) out[i] = 0;
+    for (int a = 0; a < nact; ++a) {
+        const float * R = (const float *)(rb + act[a]*size_thread) + j*Dv;
+        const float wa = w[a];
+        for (int i = c; i < c1; ++i) out[i] += wa*R[i];
+    }
+    for (int i = c; i < c1; ++i) out[i] *= norm;
+#endif
+}
+// Thread ith of nth merges a contiguous range of the rk2 x ceil(Dv/16) (head, 16-col) tiles.
+inline void mla_merge_tiles(const char * rb, size_t size_thread, int Dv, int rk2, int nth, int ith,
+                            const float * sinks, float * qkv, long nb1) {
+    thread_local std::vector<int>   act;
+    thread_local std::vector<float> w;
+    if ((int)act.size() < nth) { act.resize(nth); w.resize(nth); }
+    const int64_t nch = (Dv + 15)/16;
+    const int64_t ntiles = nch*rk2;
+    int64_t t  = ntiles*ith/nth;
+    int64_t t1 = ntiles*(ith + 1)/nth;
+    while (t < t1) {
+        const int j = int(t/nch);
+        const int64_t te = std::min<int64_t>(t1, (j + 1)*nch);
+        const int c0 = int(t - j*nch)*16;
+        const int c1 = std::min<int>(Dv, int(te - j*nch)*16);
+        float * out = qkv + j*nb1/sizeof(float);
+        int nact; float norm;
+        if (!mla_merge_weights(rb, size_thread, Dv, rk2, nth, j, sinks, act.data(), w.data(), nact, norm)) {
+            std::memset(out + c0, 0, (c1 - c0)*sizeof(float));
+        } else {
+            mla_merge_cols(rb, size_thread, Dv, j, act.data(), w.data(), nact, norm, c0, c1, out);
+        }
+        t = te;
+    }
+}
+}
+
+// OPT-236: env-gated GGML_IQK_FA_SHARED_Q_QUANT=1 (default OFF). MLA split-KV decode (P1, nek2 == 1,
+// Q8_0 K): the rk2 Q rows are quantized once, ith-strided, into the work buffer after the nth partial
+// slots, then a barrier, and every KV shard reads them (iqk_fa_preq) instead of re-converting all rk2 rows.
+static bool iqk_fa_shared_q_quant_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_IQK_FA_SHARED_Q_QUANT");
+        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+}
+// Shared-Q region: 64-aligned, after nth P1 slots; the sizer reserves its bytes + 64 alignment slack.
+static inline size_t iqk_fa_shared_q_bytes(int Dk, int rk2) {
+    int row_size = iqk_fa_preq_row_size(Dk);
+    return row_size > 0 ? size_t(row_size)*rk2 + 64 : 0;
+}
+
+// Pair early and late query chunks to balance causal prefill work (opt-in).
+static bool iqk_fa_causal_pair_balance_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_IQK_FA_CAUSAL_PAIR_BALANCE");
+        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+}
+
 // AKX-ALL-LB4.6: ik_llama #2442 (GQA, nek2 > 1) + #2710 (MLA/MQA, nek2 == 1) verbatim, i.e. ik master
 // c12b5ac L50-L90 without the ik-only indexer pre-block. The old formula sized the split-KV partials
 // from the untrimmed K->ne[1], while the kernel re-partitions on the nek1 the -inf range trim leaves
@@ -104,7 +290,7 @@ size_t iqk_fa_work_buffer_size(const struct ggml_tensor * dst, int nth) {
     // per (iq1, iq3) slice on the same work_buffer (barrier between slices): reserve the single-row size.
     // Shape-only (not the runtime switch), so the plan never under-reserves if the switch flips.
     const bool decode_slices = Q->ne[1] <= 16 && Q->ne[1]*Q->ne[3] <= 32 && Q->ne[3] % K->ne[3] == 0;
-    if (decode_slices && Q->ne[2]/K->ne[2] > 1 && nth >= 1 && K->ne[1]/32 > 1) {
+    if (decode_slices && Q->ne[2]/K->ne[2] > 1 && nth >= 1 && K->ne[1] >= 32) {
         if (K->ne[2] > 1) {
             // Cover any nek1 that iqk_flash_attn_noalibi narrows to at run time.
             int nstep_k = K->ne[2]*((K->ne[1] + 31)/32);
@@ -121,7 +307,12 @@ size_t iqk_fa_work_buffer_size(const struct ggml_tensor * dst, int nth) {
             if (nstep_k < nth) nstep_k = nth;
         }
         size_t result_size = (V->ne[0] + 16)*rk2*sizeof(float);
+        if (iqk_fa_mla_merge_avx512_enabled()) result_size += kMlaMergeSlotPad; // OPT-235 consumer pad
         size += nstep_k*result_size;
+        // OPT-236: nstep_k >= nth slots, so the shared Q rows placed after nth slots stay inside.
+        if (K->type == GGML_TYPE_Q8_0 && iqk_fa_shared_q_quant_enabled()) {
+            size += iqk_fa_shared_q_bytes(int(K->ne[0]), rk2);
+        }
         return size;
     }
     return size;
@@ -309,7 +500,8 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi_ms(int type_q, int type_mask, flo
     // I think it would also speed up things for GQA, but I'm leaving this for another day.
     if (neq3 == 1 && rk2 > 1 && neq1 == 1 && nth >= 1 && nek1/32 > 1 && nek2 == 1) {
         int nstep_k = nek1/32;
-        if (nstep_k >= 4*nth) {
+        const bool mla_merge = iqk_fa_mla_merge_avx512_enabled();
+        if (nstep_k >= (mla_merge ? 2 : 4)*nth) {
             LB49_ROUTE(0);
             int nstep_k_per_thread = (nstep_k + nth - 1)/nth;
             int ith_mid = nth;
@@ -331,15 +523,36 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi_ms(int type_q, int type_mask, flo
 
             auto work = (char *)work_buffer;
             auto size_thread = (Dv + 16)*rk2*sizeof(float);
+            if (mla_merge) size_thread += kMlaMergeSlotPad;
             auto result_buffer = work;
             auto work_this_thread = (float *)(result_buffer + ith*size_thread);
-            if (!iqk_flash_attn_impl(int_type_k, int_type_v,
+            // OPT-236: nbq2 is the Q row stride here (the rows are the rk2 heads); every thread takes the
+            // same decision (it depends only on shapes, types and the cached env), so the barrier is uniform.
+            const bool shared_q = int_type_k == int(GGML_TYPE_Q8_0) && iqk_fa_shared_q_quant_enabled() &&
+                                  iqk_fa_shared_q_bytes(Dk, rk2) > 0 && nbq2 % sizeof(float) == 0;
+            if (shared_q) {
+                auto q8 = (char *)(((uintptr_t)(result_buffer + nth*size_thread) + 63) & ~uintptr_t(63));
+                const int stride_qf = int(nbq2/sizeof(float));
+                const int per = (rk2 + nth - 1)/nth;
+                const int i0  = std::min(rk2, ith*per), i1 = std::min(rk2, i0 + per);
+                iqk_fa_preq_convert(Dk, i0, i1, stride_qf, (const float *)qth, q8);
+                barrier(barrier_data);
+                iqk_fa_preq = { (const float *)qth, q8, rk2, stride_qf, iqk_fa_preq_row_size(Dk) };
+            }
+            const bool ok = iqk_flash_attn_impl(int_type_k, int_type_v,
                      Dk, Dv, rk2, nstep_k_this_thread, nbq2, stride_k, stride_v, 0, Dv, //Dk*sizeof(uint16_t), Dv,
                      (const float *)qth, (const void *)kth, (const void *)vth, (const void *)mth, nullptr, 0,
                      scale, softcap,
-                     work_this_thread, work_this_thread + (Dv+0)*rk2, work_this_thread + (Dv+1)*rk2)) return false;
+                     work_this_thread, work_this_thread + (Dv+0)*rk2, work_this_thread + (Dv+1)*rk2);
+            iqk_fa_preq = {};
+            if (!ok) return false;
 
             barrier(barrier_data);
+
+            if (mla_merge) {
+                mla_merge_tiles(result_buffer, size_thread, Dv, rk2, nth, ith, (const float *)sinks, qkv, nb1);
+                return true;
+            }
 
             for (int j = ith; j < rk2; j += nth) {
                 auto Racc = qkv + j*nb1/sizeof(float);
@@ -463,6 +676,75 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi_ms(int type_q, int type_mask, flo
     if (neq3 == 1 && rk2 > 1 && rk2 == rv2 && neq1 == 1 && nth >= 1 && nek2*nek1 >= 32*nth) {
         LB49_ROUTE(2);
         auto result_size = (Dv + 16)*rk2*sizeof(float);
+        if (iqk_fa_balanced_split_enabled()) {
+            // B >= nth here (nek2*nek1 >= 32*nth), so every thread owns >= 1 block and hits the barrier once.
+            const int     nb = (nek1 + 31)/32;
+            const int64_t B  = int64_t(nek2)*nb;
+            auto tstart = [B, nth](int64_t t) { return t*B/nth; };
+            auto owner  = [B, nth](int64_t b) { return int(((b + 1)*nth - 1)/B); };
+            auto ov     = [&](int h) {
+                int c = 0;
+                for (int hh = 1; hh <= h; ++hh) {
+                    const int64_t H = int64_t(hh)*nb;
+                    if (tstart(owner(H)) == H) ++c;
+                }
+                return c;
+            };
+            const int64_t b1 = tstart(ith + 1);
+            for (int64_t b = tstart(ith); b < b1; ) {
+                const int     h  = int(b/nb);
+                const int64_t be = std::min(b1, int64_t(h + 1)*nb);
+                const int ik01    = int(32*(b - int64_t(h)*nb));
+                const int this_nk = std::min(nek1, int(32*(be - int64_t(h)*nb))) - ik01;
+                const int slot    = ith + h - ov(h);
+                auto this_result = (float *)((char *)work_buffer + size_t(slot)*result_size);
+                auto this_q = (const float *)((const char *)q + h*rk2*nbq2);
+                auto this_k = (const char *)k + ik01*stride_k + h*nbk2;
+                auto this_v = (const char *)v + ik01*stride_v + h*nbv2;
+                auto this_m = mask ? (const char *)mask + ik01*sizeof(uint16_t) : nullptr;
+                if (!iqk_flash_attn_impl(int_type_k, int_type_v,
+                         Dk, Dv, rk2, this_nk, nbq2, stride_k, stride_v, 0, Dv,
+                         this_q, (const void *)this_k, (const void *)this_v, (const void *)this_m, nullptr, 0,
+                         scale, softcap, this_result, this_result + (Dv+0)*rk2, this_result + (Dv+1)*rk2)) return false;
+                b = be;
+            }
+
+            barrier(barrier_data);
+
+            for (int iq2 = ith; iq2 < neq2; iq2 += nth) {
+                const int ik02 = iq2/rk2;
+                const int il   = iq2 - ik02*rk2;
+                const int t0   = owner(int64_t(ik02)*nb);
+                const int t1   = owner(int64_t(ik02 + 1)*nb - 1);
+                const int base = ik02 - ov(ik02);
+                auto Racc = qkv + iq2*nb1/sizeof(float);
+                float M = -INFINITY, S = 0;
+                for (int t = t0; t <= t1; ++t) {
+                    auto this_result = (const float *)((const char *)work_buffer + size_t(t + base)*result_size);
+                    const float * R  = this_result + il*Dv;
+                    const float * Mj = this_result + Dv*rk2;
+                    const float * Sj = Mj + rk2;
+                    accumulate_qkv(Dv, M, S, Mj[il], Sj[il], Racc, R);
+                }
+                if (M == -INFINITY) {
+                    std::memset(Racc, 0, Dv*sizeof(float));
+                    continue;
+                }
+                if (sinks) {
+                    float s = ((const float *)sinks)[iq2];
+                    if (s > M) {
+                        float m = expf(M - s);
+                        for (int i = 0; i < Dv; ++i) Racc[i] *= m;
+                        S = S*m + 1;
+                    } else {
+                        S += expf(s - M);
+                    }
+                }
+                float norm = S > 0 ? 1/S : 1;
+                for (int i = 0; i < Dv; ++i) Racc[i] *= norm;
+            }
+            return true;
+        }
         int gcd = simple_gcd(nek2, nth);
         int nth_k  = nth/gcd;
         int nek2_k = nek2/gcd;
@@ -559,22 +841,33 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi_ms(int type_q, int type_mask, flo
     //    else if (nth%2 == 0 && neq1%2 == 0 && work_per_slice >= (1 << 19)) ntg = 2;
     //}
     LB49_ROUTE(3);
+    const bool pair_balance = mask != nullptr && ntg > 1 && neq1 >= 2*ntg && iqk_fa_causal_pair_balance_enabled();
     int counter = 0;
     for (int64_t iq3 = 0; iq3 < neq3; iq3++) {
         for (int64_t iq2 = 0; iq2 < neq2; iq2++) {
             auto sinksf = sinks ? (const float *)sinks + iq2 : nullptr;
             if (counter++ % (nth/ntg) == ith/ntg) {
-                int iq1 = (ith%ntg)*neq1g;
-                int this_neq1 = std::min(neq1g, neq1-iq1);
-                if (this_neq1 > 0) {
-                if (!iqk_flash_attn_impl(int_type_k, int_type_v,
+                auto run_rows = [&](int iq1, int this_neq1) {
+                    if (this_neq1 <= 0) return true;
+                    return iqk_flash_attn_impl(int_type_k, int_type_v,
                         Dk, Dv, this_neq1, nek1, stride_q, stride_k, stride_v, stride_m, ne1*nb1/sizeof(float),
                         (const float *)((const char *)q + iq2*nbq2 + iq3*nbq3 + iq1*stride_q),
                         (const void  *)((const char *)k + iq2/rk2*nbk2 + iq3/rk3*nbk3),
                         (const void  *)((const char *)v + iq2/rv2*nbv2 + iq3/rv3*nbv3),
                         mask ? (const void  *)((const char *)mask + iq3*mask_nb3 + int64_t(iq1)*stride_m) : nullptr, sinksf, 1,
                         scale, softcap,
-                        (float *)((char *)qkv + (iq3*ne2*ne1 + iq2 + iq1*ne1)*nb1), nullptr, nullptr)) return false;
+                        (float *)((char *)qkv + (iq3*ne2*ne1 + iq2 + iq1*ne1)*nb1), nullptr, nullptr);
+                };
+                if (pair_balance) {
+                    // Floor boundaries cover every row once for uneven query counts.
+                    const int nc = 2*ntg, r = ith%ntg;
+                    for (int c : {r, nc - 1 - r}) {
+                        const int b0 = (int)((int64_t)c*neq1/nc), b1 = (int)((int64_t)(c + 1)*neq1/nc);
+                        if (!run_rows(b0, b1 - b0)) return false;
+                    }
+                } else {
+                    int iq1 = (ith%ntg)*neq1g;
+                    if (!run_rows(iq1, std::min(neq1g, neq1-iq1))) return false;
                 }
             }
         }

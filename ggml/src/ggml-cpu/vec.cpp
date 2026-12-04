@@ -1,12 +1,127 @@
 #include "vec.h"
 
 #include <cassert>
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
+
+#if defined(__AVX512F__) && defined(__F16C__) && !defined(__AVX512FP16__)
+static void ggml_vec_dot_f16_4(int n, float * GGML_RESTRICT s, size_t bs,
+        const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 4);
+    GGML_UNUSED(nrc);
+    GGML_UNUSED(bs);
+    GGML_UNUSED(by);
+    const ggml_fp16_t * x[4];
+    for (int r = 0; r < 4; ++r) {
+        x[r] = (const ggml_fp16_t *) ((const char *) vx + r * bx);
+    }
+    const ggml_fp16_t * y = (const ggml_fp16_t *) vy;
+    GGML_F16_VEC sum[4][GGML_F16_ARR] = {};
+    const int np = n & ~(GGML_F16_STEP - 1);
+    for (int i = 0; i < np; i += GGML_F16_STEP) {
+        for (int j = 0; j < GGML_F16_ARR; ++j) {
+            const ggml_fp16_t * p = y + i + j * GGML_F16_EPR;
+            const GGML_F16_VEC ay = GGML_F16_VEC_LOAD(p, 0);
+            for (int r = 0; r < 4; ++r) {
+                p = x[r] + i + j * GGML_F16_EPR;
+                sum[r][j] = GGML_F16_VEC_FMA(sum[r][j], GGML_F16_VEC_LOAD(p, 0), ay);
+            }
+        }
+    }
+    #if defined(__GNUC__)
+    #pragma GCC unroll 4
+    #endif
+    for (int r = 0; r < 4; ++r) {
+        ggml_float sumf = 0;
+        // Match the single-row reduction and scalar tail, including accumulator precision.
+        GGML_F16_VEC_REDUCE(sumf, sum[r]);
+        for (int i = np; i < n; ++i) {
+            sumf += (ggml_float) (GGML_CPU_FP16_TO_FP32(x[r][i]) * GGML_CPU_FP16_TO_FP32(y[i]));
+        }
+        s[r] = sumf;
+    }
+}
+#endif
+
+ggml_vec_dot_t ggml_vec_dot_float_multirow(enum ggml_type type) {
+    static std::atomic<int> enabled{-1};
+    int value = enabled.load(std::memory_order_relaxed);
+    if (value < 0) {
+        const char * env = std::getenv("GGML_CPU_FLOAT_MULTIROW_DOT");
+        value = env && std::strcmp(env, "1") == 0;
+        enabled.store(value, std::memory_order_relaxed);
+    }
+    if (value) {
+#if defined(__AVX512F__) && defined(__F16C__) && !defined(__AVX512FP16__)
+        if (type == GGML_TYPE_F16) {
+            return ggml_vec_dot_f16_4;
+        }
+#endif
+    }
+    GGML_UNUSED(type);
+    return nullptr;
+}
 
 // precomputed gelu table for f16 (128 KB)
 ggml_fp16_t ggml_table_gelu_f16[1 << 16];
 
 // precomputed quick gelu table for f16 (128 KB)
 ggml_fp16_t ggml_table_gelu_quick_f16[1 << 16];
+
+// OPT-264: env-gated GGML_CPU_F16_ACTIVATION_ZMM=1 (default OFF).
+int ggml_cpu_f16_act_zmm_enabled(void) {
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__F16C__)
+    static std::atomic<int> enabled{-1};
+    int value = enabled.load(std::memory_order_relaxed);
+    if (value < 0) {
+        const char * env = std::getenv("GGML_CPU_F16_ACTIVATION_ZMM");
+        value = env && std::strcmp(env, "1") == 0;
+        enabled.store(value, std::memory_order_relaxed);
+    }
+    return value;
+#else
+    return 0;
+#endif
+}
+
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__F16C__)
+// Exact 16-wide lookup of a 65536-entry fp16 table. To never read out of bounds (incl. idx 0xFFFF),
+// gather the 32-bit word at dword index (idx >> 1) (max 32767, fully inside the 128 KB table) and
+// select the low/high half by (idx & 1). Pure bit movement -> bit-identical to the scalar lookup.
+static inline __m256i ggml_opt264_lookup16(const ggml_fp16_t * table, __m256i idx16) {
+    const __m512i idx  = _mm512_cvtepu16_epi32(idx16);
+    const __m512i w    = _mm512_i32gather_epi32(_mm512_srli_epi32(idx, 1), (const void *) table, 4);
+    const __m512i sh   = _mm512_slli_epi32(_mm512_and_si512(idx, _mm512_set1_epi32(1)), 4);
+    return _mm512_cvtepi32_epi16(_mm512_srlv_epi32(w, sh));
+}
+#endif
+
+int ggml_vec_geglu_f16_opt264(int n, ggml_fp16_t * y, const ggml_fp16_t * x, const ggml_fp16_t * g) {
+    int i = 0;
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__F16C__)
+    for (; i + 16 <= n; i += 16) {
+        const __m256i v  = _mm256_loadu_si256((const __m256i *) (x + i));
+        const __m512  t  = _mm512_cvtph_ps(ggml_opt264_lookup16(ggml_table_gelu_f16, v));
+        const __m512  gv = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (g + i)));
+        // single fp32 multiply + RNE fp32->fp16, same as scalar GGML_CPU_FP32_TO_FP16(t * g)
+        const __m512  p  = _mm512_mul_ps(t, gv);
+        __m512i h = _mm512_cvtepu16_epi32(_mm512_cvtps_ph(p, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        // scalar ggml_compute_fp32_to_fp16 canonicalizes NaN to sign|0x7E00 (no payload propagation)
+        const __mmask16 nan = _mm512_cmp_ps_mask(p, p, _CMP_UNORD_Q);
+        // NaN sign (x86 semantics of the scalar mulss(t, g)): first NaN operand t, else NaN g, else the
+        // generated default NaN (0 * inf) which is negative. Explicit so vmulps operand order is irrelevant.
+        __m512 ns = _mm512_mask_mov_ps(_mm512_set1_ps(-0.0f), _mm512_cmp_ps_mask(gv, gv, _CMP_UNORD_Q), gv);
+        ns = _mm512_mask_mov_ps(ns, _mm512_cmp_ps_mask(t, t, _CMP_UNORD_Q), t);
+        const __m512i qnan = _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi32(_mm512_castps_si512(ns), 16), _mm512_set1_epi32(0x8000)), _mm512_set1_epi32(0x7E00));
+        h = _mm512_mask_mov_epi32(h, nan, qnan);
+        _mm256_storeu_si256((__m256i *) (y + i), _mm512_cvtepi32_epi16(h));
+    }
+#else
+    GGML_UNUSED(y); GGML_UNUSED(x); GGML_UNUSED(g); GGML_UNUSED(n);
+#endif
+    return i;
+}
 
 void ggml_vec_dot_f32(int n, float * GGML_RESTRICT s, size_t bs, const float * GGML_RESTRICT x, size_t bx, const float * GGML_RESTRICT y, size_t by, int nrc) {
    assert(nrc == 1);
@@ -651,10 +766,50 @@ ggml_float ggml_vec_cvar_f32(const int n, float * y, const float * x, const floa
     return sum/n;
 }
 
+// [OPT-306] GGML_CPU_W66_VEC_FA_PACK=1 (default OFF): W66-02 fused BF16 V accumulation, W66-05 F32 K 16x16
+// transpose pack in tiled FA, W66-06 4-way batched softmax sum with bounded (<=256 elem) FP32 blocks flushed to FP64.
+static std::atomic<int> g_w66_vec_fa_pack{-1};
+
+bool ggml_cpu_w66_vec_fa_pack_enabled(void) {
+    int v = g_w66_vec_fa_pack.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_W66_VEC_FA_PACK");
+        v = (e != nullptr && atoi(e) != 0) ? 1 : 0;
+        g_w66_vec_fa_pack.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
 ggml_float ggml_vec_soft_max_f32(const int n, float * y, const float * x, float max) {
     int i = 0;
     ggml_float sum = 0;
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
+    if (n >= 64 && ggml_cpu_w66_vec_fa_pack_enabled()) {
+        const __m512 vmax = _mm512_set1_ps(max);
+        __m512d acc = _mm512_setzero_pd();
+        while (i + 63 < n) {
+            const int end = (i + 256 <= n) ? i + 256 : (n & ~63);
+            __m512 a0 = _mm512_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
+            for (; i < end; i += 64) {
+                const __m512 v0 = ggml_v_expf(_mm512_sub_ps(_mm512_loadu_ps(x + i +  0), vmax));
+                const __m512 v1 = ggml_v_expf(_mm512_sub_ps(_mm512_loadu_ps(x + i + 16), vmax));
+                const __m512 v2 = ggml_v_expf(_mm512_sub_ps(_mm512_loadu_ps(x + i + 32), vmax));
+                const __m512 v3 = ggml_v_expf(_mm512_sub_ps(_mm512_loadu_ps(x + i + 48), vmax));
+                _mm512_storeu_ps(y + i +  0, v0);
+                _mm512_storeu_ps(y + i + 16, v1);
+                _mm512_storeu_ps(y + i + 32, v2);
+                _mm512_storeu_ps(y + i + 48, v3);
+                a0 = _mm512_add_ps(a0, v0);
+                a1 = _mm512_add_ps(a1, v1);
+                a2 = _mm512_add_ps(a2, v2);
+                a3 = _mm512_add_ps(a3, v3);
+            }
+            const __m512 s = _mm512_add_ps(_mm512_add_ps(a0, a1), _mm512_add_ps(a2, a3));
+            acc = _mm512_add_pd(acc, _mm512_cvtps_pd(_mm512_castps512_ps256(s)));
+            acc = _mm512_add_pd(acc, _mm512_cvtps_pd(_mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(s), 1))));
+        }
+        sum = _mm512_reduce_add_pd(acc);
+    }
     for (; i + 15 < n; i += 16) {
         __m512 val = ggml_v_expf(_mm512_sub_ps(_mm512_loadu_ps(x + i),
                                                _mm512_set1_ps(max)));

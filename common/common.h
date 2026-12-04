@@ -1176,6 +1176,9 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char *);
 // prompt utils
 //
 
+// OPT-202: env LLAMA_SPEC_REUSE_CHECKPOINT_BUF=1 (default off)
+bool common_spec_reuse_checkpoint_buf();
+
 struct common_prompt_checkpoint {
     int64_t n_tokens;
 

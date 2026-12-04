@@ -335,12 +335,14 @@ void common_peg_ast_arena::visit(const common_peg_parse_result & result, const c
 struct parser_executor;
 
 common_peg_parser_id common_peg_arena::add_parser(common_peg_parser_variant parser) {
+    uid_ = next_uid();
     common_peg_parser_id id = parsers_.size();
     parsers_.push_back(std::move(parser));
     return id;
 }
 
 void common_peg_arena::add_rule(const std::string & name, common_peg_parser_id id) {
+    uid_ = next_uid();
     rules_[name] = id;
 }
 
@@ -356,9 +358,15 @@ struct parser_executor {
     const common_peg_arena & arena;
     common_peg_parse_context & ctx;
     size_t start_pos;
+    common_peg_parser_id id;
 
-    parser_executor(const common_peg_arena & arena, common_peg_parse_context & ctx, size_t start)
-        : arena(arena), ctx(ctx), start_pos(start) {}
+    parser_executor(const common_peg_arena & arena, common_peg_parse_context & ctx, size_t start, common_peg_parser_id id)
+        : arena(arena), ctx(ctx), start_pos(start), id(id) {}
+
+    // OPT-320: record that the current result depends on the end of input
+    void mark_eof() const { ctx.eof_hit = true; }
+
+    uint64_t inc_key() const { return common_peg_incremental_state::key(id, start_pos); }
 
     std::string debug_indent() const { return std::string(ctx.parse_depth * 2, ' '); }
 
@@ -398,6 +406,9 @@ struct parser_executor {
     }
 
     common_peg_parse_result operator()(const common_peg_end_parser & /* p */) const {
+        if (start_pos >= ctx.input.size()) {
+            mark_eof();
+        }
         return common_peg_parse_result(
             start_pos >= ctx.input.size() ? COMMON_PEG_PARSE_RESULT_SUCCESS : COMMON_PEG_PARSE_RESULT_FAIL,
             start_pos
@@ -408,6 +419,7 @@ struct parser_executor {
         auto pos = start_pos;
         for (auto i = 0u; i < p.literal.size(); ++i) {
             if (pos >= ctx.input.size()) {
+                mark_eof();
                 if (!ctx.is_lenient()) {
                     return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_FAIL, start_pos);
                 }
@@ -520,16 +532,51 @@ struct parser_executor {
         int match_count = 0;
         std::vector<common_peg_ast_id> nodes;
 
+        // OPT-320: resume after the last iteration that did not observe end of input
+        bool   stable   = ctx.inc != nullptr;
+        int    ck_count = 0;
+        size_t ck_pos   = start_pos;
+        size_t ck_nodes = 0;
+        if (ctx.inc) {
+            auto it = ctx.inc->rep_resume.find(inc_key());
+            if (it != ctx.inc->rep_resume.end()) {
+                pos         = it->second.pos;
+                match_count = it->second.count;
+                nodes       = it->second.nodes;
+                ck_count    = match_count;
+                ck_pos      = pos;
+                ck_nodes    = nodes.size();
+            }
+        }
+        const int initial_ck_count = ck_count;
+        // must run before `nodes` is moved into the returned result
+        auto save_ck = [&]() {
+            if (ctx.inc && ck_count > initial_ck_count) {
+                auto & ck = ctx.inc->rep_resume[inc_key()];
+                ck.pos   = ck_pos;
+                ck.count = ck_count;
+                ck.nodes.assign(nodes.begin(), nodes.begin() + ck_nodes);
+            }
+        };
+
         // Try to match up to max_count times (or unlimited if max_count is -1)
         while (p.max_count == -1 || match_count < p.max_count) {
             if (pos >= ctx.input.size()) {
+                mark_eof();
                 if (ctx.is_debug()) {
                     fprintf(stderr, "%sREPEAT: at end of input, count=%d\n", debug_indent().c_str(), match_count);
                 }
                 break;
             }
 
+            const bool saved_eof = ctx.eof_hit;
+            ctx.eof_hit = false;
             auto result = arena.parse(p.child, ctx, pos);
+            const bool child_eof = ctx.eof_hit;
+            ctx.eof_hit = saved_eof || child_eof;
+            if (child_eof) {
+                stable = false;
+            }
 
             if (ctx.is_debug()) {
                 fprintf(stderr, "%sREPEAT iter %d: %s at %zu->%zu, nodes=%zu\n", debug_indent().c_str(), match_count,
@@ -552,6 +599,11 @@ struct parser_executor {
 
                 pos = result.end;
                 match_count++;
+                if (stable) {
+                    ck_count = match_count;
+                    ck_pos   = pos;
+                    ck_nodes = nodes.size();
+                }
                 continue;
             }
 
@@ -565,6 +617,7 @@ struct parser_executor {
                     fprintf(stderr, "%sREPEAT -> NEED_MORE (count=%d, nodes=%zu)\n", debug_indent().c_str(),
                             match_count, nodes.size());
                 }
+                save_ck();
                 return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_NEED_MORE_INPUT, start_pos, result.end, std::move(nodes));
             }
 
@@ -578,17 +631,22 @@ struct parser_executor {
         // Check if we got enough matches
         if (p.min_count > 0 && match_count < p.min_count) {
             ctx.parse_depth--;
+            if (pos >= ctx.input.size()) {
+                mark_eof();
+            }
             if (pos >= ctx.input.size() && ctx.is_lenient()) {
                 if (ctx.is_debug()) {
                     fprintf(stderr, "%sREPEAT -> NEED_MORE (not enough matches: %d < %d)\n", debug_indent().c_str(),
                             match_count, p.min_count);
                 }
+                save_ck();
                 return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_NEED_MORE_INPUT, start_pos, pos, std::move(nodes));
             }
             if (ctx.is_debug()) {
                 fprintf(stderr, "%sREPEAT -> FAIL (not enough matches: %d < %d)\n", debug_indent().c_str(), match_count,
                         p.min_count);
             }
+            save_ck();
             return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_FAIL, start_pos, pos);
         }
 
@@ -597,6 +655,7 @@ struct parser_executor {
             fprintf(stderr, "%sREPEAT -> SUCCESS (count=%d, nodes=%zu)\n", debug_indent().c_str(), match_count,
                     nodes.size());
         }
+        save_ck();
         return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_SUCCESS, start_pos, pos, std::move(nodes));
     }
 
@@ -628,6 +687,7 @@ struct parser_executor {
         auto result = common_parse_utf8_codepoint(ctx.input, start_pos);
 
         if (result.status == utf8_parse_result::INCOMPLETE) {
+            mark_eof();
             if (!ctx.is_lenient()) {
                 return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_FAIL, start_pos);
             }
@@ -649,6 +709,9 @@ struct parser_executor {
                 break;
             }
         }
+        if (pos >= ctx.input.size()) {
+            mark_eof();
+        }
 
         return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_SUCCESS, start_pos, pos);
     }
@@ -662,6 +725,7 @@ struct parser_executor {
             auto result = common_parse_utf8_codepoint(ctx.input, pos);
 
             if (result.status == utf8_parse_result::INCOMPLETE) {
+                mark_eof();
                 if (match_count >= p.min_count) {
                     // We have enough matches, succeed with what we have
                     return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_SUCCESS, start_pos, pos);
@@ -708,6 +772,9 @@ struct parser_executor {
 
         // Check if we got enough matches
         if (match_count < p.min_count) {
+            if (pos >= ctx.input.size()) {
+                mark_eof();
+            }
             if (pos >= ctx.input.size() && ctx.is_lenient()) {
                 return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_NEED_MORE_INPUT, start_pos, pos);
             }
@@ -720,6 +787,7 @@ struct parser_executor {
     static common_peg_parse_result handle_escape_sequence(common_peg_parse_context & ctx, size_t start, size_t & pos, const char delimiter) {
         ++pos; // consume '\'
         if (pos >= ctx.input.size()) {
+            ctx.eof_hit = true;
             if (!ctx.is_lenient()) {
                 return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_FAIL, start);
             }
@@ -741,6 +809,7 @@ struct parser_executor {
         ++pos; // consume 'u'
         for (int i = 0; i < 4; ++i) {
             if (pos >= ctx.input.size()) {
+                ctx.eof_hit = true;
                 if (!ctx.is_lenient()) {
                     return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_FAIL, start);
                 }
@@ -757,8 +826,23 @@ struct parser_executor {
     common_peg_parse_result operator()(const common_peg_string_parser & p) {
         auto pos = start_pos;
 
+        // OPT-320: everything before the stored position was scanned without observing end of input
+        if (ctx.inc) {
+            auto it = ctx.inc->scan_resume.find(inc_key());
+            if (it != ctx.inc->scan_resume.end() && it->second <= ctx.input.size()) {
+                pos = it->second;
+            }
+        }
+        auto save_resume = [&](size_t at) {
+            mark_eof();
+            if (ctx.inc) {
+                ctx.inc->scan_resume[inc_key()] = at;
+            }
+        };
+
         // Parse string content (without quotes)
         while (pos < ctx.input.size()) {
+            const size_t unit_start = pos;
             char c = ctx.input[pos];
 
             if (c == p.delimiter) {
@@ -767,7 +851,14 @@ struct parser_executor {
             }
 
             if (c == '\\') {
+                const bool saved_eof = ctx.eof_hit;
+                ctx.eof_hit = false;
                 auto result = handle_escape_sequence(ctx, start_pos, pos, p.delimiter);
+                const bool esc_eof = ctx.eof_hit;
+                ctx.eof_hit = saved_eof;
+                if (esc_eof) {
+                    save_resume(unit_start);
+                }
                 if (!result.success()) {
                     return result;
                 }
@@ -775,6 +866,7 @@ struct parser_executor {
                 auto utf8_result = common_parse_utf8_codepoint(ctx.input, pos);
 
                 if (utf8_result.status == utf8_parse_result::INCOMPLETE) {
+                    save_resume(unit_start);
                     if (!ctx.is_lenient()) {
                         return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_FAIL, start_pos);
                     }
@@ -790,6 +882,7 @@ struct parser_executor {
         }
 
         // Reached end without finding closing quote
+        save_resume(pos);
         if (!ctx.is_lenient()) {
             return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_FAIL, start_pos, pos);
         }
@@ -803,10 +896,26 @@ struct parser_executor {
         size_t pos = start_pos;
         size_t last_valid_pos = start_pos;
 
+        // OPT-320: positions before the stored one were scanned with no (partial) delimiter match
+        // and complete UTF-8, which cannot change when the input is extended.
+        if (ctx.inc) {
+            auto it = ctx.inc->scan_resume.find(inc_key());
+            if (it != ctx.inc->scan_resume.end() && it->second <= ctx.input.size()) {
+                pos = last_valid_pos = it->second;
+            }
+        }
+        auto save_resume = [&](size_t at) {
+            mark_eof();
+            if (ctx.inc) {
+                ctx.inc->scan_resume[inc_key()] = at;
+            }
+        };
+
         while (pos < ctx.input.size()) {
             auto utf8_result = common_parse_utf8_codepoint(ctx.input, pos);
 
             if (utf8_result.status == utf8_parse_result::INCOMPLETE) {
+                save_resume(pos);
                 // Incomplete UTF-8 sequence
                 if (!ctx.is_lenient()) {
                     // Input is complete but UTF-8 is incomplete = malformed
@@ -830,6 +939,7 @@ struct parser_executor {
             }
 
             if (match == trie::PARTIAL_MATCH) {
+                save_resume(pos);
                 // Found a partial match extending to end of input, return everything before it
                 return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_SUCCESS, start_pos, pos);
             }
@@ -838,6 +948,7 @@ struct parser_executor {
             last_valid_pos = pos;
         }
 
+        save_resume(pos);
         if (last_valid_pos == ctx.input.size() && ctx.is_lenient()) {
             // Reached the end of a partial stream, there might still be more input that we need to consume.
             return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_NEED_MORE_INPUT, start_pos, last_valid_pos);
@@ -937,8 +1048,26 @@ common_peg_parse_result common_peg_arena::parse(common_peg_parse_context & ctx, 
 common_peg_parse_result common_peg_arena::parse(common_peg_parser_id id, common_peg_parse_context & ctx, size_t start) const {
     // Execute parser
     const auto & parser = parsers_.at(id);
-    parser_executor exec(*this, ctx, start);
-    return std::visit(exec, parser);
+    parser_executor exec(*this, ctx, start, id);
+    if (!ctx.inc) {
+        return std::visit(exec, parser);
+    }
+
+    // OPT-320: incremental mode - reuse results that never observed the end of input
+    const uint64_t key = common_peg_incremental_state::key(id, start);
+    auto it = ctx.inc->memo.find(key);
+    if (it != ctx.inc->memo.end()) {
+        return it->second;
+    }
+    const bool saved_eof = ctx.eof_hit;
+    ctx.eof_hit = false;
+    auto result = std::visit(exec, parser);
+    const bool eof = ctx.eof_hit;
+    if (!eof) {
+        ctx.inc->memo.emplace(key, result);
+    }
+    ctx.eof_hit = saved_eof || eof;
+    return result;
 }
 
 common_peg_parser_id common_peg_arena::resolve_ref(common_peg_parser_id id) {
@@ -975,6 +1104,7 @@ std::string common_peg_ast_arena::dump() {
 }
 
 void common_peg_arena::resolve_refs() {
+    uid_ = next_uid();
     // Walk through all parsers and replace refs with their corresponding rule IDs
     for (auto & parser : parsers_) {
         std::visit([this](auto & p) {

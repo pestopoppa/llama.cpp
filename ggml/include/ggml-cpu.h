@@ -46,6 +46,13 @@ extern "C" {
     GGML_BACKEND_API long long ggml_cpu_conv_state_fwd_count(void);
     // AK-CPU-MOE-WSUM-FOLD: fused MoE weighted-sum tails executed so far (GGML_MOE_WSUM_FOLD=1)
     GGML_BACKEND_API long long ggml_cpu_moe_wsum_fold_count(void);
+    GGML_BACKEND_API long long ggml_cpu_moe_wsum_resid_count(void);
+    GGML_BACKEND_API long long ggml_cpu_moe_wsum_resid_adds_count(void);
+    GGML_BACKEND_API long long ggml_cpu_gdn_dt_fuse_count(void);        // OPT-205
+    GGML_BACKEND_API long long ggml_cpu_sigmoid_bmul_fuse_count(void);  // OPT-205
+    // OPT-207: fused ADD(ADD(a,b),c) executions so far (GGML_CPU_ADD3_RESIDUAL_FUSE=1)
+    GGML_BACKEND_API long long ggml_cpu_add3_resid_count(void);
+    GGML_BACKEND_API long long ggml_cpu_gemma4_post_fuse_count(void); // OPT-208
     // AK-CPU-ROUTER-BF16: MUL_MATs served from an exact BF16 shadow so far (GGML_ROUTER_BF16=1)
     GGML_BACKEND_API long long ggml_cpu_router_bf16_count(void);
     // C25-CPU-HC-FUSE: fused hyper-connection anchors executed so far (GGML_CPU_HC_FUSE=1)

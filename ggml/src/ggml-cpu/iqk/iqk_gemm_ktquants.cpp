@@ -11,7 +11,31 @@
 
 #ifdef __x86_64__
 
+#include <atomic>
+#include <cstdlib>
+
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+#define IQK_KT_HAVE_ZMM 1
+#endif
+
 namespace {
+
+#ifdef IQK_KT_HAVE_ZMM
+// GGML_IQK_KT_ZMM=1 enables the direct ny=1/2 kernels; default off.
+inline bool iqk_kt_zmm_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * s = std::getenv("GGML_IQK_KT_ZMM");
+        v = s && s[0] == '1' && s[1] == '\0';
+        int expected = -1;
+        if (!cached.compare_exchange_strong(expected, v, std::memory_order_relaxed)) {
+            v = expected;
+        }
+    }
+    return v != 0;
+}
+#endif
 
 inline uint32_t trellis_next(uint32_t& val) {
     constexpr uint32_t ka = 89226354;
@@ -303,6 +327,55 @@ struct Trellis3 {
             }
         }
     }
+#ifdef IQK_KT_HAVE_ZMM
+    // Each ZMM pairs consecutive YMM products from next_128.
+    IQK_ALWAYS_INLINE inline void finish_128_zmm(__m512i * z, __m256i * result) const {
+        const __m512i mask   = _mm512_set1_epi32(0x3f3f3f3f);
+        const __m512i offset = _mm512_set1_epi32(-126);
+        const __m512i m1     = _mm512_set1_epi32(0x01010101);
+        for (int m = 0; m < 8; ++m) {
+            z[m] = _mm512_dpbusd_epi32(offset, _mm512_and_si512(z[m], mask), m1);
+        }
+        // packs_epi32 + packs_epi16 leave dword (4L+g) = source g, 128-bit lane L; gather back to linear order
+        const __m512i order = _mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+        for (int k = 0; k < 2; ++k) {
+            auto p1 = _mm512_packs_epi32(z[4*k+0], z[4*k+1]);
+            auto p2 = _mm512_packs_epi32(z[4*k+2], z[4*k+3]);
+            auto q  = _mm512_permutexvar_epi32(order, _mm512_packs_epi16(p1, p2));
+            if constexpr (is_abs) {
+                q = _mm512_abs_epi8(q); // == sign_epi8(q, q) for all int8 (incl. -128)
+            }
+            result[2*k+0] = _mm512_castsi512_si256(q);
+            result[2*k+1] = _mm512_extracti64x4_epi64(q, 1);
+        }
+    }
+    // Sixteen seeds, eight trellis steps per seed.
+    IQK_ALWAYS_INLINE inline void next_128_zmm(__m512i seeds, __m256i * result) const {
+        static_assert(is_8, "next_128_zmm(seeds) is the 8-step trellis");
+        const __m512i mka16 = _mm512_setr_epi32(ka, ka1, ka2, ka3, ka4, ka5, ka6, ka7,
+                                                ka, ka1, ka2, ka3, ka4, ka5, ka6, ka7);
+        const __m512i base  = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
+        __m512i z[8];
+        for (int m = 0; m < 8; ++m) {
+            auto idx = _mm512_add_epi32(base, _mm512_set1_epi32(2*m));
+            z[m] = _mm512_mullo_epi32(_mm512_permutexvar_epi32(idx, seeds), mka16);
+        }
+        finish_128_zmm(z, result);
+    }
+    // Thirty-two seeds, four trellis steps per seed.
+    IQK_ALWAYS_INLINE inline void next_128_zmm(__m512i s0, __m512i s1, __m256i * result) const {
+        static_assert(!is_8, "next_128_zmm(s0, s1) is the 4-step trellis");
+        const __m512i mka16 = _mm512_setr_epi32(ka, ka1, ka2, ka3, ka, ka1, ka2, ka3,
+                                                ka, ka1, ka2, ka3, ka, ka1, ka2, ka3);
+        const __m512i base  = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+        __m512i z[8];
+        for (int m = 0; m < 8; ++m) {
+            auto idx = _mm512_add_epi32(base, _mm512_set1_epi32(4*(m%4)));
+            z[m] = _mm512_mullo_epi32(_mm512_permutexvar_epi32(idx, m < 4 ? s0 : s1), mka16);
+        }
+        finish_128_zmm(z, result);
+    }
+#endif
     inline __m256i next32(const uint16_t * val, uint32_t v0) const {
         const __m256i offset = _mm256_set1_epi32(-126);
         __m256i aux[4];
@@ -655,8 +728,9 @@ void mul_mat_iq1_kt_q8_2_x4_T(int n, const void * vx, size_t bx, const DataInfo&
     }
 }
 
-template <int nrc_y>
+template <int nrc_y, bool use_zmm = false>
 void mul_mat_iq2_kt_q8_2_x4_T(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
+    static_assert(!use_zmm || nrc_y <= 2, "ZMM KT is only enabled for ny=1/2");
     assert(n%QK_K == 0);
     const int nb = n/QK_K;
 
@@ -719,6 +793,12 @@ void mul_mat_iq2_kt_q8_2_x4_T(int n, const void * vx, size_t bx, const DataInfo&
             scales[0] = _mm256_set_m128(scales_l, scales_l);
             scales[1] = _mm256_set_m128(scales_h, scales_h);
             for (int i128 = 0; i128 < 2; ++i128) {
+#ifdef IQK_KT_HAVE_ZMM
+                if constexpr (use_zmm) {
+                    trellis.next_128_zmm(_mm512_add_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *)(ql + 16*i128))),
+                                                          _mm512_set1_epi32(4096)), xv);
+                } else
+#endif
                 trellis.next_128(ql + 16*i128, 4096, xv);
                 for (int iy = 0; iy < nrc_y; ++iy) {
                     const block_q8_2_x4& yb = y[iy][2*i+i128];
@@ -800,8 +880,9 @@ void iqk_dequantize_iq3_kt_q80_r8(int n, const void * vx, size_t bx, void * vy, 
     }
 }
 
-template <int nrc_y>
+template <int nrc_y, bool use_zmm = false>
 void mul_mat_iq3_kt_q8_2_x4_T(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
+    static_assert(!use_zmm || nrc_y <= 2, "ZMM KT is only enabled for ny=1/2");
     assert(n%QK_K == 0);
     const int nb = n/QK_K;
 
@@ -864,6 +945,12 @@ void mul_mat_iq3_kt_q8_2_x4_T(int n, const void * vx, size_t bx, const DataInfo&
             scales[1] = _mm256_set_m128(scales_h, scales_h);
             auto mask = _mm256_set1_epi8(1);
             for (int i128 = 0; i128 < 2; ++i128) {
+#ifdef IQK_KT_HAVE_ZMM
+                if constexpr (use_zmm) {
+                    trellis.next_128_zmm(_mm512_add_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *)(ql + 16*i128))),
+                                                          _mm512_set1_epi32(4096)), xv);
+                } else
+#endif
                 trellis.next_128(ql + 16*i128, 4096, xv);
                 for (int k = 0; k < 4; ++k) {
                     sv[k] = _mm256_or_si256(_mm256_cmpeq_epi8(_mm256_and_si256(sign_bits, mask), mask), mask);
@@ -1099,8 +1186,9 @@ void iqk_dequantize_iq4_kt(int n, const void * vx, size_t bx, float * y, size_t 
     }
 }
 
-template <int nrc_y>
+template <int nrc_y, bool use_zmm = false>
 void mul_mat_iq4_kt_q8_2_x4_T(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
+    static_assert(!use_zmm || nrc_y <= 2, "ZMM KT is only enabled for ny=1/2");
     assert(n%QK_K == 0);
     const int nb = n/QK_K;
     constexpr int kNumGroups = 64;
@@ -1164,6 +1252,41 @@ void mul_mat_iq4_kt_q8_2_x4_T(int n, const void * vx, size_t bx, const DataInfo&
             auto scales_h = _mm256_extractf128_ps(all_scales, 1);
             scales[0] = _mm256_set_m128(scales_l, scales_l);
             scales[1] = _mm256_set_m128(scales_h, scales_h);
+#ifdef IQK_KT_HAVE_ZMM
+            if constexpr (use_zmm) {
+                // Each shb word supplies eight 3-bit seed fields and a shared high bit.
+                const __m512i shb16 = _mm512_zextsi256_si512(vshb);
+                const __m512i shv   = _mm512_setr_epi32(8, 11, 14, 17, 20, 23, 26, 29, 8, 11, 14, 17, 20, 23, 26, 29);
+                const __m512i ibase = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
+                const __m512i m7    = _mm512_set1_epi32(7);
+                const __m512i m1    = _mm512_set1_epi32(1);
+                const __m512i mf00  = _mm512_set1_epi32(0xf00);
+                const __m512i k4096 = _mm512_set1_epi32(4096);
+                __m512i seeds[2][2];
+                for (int h = 0; h < 2; ++h) {
+                    auto qhv = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(qh + 16*h)));
+                    for (int q = 0; q < 2; ++q) {
+                        auto sh = _mm512_permutexvar_epi32(_mm512_add_epi32(ibase, _mm512_set1_epi32(2*h + 4*q)), shb16);
+                        auto v  = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(ql + 16*h + 32*q)));
+                        v = _mm512_add_epi32(v, _mm512_and_si512(q == 0 ? _mm512_slli_epi32(qhv, 8) : _mm512_slli_epi32(qhv, 4), mf00));
+                        v = _mm512_add_epi32(v, _mm512_slli_epi32(_mm512_and_si512(_mm512_srlv_epi32(sh, shv), m7), 12));
+                        v = _mm512_add_epi32(v, _mm512_add_epi32(_mm512_slli_epi32(_mm512_and_si512(sh, m1), 15), k4096));
+                        seeds[q][h] = v;
+                    }
+                }
+                for (int i128 = 0; i128 < 2; ++i128) {
+                    trellis.next_128_zmm(seeds[i128][0], seeds[i128][1], xv);
+                    for (int iy = 0; iy < nrc_y; ++iy) {
+                        const block_q8_2_x4& yb = y[iy][2*i+i128];
+                        auto dy4 = _mm_castsi128_ps(_mm_slli_epi32(_mm_cvtepu16_epi32(_mm_loadl_epi64((const __m128i *)yb.d)), 16));
+                        auto dy8 = _mm256_mul_ps(scales[i128], _mm256_set_m128(dy4, dy4));
+                        compute_dot(yb.qs);
+                        accd[iy] = _mm256_fmadd_ps(dy8, sum_4(), accd[iy]);
+                    }
+                }
+                continue;
+            }
+#endif
             o_helper.vec = _mm256_add_epi32(_mm256_slli_epi32(_mm256_and_si256(vshb, _mm256_set1_epi32(1)), 15), _mm256_set1_epi32(4096));
             for (int ib = 0; ib < 4; ++ib) {
                 for (int j = 0; j < 2; ++j) {
@@ -1297,6 +1420,12 @@ bool iqk_set_kernels_ktquants(int ne00, int typeA, int typeB, std::array<mul_mat
     if (typeA == GGML_TYPE_IQ2_KT) {
         if (typeB == GGML_TYPE_Q8_2_X4) {
             IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_iq2_kt_q8_2_x4_T, kernels);
+#ifdef IQK_KT_HAVE_ZMM
+            if (iqk_kt_zmm_enabled()) {
+                kernels[0] = mul_mat_iq2_kt_q8_2_x4_T<1, true>;
+                kernels[1] = mul_mat_iq2_kt_q8_2_x4_T<2, true>;
+            }
+#endif
 #ifdef HAVE_FANCY_SIMD
             func16 = mul_mat_iq2_kt_q8_2_x4_T<16>;
 #endif
@@ -1308,6 +1437,12 @@ bool iqk_set_kernels_ktquants(int ne00, int typeA, int typeB, std::array<mul_mat
     if (typeA == GGML_TYPE_IQ3_KT) {
         if (typeB == GGML_TYPE_Q8_2_X4) {
             IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_iq3_kt_q8_2_x4_T, kernels);
+#ifdef IQK_KT_HAVE_ZMM
+            if (iqk_kt_zmm_enabled()) {
+                kernels[0] = mul_mat_iq3_kt_q8_2_x4_T<1, true>;
+                kernels[1] = mul_mat_iq3_kt_q8_2_x4_T<2, true>;
+            }
+#endif
 #ifdef HAVE_FANCY_SIMD
             func16 = mul_mat_iq3_kt_q8_2_x4_T<16>;
 #endif
@@ -1319,6 +1454,12 @@ bool iqk_set_kernels_ktquants(int ne00, int typeA, int typeB, std::array<mul_mat
     if (typeA == GGML_TYPE_IQ4_KT) {
         if (typeB == GGML_TYPE_Q8_2_X4) {
             IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_iq4_kt_q8_2_x4_T, kernels);
+#ifdef IQK_KT_HAVE_ZMM
+            if (iqk_kt_zmm_enabled()) {
+                kernels[0] = mul_mat_iq4_kt_q8_2_x4_T<1, true>;
+                kernels[1] = mul_mat_iq4_kt_q8_2_x4_T<2, true>;
+            }
+#endif
 #ifdef HAVE_FANCY_SIMD
             func16 = mul_mat_iq4_kt_q8_2_x4_T<16>;
 #endif

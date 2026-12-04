@@ -26,6 +26,12 @@ inline void iqk_deepseek_helper(KHelper& kh, VHelper& vh,
         fa.compute(kh, vh, 16*n_step, nk1, stride_q, stride_m, stride_qkv, q, mask, qkv, M, S);
         if (update(16*n_step)) return;
     }
+    if (nq1 >= 5 && nq1 <= 7 && iqk_fa_single_pass_verify_enabled()) {
+        // OPT-73: one partial 8-row tile (K/V streamed once) instead of 4+1 / 4+2 / 4+3.
+        FlashAttn<320, 256, 8, step_k> fa(scale, softcap, sinkf);
+        fa.compute(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, mask, qkv, M, S);
+        return;
+    }
     if (nq1 >= 8) {
         int n_step = nq1/8;
         FlashAttn<320, 256, 8, step_k> fa(scale, softcap, sinkf);

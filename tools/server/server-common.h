@@ -9,6 +9,7 @@
 #define JSON_ASSERT GGML_ASSERT
 #include <nlohmann/json.hpp>
 
+#include <array>
 #include <string>
 #include <vector>
 #include <cinttypes>
@@ -203,6 +204,9 @@ public:
 
     llama_tokens get_text_tokens() const;
 
+    // OPT-202: same as get_text_tokens() but reuses dst capacity (no allocation)
+    void get_text_tokens(llama_tokens & dst) const;
+
     // for compatibility with speculative decoding
     void set_token(llama_pos pos, llama_token id);
 
@@ -261,6 +265,9 @@ llama_tokens tokenize_mixed(const llama_vocab * vocab, const json & json_prompt,
 // if validate_utf8(text) == text.size(), then the whole text is valid utf8
 size_t validate_utf8(const std::string& text);
 
+// OPT-245: LLAMA_SERVER_FAST_STREAM_SCAN=1 (default OFF) - zero-copy stop scan + O(delta) pure-content stream parse
+bool server_fast_stream_scan_enabled();
+
 // process mtmd prompt, return the server_tokens containing both text tokens and media chunks
 // if is_placeholder is true, the media chunk will be treated as placeholder for counting tokens; the output tokens are not usable for actual inference (e.g. for submitting a task to server_queue)
 server_tokens process_mtmd_prompt(mtmd_context * mctx, const std::string & prompt, const std::vector<raw_buffer> & files, bool is_placeholder = false);
@@ -305,6 +312,18 @@ std::vector<std::pair<size_t, size_t>> find_control_spellings_in_spans(
         const llama_vocab * vocab,
         const std::string & prompt,
         const std::vector<std::pair<size_t, size_t>> & input_spans);
+
+// OPT-307 (W65-05): core control-spelling scanner over already-coalesced spans. Identical output for
+// simd = false (byte-by-byte reference loop) and simd = true (64B AVX-512BW / 32B AVX2 first-byte-set
+// prefilter; the unchanged longest-first matcher runs only at candidate positions).
+std::vector<std::pair<size_t, size_t>> find_control_spellings_in_merged(
+        const std::array<std::vector<std::string>, 256> & by_first_byte,
+        const std::string & prompt,
+        const std::vector<std::pair<size_t, size_t>> & merged,
+        bool simd);
+
+// LLAMA_SERVER_W65_CONTROL_SCAN_SIMD=1 (default off, cached)
+bool server_w65_control_scan_simd_enabled();
 
 // tokenize a chat-templated prompt (add_special = true, parse_special = true) except that control-token
 // spellings inside input_spans become literal text; mctx may be null (text-only)
@@ -375,6 +394,14 @@ std::string tokens_to_str(const llama_vocab * vocab, const llama_tokens & tokens
 
 // format incomplete utf-8 multibyte character for output
 std::string tokens_to_output_formatted_string(const llama_context * ctx, const llama_token token);
+
+// OPT-307 (W65-03): LLAMA_SERVER_FAST_SSE_DELTA=1 (default off, cached)
+bool server_fast_sse_delta_enabled();
+
+// append s as a JSON string literal (with quotes), byte-identical to
+// json(s).dump(-1, ' ', false, json::error_handler_t::replace) for valid UTF-8 input.
+// returns false (out unspecified) if s is not strictly valid UTF-8, so the caller can fall back.
+bool server_json_append_string(std::string & out, const char * s, size_t n);
 
 // format server-sent event (SSE), return the formatted string to send
 // note: if data is a json array, it will be sent as multiple events, one per item

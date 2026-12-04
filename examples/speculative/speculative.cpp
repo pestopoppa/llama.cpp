@@ -520,7 +520,9 @@ int main(int argc, char ** argv) {
                     continue;
                 }
 
+                common_sampler_fast_greedy_block(drafts[s].smpl, true); // OPT-170: branch split reads data[1..]
                 common_sampler_sample(drafts[s].smpl, ctx_dft, drafts[s].i_batch_dft, true);
+                common_sampler_fast_greedy_block(drafts[s].smpl, false);
 
                 const auto * cur_p = common_sampler_get_candidates(drafts[s].smpl, true);
 

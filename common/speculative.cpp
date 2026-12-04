@@ -351,7 +351,8 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
 
-                for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
+                // OPT-170: zero string formatting unless debug logging is active
+                for (int k = 0; LOG_LEVEL_DEBUG <= common_log_get_verbosity_thold() && k < std::min(3, (int) cur_p->size); ++k) {
                     SPC_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
                             seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
                             common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
@@ -653,7 +654,9 @@ struct common_speculative_impl_draft_tree : public common_speculative_impl {
         std::priority_queue<frontier_node> heap;
 
         // sample root candidates from id_last's logits (batch index 0)
+        common_sampler_fast_greedy_block(root_smpl, true); // OPT-170: tree needs full candidate probs
         common_sampler_sample(root_smpl, ctx_dft, 0, true);
+        common_sampler_fast_greedy_block(root_smpl, false);
         const auto * cur_p = common_sampler_get_candidates(root_smpl, true);
         if (cur_p->size == 0) {
             return;
@@ -729,7 +732,9 @@ struct common_speculative_impl_draft_tree : public common_speculative_impl {
             for (size_t w = 0; w < wave.size() && tree.n_nodes < budget; ++w) {
                 frontier_node & fn = wave[w];
 
+                common_sampler_fast_greedy_block(fn.smpl, true); // OPT-170: tree needs full candidate probs
                 common_sampler_sample(fn.smpl, ctx_dft, (int) w, true);
+                common_sampler_fast_greedy_block(fn.smpl, false);
                 const auto * cands = common_sampler_get_candidates(fn.smpl, true);
                 if (cands->size == 0) {
                     continue;
@@ -1184,7 +1189,8 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 
                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
 
-                for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
+                // OPT-170: zero string formatting unless debug logging is active
+                for (int k = 0; LOG_LEVEL_DEBUG <= common_log_get_verbosity_thold() && k < std::min(3, (int) cur_p->size); ++k) {
                     SPC_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
                             seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
                             common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
@@ -2587,11 +2593,23 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         break;
                     }
 
+                    // OPT-55 (LLAMA_DSPARK_HOST_ARGMAX=1): unique-max SIMD scan == chain's data[0];
+                    // NULL (off / ineligible / tie / NaN) falls through to the full chain below.
+                    {
+                        const llama_token fast_id = common_sampler_dspark_host_argmax(smpl, ctx_dft, idx);
+                        if (fast_id != LLAMA_TOKEN_NULL) {
+                            common_sampler_accept(smpl, fast_id, true);
+                            result.push_back(fast_id);
+                            continue;
+                        }
+                    }
+
                     common_sampler_sample(smpl, ctx_dft, idx, true);
 
                     const auto * cur_p = common_sampler_get_candidates(smpl, true);
 
-                    for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
+                    // OPT-170: zero string formatting unless debug logging is active
+                    for (int k = 0; LOG_LEVEL_DEBUG <= common_log_get_verbosity_thold() && k < std::min(3, (int) cur_p->size); ++k) {
                         LOG_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
                                 seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
                                 common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
@@ -2620,7 +2638,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
                     const auto * cur_p = common_sampler_get_candidates(smpl, true);
 
-                    for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
+                    // OPT-170: zero string formatting unless debug logging is active
+                    for (int k = 0; LOG_LEVEL_DEBUG <= common_log_get_verbosity_thold() && k < std::min(3, (int) cur_p->size); ++k) {
                         LOG_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
                                 seq_id, k, i - 1, cur_p->data[k].id, cur_p->data[k].p,
                                 common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
@@ -3244,7 +3263,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
 
-                for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
+                // OPT-170: zero string formatting unless debug logging is active
+                for (int k = 0; LOG_LEVEL_DEBUG <= common_log_get_verbosity_thold() && k < std::min(3, (int) cur_p->size); ++k) {
                     SPC_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
                             seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
                             common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
@@ -3404,20 +3424,27 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     // shared across all sequences
     common_ngram_simple_config config;
 
+    // OPT-302 (W64-04): per-sequence incremental n-gram index (used only with LLAMA_W64_NGRAM_FAST=1)
+    std::vector<common_ngram_simple_index> index;
+
     common_speculative_impl_ngram_simple(
             const common_params_speculative & params, uint32_t n_seq,
             common_ngram_simple_config config)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE, n_seq)
         , params(params.ngram_simple)
         , config(config)
+        , index(n_seq)
     {
         SPC_TRC("%s", "adding speculative implementation 'ngram-simple'\n");
         SPC_TRC("- size_n=%d, size_m=%d, min_hits=%d\n",
                 this->params.size_n, this->params.size_m, this->params.min_hits);
     }
 
-    void begin(llama_seq_id /*seq_id*/, const llama_tokens & /*prompt*/) override {
-        // noop
+    void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
+        // OPT-302: new history -> drop the index (rebuilt lazily on the next draft)
+        if (seq_id >= 0 && (size_t) seq_id < index.size()) {
+            index[seq_id].reset();
+        }
     }
 
     bool process(const llama_batch & /*batch*/) override {
@@ -3428,13 +3455,15 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     void draft(common_speculative_draft_params_vec & dparams) override {
         assert(dparams.size() == n_seq);
 
+        const bool fast = common_ngram_map_fast_enabled();
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
                 continue;
             }
 
-            *dp.result = common_ngram_simple_draft(config, *dp.prompt, dp.id_last);
+            *dp.result = fast ? common_ngram_simple_draft_indexed(config, index[seq_id], *dp.prompt, dp.id_last)
+                              : common_ngram_simple_draft(config, *dp.prompt, dp.id_last);
         }
     }
 

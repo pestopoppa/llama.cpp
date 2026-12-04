@@ -12,6 +12,7 @@
 #include "speculative-tree.h"
 #include "server-chunk-recompute.h"
 #include "server-spec-replay.h"
+#include "server-spec-clamp.h"
 
 #include "build-info.h"
 #include "common.h"
@@ -39,6 +40,7 @@
 #include <fstream>
 #include <condition_variable>
 #include <mutex>
+#include <atomic>
 #include <thread>
 
 // SPEC-ID-NOISE-2 Arm C: opt-in cb_eval node-hash dump. LLAMA_CB_EVAL_NODE_HASH=<jsonl path>.
@@ -1204,7 +1206,7 @@ struct server_slot {
         return timings;
     }
 
-    size_t find_stopping_strings(const std::string & text, const size_t last_token_size, bool is_full_stop) {
+    size_t find_stopping_strings(std::string_view text, const size_t last_token_size, bool is_full_stop) {
         GGML_ASSERT(task);
 
         size_t stop_pos = std::string::npos;
@@ -3487,7 +3489,17 @@ private:
         if (!incomplete) {
             size_t pos = std::min(slot.n_sent_text, slot.generated_text.size());
 
-            const std::string str_test = slot.generated_text.substr(pos);
+            // OPT-245: with LLAMA_SERVER_FAST_STREAM_SCAN=1 scan a zero-copy view of the unsent tail. find_stopping_strings
+            // only inspects the last (word + last_token) bytes (full stop) / last word bytes (partial stop), so the
+            // result is identical to scanning the copied substring, but without the O(unsent) heap copy per token.
+            std::string str_test_copy;
+            std::string_view str_test;
+            if (server_fast_stream_scan_enabled()) {
+                str_test = std::string_view(slot.generated_text).substr(pos);
+            } else {
+                str_test_copy = slot.generated_text.substr(pos);
+                str_test      = str_test_copy;
+            }
             bool send_text = true;
 
             size_t stop_pos = slot.find_stopping_strings(str_test, token_str.size(), true);
@@ -3706,7 +3718,45 @@ private:
         return true;
     }
 
+    // OPT-176: LLAMA_SERVER_BATCH_STREAM_TOKENS=1 coalesces the partial responses of one speculative accept round
+    // into a single chunk (concatenated content, all tokens, last n_decoded). Default OFF.
+    static bool batch_stream_tokens_enabled() {
+        static std::atomic<int> cached{-1};
+        int v = cached.load(std::memory_order_relaxed);
+        if (v < 0) {
+            const char * e = getenv("LLAMA_SERVER_BATCH_STREAM_TOKENS");
+            v = (e && atoi(e) == 1) ? 1 : 0;
+            cached.store(v, std::memory_order_relaxed);
+        }
+        return v == 1;
+    }
+
+    bool stream_batching = false;
+    std::unique_ptr<server_task_result_cmpl_partial> stream_pending;
+
+    void flush_stream_pending() {
+        if (stream_pending) {
+            queue_results.send(std::move(stream_pending));
+            stream_pending.reset();
+        }
+    }
+
     void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress, bool is_begin = false) {
+        // OPT-176: the first decoded token (n_decoded == 1) is never coalesced: OAI chat / Anthropic formatters
+        // emit their first-chunk header (role / message_start) only when n_decoded == 1.
+        const bool can_batch = stream_batching && !is_progress && !is_begin && slot.n_decoded > 1;
+        if (!can_batch) {
+            flush_stream_pending();
+        }
+        if (can_batch && stream_pending) {
+            stream_pending->content += tkn.text_to_send;
+            stream_pending->tokens.push_back(tkn.tok);
+            stream_pending->n_decoded = slot.n_decoded;
+            if (slot.stop != STOP_TYPE_NONE) {
+                stream_pending->timings = slot.get_timings();
+            }
+            return;
+        }
         auto res = std::make_unique<server_task_result_cmpl_partial>();
 
         res->id    = slot.task->id;
@@ -3746,6 +3796,10 @@ private:
             res->timings = slot.get_timings();
         }
 
+        if (can_batch && slot.stop == STOP_TYPE_NONE) {
+            stream_pending = std::move(res);
+            return;
+        }
         queue_results.send(std::move(res));
     }
 
@@ -5529,7 +5583,11 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        if (common_spec_reuse_checkpoint_buf()) {
+                            slot.prompt.tokens.get_text_tokens(slot.spec_prompt); // OPT-202: reuse capacity
+                        } else {
+                            slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        }
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting = */ true,
@@ -5602,6 +5660,26 @@ private:
         iterate(drafting, [&](server_slot & slot) {
             auto & draft = slot.spec_draft;
             auto & ckpt  = slot.spec_ckpt;
+
+            // OPT-282: clamp the draft to the recurrent rollback depth so no full checkpoint is needed
+            if (server_spec_clamp_draft_rs_enabled() && !draft.empty() && !use_serial_speculative_verify(slot)) {
+                const size_t n_keep = server_spec_clamp_draft_rs_len(true,
+                        ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS, llama_n_rs_seq(ctx_tgt), draft.size());
+                if (n_keep < draft.size()) {
+                    if (slot.spec_dists.size() == draft.size()) {
+                        slot.spec_dists.resize(n_keep);
+                    }
+                    draft.resize(n_keep);
+                }
+                const uint32_t n_rs_seq = llama_n_rs_seq(ctx_tgt);
+                if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_rs_seq > 0) {
+                    for (auto & alt : slot.spec_tree_alts) {
+                        if (alt.size() > n_keep) {
+                            alt.resize(n_keep);
+                        }
+                    }
+                }
+            }
 
             slot.n_draft_total += draft.size();
             slot.n_draft_nodes += (int64_t) draft.size();
@@ -7647,6 +7725,14 @@ private:
             };
 
             scoped_timer t_emit(t_zos2_emit, n_zos2_emit);
+            // OPT-176: coalesce this round's streamed tokens (no per-token metadata in the chunk)
+            stream_batching = ids.size() > 1 && batch_stream_tokens_enabled() && slot.task->params.stream &&
+                slot.task->params.sampling.n_probs == 0 && !slot.task->params.timings_per_token &&
+                slot.task->params.res_type != TASK_RESPONSE_TYPE_OAI_RESP;
+            struct stream_batch_guard {
+                server_context_impl & ctx;
+                ~stream_batch_guard() { ctx.flush_stream_pending(); ctx.stream_batching = false; }
+            } stream_guard{*this};
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;
 
@@ -7722,6 +7808,8 @@ private:
                     trim_memory();
 
                     slot.print_timings();
+                    flush_stream_pending();
+                    stream_batching = false;
                     send_final_response(slot);
                     checkpoint_after_generation(slot);
                     metrics.on_prediction(slot);
@@ -8165,6 +8253,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                         dynamic_cast<server_task_result_cmpl_partial*>(result.get()) != nullptr
                         || dynamic_cast<server_task_result_cmpl_final*>(result.get()) != nullptr
                     );
+                    // OPT-307 (W65-03): LLAMA_SERVER_FAST_SSE_DELTA=1 direct serialization of plain chat deltas
+                    if (res_type == TASK_RESPONSE_TYPE_OAI_CHAT && result->to_sse_direct(output)) {
+                        return true;
+                    }
                     json res_json = result->to_json();
                     if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
                         output = format_anthropic_sse(res_json);

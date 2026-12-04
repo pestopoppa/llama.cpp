@@ -154,7 +154,7 @@ static ggml_backend_graph_plan_t ggml_backend_cpu_graph_plan_create(ggml_backend
 
     struct ggml_backend_plan_cpu * cpu_plan = new ggml_backend_plan_cpu;
 
-    cpu_plan->cplan = ggml_graph_plan(cgraph, cpu_ctx->n_threads, cpu_ctx->threadpool);
+    cpu_plan->cplan = ggml_graph_plan_impl(cgraph, cpu_ctx->n_threads, cpu_ctx->threadpool, cpu_ctx->use_ref);
     cpu_plan->cgraph = *cgraph; // FIXME: deep copy
     cpu_plan->base_work_size = cpu_plan->cplan.work_size;
     if (cpu_ctx->fused_moe_upgate_q8) {
@@ -218,7 +218,7 @@ static enum ggml_status ggml_backend_cpu_graph_plan_compute(ggml_backend_t backe
 static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
 
-    struct ggml_cplan cplan = ggml_graph_plan(cgraph, cpu_ctx->n_threads, cpu_ctx->threadpool);
+    struct ggml_cplan cplan = ggml_graph_plan_impl(cgraph, cpu_ctx->n_threads, cpu_ctx->threadpool, cpu_ctx->use_ref);
     if (cpu_ctx->fused_moe_upgate_q8) {
         cplan.work_size = std::max(cplan.work_size,
             ggml_cpu_fused_moe_upgate_q8_work_size(cgraph, cplan.n_threads));

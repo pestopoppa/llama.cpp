@@ -4,10 +4,12 @@
 #include "llama-impl.h"
 #include "llama-vocab.h"
 #include "llama-grammar.h"
+#include "llama-sampler-avx512-softmax.h"
 
 #include "ggml-cpp.h"
 
 #include <array>
+#include <atomic>
 #include <algorithm>
 #include <cassert>
 #include <cfloat>
@@ -15,6 +17,13 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#if defined(__AVX512F__)
+#include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+#endif
 #include <ctime>
 #include <numeric>
 #include <random>
@@ -263,6 +272,169 @@ static void llama_log_softmax(float * array, size_t size) {
 }
 */
 
+// Keep the stock path unless fast filtering is explicitly enabled.
+static bool llama_opt249_enabled() {
+    static std::atomic<int> en_cache{-1};
+    int en = en_cache.load(std::memory_order_relaxed);
+    if (en < 0) {
+        const char * e = getenv("LLAMA_SAMPLER_FAST_FILTER");
+        en = (e && strcmp(e, "1") == 0) ? 1 : 0;
+        en_cache.store(en, std::memory_order_relaxed);
+    }
+    return en != 0;
+}
+
+#if defined(__AVX512F__)
+// Extract logits without aliasing the token structs as floats.
+static inline __m512 llama_opt249_load_logits16(const llama_token_data * d) {
+    static_assert(sizeof(llama_token_data) == 12, "unexpected llama_token_data layout");
+    const char * bytes = reinterpret_cast<const char *>(d);
+    __m512 v0, v1, v2;
+    memcpy(&v0, bytes, sizeof(v0));
+    memcpy(&v1, bytes + sizeof(v0), sizeof(v1));
+    memcpy(&v2, bytes + sizeof(v0) + sizeof(v1), sizeof(v2));
+    const __m512i ia = _mm512_setr_epi32(1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 0, 0, 0, 0, 0);
+    const __m512i ib = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 18, 21, 24, 27, 30);
+    return _mm512_permutex2var_ps(_mm512_permutex2var_ps(v0, ia, v1), ib, v2);
+}
+#endif
+
+// Single streaming pass: append every entry with logit >= thr (running, monotonically rising
+// threshold) to buf in original order; `update` may raise thr and prune buf. Returns false to abort.
+template <typename Update>
+static bool llama_opt249_stream(const llama_token_data * d, size_t n, std::vector<llama_token_data> & buf,
+                                float & thr, size_t & next_check, Update update, bool reject_nan = false) {
+    size_t i = 0;
+#if defined(__AVX512F__)
+    for (; i + 16 <= n; i += 16) {
+        const __m512 logits = llama_opt249_load_logits16(d + i);
+        if (reject_nan && _mm512_cmp_ps_mask(logits, logits, _CMP_UNORD_Q)) {
+            return false;
+        }
+        unsigned m = (unsigned) _mm512_cmp_ps_mask(logits, _mm512_set1_ps(thr), _CMP_GE_OQ);
+        if (!m) {
+            continue;
+        }
+        while (m) {
+#if defined(_MSC_VER)
+            unsigned long b;
+            _BitScanForward(&b, m);
+#else
+            const int b = __builtin_ctz(m);
+#endif
+            m &= m - 1;
+            buf.push_back(d[i + b]);
+        }
+        if (buf.size() >= next_check && !update()) {
+            return false;
+        }
+    }
+#endif
+    for (; i < n; ++i) {
+        if (reject_nan && std::isnan(d[i].logit)) {
+            return false;
+        }
+        if (d[i].logit >= thr) {
+            buf.push_back(d[i]);
+            if (buf.size() >= next_check && !update()) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static void llama_opt249_prune(std::vector<llama_token_data> & buf, float thr) {
+    size_t w = 0;
+    for (size_t j = 0; j < buf.size(); ++j) {
+        if (buf[j].logit >= thr) {
+            buf[w++] = buf[j];
+        }
+    }
+    buf.resize(w);
+}
+
+// min-p (unsorted input): identical result to the stock unsorted path. Returns true if applied;
+// false leaves cur_p untouched for the stock path.
+static bool llama_opt249_min_p(llama_token_data_array * cur_p, float p, size_t min_keep) {
+    if (!(p <= 1.0f)) {
+        return false;
+    }
+    const float logp = logf(p);
+    thread_local std::vector<llama_token_data> buf;
+    buf.clear();
+    float mx = -FLT_MAX;
+    float thr = -INFINITY;
+    size_t next_check = 64;
+    llama_opt249_stream(cur_p->data, cur_p->size, buf, thr, next_check, [&]() {
+        for (const auto & t : buf) {
+            mx = std::max(mx, t.logit);
+        }
+        thr = mx + logp; // <= final cutoff, so the kept set stays a superset
+        llama_opt249_prune(buf, thr);
+        next_check = 2 * buf.size() + 64;
+        return true;
+    });
+    for (const auto & t : buf) {
+        mx = std::max(mx, t.logit);
+    }
+    const float min_logit = mx + logp;
+    llama_opt249_prune(buf, min_logit);
+    if (buf.empty() || buf.size() < min_keep) {
+        return false;
+    }
+    std::copy(buf.begin(), buf.end(), cur_p->data);
+    cur_p->size = buf.size();
+    return true;
+}
+
+// top-k (unsorted input, k <= 128, n >= 16384). Returns true if cur_p was reduced to the sorted
+// top-k identical to stock; false (cur_p untouched) on logit ties, where stock order is
+// implementation-defined, so the caller uses the stock partial sort.
+static bool llama_opt249_top_k(llama_token_data_array * cur_p, int32_t k) {
+    const size_t n = cur_p->size;
+    if (cur_p->sorted || k <= 0 || k > 128 || n < 16384) {
+        return false;
+    }
+    thread_local std::vector<llama_token_data> buf;
+    thread_local std::vector<float> tmp;
+    buf.clear();
+    float thr = -INFINITY;
+    const size_t cap = 8 * (size_t) k + 256;
+    size_t next_check = cap;
+    const bool ok = llama_opt249_stream(cur_p->data, n, buf, thr, next_check, [&]() {
+        // thr = k-th largest buffered logit: >= k entries are >= thr, so it bounds the true k-th
+        tmp.resize(buf.size());
+        for (size_t j = 0; j < buf.size(); ++j) {
+            tmp[j] = buf[j].logit;
+        }
+        std::nth_element(tmp.begin(), tmp.begin() + (k - 1), tmp.end(), std::greater<float>());
+        thr = std::max(thr, tmp[k - 1]);
+        llama_opt249_prune(buf, thr);
+        if (buf.size() > cap / 2) {
+            return false; // massive ties at the threshold
+        }
+        next_check = cap;
+        return true;
+    }, true);
+    if (!ok || buf.size() < (size_t) k) {
+        return false;
+    }
+    std::sort(buf.begin(), buf.end(), [](const llama_token_data & a, const llama_token_data & b) {
+        return a.logit > b.logit;
+    });
+    const size_t lim = std::min(buf.size(), (size_t) k + 1);
+    for (size_t j = 1; j < lim; ++j) {
+        if (buf[j].logit == buf[j - 1].logit) {
+            return false;
+        }
+    }
+    std::copy(buf.begin(), buf.begin() + k, cur_p->data);
+    cur_p->size   = k;
+    cur_p->sorted = true;
+    return true;
+}
+
 static void llama_sampler_temp_impl(llama_token_data_array * cur_p, float temp) {
     if (temp <= 0.0f) {
         // find the token with the highest logit and set the rest to -inf
@@ -295,6 +467,22 @@ static void llama_sampler_softmax_impl(llama_token_data_array * cur_p, bool do_s
         llama_token_data_array_partial_sort_inplace(cur_p, cur_p->size);
     }
 
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    {
+        // OPT-83: LLAMA_SAMPLER_AVX512_SOFTMAX=1 (default OFF)
+        static std::atomic<int> opt83_en{-1};
+        int en = opt83_en.load(std::memory_order_relaxed);
+        if (en < 0) {
+            const char * e = getenv("LLAMA_SAMPLER_AVX512_SOFTMAX");
+            en = (e && atoi(e) == 1) ? 1 : 0;
+            opt83_en.store(en, std::memory_order_relaxed);
+        }
+        if (en && llama_opt83_softmax_avx512(cur_p->data, cur_p->size, cur_p->sorted)) {
+            return;
+        }
+    }
+#endif
+
     float max_l = cur_p->data[0].logit;
     if (!cur_p->sorted) {
         for (size_t i = 1; i < cur_p->size; ++i) {
@@ -325,6 +513,10 @@ static void llama_sampler_top_k_impl(llama_token_data_array * cur_p, int32_t k) 
     }
 
     k = std::min(k, (int) cur_p->size);
+
+    if (llama_opt249_enabled() && llama_opt249_top_k(cur_p, k)) {
+        return;
+    }
 
     // Sort scores in descending order
     if (!cur_p->sorted) {
@@ -847,7 +1039,7 @@ llama_token llama_sampler_sample(struct llama_sampler * smpl, struct llama_conte
             cur[i] = llama_token_data{sampled_ids[i], sampled_logits[i], 0.0f};
         }
     } else {
-        const auto * logits = llama_get_logits_ith(ctx, idx);
+        const auto * logits = llama_get_logits_ith_ro(ctx, idx);
         GGML_ASSERT(logits != nullptr);
         cur.resize(n_vocab);
         for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
@@ -1574,6 +1766,12 @@ static void llama_sampler_min_p_apply(struct llama_sampler * smpl, llama_token_d
     }
 
     bool min_p_applied = false;
+
+    if (!cur_p->sorted && llama_opt249_enabled()) {
+        if (llama_opt249_min_p(cur_p, ctx->p, ctx->min_keep)) {
+            return;
+        }
+    }
 
     // if the cur_p aren't sorted, try the unsorted implementation first
     if (!cur_p->sorted) {
@@ -2655,7 +2853,86 @@ struct llama_sampler_penalties {
 
     // a frequency map to count token occurrences
     std::unordered_map<llama_token, int> token_count;
+
+    // OPT-301 scratch: dense per-token tables, populated from token_count at the
+    // start of each apply and cleared at the end (all-zero between calls).
+    // Pure scratch -> not copied by clone, nothing to reset.
+    std::vector<int32_t> dense_count = {};
+    std::vector<uint8_t> dense_has   = {};
 };
+
+// OPT-301: LLAMA_W64_DENSE_PENALTY_COUNTS=1 (default OFF)
+static bool llama_opt301_dense_penalty_enabled() {
+    static std::atomic<int> opt301_en{-1};
+    int en = opt301_en.load(std::memory_order_relaxed);
+    if (en < 0) {
+        const char * e = getenv("LLAMA_W64_DENSE_PENALTY_COUNTS");
+        en = (e && atoi(e) == 1) ? 1 : 0;
+        opt301_en.store(en, std::memory_order_relaxed);
+    }
+    return en != 0;
+}
+
+// Replaces the per-candidate hash lookup with a direct-indexed table built from
+// token_count (O(|token_count|) build + O(n) branch-light scan). Mirrors the map
+// semantics exactly (including entries with count <= 0) and applies the same
+// per-element float ops, so results are bit-identical. Returns false (caller
+// falls back to the map path) if any key is negative or implausibly large.
+static bool llama_opt301_penalties_apply_dense(llama_sampler_penalties * ctx, llama_token_data_array * cur_p) {
+    constexpr llama_token max_dense_id = 1 << 24;
+
+    llama_token max_id = -1;
+    for (const auto & kv : ctx->token_count) {
+        if (kv.first < 0 || kv.first >= max_dense_id) {
+            return false;
+        }
+        max_id = std::max(max_id, kv.first);
+    }
+
+    const size_t n_dense = (size_t) max_id + 1;
+    if (ctx->dense_has.size() < n_dense) {
+        ctx->dense_has.resize(n_dense, 0);
+        ctx->dense_count.resize(n_dense, 0);
+    }
+    for (const auto & kv : ctx->token_count) {
+        ctx->dense_has  [kv.first] = 1;
+        ctx->dense_count[kv.first] = kv.second;
+    }
+
+    const uint8_t * has = ctx->dense_has.data();
+    const int32_t * cnt = ctx->dense_count.data();
+    const float penalty_repeat  = ctx->penalty_repeat;
+    const float penalty_freq    = ctx->penalty_freq;
+    const float penalty_present = ctx->penalty_present;
+
+    llama_token_data * data = cur_p->data;
+    const size_t n = cur_p->size;
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t id = (uint32_t) data[i].id; // negative ids -> huge -> out of range
+        if (id >= n_dense || !has[id]) {
+            continue;
+        }
+
+        const int count = cnt[id];
+
+        float logit = data[i].logit;
+        if (logit <= 0) {
+            logit *= penalty_repeat;
+        } else {
+            logit /= penalty_repeat;
+        }
+        logit -= float(count) * penalty_freq + float(count > 0) * penalty_present;
+        data[i].logit = logit;
+    }
+
+    for (const auto & kv : ctx->token_count) {
+        ctx->dense_has  [kv.first] = 0;
+        ctx->dense_count[kv.first] = 0;
+    }
+
+    cur_p->sorted = false;
+    return true;
+}
 
 static const char * llama_sampler_penalties_name(const struct llama_sampler * /*smpl*/) {
     return "penalties";
@@ -2697,6 +2974,10 @@ static void llama_sampler_penalties_apply(struct llama_sampler * smpl, llama_tok
 
     if ((ctx->penalty_last_n == 0) ||
         (ctx->penalty_repeat == 1.0f && ctx->penalty_freq == 0.0f && ctx->penalty_present == 0.0f)) {
+        return;
+    }
+
+    if (llama_opt301_dense_penalty_enabled() && llama_opt301_penalties_apply_dense(ctx, cur_p)) {
         return;
     }
 

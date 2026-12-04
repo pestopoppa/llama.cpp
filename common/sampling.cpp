@@ -1,6 +1,7 @@
 #include "sampling.h"
 #include "speculative-tree.h"
 #include "rng-poskey.h"
+#include "sampling-fast-topk.h"
 
 #include "common.h"
 #include "fit.h"
@@ -11,6 +12,7 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <climits>
 #include <cmath>
@@ -19,6 +21,7 @@
 #include <random>
 #include <unordered_map>
 #include <vector>
+#include "dspark-argmax.h"
 
 // the ring buffer works similarly to std::deque, but with a fixed capacity
 // TODO: deduplicate with llama-impl.h
@@ -130,6 +133,11 @@ struct common_sampler {
     std::mt19937 speculative_rng;
     uint64_t n_accepted = 0; // SPEC-RNG.1: absolute position (tokens accepted so far)
 
+    int fast_topk_k = 0; // OPT-149: > 0 when the chain starts (modulo provable no-ops) with top_k(fast_topk_k)
+    // OPT-170: >0 while a caller needs the full post-sampling candidate list (out_dists snapshots)
+    int fast_greedy_block = 0;
+    llama_token_data fast_greedy_cur = {};
+
     void reset() {
         prev.clear();
         n_accepted = 0;
@@ -161,8 +169,19 @@ struct common_sampler {
                 cur[i] = llama_token_data{sampled_ids[i], sampled_logits[i], 0.0f};
             }
         } else {
-            const auto * logits = llama_get_logits_ith(ctx, idx);
+            const auto * logits = llama_get_logits_ith_ro(ctx, idx);
             GGML_ASSERT(logits != nullptr);
+            // OPT-149: zero-copy fill with exactly the array the chain's leading top_k would leave
+            // (sorted, size k); top_k then is a no-op. Falls back on NaN / ties (see sampling-fast-topk.h).
+            if (fast_topk_k > 0 && opt149::enabled() && llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL) {
+                if (cur.size() < (size_t) fast_topk_k) {
+                    cur.resize(fast_topk_k);
+                }
+                if (opt149::fast_topk(logits, n_vocab, fast_topk_k, cur.data())) {
+                    cur_p = { cur.data(), (size_t) fast_topk_k, -1, true };
+                    return;
+                }
+            }
             cur.resize(n_vocab);
             for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
                 cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
@@ -444,6 +463,25 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
         /* .n_accepted       = */ 0,
     };
 
+    // OPT-149: eligible when nothing before top_k in the chain can change any logit
+    if (grmr == nullptr && rbudget == nullptr && params.mirostat == 0 && !params.has_logit_bias() &&
+        params.top_k >= 1 && params.top_k <= opt149::MAX_K) {
+        for (const auto type : params.samplers) {
+            if (type == COMMON_SAMPLER_TYPE_TOP_K) {
+                result->fast_topk_k = params.top_k;
+                break;
+            }
+            const bool noop =
+                (type == COMMON_SAMPLER_TYPE_PENALTIES && (params.penalty_last_n == 0 ||
+                    (params.penalty_repeat == 1.0f && params.penalty_freq == 0.0f && params.penalty_present == 0.0f))) ||
+                (type == COMMON_SAMPLER_TYPE_DRY && params.dry_multiplier == 0.0f) ||
+                (type == COMMON_SAMPLER_TYPE_TOP_N_SIGMA && params.top_n_sigma <= 0.0f);
+            if (!noop) {
+                break;
+            }
+        }
+    }
+
     return result;
 }
 
@@ -518,6 +556,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .speculative_seed = */ gsmpl->speculative_seed,
         /* .speculative_rng  = */ gsmpl->speculative_rng,
         /* .n_accepted       = */ gsmpl->n_accepted,
+        /* .fast_topk_k      = */ gsmpl->fast_topk_k,
     };
 }
 
@@ -574,6 +613,98 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     return gsmpl->chain;
 }
 
+// OPT-170: LLAMA_SAMPLER_FAST_GREEDY=1 (default OFF). For a provably greedy chain with top_k <= 0 (OPT-149
+// covers top_k > 0) skip the full-vocab copy into cur_p and take a single AVX-512 pass over the raw logits.
+// Engaged only when the row's maximum is unique, finite and NaN-free (common_argmax_unique_f32), so the pick
+// is independent of tie / NaN ordering in the chain; otherwise the normal path runs. cur_p is left as the
+// 1-element {id, logit, p = 1} array, which equals data[0] of the default chain's sorted candidates.
+static bool greedy_fast_params_ok(const common_params_sampling & p);
+
+static bool fast_greedy_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("LLAMA_SAMPLER_FAST_GREEDY");
+        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+}
+
+static std::atomic<uint64_t> g_fast_greedy_hits{0};
+
+// OPT-170: pure-greedy eligibility. The old guard required top_k <= 0 AND greedy_fast_params_ok (which needs
+// top_k > 0) and was therefore unreachable. Accept only chains whose result is the first strict maximum of the raw
+// logits: temp <= 0, no logit bias, no grammar (checked by caller), every other sampler a no-op or max-preserving.
+// Rows with ties/NaN/all -inf fall back (common_argmax_unique_f32 returns -1), so parity is exact. Callers that
+// read more than cur_p->data[0] (draft tree) must wrap sampling in common_sampler_fast_greedy_block.
+static bool fast_greedy_params_ok(const common_params_sampling & p) {
+    if (p.top_k > 0 || p.has_logit_bias() || p.mirostat != 0 || p.n_probs != 0) {
+        return false;
+    }
+    if (!(p.temp <= 0.0f) || !(p.dynatemp_range <= 0.0f)) {
+        return false;
+    }
+    bool has_temp = false;
+    for (const auto type : p.samplers) {
+        switch (type) {
+            case COMMON_SAMPLER_TYPE_PENALTIES:
+                if (!(p.penalty_last_n == 0 ||
+                      (p.penalty_repeat == 1.0f && p.penalty_freq == 0.0f && p.penalty_present == 0.0f))) { return false; }
+                break;
+            case COMMON_SAMPLER_TYPE_DRY:         if (p.dry_multiplier != 0.0f)      { return false; } break;
+            case COMMON_SAMPLER_TYPE_TOP_N_SIGMA: if (!(p.top_n_sigma <= 0.0f))      { return false; } break;
+            case COMMON_SAMPLER_TYPE_TOP_K:       break; // top_k <= 0: no-op
+            case COMMON_SAMPLER_TYPE_TYPICAL_P:   if (!(p.typ_p >= 1.0f))            { return false; } break;
+            case COMMON_SAMPLER_TYPE_TOP_P:       if (!std::isfinite(p.top_p))       { return false; } break;
+            case COMMON_SAMPLER_TYPE_MIN_P:       if (!std::isfinite(p.min_p))       { return false; } break;
+            case COMMON_SAMPLER_TYPE_XTC:         if (!(p.xtc_probability <= 0.0f))  { return false; } break;
+            case COMMON_SAMPLER_TYPE_TEMPERATURE: has_temp = true; break;
+            default: return false; // INFILL, ADAPTIVE_P, future samplers
+        }
+    }
+    return has_temp;
+}
+
+static llama_token fast_greedy_try(struct common_sampler * gsmpl, struct llama_context * ctx, int idx) {
+    if (gsmpl->fast_greedy_block > 0 || gsmpl->grmr != nullptr || gsmpl->rbudget != nullptr) {
+        return LLAMA_TOKEN_NULL;
+    }
+    const auto & p = gsmpl->params;
+    if (!fast_greedy_params_ok(p)) {
+        return LLAMA_TOKEN_NULL;
+    }
+    if (llama_get_sampled_probs_ith(ctx, idx) != nullptr || llama_get_sampled_logits_ith(ctx, idx) != nullptr ||
+        llama_get_sampled_token_ith(ctx, idx) != LLAMA_TOKEN_NULL) {
+        return LLAMA_TOKEN_NULL;
+    }
+    const float * logits = llama_get_logits_ith(ctx, idx);
+    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+    if (logits == nullptr || n_vocab <= 0) {
+        return LLAMA_TOKEN_NULL;
+    }
+    const int32_t arg = common_argmax_unique_f32(logits, n_vocab);
+    if (arg < 0 || !std::isfinite(logits[arg])) { // +Inf max: defer to scalar chain (softmax/assert parity)
+        return LLAMA_TOKEN_NULL;
+    }
+    gsmpl->fast_greedy_cur = llama_token_data{arg, logits[arg], 1.0f};
+    gsmpl->cur_p = { &gsmpl->fast_greedy_cur, 1, 0, true };
+    g_fast_greedy_hits.fetch_add(1, std::memory_order_relaxed);
+    return arg;
+}
+
+uint64_t common_sampler_fast_greedy_hits() { return g_fast_greedy_hits.load(std::memory_order_relaxed); }
+
+void common_sampler_fast_greedy_block(struct common_sampler * gsmpl, bool block) {
+    if (gsmpl) { gsmpl->fast_greedy_block += block ? 1 : -1; }
+}
+
+struct fast_greedy_block_guard {
+    common_sampler * g;
+    fast_greedy_block_guard(common_sampler * g, bool on) : g(on ? g : nullptr) { if (this->g) { this->g->fast_greedy_block++; } }
+    ~fast_greedy_block_guard() { if (g) { g->fast_greedy_block--; } }
+};
+
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
     llama_synchronize(ctx);
 
@@ -586,6 +717,13 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & rbudget = gsmpl->rbudget;
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+
+    if (fast_greedy_enabled()) {
+        id = fast_greedy_try(gsmpl, ctx, idx);
+        if (id != LLAMA_TOKEN_NULL) {
+            return id;
+        }
+    }
 
     gsmpl->set_logits(ctx, idx);
 
@@ -659,6 +797,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 }
 
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first, std::vector<std::vector<llama_token_data>> * out_dists) {
+    const fast_greedy_block_guard fg_guard(gsmpl, out_dists != nullptr);
     GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
 
     const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
@@ -885,6 +1024,41 @@ llama_token common_sampler_sample_device_greedy(struct common_sampler * gsmpl, s
     return common_sampler_sample(gsmpl, ctx, idx, false);
 }
 
+// OPT-55: see sampling.h. The chain built for {TOP_K (k > 0)} with no logit bias / mirostat is
+// [top_k, dist]; after top_k the array is sorted descending, so data[0] is the maximum logit. When
+// that maximum is unique and the row has no NaN, data[0] is fixed regardless of partial_sort's
+// tie order, and common_argmax_unique_f32 returns it from one scan of the raw logits.
+llama_token common_sampler_dspark_host_argmax(struct common_sampler * gsmpl, struct llama_context * ctx, int idx) {
+    static const int enabled = [] {
+        const char * e = getenv("LLAMA_DSPARK_HOST_ARGMAX");
+        return (e != nullptr && e[0] == '1') ? 1 : 0;
+    }();
+    if (!enabled || gsmpl == nullptr || gsmpl->grmr != nullptr || gsmpl->rbudget != nullptr) {
+        return LLAMA_TOKEN_NULL;
+    }
+    const auto & p = gsmpl->params;
+    if (p.mirostat != 0 || p.n_probs != 0 || p.has_logit_bias() || p.top_k <= 0 || p.top_k > 128 ||
+        p.samplers.size() != 1 || p.samplers[0] != COMMON_SAMPLER_TYPE_TOP_K) {
+        return LLAMA_TOKEN_NULL;
+    }
+
+    llama_synchronize(ctx);
+    if (llama_get_sampled_token_ith (ctx, idx) != LLAMA_TOKEN_NULL ||
+        llama_get_sampled_probs_ith (ctx, idx) != nullptr ||
+        llama_get_sampled_logits_ith(ctx, idx) != nullptr) {
+        return LLAMA_TOKEN_NULL;
+    }
+
+    const auto tm = gsmpl->tm();
+    const float * logits = llama_get_logits_ith_ro(ctx, idx);
+    if (logits == nullptr) {
+        return LLAMA_TOKEN_NULL;
+    }
+    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+    const int32_t arg = common_argmax_unique_f32(logits, n_vocab);
+    return arg < 0 ? LLAMA_TOKEN_NULL : (llama_token) arg;
+}
+
 llama_token common_sampler_greedy_fast_select(const struct common_params_sampling & params, const float * logits, int32_t n_vocab) {
     if (logits == nullptr || n_vocab <= 0 || !greedy_fast_params_ok(params)) {
         return LLAMA_TOKEN_NULL;
@@ -986,7 +1160,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_greedy_fast(
                 }
             }
 
-            const llama_token id = common_sampler_greedy_fast_select(gsmpl->params, llama_get_logits_ith(ctx, idx), n_vocab);
+            const llama_token id = common_sampler_greedy_fast_select(gsmpl->params, llama_get_logits_ith_ro(ctx, idx), n_vocab);
             if (id != LLAMA_TOKEN_NULL) {
                 if (n_fast) {
                     (*n_fast)++;
@@ -1049,10 +1223,20 @@ llama_token common_sampler_spec_reject_step(
     const auto & q = dists_i;
     GGML_ASSERT(q.ids.size() == q.probs.size());
 
+    static const std::atomic<int> lazy_map{[] {
+        const char * e = getenv("LLAMA_SPEC_VERIFY_LAZY_MAP");
+        return e != nullptr && strcmp(e, "1") == 0 ? 1 : 0;
+    }()};
+    const bool lazy = lazy_map.load(std::memory_order_relaxed) != 0;
     std::unordered_map<llama_token, float> q_probs;
-    q_probs.reserve(q.ids.size());
-    for (size_t j = 0; j < q.ids.size(); ++j) {
-        q_probs[q.ids[j]] += q.probs[j];
+    const auto fill_q_probs = [&] {
+        q_probs.reserve(q.ids.size());
+        for (size_t j = 0; j < q.ids.size(); ++j) {
+            q_probs[q.ids[j]] += q.probs[j];
+        }
+    };
+    if (!lazy) {
+        fill_q_probs();
     }
     const auto q_prob = [&](llama_token id) {
         const auto it = q_probs.find(id);
@@ -1061,7 +1245,16 @@ llama_token common_sampler_spec_reject_step(
 
     auto * p = common_sampler_get_candidates(gsmpl, false);
     float p_draft = 0.0f;
-    const float q_draft = q_prob(draft_tok);
+    float q_draft = 0.0f;
+    if (lazy) {
+        for (size_t j = 0; j < q.ids.size(); ++j) {
+            if (q.ids[j] == draft_tok) {
+                q_draft += q.probs[j];
+            }
+        }
+    } else {
+        q_draft = q_prob(draft_tok);
+    }
     for (size_t j = 0; j < p->size; ++j) {
         if (p->data[j].id == draft_tok) {
             p_draft = p->data[j].p;
@@ -1080,6 +1273,9 @@ llama_token common_sampler_spec_reject_step(
     }
     *accepted = false;
 
+    if (lazy) {
+        fill_q_probs();
+    }
     std::vector<float> residual(p->size);
     float residual_sum = 0.0f;
     for (size_t j = 0; j < p->size; ++j) {
@@ -1115,6 +1311,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(
         const std::vector<common_speculative_token_dist> & dists,
         bool grammar_first,
         std::vector<std::vector<llama_token_data>> * out_dists) {
+    const fast_greedy_block_guard fg_guard(gsmpl, out_dists != nullptr);
     GGML_ASSERT(idxs.size() == draft.size() + 1);
     GGML_ASSERT(dists.size() == draft.size());
 
@@ -1185,6 +1382,7 @@ std::vector<llama_token> common_sampler_tree_accept(
         int32_t * best,
         int64_t * n_alt,
         std::vector<std::vector<llama_token_data>> * out_dists) {
+    const fast_greedy_block_guard fg_guard(gsmpl, out_dists != nullptr);
     std::vector<llama_token> result;
     const bool use_q = dists != nullptr && !paths.empty() && dists->size() == paths[0]->size();
     llama_token bonus = LLAMA_TOKEN_NULL;

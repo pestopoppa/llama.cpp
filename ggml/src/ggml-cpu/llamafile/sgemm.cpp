@@ -609,13 +609,22 @@ class tinyBLAS {
         const int64_t jj_BN = (NB_BN - (NB_BN * SIZE_BN - xtiles));
         const int64_t nb_job = ytiles * NB_BN;
 
+        // OPT-280 (W59-02): GGML_CPU_SGEMM_STATIC_JOBS=1 (default OFF): static job=ith; job+=nth partition of the
+        // same tile grid -> no shared counter atomics and no counter-publication barrier. Identical tiles -> bit-exact.
+        static const bool static_jobs = [] { const char * e = getenv("GGML_CPU_SGEMM_STATIC_JOBS"); return e != nullptr && atoi(e) != 0; }();
+        const bool use_static = static_jobs && !params->use_ref;
+
         if (params->ith == 0) {
             GGML_ASSERT( jj_BN * SIZE_BN + (NB_BN - jj_BN) * (SIZE_BN - 1) == xtiles);
             // Every thread starts at ith, so the first unprocessed chunk is nth.  This save a bit of coordination right at the start.
-            ggml_threadpool_chunk_set(params->threadpool, params->nth);
+            if (!use_static) {
+                ggml_threadpool_chunk_set(params->threadpool, params->nth);
+            }
         }
 
-        ggml_barrier(params->threadpool);
+        if (!use_static) {
+            ggml_barrier(params->threadpool);
+        }
 
         int64_t job = params->ith;
         while (job < nb_job) {
@@ -641,7 +650,7 @@ class tinyBLAS {
                 GGML_ASSERT(jj == jj2);
             }
 
-            job = ggml_threadpool_chunk_add(params->threadpool, 1);
+            job = use_static ? job + params->nth : ggml_threadpool_chunk_add(params->threadpool, 1);
         }
 
         ggml_barrier(params->threadpool);

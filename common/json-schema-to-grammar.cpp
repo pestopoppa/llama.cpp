@@ -4,6 +4,8 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <map>
 #include <regex>
 #include <sstream>
@@ -299,7 +301,56 @@ static std::string replacePattern(const std::string & input, const std::regex & 
     return result;
 }
 
+// OPT-309 (W65-04): exact ASCII scans replacing fixed-pattern std::regex ops.
+static bool w65_schema_ascii_scan() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * s = getenv("LLAMA_W65_SCHEMA_ASCII_SCAN");
+        v = s && s[0] == '1' && s[1] == '\0';
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+static inline bool w65_is_rule_char(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-';
+}
+
+// Equivalent of regex_replace(s, "[^a-zA-Z0-9-]+", "-"): each maximal invalid run -> one '-'.
+static std::string w65_sanitize_rule_name(const std::string & s) {
+    std::string out;
+    out.reserve(s.size());
+    bool in_run = false;
+    for (unsigned char c : s) {
+        if (w65_is_rule_char(c)) {
+            out.push_back((char) c);
+            in_run = false;
+        } else if (!in_run) {
+            out.push_back('-');
+            in_run = true;
+        }
+    }
+    return out;
+}
+
 static std::string format_literal(const std::string & literal) {
+    if (w65_schema_ascii_scan()) {
+        std::string out;
+        out.reserve(literal.size() + 2);
+        out.push_back('"');
+        for (char c : literal) {
+            switch (c) {
+                case '\r': out += "\\r";  break;
+                case '\n': out += "\\n";  break;
+                case '"':  out += "\\\""; break;
+                case '\\': out += "\\\\"; break;
+                default:   out.push_back(c);
+            }
+        }
+        out.push_back('"');
+        return out;
+    }
     std::string escaped = replacePattern(literal, GRAMMAR_LITERAL_ESCAPE_RE, [&](const std::smatch & match) {
         char c = match.str()[0];
         return GRAMMAR_LITERAL_ESCAPES.at(c);
@@ -322,7 +373,7 @@ private:
     std::vector<std::string> _warnings;
 
     std::string _add_rule(const std::string & name, const std::string & rule) {
-        std::string esc_name = regex_replace(name, INVALID_RULE_CHARS_RE, "-");
+        std::string esc_name = w65_schema_ascii_scan() ? w65_sanitize_rule_name(name) : regex_replace(name, INVALID_RULE_CHARS_RE, "-");
         if (_rules.find(esc_name) == _rules.end() || _rules[esc_name] == rule) {
             _rules[esc_name] = rule;
             return esc_name;
@@ -627,7 +678,7 @@ private:
         auto it = ref.find('#');
         std::string ref_fragment = it != std::string::npos ? ref.substr(it + 1) : ref;
         static const std::regex nonalphanumeric_regex(R"([^a-zA-Z0-9-]+)");
-        std::string ref_name = "ref" + std::regex_replace(ref_fragment, nonalphanumeric_regex, "-");
+        std::string ref_name = "ref" + (w65_schema_ascii_scan() ? w65_sanitize_rule_name(ref_fragment) : std::regex_replace(ref_fragment, nonalphanumeric_regex, "-"));
         if (_rules.find(ref_name) == _rules.end() && _refs_being_resolved.find(ref) == _refs_being_resolved.end()) {
             _refs_being_resolved.insert(ref);
             json resolved = _refs[ref];
@@ -961,7 +1012,7 @@ public:
         if ((schema_type.is_null() || schema_type == "string") && schema.contains("pattern")) {
             return _visit_pattern(schema["pattern"], rule_name);
         }
-        if ((schema_type.is_null() || schema_type == "string") && std::regex_match(schema_format, std::regex("^uuid[1-5]?$"))) {
+        if ((schema_type.is_null() || schema_type == "string") && (w65_schema_ascii_scan() ? (schema_format.size() >= 4 && schema_format.size() <= 5 && schema_format.compare(0, 4, "uuid") == 0 && (schema_format.size() == 4 || (schema_format[4] >= '1' && schema_format[4] <= '5'))) : std::regex_match(schema_format, std::regex("^uuid[1-5]?$")))) {
             return _add_primitive(rule_name == "root" ? "root" : schema_format, PRIMITIVE_RULES.at("uuid"));
         }
         if ((schema_type.is_null() || schema_type == "string") && STRING_FORMAT_RULES.find(schema_format + "-string") != STRING_FORMAT_RULES.end()) {

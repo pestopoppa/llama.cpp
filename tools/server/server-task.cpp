@@ -9,6 +9,8 @@
 #include "sampling.h"
 #include "speculative.h"
 #include "server-common.h"
+#include <cstring>
+#include <ctime>
 
 using json = nlohmann::ordered_json;
 
@@ -178,6 +180,28 @@ common_chat_msg task_result_state::update_chat_msg(
         bool is_partial,
         std::vector<common_chat_msg_diff> & diffs,
         bool filter_tool_calls) {
+    // OPT-245: O(delta) fast path for the pure-content parser (no PEG parser definition => content(rest), no generation
+    // prompt): the parse result is exactly {role=assistant, content=generated_text}, so appending the delta and emitting
+    // it as the content diff is identical to the full re-parse + compute_diffs. Final (non-partial) parse always runs.
+    if (is_partial && !text_added.empty() && server_fast_stream_scan_enabled() &&
+            chat_parser_params.parser.empty() && chat_parser_params.generation_prompt.empty() &&
+            chat_msg.tool_calls.empty() && chat_msg.reasoning_content.empty() &&
+            chat_msg_visible.tool_calls.empty() && chat_msg_visible.reasoning_content.empty() &&
+            chat_msg.content.size() == generated_text.size() && chat_msg_visible.content.size() == generated_text.size() &&
+            (generated_text.empty() || chat_msg.role == "assistant")) {
+        generated_text += text_added;
+        chat_msg.role = "assistant";
+        chat_msg.content += text_added;
+        chat_msg_visible.role = "assistant";
+        chat_msg_visible.content += text_added;
+        if (!filter_tool_calls) {
+            diffs.clear();  // mirror `diffs = std::move(all_diffs)` of the slow path
+        }
+        common_chat_msg_diff d;
+        d.content_delta = text_added;
+        diffs.push_back(std::move(d));
+        return chat_msg;
+    }
     generated_text += text_added;
     auto msg_prv_copy = chat_msg_visible;
     //SRV_DBG("Parsing chat message: %s\n", generated_text.c_str());
@@ -1244,6 +1268,83 @@ json server_task_result_cmpl_partial::to_json_oaicompat_chat() {
     }
 
     return deltas;
+}
+
+bool server_task_result_cmpl_partial::to_sse_direct(std::string & out) {
+    GGML_ASSERT(is_updated && "update() must be called before to_sse_direct()");
+    if (is_begin || res_type != TASK_RESPONSE_TYPE_OAI_CHAT || !server_fast_sse_delta_enabled()) {
+        return false;
+    }
+    return to_sse_oaicompat_chat_direct(out);
+}
+
+// Byte-identical to format_oai_sse(to_json_oaicompat_chat()) for the ordinary case: not the first chunk,
+// no progress, no logprobs, no timings, and every diff is plain content / reasoning text (no tool call).
+// Anything else (or invalid UTF-8 needing replacement) returns false -> nlohmann::json fallback.
+bool server_task_result_cmpl_partial::to_sse_oaicompat_chat_direct(std::string & out) {
+    const bool first = n_decoded == 1;
+    if (first || is_progress || !prob_output.probs.empty() || timings.prompt_n >= 0 || oaicompat_msg_diffs.empty()) {
+        return false;
+    }
+    size_t need = 0;
+    for (const auto & diff : oaicompat_msg_diffs) {
+        if (diff.tool_call_index != std::string::npos) {
+            return false;
+        }
+        need += diff.content_delta.size() + diff.reasoning_content_delta.size();
+    }
+
+    const std::time_t t = std::time(0);
+    const char * fp = llama_build_info();
+
+    // per-event invariant tail: ,"created":T,"id":...,"model":...,"system_fingerprint":...,"object":"chat.completion.chunk"}
+    std::string tail;
+    tail.reserve(160 + oaicompat_cmpl_id.size() + oaicompat_model.size());
+    tail += "}}],\"created\":";
+    tail += std::to_string((long long) t);
+    tail += ",\"id\":";
+    if (!server_json_append_string(tail, oaicompat_cmpl_id.data(), oaicompat_cmpl_id.size())) {
+        return false;
+    }
+    tail += ",\"model\":";
+    if (!server_json_append_string(tail, oaicompat_model.data(), oaicompat_model.size())) {
+        return false;
+    }
+    tail += ",\"system_fingerprint\":";
+    if (!server_json_append_string(tail, fp, std::strlen(fp))) {
+        return false;
+    }
+    tail += ",\"object\":\"chat.completion.chunk\"}\n\n";
+
+    std::string head = "data: {\"choices\":[{\"finish_reason\":null,\"index\":";
+    head += std::to_string(index);
+    head += ",\"delta\":{";
+
+    std::string res;
+    res.reserve(oaicompat_msg_diffs.size() * (head.size() + tail.size() + 48) + need + need / 8);
+    for (const auto & diff : oaicompat_msg_diffs) {
+        res += head;
+        bool sep = false;
+        if (!diff.reasoning_content_delta.empty()) {
+            res += "\"reasoning_content\":";
+            if (!server_json_append_string(res, diff.reasoning_content_delta.data(), diff.reasoning_content_delta.size())) {
+                return false;
+            }
+            sep = true;
+        }
+        if (!diff.content_delta.empty()) {
+            if (sep) {
+                res += ',';
+            }
+            res += "\"content\":";
+            if (!server_json_append_string(res, diff.content_delta.data(), diff.content_delta.size())) {
+                return false;
+            }
+        }
+        res += tail;
+    }
+    out = std::move(res);
+    return true;
 }
 
 json server_task_result_cmpl_partial::to_json_oaicompat_resp() {

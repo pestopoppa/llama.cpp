@@ -11,11 +11,13 @@
 
 #if defined IQK_IMPLEMENT
 
+#include <atomic>
 #include <cstring>
 #include <cstdlib>
 #include <type_traits>
 #include <vector>
 #include <algorithm>
+#include <atomic>
 
 #include "ggml-impl.h"
 #include "ggml-cpu-impl.h"
@@ -54,7 +56,68 @@
 // For fp16/fp32 matri multiplications tiling is used to improve
 // performance.
 
+#if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
+void iqk_nvfp4_panel(int n, const void * vx, size_t bx, const DataInfo& info, int nx, int ny);
+
+static bool iqk_nvfp4_panel_enabled() {
+    static std::atomic<int> enabled{-1};
+    int value = enabled.load(std::memory_order_relaxed);
+    if (value < 0) {
+        const char * s = std::getenv("GGML_IQK_NVFP4_PANEL");
+        value = s && std::atoi(s) == 1;
+        enabled.store(value, std::memory_order_relaxed);
+    }
+    return value != 0;
+}
+
+// OPT-241: GGML_IQK_NVFP4_PREFILL_TILE=1 decode-once NVFP4 prefill tile (ny >= 16). Default OFF.
+void iqk_nvfp4_prefill_tile(int n, const void * vx, size_t bx, const DataInfo& info, int nx, int ny);
+
+static bool iqk_nvfp4_prefill_tile_enabled() {
+    static std::atomic<int> enabled{-1};
+    int value = enabled.load(std::memory_order_relaxed);
+    if (value < 0) {
+        const char * s = std::getenv("GGML_IQK_NVFP4_PREFILL_TILE");
+        value = s != nullptr && std::atoi(s) == 1;
+        enabled.store(value, std::memory_order_relaxed);
+    }
+    return value != 0;
+}
+#endif
+
 namespace {
+
+// OPT-95: GGML_IQK_Q6_K_R16U_ZMM=1 repacks Q6_K (ny >= 64) to Q8_0_R16U via a direct ZMM converter
+// instead of the YMM Q8_0_R8 path. Default OFF.
+static bool iqk_q6_k_r16u_enabled() {
+#if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
+    static std::atomic<int> enabled{-1};
+    int value = enabled.load(std::memory_order_relaxed);
+    if (value < 0) {
+        const char * s = std::getenv("GGML_IQK_Q6_K_R16U_ZMM");
+        value = s != nullptr && std::atoi(s) == 1;
+        enabled.store(value, std::memory_order_relaxed);
+    }
+    return value != 0;
+#else
+    return false;
+#endif
+}
+
+static bool iqk_iq4_nl_r16u_enabled() {
+#if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
+    static std::atomic<int> enabled{-1};
+    int value = enabled.load(std::memory_order_relaxed);
+    if (value < 0) {
+        const char * s = std::getenv("GGML_IQK_IQ4_NL_R16U");
+        value = s != nullptr && std::atoi(s) == 1;
+        enabled.store(value, std::memory_order_relaxed);
+    }
+    return value != 0;
+#else
+    return false;
+#endif
+}
 
 // INF-70 GDN-ROWEXACT: small-batch row-exact mode. For 1 < Ny <= N the Ny activation rows are
 // multiplied one at a time with the Ny=1 kernel (funcs[0]) inside the existing 64-row x tiles, so
@@ -76,9 +139,83 @@ static inline bool iqk_dequant_enabled() {
     return f != 0;
 }
 
+static inline bool iqk_iq23_repack_enabled() {
+    static const bool enabled = []() {
+        const char * s = std::getenv("GGML_IQK_IQ23_REPACK");
+        return s && std::atoi(s) != 0;
+    }();
+    return enabled;
+}
+
+// OPT-79: opt-in Q8_K_R16 repack for IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS at Ny >= 32 (default OFF).
+static inline bool iqk_iq2xxs_repack_enabled() {
+    static std::atomic<int> enabled{-1};
+    int value = enabled.load(std::memory_order_relaxed);
+    if (value < 0) {
+        const char * s = std::getenv("GGML_IQK_IQ2XXS_REPACK");
+        value = s && std::atoi(s) == 1;
+        enabled.store(value, std::memory_order_relaxed);
+    }
+    return value != 0;
+}
+// OPT-79: opt-in Q4_0/Q5_0 -> Q8_0_R16U (ZMM) repack at Ny >= 32 (default OFF).
+static inline bool iqk_q4_0_r16u_enabled() {
+    static std::atomic<int> enabled{-1};
+    int value = enabled.load(std::memory_order_relaxed);
+    if (value < 0) {
+        const char * s = std::getenv("GGML_IQK_Q4_0_R16U");
+        value = s && std::atoi(s) == 1;
+        enabled.store(value, std::memory_order_relaxed);
+    }
+    return value != 0;
+}
+#ifdef __AVX512F__
+static inline bool iqk_kq_prefill_r16u_enabled() {
+    static std::atomic<int> enabled{-1};
+    int value = enabled.load(std::memory_order_relaxed);
+    if (value < 0) {
+        const char * s = std::getenv("GGML_IQK_KQ_PREFILL_R16U");
+        value = s && std::atoi(s) == 1;
+        enabled.store(value, std::memory_order_relaxed);
+    }
+    return value != 0;
+}
+#endif
+
+// CPU-NT-WEIGHT-STREAM (autokernel-akx-program.md, triage 2026-11-24): GGML_IQK_PREFETCH_NTA=<bytes>
+// issues prefetchnta over the decode-path weight stream <bytes> ahead of the rows about to be
+// consumed, so single-use weight lines are not allocated into L3 and stop evicting the reused
+// KV / GDN-state / activation working set. Unset or 0 = off (bit-identical upstream path).
+// Loads only: the kernels and their per-row instruction sequence are unchanged, so numerics are
+// unchanged; the decode GEMV is just called in k_nta_rows-row chunks instead of one call.
+static inline long iqk_prefetch_nta_distance() {
+    static long d = -1;
+    if (d < 0) {
+        const char * s = getenv("GGML_IQK_PREFETCH_NTA");
+        long v = s ? atol(s) : 0;
+        d = v > 0 ? v : 0;
+    }
+    return d;
+}
+static inline void iqk_prefetch_nta_range(const char * base, size_t total, size_t beg, size_t end) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (beg >= total) return;
+    if (end > total) end = total;
+    for (size_t off = beg & ~size_t(63); off < end; off += 64) {
+        _mm_prefetch(base + off, _MM_HINT_NTA);
+    }
+#else
+    (void)base; (void)total; (void)beg; (void)end;
+#endif
+}
+
 struct MulMat {
     std::array<mul_mat_t, IQK_MAX_NY> funcs = {};
     mul_mat_t func16 = nullptr;
+#if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
+    bool nvfp4_panel = false;
+    bool nvfp4_prefill_tile = false;
+#endif
     inline void mul_mat_NxM(int n, const void * vx, size_t bx, DataInfo& info, int nrc_x, int nrc_y) {
 #ifdef __aarch64__
         constexpr int k_x_step = 64; //8192; // Tiling does not seem to help on my M2 Max (but difference to tiling is small)
@@ -99,6 +236,19 @@ struct MulMat {
             info.cur_y = nrc_y;
             return;
         }
+#if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
+        const int panel_ny = nrc_y - info.cur_y;
+        if (nvfp4_prefill_tile && panel_ny >= 16 && n > 0 && n % 128 == 0) {
+            iqk_nvfp4_prefill_tile(n, vx, bx, info, nrc_x, panel_ny);
+            info.cur_y = nrc_y;
+            return;
+        }
+        if (nvfp4_panel && panel_ny >= 16 && panel_ny % 8 == 0 && n % 128 == 0) {
+            iqk_nvfp4_panel(n, vx, bx, info, nrc_x, panel_ny);
+            info.cur_y = nrc_y;
+            return;
+        }
+#endif
         if (func16 && nrc_y >= 16) {
             int n_step = (nrc_y - info.cur_y)/16;
             for (int ix = 0; ix < nrc_x; ix += k_x_step) {
@@ -154,9 +304,23 @@ struct MulMat {
         }
         n_left = nrc_y - info.cur_y;
         if (n_left > 0) {
-            funcs[n_left-1](n, vx, bx, info, nrc_x);
+            if (const long nta = iqk_prefetch_nta_distance(); nta > 0 && nrc_x > k_nta_rows) {
+                const char * cx = (const char *)vx;
+                const size_t total = (size_t)nrc_x*bx;
+                for (int ix = 0; ix < nrc_x; ix += k_nta_rows) {
+                    const int this_nrc_x = ix + k_nta_rows <= nrc_x ? k_nta_rows : nrc_x - ix;
+                    const size_t beg = (size_t)ix*bx, end = beg + (size_t)this_nrc_x*bx;
+                    iqk_prefetch_nta_range(cx, total, beg + (size_t)nta, end + (size_t)nta);
+                    auto this_info = info;
+                    this_info.s += ix;
+                    funcs[n_left-1](n, (const void *)(cx + beg), bx, this_info, this_nrc_x);
+                }
+            } else {
+                funcs[n_left-1](n, vx, bx, info, nrc_x);
+            }
         }
     }
+    static constexpr int k_nta_rows = 16;
     inline static void gelu(int n, const float * src, float * dst);
     inline static void relu(int n, const float * src, float * dst);
     inline static void silu(int n, const float * src, float * dst);
@@ -285,7 +449,7 @@ struct MulMat {
         }
     }
     static bool prepare(int typeA, int typeB, int ne00, MulMat& mm, int Ny);
-    static inline ggml_type is_dequant_better(ggml_type type, int nrc_y) {
+    static inline ggml_type is_dequant_better(ggml_type type, int nrc_y, int typeB = GGML_TYPE_Q8_2_X4) {
         // INF-70: the GGML_IQK_DEQUANT=0 kill-switch must gate BOTH SIMD arms, not just
         // __AVX2__. Lifted above the #ifdef so there is exactly one guard, no duplication.
         if (!iqk_dequant_enabled()) return type;
@@ -294,6 +458,18 @@ struct MulMat {
         auto q8_k_type = GGML_TYPE_Q8_K_R16;
 #else
         auto q8_k_type = GGML_TYPE_Q8_K_R8;
+#endif
+#if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
+        // OPT-79: Q4_0 1.18-1.60x at ny >= 32; Q5_0 0.94-1.10x at ny = 32 -> threshold 64 (1.12-1.53x).
+        if (((type == GGML_TYPE_Q4_0 && nrc_y >= 32) || (type == GGML_TYPE_Q5_0 && nrc_y >= 64)) &&
+            (typeB == GGML_TYPE_Q8_2_X4 || typeB == GGML_TYPE_Q8_2_X4_H) && iqk_q4_0_r16u_enabled()) {
+            return GGML_TYPE_Q8_0_R16U;
+        }
+        // Requantization only amortizes at large batches; Q6_K already has a fast R8 converter.
+        if (typeB == GGML_TYPE_Q8_2_X4 && nrc_y >= 256 && iqk_kq_prefill_r16u_enabled() &&
+            (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K)) {
+            return GGML_TYPE_Q8_0_R16U;
+        }
 #endif
         switch (int(type)) {
             // The native iquant-to-repacked-Q8 converters produce incorrect
@@ -313,17 +489,14 @@ struct MulMat {
                 }();
                 return (repack_on && nrc_y >= 32) ? q8_k_type : type;
             }
+            // OPT-79 (GGML_IQK_IQ2XXS_REPACK=1): Q8_K_R16 now matches direct (NMSE vs fp32 <= 1e-4);
+            // Zen-5 1T 1.5-3.5x at ny >= 64; IQ2_XXS/XS/S only ~0.9-1.2x at ny = 32 -> threshold 64.
             case GGML_TYPE_IQ2_XXS:
             case GGML_TYPE_IQ2_XS:
             case GGML_TYPE_IQ2_S:
-            case GGML_TYPE_IQ3_XXS: {
-                // NEW-6(b): opt-in (default OFF) Q8_K_R16 repack for IQ2/IQ3_XXS families.
-                static const bool iq23_repack_on = []() {
-                    const char * s = std::getenv("GGML_IQK_IQ23_REPACK");
-                    return (s != nullptr && s[0] != '\0' && std::atoi(s) != 0);
-                }();
-                return (iq23_repack_on && nrc_y >= 32) ? q8_k_type : type;
-            }
+                return (iqk_iq23_repack_enabled() && nrc_y >= 32) || (iqk_iq2xxs_repack_enabled() && nrc_y >= 64) ? q8_k_type : type;
+            case GGML_TYPE_IQ3_XXS:
+                return ((iqk_iq23_repack_enabled() || iqk_iq2xxs_repack_enabled()) && nrc_y >= 32) ? q8_k_type : type;
             case GGML_TYPE_IQ1_S  : return nrc_y >= 32 ? q8_k_type : type;
             case GGML_TYPE_IQ1_M  : return nrc_y >= 32 ? q8_k_type : type;
             case GGML_TYPE_Q2_K   : return nrc_y >= 32 ? q8_k_type : type;
@@ -331,9 +504,13 @@ struct MulMat {
             // iqk port: dequant/repack path RE-ENABLED — the crash was an OOB type_traits[]
             // read from passing these ik-only dequant targets to v6's ggml_row_size; fixed
             // by routing the dequant row-size through iqk_row_size() (see call sites below).
-            case GGML_TYPE_Q4_K   : return nrc_y >= 32 ? GGML_TYPE_Q8_1    : type;
-            case GGML_TYPE_Q5_K   : return nrc_y >= 32 ? GGML_TYPE_Q8_1    : type;
-            case GGML_TYPE_Q6_K   : return nrc_y >= 64 ? GGML_TYPE_Q8_0_R8 : type;
+            // These converters emit Q8_1, not Q8_K repack storage.
+            case GGML_TYPE_Q4_K   : return nrc_y >= 32 && typeB == GGML_TYPE_Q8_2_X4 ? GGML_TYPE_Q8_1 : type;
+            case GGML_TYPE_Q5_K   : return nrc_y >= 32 && typeB == GGML_TYPE_Q8_2_X4 ? GGML_TYPE_Q8_1 : type;
+            case GGML_TYPE_Q6_K   : return nrc_y >= 64
+                                           ? ((iqk_q6_k_r16u_enabled() && (typeB == GGML_TYPE_Q8_2_X4 || typeB == GGML_TYPE_Q8_2_X4_H))
+                                              ? GGML_TYPE_Q8_0_R16U : GGML_TYPE_Q8_0_R8)
+                                           : type;
             case GGML_TYPE_IQ2_KS : return nrc_y >= 32 ? q8_k_type : type;
             case GGML_TYPE_IQ2_K  : return nrc_y >= 32 ? q8_k_type : type;
             case GGML_TYPE_IQ2_KL : return nrc_y >= 32 ? q8_k_type : type;
@@ -350,7 +527,8 @@ struct MulMat {
             case GGML_TYPE_Q5_0   : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
             case GGML_TYPE_Q5_1   : return nrc_y >= 32 ? GGML_TYPE_Q8_1    : type;
             case GGML_TYPE_Q6_0   : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
-            case GGML_TYPE_IQ4_NL : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
+            case GGML_TYPE_IQ4_NL : return (iqk_iq4_nl_r16u_enabled() && typeB == GGML_TYPE_Q8_2_X4_H && nrc_y >= 32)
+                                           ? GGML_TYPE_Q8_0_R16U : (nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type);
             case GGML_TYPE_MXFP4  : return (iqk_mxfp4_zmm_enabled() && nrc_y >= 32) ? GGML_TYPE_Q8_0_R16U
                                            : (nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type);
             case GGML_TYPE_NVFP4  : return type; // Wave16: 16-elem UE4M3 sub-blocks stay direct (zero-spill ZMM nyN<8>)
@@ -389,7 +567,8 @@ struct MulMat {
             case GGML_TYPE_Q8_0   : return iqk_q8_0_zmm_enabled()
                                                ? (nrc_y >= iqk_q8_0_zmm_repack_min_ny() ? GGML_TYPE_Q8_0_R16U : type)
                                                : (nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type);
-            case GGML_TYPE_IQ4_NL : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
+            case GGML_TYPE_IQ4_NL : return (iqk_iq4_nl_r16u_enabled() && typeB == GGML_TYPE_Q8_2_X4_H && nrc_y >= 32)
+                                           ? GGML_TYPE_Q8_0_R16U : (nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type);
             case GGML_TYPE_MXFP4  : return (iqk_mxfp4_zmm_enabled() && nrc_y >= 32) ? GGML_TYPE_Q8_0_R16U
                                            : (nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type);
             case GGML_TYPE_NVFP4  : return type; // Wave16: 16-elem UE4M3 sub-blocks stay direct (zero-spill ZMM nyN<8>)
@@ -523,6 +702,71 @@ bool iqk_convert_repack(int typeA, int dequant_type, int n, const void * vx, siz
         return true;
     }
 
+#if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
+    // OPT-79: Q4_0/Q5_0 codes are exact in int8 with the same fp16 scale -> lossless Q8_0.
+    if (dequant_type == GGML_TYPE_Q8_0_R16U && (typeA == GGML_TYPE_Q4_0 || typeA == GGML_TYPE_Q5_0)) {
+        GGML_ASSERT(nrc_x % 16 == 0 && n % QK8_0 == 0);
+        const int nb = n / QK8_0;
+        const size_t row_size = ggml_row_size(GGML_TYPE_Q8_0, n);
+        std::vector<block_q8_0> q8(16 * nb);
+        for (int ix = 0; ix < nrc_x; ix += 16) {
+            for (int r = 0; r < 16; ++r) {
+                const char * src = (const char *) vx + (ix + r) * bx;
+                block_q8_0 * dst = q8.data() + r * nb;
+                if (typeA == GGML_TYPE_Q4_0) {
+                    const block_q4_0 * x = (const block_q4_0 *) src;
+                    for (int ib = 0; ib < nb; ++ib) {
+                        dst[ib].d = x[ib].d;
+                        for (int j = 0; j < QK4_0/2; ++j) {
+                            dst[ib].qs[j]           = int8_t(x[ib].qs[j] & 0x0F) - 8;
+                            dst[ib].qs[j + QK4_0/2] = int8_t(x[ib].qs[j] >>   4) - 8;
+                        }
+                    }
+                } else {
+                    const block_q5_0 * x = (const block_q5_0 *) src;
+                    for (int ib = 0; ib < nb; ++ib) {
+                        uint32_t qh; std::memcpy(&qh, x[ib].qh, sizeof(qh));
+                        dst[ib].d = x[ib].d;
+                        for (int j = 0; j < QK5_0/2; ++j) {
+                            const int h0 = ((qh >> j) << 4) & 0x10;
+                            const int h1 = (qh >> (j + 12)) & 0x10;
+                            dst[ib].qs[j]           = int8_t(((x[ib].qs[j] & 0x0F) | h0) - 16);
+                            dst[ib].qs[j + QK5_0/2] = int8_t(((x[ib].qs[j] >>   4) | h1) - 16);
+                        }
+                    }
+                }
+            }
+            iqk_convert_q80_q80_r16u(n, q8.data(), row_size, (char *) vy + ix * row_size, 16);
+        }
+        return true;
+    }
+    if (dequant_type == GGML_TYPE_Q8_0_R16U &&
+        (typeA == GGML_TYPE_Q4_K || typeA == GGML_TYPE_Q5_K)) {
+        GGML_ASSERT(nrc_x % 16 == 0);
+        std::vector<float> row(n);
+        const size_t row_size = ggml_row_size(GGML_TYPE_Q8_0, n);
+        std::vector<block_q8_0> q8(16 * (n / QK8_0));
+        const auto dequantize = ggml_get_type_traits(ggml_type(typeA))->to_float;
+        for (int ix = 0; ix < nrc_x; ix += 16) {
+            for (int r = 0; r < 16; ++r) {
+                dequantize((const char *) vx + (ix + r) * bx, row.data(), n);
+                quantize_row_q8_0(row.data(), q8.data() + r * (n / QK8_0), n);
+            }
+            iqk_convert_q80_q80_r16u(n, q8.data(), row_size,
+                (char *) vy + ix * row_size, 16);
+        }
+        return true;
+    }
+    if (dequant_type == GGML_TYPE_Q8_0_R16U && typeA == GGML_TYPE_IQ4_NL) {
+        iqk_convert_iq4_nl_q80_r16u(n, vx, bx, vy, nrc_x);
+        return true;
+    }
+    if (dequant_type == GGML_TYPE_Q8_0_R16U && typeA == GGML_TYPE_Q6_K) {
+        iqk_convert_q6_k_q80_r16u(n, vx, bx, vy, nrc_x);
+        return true;
+    }
+#endif
+
     switch (typeA) {
         //case GGML_TYPE_F16:
         //case GGML_TYPE_F32:
@@ -623,6 +867,40 @@ static bool iqk_skinny_balance_enabled() {
     return e;
 }
 
+// OPT-238 (GGML_IQK_PREFILL_Y_BLOCK=1, default OFF): in the dense dequant/repack prefill GEMM,
+// repack a larger weight panel and sweep Ny in L2-resident column blocks so each activation block
+// is fetched from L3 once per panel. Per-output dot products are unchanged.
+// Tuning: GGML_IQK_PREFILL_Y_BLOCK_XSTEP (panel rows, default 128), _NY (y block, default 64).
+static int iqk_prefill_y_block_enabled() {
+    static const std::atomic<int> enabled{[]() {
+        const char * s = std::getenv("GGML_IQK_PREFILL_Y_BLOCK");
+        return s != nullptr && std::strcmp(s, "1") == 0 ? 1 : 0;
+    }()};
+    return enabled.load(std::memory_order_relaxed);
+}
+static int iqk_prefill_y_block_param(const char * name, int def, int mult) {
+    const char * s = std::getenv(name);
+    if (!s || !*s) return def;
+    constexpr int limit = 4096;
+    int v = 0;
+    for (; *s; ++s) {
+        if (*s < '0' || *s > '9') return def;
+        v = std::min(limit, v * 10 + (*s - '0'));
+    }
+    return (std::max(v, mult) / mult) * mult;
+}
+
+static bool iqk_skinny_repack_reuse_enabled() {
+    static std::atomic<int> enabled{-1};
+    int value = enabled.load(std::memory_order_relaxed);
+    if (value < 0) {
+        const char * s = std::getenv("GGML_IQK_SKINNY_REPACK_REUSE");
+        value = s != nullptr && std::atoi(s) == 1;
+        enabled.store(value, std::memory_order_relaxed);
+    }
+    return value != 0;
+}
+
 static bool iqk_mul_mat_impl(long Nx, long Ny, long ne00,
         int typeA, const void * A, long strideA,
         int typeB, const void * B, long strideB,
@@ -669,9 +947,11 @@ static bool iqk_mul_mat_impl(long Nx, long Ny, long ne00,
         MulMat mm_r16u;
         const bool r16u_q8_ok    = (typeA == GGML_TYPE_Q8_0  && iqk_q8_0_zmm_enabled()  && Ny >= iqk_q8_0_zmm_repack_min_ny());
         const bool r16u_mxfp4_ok = (typeA == GGML_TYPE_MXFP4 && iqk_mxfp4_zmm_enabled() && Ny >= 32);
-        const bool use_r16u_skinny = !rowexact && (r16u_q8_ok || r16u_mxfp4_ok) &&
+        const bool r16u_iq4_nl_ok = typeA == GGML_TYPE_IQ4_NL && iqk_iq4_nl_r16u_enabled() &&
+            iqk_dequant_enabled() && typeB == GGML_TYPE_Q8_2_X4_H && Ny >= 32;
+        const bool use_r16u_skinny = !rowexact && (r16u_q8_ok || r16u_mxfp4_ok || r16u_iq4_nl_ok) &&
             MulMat::prepare(GGML_TYPE_Q8_0_R16U, typeB, ne00, mm_r16u, Ny);
-        const int    r16u_min_ny = r16u_mxfp4_ok ? 32 : iqk_q8_0_zmm_repack_min_ny();
+        const int    r16u_min_ny = (r16u_mxfp4_ok || r16u_iq4_nl_ok) ? 32 : iqk_q8_0_zmm_repack_min_ny();
         const size_t r16u_row_sz = use_r16u_skinny ? iqk_row_size(GGML_TYPE_Q8_0_R16U, ne00) : 0;
 
         // Wave 19C: Skinny-branch Q8_K_R16 (or Q8_K_R8) repack for IQ4_XS and IQ3_S when Nx/nth < 32
@@ -703,32 +983,54 @@ static bool iqk_mul_mat_impl(long Nx, long Ny, long ne00,
             MulMat::prepare(q8k_skinny_type, typeB, ne00, mm_q8k_skinny, Ny);
         const size_t q8k_skinny_row_sz = use_q8k_skinny ? iqk_row_size(q8k_skinny_type, ne00) : 0;
 
-        for (int itile = ith; itile < ntile; itile += nth) {
-            int iy = (itile / ntile_x) * min_step;
+        int y_group = 1;
+        if (use_r16u_skinny && r16u_min_ny <= min_step && iqk_skinny_repack_reuse_enabled()) {
+            // Keep every worker busy; retain two tasks each on larger grids.
+            const int min_tasks = std::min<int64_t>(ntile, ntile >= 4LL * nth ? 2LL * nth : nth);
+            for (int g = 2; g <= std::min(8, ntile_y); ++g) {
+                if (ntile_x * ((ntile_y + g - 1) / g) >= min_tasks) y_group = g;
+            }
+        }
+        const int ngroup_y = (ntile_y + y_group - 1) / y_group;
+        const int ntask = ntile_x * ngroup_y;
+        for (int itile = ith; itile < ntask; itile += nth) {
+            const int first_y = (itile / ntile_x) * y_group;
+            bool repacked = false;
             int ix = (itile % ntile_x) * min_step;
             int nrc_x = std::min<int>(min_step, Nx - ix);
-            int nrc_y = std::min<int>(min_step, Ny - iy);
-            DataInfo info{C + ix, (const char *)B, (size_t)stride_C, row_size_qy, iy, 1, nullptr, 0};
-            info.allow_rowexact = rowexact;
-            if (use_r16u_skinny && (nrc_x & 15) == 0 && nrc_y >= r16u_min_ny) {
-                auto & f = thread_local_work_buffer();
-                if (f.size() < r16u_row_sz * (size_t) nrc_x) f.resize(r16u_row_sz * (size_t) nrc_x);
-                if (r16u_mxfp4_ok) {
-                    iqk_convert_mxfp4_q80_r16u(ne00, (const char *)A + ix*row_size_qx, row_size_qx, f.data(), nrc_x);
-                } else {
-                    iqk_convert_q80_q80_r16u(ne00, (const char *)A + ix*row_size_qx, row_size_qx, f.data(), nrc_x);
-                }
-                mm_r16u.mul_mat_NxM(ne00, f.data(), r16u_row_sz, info, nrc_x, iy + nrc_y);
-            } else if (use_q8k_skinny && (nrc_x % q8k_skinny_nr) == 0 && nrc_y >= q8k_skinny_min_ny) {
-                auto & f = thread_local_work_buffer();
-                if (f.size() < q8k_skinny_row_sz * (size_t) nrc_x) f.resize(q8k_skinny_row_sz * (size_t) nrc_x);
-                if (iqk_convert_repack(typeA, q8k_skinny_type, ne00, (const char *)A + ix*row_size_qx, row_size_qx, f.data(), ne00, nrc_x)) {
-                    mm_q8k_skinny.mul_mat_NxM(ne00, f.data(), q8k_skinny_row_sz, info, nrc_x, iy + nrc_y);
+            for (int iy_tile = first_y; iy_tile < std::min(first_y + y_group, ntile_y); ++iy_tile) {
+                int iy = iy_tile * min_step;
+                int nrc_y = std::min<int>(min_step, Ny - iy);
+                DataInfo info{C + ix, (const char *)B, (size_t)stride_C, row_size_qy, iy, 1, nullptr, 0};
+                info.allow_rowexact = rowexact;
+                if (use_r16u_skinny && (nrc_x & 15) == 0 && nrc_y >= r16u_min_ny) {
+                    auto & f = thread_local_work_buffer();
+                    if (!repacked) {
+                        if (f.size() < r16u_row_sz * (size_t) nrc_x) f.resize(r16u_row_sz * (size_t) nrc_x);
+#if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
+                        if (r16u_iq4_nl_ok) {
+                            iqk_convert_iq4_nl_q80_r16u(ne00, (const char *)A + ix*row_size_qx, row_size_qx, f.data(), nrc_x);
+                        } else
+#endif
+                        if (r16u_mxfp4_ok) {
+                            iqk_convert_mxfp4_q80_r16u(ne00, (const char *)A + ix*row_size_qx, row_size_qx, f.data(), nrc_x);
+                        } else {
+                            iqk_convert_q80_q80_r16u(ne00, (const char *)A + ix*row_size_qx, row_size_qx, f.data(), nrc_x);
+                        }
+                        repacked = true;
+                    }
+                    mm_r16u.mul_mat_NxM(ne00, f.data(), r16u_row_sz, info, nrc_x, iy + nrc_y);
+                } else if (use_q8k_skinny && (nrc_x % q8k_skinny_nr) == 0 && nrc_y >= q8k_skinny_min_ny) {
+                    auto & f = thread_local_work_buffer();
+                    if (f.size() < q8k_skinny_row_sz * (size_t) nrc_x) f.resize(q8k_skinny_row_sz * (size_t) nrc_x);
+                    if (iqk_convert_repack(typeA, q8k_skinny_type, ne00, (const char *)A + ix*row_size_qx, row_size_qx, f.data(), ne00, nrc_x)) {
+                        mm_q8k_skinny.mul_mat_NxM(ne00, f.data(), q8k_skinny_row_sz, info, nrc_x, iy + nrc_y);
+                    } else {
+                        mm.mul_mat_NxM(ne00, (const char *)A + ix*row_size_qx, row_size_qx, info, nrc_x, iy + nrc_y);
+                    }
                 } else {
                     mm.mul_mat_NxM(ne00, (const char *)A + ix*row_size_qx, row_size_qx, info, nrc_x, iy + nrc_y);
                 }
-            } else {
-                mm.mul_mat_NxM(ne00, (const char *)A + ix*row_size_qx, row_size_qx, info, nrc_x, iy + nrc_y);
             }
         }
         return true;
@@ -737,7 +1039,7 @@ static bool iqk_mul_mat_impl(long Nx, long Ny, long ne00,
     int npt = (Nx + nth - 1)/nth;
 
     auto etypeA = ggml_type(typeA);
-    if (auto dequant_type = MulMat::is_dequant_better(etypeA, Ny); !rowexact && npt >= 16 &&
+    if (auto dequant_type = MulMat::is_dequant_better(etypeA, Ny, typeB); !rowexact && npt >= 16 &&
              dequant_type != etypeA && MulMat::prepare(dequant_type, typeB, ne00, mm, Ny) &&
              Nx%MulMat::num_rows(ggml_type(dequant_type)) == 0) {
 
@@ -750,6 +1052,7 @@ static bool iqk_mul_mat_impl(long Nx, long Ny, long ne00,
         if (first_x + nrc_x > Nx/num_rows) nrc_x = Nx/num_rows - first_x;
         first_x *= num_rows;
         nrc_x   *= num_rows;
+        if (nrc_x <= 0) return true;
 
         size_t row_size_qx = iqk_row_size(dequant_type, ne00); // iqk port: ik-only-type-safe row size (was ggml_row_size -> OOB)
         size_t row_size_qy = strideB;
@@ -758,6 +1061,31 @@ static bool iqk_mul_mat_impl(long Nx, long Ny, long ne00,
         info.allow_rowexact = rowexact;
 
         auto& f = thread_local_work_buffer();
+
+        if (iqk_prefill_y_block_enabled()) {
+            static const int yb_x  = iqk_prefill_y_block_param("GGML_IQK_PREFILL_Y_BLOCK_XSTEP", 128, 32);
+            static const int yb_ny = iqk_prefill_y_block_param("GGML_IQK_PREFILL_Y_BLOCK_NY",     64, 16);
+            // Ragged y dimensions must retain the original kernel-width partition.
+            const long y_step = Ny % 16 == 0 && dequant_type != GGML_TYPE_Q8_0_R16U ? yb_ny : Ny;
+            for (long ix = 0; ix < nrc_x;) {
+                int this_nrc_x = std::min<long>(yb_x, nrc_x - ix);
+                GGML_ASSERT(row_size_qx <= f.max_size() / this_nrc_x);
+                if (f.size() < row_size_qx*this_nrc_x) f.resize(row_size_qx*this_nrc_x);
+                if (!iqk_convert_repack(typeA, dequant_type, ne00, (const char *)A + (first_x + ix)*strideA, strideA, f.data(), ne00, this_nrc_x)) {
+                    GGML_ABORT("Fatal error");
+                }
+                for (long iy = 0; iy < Ny;) {
+                    const long y_end = iy + std::min(y_step, Ny - iy);
+                    auto this_info = info;
+                    this_info.s += ix;
+                    this_info.cur_y = iy;
+                    mm.mul_mat_NxM(ne00, f.data(), row_size_qx, this_info, this_nrc_x, y_end);
+                    iy = y_end;
+                }
+                ix += this_nrc_x;
+            }
+            return true;
+        }
 
         for (int ix = 0; ix < nrc_x; ix += k_x_step) {
             auto this_info = info;
@@ -828,6 +1156,57 @@ extern "C" IQK_API bool iqk_mul_mat(long Nx, long Ny, long ne00,
         float * C, long stride_C, int ith, int nth) {
     return iqk_mul_mat_impl(Nx, Ny, ne00, typeA, A, strideA, typeB, B, strideB,
             C, stride_C, true, ith, nth);
+}
+
+// OPT-219 (GGML_CPU_QKV_SHARED_QUANT_FUSE): the direct-kernel body of iqk_mul_mat_impl over an
+// explicit row range, no thread split (the caller partitions the concatenated rows of several
+// sibling projections). iqk_mul_mat_rows_granularity() returns the row multiple the range must
+// respect, or 0 when the stock iqk_mul_mat_impl(Nx, Ny, ...) could take any other branch for
+// this (typeA, typeB, ne00, Ny) at ANY thread count (dequant/repack, R16U skinny, Q8_K skinny,
+// Ny >= 16 y-split): then the caller keeps the stock node. For Ny <= 8 the branches it admits
+// (direct split, skinny 16-row tiles, skinny balance) all call the same mm.mul_mat_NxM with the
+// same DataInfo per row, and rows accumulate independently -> bit-identical.
+extern "C" IQK_API int iqk_mul_mat_rows_granularity(long Ny, long ne00, int typeA, int typeB, bool allow_rowexact) {
+    if (Ny < 1 || Ny > 8) {
+        return 0;
+    }
+    const bool rowexact = allow_rowexact && Ny > 1 && Ny <= iqk_rowexact_n();
+    const auto etypeA = ggml_type(typeA);
+    if (!rowexact) {
+        if (MulMat::is_dequant_better(etypeA, (int) Ny, typeB) != etypeA) {
+            return 0;
+        }
+        if (typeA == GGML_TYPE_Q8_0 && iqk_q8_0_zmm_enabled() && Ny >= iqk_q8_0_zmm_repack_min_ny()) {
+            return 0;
+        }
+        if (typeA == GGML_TYPE_IQ4_XS || typeA == GGML_TYPE_IQ3_S) {
+            return 0;   // skinny Q8_K_R16 repack threshold is env-tunable down to Ny = 1
+        }
+    }
+    MulMat mm;
+    if (!MulMat::prepare(typeA, typeB, (int) ne00, mm, (int) Ny)) {
+        return 0;
+    }
+    const int num_rows = MulMat::num_rows(etypeA);
+    return num_rows > 0 ? num_rows : 0;
+}
+
+extern "C" IQK_API bool iqk_mul_mat_rows(long Ny, long ne00,
+        int typeA, const void * A, long strideA,
+        int typeB, const void * B, long strideB,
+        float * C, long stride_C, bool allow_rowexact, long first_x, long nrc_x) {
+    if (nrc_x <= 0) {
+        return true;
+    }
+    MulMat mm;
+    if (!MulMat::prepare(typeA, typeB, (int) ne00, mm, (int) Ny)) {
+        return false;
+    }
+    const bool rowexact = allow_rowexact && Ny > 1 && Ny <= iqk_rowexact_n();
+    DataInfo info{C + first_x, (const char *)B, (size_t)stride_C, (size_t)strideB, 0, 1, nullptr, 0};
+    info.allow_rowexact = rowexact;
+    mm.mul_mat_NxM((int) ne00, (const char *)A + (size_t)strideA*first_x, (size_t)strideA, info, (int) nrc_x, (int) Ny);
+    return true;
 }
 
 namespace {
@@ -931,38 +1310,45 @@ extern "C" IQK_API bool iqk_mul_mat_4d(long Nx, long Ny, long ne00,
     return true;
 }
 
-extern "C" IQK_API bool iqk_mul_mat_moe(long Nx, long Ny, long ne00, int ne11,
+// OPT-49: the per-expert MoE GEMM body over an explicit row range [first_x, first_x + nrc_x),
+// both paths (direct kernel and dequant/repack). iqk_mul_mat_moe is now just its 1/nth row
+// partitioner, so the default path executes exactly the same code as before. Kernel selection
+// (prepare) runs before the empty-range return so every thread sees the same verdict.
+// first_x/nrc_x must be multiples of iqk_mul_mat_moe_granularity_ny(typeA, Ny, allow_rowexact).
+extern "C" IQK_API int iqk_mul_mat_moe_granularity_ny(int typeA, long Ny, bool allow_rowexact) {
+    auto etypeA = ggml_type(typeA);
+    auto dequant_type = allow_rowexact ? etypeA : MulMat::is_dequant_better(etypeA, (int) Ny);
+    return MulMat::num_rows(ggml_type(dequant_type));
+}
+
+extern "C" IQK_API bool iqk_mul_mat_moe_range(long Nx, long Ny, long ne00, int ne11,
         int typeA, const void * A, long strideA,
         int typeB, const void * B, long strideB,
         float * C, long nb1, long nb2, const void * vrow_mapping,
-        bool allow_rowexact, int ith, int nth) {
+        bool allow_rowexact, long first_x, long nrc_x) {
     const mmid_row_mapping * row_mapping = (const mmid_row_mapping *)vrow_mapping;
     assert(row_mapping != nullptr);
+    GGML_ASSERT(nrc_x <= 0 || (first_x >= 0 && first_x + nrc_x <= Nx));
 
     MulMat mm;
 
     auto etypeA = ggml_type(typeA);
-    //auto etypeB = ggml_type(typeB);
     // INF-70 GDN-ROWEXACT: the small-batch exact mode stays on the direct-kernel (Ny=1) path
-    auto dequant_type = allow_rowexact ? etypeA : MulMat::is_dequant_better(etypeA, Ny);
-    //if (etypeB != GGML_TYPE_F32) {
-    //    if (ith == 0) printf("%s: typeA = %s, typeB = %s, dequant_type = %s\n", __func__, ggml_type_name(etypeA), ggml_type_name(etypeB), ggml_type_name(dequant_type));
-    //}
+    auto dequant_type = allow_rowexact ? etypeA : MulMat::is_dequant_better(etypeA, Ny, typeB);
+    if (dequant_type != etypeA) {
+        const auto nr = MulMat::num_rows(ggml_type(dequant_type));
+        if (Nx % nr != 0 || first_x % nr != 0 || nrc_x % nr != 0) {
+            dequant_type = etypeA;
+        }
+    }
     if (dequant_type != etypeA) {
         if (!MulMat::prepare(dequant_type, typeB, ne00, mm, Ny)) {
             return false;
         }
+        if (nrc_x <= 0) return true;
 
         constexpr int k_x_step = 32;
 
-        auto num_rows = MulMat::num_rows(ggml_type(dequant_type));
-        GGML_ASSERT(Nx%num_rows == 0);
-        auto nrc_x = (Nx/num_rows + nth - 1)/nth;
-        auto first_x = ith*nrc_x;
-        if (first_x >= Nx/num_rows) return true;
-        if (first_x + nrc_x > Nx/num_rows) nrc_x = Nx/num_rows - first_x;
-        first_x *= num_rows;
-        nrc_x   *= num_rows;
 
         size_t row_size_qx = iqk_row_size(dequant_type, ne00); // iqk port: ik-only-type-safe row size (was ggml_row_size -> OOB)
         size_t row_size_qy = strideB;
@@ -990,21 +1376,38 @@ extern "C" IQK_API bool iqk_mul_mat_moe(long Nx, long Ny, long ne00, int ne11,
     if (!MulMat::prepare(typeA, typeB, ne00, mm, Ny)) {
         return false;
     }
+    if (nrc_x <= 0) return true;
     size_t row_size_qx = strideA;
     size_t row_size_qy = strideB;
-    auto num_rows = MulMat::num_rows(ggml_type(typeA));
-    GGML_ASSERT(Nx%num_rows == 0);
-    auto nrc_x = (Nx/num_rows + nth - 1)/nth;
-    auto first_x = ith*nrc_x;
-    if (first_x >= Nx/num_rows) return true;
-    if (first_x + nrc_x > Nx/num_rows) nrc_x = Nx/num_rows - first_x;
-    first_x *= num_rows;
-    nrc_x *= num_rows;
     DataInfo info{C + first_x, (const char *)B, nb1/sizeof(float),
         row_size_qy, 0, ne11, row_mapping, nb2/sizeof(float)};
     info.allow_rowexact = allow_rowexact;
     mm.mul_mat_NxM(ne00, (const char *)A + row_size_qx*first_x, row_size_qx, info, nrc_x, Ny);
     return true;
+}
+
+extern "C" IQK_API bool iqk_mul_mat_moe(long Nx, long Ny, long ne00, int ne11,
+        int typeA, const void * A, long strideA,
+        int typeB, const void * B, long strideB,
+        float * C, long nb1, long nb2, const void * vrow_mapping,
+        bool allow_rowexact, int ith, int nth) {
+    const long num_rows = iqk_mul_mat_moe_granularity_ny(typeA, Ny, allow_rowexact);
+    if (Nx%num_rows != 0) {
+        // historical order: a kernel-selection failure returns false before the row assert
+        if (!iqk_mul_mat_moe_range(Nx, Ny, ne00, ne11, typeA, A, strideA, typeB, B, strideB,
+                C, nb1, nb2, vrow_mapping, allow_rowexact, 0, 0)) return false;
+        GGML_ASSERT(Nx%num_rows == 0);
+    }
+    long nrc_x = (Nx/num_rows + nth - 1)/nth;
+    long first_x = ith*nrc_x;
+    if (first_x >= Nx/num_rows) {
+        nrc_x = 0;      // still selects the kernel (prepare) as before
+        first_x = 0;
+    } else if (first_x + nrc_x > Nx/num_rows) {
+        nrc_x = Nx/num_rows - first_x;
+    }
+    return iqk_mul_mat_moe_range(Nx, Ny, ne00, ne11, typeA, A, strideA, typeB, B, strideB,
+            C, nb1, nb2, vrow_mapping, allow_rowexact, first_x*num_rows, nrc_x*num_rows);
 }
 
 // INF-70 B3-k: one contiguous row range [first_x, first_x + nrc_x) of ONE expert, with no
@@ -1028,7 +1431,8 @@ extern "C" IQK_API bool iqk_mul_mat_moe_rows(long Nx, long Ny, long ne00, int ne
     assert(row_mapping != nullptr);
 
     auto etypeA = ggml_type(typeA);
-    if (MulMat::is_dequant_better(etypeA, Ny) != etypeA) {
+    auto dequant_type = MulMat::is_dequant_better(etypeA, Ny, typeB);
+    if (dequant_type != etypeA && Nx % MulMat::num_rows(dequant_type) == 0) {
         return false;
     }
 
@@ -1068,7 +1472,7 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int n
     MulMat mm;
 
     auto etypeA = ggml_type(typeA);
-    if (auto dequant_type = (Ny > 1 && Ny <= iqk_rowexact_n()) ? etypeA : MulMat::is_dequant_better(etypeA, Ny); dequant_type != etypeA) {
+    if (auto dequant_type = (Ny > 1 && Ny <= iqk_rowexact_n()) ? etypeA : MulMat::is_dequant_better(etypeA, Ny, typeB); dequant_type != etypeA) {
         if (MulMat::prepare(dequant_type, typeB, ne00, mm, Ny)) {
 
             constexpr int k_x_step = 64;
@@ -1170,6 +1574,35 @@ extern "C" IQK_API bool iqk_q4_k_zmm_up_gate_rows(
         const void * vrow_mapping, float limit,
         long first_x, long nrc_x);
 
+// OPT-66-HYBRID: GGML_IQK_MXFP4_FUSED_HYBRID=1 (default OFF) routes MXFP4 up+gate rows with
+// Ny in {1,3,4,5} away from the 1-pass lockstep kernel to the 2-pass mul_mat_up_gate_NxM fallback
+// (gate GEMV -> clamp/SiLU, up GEMV -> clamp/mul) which streams fewer concurrent weight rows and is
+// 1.2-1.5x faster on cold DRAM on Zen 5. Ny in {2,6,7,8} keep the 1-pass kernel (1.2-1.5x faster
+// there). Both arms produce bit-identical output (same ZMM MXFP4 dot kernels).
+static inline bool iqk_mxfp4_fused_hybrid_two_pass(long Ny) {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * s = getenv("GGML_IQK_MXFP4_FUSED_HYBRID");
+        v = (s != nullptr && atoi(s) != 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0 && (Ny == 1 || Ny == 3 || Ny == 4 || Ny == 5);
+}
+
+// OPT-228: GGML_IQK_IQ4NL_FUSED_UPGATE_NY1=1 (default OFF) enables the lockstep 1-pass IQ4_NL
+// m=1 up+gate kernel in iqk_moe_fused_up_gate_rows.
+[[maybe_unused]] static inline bool iqk_iq4nl_fused_upgate_ny1_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * s = getenv("GGML_IQK_IQ4NL_FUSED_UPGATE_NY1");
+        v = (s != nullptr && atoi(s) != 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
 // DS41F-C26 #35g + CPU-35G-FUSED-UPGATE-SWIGLU-QUANTS: flat-slab row-range fused MoE/dense
 // up+gate+clamp+SwiGLU for contiguous rows [first_x, first_x + nrc_x), no internal thread split.
 // Uses lockstep AVX-512 ZMM kernels for MXFP4 / Q8_0 / IQ4_XS / Q4_K when available (vrow_mapping
@@ -1186,7 +1619,7 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate_rows(
         const bool is_moe     = (vrow_mapping != nullptr);
         const int  fused_mode = iqk_cpu_fused_upgate_quants_mode();
         if (typeA == GGML_TYPE_MXFP4 && typeB == GGML_TYPE_Q8_2_X4_H && iqk_mxfp4_zmm_enabled()) {
-            if (iqk_mxfp4_zmm_up_gate_rows(Nx, Ny, ne00, ne11, Aup, Agate, strideA,
+            if (!iqk_mxfp4_fused_hybrid_two_pass(Ny) && iqk_mxfp4_zmm_up_gate_rows(Nx, Ny, ne00, ne11, Aup, Agate, strideA,
                     B, strideB, C, nb1, nb2, vrow_mapping, limit, first_x, nrc_x)) {
                 return true;
             }
@@ -1217,8 +1650,46 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate_rows(
         }
     }
 
+#if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
+    // OPT-228: GGML_IQK_IQ4NL_FUSED_UPGATE_NY1=1 (default OFF; needs GGML_IQK_IQ4NL_ZMM=1) routes IQ4_NL
+    // m=1 up+gate through a lockstep 1-pass ZMM kernel (gate+up rows streamed together, activations
+    // read once) with the same clamp/activation epilogue as mul_mat_up_gate_NxM -> bit-identical.
+    if (Ny == 1 && typeA == GGML_TYPE_IQ4_NL && typeB == GGML_TYPE_Q8_2_X4_H && ne00 % QK4_NL == 0 &&
+            iqk_iq4nl_fused_upgate_ny1_enabled() && first_x >= 0 && nrc_x >= 0 && first_x + nrc_x <= Nx) {
+        DataInfo info{C + first_x, (const char *)B, nb1/sizeof(float),
+            (size_t)strideB, 0, ne11, row_mapping, nb2/sizeof(float)};
+        const auto op = ggml_unary_op(unary_op);
+        const void * y = info.src1_row(0);
+        float * dst = info.dst_row(0);
+        constexpr int k_x_step = 64;
+        float up[k_x_step], gate[k_x_step];
+        for (long ix = 0; ix < nrc_x; ix += k_x_step) {
+            const int nx = (int) std::min<long>(k_x_step, nrc_x - ix);
+            if (!iqk_iq4_nl_zmm_up_gate_ny1_dots((int) ne00,
+                    (const char *)Aup   + strideA*(first_x + ix),
+                    (const char *)Agate + strideA*(first_x + ix), strideA, y, up, gate, nx)) {
+                GGML_ASSERT(ix == 0);
+                goto iq4nl_two_pass;
+            }
+            if (limit > 1e-6f) {
+                for (int j = 0; j < nx; ++j) gate[j] = std::min(gate[j], limit);
+            }
+            float * out = dst + ix;
+            MulMat::activate(op, nx, gate, out);
+            if (op == GGML_UNARY_OP_SWIGLU_OAI) {
+                MulMat::clamp_oai(nx, up);
+            } else if (limit > 1e-6f) {
+                for (int j = 0; j < nx; ++j) up[j] = std::max(-limit, std::min(limit, up[j]));
+            }
+            for (int j = 0; j < nx; ++j) out[j] *= up[j];
+        }
+        return true;
+    }
+iq4nl_two_pass:
+#endif
+
     auto etypeA = ggml_type(typeA);
-    if (MulMat::is_dequant_better(etypeA, Ny) != etypeA) {
+    if (MulMat::is_dequant_better(etypeA, Ny, typeB) != etypeA) {
         return false;
     }
 
@@ -1257,6 +1728,12 @@ bool MulMat::prepare(int typeA, int typeB, int ne00, MulMat& mm, int Ny) {
 
     (void)Ny;
 
+#if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
+    mm.nvfp4_panel = typeA == GGML_TYPE_NVFP4 && typeB == GGML_TYPE_Q8_2_X4_H &&
+        iqk_nvfp4_enabled() && iqk_nvfp4_panel_enabled();
+    mm.nvfp4_prefill_tile = typeA == GGML_TYPE_NVFP4 && typeB == GGML_TYPE_Q8_2_X4_H &&
+        iqk_nvfp4_enabled() && iqk_nvfp4_prefill_tile_enabled();
+#endif
     switch (typeA) {
         case GGML_TYPE_F16:
         case GGML_TYPE_F32:
@@ -1759,6 +2236,27 @@ void * iqk_repack_k(int int_type_k, int nek0, int nek1, int nek2, int nek3, long
 #include "iqk_flash_impl.h"
 #include "fa/iqk_fa_templates.h"
 
+// OPT-236 (see iqk_flash_impl.h).
+thread_local iqk_fa_preq_t iqk_fa_preq;
+
+int iqk_fa_preq_row_size(int Dk) {
+#ifdef __AVX2__
+    static_assert(std::is_same_v<HelperQ80::block_q8, block_q8_2>);
+    if (Dk <= 0 || Dk%QK8_2 != 0) return 0;
+    return int(Dk/QK8_2*sizeof(block_q8_2));
+#else
+    (void)Dk;
+    return 0;
+#endif
+}
+
+void iqk_fa_preq_convert(int Dk, int i0, int i1, int stride_q, const float * q, char * dst) {
+    const int row_size = iqk_fa_preq_row_size(Dk);
+    for (int i = i0; i < i1; ++i) {
+        quantize_row_q8_2_x4(q + int64_t(i)*stride_q, dst + int64_t(i)*row_size, Dk); // == HelperQ80::convert, one row
+    }
+}
+
 bool iqk_flash_attn_impl(int int_type_k,         // type of k
                          int int_type_v,         // type of v
                          int Dk,                 // K head size
@@ -2159,6 +2657,25 @@ extern "C" IQK_API bool iqk_mul_mat_4d(long /*Nx*/, long /*Ny*/, long /*ne00*/,
 extern "C" IQK_API bool iqk_mul_mat_moe(long, long, long, int, int, const void *, long, int, const void *, long, float *, long, long,
         const void *, bool, int, int) {
     GGML_ABORT("Unsupported CPU. You may need to manually set compilation flags\n");
+    return false;
+}
+
+extern "C" IQK_API int iqk_mul_mat_moe_granularity_ny(int, long, bool) {
+    GGML_ABORT("Unsupported CPU. You may need to manually set compilation flags\n");
+    return 1;
+}
+
+extern "C" IQK_API bool iqk_mul_mat_moe_range(long, long, long, int, int, const void *, long, int, const void *, long, float *, long, long,
+        const void *, bool, long, long) {
+    GGML_ABORT("Unsupported CPU. You may need to manually set compilation flags\n");
+    return false;
+}
+
+extern "C" IQK_API int iqk_mul_mat_rows_granularity(long, long, int, int, bool) {
+    return 0;
+}
+
+extern "C" IQK_API bool iqk_mul_mat_rows(long, long, int, const void *, long, int, const void *, long, float *, long, bool, long, long) {
     return false;
 }
 

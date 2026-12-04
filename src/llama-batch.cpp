@@ -9,6 +9,20 @@
 #include <algorithm>
 #include <sstream>
 #include <unordered_map>
+#include <atomic>
+#include <cstdlib>
+
+// [OPT-278] env-gated LLAMA_BATCH_LAZY_CLEAR=1 (default OFF), cached
+static bool llama_batch_lazy_clear_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("LLAMA_BATCH_LAZY_CLEAR");
+        v = (e && atoi(e) != 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
 
 llama_batch_allocr::llama_batch_allocr(uint32_t n_pos_per_embd) : n_pos_per_embd(n_pos_per_embd) {
     const char * LLAMA_BATCH_DEBUG = getenv("LLAMA_BATCH_DEBUG");
@@ -42,8 +56,8 @@ bool llama_batch_allocr::init(
     // validate input batch
     //
 
-    if (n_seq_max > LLAMA_MAX_SEQ) {
-        LLAMA_LOG_ERROR("%s: n_seq_max = %d > %d\n", __func__, n_seq_max, LLAMA_MAX_SEQ);
+    if (n_seq_max == 0 || n_seq_max > LLAMA_MAX_SEQ) {
+        LLAMA_LOG_ERROR("%s: invalid n_seq_max = %d (maximum %d)\n", __func__, n_seq_max, LLAMA_MAX_SEQ);
         return false;
     }
 
@@ -159,6 +173,20 @@ bool llama_batch_allocr::init(
     }
 
     has_cpl = false;
+
+    const bool lazy_clear = llama_batch_lazy_clear_enabled();
+    if (lazy_clear) {
+        lazy_all_dirty = true;
+        for (int32_t i = 0; i < batch.n_tokens; ++i) {
+            for (int32_t s = 0; s < batch.n_seq_id[i]; ++s) {
+                const llama_seq_id id = batch.seq_id[i][s];
+                if (!lazy_touched[id]) {
+                    lazy_touched_ids.push_back(id);
+                    lazy_touched[id] = true;
+                }
+            }
+        }
+    }
 
     // determine coupled sequences
     // these are pairs of sequences that have at least one token in the input batch that is assigned to both of them
@@ -412,6 +440,9 @@ bool llama_batch_allocr::init(
 
     split_reset();
 
+    if (lazy_clear) {
+        lazy_all_dirty = false;
+    }
     return true;
 }
 
@@ -756,19 +787,33 @@ void llama_batch_allocr::clear() {
     seq_id_unq.clear();
     output    .clear();
 
-    for (auto & cur : seq_pos) {
-        cur.clear();
-    }
+    if (llama_batch_lazy_clear_enabled() && !lazy_all_dirty) {
+        // only seq ids recorded in the previous init() can hold state (seq_pos/seq_cpl rows/seq_idx)
+        for (const llama_seq_id s : lazy_touched_ids) {
+            seq_pos[s].clear();
+            std::fill(seq_cpl[s].begin(), seq_cpl[s].end(), false);
+            seq_idx[s] = -1;
+        }
+    } else {
+        for (auto & cur : seq_pos) {
+            cur.clear();
+        }
 
-    for (auto & cur : seq_cpl) {
-        std::fill(cur.begin(), cur.end(), false);
+        for (auto & cur : seq_cpl) {
+            std::fill(cur.begin(), cur.end(), false);
+        }
+
+        std::fill(seq_idx.begin(), seq_idx.end(), -1);
+    }
+    if (llama_batch_lazy_clear_enabled()) {
+        lazy_touched.reset();
+        lazy_touched_ids.clear();
+        lazy_all_dirty = false;
     }
 
     seq_set.clear();
 
     seq_set_map.clear();
-
-    std::fill(seq_idx.begin(), seq_idx.end(), -1);
 }
 
 llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, uint32_t n_seqs, bool equal_seqs) {

@@ -245,5 +245,10 @@ void ggml_gemm_iq4_nl_16x1_q8_0_generic(int n, float * GGML_RESTRICT s, size_t b
 #endif
 
 #if defined(__cplusplus)
+// OPT-187: x86 SIMD availability and independent Q5_K/Q6_K repack selection.
+int ggml_cpu_repack_q5k_q6k_avx512_enabled(void);
+int ggml_cpu_repack_q5k_avx512_select(void);
+int ggml_cpu_repack_q6k_avx512_select(void);
+
 } // extern "C"
 #endif

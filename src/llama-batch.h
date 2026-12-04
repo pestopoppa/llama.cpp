@@ -184,4 +184,9 @@ private:
     std::vector<bool> used;
 
     int debug;
+
+    // [OPT-278] LLAMA_BATCH_LAZY_CLEAR=1: reset only the seq ids touched by the previous batch
+    std::bitset<LLAMA_MAX_SEQ>  lazy_touched;
+    std::vector<llama_seq_id>   lazy_touched_ids;
+    bool                        lazy_all_dirty = true;
 };

@@ -13,7 +13,11 @@
 
 #if defined IQK_IMPLEMENT && defined GGML_IQK_FLASH_ATTENTION
 
+#include <atomic>
+#include <cstdlib>
 #include <cstring>
+#include <atomic>
+#include <cstdlib>
 #include <type_traits>
 #include <vector>
 
@@ -24,6 +28,7 @@
 #include "iqk/iqk_gemm_kquants.h"
 #include "iqk/iqk_gemm_legacy_quants.h"
 #include "iqk/iqk_utils.h"
+#include "iqk/iqk_flash_impl.h"
 
 #define GGML_COMMON_IMPL_C
 #include "ggml-common.h"
@@ -31,6 +36,19 @@
 // clang-format off
 
 namespace {
+
+#if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
+inline bool iqk_fa_v_reg_tile_enabled() {
+    static std::atomic<int> cached{-1};
+    int enabled = cached.load(std::memory_order_relaxed);
+    if (enabled < 0) {
+        const char * value = std::getenv("GGML_IQK_FA_V_REG_TILE");
+        enabled = value && std::strcmp(value, "1") == 0;
+        cached.store(enabled, std::memory_order_relaxed);
+    }
+    return enabled == 1;
+}
+#endif
 
 struct BaseHelper {
     BaseHelper(const char * data, int stride) : data(data), block(data), stride(stride) {}
@@ -1004,6 +1022,35 @@ struct FlashQKV {
                 }
             }
         }
+#if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
+        if constexpr (std::is_same_v<VHelper, HelperQ80> && q_step >= 2 && q_step <= 4) {
+            if (iqk_fa_v_reg_tile_enabled()) {
+                for (int i = 0; i < D/F16::block_size; i += 2) {
+                    F16::Data a[q_step], b[q_step];
+                    for (int j = 0; j < q_step; ++j) {
+                        auto R = qkv_cache + D*j + F16::block_size*i;
+                        a[j] = F16::load(R);
+                        b[j] = F16::load(R + F16::block_size);
+                    }
+                    for (int l = 0; l < k_step; ++l) {
+                        F16::Data v0, v1;
+                        vh.load(l, i, v0, v1);
+                        for (int j = 0; j < q_step; ++j) {
+                            auto weight = F16::set1(fms.cache[k_step*j + l]);
+                            a[j] = F16::fmadd(a[j], v0, weight);
+                            b[j] = F16::fmadd(b[j], v1, weight);
+                        }
+                    }
+                    for (int j = 0; j < q_step; ++j) {
+                        auto R = qkv_cache + D*j + F16::block_size*i;
+                        F16::store(R, a[j]);
+                        F16::store(R + F16::block_size, b[j]);
+                    }
+                }
+                return;
+            }
+        }
+#endif
 #ifdef __AVX512F__
         if constexpr ((D/F16::block_size)%4 == 0) {
             F16::Data v[16];
@@ -1095,6 +1142,47 @@ struct FlashQKV {
                 }
             }
         }
+#ifdef __AVX512F__
+        // OPT-73: same 4-wide V-reuse kernel as the full-tile path, rows bounded by nq1 (only rows < nq1 of
+        // qkv_cache / fms.cache are touched). Per output lane the FMA order (l, then k = 0..3) is unchanged.
+        if constexpr ((D/F16::block_size)%4 == 0) {
+            F16::Data vv[16];
+            F16::Data vs[4];
+            for (int i = 0; i < D/F16::block_size; i += 4) {
+                for (int l = 0; l < k_step; l += 4) {
+                    for (int k = 0; k < 4; ++k) {
+                        vh.load(l+k, i+0, vv[4*k+0], vv[4*k+1]);
+                        vh.load(l+k, i+2, vv[4*k+2], vv[4*k+3]);
+                    }
+                    for (int j = 0; j < nq1; ++j) {
+                        {
+                            // OPT-73 (Sol P2): a row whose 4 weights are all 0 (masked -inf) must not touch V:
+                            // 0*NaN/Inf would leak non-finite V into a row that cannot see it.
+                            const float * w = fms.cache + k_step*j + l;
+                            if (w[0] == 0.0f && w[1] == 0.0f && w[2] == 0.0f && w[3] == 0.0f) continue;
+                        }
+                        auto R = qkv_cache + D*j;
+                        auto s1 = F16::load(R + F16::block_size*(i+0));
+                        auto s2 = F16::load(R + F16::block_size*(i+1));
+                        auto s3 = F16::load(R + F16::block_size*(i+2));
+                        auto s4 = F16::load(R + F16::block_size*(i+3));
+                        F16::set4(fms.cache + k_step*j + l, vs);
+                        for (int k = 0; k < 4; ++k) {
+                            s1 = F16::fmadd(s1, vv[4*k+0], vs[k]);
+                            s2 = F16::fmadd(s2, vv[4*k+1], vs[k]);
+                            s3 = F16::fmadd(s3, vv[4*k+2], vs[k]);
+                            s4 = F16::fmadd(s4, vv[4*k+3], vs[k]);
+                        }
+                        F16::store(R + F16::block_size*(i+0), s1);
+                        F16::store(R + F16::block_size*(i+1), s2);
+                        F16::store(R + F16::block_size*(i+2), s3);
+                        F16::store(R + F16::block_size*(i+3), s4);
+                    }
+                }
+            }
+            return;
+        }
+#endif
         for (int i = 0; i < D/F16::block_size; i += 2) {
             for (int l = 0; l < k_step; l += 4) {
                 vh.load(l+0, i, v[0], v[4]);
@@ -1102,6 +1190,12 @@ struct FlashQKV {
                 vh.load(l+2, i, v[2], v[6]);
                 vh.load(l+3, i, v[3], v[7]);
                 for (int j = 0; j < nq1; ++j) {
+                    {
+                        // OPT-73 (Sol P2): a row whose 4 weights are all 0 (masked -inf) must not touch V:
+                        // 0*NaN/Inf would leak non-finite V into a row that cannot see it.
+                        const float * w = fms.cache + k_step*j + l;
+                        if (w[0] == 0.0f && w[1] == 0.0f && w[2] == 0.0f && w[3] == 0.0f) continue;
+                    }
                     auto R = qkv_cache + D*j;
                     auto s1 = F16::load(R + F16::block_size*(i+0));
                     auto s2 = F16::load(R + F16::block_size*(i+1));
@@ -1349,6 +1443,35 @@ static inline int fa_kv_extent(const char * mask, int stride_m, int nk1) {
     return ik;
 }
 
+// OPT-73: fa_kv_extent for a partial tile of nq < q_step rows (only rows 0..nq-1 of the mask are read).
+template <int k_step>
+static inline int fa_kv_extent_n(int nq, const char * mask, int stride_m, int nk1) {
+    constexpr uint16_t kMaskNegInf = 0xfc00;
+    int ik = nk1;
+    for (; ik >= k_step; ik -= k_step) {
+        for (int j = 0; j < nq; ++j) {
+            auto m = (const uint16_t *)(mask + j*stride_m) + (ik - k_step);
+            for (int l = 0; l < k_step; ++l) {
+                if (m[l] != kMaskNegInf) return ik;
+            }
+        }
+    }
+    return ik;
+}
+
+// OPT-73: GGML_IQK_FA_SINGLE_PASS_VERIFY=1 (default OFF). Speculative-verify batches (nq1 = 3, 5, 6, 7)
+// run as ONE partial q-tile (4 or 8 rows) instead of 2+1 / 4+1 / 4+2 / 4+2+1 passes over the whole K/V.
+static inline bool iqk_fa_single_pass_verify_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_IQK_FA_SINGLE_PASS_VERIFY");
+        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+}
+
 template <int Dk, int Dv, int q_step, int k_step, typename KHelper, typename VHelper, typename KQHelper>
 void compute_helper(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, int stride_m, int stride_qkv,
         FlashMS<q_step, k_step>& fms,
@@ -1395,7 +1518,8 @@ void compute_helper(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, in
         KQHelper::convert(n_left, stride_q, q, q_f16);
 #endif
         auto mr = mask;
-        for (int k1 = 0; k1 < nk1/k_step; ++k1) {
+        const int ik = fa_kv_extent_n<k_step>(n_left, mr, stride_m, nk1);
+        for (int k1 = 0; k1 < ik/k_step; ++k1) {
 #ifdef __aarch64__
             KQHelper::multiply_mask_kq(n_left, kh, Dk, stride_m, q_f16, mr, fms);
 #else
@@ -1415,8 +1539,10 @@ void compute_helper_q(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, 
         FlashMS<q_step, k_step>& fms,
         FlashQKV<Dv, q_step, k_step>& fqkv,
         const float * q, const char * mask, float * qkv,
-        const float * sinkf, float * M, float * S, char * qptr) {
+        const float * sinkf, float * M, float * S, char * qptr, bool preq = false) {
+    // OPT-236: preq => qptr holds all nq1 rows already quantized (shared, read-only): index, never convert.
     auto q8 = (typename KHelper::block_q8 *)qptr;
+    constexpr int kQ8PerRow = Dk/KHelper::block_size_q;
     // This optimization fails under certain conditions (see https://github.com/ikawrakow/ik_llama.cpp/issues/1205)
     // => disabling until I figure out what goes wrong
     if constexpr (q_step >= 4 && std::is_same_v<KHelper, HelperQ80>) {
@@ -1427,7 +1553,8 @@ void compute_helper_q(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, 
             block_q8_0_r8 q8r8[Dk/QK8_0 * k_step/8];
             HelperQ80R8<Dk> khr8((const char *)q8r8, Dk/QK8_0*sizeof(block_q8_0));
             auto q8r = (typename HelperQ80R8<Dk>::block_q8 *)qptr;
-            HelperQ80::convert<Dk>(q_step, stride_q, q, q8r);
+            static_assert(std::is_same_v<typename HelperQ80R8<Dk>::block_q8, typename KHelper::block_q8>);
+            if (!preq) HelperQ80::convert<Dk>(q_step, stride_q, q, q8r);
             auto mr = mask;
             const int ik = fa_kv_extent<q_step, k_step>(mr, stride_m, nk1);
             for (int k1 = 0; k1 < ik/k_step; ++k1) {
@@ -1452,7 +1579,8 @@ void compute_helper_q(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, 
         fms.init_qstep();
         kh.reset_block();
         vh.reset_block();
-        HelperQ80::convert<Dk>(q_step, stride_q, q, q8);
+        if (preq) q8 = (typename KHelper::block_q8 *)qptr + i1*q_step*kQ8PerRow;
+        else HelperQ80::convert<Dk>(q_step, stride_q, q, q8);
 #if FA_TIMING
         perf.accum_nolock(0, t1);
 #endif
@@ -1492,9 +1620,11 @@ void compute_helper_q(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, 
         fms.init_qstep();
         kh.reset_block();
         vh.reset_block();
-        HelperQ80::convert<Dk>(n_left, stride_q, q, q8);
+        if (preq) q8 = (typename KHelper::block_q8 *)qptr + (nq1 - n_left)*kQ8PerRow;
+        else HelperQ80::convert<Dk>(n_left, stride_q, q, q8);
         auto mr = mask;
-        for (int k1 = 0; k1 < nk1/k_step; ++k1) {
+        const int ik = fa_kv_extent_n<k_step>(n_left, mr, stride_m, nk1);
+        for (int k1 = 0; k1 < ik/k_step; ++k1) {
             KQHelper::mul_mask_kq(n_left, kh, stride_m, q8, mr, fms);
             fqkv.accumulate_qkv(n_left, vh, fms);
             kh.next_block(k_step);
@@ -1544,6 +1674,23 @@ struct FlashAttn {
                       std::is_same_v<KHelper, HelperQ80> ||
                       std::is_same_v<KHelper, HelperQ8KV<Dk>> ||
                       std::is_same_v<KHelper, HelperQ8KVR8<Dk>>) {
+#ifdef __AVX2__
+            // OPT-236: rows pre-quantized once for all threads (iqk_flash_attn.cpp MLA split-KV, Q8_0 K).
+            if constexpr (std::is_same_v<KHelper, HelperQ80>) {
+                static_assert(std::is_same_v<typename KHelper::block_q8, block_q8_2>);
+                const auto & pq = iqk_fa_preq;
+                if (pq.q8 && stride_q == pq.stride_q && q >= pq.q &&
+                    pq.row_size == int(Dk/QK8_2*sizeof(block_q8_2))) {
+                    const ptrdiff_t off = q - pq.q;
+                    if (off % stride_q == 0 && off/stride_q + nq1 <= pq.nrows) {
+                        compute_helper_q<Dk, Dv, q_step, k_step, KHelper, VHelper, FlashQKfp32<Dk, q_step, k_step>>(
+                                kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, fms, fqkv, q, mask, qkv, sinkf, M, S,
+                                (char *)(pq.q8 + (off/stride_q)*pq.row_size), true);
+                        return;
+                    }
+                }
+            }
+#endif
             constexpr size_t kMaxOnStackSize = 576;
             //auto q_size = q_step*(Dk/KHelper::block_size_q)*sizeof(typename KHelper::block_q8);
             auto q_size = q_step*(Dk/QK8_2*sizeof(block_q8_2));
@@ -2071,6 +2218,19 @@ inline void iqk_flash_helper(KHelper& kh, VHelper& vh, int nq1, int nk1, int str
             FlashAttn<Dk, Dv, 16, k_step> fa(scale, softcap, sinkf);
             fa.compute(kh, vh, 16*n_step, nk1, stride_q, stride_m, stride_qkv, q, (const char *)mask, qkv, M, S);
             if (update(16*n_step)) return;
+        }
+    }
+    if (iqk_fa_single_pass_verify_enabled()) {
+        // OPT-73: stream K/V once for the speculative-verify row counts (partial 4- or 8-row tile).
+        if (nq1 == 3) {
+            FlashAttn<Dk, Dv, 4, k_step> fa(scale, softcap, sinkf);
+            fa.compute(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, (const char *)mask, qkv, M, S);
+            return;
+        }
+        if (nq1 >= 5 && nq1 <= 7) {
+            FlashAttn<Dk, Dv, 8, k_step> fa(scale, softcap, sinkf);
+            fa.compute(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, (const char *)mask, qkv, M, S);
+            return;
         }
     }
     if (nq1 == 12) {

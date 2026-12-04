@@ -8,6 +8,7 @@
 bool llama_gdn_snap_inplace_enabled(); // [Q38FN-GDN-SNAP] src/models/delta-net-base.cpp
 #include "llama-batch.h"
 #include "llama-io.h"
+#include "llama-ckpt-mt.h"
 #include "llama-kv-host-mirror-bind.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -20,6 +21,7 @@ bool llama_gdn_snap_inplace_enabled(); // [Q38FN-GDN-SNAP] src/models/delta-net-
 #include "llama-ext.h"
 #include "llama-dflash-select.h"
 #include "llama-fused-guard.h"
+#include "llama-fast-copy.h"
 #include "llama.h"
 
 #include <cinttypes>
@@ -94,6 +96,18 @@ static const llm_fused_op_probe llm_fused_op_dsv4_hc_post_probe = {
 
 static bool llama_mmap_eviction_callback(ggml_tensor * tensor, bool ask, void * user_data) {
     return static_cast<llama_context *>(user_data)->mmap_eviction_eval(tensor, ask);
+}
+
+// OPT-318 (W67-04/05/06): LLAMA_CPU_SCHED_OUTPUT_FAST=1 (default off)
+static bool llama_cpu_sched_output_fast() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("LLAMA_CPU_SCHED_OUTPUT_FAST");
+        v = (e != nullptr && atoi(e) != 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
 }
 
 llama_context::llama_context(
@@ -640,11 +654,24 @@ llama_context::llama_context(
 }
 
 static bool llama_device_accept_enabled(); // AK-GAP-1-SAMPLE, defined below
+static bool llama_lazy_verify_argmax_enabled(); // OPT-195, defined below
 
 llama_context::~llama_context() {
+    if (graph_cache_slots > 1) {
+        LLAMA_LOG_INFO("%s: graph cache [OPT-146]: slots = %u, prev reused = %d, cache hits = %d, cache misses = %d\n",
+                __func__, graph_cache_slots, n_reused, n_graph_cache_hits, n_graph_cache_miss);
+    }
     if (llama_device_accept_enabled()) {
         fprintf(stderr, "llama_device_accept: lazy_skipped=%lld flushed=%lld\n",
                 (long long) n_logits_lazy_skip, (long long) n_logits_lazy_flush);
+        if (n_logits_borrow > 0) {
+            fprintf(stderr, "llama_verify_borrow_host_logits: borrowed=%lld\n", (long long) n_logits_borrow);
+        }
+    }
+    if (llama_lazy_verify_argmax_enabled() && n_logits_lazy_skip > 0) {
+        fprintf(stderr, "lazy_verify_argmax [OPT-195]: lazy_batches=%lld rows_copied_ith=%lld flushes=%lld rows_discarded=%lld\n",
+                (long long) n_logits_lazy_skip, (long long) n_logits_lazy_rows, (long long) n_logits_lazy_flush,
+                (long long) n_logits_lazy_discard_rows);
     }
     if (!model.hparams.no_alloc) {
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
@@ -652,7 +679,10 @@ llama_context::~llama_context() {
             ggml_backend_buffer_type_t buft    = backend_buft[i];
 
             const size_t size_exp = backend_buf_exp_size[i];
-            const size_t size_act = ggml_backend_sched_get_buffer_size(sched.get(), backend);
+            size_t size_act = ggml_backend_sched_get_buffer_size(sched.get(), backend);
+            for (const auto & s : gf_sched_cache) { // OPT-146: the reserved scheduler may be a cached one
+                size_act = std::max(size_act, ggml_backend_sched_get_buffer_size(s.get(), backend));
+            }
             if (size_exp == size_act) {
                 LLAMA_LOG_DEBUG("%s: %10s compute buffer size is %8.4f MiB, matches expectation of %8.4f MiB\n",
                     __func__, ggml_backend_buft_name(buft), size_act / (1024.0*1024.0), size_exp / (1024.0*1024.0));
@@ -764,6 +794,24 @@ void llama_context::sched_reserve() {
 
     gf_res_prev.reset(new llm_graph_result(max_nodes));
     gf_res_reserve.reset(new llm_graph_result(max_nodes));
+
+    // OPT-146: multi-slot graph cache (env LLAMA_GRAPH_CACHE_SLOTS, default 1 = off, max 4)
+    // restricted to a single backend without pipeline parallelism: each slot owns its own scheduler
+    // (same backend/bufts), which is only known to be safe when nothing is copied between backends
+    gf_res_cache.clear();
+    gf_sched_cache.clear();
+    graph_cache_max_nodes = max_nodes;
+    if (const char * env = getenv("LLAMA_GRAPH_CACHE_SLOTS")) {
+        const int v = atoi(env);
+        graph_cache_slots = (uint32_t) std::max(1, std::min(4, v));
+        if (graph_cache_slots > 1 && (graph_reuse_disable || backend_ptrs.size() != 1 || cparams.pipeline_parallel)) {
+            LLAMA_LOG_WARN("%s: LLAMA_GRAPH_CACHE_SLOTS=%d ignored (needs graph reuse, a single backend, no pipeline parallelism)\n", __func__, v);
+            graph_cache_slots = 1;
+        }
+        if (graph_cache_slots > 1) {
+            LLAMA_LOG_INFO("%s: graph cache slots = %u [OPT-146]\n", __func__, graph_cache_slots);
+        }
+    }
 
     sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, cparams.pipeline_parallel, cparams.op_offload));
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
@@ -981,7 +1029,7 @@ bool llama_context::memory_update(bool optimize) {
         // reset the previous graph result to make sure that it won't be reused
         // TODO: change the mctx->apply() to return information if a graph reserve is needed
         //       reset the graph result only if the memory module did reset the scheduler
-        gf_res_prev->reset();
+        graph_cache_reset();
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -1026,6 +1074,26 @@ static bool llama_device_accept_enabled() {
     return v;
 }
 
+// OPT-195: LLAMA_LAZY_VERIFY_ARGMAX=1 (default OFF) -> multi-output decodes whose logits tensor lives in a
+// host buffer skip the bulk n_outputs*n_vocab copy; get_logits_ith() serves rows straight from the graph
+// tensor and get_logits()/any compute/reserve/output_reserve materializes the rest via logits_lazy_flush().
+static bool llama_lazy_verify_argmax_enabled() {
+    static std::atomic<int> v{-1};
+    int cur = v.load(std::memory_order_relaxed);
+    if (cur < 0) {
+        const char * e = getenv("LLAMA_LAZY_VERIFY_ARGMAX");
+        cur = (e != nullptr && e[0] == '1') ? 1 : 0;
+        v.store(cur, std::memory_order_relaxed);
+    }
+    return cur == 1;
+}
+
+static bool llama_logits_tensor_host_rows(const ggml_tensor * t, int64_t n_vocab) {
+    return t != nullptr && t->buffer != nullptr && t->data != nullptr && ggml_backend_buffer_is_host(t->buffer) &&
+           t->type == GGML_TYPE_F32 && t->ne[0] == n_vocab && t->nb[0] == sizeof(float) &&
+           t->nb[1] == (size_t) n_vocab*sizeof(float);
+}
+
 void llama_context::logits_lazy_flush() {
     if (logits_lazy_t == nullptr) {
         return;
@@ -1036,10 +1104,38 @@ void llama_context::logits_lazy_flush() {
     logits_lazy_t = nullptr;
     logits_lazy_backend = nullptr;
     logits_lazy_n = 0;
+    const uint64_t copied = logits_lazy_copied;
+    logits_lazy_copied = 0;
     GGML_ASSERT(logits.data != nullptr);
-    ggml_backend_tensor_get_async(b, t, logits.data, 0, n*model.vocab.n_tokens()*sizeof(float));
-    ggml_backend_synchronize(b);
+    if (copied != 0) {
+        // OPT-195: per-row lazy path (host tensor, n <= 64) -> copy only rows not yet served by get_logits_ith()
+        const int64_t n_vocab = model.vocab.n_tokens();
+        for (int64_t r = 0; r < n; ++r) {
+            if (!(copied & (1ull << r))) {
+                memcpy(logits.data + r*n_vocab, (const char *) t->data + r*t->nb[1], n_vocab*sizeof(float));
+            }
+        }
+    } else {
+        ggml_backend_tensor_get_async(b, t, logits.data, 0, n*model.vocab.n_tokens()*sizeof(float));
+        ggml_backend_synchronize(b);
+    }
     n_logits_lazy_flush++;
+}
+
+void llama_context::logits_lazy_discard() {
+    if (logits_lazy_t == nullptr) {
+        return;
+    }
+    synchronize();
+    int64_t unread = logits_lazy_n;
+    for (int64_t r = 0; r < logits_lazy_n && r < 64; ++r) {
+        if (logits_lazy_copied & (1ull << r)) unread--;
+    }
+    n_logits_lazy_discard_rows += unread;
+    logits_lazy_t = nullptr;
+    logits_lazy_backend = nullptr;
+    logits_lazy_n = 0;
+    logits_lazy_copied = 0;
 }
 
 float * llama_context::get_logits() {
@@ -1080,6 +1176,28 @@ int64_t llama_context::output_resolve_row(int32_t i) const {
 
 float * llama_context::get_logits_ith(int32_t i) {
     output_reorder();
+
+    // OPT-195: per-row lazy copy from the host-resident logits tensor into logits.data, so the returned
+    // pointer always aliases get_logits() + j*n_vocab; remaining rows are copied by logits_lazy_flush()
+    if (logits_lazy_t != nullptr && llama_lazy_verify_argmax_enabled() && logits_lazy_n <= 64 &&
+        logits.data != nullptr && llama_logits_tensor_host_rows(logits_lazy_t, model.vocab.n_tokens())) {
+        try {
+            const int64_t j = output_resolve_row(i);
+            if (j < logits_lazy_n) {
+                const int64_t n_vocab = model.vocab.n_tokens();
+                float * dst = logits.data + j*n_vocab;
+                if (!(logits_lazy_copied & (1ull << j))) {
+                    memcpy(dst, (const char *) logits_lazy_t->data + j*logits_lazy_t->nb[1], n_vocab*sizeof(float));
+                    logits_lazy_copied |= (1ull << j);
+                    n_logits_lazy_rows++;
+                }
+                return dst;
+            }
+        } catch (const std::exception &) {
+            // fall through to the materialized path for the error report
+        }
+    }
+
     logits_lazy_flush();
 
     try {
@@ -1097,6 +1215,50 @@ float * llama_context::get_logits_ith(int32_t i) {
         return nullptr;
 #endif
     }
+}
+
+// OPT-262: LLAMA_VERIFY_BORROW_HOST_LOGITS=1 (default OFF) lets read-only samplers read a deferred host logits row
+// straight from the compute buffer instead of flushing (memcpy) all n_outputs x n_vocab floats into the output buffer.
+static bool llama_verify_borrow_host_logits_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("LLAMA_VERIFY_BORROW_HOST_LOGITS");
+        v = (e != nullptr && e[0] == '1') ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+        if (v) {
+            fprintf(stderr, "llama_verify_borrow_host_logits: ENABLED (LLAMA_VERIFY_BORROW_HOST_LOGITS=1)\n");
+        }
+    }
+    return v == 1;
+}
+
+const float * llama_context::get_logits_ith_ro(int32_t i) {
+    // reorder first: with pending swaps it materializes the lazy rows itself (logits_lazy_t -> nullptr)
+    output_reorder();
+
+    // Borrow only while the lazy download is still pending. Its invariants (single ubatch, n_outputs_prev == 0,
+    // so tensor row j == output row j) are established in decode(); every path that reuses/rebuilds the compute
+    // buffer (process_ubatch, graph_compute, output_reserve, graph_reserve, state I/O) flushes or drops it first.
+    const ggml_tensor * t = logits_lazy_t;
+    if (t != nullptr && llama_verify_borrow_host_logits_enabled()) {
+        const int64_t n_vocab = model.vocab.n_tokens();
+        if (t->data != nullptr && t->buffer != nullptr && ggml_backend_buffer_is_host(t->buffer) &&
+            t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && t->ne[0] == n_vocab && t->ne[1] >= logits_lazy_n) {
+            int64_t j = -1;
+            try {
+                j = output_resolve_row(i);
+            } catch (const std::exception &) {
+                j = -1; // fall through: get_logits_ith() logs the error
+            }
+            if (j >= 0 && j < logits_lazy_n) {
+                n_logits_borrow++;
+                return (const float *) t->data + j*n_vocab;
+            }
+        }
+    }
+
+    return get_logits_ith(i);
 }
 
 llama_token llama_context::get_argmax_ith(int32_t i) {
@@ -1472,7 +1634,7 @@ void llama_context::set_dflash_dev_select(bool enable) {
     }
     cparams.dflash_dev_select = enable;
     if (gf_res_prev) {
-        gf_res_prev->reset();
+        graph_cache_reset();
     }
 }
 
@@ -1485,7 +1647,7 @@ bool llama_context::set_ink2_dev_ring(bool enable, uint32_t ring_rows) {
         ink2_ring_buf.reset();
         ink2_ring_ctx.reset();
         if (gf_res_prev) {
-            gf_res_prev->reset();
+            graph_cache_reset();
         }
         return true;
     }
@@ -1527,7 +1689,7 @@ bool llama_context::set_ink2_dev_ring(bool enable, uint32_t ring_rows) {
     cparams.ink2_dev_ring_read_slots = nullptr;
     cparams.ink2_dev_ring_read_n     = 0;
     if (gf_res_prev) {
-        gf_res_prev->reset();
+        graph_cache_reset();
     }
     LLAMA_LOG_INFO("%s: Inkling2 DSpark dev_ring on: %s buffer [%lld, %lld] (%.3f MiB, n_seq_max=%u, ring_rows=%u) [DF2-SINGLE-SYNC-RING-1]\n",
             __func__, ggml_backend_name(backend), (long long) model.hparams.n_embd, (long long) total_rows,
@@ -1751,9 +1913,70 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
+    auto gparams = graph_params(res, ubatch, mctx, gtype);
 
-    if (!graph_reuse_disable && res->can_reuse(gparams)) {
+    // OPT-146: on a miss of the previous graph, look for a compatible graph in the multi-slot cache.
+    // every cached graph keeps the scheduler that split and allocated it, so a hit swaps both in and
+    // runs exactly like the reuse of the previous graph (no build, no sched reset/split/alloc)
+    bool cache_hit = false;
+    // OPT-318 W67-04: remember the active-result probe verdict; valid only while res/gparams are unchanged
+    int active_reuse_verdict = -1;
+    if (graph_cache_slots > 1 && !mmap_eviction_enabled && !graph_reuse_disable) {
+        active_reuse_verdict = res->can_reuse(gparams) ? 1 : 0;
+    }
+    if (graph_cache_slots > 1 && !mmap_eviction_enabled && !(!graph_reuse_disable && active_reuse_verdict == 1)) {
+        active_reuse_verdict = -1; // the cache branch may swap res/sched: discard the verdict
+        for (size_t i = 0; i < gf_res_cache.size(); ++i) {
+            if (gf_res_cache[i]->can_reuse(gparams)) {
+                // the hit becomes active, the previous graph + scheduler go to the front of the LRU
+                llm_graph_result_ptr   hit_res   = std::move(gf_res_cache[i]);
+                ggml_backend_sched_ptr hit_sched = std::move(gf_sched_cache[i]);
+                gf_res_cache  .erase(gf_res_cache  .begin() + i);
+                gf_sched_cache.erase(gf_sched_cache.begin() + i);
+                gf_res_cache  .insert(gf_res_cache  .begin(), std::move(gf_res_prev));
+                gf_sched_cache.insert(gf_sched_cache.begin(), std::move(sched));
+                gf_res_prev = std::move(hit_res);
+                sched       = std::move(hit_sched);
+                cache_hit = true;
+                break;
+            }
+        }
+        if (!cache_hit) {
+            // the graph will be rebuilt below: keep the previous one (if it holds a graph) with its
+            // scheduler, and build into a free slot (or the least recently used one)
+            const bool prev_valid = res->get_gf() != nullptr && ggml_graph_n_nodes(res->get_gf()) > 0 && res->has_inputs();
+            if (prev_valid) {
+                llm_graph_result_ptr   fresh_res;
+                ggml_backend_sched_ptr fresh_sched;
+                if (gf_res_cache.size() + 1 >= graph_cache_slots) {
+                    fresh_res   = std::move(gf_res_cache.back());
+                    fresh_sched = std::move(gf_sched_cache.back());
+                    gf_res_cache  .pop_back();
+                    gf_sched_cache.pop_back();
+                } else {
+                    fresh_res.reset(new llm_graph_result(graph_cache_max_nodes));
+                    fresh_sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+                                graph_cache_max_nodes, false, cparams.op_offload));
+                    ggml_backend_sched_set_copy_callback(fresh_sched.get(), sched_copy_experts, this);
+                }
+                gf_res_cache  .insert(gf_res_cache  .begin(), std::move(gf_res_prev));
+                gf_sched_cache.insert(gf_sched_cache.begin(), std::move(sched));
+                gf_res_prev = std::move(fresh_res);
+                sched       = std::move(fresh_sched);
+            }
+            n_graph_cache_miss++;
+        }
+        res = gf_res_prev.get();
+        gf  = res->get_gf();
+        gparams.res = res; // the active result object may have changed: build into it, not into a cached one
+        gparams.sched = sched.get(); // likewise for the active scheduler
+    }
+
+    if (cache_hit) {
+        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        n_graph_cache_hits++;
+    } else if (!graph_reuse_disable &&
+               ((active_reuse_verdict == 1 && llama_cpu_sched_output_fast()) || res->can_reuse(gparams))) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         // with pipeline parallelism, the previous graph_compute_async may still be running
@@ -2134,7 +2357,7 @@ int llama_context::encode(const llama_batch & batch_inp) {
         if (cparams.dflash_dev_inject_offset != 0) {
             cparams.dflash_dev_inject_offset = 0;
             if (gf_res_prev) {
-                gf_res_prev->reset();
+                graph_cache_reset();
             }
         }
     }
@@ -2145,6 +2368,9 @@ int llama_context::encode(const llama_batch & batch_inp) {
 
     // TODO: this clear of the buffer can easily be forgotten - need something better
     embd_seq.clear();
+
+    // OPT-195: new encode invalidates previous outputs -> discard unread lazy rows instead of flushing
+    logits_lazy_discard();
 
     sched_reserve();
 
@@ -2158,6 +2384,11 @@ int llama_context::encode(const llama_batch & batch_inp) {
 
     for (uint32_t i = 0; i < n_tokens; ++i) {
         output_ids[i] = i;
+    }
+    if (llama_cpu_sched_output_fast()) {
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            output_ids_touched.push_back((int32_t) i);
+        }
     }
 
     n_outputs = n_tokens;
@@ -2507,6 +2738,10 @@ int llama_context::decode(const llama_batch & batch_inp) {
     embd_seq.clear();
     output_swaps.clear();
 
+    // OPT-195: this decode rewrites every output row -> unread rows of the previous decode are dead; discard them
+    // BEFORE sched_reserve()/memory_update()/output_reserve() would otherwise flush (memcpy) them pointlessly
+    logits_lazy_discard();
+
     sched_reserve();
 
     bool did_optimize = false;
@@ -2558,11 +2793,6 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
         break;
     }
-
-    // this decode rewrites every output row: the previous decode's deferred logits are dead
-    logits_lazy_t = nullptr;
-    logits_lazy_backend = nullptr;
-    logits_lazy_n = 0;
 
     // reserve output buffer
     if (output_reserve(n_outputs_all) < n_outputs_all) {
@@ -2621,7 +2851,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
             if (cparams.dflash_dev_inject_offset != row_off) {
                 cparams.dflash_dev_inject_offset = row_off;
                 if (gf_res_prev) {
-                    gf_res_prev->reset();
+                    graph_cache_reset();
                 }
             }
         }
@@ -2700,10 +2930,16 @@ int llama_context::decode(const llama_batch & batch_inp) {
             const bool last_ubatch = n_tokens_prev == 0 && (int64_t) ubatch.n_tokens == (int64_t) n_tokens_all;
             const bool lazy = llama_device_accept_enabled() && argmax_valid && res->t_argmax != nullptr &&
                               n_outputs_prev == 0 && n_outputs == n_outputs_all && last_ubatch;
-            if (lazy) {
+            // OPT-195: same last/only-ubatch guards, no device argmax needed; host-resident logits only
+            const bool lazy_host = !lazy && llama_lazy_verify_argmax_enabled() && n_outputs > 1 &&
+                                   n_outputs_prev == 0 && n_outputs == n_outputs_all && last_ubatch &&
+                                   llama_logits_tensor_host_rows(t_logits, n_vocab) &&
+                                   ggml_nrows(t_logits) >= n_outputs;
+            if (lazy || lazy_host) {
                 logits_lazy_t       = t_logits;
                 logits_lazy_backend = backend_res;
                 logits_lazy_n       = n_outputs;
+                logits_lazy_copied  = 0;
                 n_logits_lazy_skip++;
             } else if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
@@ -2821,7 +3057,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
     if (cparams.dflash_dev_inject_offset != 0) {
         cparams.dflash_dev_inject_offset = 0;
         if (gf_res_prev) {
-            gf_res_prev->reset();
+            graph_cache_reset();
         }
     }
 
@@ -2836,9 +3072,13 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
         GGML_ASSERT(out_ids.size() == (size_t) n_outputs);
 
+        const bool out_fast = llama_cpu_sched_output_fast();
         for (int64_t i = 0; i < n_outputs; ++i) {
             int64_t out_id = out_ids[i];
             output_ids[out_id] = i;
+            if (out_fast) {
+                output_ids_touched.push_back((int32_t) out_id);
+            }
             if (out_id != i) {
                 sorted_output = false;
             }
@@ -2849,6 +3089,37 @@ int llama_context::decode(const llama_batch & batch_inp) {
         if (!sorted_output && n_outputs > 1) {
             GGML_ASSERT((size_t) n_outputs == out_ids.size());
 
+            if (out_fast) {
+                // OPT-318 W67-06: same swap sequence as the selection sort below, in O(N log N).
+                // out_ids are unique, so selection step i always picks the element of rank i
+                const uint32_t n = (uint32_t) n_outputs;
+                std::vector<uint32_t> by_rank(n); // by_rank[r] = current position of the rank-r element
+                for (uint32_t i = 0; i < n; ++i) {
+                    by_rank[i] = i;
+                }
+                std::sort(by_rank.begin(), by_rank.end(), [&](uint32_t a, uint32_t b) { return out_ids[a] < out_ids[b]; });
+                std::vector<uint32_t> rank_at(n); // rank_at[p] = rank of element currently at position p
+                for (uint32_t r = 0; r < n; ++r) {
+                    rank_at[by_rank[r]] = r;
+                }
+                for (uint32_t i = 0; i + 1 < n; ++i) {
+                    const uint32_t j_min = by_rank[i];
+                    if (j_min == i) {
+                        continue;
+                    }
+                    std::swap(out_ids[i], out_ids[j_min]);
+                    const uint32_t r_i = rank_at[i];
+                    rank_at[j_min] = r_i;
+                    by_rank[r_i]   = j_min;
+                    rank_at[i]     = i;
+                    by_rank[i]     = i;
+                    output_swaps.push_back({ i, j_min });
+                }
+                // the set of mapped indices is unchanged, so no full invalidation is needed
+                for (uint32_t i = 0; i < n; ++i) {
+                    output_ids[out_ids[i]] = i;
+                }
+            } else {
             // TODO: is there something more efficient which also minimizes swaps?
             // selection sort, to minimize swaps (from https://en.wikipedia.org/wiki/Selection_sort)
             for (uint32_t i = 0; i < n_outputs - 1; ++i) {
@@ -2871,6 +3142,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
             for (uint32_t i = 0; i < n_outputs; ++i) {
                 output_ids[out_ids[i]] = i;
+            }
             }
         }
     }
@@ -3047,7 +3319,16 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     }
 
     // set all ids as invalid (negative)
-    std::fill(output_ids.begin(), output_ids.end(), -1);
+    // OPT-318 W67-05: only reset the previously written entries when they are known and sparse
+    if (llama_cpu_sched_output_fast() && output_ids_touched_valid && output_ids_touched.size()*4 < output_ids.size()) {
+        for (const int32_t idx : output_ids_touched) {
+            output_ids[idx] = -1;
+        }
+    } else {
+        std::fill(output_ids.begin(), output_ids.end(), -1);
+    }
+    output_ids_touched.clear();
+    output_ids_touched_valid = llama_cpu_sched_output_fast();
 
     this->n_outputs = 0;
 
@@ -3207,6 +3488,14 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
     return res;
 }
 
+void llama_context::graph_cache_reset() {
+    if (gf_res_prev) {
+        gf_res_prev->reset();
+    }
+    gf_res_cache.clear();
+    gf_sched_cache.clear();
+}
+
 llm_graph_result * llama_context::get_gf_res_reserve() const {
     return static_cast<llm_graph_result *>(gf_res_reserve.get());
 }
@@ -3221,10 +3510,17 @@ ggml_cgraph * llama_context::graph_reserve(
         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
     }
 
+    // OPT-262: a reserve may reallocate the compute buffer that a deferred logits download (and its
+    // borrowed host rows) points into -> materialize the pending rows into the output buffer first
+    if (logits_lazy_t != nullptr) {
+        synchronize();
+        logits_lazy_flush();
+    }
+
     ggml_backend_sched_reset(sched.get());
 
     // when the scheduler is reset, we cannot reuse the old graph, so we reset the previous graph result to prevent that
-    gf_res_prev->reset();
+    graph_cache_reset();
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
@@ -3562,6 +3858,44 @@ private:
     size_t size_written = 0;
 };
 
+// OPT-203 (W49-3): LLAMA_RECURRENT_FAST_CHECKPOINT=1 fast host copy for large state transfers.
+// Returns false (nothing copied) unless enabled, every tensor lives in a plain CPU buffer (whose
+// get/set_tensor is a memcpy at tensor->data + offset) and the total is large enough to exceed the LLC.
+// to_host: tensor -> host buffer (state_seq_get_data); otherwise host buffer -> tensor (set_data).
+template <typename INFO>
+static bool llama_state_fast_copy(const std::vector<INFO> & infos, bool to_host) {
+    if (infos.empty() || !llama_recurrent_fast_checkpoint_enabled()) {
+        return false;
+    }
+    static const ggml_backend_buffer_type_t buft_cpu = ggml_backend_cpu_buffer_type();
+    size_t total = 0;
+    for (const auto & info : infos) {
+        const ggml_tensor * t = info.tensor;
+        const ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+        if (buf == nullptr || t->data == nullptr || ggml_backend_buffer_get_type(buf) != buft_cpu ||
+            info.offset + info.size > ggml_nbytes(t)) {
+            return false;
+        }
+        total += info.size;
+    }
+    if (total < LLAMA_FAST_CKPT_MIN_TOTAL) {
+        return false;
+    }
+    for (const auto & info : infos) {
+        uint8_t * tdata = (uint8_t *) info.tensor->data + info.offset;
+        uint8_t * hdata = (uint8_t *) info.ptr;
+        uint8_t * dst   = to_host ? hdata : tdata;
+        const uint8_t * src = to_host ? tdata : hdata;
+        if (info.size >= LLAMA_FAST_CKPT_MIN_CHUNK) {
+            llama_fast_copy_nt(dst, src, info.size);
+        } else if (info.size > 0) {
+            memcpy(dst, src, info.size);
+        }
+    }
+    llama_fast_copy_fence();
+    return true;
+}
+
 class llama_io_write_host : public llama_io_write_i {
 public:
     llama_io_write_host(
@@ -3573,6 +3907,11 @@ public:
 
     void commit() override {
         if (discarded || committed) {
+            return;
+        }
+if (llama_state_fast_copy(winfos, /*to_host=*/true)) {
+            committed = true;
+            winfos.clear();
             return;
         }
 #ifdef LLAMA_LB7_PROBES
@@ -3603,8 +3942,19 @@ public:
         }
 #else
         // TODO: add backend support to batch tensor_get? or some other way to speed this up
-        for (const auto & winfo : winfos) {
-            ggml_backend_tensor_get(winfo.tensor, winfo.ptr, winfo.offset, winfo.size);
+        bool done_mt = false;
+        if (llama_ckpt_mt_threads() > 1) { // OPT-277: LLAMA_RECURRENT_CKPT_MT
+            std::vector<llama_ckpt_mt_job> jobs;
+            jobs.reserve(winfos.size());
+            for (const auto & winfo : winfos) {
+                jobs.push_back({winfo.tensor, winfo.ptr, winfo.size, winfo.offset});
+            }
+            done_mt = llama_ckpt_mt_copy(jobs, /*to_host =*/ true);
+        }
+        if (!done_mt) {
+            for (const auto & winfo : winfos) {
+                ggml_backend_tensor_get(winfo.tensor, winfo.ptr, winfo.offset, winfo.size);
+            }
         }
 #endif
         committed = true;
@@ -3674,6 +4024,11 @@ public:
         if (discarded || committed) {
             return;
         }
+if (llama_state_fast_copy(rinfos, /*to_host=*/false)) {
+            committed = true;
+            rinfos.clear();
+            return;
+        }
 #ifdef LLAMA_LB7_PROBES
         // UFH14-LB7.1 probe: one line per flush = one llama_state_seq_set_data call (target or draft context).
         // ser_us = deserialization walk incl. find_slot (ctor -> flush), flush_us = all deferred host->device copies;
@@ -3702,8 +4057,19 @@ public:
         }
 #else
         // flush the reads
-        for (const auto & rinfo : rinfos) {
-            ggml_backend_tensor_set(rinfo.tensor, rinfo.ptr, rinfo.offset, rinfo.size);
+        bool done_mt = false;
+        if (llama_ckpt_mt_threads() > 1) { // OPT-277: LLAMA_RECURRENT_CKPT_MT
+            std::vector<llama_ckpt_mt_job> jobs;
+            jobs.reserve(rinfos.size());
+            for (const auto & rinfo : rinfos) {
+                jobs.push_back({rinfo.tensor, const_cast<uint8_t *>(rinfo.ptr), rinfo.size, rinfo.offset});
+            }
+            done_mt = llama_ckpt_mt_copy(jobs, /*to_host =*/ false);
+        }
+        if (!done_mt) {
+            for (const auto & rinfo : rinfos) {
+                ggml_backend_tensor_set(rinfo.tensor, rinfo.ptr, rinfo.offset, rinfo.size);
+            }
         }
 #endif
         committed = true;
@@ -4544,6 +4910,9 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ggml_backend_t             backend = backend_ptr.get();
             ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);
             ret[buft].compute += ggml_backend_sched_get_buffer_size(sched.get(), backend);
+            for (const auto & s : gf_sched_cache) { // OPT-146: compute buffers of the cached graphs
+                ret[buft].compute += ggml_backend_sched_get_buffer_size(s.get(), backend);
+            }
         }
     }
     return ret;
@@ -5026,6 +5395,18 @@ float * llama_get_logits_ith(llama_context * ctx, int32_t i) {
 
     if (!res) {
         res = ctx->get_logits_ith(i);
+    }
+
+    return res;
+}
+
+const float * llama_get_logits_ith_ro(llama_context * ctx, int32_t i) {
+    ctx->synchronize();
+
+    const float * res = ctx->get_sampled_logits_ith(i);
+
+    if (!res) {
+        res = ctx->get_logits_ith_ro(i);
     }
 
     return res;

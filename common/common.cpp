@@ -11,6 +11,7 @@
 #include "unicode.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <climits>
 #include <cmath>
@@ -2206,6 +2207,38 @@ void common_prompt_checkpoint::update_pos(
     this->pos_max  = pos_max;
 }
 
+// OPT-202: LLAMA_SPEC_REUSE_CHECKPOINT_BUF=1 reuses the standing checkpoint buffer: when it already holds a
+// checkpoint, serialize straight into it (one state walk, no realloc); fall back to the 2-pass path if it grew.
+bool common_spec_reuse_checkpoint_buf() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("LLAMA_SPEC_REUSE_CHECKPOINT_BUF");
+        v = (e && atoi(e) != 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+}
+
+static void common_ckpt_save(std::vector<uint8_t> & buf, llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if (common_spec_reuse_checkpoint_buf() && !buf.empty()) {
+        const size_t n = llama_state_seq_get_data_ext(ctx, buf.data(), buf.size(), seq_id, flags);
+        if (n > 0 && n <= buf.size()) {
+            buf.resize(n);
+            return;
+        }
+    }
+
+    const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
+
+    buf.resize(ckpt_size);
+
+    const size_t n = llama_state_seq_get_data_ext(ctx, buf.data(), ckpt_size, seq_id, flags);
+    if (n != ckpt_size) {
+        GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
+    }
+}
+
 void common_prompt_checkpoint::update_tgt(
         llama_context * ctx,
         llama_seq_id seq_id,
@@ -2214,14 +2247,7 @@ void common_prompt_checkpoint::update_tgt(
         return;
     }
 
-    const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
-
-    data_tgt.resize(ckpt_size);
-
-    const size_t n = llama_state_seq_get_data_ext(ctx, data_tgt.data(), ckpt_size, seq_id, flags);
-    if (n != ckpt_size) {
-        GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
-    }
+    common_ckpt_save(data_tgt, ctx, seq_id, flags);
 }
 
 void common_prompt_checkpoint::update_dft(
@@ -2232,14 +2258,7 @@ void common_prompt_checkpoint::update_dft(
         return;
     }
 
-    const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
-
-    data_dft.resize(ckpt_size);
-
-    const size_t n = llama_state_seq_get_data_ext(ctx, data_dft.data(), ckpt_size, seq_id, flags);
-    if (n != ckpt_size) {
-        GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
-    }
+    common_ckpt_save(data_dft, ctx, seq_id, flags);
 }
 
 bool common_prompt_checkpoint::load_tgt(

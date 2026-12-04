@@ -3,6 +3,8 @@
 #include "value.h"
 #include "utils.h"
 
+#include <atomic>
+#include <cstdlib>
 #include <string>
 #include <vector>
 #include <memory>
@@ -16,6 +18,20 @@ namespace jinja {
 
 void enable_debug(bool enable) {
     g_jinja_debug = enable;
+}
+
+// OPT-312 (W69-01/W69-03): LLAMA_W69_JINJA_FAST=1 enables zero-copy builtin
+// lookups and a closure-free fast path for simple `{% for x in array %}` loops.
+// Default OFF; read once and cached (thread-safe, idempotent init race).
+static bool w69_jinja_fast() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = std::getenv("LLAMA_W69_JINJA_FAST");
+        v = (e != nullptr && std::atoi(e) == 1) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
 }
 
 static value_string exec_statements(const statements & stmts, context & ctx) {
@@ -81,6 +97,26 @@ value statement::execute(context & ctx) {
 }
 
 value identifier::execute_impl(context & ctx) {
+    if (w69_jinja_fast()) {
+        // W69-01: local lookup first; consult the shared immutable builtin
+        // table by const reference only when the local lookup fails.
+        value it = ctx.get_val(val);
+        if (!it->is_undefined()) {
+            if (ctx.is_get_stats) {
+                value_t::stats_t::mark_used(it);
+            }
+            JJ_DEBUG("Identifier '%s' found, type = %s", val.c_str(), it->type().c_str());
+            return it;
+        }
+        const func_builtins & builtins = global_builtins();
+        auto bit = builtins.find(val);
+        if (bit != builtins.end()) {
+            JJ_DEBUG("Identifier '%s' found in builtins", val.c_str());
+            return mk_val<value_func>(val, bit->second);
+        }
+        JJ_DEBUG("Identifier '%s' not found, returning undefined", val.c_str());
+        return mk_val<value_undefined>(val);
+    }
     auto it = ctx.get_val(val);
     auto builtins = global_builtins();
     if (!it->is_undefined()) {
@@ -299,11 +335,21 @@ static value try_builtin_func(context & ctx, const std::string & name, value & i
         value_t::stats_t::mark_used(input);
         input->stats.ops.insert(name);
     }
-    auto builtins = input->get_builtins();
-    auto it = builtins.find(name);
-    if (it != builtins.end()) {
-        JJ_DEBUG("Binding built-in '%s'", name.c_str());
-        return mk_val<value_func>(name, it->second, input);
+    if (w69_jinja_fast()) {
+        // W69-01: no per-call copy of the per-type builtin table
+        const func_builtins & builtins = input->get_builtins();
+        auto it = builtins.find(name);
+        if (it != builtins.end()) {
+            JJ_DEBUG("Binding built-in '%s'", name.c_str());
+            return mk_val<value_func>(name, it->second, input);
+        }
+    } else {
+        auto builtins = input->get_builtins();
+        auto it = builtins.find(name);
+        if (it != builtins.end()) {
+            JJ_DEBUG("Binding built-in '%s'", name.c_str());
+            return mk_val<value_func>(name, it->second, input);
+        }
     }
     if (undef_on_missing) {
         return mk_val<value_undefined>(name);
@@ -467,6 +513,64 @@ value if_statement::execute_impl(context & ctx) {
     return str;
 }
 
+// W69-03: fast path for `{% for <identifier> in <array> %}` without an inline
+// `if` filter. Semantically identical to the generic path below: same snapshot
+// of the array (mutation-safe), same scope, same per-iteration fresh loop object
+// with identical fields/insertion order, same continue/break/else behaviour,
+// same stats marking. Skips the per-item context copies, the std::function
+// closures and the filtered_items staging vector.
+value for_statement::execute_simple_array_loop(context & ctx, context & scope, value & iterable_val) {
+    JJ_DEBUG("%s", "For loop over array items (W69 fast path)");
+    const std::vector<value> items = iterable_val->as_array(); // snapshot
+    if (ctx.is_get_stats) {
+        value_t::stats_t::mark_used(iterable_val);
+        iterable_val->stats.ops.insert("array_access");
+    }
+    const std::string & id = cast_stmt<identifier>(loopvar)->val;
+    const size_t n = items.size();
+
+    auto result = mk_val<value_array>();
+
+    bool noIteration = true;
+    for (size_t i = 0; i < n; i++) {
+        JJ_DEBUG("For loop iteration %zu/%zu", i + 1, n);
+        value_object loop_obj = mk_val<value_object>();
+        loop_obj->has_builtins = false; // loop object has no builtins
+        loop_obj->insert("index",     mk_val<value_int>(i + 1));
+        loop_obj->insert("index0",    mk_val<value_int>(i));
+        loop_obj->insert("revindex",  mk_val<value_int>(n - i));
+        loop_obj->insert("revindex0", mk_val<value_int>(n - i - 1));
+        loop_obj->insert("first",     mk_val<value_bool>(i == 0));
+        loop_obj->insert("last",      mk_val<value_bool>(i == n - 1));
+        loop_obj->insert("length",    mk_val<value_int>(n));
+        loop_obj->insert("previtem",  i > 0     ? items[i - 1] : mk_val<value_undefined>("previtem"));
+        loop_obj->insert("nextitem",  i < n - 1 ? items[i + 1] : mk_val<value_undefined>("nextitem"));
+        scope.set_val("loop", loop_obj);
+        scope.set_val(id, items[i]);
+        try {
+            for (auto & stmt : body) {
+                result->push_back(stmt->execute(scope));
+            }
+        } catch (const continue_statement::signal &) {
+            continue;
+        } catch (const break_statement::signal &) {
+            break;
+        }
+        noIteration = false;
+    }
+
+    JJ_DEBUG("For loop complete, total iterations: %zu", n);
+    if (noIteration) {
+        for (auto & stmt : default_block) {
+            result->push_back(stmt->execute(ctx));
+        }
+    }
+
+    value_string str = mk_val<value_string>();
+    gather_string_parts_recursive(result, str);
+    return str;
+}
+
 value for_statement::execute_impl(context & ctx) {
     context scope(ctx); // new scope for loop variables
 
@@ -499,6 +603,10 @@ value for_statement::execute_impl(context & ctx) {
 
     if (!is_val<value_array>(iterable_val) && !is_val<value_object>(iterable_val)) {
         throw std::runtime_error("Expected iterable or object type in for loop: got " + iterable_val->type());
+    }
+
+    if (w69_jinja_fast() && !test_expr && is_val<value_array>(iterable_val) && is_stmt<identifier>(loopvar)) {
+        return execute_simple_array_loop(ctx, scope, iterable_val);
     }
 
     std::vector<value> items;

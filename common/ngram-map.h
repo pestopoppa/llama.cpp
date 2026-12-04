@@ -15,7 +15,11 @@
 #include "llama.h"
 #include "common.h"
 
+#include <cstdint>
 #include <vector>
+
+// OPT-302: LLAMA_W64_NGRAM_FAST=1 (default OFF, cached once per process).
+bool common_ngram_map_fast_enabled();
 
 // n-gram simple
 //
@@ -29,6 +33,34 @@ struct common_ngram_simple_config {
 // Searches for a n-gram in the history and checks whether a draft sequence should be generated.
 llama_tokens common_ngram_simple_draft(
         const common_ngram_simple_config & config,
+        const llama_tokens & tokens, llama_token sampled);
+
+// OPT-302 (W64-04): incremental exact index of the n-grams of an append-only token history.
+// An open-addressing table maps n-gram hash -> newest indexed start position (0 = none), prev[j] chains to
+// the next older position with the same hash; candidates are always confirmed by exact token comparison.
+// hist mirrors the indexed tokens so that shrinks (rollback / partial accept) and history replacement are
+// detected and the index is truncated or rebuilt instead of going stale.
+struct common_ngram_simple_index {
+    uint16_t size_ngram = 0;
+    llama_tokens          hist;   // tokens the index was built from
+    size_t                n_pos = 1; // positions [1, n_pos) are indexed (position 0 is never a match)
+    std::vector<uint64_t> hashes; // hashes[j] = hash of hist[j .. j + size_ngram)
+    std::vector<int32_t>  prev;   // prev[j]   = older position with same hash (0 = none)
+    struct slot {
+        uint64_t key;  // n-gram hash, 0 = empty slot
+        int32_t  head; // newest indexed position with this key (0 = none)
+    };
+    std::vector<slot>     tab;      // open-addressing table (linear probing, power-of-two size)
+    size_t                tab_used = 0;
+
+    void reset();
+};
+
+// Same result as common_ngram_simple_draft (identical match position / draft tokens), but uses and
+// incrementally maintains `index` instead of scanning the whole history on every call.
+llama_tokens common_ngram_simple_draft_indexed(
+        const common_ngram_simple_config & config,
+        common_ngram_simple_index & index,
         const llama_tokens & tokens, llama_token sampled);
 
 

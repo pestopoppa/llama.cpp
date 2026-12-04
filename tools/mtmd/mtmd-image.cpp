@@ -1,8 +1,30 @@
 #include "mtmd-image.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
+
+#if defined(__SSE4_1__)
+#include <immintrin.h>
+#endif
+
+// OPT-311: MTMD_CPU_IMAGE_RESIZE_NORM_FAST=1 enables a vectorized Pillow bicubic
+// resize (bit-exact). Default OFF (original code path). The uint8->normalized
+// float LUT variant (W68-04) was measured slower (gather-bound) than the
+// auto-vectorized baseline and is intentionally not included.
+static bool mtmd_image_fast_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = std::getenv("MTMD_CPU_IMAGE_RESIZE_NORM_FAST");
+        v = (e && std::atoi(e) != 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+}
 
 void mtmd_image_preproc_out::append(const clip_hparams & hparams, const clip_image_u8 & img, bool normalized) {
     clip_image_f32 dst;
@@ -552,6 +574,136 @@ private:
                 }
             }
         };
+
+        // OPT-311 fast passes: raw-pointer horizontal pass and row-wise vertical
+        // pass (each tap weight is applied to a full contiguous RGB row so the
+        // int32 MAC loop auto-vectorizes). Uses the same fixed-point weights,
+        // bias, shift and clamp as the scalar passes above.
+        auto resample_horizontal_fast = [&](const clip_image_u8 & imIn, clip_image_u8 & imOut,
+                                            int out_nx,
+                                            int ksize, const std::vector<int> & bounds, const std::vector<int32_t> & weights) {
+            // R rows at a time, 4 lanes (RGB + 1 pad byte) per row: R*4 int32
+            // accumulators share each tap weight -> vectorized int32 MAC.
+            // Rows are copied into a scratch block padded by one trailing byte.
+            constexpr int R = 1;
+            const int in_nx = imIn.get_size().width;
+            const int in_ny = imIn.get_size().height;
+            const size_t stride = (size_t) in_nx * 3 + 4;
+            const uint8_t * src = imIn.get_ro_buf().data();
+            std::vector<uint8_t> blk(stride * R, 0);
+            std::vector<uint8_t> out((size_t) out_nx * in_ny * 3);
+            for (int y0 = 0; y0 < in_ny; y0 += R) {
+                const int nr = std::min(R, in_ny - y0);
+                for (int r = 0; r < nr; r++) {
+                    std::memcpy(blk.data() + r * stride, src + (size_t) (y0 + r) * in_nx * 3, (size_t) in_nx * 3);
+                }
+                for (int xx = 0; xx < out_nx; xx++) {
+                    const int xmin = bounds[xx * 2 + 0];
+                    const int xcnt = bounds[xx * 2 + 1];
+                    const int32_t * k = weights.data() + (size_t) xx * ksize;
+                    const uint8_t * p = blk.data() + (size_t) xmin * 3;
+                    int32_t ss[R][4];
+                    for (int r = 0; r < R; r++) {
+                        for (int c = 0; c < 4; c++) {
+                            ss[r][c] = 1 << (PRECISION_BITS - 1);
+                        }
+                    }
+#if defined(__SSE4_1__)
+                    if (R == 1) {
+                        __m128i a0 = _mm_loadu_si128((const __m128i *) ss[0]);
+                        __m128i a1 = _mm_setzero_si128();
+                        int x = 0;
+                        for (; x + 1 < xcnt; x += 2) {
+                            int32_t v0, v1;
+                            std::memcpy(&v0, p + x * 3, 4);
+                            std::memcpy(&v1, p + x * 3 + 3, 4);
+                            a0 = _mm_add_epi32(a0, _mm_mullo_epi32(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(v0)), _mm_set1_epi32(k[x])));
+                            a1 = _mm_add_epi32(a1, _mm_mullo_epi32(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(v1)), _mm_set1_epi32(k[x + 1])));
+                        }
+                        if (x < xcnt) {
+                            int32_t v0;
+                            std::memcpy(&v0, p + x * 3, 4);
+                            a0 = _mm_add_epi32(a0, _mm_mullo_epi32(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(v0)), _mm_set1_epi32(k[x])));
+                        }
+                        _mm_storeu_si128((__m128i *) ss[0], _mm_add_epi32(a0, a1));
+                    } else
+#endif
+                    for (int x = 0; x < xcnt; x++) {
+                        const int32_t w = k[x];
+                        for (int r = 0; r < R; r++) {
+                            for (int c = 0; c < 4; c++) {
+                                ss[r][c] += (int32_t) p[r * stride + x * 3 + c] * w;
+                            }
+                        }
+                    }
+                    for (int r = 0; r < nr; r++) {
+                        uint8_t * o = out.data() + ((size_t) (y0 + r) * out_nx + xx) * 3;
+                        o[0] = clip8(ss[r][0] >> PRECISION_BITS);
+                        o[1] = clip8(ss[r][1] >> PRECISION_BITS);
+                        o[2] = clip8(ss[r][2] >> PRECISION_BITS);
+                    }
+                }
+            }
+            imOut.set_size({out_nx, in_ny}, false);
+            imOut.cpy_buf(out);
+        };
+
+        auto resample_vertical_fast = [&](const clip_image_u8 & imIn, clip_image_u8 & imOut,
+                                          int out_ny,
+                                          int ksize, const std::vector<int> & bounds, const std::vector<int32_t> & weight) {
+            const int in_nx = imIn.get_size().width;
+            const size_t row_len = (size_t) in_nx * 3;
+            const uint8_t * src = imIn.get_ro_buf().data();
+            std::vector<uint8_t> out(row_len * out_ny);
+            std::vector<int32_t> acc(row_len);
+            int32_t * __restrict a = acc.data();
+            for (int yy = 0; yy < out_ny; yy++) {
+                const int ymin = bounds[yy * 2 + 0];
+                const int ycnt = bounds[yy * 2 + 1];
+                const int32_t * k = weight.data() + (size_t) yy * ksize;
+                for (size_t i = 0; i < row_len; i++) {
+                    a[i] = 1 << (PRECISION_BITS - 1);
+                }
+                for (int y = 0; y < ycnt; y++) {
+                    const uint8_t * __restrict r = src + (size_t) (ymin + y) * row_len;
+                    const int32_t w = k[y];
+                    for (size_t i = 0; i < row_len; i++) {
+                        a[i] += (int32_t) r[i] * w;
+                    }
+                }
+                uint8_t * __restrict o = out.data() + (size_t) yy * row_len;
+                for (size_t i = 0; i < row_len; i++) {
+                    const int32_t v = a[i] >> PRECISION_BITS;
+                    o[i] = (uint8_t) (v < 0 ? 0 : (v > 255 ? 255 : v));
+                }
+            }
+            imOut.set_size({in_nx, out_ny}, false);
+            imOut.cpy_buf(out);
+        };
+
+        if (mtmd_image_fast_enabled()) {
+            const int sw = img.get_size().width;
+            const int sh = img.get_size().height;
+            const bool nh = target_width != sw;
+            const bool nv = target_height != sh;
+            if (nh || nv) {
+                std::vector<int> bh, bv;
+                std::vector<int32_t> wh, wv;
+                int kh = 0, kv = 0;
+                if (nh) { kh = precompute_weights(sw, target_width, bh, wh); }
+                if (nv) { kv = precompute_weights(sh, target_height, bv, wv); }
+                if (nh && nv) {
+                    clip_image_u8 temp;
+                    resample_horizontal_fast(img, temp, target_width, kh, bh, wh);
+                    resample_vertical_fast(temp, dst, target_height, kv, bv, wv);
+                } else if (nh) {
+                    resample_horizontal_fast(img, dst, target_width, kh, bh, wh);
+                } else {
+                    resample_vertical_fast(img, dst, target_height, kv, bv, wv);
+                }
+                return true;
+            }
+        }
 
         // Main resampling logic using separable two-pass approach
         const int src_width  = img.get_size().width;

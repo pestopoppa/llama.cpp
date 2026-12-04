@@ -104,6 +104,26 @@ static void test_init(testing & t) {
         t.assert_true(!ba.init(bb.make(), vocab, nullptr, bb.n_embd, LLAMA_MAX_SEQ + 1, false));
     });
 
+    t.test("reuse_after_failed_init", [&](testing & t) {
+        llama_batch_allocr ba(1);
+        batch_builder bad;
+        bad.add(0, {0, LLAMA_MAX_SEQ - 1}, true);
+        bad.add(2, {0, LLAMA_MAX_SEQ - 1}, true);
+        t.assert_true(!ba.init(bad.make(), vocab, nullptr, bad.n_embd, LLAMA_MAX_SEQ, false));
+
+        batch_builder good;
+        good.add(0, {0, 1}, true);
+        t.assert_true(ba.init(good.make(), vocab, nullptr, good.n_embd, LLAMA_MAX_SEQ, false));
+        t.assert_equal(-1, ba.seq_pos_min(LLAMA_MAX_SEQ - 1));
+        llama_ubatch ub = ba.split_simple(1);
+        t.assert_equal(2u, ub.n_seqs_unq);
+        t.assert_equal(0, ub.seq_idx[0]);
+        t.assert_equal(1, ub.seq_idx[1]);
+        t.assert_equal(-1, ub.seq_idx[LLAMA_MAX_SEQ - 1]);
+        t.assert_true(!ba.init(good.make(false, false), vocab, nullptr, good.n_embd, 0, false));
+        t.assert_true(ba.init(good.make(false, false), vocab, nullptr, good.n_embd, 1, false));
+    });
+
     t.test("rejects_invalid_token", [&](testing & t) {
         llama_token tok = 0; // empty vocab -> every token id is out of range
         llama_batch batch = llama_batch_get_one(&tok, 1);

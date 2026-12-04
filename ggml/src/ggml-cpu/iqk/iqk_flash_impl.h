@@ -33,3 +33,23 @@ bool iqk_flash_attn_impl(int type_k,             // type of k
 
 void * iqk_repack_k(int type_k, int nek0, int nek1, int nek2, int nek3, long nbk1, long nbk2, long nbk3,
         const void * k, void * work, int ith, int nth, int& repacked_type, uint64_t& row_size);
+
+// OPT-236: env-gated GGML_IQK_FA_SHARED_Q_QUANT=1 (default OFF). MLA split-KV decode (P1) quantizes
+// the rk2 Q rows to the Q8_0 K-helper's q8 layout ONCE, cooperatively (ith-strided rows), into the
+// work buffer before a barrier, instead of every thread re-converting all rk2 rows. While a thread runs
+// its KV shard, this thread-local descriptor points FlashAttn::compute (HelperQ80 K) at the shared rows;
+// rows outside [q, q + nrows*stride_q) or any other stride fall back to the per-thread conversion.
+struct iqk_fa_preq_t {
+    const float * q        = nullptr; // float Q base the rows were quantized from
+    const char  * q8       = nullptr; // nrows consecutive quantized rows, row_size bytes each
+    int           nrows    = 0;
+    int           stride_q = 0;       // float stride between Q rows
+    int           row_size = 0;
+};
+extern thread_local iqk_fa_preq_t iqk_fa_preq;
+
+// Bytes of one Dk-wide Q row in the Q8_0 K-helper q8 layout; 0 when not supported (no AVX2 / Dk%32 != 0).
+int  iqk_fa_preq_row_size(int Dk);
+// Quantize rows [i0, i1) of q (float stride stride_q) to dst (row_size bytes per row), exactly as
+// HelperQ80::convert does per thread.
+void iqk_fa_preq_convert(int Dk, int i0, int i1, int stride_q, const float * q, char * dst);

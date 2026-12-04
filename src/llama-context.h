@@ -97,9 +97,12 @@ struct llama_context {
 
     float * get_logits();
     float * get_logits_ith(int32_t i);
+    const float * get_logits_ith_ro(int32_t i); // OPT-262
     llama_token get_argmax_ith(int32_t i);
     int64_t n_lazy_skipped() const { return n_logits_lazy_skip; }
     int64_t n_lazy_flushed() const { return n_logits_lazy_flush; }
+    int64_t n_lazy_rows() const { return n_logits_lazy_rows; }
+    int64_t n_lazy_discarded_rows() const { return n_logits_lazy_discard_rows; }
     int64_t n_sync_executed() const { return sync_tracker.n_executed; }
     int64_t n_sync_skipped()  const { return sync_tracker.n_skipped;  }
 
@@ -378,6 +381,8 @@ private:
     uint32_t n_outputs = 0; // number of actually-used outputs in the current ubatch or last logical batch
 
     std::vector<int32_t> output_ids; // map batch token positions to ids of the logits and embd buffers
+    std::vector<int32_t> output_ids_touched;          // OPT-318: indices written since the last output_reserve
+    bool                 output_ids_touched_valid = false;
     // DTREE-A: device argmax per output row (LLAMA_DEVICE_ARGMAX=1); empty / -1 when not computed
     std::vector<int32_t> argmax_out;
     bool                 argmax_valid = false;
@@ -388,10 +393,15 @@ private:
     ggml_tensor *  logits_lazy_t       = nullptr;
     ggml_backend_t logits_lazy_backend = nullptr;
     int64_t        logits_lazy_n       = 0;
+    uint64_t       logits_lazy_copied  = 0; // OPT-195 per-row copied mask
+    int64_t        n_logits_lazy_rows  = 0;
     int64_t        n_logits_lazy_skip  = 0;
     int64_t        n_logits_lazy_flush = 0;
+    int64_t        n_logits_lazy_discard_rows = 0;
+    int64_t        n_logits_borrow     = 0; // OPT-262
 
     void logits_lazy_flush();
+    void logits_lazy_discard(); // OPT-195: drop unread rows when a new decode/encode invalidates them
 
     struct swap_info {
         uint32_t i0;
@@ -429,6 +439,21 @@ private:
 
     llm_graph_result_ptr gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
+
+    // OPT-146: env LLAMA_GRAPH_CACHE_SLOTS (default 1 = only gf_res_prev, no change)
+    // when > 1 (max 4), up to (slots - 1) previously built graphs are kept here in LRU order (front = most
+    // recent), each together with the ggml_backend_sched that split and allocated it (gf_sched_cache[i]
+    // belongs to gf_res_cache[i]); a hit swaps both in as gf_res_prev/sched, skipping build_graph AND
+    // sched reset/split/alloc - the graph's tensors still point into its own scheduler's compute buffer
+    uint32_t                            graph_cache_slots = 1;
+    std::vector<llm_graph_result_ptr>   gf_res_cache;
+    std::vector<ggml_backend_sched_ptr> gf_sched_cache;
+    size_t                            graph_cache_max_nodes = 0;
+    int32_t                           n_graph_cache_hits = 0;
+    int32_t                           n_graph_cache_miss = 0;
+
+    // reset gf_res_prev and drop all cached graphs
+    void graph_cache_reset();
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

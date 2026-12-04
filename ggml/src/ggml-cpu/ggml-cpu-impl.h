@@ -541,31 +541,45 @@ void ggml_barrier(struct ggml_threadpool * tp);
 // AK-CPU-CONV-STATE-FWD (GGML_CONV_STATE_FWD, default off): CPU-private tensor flag bits set for the
 // duration of one ggml_graph_compute. CONV_SKIP marks a conv-state GET_ROWS whose rows the CONCAT reads
 // straight from the cache; CONV_FWD marks that CONCAT.
+#define GGML_CPU_TFLAG_MOE_SORT_TAIL (1 << 24)
 #define GGML_CPU_TFLAG_CONV_SKIP (1 << 25)
 #define GGML_CPU_TFLAG_CONV_FWD  (1 << 26)
 #define GGML_CPU_TFLAG_HC_SKIP   (1 << 27)
 #define GGML_CPU_TFLAG_HC_ANCHOR (1 << 28)
 #define GGML_CPU_TFLAG_GDN_FWD   (1 << 29)
+#define GGML_CPU_TFLAG_SSM_FWD   (1 << 30)
 // returns true and sets R (the skipped GET_ROWS) when concat reads its src0 rows from the cache
 bool ggml_cpu_conv_fwd_lookup(const struct ggml_compute_params * params, const struct ggml_tensor * concat,
                               const struct ggml_tensor ** R);
 // Wave 20A (GGML_CPU_GDN_STATE_FWD): returns true and sets R_in (skipped GET_ROWS) and/or dst_out (elided K=1 CPY dst)
 bool ggml_cpu_gdn_fwd_lookup(const struct ggml_compute_params * params, const struct ggml_tensor * gdn,
                              const struct ggml_tensor ** R_in, const struct ggml_tensor ** dst_out);
+// OPT-131 (GGML_CPU_MAMBA2_STATE_FWD=1): returns the cache destination SSM_SCAN writes its state slots to, or NULL
+const struct ggml_tensor * ggml_cpu_ssm_fwd_lookup(const struct ggml_compute_params * params, const struct ggml_tensor * scan);
+// OPT-131 test hook: SSM_SCAN nodes whose state CPY was forwarded, process lifetime (benches extern it)
+long long ggml_cpu_ssm_state_fwd_count(void);
 // [C25-CPU-HC-FUSE] hyper-connection seam fusion hooks (implemented in hc-fuse-cpu.cpp)
 void ggml_cpu_hc_fuse_setup(void ** plan_slot, struct ggml_cgraph * g);
 void ggml_cpu_hc_fuse_teardown(void * plan_ptr);
 void ggml_cpu_hc_fuse_free(void * plan_ptr);
 void ggml_cpu_hc_fuse_run(const struct ggml_compute_params * params, struct ggml_tensor * dst, const void * plan_ptr);
 
+// AVX-512 multi-column F32 and K-split F16 MUL_MAT fast path (DS41F pure-CPU #35h).
+// Defined unconditionally in ops.cpp (returns false without AVX-512); called unconditionally from ggml-cpu.c.
+bool ggml_cpu_try_mul_mat_float_avx512(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+
 #if defined(GGML_USE_IQK_MULMAT)
 // iqk port: dense quantized-GEMM fast path (ik_llama kernels); returns true if it
 // handled the mul_mat (env GGML_IQK=1 + supported type/dims), false to fall through.
 bool ggml_iqk_try_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+// OPT-219 (GGML_CPU_QKV_SHARED_QUANT_FUSE=1): shared-activation sibling MUL_MATs on the iqk route
+int  ggml_iqk_mul_mat_sibling_act(const struct ggml_compute_params * params, const struct ggml_tensor * dst, const struct ggml_tensor * x);
+void ggml_iqk_mul_mat_siblings(const struct ggml_compute_params * params, struct ggml_tensor * const * sib, int k, int activation_type);
 // iqk port (Stage 2): MoE expert GEMM fast path for GGML_OP_MUL_MAT_ID.
 bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * params, struct ggml_tensor * dst);
-// AVX-512 multi-column F32 and K-split F16 MUL_MAT fast path (DS41F pure-CPU #35h).
-bool ggml_cpu_try_mul_mat_float_avx512(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+bool ggml_iqk_try_mmid_down_wsum(const struct ggml_compute_params * params,
+        const struct ggml_tensor * dst, const struct ggml_tensor * wts, struct ggml_tensor * out,
+        const struct ggml_tensor * e1, const struct ggml_tensor * e2);
 // CH-19 Q8_0 single-token up+gate fusion; false preserves the unfused path.
 bool ggml_iqk_try_moe_up_gate(const struct ggml_compute_params * params,
         struct ggml_tensor * up, struct ggml_tensor * gate, struct ggml_tensor * glu);
@@ -596,6 +610,10 @@ size_t iqk_fa_work_buffer_size(const struct ggml_tensor * dst, int nthread);
 
 // W13-A: BF16 router shadow for the multi-column AVX512 tile (NULL unless GGML_ROUTER_BF16=1 and W is exact BF16)
 const ggml_bf16_t * ggml_cpu_router_bf16_lookup(const struct ggml_tensor * src0);
+bool ggml_cpu_router_cacheline_own_enabled(void);
+// Reference backends must select their task counts before scratch allocation.
+struct ggml_cplan ggml_graph_plan_impl(const struct ggml_cgraph * cgraph, int n_threads,
+                                     struct ggml_threadpool * threadpool, bool use_ref);
 void                ggml_cpu_router_bf16_record_hit(void);
 
 void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value);

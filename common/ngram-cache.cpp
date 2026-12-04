@@ -68,7 +68,12 @@ static llama_token try_draft(common_ngram_cache & nc_static, const common_ngram 
     if (part_static_it == nc_static.end()) {
         return LLAMA_TOKEN_NULL;
     }
-    const common_ngram_cache_part part_static = part_static_it->second;
+    // OPT-302 (W64-02): borrow the successor map instead of copying every node (same iteration order).
+    common_ngram_cache_part part_static_copy;
+    if (!common_ngram_fast_enabled()) {
+        part_static_copy = part_static_it->second;
+    }
+    const common_ngram_cache_part & part_static = common_ngram_fast_enabled() ? part_static_it->second : part_static_copy;
 
     int max_count_static  = 0;
     int sum_count_static  = 0;
@@ -96,10 +101,11 @@ static llama_token try_draft(common_ngram_cache & nc_static, const common_ngram 
 
 // Try to draft a token from primary cache (context/dynamic), validate with static cache:
 static llama_token try_draft(
-    common_ngram_cache & nc_primary, const std::vector<common_ngram> & ngrams_primary, common_ngram_cache_part & part_static,
+    common_ngram_cache & nc_primary, const std::vector<common_ngram> & ngrams_primary, const common_ngram_cache_part & part_static,
     const int * min_sample_size, const int * min_percent) {
 
     llama_token drafted_token = LLAMA_TOKEN_NULL;
+    const bool fast = common_ngram_fast_enabled();
 
     for (int i = ngrams_primary.size()-1; i >= 0 && drafted_token == LLAMA_TOKEN_NULL; --i) {
         const common_ngram ngram_primary = ngrams_primary[i];
@@ -108,7 +114,12 @@ static llama_token try_draft(
         if (part_primary_it == nc_primary.end()) {
             continue;
         }
-        const common_ngram_cache_part part_primary = part_primary_it->second;
+        // OPT-302 (W64-02): borrow instead of copy when LLAMA_W64_NGRAM_FAST=1.
+        common_ngram_cache_part part_primary_copy;
+        if (!fast) {
+            part_primary_copy = part_primary_it->second;
+        }
+        const common_ngram_cache_part & part_primary = fast ? part_primary_it->second : part_primary_copy;
 
         int max_count_primary = 0;
         int max_count_static  = 0;
@@ -118,7 +129,7 @@ static llama_token try_draft(
         for (std::pair<llama_token, int> token_count_primary : part_primary) {
             const llama_token token = token_count_primary.first;
 
-            common_ngram_cache_part::iterator token_count_static_it = part_static.find(token);
+            common_ngram_cache_part::const_iterator token_count_static_it = part_static.find(token);
 
             const int32_t count_primary = token_count_primary.second;
             const int32_t count_static  = token_count_static_it != part_static.end() ? 100*token_count_static_it->second : 1;
@@ -154,6 +165,11 @@ void common_ngram_cache_draft(
         return;
     }
 
+    // OPT-302 (W64-02): shared immutable empty part for static misses + reused ngrams_cd scratch.
+    static const common_ngram_cache_part part_empty;
+    const bool fast = common_ngram_fast_enabled();
+    std::vector<common_ngram> ngrams_cd_scratch;
+
     while ((int) draft.size()-1 < n_draft) {
         llama_token drafted_token = LLAMA_TOKEN_NULL;
 
@@ -163,13 +179,17 @@ void common_ngram_cache_draft(
             ngram_static.tokens[j-ngram_start_static] = get_token(inp, draft, j);
         }
         common_ngram_cache::iterator part_static_it = nc_static.find(ngram_static);
-        common_ngram_cache_part part_static;
-        if (part_static_it != nc_static.end()) {
-            part_static = part_static_it->second;
+        common_ngram_cache_part part_static_copy;
+        if (!fast && part_static_it != nc_static.end()) {
+            part_static_copy = part_static_it->second;
         }
+        const common_ngram_cache_part & part_static = !fast ? part_static_copy
+            : (part_static_it != nc_static.end() ? part_static_it->second : part_empty);
 
         // cd = context + dynamic
-        std::vector<common_ngram> ngrams_cd;
+        std::vector<common_ngram> ngrams_cd_local;
+        std::vector<common_ngram> & ngrams_cd = fast ? ngrams_cd_scratch : ngrams_cd_local;
+        ngrams_cd.clear();
         for (int ngram_size_cd = ngram_min; ngram_size_cd <= ngram_max; ++ngram_size_cd) {
             const int ngram_start_cd = inp_size-ngram_size_cd + draft.size()-1;
             common_ngram ngram_cd;
