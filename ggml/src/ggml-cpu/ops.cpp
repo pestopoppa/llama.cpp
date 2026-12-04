@@ -18284,6 +18284,142 @@ void ggml_compute_forward_mamba2_tail(const ggml_compute_params * params,
 
 // ggml_compute_forward_ssm_scan
 
+// OPT-129: one Mamba-2 (scalar-A) state row update + y dot product.
+// Arithmetic is identical (same op order / reduction tree) to the inline loop in
+// ggml_compute_forward_ssm_scan_f32 so the sharded path is bit-exact.
+static inline float ggml_ssm_scan_m2_row_f32(
+        const float * s0r, float * sr, // may alias (s0 == s after the first token)
+        const float * GGML_RESTRICT Bg, const float * GGML_RESTRICT Cg,
+        const float dA, const float x_dt, const int64_t nc) {
+    float sumf = 0.0f;
+#if defined(GGML_SIMD)
+    #if defined(__ARM_FEATURE_SVE)
+    const int ggml_f32_epr = svcntw();
+    const int ggml_f32_step = 1 * ggml_f32_epr;
+    const int np = (nc & ~(ggml_f32_step - 1));
+    GGML_F32_VEC sum = GGML_F32_VEC_ZERO;
+    GGML_F32_VEC adA = GGML_F32_VEC_SET1(dA);
+    GGML_F32_VEC axdt = GGML_F32_VEC_SET1(x_dt);
+    for (int i = 0; i < np; i += ggml_f32_step) {
+        GGML_F32_VEC t0 = GGML_F32_VEC_LOAD(s0r + i);
+        GGML_F32_VEC t1 = GGML_F32_VEC_LOAD(Bg + i);
+        GGML_F32_VEC t2 = GGML_F32_VEC_LOAD(Cg + i);
+        t0 = GGML_F32_VEC_MUL(t0, adA);
+        t1 = GGML_F32_VEC_MUL(t1, axdt);
+        t0 = GGML_F32_VEC_ADD(t0, t1);
+        sum = GGML_F32_VEC_FMA(sum, t0, t2);
+        GGML_F32_VEC_STORE(sr + i, t0);
+    }
+    sumf = GGML_F32xt_REDUCE_ONE(sum);
+    #elif defined(__riscv_v_intrinsic)
+    const int np = 0;
+    #else
+    const int np = (nc & ~(GGML_F32_STEP - 1));
+    GGML_F32_VEC sum[GGML_F32_ARR] = { GGML_F32_VEC_ZERO };
+    GGML_F32_VEC adA = GGML_F32_VEC_SET1(dA);
+    GGML_F32_VEC axdt = GGML_F32_VEC_SET1(x_dt);
+    GGML_F32_VEC ax[GGML_F32_ARR];
+    GGML_F32_VEC ay[GGML_F32_ARR];
+    GGML_F32_VEC az[GGML_F32_ARR];
+    for (int i = 0; i < np; i += GGML_F32_STEP) {
+        for (int j = 0; j < GGML_F32_ARR; j++) {
+            ax[j] = GGML_F32_VEC_LOAD(s0r + i + j*GGML_F32_EPR);
+            ay[j] = GGML_F32_VEC_LOAD(Bg + i + j*GGML_F32_EPR);
+            az[j] = GGML_F32_VEC_LOAD(Cg + i + j*GGML_F32_EPR);
+            ax[j] = GGML_F32_VEC_MUL(ax[j], adA);
+            ay[j] = GGML_F32_VEC_MUL(ay[j], axdt);
+            ax[j] = GGML_F32_VEC_ADD(ax[j], ay[j]);
+            sum[j] = GGML_F32_VEC_FMA(sum[j], ax[j], az[j]);
+            GGML_F32_VEC_STORE(sr + i + j*GGML_F32_EPR, ax[j]);
+        }
+    }
+    GGML_F32_VEC_REDUCE(sumf, sum);
+    #endif
+#else
+    const int np = 0;
+#endif
+    for (int64_t i0 = np; i0 < nc; ++i0) {
+        const float state = (s0r[i0] * dA) + (Bg[i0] * x_dt);
+        sumf += state * Cg[i0];
+        sr[i0] = state;
+    }
+    return sumf;
+}
+
+// OPT-129: GGML_CPU_MAMBA2_SCAN_SHARD=1 - flatten Mamba-2 SSM_SCAN work over
+// (seq, head, dim-row tile) tasks so all threads get balanced work even when
+// nh < nth, and iterate tokens inside each task so the tile's state (<= 8 KiB
+// for d_state=128) stays L1-resident across multi-token prefill/verify.
+// Tasks are independent (each writes disjoint state rows, y elements and
+// snapshot rows), so no barrier is needed - same as the head-sharded path.
+static void ggml_compute_forward_ssm_scan_f32_m2_shard(
+        const ggml_compute_params * params, ggml_tensor * dst,
+        const int64_t nc, const int64_t nr, const int64_t nh, const int64_t ng,
+        const int64_t nt, const int64_t ns, const int64_t K, const int64_t s_off) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * src2 = dst->src[2];
+    const ggml_tensor * src3 = dst->src[3];
+    const ggml_tensor * src4 = dst->src[4];
+    const ggml_tensor * src5 = dst->src[5];
+    const int32_t * ids = (const int32_t *) dst->src[6]->data;
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    // row tile: 16 rows (8 KiB state at d_state=128) for multi-token scans (whole
+    // head for single-token decode, where there is no cross-token reuse), shrunk
+    // to >= 4 rows until there are >= 8 tasks per thread. Tiles start at multiples
+    // of tr*nc floats, i.e. 64B-aligned state rows whenever nc*4 % 64 == 0.
+    int64_t tr = nt == 1 ? nr : MIN((int64_t) 16, nr);
+    while (tr > 4 && ns*nh*((nr + tr - 1)/tr) < 8*(int64_t) nth) {
+        tr /= 2;
+    }
+    const int64_t ntiles = (nr + tr - 1)/tr;
+    const int64_t ntask  = ns*nh*ntiles;
+    const int64_t t0 = (ntask*ith)/nth;
+    const int64_t t1 = (ntask*(ith + 1))/nth;
+
+    const float * A = (const float *) src3->data; // {1, nh}
+
+    for (int64_t t = t0; t < t1; ++t) {
+        const int64_t i3  = t/(nh*ntiles);
+        const int64_t rem = t - i3*nh*ntiles;
+        const int64_t h   = rem/ntiles;
+        const int64_t r0  = (rem - h*ntiles)*tr;
+        const int64_t r1  = MIN(r0 + tr, nr);
+        const int64_t g   = h/(nh/ng);
+
+        const float * s0 = (const float *) ((const char *) src0->data + ids[i3]*(src0->nb[3]));
+              float * s  = (      float *) ((      char *) dst->data  + i3*(src0->nb[3]) + s_off);
+
+        for (int64_t i2 = 0; i2 < nt; ++i2) {
+            const float * x  = (const float *) ((const char *) src1->data + i2*(src1->nb[2]) + i3*(src1->nb[3]));
+            const float * dt = (const float *) ((const char *) src2->data + i2*(src2->nb[1]) + i3*(src2->nb[2]));
+            const float * B  = (const float *) ((const char *) src4->data + i2*(src4->nb[2]) + i3*(src4->nb[3]));
+            const float * C  = (const float *) ((const char *) src5->data + i2*(src5->nb[2]) + i3*(src5->nb[3]));
+                  float * y  = (      float *) ((      char *) dst->data + i2*(nh*nr*sizeof(float)) + i3*(nt*nh*nr*sizeof(float)));
+
+            const float dt_soft_plus = ggml_compute_softplus_f32(dt[h]);
+            const float dA = expf(dt_soft_plus * A[h]);
+
+            for (int64_t i1 = r0; i1 < r1; ++i1) {
+                const int64_t ii = i1 + h*nr;
+                const float x_dt = x[ii] * dt_soft_plus;
+                y[ii] = ggml_ssm_scan_m2_row_f32(s0 + ii*nc, s + ii*nc, B + g*nc, C + g*nc, dA, x_dt, nc);
+            }
+
+            const int64_t slot = nt - 1 - i2;
+            if (K > 1 && slot > 0 && slot < K) {
+                char * s_snapshot = (char *) dst->data + s_off + (slot*ns + i3)*(src0->nb[3]);
+                const size_t off = h*src0->nb[2] + r0*nc*sizeof(float);
+                memcpy(s_snapshot + off, (const char *) s + off, (r1 - r0)*nc*sizeof(float));
+            }
+            s0 = s;
+        }
+    }
+}
+
 static void ggml_compute_forward_ssm_scan_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -18320,6 +18456,17 @@ static void ggml_compute_forward_ssm_scan_f32(
     GGML_ASSERT(src6->nb[0] == sizeof(int32_t));
     GGML_ASSERT(nh % ng == 0);
     GGML_ASSERT(src3->ne[0] == 1 || K == 1);
+
+    // single-token decode with an already balanced head split gains nothing from tiling
+    if (src3->ne[0] == 1 && !params->use_ref && !(nt == 1 && nh % nth == 0)) {
+        static std::atomic<int> mamba2_shard_cached{-1};
+        if (src0->nb[1] == nc*sizeof(float) && src0->nb[2] == nr*nc*sizeof(float) &&
+            src3->nb[1] == sizeof(float) &&
+            ggml_opt_enabled(mamba2_shard_cached, "GGML_CPU_MAMBA2_SCAN_SHARD")) {
+            ggml_compute_forward_ssm_scan_f32_m2_shard(params, dst, nc, nr, nh, ng, nt, ns, K, s_off);
+            return;
+        }
+    }
 
     // heads per thread
     const int dh = (nh + nth - 1)/nth;
