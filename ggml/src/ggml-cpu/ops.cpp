@@ -18492,6 +18492,99 @@ void ggml_compute_forward_lightning_indexer(
             continue;
         }
 #endif
+        const char * f16_tiled_env = getenv("GGML_CPU_LIGHTNING_INDEXER_F16_TILED");
+        if (f16_tiled_env && strcmp(f16_tiled_env, "1") == 0 && !params->use_ref &&
+            n_embd == 128 && k->type == GGML_TYPE_F16) {
+            for (int t = 0; t < n_tokens; ++t) {
+                const float * w_row = (const float *) ((const char *) w->data + t*nbw1 + s*nbw3);
+                const ggml_fp16_t * m_row = (const ggml_fp16_t *) ((const char *) m->data + t*nbm1 + (s%nem3)*nbm3);
+                float * d_row = (float *) ((char *) dst->data + t*nb1 + s*nb3);
+                const char * q_base = (const char *) q->data + t*nbq2 + s*nbq3;
+                for (int ik = ir0; ik < ir1; ik += 4) {
+                    const int count = MIN(4, ir1 - ik);
+                    const ggml_fp16_t * kp[4] = {};
+                    float mv[4] = {}, score[4] = {};
+                    bool active[4] = {};
+                    for (int r = 0; r < count; ++r) {
+                        uint16_t mh;
+                        memcpy(&mh, m_row + ik + r, sizeof(mh));
+                        if (mh == 0xFC00u) {
+                            d_row[ik + r] = -INFINITY;
+                        } else {
+                            active[r] = true;
+                            mv[r] = mh == 0 ? 0.0f : GGML_CPU_FP16_TO_FP32(m_row[ik + r]);
+                            kp[r] = (const ggml_fp16_t *) ((const char *) k->data + (ik + r)*nbk2 + s*nbk3);
+                        }
+                    }
+                    int h = 0;
+                    for (; h + 4 <= n_head; h += 4) {
+                        __m512 sum[4][4];
+                        for (int r = 0; r < 4; ++r) for (int j = 0; j < 4; ++j) sum[r][j] = _mm512_setzero_ps();
+                        for (int c = 0; c < 8; ++c) {
+                            __m512 qv[4];
+                            for (int j = 0; j < 4; ++j) qv[j] = _mm512_loadu_ps((const float *) (q_base + (h + j)*nbq1) + 16*c);
+                            for (int r = 0; r < count; ++r) {
+                                if (!active[r]) continue;
+                                const __m512 kv = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (kp[r] + 16*c)));
+                                for (int j = 0; j < 4; ++j) sum[r][j] = _mm512_fmadd_ps(qv[j], kv, sum[r][j]);
+                            }
+                        }
+                        for (int r = 0; r < count; ++r) {
+                            if (!active[r]) continue;
+                            __m256 a[4];
+                            for (int j = 0; j < 4; ++j) a[j] = _mm256_add_ps(_mm512_castps512_ps256(sum[r][j]), _mm512_extractf32x8_ps(sum[r][j], 1));
+                            const __m256 v = _mm256_hadd_ps(_mm256_hadd_ps(a[0], a[1]), _mm256_hadd_ps(a[2], a[3]));
+                            float qk[4];
+                            _mm_storeu_ps(qk, _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1)));
+                            for (int j = 0; j < 4; ++j) score[r] += MAX(qk[j], 0.0f) * w_row[h + j];
+                        }
+                    }
+                    const char * decode_env = getenv("GGML_CPU_LID_F16_AVX512");
+                    if (n_tokens == 1 && (!decode_env || atoi(decode_env) != 0) && h + 2 <= n_head) {
+                        __m512 sum[4][2];
+                        for (int r = 0; r < 4; ++r) for (int j = 0; j < 2; ++j) sum[r][j] = _mm512_setzero_ps();
+                        for (int c = 0; c < 8; ++c) {
+                            const __m512 q0 = _mm512_loadu_ps((const float *) (q_base + h*nbq1) + 16*c);
+                            const __m512 q1 = _mm512_loadu_ps((const float *) (q_base + (h + 1)*nbq1) + 16*c);
+                            for (int r = 0; r < count; ++r) {
+                                if (!active[r]) continue;
+                                const __m512 kv = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (kp[r] + 16*c)));
+                                sum[r][0] = _mm512_fmadd_ps(q0, kv, sum[r][0]);
+                                sum[r][1] = _mm512_fmadd_ps(q1, kv, sum[r][1]);
+                            }
+                        }
+                        for (int r = 0; r < count; ++r) {
+                            if (!active[r]) continue;
+                            const __m256 a = _mm256_add_ps(_mm512_castps512_ps256(sum[r][0]), _mm512_extractf32x8_ps(sum[r][0], 1));
+                            const __m256 b = _mm256_add_ps(_mm512_castps512_ps256(sum[r][1]), _mm512_extractf32x8_ps(sum[r][1], 1));
+                            const __m256 v = _mm256_hadd_ps(_mm256_hadd_ps(a, b), _mm256_setzero_ps());
+                            float qk[4];
+                            _mm_storeu_ps(qk, _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1)));
+                            score[r] += MAX(qk[0], 0.0f) * w_row[h];
+                            score[r] += MAX(qk[1], 0.0f) * w_row[h + 1];
+                        }
+                        h += 2;
+                    }
+                    for (; h < n_head; ++h) {
+                        const float * qh = (const float *) (q_base + h*nbq1);
+                        __m512 sum[4] = { _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps() };
+                        for (int c = 0; c < 8; ++c) {
+                            const __m512 qv = _mm512_loadu_ps(qh + 16*c);
+                            for (int r = 0; r < count; ++r) {
+                                if (!active[r]) continue;
+                                const __m512 kv = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (kp[r] + 16*c)));
+                                sum[r] = _mm512_fmadd_ps(qv, kv, sum[r]);
+                            }
+                        }
+                        for (int r = 0; r < count; ++r) {
+                            if (active[r]) score[r] += MAX(_mm512_reduce_add_ps(sum[r]), 0.0f) * w_row[h];
+                        }
+                    }
+                    for (int r = 0; r < count; ++r) if (active[r]) d_row[ik + r] = score[r] + mv[r];
+                }
+            }
+            continue;
+        }
         // Wave 26C (GGML_CPU_LID_F16_AVX512, default ON, =0 disables):
         // DS41 candidate-compact streams (F16 K, n_embd == 128, one query token per stream).
         // Converts 4 K rows to F32 once (L1-resident, 2 KiB) and computes a 2-head x 4-row tile per step:
