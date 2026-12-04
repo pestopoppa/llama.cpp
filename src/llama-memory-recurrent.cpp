@@ -7,7 +7,9 @@
 #include "llama-model.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -631,7 +633,46 @@ llama_memory_context_ptr llama_memory_recurrent::init_update(llama_context * lct
     return std::make_unique<llama_memory_recurrent_context>(LLAMA_MEMORY_STATUS_NO_UPDATE);
 }
 
+// LLAMA_RS_STABLE_HEAD=1 enables stable owned-cell lookup and single-ubatch preparation.
+static bool llama_rs_stable_head_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = std::getenv("LLAMA_RS_STABLE_HEAD");
+        v = (e != nullptr && std::strcmp(e, "1") == 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+}
+
 bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches) {
+    if (llama_rs_stable_head_enabled() && ubatches.size() == 1) {
+        const auto & ubatch = ubatches.front();
+        bool owned = !ubatch.parent && ubatch.equal_seqs() && ubatch.n_seqs > 0 && ubatch.n_seq_tokens > 0;
+        for (uint32_t s = 0; s < ubatch.n_seqs && owned; ++s) {
+            const uint32_t i = s*ubatch.n_seq_tokens;
+            if (ubatch.n_seq_id[i] != 1) {
+                owned = false;
+                break;
+            }
+            const llama_seq_id seq_id = ubatch.seq_id[i][0];
+            if (seq_id < 0 || (uint32_t) seq_id >= size) {
+                owned = false;
+                break;
+            }
+            const int32_t tail = cells[seq_id].tail;
+            owned = tail >= 0 && (uint32_t) tail < size &&
+                    cells[tail].seq_id.size() == 1 && cells[tail].has_seq_id(seq_id);
+            for (uint32_t t = 0; t < s && owned; ++t) {
+                owned = ubatch.seq_id[t*ubatch.n_seq_tokens][0] != seq_id;
+            }
+        }
+        // Distinct owners need no allocation; gathering them cannot fail.
+        if (owned) {
+            return true;
+        }
+    }
+
     // simply remember the full state because it is very small for this type of cache
     // TODO: optimize
     auto org_cells = cells;
@@ -659,9 +700,19 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
     const uint32_t n_seq_tokens = ubatch.n_seq_tokens;
     const uint32_t n_seqs       = ubatch.n_seqs;
 
+    bool stable_owned = false;
+    if (llama_rs_stable_head_enabled() && n_seqs == 1 && n_seq_tokens > 0 && ubatch.n_seq_id[0] == 1) {
+        const llama_seq_id seq_id = ubatch.seq_id[0][0];
+        if (seq_id >= 0 && (uint32_t) seq_id < size) {
+            const int32_t tail = cells[seq_id].tail;
+            stable_owned = tail >= 0 && (uint32_t) tail < size &&
+                    cells[tail].seq_id.size() == 1 && cells[tail].has_seq_id(seq_id);
+        }
+    }
+
     // if we have enough unused cells before the current head ->
     //   better to start searching from the beginning of the cache, hoping to fill it
-    if (head > used + 2*n_seqs) {
+    if (!stable_owned && head > used + 2*n_seqs) {
         head = 0;
     }
 
@@ -731,7 +782,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
     // find next empty cell
     uint32_t next_empty_cell = head;
 
-    for (uint32_t i = 0; i < size; ++i) {
+    for (uint32_t i = 0; !stable_owned && i < size; ++i) {
         if (next_empty_cell >= size) { next_empty_cell -= size; }
         auto & cell = cells[next_empty_cell];
         if (cell.is_empty()) { break; }
