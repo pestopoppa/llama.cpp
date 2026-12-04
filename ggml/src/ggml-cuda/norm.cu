@@ -1,6 +1,7 @@
 #include "norm.cuh"
 #include "mmvq.cuh"
 #include "mmq-q8-m1.cuh"
+#include "q8-preq-emit.cuh"
 #include "ak-tf2.cuh"
 #include <atomic>
 #include <cstdint>
@@ -845,39 +846,9 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
 // else 1024) and the expression order are those of rms_norm_f32<block_size, true> fed by k_bin_bcast's fp32 a + b, so
 // the fused outputs are bit-identical to the unfused ADD -> rms_norm+mul pair. ncols == 1536 (the 384-thread float4
 // variant) is not fused.
-#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
-static __device__ __forceinline__ void q8_preq_emit_32lane(
-        const float val, const int bl, const int tid,
-        int32_t * __restrict__ aq, float * __restrict__ ad) {
-    float amax = fabsf(val);
-    asm volatile(
-        "s_nop 2\n\t"
-        "v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
-        "s_nop 2\n\t"
-        "v_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
-        "s_nop 2\n\t"
-        "v_max_f32_dpp %0, %0, %0 row_half_mirror row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
-        "s_nop 2\n\t"
-        "v_max_f32_dpp %0, %0, %0 row_mirror row_mask:0xf bank_mask:0xf bound_ctrl:0"
-        : "+v"(amax));
-    amax = fmaxf(amax, __shfl_xor(amax, 16));
-    const float d     = amax * (1.0f / 127.0f);
-    const float d_inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-    const bool  ok_d  = (d > 0.0f) && isfinite(d) && isfinite(d_inv);
-    const uint32_t qb = ok_d ? ((uint32_t) (int8_t) (int) rintf(val * d_inv) & 0xffu) : 0u;
-    const uint32_t b1 = (uint32_t) __builtin_amdgcn_mov_dpp((int) qb, 0x55, 0xf, 0xf, true);
-    const uint32_t b2 = (uint32_t) __builtin_amdgcn_mov_dpp((int) qb, 0xaa, 0xf, 0xf, true);
-    const uint32_t b3 = (uint32_t) __builtin_amdgcn_mov_dpp((int) qb, 0xff, 0xf, 0xf, true);
-    if ((tid & 3) == 0) {
-        aq[bl * 8 + ((tid & 31) >> 2)] = (int32_t) (qb | (b1 << 8) | (b2 << 16) | (b3 << 24));
-    }
-    if ((tid & 31) == 0) {
-        ad[bl] = ok_d ? d : 0.0f;
-    }
-}
-#endif
 
-template <int block_size>
+
+template <int block_size, bool hc_rows = false>
 static __global__ void ak_add_rms_norm_mul_f32(const float * __restrict__ a, const float * __restrict__ b,
                                                float * sum, float * dst, const float * __restrict__ w,
                                                const int ncols, const float eps,
@@ -889,6 +860,9 @@ static __global__ void ak_add_rms_norm_mul_f32(const float * __restrict__ a, con
     b   += row;
     sum += row;
     dst += row;
+    if constexpr (hc_rows) {
+        w += row;
+    }
 
     float tmp = 0.0f;
     for (int col = tid; col < ncols; col += block_size) {
@@ -1010,7 +984,12 @@ bool ggml_cuda_ak_add_rms_norm_supported(const ggml_tensor * add, const ggml_ten
         return false;
     }
     const int64_t ncols = add->ne[0];
-    if (ncols == 1536 || ncols > INT32_MAX || w->ne[0] != ncols || ggml_nrows(w) != 1 || ggml_nrows(add) > INT32_MAX) {
+    const char * q4_env = getenv("GGML_HIP_Q4_REUSE_FUSE");
+    const bool hc_rows = (q4_env == nullptr || atoi(q4_env) != 0) &&
+        ncols == 2048 && add->ne[1] == 4 && add->ne[2] == 1 && add->ne[3] == 1 &&
+        w->ne[1] == 4 && w->ne[2] == 1 && w->ne[3] == 1;
+    if (ncols == 1536 || ncols > INT32_MAX || w->ne[0] != ncols ||
+        (ggml_nrows(w) != 1 && !hc_rows) || ggml_nrows(add) > INT32_MAX) {
         return false;
     }
     float eps;
@@ -1057,7 +1036,10 @@ void ggml_cuda_op_ak_add_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_te
                       __func__, ncols, nrows);
     }
 
-    if (ncols < 1024) {
+    if (ggml_nrows(w) == 4) {
+        ak_add_rms_norm_mul_f32<1024, true><<<nrows, 1024, 32 * sizeof(float), stream>>>(
+            a_d, b_d, sum_d, dst_d, w_d, ncols, eps);
+    } else if (ncols < 1024) {
         ak_add_rms_norm_mul_f32<256><<<nrows, 256, 32 * sizeof(float), stream>>>(a_d, b_d, sum_d, dst_d, w_d, ncols, eps);
     } else if (ncols == 5120) {
         int32_t * aq = nullptr;

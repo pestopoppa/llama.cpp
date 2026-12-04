@@ -23,6 +23,7 @@
 #include "mmq-q8-m1.cuh"
 #include "mmid.cuh"
 #include "q8m1-gemv-plan.h"
+#include "qwen4-wave3b-plan.h"
 #include "unary.cuh"
 
 #include <algorithm>
@@ -2032,12 +2033,20 @@ bool ggml_cuda_q8_moe_pair_try(
         const uint32_t vstride  = sh.src1_bcast ? (uint32_t) src1->nb[2] : (uint32_t) src1->nb[1];
         const int  yt_w64       = sh.fused ? 1 : YT;
         const int  gx_w64       = hw16 ? ((N + 7) / 8) : ((N + yt_w64 - 1) / yt_w64);
-        if (w64_want && n_vecs <= 16 && stride_1d_ok &&
+        const bool q4_batch = ggml_q4_wave3b_moe_preq(sh.n_tokens, sh.n_used, sh.K, sh.N, sh.fused);
+        if (w64_want && n_vecs <= (q4_batch ? 64 : 16) && stride_1d_ok &&
                 gx_w64 > 0 && gx_w64 <= 65535 && sh.n_used <= 65535 && sh.n_tokens <= 65535) {
             const int32_t * aq = nullptr;
             const float   * ad = nullptr;
             int nblk_pad = 0;
-            if (ggml_cuda_q8_m1_preq_ensure(ctx, src1->data, sh.nblk, n_vecs, vstride, &aq, &ad, &nblk_pad, /*allow_launch=*/ false)) {
+            static const bool wave2b = [] {
+                const char * v = getenv("GGML_HIP_Q4_WAVE2B");
+                return v == nullptr || atoi(v) != 0;
+            }();
+            const bool qwen4_shape = q4_batch || (sh.n_tokens == 1 && sh.n_used == 8 &&
+                ((sh.fused && sh.K == 2048 && sh.N == 512) || (!sh.fused && sh.K == 512 && sh.N == 2048)));
+            const bool allow_launch = wave2b && qwen4_shape && ctx.q8_m1_preq_buf != nullptr;
+            if (ggml_cuda_q8_m1_preq_ensure(ctx, src1->data, sh.nblk, n_vecs, vstride, &aq, &ad, &nblk_pad, allow_launch)) {
                 const dim3 grid_w64((unsigned) gx_w64, (unsigned) sh.n_used, (unsigned) sh.n_tokens);
                 const int bcast_i = sh.src1_bcast ? 1 : 0;
                 if (hw16) {

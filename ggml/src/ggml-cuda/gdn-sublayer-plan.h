@@ -17,6 +17,7 @@
 // Mirrors hc-fuse-plan.h (C7R buffer-lifetime guard) + #27301 add_alloc_dep integration in graph_optimize.
 
 #include "ggml.h"
+#include "qwen4-wave3b-plan.h"
 #include "../ggml-impl.h"
 
 #include <algorithm>
@@ -78,6 +79,7 @@ struct ggml_cuda_gdn_sublayer_anchor {
     float   eps_q = 0.0f, eps_k = 0.0f, eps_rms = 0.0f;
     bool    dt_first = false;
     bool    a_first  = false;
+    bool    z_sigmoid = false;
     ggml_type state_type = GGML_TYPE_F32;
 
     // Elided nodes, keep-live roots for add_alloc_dep, and fused compute op count
@@ -200,13 +202,17 @@ inline bool match_anchor(const plan_ctx & c, ggml_tensor * anchor, ggml_cuda_gdn
         return false;
     }
 
-    // 1. Epilogue: anchor = MUL(nw, sl) where nw = MUL(rms, norm_w) and sl = SILU(z_in)
+    const char * q4_env = getenv("GGML_HIP_Q4_REUSE_FUSE");
+    const bool q4_reuse = q4_env == nullptr || atoi(q4_env) != 0;
+
+    // 1. Epilogue: MUL(MUL(rms, norm_w), SILU(z_in) or SIGMOID(z_in))
     const ggml_tensor * nw = nullptr;
     const ggml_tensor * sl = nullptr;
     for (int i = 0; i < 2; ++i) {
         const ggml_tensor * a = anchor->src[i];
         const ggml_tensor * b = anchor->src[1 - i];
-        if (a && b && a->op == GGML_OP_MUL && is_unary(b, GGML_UNARY_OP_SILU)) {
+        if (a && b && a->op == GGML_OP_MUL &&
+            (is_unary(b, GGML_UNARY_OP_SILU) || (q4_reuse && is_unary(b, GGML_UNARY_OP_SIGMOID)))) {
             nw = a;
             sl = b;
             break;
@@ -232,13 +238,24 @@ inline bool match_anchor(const plan_ctx & c, ggml_tensor * anchor, ggml_cuda_gdn
         return false;
     }
 
+    const bool z_sigmoid = is_unary(sl, GGML_UNARY_OP_SIGMOID);
+    const bool q4_batch = z_sigmoid && ggml_q4_wave3b_enabled() &&
+                          anchor->ne[2] >= 1 && anchor->ne[3] >= 1 &&
+                          anchor->ne[2] * anchor->ne[3] <= 8;
+    if (z_sigmoid && !q4_batch && (anchor->ne[2] != 1 || anchor->ne[3] != 1)) {
+        return false;
+    }
     const ggml_tensor * z_in = sl->src[0];
     if (!z_in || z_in->type != GGML_TYPE_F32 || !ggml_are_same_shape(z_in, anchor) ||
         !ggml_are_same_shape(nw, anchor) || !ggml_are_same_shape(rms, anchor) ||
         z_in->nb[0] != sizeof(float) || z_in->nb[1] % sizeof(float) != 0 ||
-        z_in->nb[2] != z_in->nb[1] * z_in->ne[1] || z_in->nb[3] != z_in->nb[2] * z_in->ne[2]) {
+        z_in->nb[1] < (size_t) z_in->ne[0] * sizeof(float) ||
+        (!z_sigmoid && (z_in->nb[2] != z_in->nb[1] * z_in->ne[1] ||
+                        z_in->nb[3] != z_in->nb[2] * z_in->ne[2]))) {
         return false;
     }
+
+    if (q4_batch && !ggml_q4_wave3b_strided_f32(z_in)) return false;
 
     float eps_rms = 0.0f;
     std::memcpy(&eps_rms, rms->op_params, sizeof(float));
@@ -458,7 +475,10 @@ inline bool match_anchor(const plan_ctx & c, ggml_tensor * anchor, ggml_cuda_gdn
     const bool dt_first = (ggml_nrows(alpha_add->src[0]) == 1 && ggml_nrows(alpha_add->src[1]) != 1);
     const ggml_tensor * alpha_in = dt_first ? alpha_add->src[1] : alpha_add->src[0];
     const ggml_tensor * ssm_dt   = dt_first ? alpha_add->src[0] : alpha_add->src[1];
-    if (!f32c(alpha_in) || !f32c(ssm_dt) || ssm_dt->ne[0] != H_v || ggml_nrows(ssm_dt) != 1 ||
+    const bool alpha_ok = q4_batch ? ggml_q4_wave3b_strided_f32(alpha_in) &&
+        alpha_in->ne[0] == H_v && alpha_in->ne[1] == T && alpha_in->ne[2] == B && alpha_in->ne[3] == 1
+        : f32c(alpha_in);
+    if (!alpha_ok || !f32c(ssm_dt) || ssm_dt->ne[0] != H_v || ggml_nrows(ssm_dt) != 1 ||
         alpha_in->ne[0] != H_v || ggml_nelements(alpha_in) != H_v * T * B ||
         !ggml_are_same_shape(alpha_in, alpha_add)) {
         return false;
@@ -469,7 +489,10 @@ inline bool match_anchor(const plan_ctx & c, ggml_tensor * anchor, ggml_cuda_gdn
         return false;
     }
     const ggml_tensor * beta_in = beta_sig->src[0];
-    if (!f32c(beta_in) || ggml_nelements(beta_in) != H_v * T * B) {
+    const bool beta_ok = q4_batch ? ggml_q4_wave3b_strided_f32(beta_in) &&
+        beta_in->ne[0] == 1 && beta_in->ne[1] == H_v && beta_in->ne[2] == T && beta_in->ne[3] == B
+        : f32c(beta_in);
+    if (!beta_ok || ggml_nelements(beta_in) != H_v * T * B) {
         return false;
     }
 
@@ -590,6 +613,7 @@ inline bool match_anchor(const plan_ctx & c, ggml_tensor * anchor, ggml_cuda_gdn
     an.eps_rms           = eps_rms;
     an.dt_first          = dt_first;
     an.a_first           = a_first;
+    an.z_sigmoid         = z_sigmoid;
     an.state_type        = gdn->type;
 
     std::vector<const ggml_tensor *> conv_elided;

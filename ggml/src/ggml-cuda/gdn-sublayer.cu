@@ -179,10 +179,12 @@ struct gdn_sublayer_params {
     int64_t         qkv_s2;    // seq stride (floats)
     const float *   conv_w;    // [4, C]
     int64_t         w_s1;      // channel stride (floats)
-    const float *   alpha;     // [H_v, T, B] contiguous
+    const float *   alpha;     // [H_v, T, B]
+    int64_t         alpha_s1, alpha_s2;
     const float *   dt;        // [H_v]
     const float *   a;         // [H_v]
-    const float *   beta;      // [1, H_v, T, B] contiguous
+    const float *   beta;      // [1, H_v, T, B]
+    int64_t         beta_s1, beta_s2, beta_s3;
     const state_t * state_in;  // [S_v, S_v, H_v, B] (or [D, N_slots] when state_idx != nullptr)
     const int32_t * state_idx; // optional I32[B] row index into state_in
     int64_t         state_in_s3; // elements of state_t per sequence/slot in state_in
@@ -190,7 +192,8 @@ struct gdn_sublayer_params {
     int64_t         state_slot_stride; // elements of state_t between rollback slots
     const float *   norm_w;    // [S_v]
     const float *   z_in;      // [S_v, H_v, T, B]
-    int64_t         z_s1;      // row stride (floats)
+    int64_t         z_s1;      // head stride (floats)
+    int64_t         z_s2, z_s3;
     float *         dst;       // [S_v, H_v, T, B] contiguous output
 
     uint32_t *      conv_counts; // self-resetting atomicInc tickets [B * H_k]
@@ -213,6 +216,7 @@ struct gdn_sublayer_params {
     uint32_t        G_ctas;      // (H_v / H_k) * CTAS
     uint8_t         dt_first;
     uint8_t         a_first;
+    uint8_t         z_sigmoid;
 
     int32_t         conv_sidx[GDN_SUBLAYER_MAX_CONV_SLOTS];
     float *         conv_dst[GDN_SUBLAYER_MAX_CONV_SLOTS];
@@ -274,15 +278,16 @@ gdn_sublayer_cuda(const gdn_sublayer_params<state_t> p) {
     // Phase 0.0: Per-token gate (exp(softplus(alpha + dt) * a)) & beta (sigmoid)
     // -------------------------------------------------------------------------
     if (tid < n_tokens) {
-        const int64_t idx = ((int64_t) sequence * n_tokens + tid) * p.H_v + h_idx;
-        const float   al  = p.alpha[idx];
+        const int64_t ai = h_idx + (int64_t) tid * p.alpha_s1 + (int64_t) sequence * p.alpha_s2;
+        const int64_t bi = (int64_t) h_idx * p.beta_s1 + (int64_t) tid * p.beta_s2 + (int64_t) sequence * p.beta_s3;
+        const float   al = p.alpha[ai];
         const float   dtv = p.dt[h_idx];
         const float   av  = p.a[h_idx];
         const float   s_a = p.dt_first ? (dtv + al) : (al + dtv);
         const float   sp  = gdn_sl_softplus(s_a);
         const float   g   = p.a_first ? __fmul_rn(av, sp) : __fmul_rn(sp, av);
         eg_s[tid] = expf(g);
-        b_s[tid]  = gdn_sl_sigmoid(p.beta[idx]);
+        b_s[tid]  = gdn_sl_sigmoid(p.beta[bi]);
     }
 
     const int nc0 = n_tokens < CH ? n_tokens : CH;
@@ -633,9 +638,10 @@ gdn_sublayer_cuda(const gdn_sublayer_params<state_t> p) {
                     const float ss    = warp_reduce_sum<WARP>(__fmul_rn(ov, ov));
                     const float rsc   = rsqrtf(ss / (float) S_v + p.eps_rms);
                     const int64_t row = ((int64_t) sequence * n_tokens + (t0 + tt)) * p.H_v + h_idx;
-                    const float zc    = p.z_in[row * p.z_s1 + cidx];
+                    const float zc    = p.z_in[(int64_t) sequence * p.z_s3 + (int64_t) (t0 + tt) * p.z_s2 +
+                                                  (int64_t) h_idx * p.z_s1 + cidx];
                     const float nv    = __fmul_rn(__fmul_rn(rsc, ov), w_c);
-                    p.dst[row * S_v + cidx] = __fmul_rn(gdn_sl_silu(zc), nv);
+                    p.dst[row * S_v + cidx] = __fmul_rn(p.z_sigmoid ? gdn_sl_sigmoid(zc) : gdn_sl_silu(zc), nv);
                 }
             } else {
                 const int wlocal = wv % WPG;
@@ -657,9 +663,10 @@ gdn_sublayer_cuda(const gdn_sublayer_params<state_t> p) {
                     const float rsc   = rsqrtf(ss / (float) S_v + p.eps_rms);
                     const float ov    = o_s[tt][cidx];
                     const int64_t row = ((int64_t) sequence * n_tokens + (t0 + tt)) * p.H_v + h_idx;
-                    const float zc    = p.z_in[row * p.z_s1 + cidx];
+                    const float zc    = p.z_in[(int64_t) sequence * p.z_s3 + (int64_t) (t0 + tt) * p.z_s2 +
+                                                  (int64_t) h_idx * p.z_s1 + cidx];
                     const float nv    = __fmul_rn(__fmul_rn(rsc, ov), w_c);
-                    p.dst[row * S_v + cidx] = __fmul_rn(gdn_sl_silu(zc), nv);
+                    p.dst[row * S_v + cidx] = __fmul_rn(p.z_sigmoid ? gdn_sl_sigmoid(zc) : gdn_sl_silu(zc), nv);
                 }
             }
         } else {
@@ -735,9 +742,10 @@ gdn_sublayer_cuda(const gdn_sublayer_params<state_t> p) {
                 const float rsc   = rsqrtf((ss0 + ss1) / (float) S_v + p.eps_rms);
                 const int64_t row = ((int64_t) sequence * n_tokens + t) * p.H_v + h_idx;
                 const float ov    = gdn_sl_agent_load_f32(&p.dst[row * S_v + cidx]);
-                const float zc    = p.z_in[row * p.z_s1 + cidx];
+                const float zc    = p.z_in[(int64_t) sequence * p.z_s3 + (int64_t) t * p.z_s2 +
+                                              (int64_t) h_idx * p.z_s1 + cidx];
                 const float nv    = __fmul_rn(__fmul_rn(rsc, ov), w_c);
-                p.dst[row * S_v + cidx] = __fmul_rn(gdn_sl_silu(zc), nv);
+                p.dst[row * S_v + cidx] = __fmul_rn(p.z_sigmoid ? gdn_sl_sigmoid(zc) : gdn_sl_silu(zc), nv);
             }
         }
     }
@@ -840,9 +848,21 @@ static void gdn_sublayer_launch_typed(ggml_backend_cuda_context & ctx, const ggm
     p.conv_w            = (const float *) an.conv_w->data;
     p.w_s1              = (int64_t) (an.conv_w->nb[1] / sizeof(float));
     p.alpha             = (const float *) an.alpha->data;
+    p.alpha_s1          = an.H_v;
+    p.alpha_s2          = an.H_v * an.T;
     p.dt                = (const float *) an.dt->data;
     p.a                 = (const float *) an.a->data;
     p.beta              = (const float *) an.beta->data;
+    p.beta_s1           = 1;
+    p.beta_s2           = an.H_v;
+    p.beta_s3           = an.H_v * an.T;
+    if (an.z_sigmoid && ggml_q4_wave3b_enabled()) {
+        p.alpha_s1 = an.alpha->nb[1] / sizeof(float);
+        p.alpha_s2 = an.alpha->nb[2] / sizeof(float);
+        p.beta_s1  = an.beta->nb[1] / sizeof(float);
+        p.beta_s2  = an.beta->nb[2] / sizeof(float);
+        p.beta_s3  = an.beta->nb[3] / sizeof(float);
+    }
     p.state_in          = (const state_t *) an.state_in->data;
     p.state_idx         = an.state_idx ? (const int32_t *) an.state_idx->data : nullptr;
     p.state_in_s3       = an.state_idx ? (int64_t) (an.state_in->nb[1] / sizeof(state_t))
@@ -852,6 +872,8 @@ static void gdn_sublayer_launch_typed(ggml_backend_cuda_context & ctx, const ggm
     p.norm_w            = (const float *) an.norm_w->data;
     p.z_in              = (const float *) an.z_in->data;
     p.z_s1              = (int64_t) (an.z_in->nb[1] / sizeof(float));
+    p.z_s2              = an.z_in->nb[2] / sizeof(float);
+    p.z_s3              = an.z_in->nb[3] / sizeof(float);
     p.dst               = (float *) an.dst->data;
 
     p.conv_counts       = ctx.gdn_sublayer_conv_counts;
@@ -874,6 +896,7 @@ static void gdn_sublayer_launch_typed(ggml_backend_cuda_context & ctx, const ggm
     p.G_ctas            = (uint32_t) ((an.H_v / an.H_k) * (int64_t) ctas);
     p.dt_first          = an.dt_first ? 1 : 0;
     p.a_first           = an.a_first ? 1 : 0;
+    p.z_sigmoid         = an.z_sigmoid ? 1 : 0;
 
     for (int k = 0; k < an.K_conv; ++k) {
         p.conv_sidx[k]   = an.conv_sidx[k];

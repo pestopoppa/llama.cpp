@@ -233,7 +233,10 @@ inline bool anchor_safe(const hc_ctx & c, const ggml_cuda_hc_plan & plan, const 
 } // namespace ggml_hc_plan_detail
 
 // Build the hc fusion plan for one graph evaluation. `cgraph` may be a view of a larger graph (a scheduler split).
-inline void ggml_hc_fuse_plan_build(const ggml_cgraph * cgraph, bool rms_enabled, ggml_cuda_hc_plan & plan) {
+// claimed: nodes already owned by an earlier planner (S1-Q4-FUSE Track A); any hc chain touching one is dropped
+// BEFORE the rule-2 fixed point, so the address checks see those nodes as running writers.
+inline void ggml_hc_fuse_plan_build(const ggml_cgraph * cgraph, bool rms_enabled, ggml_cuda_hc_plan & plan,
+                                    const std::unordered_set<const ggml_tensor *> * claimed = nullptr) {
     using namespace ggml_hc_plan_detail;
     plan.skip.clear();
     plan.anchors.clear();
@@ -276,6 +279,24 @@ inline void ggml_hc_fuse_plan_build(const ggml_cgraph * cgraph, bool rms_enabled
             plan.anchors.clear();
             plan.chains.clear();
             return;
+        }
+    }
+    if (claimed && !claimed->empty()) {
+        std::vector<const ggml_tensor *> drop;
+        for (const auto & kv : plan.anchors) {
+            bool hit = claimed->count(kv.first) != 0;
+            const auto ch = plan.chains.find(kv.first);
+            if (!hit && ch != plan.chains.end()) {
+                for (const ggml_tensor * t : ch->second) {
+                    if (claimed->count(t)) { hit = true; break; }
+                }
+            }
+            if (hit) drop.push_back(kv.first);
+        }
+        for (const ggml_tensor * dst : drop) {
+            for (const ggml_tensor * t : plan.chains[dst]) plan.skip.erase(t);
+            plan.chains.erase(dst);
+            plan.anchors.erase(dst);
         }
     }
     // rule 2, to a fixed point: dropping an anchor un-elides its chain, whose nodes then write memory too

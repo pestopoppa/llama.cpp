@@ -19,7 +19,8 @@
 bool ggml_cuda_hc_fuse_enabled();
 bool ggml_cuda_mean_d1_enabled();
 bool ggml_cuda_hc_rms_fuse_enabled();  // GGML_CUDA_HC_RMS_FUSE=0 disables the H13c rms_norm*gamma fusion
-void ggml_cuda_hc_fuse_plan(const ggml_cgraph * cgraph, ggml_cuda_hc_plan & plan);
+void ggml_cuda_hc_fuse_plan(const ggml_cgraph * cgraph, ggml_cuda_hc_plan & plan,
+                            const std::unordered_set<const ggml_tensor *> * claimed = nullptr);  // claimed: Track A nodes
 void ggml_cuda_hc_fuse_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_hc_anchor & an);
 void ggml_cuda_op_mean_d1(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 uint64_t ggml_cuda_hc_fuse_n_calls();

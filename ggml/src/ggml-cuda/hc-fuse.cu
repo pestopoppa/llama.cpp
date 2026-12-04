@@ -5,6 +5,8 @@
 
 #include "hc-fuse.cuh"
 #include "norm.cuh"
+#include "mmq-q8-m1.cuh"
+#include "q8-preq-emit.cuh"
 
 #include <atomic>
 #include <cstdlib>
@@ -41,7 +43,8 @@ static __device__ __forceinline__ float hc_sigmoid(float x) { return 1.0f / (1.0
 static __global__ void k_mean_d1(const char * __restrict__ src, float * __restrict__ dst, const int64_t ne00,
                                  const int64_t ne01, const int64_t ne02, const int64_t ne03, const size_t nb00,
                                  const size_t nb01, const size_t nb02, const size_t nb03, const size_t nb0,
-                                 const size_t nb2, const size_t nb3) {
+                                 const size_t nb2, const size_t nb3,
+                                 int32_t * aq, float * ad) {
     const int64_t n = ne00 * ne02 * ne03;
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) blockDim.x * gridDim.x) {
         const int64_t i00 = i % ne00;
@@ -52,7 +55,15 @@ static __global__ void k_mean_d1(const char * __restrict__ src, float * __restri
         for (int64_t i01 = 0; i01 < ne01; ++i01) {
             sum += *(const float *) (s + i01 * nb01);
         }
-        *(float *) ((char *) dst + i00 * nb0 + i02 * nb2 + i03 * nb3) = sum / (float) ne01;
+        const float y = sum / (float) ne01;
+        *(float *) ((char *) dst + i00 * nb0 + i02 * nb2 + i03 * nb3) = y;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+        if (aq != nullptr) {
+            q8_preq_emit_32lane(y, (int) (i >> 5), threadIdx.x, aq, ad);
+        }
+#else
+        GGML_UNUSED_VARS(aq, ad);
+#endif
     }
 }
 
@@ -65,9 +76,19 @@ void ggml_cuda_op_mean_d1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src = dst->src[0];
     GGML_ASSERT(src->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
     const int64_t n = src->ne[0] * src->ne[2] * src->ne[3];
+    int32_t * aq = nullptr;
+    float * ad = nullptr;
+#if defined(GGML_USE_HIP)
+    // Invalidate before claiming: a successful claim belongs to this new producer.
+    ctx.q8_m1_preq_invalidate_if_overlap(dst->data, ggml_nbytes(dst));
+    if (hc_env_flag("GGML_HIP_Q4_REUSE_FUSE", true) && src->ne[0] == 2048 && src->ne[1] == 4 &&
+        src->ne[2] == 1 && src->ne[3] == 1 && ggml_is_contiguous(dst)) {
+        ggml_cuda_q8_m1_preq_claim(ctx, dst->data, 2048 / 32, &aq, &ad);
+    }
+#endif
     k_mean_d1<<<hc_blocks(n), 256, 0, ctx.stream()>>>((const char *) src->data, (float *) dst->data, src->ne[0], src->ne[1],
                                                       src->ne[2], src->ne[3], src->nb[0], src->nb[1], src->nb[2], src->nb[3],
-                                                      dst->nb[0], dst->nb[2], dst->nb[3]);
+                                                      dst->nb[0], dst->nb[2], dst->nb[3], aq, ad);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -155,7 +176,7 @@ void ggml_cuda_hc_fuse_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst, c
 // the planner is host-only C++ in hc-fuse-plan.h (unit-tested on the CPU by tests/test-hc-fuse-plan.cpp)
 static std::atomic<uint64_t> g_hc_n_unsafe{0};
 
-void ggml_cuda_hc_fuse_plan(const ggml_cgraph * cgraph, ggml_cuda_hc_plan & plan) {
+void ggml_cuda_hc_fuse_plan(const ggml_cgraph * cgraph, ggml_cuda_hc_plan & plan, const std::unordered_set<const ggml_tensor *> * claimed) {
     plan.skip.clear();
     plan.anchors.clear();
     plan.chains.clear();
@@ -163,7 +184,7 @@ void ggml_cuda_hc_fuse_plan(const ggml_cgraph * cgraph, ggml_cuda_hc_plan & plan
     if (!ggml_cuda_hc_fuse_enabled()) {
         return;
     }
-    ggml_hc_fuse_plan_build(cgraph, ggml_cuda_hc_rms_fuse_enabled(), plan);
+    ggml_hc_fuse_plan_build(cgraph, ggml_cuda_hc_rms_fuse_enabled(), plan, claimed);
     if (plan.n_unsafe > 0 && g_hc_n_unsafe.fetch_add((uint64_t) plan.n_unsafe, std::memory_order_relaxed) == 0) {
         GGML_LOG_INFO("ggml_cuda_hc_fuse: buffer-lifetime guard kept %d hc fusion(s) unfused (first graph)\n", plan.n_unsafe);
     }

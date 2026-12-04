@@ -71,6 +71,8 @@
 #include "ggml-cuda/topk-moe-asm-gfx90a.cuh"
 #include "ggml-cuda/i8gemm-asm-gfx90a.cuh"
 #include "ggml-cuda/hc-fuse.cuh"
+#include "ggml-cuda/qwen4-hc-fuse.cuh"    // S1-Q4-FUSE Track A (GGML_HIP_Q4_HC_FUSE)
+#include "ggml-cuda/qwen4-tail-fuse.cuh"  // S1-Q4-FUSE Track C (GGML_HIP_Q4_TAIL_FUSE)
 #include "ggml-cuda/unary.cuh"
 #include "ggml-cuda/upscale.cuh"
 #include "ggml-cuda/wkv.cuh"
@@ -6240,11 +6242,36 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             ggml_cuda_gdn_sublayer_plan gdn_sl_plan;
             // EVL-02 INK2-FUSE: Inkling-2 fused micro-kernels + SITU (inkling2-fuse.cu). Single-stream graphs only.
             ggml_cuda_ink2_plan ink2_plan;
+            // S1-Q4-FUSE Track A: full qwen4exp hc mix/combine chains (qwen4-hc-fuse.cu). Plans FIRST; hc-fuse.cu skips
+            // every chain touching a Track A node. Track C (qwen4-tail-fuse.cu) skips Track A + hc + GDN nodes.
+            ggml_cuda_q4hc_plan q4hc_plan;
+            ggml_cuda_q4t_plan  q4t_plan;
+            // every node owned by a dedicated planner; the generic ggml_cuda_try_fuse look-ahead never crosses one
+            std::unordered_set<const ggml_tensor *> q4_claimed;
+            std::vector<int> q4_next_claimed;
             if (stream_ctx.concurrent_events.empty()) {
-                ggml_cuda_hc_fuse_plan(cgraph, hc_plan);
+                ggml_cuda_q4hc_fuse_plan(cgraph, q4hc_plan);
+                for (const auto & kv : q4hc_plan.skip)    q4_claimed.insert(kv.first);
+                for (const auto & kv : q4hc_plan.anchors) q4_claimed.insert(kv.first);
+                ggml_cuda_hc_fuse_plan(cgraph, hc_plan, q4_claimed.empty() ? nullptr : &q4_claimed);
                 ggml_cuda_gdn_sublayer_build_plan(cgraph, gdn_sl_plan, /*check_addresses=*/true);
-                if (hc_plan.anchors.empty() && gdn_sl_plan.anchors.empty()) {
+                q4_claimed.insert(gdn_sl_plan.skip.begin(), gdn_sl_plan.skip.end());
+                for (const auto & kv : gdn_sl_plan.anchors) q4_claimed.insert(kv.first);
+                ggml_cuda_q4_tail_fuse_plan(cgraph, &hc_plan, q4t_plan, /*check_addresses=*/true,
+                                            q4_claimed.empty() ? nullptr : &q4_claimed);
+                q4_claimed.insert(hc_plan.skip.begin(), hc_plan.skip.end());
+                for (const auto & kv : hc_plan.anchors) q4_claimed.insert(kv.first);
+                q4_claimed.insert(q4t_plan.skip.begin(), q4t_plan.skip.end());
+                for (const auto & kv : q4t_plan.anchors) q4_claimed.insert(kv.first);
+                if (hc_plan.anchors.empty() && gdn_sl_plan.anchors.empty() && q4hc_plan.anchors.empty() &&
+                    q4t_plan.anchors.empty()) {
                     ggml_cuda_ink2_fuse_plan(cgraph, ink2_plan, /*check_addresses=*/true);
+                }
+                if (!q4_claimed.empty()) {
+                    q4_next_claimed.assign(cgraph->n_nodes, cgraph->n_nodes);
+                    for (int k = cgraph->n_nodes - 2; k >= 0; --k) {
+                        q4_next_claimed[k] = q4_claimed.count(cgraph->nodes[k + 1]) ? k + 1 : q4_next_claimed[k + 1];
+                    }
                 }
             }
 
@@ -6294,6 +6321,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+                if (!q4hc_plan.anchors.empty()) {
+                    if (ggml_cuda_try_qwen4_hc_mix(*cuda_ctx, q4hc_plan, node) ||
+                        ggml_cuda_try_qwen4_hc_combine(*cuda_ctx, q4hc_plan, node)) {
+                        continue;  // Track A: elided, or anchor whose fused kernels were launched
+                    }
+                }
+
                 if (!hc_plan.anchors.empty()) {
                     if (hc_plan.skip.count(node)) {
                         continue;  // elided into a later hc anchor
@@ -6302,6 +6336,18 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     if (hc_it != hc_plan.anchors.end()) {
                         cuda_ctx->q8_m1_preq_invalidate();
                         ggml_cuda_hc_fuse_run(*cuda_ctx, node, hc_it->second);
+                        continue;
+                    }
+                }
+
+                if (!q4t_plan.anchors.empty()) {
+                    if (q4t_plan.skip.count(node)) {
+                        continue;  // elided into a later Track C anchor
+                    }
+                    const auto q4t_it = q4t_plan.anchors.find(node);
+                    if (q4t_it != q4t_plan.anchors.end()) {
+                        cuda_ctx->q8_m1_preq_invalidate();
+                        ggml_cuda_q4_tail_fuse_run(*cuda_ctx, node, q4t_it->second);
                         continue;
                     }
                 }
@@ -6331,7 +6377,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 const void * pre_q8_src = cuda_ctx->q8_m1_preq_src_data;
+                // S1-Q4-FUSE: bound the generic look-ahead to the next node claimed by A/B/C/hc so no multi-node
+                // fusion absorbs a node a dedicated planner owns (all try_fuse matchers bound-check on n_nodes).
+                const int q4_saved_n_nodes = cgraph->n_nodes;
+                if (!q4_next_claimed.empty()) {
+                    cgraph->n_nodes = q4_next_claimed[i];
+                }
                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i, nodes_fused);
+                cgraph->n_nodes = q4_saved_n_nodes;
 
                 if (nodes_fused[i]) {
                     continue;
@@ -6369,7 +6422,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #endif  // NDEBUG
 
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
-                cuda_ctx->q8_m1_preq_invalidate_if_overlap(node->data, ggml_nbytes(node));
+                // MEAN_D1 invalidates before writing, then may publish a fresh prequant cache.
+                if (node->op != GGML_OP_MEAN_D1 || cuda_ctx->q8_m1_preq_src_data != node->data) {
+                    cuda_ctx->q8_m1_preq_invalidate_if_overlap(node->data, ggml_nbytes(node));
+                }
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
@@ -6473,8 +6529,14 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         const int    c_env  = (ce != nullptr && (ce[0] == '1' || ce[0] == '2')) ? (ce[0] - '0') : 0;
         const char * ge     = sl_on ? getenv("GGML_HIP_GDN_ELIDE_GETROWS") : nullptr;
         const int    gr_env = (ge == nullptr || atoi(ge) != 0) ? 1 : 0;
-        const int    sl_m   = sl_on ? (1 | (c_env << 1) | (gr_env << 3)) : 0;
-        const int    ink2_m = ggml_cuda_ink2_fuse_enabled() ? 1 : 0;
+        const char * q4_env = getenv("GGML_HIP_Q4_REUSE_FUSE");
+        const int    q4_m   = (q4_env == nullptr || atoi(q4_env) != 0) ? 16 : 0;
+        const int    sl_m   = (sl_on ? (1 | (c_env << 1) | (gr_env << 3)) : 0) | q4_m |
+                              (ggml_q4_wave3b_enabled() ? 32 : 0);
+        // bit 0 INK2; bits 1.. S1-Q4-FUSE Track A (GGML_HIP_Q4_HC_FUSE{,_Q8,_MAX_T}); bits 16.. Track C (GGML_HIP_Q4_TAIL_FUSE{,_MASK})
+        // (Track B GGML_HIP_Q4_REUSE_FUSE is folded into sl_m bit 4)
+        const int    ink2_m = (ggml_cuda_ink2_fuse_enabled() ? 1 : 0) | (ggml_cuda_q4hc_mode_sig() << 1) |
+                              (ggml_cuda_q4_tail_fuse_mode_sig() << 16);
 
         if (fast_reuse_en && graph->warmup_complete && graph->instance != nullptr &&
             cgraph->uid != 0 && cgraph->uid == graph->uid &&
@@ -6499,7 +6561,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                     properties_changed = true;
                 }
             }
-            // C26-GDN-SUBLAYER: invalidate captured HIP graph if GGML_HIP_GDN_SUBLAYER / CTAS mode changes.
+            // Invalidate capture when GDN geometry or Qwen4 reuse mode changes.
             if (sl_m != graph->gdn_sublayer_mode) {
                 graph->gdn_sublayer_mode = sl_m;
                 properties_changed       = true;
@@ -6849,6 +6911,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 }
             }
         }
+        // S1-Q4-FUSE Track A + Track C + #27301 add_alloc_dep: keep fused hc inputs / reused scratch and PLE/QSA tail
+        // inputs live until their anchor runs, so the lifetime guards keep the fusions instead of dropping them
+        ggml_cuda_q4hc_add_alloc_deps(cgraph, params->add_alloc_dep, params->user_data);
+        ggml_cuda_q4_tail_fuse_add_alloc_deps(cgraph, params->add_alloc_dep, params->user_data);
     }
 
     // AK-RF-27B-TAIL-FUSE-2 G2 + #27301 add_alloc_dep: keep GLU(SWIGLU, a, b) inputs live until the fused
@@ -8236,6 +8302,13 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     // AK-ASM-H13b test witness: hc fused-kernel launches since process start
     if (strcmp(name, "ggml_backend_cuda_hc_fuse_n_calls") == 0) {
         return (void *)ggml_cuda_hc_fuse_n_calls;
+    }
+    // S1-Q4-FUSE Track A / Track C witnesses
+    if (strcmp(name, "ggml_backend_cuda_q4hc_n_calls") == 0) {
+        return (void *)ggml_cuda_q4hc_n_calls;
+    }
+    if (strcmp(name, "ggml_backend_cuda_q4_tail_fuse_n_calls") == 0) {
+        return (void *)ggml_cuda_q4_tail_fuse_n_calls;
     }
 #ifdef GGML_CUDA_TOPK_ASM_GFX90A_AVAILABLE
     // AK-ASM-H11 test witness (NULL = the build has no gfx90a topksoftmax asm fast path)
