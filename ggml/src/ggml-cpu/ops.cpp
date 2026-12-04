@@ -8239,6 +8239,19 @@ static bool ggml_get_rows_q_avx512_enabled() {
     return v != 0;
 }
 
+// OPT-225: env-gated GGML_CPU_GET_ROWS_QUANT_PREFETCH=1 (default OFF) -- next-row prefetch +
+// per-thread direct-mapped 64-entry cache of already-dequantized dst rows (repeated tokens -> memcpy).
+static bool ggml_get_rows_quant_prefetch_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_GET_ROWS_QUANT_PREFETCH");
+        v = (e && atoi(e) != 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
 static void ggml_compute_forward_get_rows_q(
         const ggml_compute_params * params,
               ggml_tensor * dst) {
@@ -8289,8 +8302,14 @@ static void ggml_compute_forward_get_rows_q(
         (type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_NVFP4);
 #endif
 
+    const bool opt225 = !params->use_ref && nr >= 16 && ggml_get_rows_quant_prefetch_enabled();
+    struct { int64_t key; int64_t i11, i12, ic0; const float * ptr; } opt225_cache[64];
+    if (opt225) {
+        for (int k = 0; k < 64; ++k) { opt225_cache[k].key = -1; }
+    }
+
     for (int64_t t = split.t0; t < split.t1; ++t) {
-        if (opt21) {
+        if (opt21 || opt225) {
             ggml_get_rows_prefetch_next(src0, src1, split, t, nc, tsz, blck);
         }
         const int64_t i  = t/split.ncc;
@@ -8307,6 +8326,16 @@ static void ggml_compute_forward_get_rows_q(
         const int64_t i01 = *(int32_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
 
         GGML_ASSERT(i01 >= 0 && i01 < ne01);
+
+        if (opt225) {
+            float * d = (float *) ((char *) dst->data + i10*nb1 + i11*nb2 + i12*nb3) + ic0;
+            auto & e = opt225_cache[(i01 ^ (i01 >> 6)) & 63];
+            if (e.key == i01 && e.i11 == i11 && e.i12 == i12 && e.ic0 == ic0) {
+                memcpy(d, e.ptr, (size_t) (ic1 - ic0)*sizeof(float));
+                continue;
+            }
+            e.key = i01; e.i11 = i11; e.i12 = i12; e.ic0 = ic0; e.ptr = d;
+        }
 
 #if defined(__AVX512F__)
         if (opt21_q8) {
