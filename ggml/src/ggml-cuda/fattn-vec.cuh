@@ -16,8 +16,37 @@ static constexpr __device__ int ggml_cuda_fattn_vec_get_nthreads_device() {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wpass-failed"
 #endif // __clang__
+// Wave 10C (GGML_HIP_FA256_WAVE10C): v_dot2_f32_f16 without the side effects of ggml_cuda_mad. ggml_cuda_mad emits
+// `asm volatile`, which LLVM treats as an unmodeled side effect, so no global load can be scheduled above an earlier
+// dot: in flash_attn_ext_vec<256> every one of the 32 K and 32 V dwordx4 loads of an iteration was followed by
+// s_waitcnt vmcnt(0) (one full L2/HBM round trip each). Same instruction, same operand order -> bit-identical sums.
+static __device__ __forceinline__ void ggml_cuda_fattn_dot2_nv(float & acc, const half2 v, const half2 u) {
+#if defined(GGML_USE_HIP) && defined(V_DOT2_F32_F16_AVAILABLE)
+    asm("v_dot2_f32_f16 %0, %1, %2, %0" : "+v"(acc) : "v"(v), "v"(u));
+#else
+    ggml_cuda_mad(acc, v, u);
+#endif // defined(GGML_USE_HIP) && defined(V_DOT2_F32_F16_AVAILABLE)
+}
+
+// Wave 10C prefetch batch sizes: K rows (of nthreads_KQ = 8) and V cells (of WARP_SIZE/V_cols_per_iter = 8) whose
+// loads are in flight together. 4/4 keeps the kernel at <= 128 VGPRs (4 waves/SIMD, same max_blocks_per_sm and hence
+// the same parallel_blocks / combine as the baseline kernel at every n_kv), 8/8 needs ~220 VGPRs (2 waves/SIMD).
+#ifndef FATTN_VEC_W10C_K_ROWS
+#define FATTN_VEC_W10C_K_ROWS 4
+#endif
+#ifndef FATTN_VEC_W10C_V_CELLS
+#define FATTN_VEC_W10C_V_CELLS 4
+#endif
+// Keeps the next batch's loads below the current batch's math so that the VGPR budget above holds (the AMDGPU
+// scheduler otherwise hoists every batch's loads to the top: 164 VGPRs at 4/4).
+#if defined(GGML_USE_HIP) && defined(__HIP_DEVICE_COMPILE__)
+#define FATTN_VEC_W10C_SCHED_FENCE() __builtin_amdgcn_sched_barrier(0)
+#else
+#define FATTN_VEC_W10C_SCHED_FENCE() do {} while (0)
+#endif
+
 template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool fuse_combine = false,
-         bool dead_skip_d256 = false> // D == head size
+         bool dead_skip_d256 = false, bool mlp_d256 = false> // D == head size
 __launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device(), 1)
 static __global__ void flash_attn_ext_vec(
         const char * Q_ptr,
@@ -303,7 +332,7 @@ static __global__ void flash_attn_ext_vec(
         // 256-padded KV (2 serial 128-cell iterations per block, 16 blocks on 104 CUs) although only n_past cells are
         // live. Each warp only reads/writes its own KQ slice in this loop (no block barrier), so a warp-uniform
         // continue is exact: the skipped cells would contribute exp(-inf) = 0 and leave KQ_max/KQ_sum/VKQ unchanged.
-        if constexpr (dead_skip_d256 && ncols == 1 && D == 256) {
+        if constexpr ((dead_skip_d256 || mlp_d256) && ncols == 1 && D == 256) {
             if (mask) {
                 const uint16_t m_bits = __half_as_ushort(maskh[threadIdx.y*WARP_SIZE + threadIdx.x]);
                 if (!warp_reduce_any<WARP_SIZE>(m_bits != 0xFC00u)) {
@@ -321,6 +350,54 @@ static __global__ void flash_attn_ext_vec(
             KQ_max_new[j] = KQ_max[j];
         }
 
+#if defined(GGML_USE_HIP) && defined(V_DOT2_F32_F16_AVAILABLE)
+        // Wave 10C: issue all K (8 rows x 4 dwordx4) and mask loads of this 128-cell chunk before the first dot, then
+        // reduce exactly as below (same per-row dot order, same reductions, same mask add -> bit-identical KQ).
+        if constexpr (mlp_d256) {
+            static_assert(ncols == 1 && D == 256 && type_K == GGML_TYPE_F16 && nthreads_KQ < WARP_SIZE, "bad Wave 10C config");
+            constexpr int ne_K_thread = (D/2)/nthreads_KQ; // half2 per thread per K row
+#pragma unroll
+            for (int i_KQ_b = 0; i_KQ_b < nthreads_KQ; i_KQ_b += FATTN_VEC_W10C_K_ROWS) {
+                __align__(16) half2 K_pf[FATTN_VEC_W10C_K_ROWS][ne_K_thread];
+                half                mask_pf[FATTN_VEC_W10C_K_ROWS];
+#pragma unroll
+                for (int i_KQ_1 = 0; i_KQ_1 < FATTN_VEC_W10C_K_ROWS; ++i_KQ_1) {
+                    const int i_KQ = threadIdx.y*WARP_SIZE + (threadIdx.x & ~(nthreads_KQ-1)) + i_KQ_b + i_KQ_1;
+                    const half2 * K_h2 = (const half2 *) (K + i_KQ*nb11);
+#pragma unroll
+                    for (int k_KQ_0 = 0; k_KQ_0 < D/2; k_KQ_0 += nthreads_KQ*cpy_ne) {
+                        ggml_cuda_memcpy_1<cpy_nb>(&K_pf[i_KQ_1][k_KQ_0/nthreads_KQ], K_h2 + k_KQ_0 + (threadIdx.x % nthreads_KQ)*cpy_ne);
+                    }
+                    mask_pf[i_KQ_1] = mask ? maskh[i_KQ] : __float2half(0.0f);
+                }
+#pragma unroll
+                for (int i_KQ_1 = 0; i_KQ_1 < FATTN_VEC_W10C_K_ROWS; ++i_KQ_1) {
+                    float sum = 0.0f;
+#pragma unroll
+                    for (int k = 0; k < ne_K_thread; ++k) {
+                        ggml_cuda_fattn_dot2_nv(sum, K_pf[i_KQ_1][k], Q_reg[0][k]);
+                    }
+                    sum = warp_reduce_sum<nthreads_KQ>(sum);
+
+                    if (use_logit_softcap) {
+                        sum = logit_softcap*tanhf(sum);
+                    }
+
+                    if (mask) {
+                        sum += slope*__half2float(mask_pf[i_KQ_1]);
+                    }
+
+                    KQ_max_new[0] = fmaxf(KQ_max_new[0], sum + FATTN_KQ_MAX_OFFSET);
+
+                    if (threadIdx.x % nthreads_KQ == uint32_t(i_KQ_b + i_KQ_1)) {
+                        KQ_reg[0] = sum;
+                    }
+                }
+                FATTN_VEC_W10C_SCHED_FENCE();
+            }
+        } else
+#endif // defined(GGML_USE_HIP) && defined(V_DOT2_F32_F16_AVAILABLE)
+        {
 #pragma unroll
         for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0) {
             const int i_KQ = threadIdx.y*WARP_SIZE + (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
@@ -344,6 +421,7 @@ static __global__ void flash_attn_ext_vec(
                     KQ_reg[j] = sum;
                 }
             }
+        }
         }
 
 #pragma unroll
@@ -424,6 +502,42 @@ static __global__ void flash_attn_ext_vec(
             }
         }
 #endif // defined(GGML_USE_HIP) && defined(CDNA2)
+
+#if defined(GGML_USE_HIP) && defined(V_DOT2_F32_F16_AVAILABLE)
+        // Wave 10C: issue all V loads (8 cells x 4 dwordx4 per thread) before the first FMA, then accumulate in the
+        // original (k0, i_VKQ_0, i_VKQ_1) order -> bit-identical VKQ.
+        if constexpr (mlp_d256) {
+            static_assert(type_V == GGML_TYPE_F16 && nthreads_V < WARP_SIZE, "bad Wave 10C config");
+            constexpr int ne_V_thread = (D/2)/nthreads_V; // half2 per thread per V row
+#pragma unroll
+            for (int k_b = 0; k_b < WARP_SIZE; k_b += FATTN_VEC_W10C_V_CELLS*V_cols_per_iter) {
+                __align__(16) half2 V_pf[FATTN_VEC_W10C_V_CELLS][ne_V_thread];
+                half2 KQ_k_pf[FATTN_VEC_W10C_V_CELLS];
+#pragma unroll
+                for (int k_1 = 0; k_1 < FATTN_VEC_W10C_V_CELLS; ++k_1) {
+                    const int k = threadIdx.y*WARP_SIZE + k_b + k_1*V_cols_per_iter + threadIdx.x / nthreads_V;
+                    KQ_k_pf[k_1] = __half2half2(KQ[k]);
+#pragma unroll
+                    for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
+                        dequantize_V(V + k*nb21, &V_pf[k_1][i_VKQ_0/nthreads_V],
+                            2*i_VKQ_0 + (threadIdx.x % nthreads_V)*V_rows_per_thread);
+                    }
+                }
+#pragma unroll
+                for (int k_1 = 0; k_1 < FATTN_VEC_W10C_V_CELLS; ++k_1) {
+#pragma unroll
+                    for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
+#pragma unroll
+                        for (int i_VKQ_1 = 0; i_VKQ_1 < V_rows_per_thread/2; ++i_VKQ_1) {
+                            VKQ[0][i_VKQ_0/nthreads_V + i_VKQ_1] += V_pf[k_1][i_VKQ_0/nthreads_V + i_VKQ_1]*KQ_k_pf[k_1];
+                        }
+                    }
+                }
+                FATTN_VEC_W10C_SCHED_FENCE();
+            }
+            continue;
+        }
+#endif // defined(GGML_USE_HIP) && defined(V_DOT2_F32_F16_AVAILABLE)
 
 #pragma unroll
         for (int k0 = 0; k0 < WARP_SIZE; k0 += V_cols_per_iter) {
@@ -818,6 +932,18 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
         }();
         if (wave6c && dst->src[3] != nullptr) {
             fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, false, true>;
+        }
+    }
+    // Wave 10C: F16 K/V D = 256 single-column decode issues all K/V loads of a 128-cell chunk before consuming them
+    // (bit-identical; GGML_HIP_FA256_WAVE10C=0 restores the Wave 6C / upstream kernel above). Includes the Wave 6C
+    // dead-chunk skip when a mask is present.
+    if constexpr (D == 256 && cols_per_block == 1 && type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) {
+        static const bool wave10c = [] {
+            const char * e = getenv("GGML_HIP_FA256_WAVE10C");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        if (wave10c && GGML_CUDA_CC_IS_CDNA(cc)) {
+            fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, false, false, true>;
         }
     }
 #endif // GGML_USE_HIP
