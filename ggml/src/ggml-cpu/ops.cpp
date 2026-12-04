@@ -10057,6 +10057,63 @@ void ggml_compute_forward_rope_concat_fused(
 
 // ggml_compute_forward_conv_transpose_1d
 
+#if defined(__AVX512F__)
+// OPT-109: out[i10*s0+k] += sum_c W[k][c] * X[c][i10]; 16 input positions per ZMM, KB taps in registers.
+template <int KB>
+static inline void conv_t1d_f32_avx512_blk(const float * wk, int64_t cin, const char * x, size_t nbx,
+        int64_t i10, __mmask16 m, int64_t s0, float * dst_data) {
+    __m512 acc[KB];
+    _Pragma("GCC unroll 16")
+    for (int k = 0; k < KB; k++) acc[k] = _mm512_setzero_ps();
+    for (int64_t c = 0; c < cin; c++) {
+        const __m512 xv = _mm512_maskz_loadu_ps(m, (const float *)(x + c*nbx) + i10);
+        _Pragma("GCC unroll 16")
+        for (int k = 0; k < KB; k++) {
+            acc[k] = _mm512_fmadd_ps(_mm512_set1_ps(wk[k*cin + c]), xv, acc[k]);
+        }
+    }
+    alignas(64) float tmp[KB][16];
+    _Pragma("GCC unroll 16")
+    for (int k = 0; k < KB; k++) _mm512_store_ps(tmp[k], acc[k]);
+    const int n = __builtin_popcount((unsigned) m);
+    for (int j = 0; j < n; j++) {
+        float * d = dst_data + (i10 + j)*s0;
+        _Pragma("GCC unroll 16")
+        for (int k = 0; k < KB; k++) d[k] += tmp[k][j];
+    }
+}
+
+static void conv_t1d_f32_avx512_row(const float * wrow, int64_t K, int64_t cin, const char * x, size_t nbx,
+        int64_t L, int64_t s0, float * dst_data) {
+    for (int64_t i10 = 0; i10 < L; i10 += 16) {
+        const int64_t rem = L - i10;
+        const __mmask16 m = rem >= 16 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << rem) - 1);
+        for (int64_t k = 0; k < K; k += 16) {
+            const float * w = wrow + k*cin;
+            float * d = dst_data + k;
+            switch ((int) (K - k < 16 ? K - k : 16)) {
+                case 1: conv_t1d_f32_avx512_blk<1>(w, cin, x, nbx, i10, m, s0, d); break;
+                case 2: conv_t1d_f32_avx512_blk<2>(w, cin, x, nbx, i10, m, s0, d); break;
+                case 3: conv_t1d_f32_avx512_blk<3>(w, cin, x, nbx, i10, m, s0, d); break;
+                case 4: conv_t1d_f32_avx512_blk<4>(w, cin, x, nbx, i10, m, s0, d); break;
+                case 5: conv_t1d_f32_avx512_blk<5>(w, cin, x, nbx, i10, m, s0, d); break;
+                case 6: conv_t1d_f32_avx512_blk<6>(w, cin, x, nbx, i10, m, s0, d); break;
+                case 7: conv_t1d_f32_avx512_blk<7>(w, cin, x, nbx, i10, m, s0, d); break;
+                case 8: conv_t1d_f32_avx512_blk<8>(w, cin, x, nbx, i10, m, s0, d); break;
+                case 9: conv_t1d_f32_avx512_blk<9>(w, cin, x, nbx, i10, m, s0, d); break;
+                case 10: conv_t1d_f32_avx512_blk<10>(w, cin, x, nbx, i10, m, s0, d); break;
+                case 11: conv_t1d_f32_avx512_blk<11>(w, cin, x, nbx, i10, m, s0, d); break;
+                case 12: conv_t1d_f32_avx512_blk<12>(w, cin, x, nbx, i10, m, s0, d); break;
+                case 13: conv_t1d_f32_avx512_blk<13>(w, cin, x, nbx, i10, m, s0, d); break;
+                case 14: conv_t1d_f32_avx512_blk<14>(w, cin, x, nbx, i10, m, s0, d); break;
+                case 15: conv_t1d_f32_avx512_blk<15>(w, cin, x, nbx, i10, m, s0, d); break;
+                case 16: conv_t1d_f32_avx512_blk<16>(w, cin, x, nbx, i10, m, s0, d); break;
+            }
+        }
+    }
+}
+#endif
+
 static void ggml_compute_forward_conv_transpose_1d_f16_f32(
         const ggml_compute_params * params,
               ggml_tensor * dst) {
@@ -10216,6 +10273,28 @@ static void ggml_compute_forward_conv_transpose_1d_f32(
 
     float * const wdata     = (float *) params->wdata + 0;
     float * const wdata_src = wdata + nk;
+
+    // OPT-109 (GGML_CPU_CONV_TRANSPOSE_1D_AVX512=1, default OFF): 16 input positions per ZMM x up to 16 taps in
+    // registers, reading src1 rows directly (contiguous along L) instead of per-tap ggml_vec_dot_f32.
+#if defined(__AVX512F__)
+    {
+        static std::atomic<int> ct1d_avx512_cached{-1};
+        int ct_v = ct1d_avx512_cached.load(std::memory_order_relaxed);
+        if (ct_v < 0) {
+            const char * e = getenv("GGML_CPU_CONV_TRANSPOSE_1D_AVX512");
+            ct_v = (e && strcmp(e, "1") == 0) ? 1 : 0;
+            ct1d_avx512_cached.store(ct_v, std::memory_order_relaxed);
+        }
+        if (ct_v && !params->use_ref) {
+            for (int i1 = ir0; i1 < ir1; i1++) {
+                float * dst_data = (float *)((char *) dst->data + i1*nb1);
+                conv_t1d_f32_avx512_row(wdata + (int64_t) i1*ne02*ne00, ne00, ne02,
+                        (const char *) src1->data, nb11, ne10, s0, dst_data);
+            }
+            return;
+        }
+    }
+#endif
 
     for (int i1 = ir0; i1 < ir1; i1++) {
         float * dst_data = (float *)((char *) dst->data + i1*nb1);
