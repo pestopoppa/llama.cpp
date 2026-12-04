@@ -189,7 +189,12 @@ static inline void opt273_vec(const int64_t n, dst_t * z, const src0_t * x, cons
     if (i < n) {
         const __mmask16 m = (__mmask16) ((1u << (n - i)) - 1);
         const __m512 b = y_splat ? vsb : opt273_load<src1_t>(y + i, m);
-        opt273_store<dst_t>(z + i, opt154_vop<op>(opt273_load<src0_t>(x + i, m), b), m);
+        const __m512 a = opt273_load<src0_t>(x + i, m);
+        if constexpr (op == op_div) {
+            opt273_store<dst_t>(z + i, _mm512_maskz_div_ps(m, a, b), m);
+        } else {
+            opt273_store<dst_t>(z + i, opt154_vop<op>(a, b), m);
+        }
     }
 }
 #endif
@@ -246,8 +251,12 @@ static void apply_binary_op(const ggml_compute_params * params, ggml_tensor * ds
                                   (std::is_same_v<src1_t, ggml_bf16_t> || std::is_same_v<src1_t, float>) &&
                                   (std::is_same_v<dst_t, ggml_bf16_t> || std::is_same_v<dst_t, float>) &&
                                   !(std::is_same_v<src1_t, ggml_bf16_t> && std::is_same_v<dst_t, float>);
+    const bool dst_src0_overlap =
+        (const char *) dst->data  < (const char *) src0->data + ggml_nbytes(src0) &&
+        (const char *) src0->data < (const char *) dst->data  + ggml_nbytes(dst);
     // only exact same-shape aliasing of src1 with dst is elementwise-safe
     const bool use_opt273 = opt273_types && !params->use_ref && ne10 == 1 && opt154_alias_ok &&
+                            (sizeof(dst_t) == sizeof(src0_t) || !dst_src0_overlap) &&
                             ggml_cpu_binary_bcast_avx512_enabled();
 #endif
 
