@@ -299,6 +299,52 @@ static inline float hsum_float_4x4(const __m128 a, const __m128 b, const __m128 
 #endif // __AVX__ || __AVX2__ || __AVX512F__
 #endif // defined(__AVX__) || defined(__AVX2__) || defined(__AVX512F__) || defined(__SSSE3__)
 
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__F16C__)
+// OPT-45: GGML_CPU_Q8_QUANT_ZMM=1 enables the AVX-512 (ZMM) Q8_0 activation quantizer.
+// Default OFF (unset / anything but "1" -> existing AVX2 path, zero behaviour change).
+// Bit-exact vs the AVX2 path for all non-NaN inputs (same IEEE ops: abs-max, max/127,
+// 127/max, x*id, round-to-nearest-even, saturating int32->int8, F16C RNE scale).
+static int ggml_q8_quant_zmm_flag = -1;  // -1 unread, 0 off, 1 on (cached, atomic access)
+static inline int ggml_q8_quant_zmm_enabled(void) {
+    int f = __atomic_load_n(&ggml_q8_quant_zmm_flag, __ATOMIC_RELAXED);
+    if (__builtin_expect(f < 0, 0)) {
+        const char * s = getenv("GGML_CPU_Q8_QUANT_ZMM");
+        f = (s != NULL && s[0] == '1' && s[1] == '\0') ? 1 : 0;
+        __atomic_store_n(&ggml_q8_quant_zmm_flag, f, __ATOMIC_RELAXED);
+    }
+    return f;
+}
+
+// Quantize 8 consecutive Q8_0 blocks (256 floats). Per-block scales are computed 8-wide.
+static inline void ggml_quantize_q8_0_zmm_x8(const float * GGML_RESTRICT x, block_q8_0 * GGML_RESTRICT y) {
+    const __m512 absmask = _mm512_castsi512_ps(_mm512_set1_epi32(0x7fffffff));
+    __m512 v[16];
+    float mx[8];
+    for (int b = 0; b < 8; ++b) {
+        v[2*b+0] = _mm512_loadu_ps(x + 32*b);
+        v[2*b+1] = _mm512_loadu_ps(x + 32*b + 16);
+        const __m512 m = _mm512_max_ps(_mm512_and_ps(v[2*b+0], absmask), _mm512_and_ps(v[2*b+1], absmask));
+        mx[b] = _mm512_reduce_max_ps(m);
+    }
+    const __m256 maxv = _mm256_loadu_ps(mx);
+    const __m256 d    = _mm256_div_ps(maxv, _mm256_set1_ps(127.f));
+    const __mmask8 nz = _mm256_cmp_ps_mask(maxv, _mm256_setzero_ps(), _CMP_NEQ_UQ);
+    const __m256 id   = _mm256_maskz_div_ps(nz, _mm256_set1_ps(127.f), maxv);
+    uint16_t dh[8];
+    float    idf[8];
+    _mm_storeu_si128((__m128i *)dh, _mm256_cvtps_ph(d, 0));
+    _mm256_storeu_ps(idf, id);
+    for (int b = 0; b < 8; ++b) {
+        const __m512 mul = _mm512_set1_ps(idf[b]);
+        const __m512i q0 = _mm512_cvt_roundps_epi32(_mm512_mul_ps(v[2*b+0], mul), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const __m512i q1 = _mm512_cvt_roundps_epi32(_mm512_mul_ps(v[2*b+1], mul), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        y[b].d = dh[b];
+        _mm_storeu_si128((__m128i *)(y[b].qs +  0), _mm512_cvtsepi32_epi8(q0));
+        _mm_storeu_si128((__m128i *)(y[b].qs + 16), _mm512_cvtsepi32_epi8(q1));
+    }
+}
+#endif // OPT-45
+
 void quantize_row_q8_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
     assert(QK8_0 == 32);
     assert(k % QK8_0 == 0);
@@ -307,7 +353,16 @@ void quantize_row_q8_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
     block_q8_0 * GGML_RESTRICT y = vy;
 
 #if defined(__AVX2__) || defined(__AVX__)
-    for (int i = 0; i < nb; i++) {
+    int i = 0;
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__F16C__)
+    if (ggml_q8_quant_zmm_enabled()) {
+        for (; i + 8 <= nb; i += 8) {
+            ggml_quantize_q8_0_zmm_x8(x, y + i);
+            x += 8*QK8_0;
+        }
+    }
+#endif
+    for (; i < nb; i++) {
         // Load elements into 4 AVX vectors
         __m256 v0 = _mm256_loadu_ps( x );
         __m256 v1 = _mm256_loadu_ps( x + 8 );
