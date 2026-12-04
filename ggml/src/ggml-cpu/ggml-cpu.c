@@ -6646,6 +6646,7 @@ static int ggml_cpu_add_rms_norm_match(const struct ggml_cgraph * cgraph, int no
     const struct ggml_tensor * a   = add->src[0];
     const struct ggml_tensor * b   = add->src[1];
     if (rms->op != GGML_OP_RMS_NORM || rms->src[0] != add ||
+        (rms->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
         !ggml_cpu_add_rms_f32c(add) || !ggml_cpu_add_rms_f32c(rms) ||
         !ggml_cpu_add_rms_f32c(a) || !ggml_cpu_add_rms_f32c(b) ||
         !ggml_are_same_shape(a, add) || !ggml_are_same_shape(b, add) || !ggml_are_same_shape(rms, add) ||
@@ -6658,6 +6659,8 @@ static int ggml_cpu_add_rms_norm_match(const struct ggml_cgraph * cgraph, int no
             const struct ggml_tensor * gamma = (mul->src[0] == rms) ? mul->src[1] : mul->src[0];
             if (ggml_node_get_use_count(cgraph, node_n + 1) == 1 &&
                 (rms->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                (mul->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+                !ggml_cpu_mm_ranges_overlap(rms, add) &&
                 ggml_cpu_add_rms_f32c(mul) && ggml_cpu_add_rms_f32c(gamma) &&
                 ggml_are_same_shape(mul, add) &&
                 gamma->ne[0] == add->ne[0] && ggml_nrows(gamma) == 1 &&
