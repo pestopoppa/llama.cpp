@@ -12017,6 +12017,21 @@ static void ggml_compute_forward_conv_2d_dw_cwhn(
     }
 }
 
+#if defined(__AVX512F__)
+// OPT-169: env-gated GGML_CPU_CONV_DW_AVX512=1 (default OFF) AVX-512 paths for
+// conv_2d_dw (WHCN layout, previously scalar). im2col_3d_f32 measured ~1.0x (memory-bound copy), left as-is.
+static int ggml_cpu_conv_dw_avx512_enabled(void) {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_CONV_DW_AVX512");
+        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
+#endif
+
 static void ggml_compute_forward_conv_2d_dw_whcn(
         const ggml_compute_params * params,
         const ggml_tensor * src,
@@ -12036,6 +12051,53 @@ static void ggml_compute_forward_conv_2d_dw_whcn(
         const float * src_data = (const float *)src->data + i * p.src_w * p.src_h;
         float * dst_data = (float *)dst->data + i * p.dst_w * p.dst_h;
 
+#if defined(__AVX512F__)
+        // OPT-169: vectorize 16 dst_x lanes over the interior (all knl_x taps in-bounds), stride_x == 1.
+        if (!params->use_ref && p.stride_x == 1 && p.knl_w * p.knl_h <= 1024 && ggml_cpu_conv_dw_avx512_enabled()) {
+            float kv[1024];
+            for (int64_t k = 0; k < p.knl_w * p.knl_h; ++k) {
+                kv[k] = ggml_conv_2d_dw_knl_f32(knl_base, knl_offset + k, knl_type);
+            }
+            const int64_t x_lo = std::min<int64_t>(p.dst_w, std::max<int64_t>(0, (int64_t)p.pad_x));
+            const int64_t x_hi = std::max<int64_t>(x_lo, std::min<int64_t>(p.dst_w,
+                    (int64_t)p.src_w + p.pad_x - (int64_t)(p.knl_w - 1) * p.dilation_x));
+            for (int64_t dst_y = 0; dst_y < p.dst_h; ++dst_y) {
+                float * drow = dst_data + dst_y * p.dst_w;
+                auto scalar_px = [&](int64_t dst_x) {
+                    float sum = 0.0f;
+                    for (int64_t knl_y = 0; knl_y < p.knl_h; ++knl_y) {
+                        const int64_t src_y = dst_y * p.stride_y + knl_y * p.dilation_y - p.pad_y;
+                        if (src_y < 0 || src_y >= p.src_h) continue;
+                        for (int64_t knl_x = 0; knl_x < p.knl_w; ++knl_x) {
+                            const int64_t src_x = dst_x + knl_x * p.dilation_x - p.pad_x;
+                            if (src_x < 0 || src_x >= p.src_w) continue;
+                            sum += kv[knl_y * p.knl_w + knl_x] * src_data[src_y * p.src_w + src_x];
+                        }
+                    }
+                    drow[dst_x] = sum;
+                };
+                for (int64_t x = 0; x < x_lo; ++x) scalar_px(x);
+                for (int64_t x = x_lo; x < x_hi; x += 16) {
+                    const int64_t rem = x_hi - x;
+                    const __mmask16 m = rem >= 16 ? (__mmask16)0xFFFF : (__mmask16)((1u << rem) - 1u);
+                    __m512 acc = _mm512_setzero_ps();
+                    for (int64_t knl_y = 0; knl_y < p.knl_h; ++knl_y) {
+                        const int64_t src_y = dst_y * p.stride_y + knl_y * p.dilation_y - p.pad_y;
+                        if (src_y < 0 || src_y >= p.src_h) continue;
+                        const float * sr = src_data + src_y * p.src_w + x - p.pad_x;
+                        const float * kr = kv + knl_y * p.knl_w;
+                        for (int64_t knl_x = 0; knl_x < p.knl_w; ++knl_x) {
+                            acc = _mm512_fmadd_ps(_mm512_set1_ps(kr[knl_x]),
+                                    _mm512_maskz_loadu_ps(m, sr + knl_x * p.dilation_x), acc);
+                        }
+                    }
+                    _mm512_mask_storeu_ps(drow + x, m, acc);
+                }
+                for (int64_t x = x_hi; x < p.dst_w; ++x) scalar_px(x);
+            }
+            continue;
+        }
+#endif
         for (int64_t dst_y = 0; dst_y < p.dst_h; ++dst_y) {
             for (int64_t dst_x = 0; dst_x < p.dst_w; ++dst_x) {
 
