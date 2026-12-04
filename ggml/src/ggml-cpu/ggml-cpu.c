@@ -3798,17 +3798,15 @@ static int ggml_cpu_numa_pin_once_enabled(void) {
     return v;
 }
 static _Thread_local uint64_t ggml_numa_pin_key = 0; // 0 = not pinned / invalid
-static _Atomic uint64_t ggml_numa_pin_syscalls = 0;  // OPT-246 bench counter
-uint64_t ggml_cpu_numa_pin_syscall_count(void);
-uint64_t ggml_cpu_numa_pin_syscall_count(void) { return atomic_load(&ggml_numa_pin_syscalls); }
 
 static void set_numa_thread_affinity(int thread_n) {
     if (!ggml_is_numa()) {
         return;
     }
 
+    uint64_t key = 0;
     if (ggml_cpu_numa_pin_once_enabled()) {
-        const uint64_t key = 1ull
+        key = 1ull
             | ((uint64_t)(uint32_t)thread_n & 0xffffu) << 1
             | ((uint64_t)g_state.numa.numa_strategy & 0xffu) << 17
             | ((uint64_t)g_state.numa.n_nodes & 0xffffu) << 25
@@ -3816,9 +3814,7 @@ static void set_numa_thread_affinity(int thread_n) {
         if (ggml_numa_pin_key == key) {
             return;
         }
-        ggml_numa_pin_key = key;
     }
-    atomic_fetch_add_explicit(&ggml_numa_pin_syscalls, 1, memory_order_relaxed);
 
     int node_num;
     int rv;
@@ -3838,6 +3834,8 @@ static void set_numa_thread_affinity(int thread_n) {
             rv = pthread_setaffinity_np(pthread_self(), setsize, &g_state.numa.cpuset);
             if (rv) {
                 fprintf(stderr, "warning: pthread_setaffinity_np() failed: %s\n",strerror(rv));
+            } else if (key) {
+                ggml_numa_pin_key = key;
             }
             return;
         default:
@@ -3855,6 +3853,8 @@ static void set_numa_thread_affinity(int thread_n) {
     rv = pthread_setaffinity_np(pthread_self(), setsize, cpus);
     if (rv) {
             fprintf(stderr, "warning: pthread_setaffinity_np() failed: %s\n", strerror(rv));
+    } else if (key) {
+        ggml_numa_pin_key = key;
     }
 
     CPU_FREE(cpus);
