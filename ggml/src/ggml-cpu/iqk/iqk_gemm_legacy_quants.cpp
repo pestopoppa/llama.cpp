@@ -1308,10 +1308,113 @@ static void mul_mat_q4_0_r8_q8_2_avx2(int n, const void * vx, size_t bx, const D
     }
 }
 
+#if defined(HAVE_FANCY_SIMD) && defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VNNI__)
+// OPT-319 (W70-05/W70-06): env-gated GGML_IQK_LEGACY_R_DECODE_ZMM=1 paired-group ZMM+VNNI ny=1 decode for
+// Q4_0_R8 / Q5_0_R4 (Q8_0_R8 measured ~1.0x, not added). Two interleaved row groups share one ZMM (low 256 = group 0, high 256 =
+// group 1); every float op per lane mirrors the default YMM ny=1 kernel exactly (same products, same FMA
+// chains, same accumulator split, same final combine), integer dot products are exact -> bit-identical.
+// An incomplete trailing group falls back to the unchanged YMM kernel. Default OFF.
+#define IQK_OPT319_LEGACY_R_DECODE_ZMM 1
+static inline bool iqk_legacy_r_decode_zmm_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * s = getenv("GGML_IQK_LEGACY_R_DECODE_ZMM");
+        v = (s && atoi(s) == 1) ? 1 : 0;
+        int expected = -1;
+        if (cached.compare_exchange_strong(expected, v, std::memory_order_relaxed) && v) {
+            fprintf(stderr, "[iqk] INFO: GGML_IQK_LEGACY_R_DECODE_ZMM=1 (OPT-319 Q4_0_R8/Q5_0_R4 ny=1 ZMM)\n");
+        }
+        v = cached.load(std::memory_order_relaxed);
+    }
+    return v == 1;
+}
+static inline __m512i iqk_opt319_dot8(const __m512i * qx, const int8_t * qy) {
+    auto y4l = _mm_loadu_si128((const __m128i*)qy+0);
+    auto y4h = _mm_loadu_si128((const __m128i*)qy+1);
+    auto y8l = MM256_SET_M128I(y4l, y4l);
+    auto y8h = MM256_SET_M128I(y4h, y4h);
+    auto yl = _mm512_inserti32x8(_mm512_castsi256_si512(y8l), y8l, 1);
+    auto yh = _mm512_inserti32x8(_mm512_castsi256_si512(y8h), y8h, 1);
+    auto sumi = _mm512_setzero_si512();
+    sumi = _mm512_dpbusd_epi32(sumi, qx[0], _mm512_shuffle_epi32(yl, _MM_PERM_ENUM(0x00)));
+    sumi = _mm512_dpbusd_epi32(sumi, qx[1], _mm512_shuffle_epi32(yl, _MM_PERM_ENUM(0x55)));
+    sumi = _mm512_dpbusd_epi32(sumi, qx[2], _mm512_shuffle_epi32(yl, _MM_PERM_ENUM(0xaa)));
+    sumi = _mm512_dpbusd_epi32(sumi, qx[3], _mm512_shuffle_epi32(yl, _MM_PERM_ENUM(0xff)));
+    sumi = _mm512_dpbusd_epi32(sumi, qx[4], _mm512_shuffle_epi32(yh, _MM_PERM_ENUM(0x00)));
+    sumi = _mm512_dpbusd_epi32(sumi, qx[5], _mm512_shuffle_epi32(yh, _MM_PERM_ENUM(0x55)));
+    sumi = _mm512_dpbusd_epi32(sumi, qx[6], _mm512_shuffle_epi32(yh, _MM_PERM_ENUM(0xaa)));
+    sumi = _mm512_dpbusd_epi32(sumi, qx[7], _mm512_shuffle_epi32(yh, _MM_PERM_ENUM(0xff)));
+    return sumi;
+}
+static inline __m512 iqk_opt319_scales_r8(const ggml_half * dl, const ggml_half * dh) {
+    auto s1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)dl));
+    auto s2 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)dh));
+    return _mm512_insertf32x8(_mm512_castps256_ps512(s1), s2, 1);
+}
+static void mul_mat_q4_0_r8_q8_2_ny1_zmm(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
+    GGML_ASSERT(nrc_x%8 == 0);
+    Q8<1, block_q8_2_x4> q8(info);
+    auto m4 = _mm512_set1_epi8(0xf);
+    int nb = n / QK4_NL;
+    int nrc_x16 = nrc_x & ~15;
+    __m512i qx[8];
+    auto prepare = [&qx, &m4] (const block_iq4_nl_r8& l, const block_iq4_nl_r8& h) {
+        for (int j = 0; j < 4; ++j) {
+            auto bits = _mm512_inserti32x8(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *)l.qs+j)),
+                    _mm256_loadu_si256((const __m256i *)h.qs+j), 1);
+            qx[j+0] = _mm512_and_si512(bits, m4);
+            qx[j+4] = _mm512_and_si512(_mm512_srli_epi16(bits, 4), m4);
+        }
+    };
+    union { __m256 vec; float val[8]; } helper;
+    for (int ix = 0; ix < nrc_x16; ix += 16) {
+        const block_iq4_nl_r8 * iql = (const block_iq4_nl_r8 *)((const char *)vx + (ix+0)*bx);
+        const block_iq4_nl_r8 * iqh = (const block_iq4_nl_r8 *)((const char *)vx + (ix+8)*bx);
+        auto acc1 = _mm512_setzero_ps();
+        auto acc2 = _mm512_setzero_ps();
+        for (int ib4 = 0; ib4 < nb/4; ++ib4) {
+            helper.vec = convert_scales((const uint16_t *)q8.y[0][ib4].d);
+            for (int k = 0; k < 4; ++k) {
+                auto scales = iqk_opt319_scales_r8(iql[4*ib4+k].d, iqh[4*ib4+k].d);
+                prepare(iql[4*ib4+k], iqh[4*ib4+k]);
+                auto sumi = iqk_opt319_dot8(qx, q8.y[0][ib4].qs+32*k);
+                auto d4d8 = _mm512_mul_ps(scales, _mm512_set1_ps(helper.val[k]));
+                acc1 = _mm512_fmadd_ps(d4d8, _mm512_cvtepi32_ps(sumi), acc1);
+                acc2 = _mm512_fmadd_ps(scales, _mm512_set1_ps(helper.val[k+4]), acc2);
+            }
+        }
+        for (int ib = 4*(nb/4); ib < nb; ++ib) {
+            auto qy = (const block_q8_2 *)q8.y[0];
+            auto scales = iqk_opt319_scales_r8(iql[ib].d, iqh[ib].d);
+            prepare(iql[ib], iqh[ib]);
+            auto sumi = iqk_opt319_dot8(qx, qy[ib].qs);
+            auto [d8, m8] = ScaleHelperQ8_2::prepare1(qy + ib);
+            auto d4d8 = _mm512_mul_ps(scales, _mm512_set1_ps(d8));
+            acc1 = _mm512_fmadd_ps(d4d8, _mm512_cvtepi32_ps(sumi), acc1);
+            acc2 = _mm512_fmadd_ps(scales, _mm512_set1_ps(m8), acc2);
+        }
+        acc1 = _mm512_fmadd_ps(acc2, _mm512_set1_ps(-8.f), acc1);
+        info.store(ix, 0, acc1);
+    }
+    if (nrc_x16 < nrc_x) {
+        DataInfo tail = info;
+        tail.s += nrc_x16;
+        mul_mat_q4_0_r8_q8_2_avx2<1>(n, (const char *)vx + nrc_x16*bx, bx, tail, nrc_x - nrc_x16);
+    }
+}
+#endif
+
 #ifdef HAVE_FANCY_SIMD
 template <int nrc_y>
 static void mul_mat_q4_0_r8_q8_2(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
     if constexpr (nrc_y == 1) {
+#ifdef IQK_OPT319_LEGACY_R_DECODE_ZMM
+        if (iqk_legacy_r_decode_zmm_enabled()) {
+            mul_mat_q4_0_r8_q8_2_ny1_zmm(n, vx, bx, info, nrc_x);
+            return;
+        }
+#endif
         mul_mat_q4_0_r8_q8_2_avx2<1>(n, vx, bx, info, nrc_x);
         return;
     }
@@ -1476,10 +1579,93 @@ static void mul_mat_q5_0_r4_q8_2_avx2(int n, const void * vx, size_t bx, const D
     }
 }
 
+#ifdef IQK_OPT319_LEGACY_R_DECODE_ZMM
+static void mul_mat_q5_0_r4_q8_2_ny1_zmm(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
+    GGML_ASSERT(nrc_x%4 == 0);
+    Q8<1, block_q8_2_x4> q8(info);
+    auto m4 = _mm512_set1_epi8(0xf);
+    auto m5 = _mm512_set1_epi8(0x10);
+    auto mscale = _mm256_set_m128(_mm_set1_ps(-8.f), _mm_set1_ps(1.f));
+    int nb = n / QK5_0;
+    int nrc_x8 = nrc_x & ~7;
+    __m512i qx[4];
+    float d8[8];
+    auto prepare = [&qx, &m4, &m5] (const block_q5_0_r4& iq5l, const block_q5_0_r4& iq5h) {
+        auto scales128 = _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *)iq5l.d));
+        auto scales1 = _mm256_set_m128(scales128, scales128);
+        scales128 = _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *)iq5h.d));
+        auto scales2 = _mm256_set_m128(scales128, scales128);
+        auto scales = _mm512_insertf32x8(_mm512_castps256_ps512(scales1), scales2, 1);
+        auto bits1 = _mm512_inserti32x8(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *)iq5l.qs+0)),
+                _mm256_loadu_si256((const __m256i *)iq5h.qs+0), 1);
+        auto bits2 = _mm512_inserti32x8(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *)iq5l.qs+1)),
+                _mm256_loadu_si256((const __m256i *)iq5h.qs+1), 1);
+        auto hbits1 = _mm_loadu_si128((const __m128i *)iq5l.qh);
+        auto hbits2 = _mm_loadu_si128((const __m128i *)iq5h.qh);
+        auto hb1 = MM256_SET_M128I(_mm_srli_epi16(hbits1, 1), hbits1);
+        auto hb2 = MM256_SET_M128I(_mm_srli_epi16(hbits2, 1), hbits2);
+        auto hb = _mm512_inserti32x8(_mm512_castsi256_si512(hb1), hb2, 1);
+        qx[0] = _mm512_or_si512(_mm512_and_si512(bits1, m4), _mm512_and_si512(_mm512_slli_epi16(hb, 4), m5));
+        qx[1] = _mm512_or_si512(_mm512_and_si512(bits2, m4), _mm512_and_si512(_mm512_slli_epi16(hb, 2), m5));
+        qx[2] = _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(bits1, 4), m4), _mm512_and_si512(hb, m5));
+        qx[3] = _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(bits2, 4), m4), _mm512_and_si512(_mm512_srli_epi16(hb, 2), m5));
+        return scales;
+    };
+    auto dot = [&qx] (__m256i y8) {
+        auto y = _mm512_inserti32x8(_mm512_castsi256_si512(y8), y8, 1);
+        auto sumi = _mm512_setzero_si512();
+        sumi = _mm512_dpbusd_epi32(sumi, qx[0], _mm512_shuffle_epi32(y, _MM_PERM_ENUM(0x00)));
+        sumi = _mm512_dpbusd_epi32(sumi, qx[1], _mm512_shuffle_epi32(y, _MM_PERM_ENUM(0x55)));
+        sumi = _mm512_dpbusd_epi32(sumi, qx[2], _mm512_shuffle_epi32(y, _MM_PERM_ENUM(0xaa)));
+        sumi = _mm512_dpbusd_epi32(sumi, qx[3], _mm512_shuffle_epi32(y, _MM_PERM_ENUM(0xff)));
+        return sumi;
+    };
+    for (int ix = 0; ix < nrc_x8; ix += 8) {
+        const block_q5_0_r4 * iq5l = (const block_q5_0_r4 *)((const char *)vx + (ix+0)*bx);
+        const block_q5_0_r4 * iq5h = (const block_q5_0_r4 *)((const char *)vx + (ix+4)*bx);
+        auto acc = _mm512_setzero_ps();
+        for (int ib4 = 0; ib4 < nb/4; ++ib4) {
+            _mm256_storeu_ps(d8, _mm256_mul_ps(mscale, convert_scales((const uint16_t *)q8.y[0][ib4].d)));
+            for (int k = 0; k < 4; ++k) {
+                auto scales = prepare(iq5l[4*ib4+k], iq5h[4*ib4+k]);
+                auto sumi = dot(_mm256_loadu_si256((const __m256i*)q8.y[0][ib4].qs+k));
+                auto d4d8 = _mm512_mul_ps(scales, _mm512_set1_ps(d8[k]));
+                acc = _mm512_fmadd_ps(d4d8, _mm512_cvtepi32_ps(sumi), acc);
+                acc = _mm512_fmadd_ps(scales, _mm512_set1_ps(d8[k+4]), acc);
+            }
+        }
+        for (int ib = 4*(nb/4); ib < nb; ++ib) {
+            auto scales = prepare(iq5l[ib], iq5h[ib]);
+            auto qy = (const block_q8_2 *)q8.y[0];
+            auto sumi = dot(_mm256_loadu_si256((const __m256i*)qy[ib].qs));
+            auto [d8s, m8] = ScaleHelperQ8_2::prepare1(qy + ib);
+            auto d4d8 = _mm512_mul_ps(scales, _mm512_set1_ps(d8s));
+            acc = _mm512_fmadd_ps(d4d8, _mm512_cvtepi32_ps(sumi), acc);
+            acc = _mm512_fmadd_ps(scales, _mm512_set1_ps(-8.f*m8), acc);
+        }
+        auto sum1 = _mm_add_ps(_mm512_extractf32x4_ps(acc, 0), _mm512_extractf32x4_ps(acc, 1));
+        auto sum2 = _mm_add_ps(_mm512_extractf32x4_ps(acc, 2), _mm512_extractf32x4_ps(acc, 3));
+        info.store(ix+0, 0, sum1);
+        info.store(ix+4, 0, sum2);
+    }
+    if (nrc_x8 < nrc_x) {
+        DataInfo tail = info;
+        tail.s += nrc_x8;
+        mul_mat_q5_0_r4_q8_2_avx2<1>(n, (const char *)vx + nrc_x8*bx, bx, tail, nrc_x - nrc_x8);
+    }
+}
+#endif
+
 #ifdef HAVE_FANCY_SIMD
 template <int nrc_y>
 static void mul_mat_q5_0_r4_q8_2(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
     if constexpr (nrc_y == 1) {
+#ifdef IQK_OPT319_LEGACY_R_DECODE_ZMM
+        if (iqk_legacy_r_decode_zmm_enabled()) {
+            mul_mat_q5_0_r4_q8_2_ny1_zmm(n, vx, bx, info, nrc_x);
+            return;
+        }
+#endif
         mul_mat_q5_0_r4_q8_2_avx2<1>(n, vx, bx, info, nrc_x);
     } else {
     GGML_ASSERT(nrc_x%8 == 0);
