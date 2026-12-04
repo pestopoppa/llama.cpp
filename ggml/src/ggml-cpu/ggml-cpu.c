@@ -4486,6 +4486,57 @@ bool ggml_cpu_gdn_fwd_lookup(const struct ggml_compute_params * params, const st
     return false;
 }
 
+// OPT-91 (GGML_CPU_SOLO_EXT2=1, default OFF): extra tiny ops admitted to tiny_solo runs. Each kernel below is
+// row-partitioned with a per-row reduction order independent of nth (RMS_NORM's nth-dependent K-split needs
+// ne00 >= 4096, so ne00 < 4096 is required; RMS_NORM/SOFT_MAX limited to 1 row: multi-row nth=2 bench regressed 0.6-0.75x), or is a pure per-element copy/convert -> nth=1 is bit-identical.
+static int ggml_cpu_solo_ext2_enabled(void) {
+    static atomic_int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
+        const char * s = getenv("GGML_CPU_SOLO_EXT2");
+        v = (s != NULL && atoi(s) != 0) ? 1 : 0;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
+    }
+    return v;
+}
+
+static bool ggml_cpu_node_is_solo_ext2(const struct ggml_tensor * node) {
+    if ((node->flags & GGML_CPU_TFLAG_HC_ANCHOR) != 0 || node->src[0] == NULL) {
+        return false;
+    }
+    const struct ggml_tensor * s0 = node->src[0];
+    switch (node->op) {
+        case GGML_OP_L2_NORM:
+            return node->type == GGML_TYPE_F32 && s0->type == GGML_TYPE_F32 && ggml_nelements(node) <= 4096 &&
+                   ggml_nrows(node) <= 5;
+        case GGML_OP_RMS_NORM:
+            return node->type == GGML_TYPE_F32 && s0->type == GGML_TYPE_F32 && ggml_nelements(node) <= 4096 &&
+                   s0->ne[0] < 4096 && ggml_nrows(node) == 1;
+        case GGML_OP_PAD:
+            return node->type == GGML_TYPE_F32 && s0->type == GGML_TYPE_F32 && ggml_nelements(node) <= 4096;
+        case GGML_OP_SOFT_MAX:
+            return node->src[1] == NULL && node->src[2] == NULL && node->type == GGML_TYPE_F32 &&
+                   s0->type == GGML_TYPE_F32 && ggml_nrows(s0) == 1 && s0->ne[0] <= 1024;
+        case GGML_OP_CPY:
+        case GGML_OP_CONT:
+        {
+            const struct ggml_tensor * d = node->op == GGML_OP_CPY ? node->src[1] : node;
+            if (d == NULL || !ggml_is_contiguous(node) || !ggml_is_contiguous(s0) || !ggml_is_contiguous(d) ||
+                ggml_nbytes(node) > 16384 || ggml_nbytes(s0) > 16384) {
+                return false;
+            }
+            const enum ggml_type a = s0->type, b = node->type;
+            if (a == GGML_TYPE_I32 || b == GGML_TYPE_I32) {
+                return a == b;
+            }
+            return (a == GGML_TYPE_F16 || b == GGML_TYPE_F16) &&
+                   (a == GGML_TYPE_F16 || a == GGML_TYPE_F32) && (b == GGML_TYPE_F16 || b == GGML_TYPE_F32);
+        }
+        default:
+            return false;
+    }
+}
+
 // index of the next node the graph loop would actually execute and barrier on, or n_nodes.
 // Nodes the loop skips -- empty ops, non-COMPUTE nodes, and (with the knob on) zero-element
 // nodes -- are transparent, so a solo run may span them.
@@ -4499,6 +4550,51 @@ static int ggml_cpu_next_exec_node(const struct ggml_cgraph * cgraph, int from) 
         i++;
     }
     return i;
+}
+
+static bool ggml_cpu_node_consumes(const struct ggml_tensor * c, const struct ggml_tensor * t) {
+    for (int k = 0; k < GGML_MAX_SRC; k++) {
+        if (c->src[k] == t) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// OPT-91: is node i solo for the graph loop?  Base predicate, or (EXT2 on) an EXT2 op that cannot be the
+// head of a fusion: with fusion live, any EXT2 node directly consumed by the next node is refused, so
+// RMS_NORM+MUL / RMS_NORM+MUL_MAT / CONT chains always reach ggml_cpu_try_fuse_ops unchanged.
+static bool ggml_cpu_loop_node_is_solo(const struct ggml_cgraph * cgraph, int i, bool fusion_live, bool use_ref) {
+    const struct ggml_tensor * node = cgraph->nodes[i];
+    if (ggml_cpu_node_is_solo(node)) {
+        return true;
+    }
+    if (use_ref || !ggml_cpu_solo_ext2_enabled() || !ggml_cpu_node_is_solo_ext2(node)) {
+        return false;
+    }
+    if (fusion_live) {
+        if (i + 1 < cgraph->n_nodes && ggml_cpu_node_consumes(cgraph->nodes[i + 1], node)) {
+            return false;
+        }
+        const int nx = ggml_cpu_next_exec_node(cgraph, i + 1);
+        if (nx < cgraph->n_nodes && ggml_cpu_node_consumes(cgraph->nodes[nx], node)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// OPT-91: barrier needed after node i?  Without EXT2: whenever i is not the last node (legacy).  With EXT2:
+// only if a later node will actually execute -- trailing VIEW/RESHAPE/PERMUTE/TRANSPOSE/NONE/non-COMPUTE
+// nodes run nothing, and the unconditional end-of-graph barrier already orders all writes and the abort.
+static inline bool ggml_cpu_need_barrier_after(const struct ggml_cgraph * cgraph, int i, bool use_ref) {
+    if (i + 1 >= cgraph->n_nodes) {
+        return false;
+    }
+    if (use_ref || !ggml_cpu_solo_ext2_enabled()) {
+        return true;
+    }
+    return ggml_cpu_next_exec_node(cgraph, i + 1) < cgraph->n_nodes;
 }
 
 static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
@@ -8941,12 +9037,13 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         // OPT-29: keep an ADD->RMS_NORM fusion head out of tiny_solo so ggml_cpu_try_fuse_ops sees it.
         const bool is_add_rms_head = (node->op == GGML_OP_ADD && ggml_cpu_add_rms_norm_fuse_enabled() &&
             !ggml_cpu_disable_fusion && !cplan->use_ref && ggml_cpu_add_rms_norm_match(cgraph, node_n) > 0);
-        if (ggml_cpu_tiny_solo && params.nth > 1 && ggml_cpu_node_is_solo(node) && !is_ds41_route_head && !is_add_rms_head) {
+        const bool solo_fusion_live = !ggml_cpu_disable_fusion && !cplan->use_ref;
+        if (ggml_cpu_tiny_solo && params.nth > 1 && ggml_cpu_loop_node_is_solo(cgraph, node_n, solo_fusion_live, cplan->use_ref) && !is_ds41_route_head && !is_add_rms_head) {
             ggml_cpu_sib_next(NULL);   // OPT-4: solo run (possibly multi-node, thread 0 only) -> no reuse across it
             int last = node_n;
             for (;;) {
                 const int nx = ggml_cpu_next_exec_node(cgraph, last + 1);
-                if (nx >= cgraph->n_nodes || !ggml_cpu_node_is_solo(cgraph->nodes[nx])) {
+                if (nx >= cgraph->n_nodes || !ggml_cpu_loop_node_is_solo(cgraph, nx, solo_fusion_live, cplan->use_ref)) {
                     break;
                 }
                 if (cgraph->nodes[nx]->op == GGML_OP_UNARY &&
@@ -8993,7 +9090,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
                 node_n = last;
 
-                if (node_n + 1 < cgraph->n_nodes) {
+                if (ggml_cpu_need_barrier_after(cgraph, node_n, cplan->use_ref)) {
                     ggml_barrier(state->threadpool);
                 }
 #ifdef GGML_CPU_PROF
@@ -9054,7 +9151,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             tp->ec    = GGML_STATUS_ABORTED;
         }
 
-        if (node_n + 1 < cgraph->n_nodes) {
+        if (ggml_cpu_need_barrier_after(cgraph, node_n, cplan->use_ref)) {
             ggml_barrier(state->threadpool);
         }
 
