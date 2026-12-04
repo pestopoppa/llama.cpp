@@ -12273,7 +12273,12 @@ static void ggml_compute_forward_pool_1d_ksp(
 
 #if defined(__AVX512F__)
     if (src->type == GGML_TYPE_F32 && !params->use_ref && op != GGML_OP_POOL_COUNT &&
-        ggml_opt_enabled(opt178_cached, "GGML_CPU_POOL1D_TSTEP_AVX512")) {
+        ggml_opt_enabled(opt178_cached, "GGML_CPU_POOL1D_TSTEP_AVX512") &&
+        p >= 0 && s > 0 && k > 0 && IW <= INT32_MAX && OW <= INT32_MAX &&
+        (int64_t)(OW - 1) * s + k <= INT32_MAX && (int64_t)(OW + 15) * s + k <= INT32_MAX &&
+        // non-overlapping src/dst byte ranges
+        ((const char *) dst->data + ggml_nbytes(dst) <= (const char *) src->data ||
+         (const char *) src->data + ggml_nbytes(src) <= (const char *) dst->data)) {
         const bool avg = op == GGML_OP_POOL_AVG;
         const __m512i lane = _mm512_setr_epi32(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15);
         for (int64_t ir = 0; ir < nr; ++ir) {
@@ -12289,24 +12294,26 @@ static void ggml_compute_forward_pool_1d_ksp(
                     const __m512i j = _mm512_add_epi32(base, _mm512_set1_epi32(ki));
                     const __mmask16 m = om & _mm512_cmpge_epi32_mask(j, _mm512_setzero_si512()) & _mm512_cmplt_epi32_mask(j, _mm512_set1_epi32((int) IW));
                     __m512 v;
-                    if (s == 1) {
-                        v = _mm512_maskz_loadu_ps(m, srow + (ow0 - p + ki));
-                    } else if (s == 2) {
-                        // contiguous 32-float window, take even lanes; bounds-masked per element
-                        const int64_t off = 2*ow0 - p + ki;
-                        const __m512i pos0 = _mm512_add_epi32(_mm512_set1_epi32((int) off), lane);
-                        const __m512i pos1 = _mm512_add_epi32(pos0, _mm512_set1_epi32(16));
-                        const __m512i zero = _mm512_setzero_si512(), iw = _mm512_set1_epi32((int) IW);
-                        const __mmask16 m0 = _mm512_cmpge_epi32_mask(pos0, zero) & _mm512_cmplt_epi32_mask(pos0, iw);
-                        const __mmask16 m1 = _mm512_cmpge_epi32_mask(pos1, zero) & _mm512_cmplt_epi32_mask(pos1, iw);
-                        const __m512 lo = _mm512_maskz_loadu_ps(m0, srow + off);
-                        const __m512 hi = _mm512_maskz_loadu_ps(m1, srow + off + 16);
+                    // only form srow+off when the whole loaded span is inside [0, IW); else masked gather
+                    const int64_t off = (int64_t) s * ow0 - p + ki;
+                    if (s == 1 && off >= 0 && off + 16 <= IW) {
+                        v = _mm512_maskz_loadu_ps(m, srow + off);
+                    } else if (s == 2 && off >= 0 && off + 32 <= IW) {
+                        const __m512 lo = _mm512_loadu_ps(srow + off);
+                        const __m512 hi = _mm512_loadu_ps(srow + off + 16);
                         const __m512i ev = _mm512_setr_epi32(0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30);
-                        v = _mm512_permutex2var_ps(lo, ev, hi);
+                        v = _mm512_maskz_mov_ps(m, _mm512_permutex2var_ps(lo, ev, hi));
                     } else {
-                        v = _mm512_mask_i32gather_ps(_mm512_setzero_ps(), m, j, srow, 4);
+                        const __m512i jc = _mm512_min_epi32(_mm512_max_epi32(j, _mm512_setzero_si512()), _mm512_set1_epi32((int) (IW > 0 ? IW - 1 : 0)));
+                        v = _mm512_mask_i32gather_ps(_mm512_setzero_ps(), m, jc, srow, 4);
                     }
-                    res = avg ? _mm512_mask_add_ps(res, m, res, v) : _mm512_mask_max_ps(res, m, res, v);
+                    if (!avg) {
+                        // scalar: res = std::max(v, res) == (v < res) ? res : v  (NaN/-0 parity)
+                        const __mmask16 keep = _mm512_cmp_ps_mask(v, res, _CMP_LT_OQ);
+                        res = _mm512_mask_mov_ps(res, m & (__mmask16) ~keep, v);
+                    } else {
+                        res = _mm512_mask_add_ps(res, m, res, v);
+                    }
                     cnt = _mm512_mask_add_epi32(cnt, m, cnt, _mm512_set1_epi32(1));
                 }
                 if (avg) {
