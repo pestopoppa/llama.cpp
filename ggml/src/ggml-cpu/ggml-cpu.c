@@ -8913,6 +8913,135 @@ static int ggml_cpu_try_fuse_ops(
     return 0;
 }
 
+// OPT-71: only overlap scratch-free kernels with disjoint read/write ranges.
+// Every worker derives the same decision from immutable graph metadata.
+static int ggml_cpu_dep_barrier_elide_on(void) {
+    static _Atomic int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_DEP_BARRIER_ELIDE");
+        v = (e != NULL && atoi(e) == 1) ? 1 : 0;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
+    }
+    return v;
+}
+
+static atomic_llong ggml_cpu_dbe_elided   = 0;   // graph barriers elided between A -> B (thread 0 counts)
+static atomic_llong ggml_cpu_dbe_kept     = 0;   // graph barriers issued in-loop while the knob is on
+
+void ggml_cpu_dep_barrier_stats(long long * elided, long long * kept, long long * trailing);
+void ggml_cpu_dep_barrier_stats_reset(void);
+
+void ggml_cpu_dep_barrier_stats(long long * elided, long long * kept, long long * trailing) {
+    if (elided)   { *elided   = atomic_load_explicit(&ggml_cpu_dbe_elided,   memory_order_relaxed); }
+    if (kept)     { *kept     = atomic_load_explicit(&ggml_cpu_dbe_kept,     memory_order_relaxed); }
+    if (trailing) { *trailing = 0; }
+}
+
+void ggml_cpu_dep_barrier_stats_reset(void) {
+    atomic_store_explicit(&ggml_cpu_dbe_elided,   0, memory_order_relaxed);
+    atomic_store_explicit(&ggml_cpu_dbe_kept,     0, memory_order_relaxed);
+}
+
+static void ggml_cpu_dbe_atexit(void) {
+    long long e, k;
+    ggml_cpu_dep_barrier_stats(&e, &k, NULL);
+    fprintf(stderr, "[OPT-71] dep_barrier_elide: elided=%lld kept=%lld (%.6f%% of in-loop barriers elided)\n",
+            e, k, (e + k) > 0 ? 100.0 * (double) e / (double) (e + k) : 0.0);
+}
+
+#define GGML_CPU_DBE_CHAIN_MAX 16
+
+static bool ggml_cpu_dbe_range(const struct ggml_tensor * t, uintptr_t * lo, uintptr_t * hi) {
+    if (t->data == NULL || t->view_src != NULL || ggml_nelements(t) <= 0 ||
+        (ggml_op_is_empty(t->op) && t->op != GGML_OP_NONE)) {
+        return false;
+    }
+    const uintptr_t a = (uintptr_t) t->data;
+    const size_t size = ggml_nbytes(t);
+    if (size == 0 || size > UINTPTR_MAX - a || a + size > UINTPTR_MAX - 63) {
+        return false;
+    }
+    *lo = a & ~(uintptr_t) 63;
+    *hi = (a + size + 63) & ~(uintptr_t) 63;
+    return true;
+}
+
+static bool ggml_cpu_dbe_overlap(const struct ggml_tensor * x, const struct ggml_tensor * y) {
+    uintptr_t xl, xh, yl, yh;
+    if (!ggml_cpu_dbe_range(x, &xl, &xh) || !ggml_cpu_dbe_range(y, &yl, &yh)) {
+        return true;
+    }
+    return xl < yh && yl < xh;
+}
+
+static bool ggml_cpu_dbe_eligible(struct ggml_tensor * n, const struct ggml_cplan * cplan, int nth) {
+    uintptr_t lo, hi;
+    if (!ggml_cpu_dbe_range(n, &lo, &hi) || n->extra != NULL ||
+        !ggml_is_contiguous(n) ||
+        (n->flags & ~(GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_OUTPUT | GGML_TENSOR_FLAG_COMPUTE | GGML_TENSOR_FLAG_PARAM)) != 0 ||
+        (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_get_n_tasks(n, nth) != nth) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; i++) {
+        const struct ggml_tensor * s = n->src[i];
+        if (s && (!ggml_cpu_dbe_range(s, &lo, &hi) || s->extra != NULL ||
+                  !ggml_is_contiguous(s) || ggml_cpu_dbe_overlap(n, s))) {
+            return false;
+        }
+    }
+    if (n->src[0] == NULL) {
+        return false;
+    }
+    const bool fusion_off = ggml_cpu_disable_fusion || cplan->use_ref;
+    switch (n->op) {
+        // These paths never use wdata, internal barriers, or shared chunk counters.
+        case GGML_OP_SCALE:
+        case GGML_OP_DIV:
+        case GGML_OP_GLU:
+            break;
+        case GGML_OP_DUP:
+        case GGML_OP_CONT:
+        case GGML_OP_ADD:
+        case GGML_OP_MUL:
+        case GGML_OP_UNARY:
+            if (!fusion_off) {
+                return false;
+            }
+            break;
+        default:
+            return false;
+    }
+    if (n->type != GGML_TYPE_F32) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; i++) {
+        if (n->src[i] && n->src[i]->type != GGML_TYPE_F32) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// true if B (eligible) may run concurrently with every node of the chain (all eligible)
+static bool ggml_cpu_dbe_independent(const struct ggml_tensor * b, const struct ggml_tensor * const * chain, int n_chain) {
+    for (int c = 0; c < n_chain; c++) {
+        const struct ggml_tensor * a = chain[c];
+        if (ggml_cpu_dbe_overlap(b, a)) {                       // WAW
+            return false;
+        }
+        for (int i = 0; i < GGML_MAX_SRC; i++) {
+            if (a->src[i] && ggml_cpu_dbe_overlap(b, a->src[i])) {   // WAR: B writes what A reads
+                return false;
+            }
+            if (b->src[i] && ggml_cpu_dbe_overlap(b->src[i], a)) {   // RAW: B reads what A writes
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
     struct ggml_threadpool    * tp    = state->threadpool;
@@ -8994,6 +9123,12 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         ggml_cpu_prof_last_nth = params.nth; ggml_cpu_prof_eval_open(cgraph, gi, params.nth, prof_acc);
     }
 #endif
+
+    // OPT-71: every input here is identical across the team (process constants + cplan), so all
+    // threads take the same elision decisions.
+    const bool dbe = ggml_cpu_dep_barrier_elide_on() && params.nth > 1 && cplan->abort_callback == NULL;
+    const struct ggml_tensor * dbe_chain[GGML_CPU_DBE_CHAIN_MAX];
+    int  dbe_n          = 0;       // executed nodes since the last graph barrier (all eligible)
 
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
@@ -9091,6 +9226,12 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
                 node_n = last;
 
                 if (ggml_cpu_need_barrier_after(cgraph, node_n, cplan->use_ref)) {
+                    if (dbe) {
+                        dbe_n = 0;
+                        if (state->ith == 0) {
+                            atomic_fetch_add_explicit(&ggml_cpu_dbe_kept, 1, memory_order_relaxed);
+                        }
+                    }
                     ggml_barrier(state->threadpool);
                 }
 #ifdef GGML_CPU_PROF
@@ -9127,6 +9268,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         ggml_cpu_sib_next(NULL);   // OPT-4: fused group is never a cache producer/consumer
         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
         if (n_fused < 0) {
+            if (dbe && dbe_n > 0) {
+                // OPT-71: an elided barrier must not carry across a skipped node.
+                dbe_n = 0;
+                ggml_barrier(state->threadpool);
+            }
             continue;   // OPT-24: node consumed by a later fused group (nothing written, no barrier needed)
         }
         if (n_fused > 0) {
@@ -9152,7 +9298,26 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         }
 
         if (ggml_cpu_need_barrier_after(cgraph, node_n, cplan->use_ref)) {
-            ggml_barrier(state->threadpool);
+            bool elide = false;
+            if (dbe) {
+                // Do not carry chains across skipped nodes, views, or fusion groups.
+                if (n_fused == 0 && dbe_n < GGML_CPU_DBE_CHAIN_MAX && ggml_cpu_dbe_eligible(node, cplan, params.nth)) {
+                    dbe_chain[dbe_n++] = node;
+                    struct ggml_tensor * nb = cgraph->nodes[node_n + 1];
+                    elide = ggml_cpu_dbe_eligible(nb, cplan, params.nth) &&
+                            !(ggml_cpu_tiny_solo && params.nth > 1 && ggml_cpu_loop_node_is_solo(cgraph, node_n + 1, solo_fusion_live, cplan->use_ref)) &&
+                            ggml_cpu_dbe_independent(nb, dbe_chain, dbe_n);
+                }
+                if (state->ith == 0) {
+                    atomic_fetch_add_explicit(elide ? &ggml_cpu_dbe_elided : &ggml_cpu_dbe_kept, 1, memory_order_relaxed);
+                }
+                if (!elide) {
+                    dbe_n = 0;
+                }
+            }
+            if (!elide) {
+                ggml_barrier(state->threadpool);
+            }
         }
 
 #ifdef GGML_CPU_PROF
@@ -10014,6 +10179,14 @@ void ggml_cpu_init(void) {
         {
             const char * env = getenv("GGML_CPU_DISABLE_FUSION");
             ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);
+        }
+
+        {
+            // OPT-71: GGML_CPU_DEP_BARRIER_ELIDE_STATS=1 prints elided/kept barrier counts at exit
+            const char * env = getenv("GGML_CPU_DEP_BARRIER_ELIDE_STATS");
+            if (env != NULL && atoi(env) == 1) {
+                atexit(ggml_cpu_dbe_atexit);
+            }
         }
 
         {
