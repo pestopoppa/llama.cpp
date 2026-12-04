@@ -9433,6 +9433,12 @@ static void ggml_compute_forward_set_rows_impl(
 
     ggml_from_float_t const from_float = ggml_get_type_traits_cpu(dst->type)->from_float;
 
+    // OPT-309 (W65-06): F16 -> F32 converts straight into the indexed dst row (no wdata scratch).
+    static std::atomic<int> opt309_sr_cached{-1};
+    const bool f16_direct = std::is_same_v<src_t, ggml_fp16_t> && dst->type == GGML_TYPE_F32 &&
+        !params->use_ref && ggml_disjoint(src0, dst) &&
+        ggml_opt_enabled(opt309_sr_cached, "GGML_CPU_W65_SET_ROWS_F16_DIRECT");
+
     for (int64_t chunk = begin; chunk < end;) {
         const int64_t head = split ? chunk/ncols : chunk;
         const int64_t i03 = head/ne02;
@@ -9465,6 +9471,10 @@ static void ggml_compute_forward_set_rows_impl(
                                         ((char *)  dst->data + i1*nb1  + i02*nb2  + i03*nb3 + dst_off),
                                         ((char *) src0->data +  i*nb01 + i02*nb02 + i03*nb03 + src_off),
                                         count*sizeof(src_t));
+                } else if (f16_direct) {
+                    ggml_cpu_fp16_to_fp32(
+                            (const ggml_fp16_t *) ((char *) src0->data + i*nb01 + i02*nb02 + i03*nb03 + src_off),
+                            (float *) ((char *) dst->data + i1*nb1 + i02*nb2 + i03*nb3 + dst_off), count);
                 } else {
                     float * wdata = (float *) params->wdata + (nc + CACHE_LINE_SIZE_F32) * ith;
                     ggml_fp16_to_fp32_row(
