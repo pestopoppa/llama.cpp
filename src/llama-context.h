@@ -430,6 +430,21 @@ private:
     llm_graph_result_ptr gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
 
+    // OPT-146: env LLAMA_GRAPH_CACHE_SLOTS (default 1 = only gf_res_prev, no change)
+    // when > 1 (max 4), up to (slots - 1) previously built graphs are kept here in LRU order (front = most
+    // recent), each together with the ggml_backend_sched that split and allocated it (gf_sched_cache[i]
+    // belongs to gf_res_cache[i]); a hit swaps both in as gf_res_prev/sched, skipping build_graph AND
+    // sched reset/split/alloc - the graph's tensors still point into its own scheduler's compute buffer
+    uint32_t                            graph_cache_slots = 1;
+    std::vector<llm_graph_result_ptr>   gf_res_cache;
+    std::vector<ggml_backend_sched_ptr> gf_sched_cache;
+    size_t                            graph_cache_max_nodes = 0;
+    int32_t                           n_graph_cache_hits = 0;
+    int32_t                           n_graph_cache_miss = 0;
+
+    // reset gf_res_prev and drop all cached graphs
+    void graph_cache_reset();
+
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
 

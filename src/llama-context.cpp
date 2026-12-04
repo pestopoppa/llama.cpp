@@ -615,6 +615,10 @@ llama_context::llama_context(
 static bool llama_device_accept_enabled(); // AK-GAP-1-SAMPLE, defined below
 
 llama_context::~llama_context() {
+    if (graph_cache_slots > 1) {
+        LLAMA_LOG_INFO("%s: graph cache [OPT-146]: slots = %u, prev reused = %d, cache hits = %d, cache misses = %d\n",
+                __func__, graph_cache_slots, n_reused, n_graph_cache_hits, n_graph_cache_miss);
+    }
     if (llama_device_accept_enabled()) {
         fprintf(stderr, "llama_device_accept: lazy_skipped=%lld flushed=%lld\n",
                 (long long) n_logits_lazy_skip, (long long) n_logits_lazy_flush);
@@ -625,7 +629,10 @@ llama_context::~llama_context() {
             ggml_backend_buffer_type_t buft    = backend_buft[i];
 
             const size_t size_exp = backend_buf_exp_size[i];
-            const size_t size_act = ggml_backend_sched_get_buffer_size(sched.get(), backend);
+            size_t size_act = ggml_backend_sched_get_buffer_size(sched.get(), backend);
+            for (const auto & s : gf_sched_cache) { // OPT-146: the reserved scheduler may be a cached one
+                size_act = std::max(size_act, ggml_backend_sched_get_buffer_size(s.get(), backend));
+            }
             if (size_exp == size_act) {
                 LLAMA_LOG_DEBUG("%s: %10s compute buffer size is %8.4f MiB, matches expectation of %8.4f MiB\n",
                     __func__, ggml_backend_buft_name(buft), size_act / (1024.0*1024.0), size_exp / (1024.0*1024.0));
@@ -737,6 +744,24 @@ void llama_context::sched_reserve() {
 
     gf_res_prev.reset(new llm_graph_result(max_nodes));
     gf_res_reserve.reset(new llm_graph_result(max_nodes));
+
+    // OPT-146: multi-slot graph cache (env LLAMA_GRAPH_CACHE_SLOTS, default 1 = off, max 4)
+    // restricted to a single backend without pipeline parallelism: each slot owns its own scheduler
+    // (same backend/bufts), which is only known to be safe when nothing is copied between backends
+    gf_res_cache.clear();
+    gf_sched_cache.clear();
+    graph_cache_max_nodes = max_nodes;
+    if (const char * env = getenv("LLAMA_GRAPH_CACHE_SLOTS")) {
+        const int v = atoi(env);
+        graph_cache_slots = (uint32_t) std::max(1, std::min(4, v));
+        if (graph_cache_slots > 1 && (graph_reuse_disable || backend_ptrs.size() != 1 || cparams.pipeline_parallel)) {
+            LLAMA_LOG_WARN("%s: LLAMA_GRAPH_CACHE_SLOTS=%d ignored (needs graph reuse, a single backend, no pipeline parallelism)\n", __func__, v);
+            graph_cache_slots = 1;
+        }
+        if (graph_cache_slots > 1) {
+            LLAMA_LOG_INFO("%s: graph cache slots = %u [OPT-146]\n", __func__, graph_cache_slots);
+        }
+    }
 
     sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, cparams.pipeline_parallel, cparams.op_offload));
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
@@ -954,7 +979,7 @@ bool llama_context::memory_update(bool optimize) {
         // reset the previous graph result to make sure that it won't be reused
         // TODO: change the mctx->apply() to return information if a graph reserve is needed
         //       reset the graph result only if the memory module did reset the scheduler
-        gf_res_prev->reset();
+        graph_cache_reset();
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -1445,7 +1470,7 @@ void llama_context::set_dflash_dev_select(bool enable) {
     }
     cparams.dflash_dev_select = enable;
     if (gf_res_prev) {
-        gf_res_prev->reset();
+        graph_cache_reset();
     }
 }
 
@@ -1458,7 +1483,7 @@ bool llama_context::set_ink2_dev_ring(bool enable, uint32_t ring_rows) {
         ink2_ring_buf.reset();
         ink2_ring_ctx.reset();
         if (gf_res_prev) {
-            gf_res_prev->reset();
+            graph_cache_reset();
         }
         return true;
     }
@@ -1500,7 +1525,7 @@ bool llama_context::set_ink2_dev_ring(bool enable, uint32_t ring_rows) {
     cparams.ink2_dev_ring_read_slots = nullptr;
     cparams.ink2_dev_ring_read_n     = 0;
     if (gf_res_prev) {
-        gf_res_prev->reset();
+        graph_cache_reset();
     }
     LLAMA_LOG_INFO("%s: Inkling2 DSpark dev_ring on: %s buffer [%lld, %lld] (%.3f MiB, n_seq_max=%u, ring_rows=%u) [DF2-SINGLE-SYNC-RING-1]\n",
             __func__, ggml_backend_name(backend), (long long) model.hparams.n_embd, (long long) total_rows,
@@ -1724,9 +1749,63 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
+    auto gparams = graph_params(res, ubatch, mctx, gtype);
 
-    if (!graph_reuse_disable && res->can_reuse(gparams)) {
+    // OPT-146: on a miss of the previous graph, look for a compatible graph in the multi-slot cache.
+    // every cached graph keeps the scheduler that split and allocated it, so a hit swaps both in and
+    // runs exactly like the reuse of the previous graph (no build, no sched reset/split/alloc)
+    bool cache_hit = false;
+    if (graph_cache_slots > 1 && !mmap_eviction_enabled && !(!graph_reuse_disable && res->can_reuse(gparams))) {
+        for (size_t i = 0; i < gf_res_cache.size(); ++i) {
+            if (gf_res_cache[i]->can_reuse(gparams)) {
+                // the hit becomes active, the previous graph + scheduler go to the front of the LRU
+                llm_graph_result_ptr   hit_res   = std::move(gf_res_cache[i]);
+                ggml_backend_sched_ptr hit_sched = std::move(gf_sched_cache[i]);
+                gf_res_cache  .erase(gf_res_cache  .begin() + i);
+                gf_sched_cache.erase(gf_sched_cache.begin() + i);
+                gf_res_cache  .insert(gf_res_cache  .begin(), std::move(gf_res_prev));
+                gf_sched_cache.insert(gf_sched_cache.begin(), std::move(sched));
+                gf_res_prev = std::move(hit_res);
+                sched       = std::move(hit_sched);
+                cache_hit = true;
+                break;
+            }
+        }
+        if (!cache_hit) {
+            // the graph will be rebuilt below: keep the previous one (if it holds a graph) with its
+            // scheduler, and build into a free slot (or the least recently used one)
+            const bool prev_valid = res->get_gf() != nullptr && ggml_graph_n_nodes(res->get_gf()) > 0 && res->has_inputs();
+            if (prev_valid) {
+                llm_graph_result_ptr   fresh_res;
+                ggml_backend_sched_ptr fresh_sched;
+                if (gf_res_cache.size() + 1 >= graph_cache_slots) {
+                    fresh_res   = std::move(gf_res_cache.back());
+                    fresh_sched = std::move(gf_sched_cache.back());
+                    gf_res_cache  .pop_back();
+                    gf_sched_cache.pop_back();
+                } else {
+                    fresh_res.reset(new llm_graph_result(graph_cache_max_nodes));
+                    fresh_sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+                                graph_cache_max_nodes, false, cparams.op_offload));
+                    ggml_backend_sched_set_copy_callback(fresh_sched.get(), sched_copy_experts, this);
+                }
+                gf_res_cache  .insert(gf_res_cache  .begin(), std::move(gf_res_prev));
+                gf_sched_cache.insert(gf_sched_cache.begin(), std::move(sched));
+                gf_res_prev = std::move(fresh_res);
+                sched       = std::move(fresh_sched);
+            }
+            n_graph_cache_miss++;
+        }
+        res = gf_res_prev.get();
+        gf  = res->get_gf();
+        gparams.res = res; // the active result object may have changed: build into it, not into a cached one
+        gparams.sched = sched.get(); // likewise for the active scheduler
+    }
+
+    if (cache_hit) {
+        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        n_graph_cache_hits++;
+    } else if (!graph_reuse_disable && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         // with pipeline parallelism, the previous graph_compute_async may still be running
@@ -2107,7 +2186,7 @@ int llama_context::encode(const llama_batch & batch_inp) {
         if (cparams.dflash_dev_inject_offset != 0) {
             cparams.dflash_dev_inject_offset = 0;
             if (gf_res_prev) {
-                gf_res_prev->reset();
+                graph_cache_reset();
             }
         }
     }
@@ -2594,7 +2673,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
             if (cparams.dflash_dev_inject_offset != row_off) {
                 cparams.dflash_dev_inject_offset = row_off;
                 if (gf_res_prev) {
-                    gf_res_prev->reset();
+                    graph_cache_reset();
                 }
             }
         }
@@ -2794,7 +2873,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
     if (cparams.dflash_dev_inject_offset != 0) {
         cparams.dflash_dev_inject_offset = 0;
         if (gf_res_prev) {
-            gf_res_prev->reset();
+            graph_cache_reset();
         }
     }
 
@@ -3180,6 +3259,14 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
     return res;
 }
 
+void llama_context::graph_cache_reset() {
+    if (gf_res_prev) {
+        gf_res_prev->reset();
+    }
+    gf_res_cache.clear();
+    gf_sched_cache.clear();
+}
+
 llm_graph_result * llama_context::get_gf_res_reserve() const {
     return static_cast<llm_graph_result *>(gf_res_reserve.get());
 }
@@ -3197,7 +3284,7 @@ ggml_cgraph * llama_context::graph_reserve(
     ggml_backend_sched_reset(sched.get());
 
     // when the scheduler is reset, we cannot reuse the old graph, so we reset the previous graph result to prevent that
-    gf_res_prev->reset();
+    graph_cache_reset();
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
@@ -4517,6 +4604,9 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ggml_backend_t             backend = backend_ptr.get();
             ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);
             ret[buft].compute += ggml_backend_sched_get_buffer_size(sched.get(), backend);
+            for (const auto & s : gf_sched_cache) { // OPT-146: compute buffers of the cached graphs
+                ret[buft].compute += ggml_backend_sched_get_buffer_size(s.get(), backend);
+            }
         }
     }
     return ret;
