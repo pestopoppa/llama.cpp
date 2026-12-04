@@ -15100,10 +15100,10 @@ static bool ggml_cpu_try_flash_attn_ext_mqa512_f16(
 // _one_chunk exactly: the F16 K.Q dot reproduces ggml_vec_dot_f16 (AVX-512, 4 accumulators, same reduce tree),
 // the Q8_0 dot calls the same vec_dot, and the online softmax / V update use the same per-element mul/FMA/cvtph
 // sequence as ggml_vec_scale_{f16,f32} + ggml_vec_mad_{f16,f32_f16,f32} in the same per-cell order (incl. the
-// hybrid FP16-overflow FP32 recompute, GGML_FA_VKQ_F16/F32, softcap, F16 mask, sinks on chunk ic_start == 0).
+// hybrid FP16-overflow FP32 recompute, GGML_FA_VKQ_F16/F32, softcap and F16 mask).
 // Bit-exact vs the default split-KV path for F16 KV. Q8_0 KV (no split-KV path today: row-parallel over full KV)
 // is admitted to the split-KV path only under this flag (differs from it only by the partial-merge rounding).
-// Declines (existing path runs) for REG accumulation modes, ALiBi, broadcast-per-head masks, neq3 > 1, other types.
+// Declines (existing path runs) for sinks, REG accumulation modes, ALiBi, broadcast-per-head masks, neq3 > 1, other types.
 #if defined(__AVX512F__) && defined(__F16C__)
 static std::atomic<int> g_cpu_fa_gqa_group_state{-1};
 
@@ -15170,7 +15170,7 @@ static bool ggml_cpu_fa_gqa_group_supported(const ggml_compute_params * params, 
             mask->ne[0] < k->ne[1] || mask->ne[2] != 1 || mask->ne[3] != 1 || mask->ne[1] < q->ne[1])) {
         return false;
     }
-    if (sinks != nullptr && (sinks->type != GGML_TYPE_F32 || ggml_nelements(sinks) < q->ne[2])) {
+    if (sinks != nullptr) {
         return false;
     }
     float max_bias = 0.0f;
