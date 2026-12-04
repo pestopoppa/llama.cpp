@@ -1062,38 +1062,38 @@ extern "C" IQK_API bool iqk_mul_mat_4d(long Nx, long Ny, long ne00,
     return true;
 }
 
-extern "C" IQK_API bool iqk_mul_mat_moe(long Nx, long Ny, long ne00, int ne11,
+// OPT-49: the per-expert MoE GEMM body over an explicit row range [first_x, first_x + nrc_x),
+// both paths (direct kernel and dequant/repack). iqk_mul_mat_moe is now just its 1/nth row
+// partitioner, so the default path executes exactly the same code as before. Kernel selection
+// (prepare) runs before the empty-range return so every thread sees the same verdict.
+// first_x/nrc_x must be multiples of iqk_mul_mat_moe_granularity_ny(typeA, Ny, allow_rowexact).
+extern "C" IQK_API int iqk_mul_mat_moe_granularity_ny(int typeA, long Ny, bool allow_rowexact) {
+    auto etypeA = ggml_type(typeA);
+    auto dequant_type = allow_rowexact ? etypeA : MulMat::is_dequant_better(etypeA, (int) Ny);
+    return MulMat::num_rows(ggml_type(dequant_type));
+}
+
+extern "C" IQK_API bool iqk_mul_mat_moe_range(long Nx, long Ny, long ne00, int ne11,
         int typeA, const void * A, long strideA,
         int typeB, const void * B, long strideB,
         float * C, long nb1, long nb2, const void * vrow_mapping,
-        bool allow_rowexact, int ith, int nth) {
+        bool allow_rowexact, long first_x, long nrc_x) {
     const mmid_row_mapping * row_mapping = (const mmid_row_mapping *)vrow_mapping;
     assert(row_mapping != nullptr);
+    GGML_ASSERT(nrc_x <= 0 || (first_x >= 0 && first_x + nrc_x <= Nx));
 
     MulMat mm;
 
     auto etypeA = ggml_type(typeA);
-    //auto etypeB = ggml_type(typeB);
     // INF-70 GDN-ROWEXACT: the small-batch exact mode stays on the direct-kernel (Ny=1) path
     auto dequant_type = allow_rowexact ? etypeA : MulMat::is_dequant_better(etypeA, Ny, typeB);
-    //if (etypeB != GGML_TYPE_F32) {
-    //    if (ith == 0) printf("%s: typeA = %s, typeB = %s, dequant_type = %s\n", __func__, ggml_type_name(etypeA), ggml_type_name(etypeB), ggml_type_name(dequant_type));
-    //}
     if (dequant_type != etypeA) {
         if (!MulMat::prepare(dequant_type, typeB, ne00, mm, Ny)) {
             return false;
         }
+        if (nrc_x <= 0) return true;
 
         constexpr int k_x_step = 32;
-
-        auto num_rows = MulMat::num_rows(ggml_type(dequant_type));
-        GGML_ASSERT(Nx%num_rows == 0);
-        auto nrc_x = (Nx/num_rows + nth - 1)/nth;
-        auto first_x = ith*nrc_x;
-        if (first_x >= Nx/num_rows) return true;
-        if (first_x + nrc_x > Nx/num_rows) nrc_x = Nx/num_rows - first_x;
-        first_x *= num_rows;
-        nrc_x   *= num_rows;
 
         size_t row_size_qx = iqk_row_size(dequant_type, ne00); // iqk port: ik-only-type-safe row size (was ggml_row_size -> OOB)
         size_t row_size_qy = strideB;
@@ -1121,21 +1121,38 @@ extern "C" IQK_API bool iqk_mul_mat_moe(long Nx, long Ny, long ne00, int ne11,
     if (!MulMat::prepare(typeA, typeB, ne00, mm, Ny)) {
         return false;
     }
+    if (nrc_x <= 0) return true;
     size_t row_size_qx = strideA;
     size_t row_size_qy = strideB;
-    auto num_rows = MulMat::num_rows(ggml_type(typeA));
-    GGML_ASSERT(Nx%num_rows == 0);
-    auto nrc_x = (Nx/num_rows + nth - 1)/nth;
-    auto first_x = ith*nrc_x;
-    if (first_x >= Nx/num_rows) return true;
-    if (first_x + nrc_x > Nx/num_rows) nrc_x = Nx/num_rows - first_x;
-    first_x *= num_rows;
-    nrc_x *= num_rows;
     DataInfo info{C + first_x, (const char *)B, nb1/sizeof(float),
         row_size_qy, 0, ne11, row_mapping, nb2/sizeof(float)};
     info.allow_rowexact = allow_rowexact;
     mm.mul_mat_NxM(ne00, (const char *)A + row_size_qx*first_x, row_size_qx, info, nrc_x, Ny);
     return true;
+}
+
+extern "C" IQK_API bool iqk_mul_mat_moe(long Nx, long Ny, long ne00, int ne11,
+        int typeA, const void * A, long strideA,
+        int typeB, const void * B, long strideB,
+        float * C, long nb1, long nb2, const void * vrow_mapping,
+        bool allow_rowexact, int ith, int nth) {
+    const long num_rows = iqk_mul_mat_moe_granularity_ny(typeA, Ny, allow_rowexact);
+    if (Nx%num_rows != 0) {
+        // historical order: a kernel-selection failure returns false before the row assert
+        if (!iqk_mul_mat_moe_range(Nx, Ny, ne00, ne11, typeA, A, strideA, typeB, B, strideB,
+                C, nb1, nb2, vrow_mapping, allow_rowexact, 0, 0)) return false;
+        GGML_ASSERT(Nx%num_rows == 0);
+    }
+    long nrc_x = (Nx/num_rows + nth - 1)/nth;
+    long first_x = ith*nrc_x;
+    if (first_x >= Nx/num_rows) {
+        nrc_x = 0;      // still selects the kernel (prepare) as before
+        first_x = 0;
+    } else if (first_x + nrc_x > Nx/num_rows) {
+        nrc_x = Nx/num_rows - first_x;
+    }
+    return iqk_mul_mat_moe_range(Nx, Ny, ne00, ne11, typeA, A, strideA, typeB, B, strideB,
+            C, nb1, nb2, vrow_mapping, allow_rowexact, first_x*num_rows, nrc_x*num_rows);
 }
 
 // INF-70 B3-k: one contiguous row range [first_x, first_x + nrc_x) of ONE expert, with no
@@ -2309,6 +2326,17 @@ extern "C" IQK_API bool iqk_mul_mat_4d(long /*Nx*/, long /*Ny*/, long /*ne00*/,
 
 extern "C" IQK_API bool iqk_mul_mat_moe(long, long, long, int, int, const void *, long, int, const void *, long, float *, long, long,
         const void *, bool, int, int) {
+    GGML_ABORT("Unsupported CPU. You may need to manually set compilation flags\n");
+    return false;
+}
+
+extern "C" IQK_API int iqk_mul_mat_moe_granularity_ny(int, long, bool) {
+    GGML_ABORT("Unsupported CPU. You may need to manually set compilation flags\n");
+    return 1;
+}
+
+extern "C" IQK_API bool iqk_mul_mat_moe_range(long, long, long, int, int, const void *, long, int, const void *, long, float *, long, long,
+        const void *, bool, long, long) {
     GGML_ABORT("Unsupported CPU. You may need to manually set compilation flags\n");
     return false;
 }

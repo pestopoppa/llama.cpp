@@ -61,6 +61,21 @@ inline bool iqk_mmid_slab_enabled() {
     static const bool e = []() { const char * s = getenv("GGML_MMID_SLAB"); return s == nullptr || atoi(s) != 0; }();
     return e;
 }
+// OPT-49: GGML_IQK_MMID_PREFILL_SLAB=1 (default OFF) extends the flat (expert, row) partition
+// of the multi-token MUL_MAT_ID to prefill (n_tok > 8, MXFP4/NVFP4 n_tok > 32). Cached once.
+inline bool iqk_mmid_prefill_slab_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * s = getenv("GGML_IQK_MMID_PREFILL_SLAB");
+        v = (s && atoi(s) != 0) ? 1 : 0;
+        int expected = -1;
+        if (cached.compare_exchange_strong(expected, v, std::memory_order_relaxed) && v) {
+            fprintf(stderr, "[iqk] INFO: GGML_IQK_MMID_PREFILL_SLAB=1 (OPT-49 flat work-weighted MoE prefill slabs)\n");
+        }
+    }
+    return v != 0;
+}
 inline bool iqk_q8_0_enabled() {
     static const bool e = []() {
         const char * s = getenv("GGML_IQK_Q8_0");
@@ -1089,6 +1104,35 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
     const int64_t work1 = work_total * (ith + 1) / nth;
     int64_t work_prefix = 0;
 
+    // OPT-49: GGML_IQK_MMID_PREFILL_SLAB=1. Prefill (n_tok above the decode slab cap) otherwise
+    // splits EVERY active expert 1/nth by rows, so small-token experts leave threads idle. Instead
+    // lay the active experts' rows out as one flat space weighted by (cne1 + 1) per row (GEMM work
+    // plus a per-row weight stream/repack term) and give thread ith the contiguous work range
+    // [W*ith/nth, W*(ith+1)/nth), snapped per expert to that expert's kernel row granularity.
+    // Byte-exact vs the default path: each expert still runs iqk_mul_mat_moe's own body
+    // (iqk_mul_mat_moe_range) with the SAME Ny = cne1, kernel, dequant/repack type and rowexact
+    // flag; only which thread owns which whole row groups changes, and rows accumulate
+    // independently. Boundaries are a monotone function of the shared metadata, so adjacent
+    // threads agree, ranges are disjoint and cover every row. No new barriers; every thread
+    // calls the range function for every active expert (kernel selection first), so a false
+    // return is observed by all threads exactly as in the default loop.
+    bool prefill_slab = !slab_ok && !slab_weighted && ids->ne[1] > slab_max_ntok &&
+        iqk_mmid_prefill_slab_enabled();
+    int64_t pf_total = 0;
+    for (int cur_a = 0; prefill_slab && cur_a < n_as; ++cur_a) {
+        const int64_t cne1 = matrix_row_counts[cur_a];
+        if (cne1 == 0) continue;
+        const int64_t g = iqk_mul_mat_moe_granularity_ny(tA, cne1, mmid_rowexact);
+        if (g <= 0 || ne01 % g != 0) {
+            prefill_slab = false;
+            break;
+        }
+        pf_total += ne01 * (cne1 + 1);
+    }
+    const int64_t pf0 = prefill_slab ? pf_total * ith / nth : 0;
+    const int64_t pf1 = prefill_slab ? pf_total * (ith + 1) / nth : 0;
+    int64_t pf_prefix = 0;
+
     // 3) per-expert GEMM via iqk
     bool engaged = false;
     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
@@ -1097,6 +1141,26 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
         engaged = true;
         const char * A = (const char *) src0->data + (size_t) cur_a * src0->nb[2];
         const iqk_mmid * rmap = matrix_rows + (size_t) cur_a * n_ids * ids->ne[1];
+        if (prefill_slab) {
+            const int64_t w  = cne1 + 1;
+            const int64_t ew = ne01 * w;
+            const int64_t g  = iqk_mul_mat_moe_granularity_ny(tA, cne1, mmid_rowexact);
+            auto row_at = [&](int64_t b) -> int64_t {
+                const int64_t local = b <= pf_prefix ? 0 : (b - pf_prefix < ew ? b - pf_prefix : ew);
+                return (local / w) / g * g;
+            };
+            const int64_t r0 = row_at(pf0);
+            const int64_t r1 = row_at(pf1);
+            pf_prefix += ew;
+            if (!iqk_mul_mat_moe_range(ne01, cne1, ne10, (int) ne11,
+                    tA, A, src0->nb[1],
+                    activation_type, qact, act_row,
+                    (float *) dst->data, dst->nb[1], dst->nb[2],
+                    rmap, mmid_rowexact, r0, r1 - r0)) {
+                return false; // gating should preclude; native re-runs from scratch on false
+            }
+            continue;
+        }
         if (slab_weighted) {
             const int64_t ew = slab_expert_weight(cne1);
             const int64_t expert_work = ew * units_per_expert;

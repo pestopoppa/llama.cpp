@@ -42,6 +42,16 @@ IQK_API bool iqk_mul_mat_moe_rows(long Nx, long Ny, long ne00, int ne11,
 
 IQK_API int iqk_mul_mat_moe_row_granularity(int typeA);
 
+// OPT-49: iqk_mul_mat_moe over an explicit row range of ONE expert (direct AND dequant/repack
+// paths, same body iqk_mul_mat_moe now delegates to). first_x/nrc_x must be multiples of
+// iqk_mul_mat_moe_granularity_ny(typeA, Ny, allow_rowexact). Always selects the kernel first.
+IQK_API int  iqk_mul_mat_moe_granularity_ny(int typeA, long Ny, bool allow_rowexact);
+IQK_API bool iqk_mul_mat_moe_range(long Nx, long Ny, long ne00, int ne11,
+        int typeA, const void * A, long strideA,
+        int typeB, const void * B, long strideB,
+        float * C, long nb1, long nb2, const void * vrow_mapping,
+        bool allow_rowexact, long first_x, long nrc_x);
+
 IQK_API bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int ne11, int unary_op,
         int typeA, const void * Aup, const void * Agate, long strideA,
         int typeB, const void * B, long strideB,
