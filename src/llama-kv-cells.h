@@ -3,8 +3,10 @@
 #include "llama.h"
 #include "llama-cparams.h"
 
+#include <atomic>
 #include <bitset>
 #include <cassert>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <set>
@@ -31,6 +33,19 @@ struct llama_kv_cell_ext {
     }
 };
 
+// OPT-288: LLAMA_KV_FIND_SLOT_BITMAP=1 maintains a 64-bit-word occupancy bitmap (bit = 1 <=> cell used)
+// mirroring the "used" set, so find_slot can skip occupied runs with ctz. default OFF: no bitmap is kept
+static inline bool llama_kv_find_slot_bitmap_enabled() {
+    static std::atomic<int> enabled {-1};
+    int value = enabled.load(std::memory_order_relaxed);
+    if (value < 0) {
+        const char * env = std::getenv("LLAMA_KV_FIND_SLOT_BITMAP");
+        value = env && std::strcmp(env, "1") == 0 ? 1 : 0;
+        enabled.store(value, std::memory_order_relaxed);
+    }
+    return value == 1;
+}
+
 // meta information about KV cells that can be part of multiple sequences at the same time
 // TODO: add unit tests
 class llama_kv_cells {
@@ -46,6 +61,13 @@ public:
         has_shift = false;
 
         used.clear();
+
+        occ_on = llama_kv_find_slot_bitmap_enabled();
+        if (occ_on) {
+            occ.assign((pos.size() + 63)/64, 0);
+        } else {
+            occ.clear();
+        }
 
         for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
             seq_pos[s].clear();
@@ -79,6 +101,53 @@ public:
         assert((pos[i] < 0 && pos[i] == -1) || pos[i] >= 0);
 
         return pos[i] == -1;
+    }
+
+    // OPT-288: occupancy bitmap queries (valid only when bitmap_on())
+    bool bitmap_on() const {
+        return occ_on;
+    }
+
+    // first empty cell in [i, end), or end if none (end <= size())
+    uint32_t next_empty(uint32_t i, uint32_t end) const {
+        assert(occ_on && end <= pos.size());
+        if (i >= end) {
+            return end;
+        }
+        uint32_t w = i >> 6;
+        uint64_t bits = ~occ[w] & (~0ULL << (i & 63));
+        const uint32_t w_end = (end + 63) >> 6;
+        while (true) {
+            if (bits) {
+                const uint32_t r = (w << 6) + (uint32_t) __builtin_ctzll(bits);
+                return r < end ? r : end;
+            }
+            if (++w >= w_end) {
+                return end;
+            }
+            bits = ~occ[w];
+        }
+    }
+
+    // first used cell in [i, end), or end if none (end <= size())
+    uint32_t next_used(uint32_t i, uint32_t end) const {
+        assert(occ_on && end <= pos.size());
+        if (i >= end) {
+            return end;
+        }
+        uint32_t w = i >> 6;
+        uint64_t bits = occ[w] & (~0ULL << (i & 63));
+        const uint32_t w_end = (end + 63) >> 6;
+        while (true) {
+            if (bits) {
+                const uint32_t r = (w << 6) + (uint32_t) __builtin_ctzll(bits);
+                return r < end ? r : end;
+            }
+            if (++w >= w_end) {
+                return end;
+            }
+            bits = occ[w];
+        }
     }
 
     uint32_t get_used() const {
@@ -122,7 +191,7 @@ public:
     //    seq  [isrc].reset();
 
     //    used.erase (isrc);
-    //    used.insert(idst);
+    //    used.insert(idst); occ_set(idst);
     //}
 
     // copy the state of cells [i, i + n) (used for save/restore the state of the cells)
@@ -173,11 +242,11 @@ public:
             const auto idx = i + j;
 
             if (pos[idx] == -1 && other.pos[j] != -1) {
-                used.insert(i + j);
+                used.insert(i + j); occ_set(i + j);
             }
 
             if (pos[idx] != -1 && other.pos[j] == -1) {
-                used.erase(i + j);
+                used.erase(i + j); occ_clr(i + j);
             }
 
             if (pos[idx] != -1) {
@@ -204,11 +273,11 @@ public:
             const auto idx = idxs[j];
 
             if (pos[idx] == -1 && other.pos[j] != -1) {
-                used.insert(idx);
+                used.insert(idx); occ_set(idx);
             }
 
             if (pos[idx] != -1 && other.pos[j] == -1) {
-                used.erase(idx);
+                used.erase(idx); occ_clr(idx);
             }
 
             if (pos[idx] != -1) {
@@ -239,7 +308,7 @@ public:
         ext[i].reset();
         shift[i] = 0;
 
-        used.erase(i);
+        used.erase(i); occ_clr(i);
     }
 
     // note: call only if the cell has seq_id
@@ -258,7 +327,7 @@ public:
             ext[i].reset();
             shift[i] = 0;
 
-            used.erase(i);
+            used.erase(i); occ_clr(i);
 
             return true;
         }
@@ -288,7 +357,7 @@ public:
             ext[i].reset();
             shift[i] = 0;
 
-            used.erase(i);
+            used.erase(i); occ_clr(i);
 
             return true;
         }
@@ -466,7 +535,7 @@ public:
 
         pos[i] = p;
 
-        used.insert(i);
+        used.insert(i); occ_set(i);
     }
 
     void ext_set(uint32_t i, llama_kv_cell_ext p) {
@@ -493,7 +562,7 @@ public:
             pos[i] = -1;
             shift[i] = 0;
 
-            used.erase(i);
+            used.erase(i); occ_clr(i);
 
             return true;
         }
@@ -537,6 +606,22 @@ public:
 
 private:
     bool has_shift = false;
+
+    // OPT-288: occupancy bitmap (bit i = 1 <=> pos[i] != -1), only maintained when occ_on
+    bool occ_on = false;
+    std::vector<uint64_t> occ;
+
+    void occ_set(uint32_t i) {
+        if (occ_on) {
+            occ[i >> 6] |= 1ULL << (i & 63);
+        }
+    }
+
+    void occ_clr(uint32_t i) {
+        if (occ_on) {
+            occ[i >> 6] &= ~(1ULL << (i & 63));
+        }
+    }
 
     // set of indices of used cells (i.e. pos[i] != -1, allowed to not have any seq_id)
     std::set<uint32_t> used;

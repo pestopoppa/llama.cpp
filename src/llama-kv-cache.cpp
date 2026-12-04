@@ -2,6 +2,7 @@
 #include "llama-kv-rot-plan.h"
 #include "llama-kv-prev-tokens.h"
 #include "llama-kvq-kmean.h"
+#include "llama-kv-find-slot-bitmap.h"
 
 #include "llama-impl.h"
 #include "llama-io.h"
@@ -1402,6 +1403,14 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
         if (n_tokens > cells.size()) {
             LLAMA_LOG_ERROR("%s: n_tokens = %d > size = %u\n", __func__, n_tokens, cells.size());
             return { };
+        }
+
+        // OPT-288: bitmap-accelerated exact circular first-fit (LLAMA_KV_FIND_SLOT_BITMAP=1)
+        if (cells.bitmap_on()) {
+            if (!llama_kv_find_slot_bitmap(cells, head_cur, n_tokens, cont, n_swa, swa_type, res.idxs[s])) {
+                return { };
+            }
+            continue;
         }
 
         uint32_t n_tested = 0;
