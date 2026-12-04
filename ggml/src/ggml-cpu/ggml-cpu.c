@@ -5883,6 +5883,15 @@ struct ggml_cplan ggml_graph_plan(
                                 cur = MAX(cur, iqk_carve);
                             }
                         }
+                        // OPT-252: GGML_IQK_MOE_COMPACT_ACTIVE_EXPERTS=1 appends an int32[1 + n_as] compact
+                        // active-expert list after the iqk carve (multi-token only). cur >= every carve, so
+                        // adding it on top covers whichever carve applies. No change when the env is unset.
+                        if (ids->ne[1] > 1) {
+                            const char * e = getenv("GGML_IQK_MOE_COMPACT_ACTIVE_EXPERTS");
+                            if (e && atoi(e) != 0) {
+                                cur += (size_t) (n_as + 1) * sizeof(int32_t) + sizeof(int64_t);
+                            }
+                        }
 #endif
                     } break;
                 case GGML_OP_OUT_PROD:

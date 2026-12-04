@@ -76,6 +76,23 @@ inline bool iqk_mmid_prefill_slab_enabled() {
     }
     return v != 0;
 }
+// OPT-252: GGML_IQK_MOE_COMPACT_ACTIVE_EXPERTS=1 (default OFF). Multi-token MUL_MAT_ID
+// (spec-verify m=2..8) publishes an ascending compact list of the active experts next to
+// matrix_row_counts so every thread walks only the ~10-40 active experts instead of all
+// n_as (128..512+) in each of its eligibility/weighting/execution passes. Cached once.
+inline bool iqk_moe_compact_active_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * s = getenv("GGML_IQK_MOE_COMPACT_ACTIVE_EXPERTS");
+        v = (s && atoi(s) != 0) ? 1 : 0;
+        int expected = -1;
+        if (cached.compare_exchange_strong(expected, v, std::memory_order_relaxed) && v) {
+            fprintf(stderr, "[iqk] INFO: GGML_IQK_MOE_COMPACT_ACTIVE_EXPERTS=1 (OPT-252 compact active-expert list for MoE verify)\n");
+        }
+    }
+    return v != 0;
+}
 inline bool iqk_q8_0_enabled() {
     static const bool e = []() {
         const char * s = getenv("GGML_IQK_Q8_0");
@@ -935,6 +952,15 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
     iqk_mmid * matrix_rows = (iqk_mmid *) wc;
     wc += (size_t) n_as * n_ids * ids->ne[1] * sizeof(iqk_mmid);
     if (params->wsize < (size_t)(wc - base)) return false; // safety (should always fit: Q8_2_X4 <= Q8_K)
+    // OPT-252: optional compact active-expert list int32[1 + n_as] right after matrix_rows
+    // ([0] = n_active, then the active expert ids ascending). Only used
+    // when it fits in wsize (the planner reserves it under the same env); otherwise every thread
+    // takes the full n_as scan. Decision depends only on shared metadata, so all threads agree.
+    int32_t * active_experts = nullptr;
+    if (ids->ne[1] > 1 && iqk_moe_compact_active_enabled() &&
+            params->wsize >= (size_t)(wc - base) + (size_t) (n_as + 1) * sizeof(int32_t)) {
+        active_experts = (int32_t *) wc;
+    }
 
     // 1) quantize src1, row layout [i12*ne11 + i11]
 
@@ -1135,8 +1161,22 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
                 matrix_row_counts[i02] += 1;
             }
         }
+        if (active_experts) {
+            // Ascending order == the full scan's order; duplicates were already folded into
+            // counts and invalid/SER ids never counted, so empty experts never appear.
+            int32_t na = 0;
+            for (int cur_a = 0; cur_a < n_as; ++cur_a) {
+                if (matrix_row_counts[cur_a] > 0) active_experts[1 + na++] = cur_a;
+            }
+            active_experts[0] = na;
+        }
     }
     ggml_barrier(params->threadpool);
+
+    // OPT-252: n_iter/expert_at walk either all n_as experts (default) or only the compact list.
+    const int32_t * const act_list = active_experts ? active_experts + 1 : nullptr;
+    const int n_iter = active_experts ? (int) active_experts[0] : n_as;
+    auto expert_at = [act_list](int k) -> int { return act_list ? (int) act_list[k] : k; };
 
     const int64_t slab_max_ntok = (tA == GGML_TYPE_MXFP4 || tA == GGML_TYPE_NVFP4) ? 32 : 8;
     bool slab_ok = iqk_mmid_slab_enabled() && ids->ne[1] >= 2 && ids->ne[1] <= slab_max_ntok;
@@ -1151,7 +1191,8 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
     int64_t n_active = 0;
     int64_t max_cne1 = 0;
     unsigned checked_counts = 0;
-    for (int cur_a = 0; slab_ok && cur_a < n_as; ++cur_a) {
+    for (int k = 0; slab_ok && k < n_iter; ++k) {
+        const int cur_a = expert_at(k);
         const int64_t cne1 = matrix_row_counts[cur_a];
         if (cne1 == 0) continue;
         if (cne1 > max_cne1) max_cne1 = cne1;
@@ -1202,7 +1243,8 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
         return cne1;
     };
     int64_t work_total = 0;
-    for (int cur_a = 0; slab_weighted && cur_a < n_as; ++cur_a) {
+    for (int k = 0; slab_weighted && k < n_iter; ++k) {
+        const int cur_a = expert_at(k);
         const int64_t cne1 = matrix_row_counts[cur_a];
         if (cne1 > 0) {
             work_total += slab_expert_weight(cne1) * units_per_expert;
@@ -1227,7 +1269,8 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
     bool prefill_slab = !slab_ok && !slab_weighted && ids->ne[1] > slab_max_ntok &&
         iqk_mmid_prefill_slab_enabled();
     int64_t pf_total = 0;
-    for (int cur_a = 0; prefill_slab && cur_a < n_as; ++cur_a) {
+    for (int k = 0; prefill_slab && k < n_iter; ++k) {
+        const int cur_a = expert_at(k);
         const int64_t cne1 = matrix_row_counts[cur_a];
         if (cne1 == 0) continue;
         const int64_t g = iqk_mul_mat_moe_granularity_ny(tA, cne1, mmid_rowexact);
@@ -1243,7 +1286,8 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
 
     // 3) per-expert GEMM via iqk
     bool engaged = false;
-    for (int cur_a = 0; cur_a < n_as; ++cur_a) {
+    for (int k = 0; k < n_iter; ++k) {
+        const int cur_a = expert_at(k);
         const int64_t cne1 = matrix_row_counts[cur_a];
         if (cne1 == 0) continue;
         engaged = true;
