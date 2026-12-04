@@ -24,6 +24,8 @@
 #include <type_traits>
 #include <vector>
 #include <cstdint>
+#include <atomic>
+#include <cstdlib>
 
 #include "ggml-impl.h"
 #include "ggml-quants.h"
@@ -585,8 +587,56 @@ inline void iqk_transpose_8x8(__m256 * m) {
     }
 }
 
+// OPT-85: GGML_IQK_CONVERT_Q8K_ZMM=1 -> 512-bit requant in convert_to_q8_k_r8 (bit-exact, default OFF)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__)
+static inline bool iqk_convert_q8k_zmm_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) { const char * e = getenv("GGML_IQK_CONVERT_Q8K_ZMM"); v = (e && atoi(e) == 1) ? 1 : 0; cached.store(v, std::memory_order_relaxed); }
+    return v == 1;
+}
+template <int nr = 8>
+static inline float convert_to_q8_k_r8_zmm(int k, float d0, const __m256i * qx, const int16_t * scales, uint32_t * block, int8_t * q8_k) {
+    __m512i qs[8];
+    auto max_i16 = _mm512_setzero_si512();
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+        auto sc = _mm512_inserti64x4(_mm512_set1_epi16(scales[2*ib32+0]), _mm256_set1_epi16(scales[2*ib32+1]), 1);
+        qs[ib32] = _mm512_mullo_epi16(_mm512_cvtepi8_epi16(qx[ib32]), sc);
+        max_i16 = _mm512_max_epi16(max_i16, _mm512_abs_epi16(qs[ib32]));
+    }
+    auto m256 = _mm256_max_epi16(_mm512_castsi512_si256(max_i16), _mm512_extracti64x4_epi64(max_i16, 1));
+    auto max_q32 = _mm256_cvtepi16_epi32(_mm_max_epi16(_mm256_castsi256_si128(m256), _mm256_extracti128_si256(m256, 1)));
+    auto imax4 = _mm_max_epi32(_mm256_castsi256_si128(max_q32), _mm256_extracti128_si256(max_q32, 1));
+    auto max4  = _mm_cvtepi32_ps(imax4);
+    max4 = _mm_max_ps(max4, _mm_movehl_ps(max4, max4));
+    max4 = _mm_max_ss(max4, _mm_movehdup_ps(max4));
+    bool needs_scaling = true;
+    float dnew = _mm_cvtss_f32(max4) * d0;
+    if (dnew < 1.f) { dnew = 1.f; needs_scaling = false; }
+    auto scale = _mm512_set1_ps(std::abs(dnew) > 1e-9f ? 1/dnew : 0.f);
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+        if (needs_scaling) {
+            auto i0 = _mm512_cvtepi16_epi32(_mm512_castsi512_si256(qs[ib32]));
+            auto i1 = _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(qs[ib32], 1));
+            i0 = _mm512_cvt_roundps_epi32(_mm512_mul_ps(scale, _mm512_cvtepi32_ps(i0)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            i1 = _mm512_cvt_roundps_epi32(_mm512_mul_ps(scale, _mm512_cvtepi32_ps(i1)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            _mm_storeu_si128((__m128i *)block + 0, _mm512_cvtsepi32_epi8(i0));
+            _mm_storeu_si128((__m128i *)block + 1, _mm512_cvtsepi32_epi8(i1));
+        } else {
+            _mm256_storeu_si256((__m256i *)block, _mm512_cvtsepi16_epi8(qs[ib32]));
+        }
+        auto q = (uint32_t *)q8_k + 8*nr*ib32;
+        for (int l = 0; l < 8; ++l) q[nr*l + k] = block[l];
+    }
+    return dnew;
+}
+#endif
+
 template <int nr = 8>
 static inline float convert_to_q8_k_r8(int k, float d0, const __m256i * qx, const int16_t * scales, uint32_t * block, int8_t * q8_k) {
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__)
+    if (iqk_convert_q8k_zmm_enabled()) return convert_to_q8_k_r8_zmm<nr>(k, d0, qx, scales, block, q8_k);
+#endif
     auto max_i16 = _mm256_setzero_si256();
     __m256i qs[16];
     for (int ib32 = 0; ib32 < 8; ++ib32) {
