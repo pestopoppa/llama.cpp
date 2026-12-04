@@ -119,7 +119,7 @@ public:
         const uint32_t w_end = (end + 63) >> 6;
         while (true) {
             if (bits) {
-                const uint32_t r = (w << 6) + (uint32_t) __builtin_ctzll(bits);
+                const uint32_t r = (w << 6) + occ_ctz(bits);
                 return r < end ? r : end;
             }
             if (++w >= w_end) {
@@ -140,7 +140,7 @@ public:
         const uint32_t w_end = (end + 63) >> 6;
         while (true) {
             if (bits) {
-                const uint32_t r = (w << 6) + (uint32_t) __builtin_ctzll(bits);
+                const uint32_t r = (w << 6) + occ_ctz(bits);
                 return r < end ? r : end;
             }
             if (++w >= w_end) {
@@ -209,6 +209,10 @@ public:
             res.ext[j] = ext[idx];
             res.seq[j] = seq[idx];
 
+            if (res.pos[j] != -1) {
+                res.occ_set(j);
+            }
+
             assert(shift[idx] == 0);
         }
 
@@ -227,6 +231,10 @@ public:
             res.pos[j] = pos[idx];
             res.ext[j] = ext[idx];
             res.seq[j] = seq[idx];
+
+            if (res.pos[j] != -1) {
+                res.occ_set(j);
+            }
 
             assert(shift[idx] == 0);
         }
@@ -610,6 +618,20 @@ private:
     // OPT-288: occupancy bitmap (bit i = 1 <=> pos[i] != -1), only maintained when occ_on
     bool occ_on = false;
     std::vector<uint64_t> occ;
+
+    static uint32_t occ_ctz(uint64_t bits) {
+        assert(bits != 0);
+#if defined(__GNUC__) || defined(__clang__)
+        return (uint32_t) __builtin_ctzll(bits);
+#else
+        uint32_t n = 0;
+        while ((bits & 1) == 0) {
+            bits >>= 1;
+            ++n;
+        }
+        return n;
+#endif
+    }
 
     void occ_set(uint32_t i) {
         if (occ_on) {
