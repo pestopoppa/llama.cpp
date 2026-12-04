@@ -7345,6 +7345,72 @@ static int ggml_cpu_qkv_sib_group(const struct ggml_cgraph * cgraph, int node_n,
 }
 #endif
 
+// OPT-290: GGML_CPU_LOGIT_SOFTCAP_FUSE=1 (default OFF) final-logit softcap SCALE(1/cap) -> TANH -> SCALE(cap).
+static _Atomic int ggml_cpu_logit_softcap_fuse_cached = -1;
+static inline bool ggml_cpu_logit_softcap_fuse_enabled(void) {
+    int v = atomic_load_explicit(&ggml_cpu_logit_softcap_fuse_cached, memory_order_relaxed);
+    if (v < 0) {
+        const char * env = getenv("GGML_CPU_LOGIT_SOFTCAP_FUSE");
+        v = (env && atoi(env) != 0) ? 1 : 0;
+        atomic_store_explicit(&ggml_cpu_logit_softcap_fuse_cached, v, memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+static bool ggml_cpu_softcap_f32c(const struct ggml_tensor * t) {
+    return t != NULL && t->type == GGML_TYPE_F32 && t->data != NULL && ggml_is_contiguous(t);
+}
+
+// Returns 2 (two extra nodes consumed) or 0. Pure graph metadata -> every thread agrees.
+static int ggml_cpu_match_logit_softcap(const struct ggml_cgraph * cgraph, int node_n, float * inv_cap, float * cap) {
+    const struct ggml_tensor * s1 = cgraph->nodes[node_n];
+    if (s1->op != GGML_OP_SCALE || node_n + 2 >= cgraph->n_nodes) {
+        return 0;
+    }
+    const struct ggml_tensor * th = cgraph->nodes[node_n + 1];
+    const struct ggml_tensor * s2 = cgraph->nodes[node_n + 2];
+    const struct ggml_tensor * x  = s1->src[0];
+    if (th->op != GGML_OP_UNARY || ggml_get_unary_op(th) != GGML_UNARY_OP_TANH || th->src[0] != s1 ||
+        s2->op != GGML_OP_SCALE || s2->src[0] != th || x == NULL) {
+        return 0;
+    }
+    float sc1, b1, sc2, b2;
+    memcpy(&sc1, (const float *) s1->op_params + 0, sizeof(float));
+    memcpy(&b1,  (const float *) s1->op_params + 1, sizeof(float));
+    memcpy(&sc2, (const float *) s2->op_params + 0, sizeof(float));
+    memcpy(&b2,  (const float *) s2->op_params + 1, sizeof(float));
+    if (b1 != 0.0f || b2 != 0.0f) {
+        return 0;
+    }
+    // intermediates: computed, no consumer outside the chain, not graph outputs
+    const int cf    = GGML_TENSOR_FLAG_COMPUTE;
+    const int skipf = GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR;
+    if ((s1->flags & cf) == 0 || (th->flags & cf) == 0 || (s2->flags & cf) == 0 ||
+        ((s1->flags | th->flags | s2->flags) & skipf) != 0 ||
+        ggml_cpu_node_conv_skipped(s1) || ggml_cpu_node_conv_skipped(th) || ggml_cpu_node_conv_skipped(s2) ||
+        ((s1->flags | th->flags) & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+        ggml_node_get_use_count(cgraph, node_n)     != 1 ||
+        ggml_node_get_use_count(cgraph, node_n + 1) != 1) {
+        return 0;
+    }
+    if (!ggml_cpu_softcap_f32c(x) || !ggml_cpu_softcap_f32c(s1) || !ggml_cpu_softcap_f32c(th) ||
+        !ggml_cpu_softcap_f32c(s2) ||
+        !ggml_are_same_shape(x, s1) || !ggml_are_same_shape(x, th) || !ggml_are_same_shape(x, s2)) {
+        return 0;
+    }
+    // dst may alias x only exactly (element-wise in place). An in-place intermediate that overlaps x
+    // would have left x modified in the unfused graph -> only accept that when dst is x itself.
+    const bool dst_is_x = s2->data == x->data;
+    if ((ggml_cpu_mm_ranges_overlap(s2, x) && !dst_is_x) ||
+        (ggml_cpu_mm_ranges_overlap(s1, x) && !dst_is_x) ||
+        (ggml_cpu_mm_ranges_overlap(th, x) && !dst_is_x)) {
+        return 0;
+    }
+    *inv_cap = sc1;
+    *cap     = sc2;
+    return 2;
+}
+
 // OPT-29: GGML_CPU_ADD_RMS_NORM_FUSE=1 (default OFF) residual ADD(a, b) -> RMS_NORM(add) -> [MUL(gamma)] fusion.
 // add stays materialized (any use_count, may be OUTPUT); rms (3-node form) must be use_count==1 and not OUTPUT.
 static bool ggml_cpu_add_rms_norm_fuse_enabled(void) {
@@ -9078,6 +9144,16 @@ static int ggml_cpu_try_fuse_ops(
             atomic_fetch_add_explicit(&ggml_cpu_gemma4_post_hits, 1, memory_order_relaxed);
         }
         return g4k;
+    }
+
+    // OPT-290 (GGML_CPU_LOGIT_SOFTCAP_FUSE=1, default OFF): Gemma/Inkling final logit softcap
+    //   SCALE(x, 1/cap) -> UNARY(TANH) -> SCALE(cap) in one 16-wide pass (2 barriers + 2 full logit passes saved).
+    if (node->op == GGML_OP_SCALE && ggml_cpu_logit_softcap_fuse_enabled()) {
+        float inv_cap = 0.0f, cap = 0.0f;
+        if (ggml_cpu_match_logit_softcap(cgraph, node_n, &inv_cap, &cap) == 2) {
+            ggml_compute_forward_logit_softcap_fused(params, node->src[0], cgraph->nodes[node_n + 2], inv_cap, cap);
+            return 2;
+        }
     }
 
     const int mamba2 = ggml_cpu_try_mamba2(cgraph, node_n, params);
