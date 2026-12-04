@@ -374,6 +374,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 auto & result = *dp.result;
 
                 result.push_back(id);
+                if (dp.result_p) { dp.result_p->push_back(cur_p->data[0].p); }
 
                 if ((params.n_max <= (int) result.size()) ||
                     (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
@@ -1206,6 +1207,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
                 auto & result = *dp.result;
 
                 result.push_back(id);
+                if (dp.result_p) { dp.result_p->push_back(cur_p->data[0].p); }
 
                 if (params.n_max <= (int) result.size()) {
                     drafting[seq_id] = false;
@@ -2419,18 +2421,20 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                             break;
                         }
                         main_idx.push_back(predecessor);
+                        if (dp.result_p) { dp.result_p->push_back(dist.probs[predecessor]); }
                         result.push_back(dist.ids[predecessor]);
                         dp.dists->push_back(std::move(dist));
                     } else {
                         const float * max_it = std::max_element(scores, scores + selector_top_k);
                         predecessor = (int32_t) std::distance(scores, max_it);
-                        if (params.p_min > 0.0f) {
+                        if (params.p_min > 0.0f || dp.result_p) {
                             const float max_score = *max_it;
                             float sum = 0.0f;
                             for (int32_t k = 0; k < selector_top_k; ++k) {
                                 sum += std::exp(scores[k] - max_score);
                             }
-                            if (1.0f / sum < params.p_min) {
+                            if (dp.result_p && !(params.p_min > 0.0f && 1.0f / sum < params.p_min)) { dp.result_p->push_back(1.0f / sum); }
+                            if (params.p_min > 0.0f && 1.0f / sum < params.p_min) {
                                 break;
                             }
                         }
@@ -2483,6 +2487,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     if (greedy && !paths.empty()) {
                         // keep main chain (result) strictly synchronized with paths[0]
                         result.clear();
+                        if (dp.result_p) { dp.result_p->clear(); } // SPEC-CONF.1: tree rebuild -> p no longer aligned
                         result.reserve(paths[0].size());
                         for (size_t j = 0; j < paths[0].size(); ++j) {
                             result.push_back((llama_token) lattice[(size_t) (beg + j + 1) * n_embd_dec + paths[0][j]]);
@@ -2570,6 +2575,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     common_sampler_accept(smpl, id, true);
 
                     result.push_back(id);
+                    if (dp.result_p) { dp.result_p->push_back(conf ? conf[(size_t) idx * n_embd_dec] : cur_p->data[0].p); }
                 }
 
                 // DS41-B13 / DESIGN.md 3.4. model.py:1066-1067 CONCATENATES the block's own KV
@@ -2602,6 +2608,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     common_sampler_accept(smpl, id, true);
 
                     result.push_back(id);
+                    if (dp.result_p) { dp.result_p->push_back(cur_p->data[0].p); }
                 }
             }
 
@@ -2683,13 +2690,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
                 predecessor = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + lilicorr_top_k));
-                if (params.p_min > 0.0f) {
+                if (params.p_min > 0.0f || dp.result_p) {
                     // softmax(scores) at the argmax, i.e. 1 / sum(exp(s_k - s_max))
                     float sum = 0.0f;
                     for (int32_t k = 0; k < lilicorr_top_k; ++k) {
                         sum += std::exp(scores[k] - scores[predecessor]);
                     }
-                    if (1.0f / sum < params.p_min) {
+                    if (dp.result_p && !(params.p_min > 0.0f && 1.0f / sum < params.p_min)) { dp.result_p->push_back(1.0f / sum); }
+                    if (params.p_min > 0.0f && 1.0f / sum < params.p_min) {
                         break;
                     }
                 }
@@ -2833,6 +2841,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     common_sampler_accept(smpl, id, true);
                 }
                 result.push_back(id);
+                if (dp.result_p) { dp.result_p->push_back(common_sampler_get_candidates(smpl, true)->data[0].p); }
             }
 
             // Drop the temporary draft-block KV cells so the drafter cache holds only
@@ -3245,6 +3254,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 auto & result = *dp.result;
 
                 result.push_back(id);
+                if (dp.result_p) { dp.result_p->push_back(cur_p->data[0].p); }
 
                 if (params.n_max <= (int) result.size()) {
                     drafting[seq_id] = false;
@@ -3952,6 +3962,18 @@ void common_speculative_cap_draft(llama_tokens & draft, std::vector<common_specu
     draft.resize(cap);
 }
 
+int32_t common_speculative_conf_budget(const common_params_speculative * spec) {
+    if (spec && spec->conf_budget > 0) {
+        return spec->conf_budget;
+    }
+    const char * env = getenv("LLAMA_SPEC_CONF_BUDGET");
+    if (env && *env) {
+        const int v = atoi(env);
+        return v > 0 ? v : 0;
+    }
+    return 0;
+}
+
 int32_t common_speculative_ngram_mod_width(const common_params_speculative * spec) {
     // 0 => not widened (legacy: every impl capped by draft.n_max)
     if (!spec->ngram_mod.n_max_set || spec->draft.n_max <= 0) {
@@ -4375,6 +4397,10 @@ void common_speculative_draft(common_speculative * spec) {
 
             if (dp.drafting) {
                 n_drafting++;
+                // SPEC-CONF.1: per-token top-1 probabilities are rebuilt on every draft call
+                if (dp.result_p) {
+                    dp.result_p->clear();
+                }
             }
         }
 
@@ -4410,7 +4436,16 @@ void common_speculative_draft(common_speculative * spec) {
                         // SPEC-DISTS-TRUNC: keep the draft distributions aligned, else the verify step loses
                         // rejection sampling (dists.size() != draft.size()) on every capped (tail) round
                         common_speculative_cap_draft(result, dp.dists, cap);
+                        if (dp.result_p && dp.result_p->size() > result.size()) {
+                            dp.result_p->resize(result.size());
+                        }
                     }
+                }
+
+                // SPEC-CONF.1: an impl that does not report per-token probabilities (or trimmed its draft
+                // without trimming them) leaves result_p misaligned -> drop it so consumers skip this seq
+                if (dp.result_p && dp.result_p->size() != result.size()) {
+                    dp.result_p->clear();
                 }
 
                 if (!result.empty()) {
@@ -4439,6 +4474,10 @@ void common_speculative_draft(common_speculative * spec) {
             }
 
             if (dp.drafting) {
+                // still drafting -> this impl produced nothing; discard any stale probabilities it pushed
+                if (dp.result_p) {
+                    dp.result_p->clear();
+                }
                 n_drafting++;
             }
         }

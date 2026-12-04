@@ -4148,6 +4148,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
     add_opt(common_arg(
+        {"--spec-conf-budget"}, "N",
+        "SPEC-CONF.1: cross-slot draft token budget per step, cut by cumulative drafter confidence\n"
+        "(0 = off, default; chain drafts only; env override LLAMA_SPEC_CONF_BUDGET when 0)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--spec-conf-budget must be >= 0");
+            }
+            params.speculative.conf_budget = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--draft-tree-nodes"}, "N|auto",
         "draft-dflash (DFlash2) and draft-mtp: verify a small tree of alternative drafts (AK-DTREE-1, after Infernix).\n"
         "N = a fixed tree of N columns incl. the anchor (draft n-max + 2 .. 32), decomposed into <= 3 root-to-leaf\n"
