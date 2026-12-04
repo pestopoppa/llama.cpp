@@ -957,6 +957,50 @@ void ggml_vec_dot_q2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     ggml_vec_dot_q2_0_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
 }
 
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+// OPT-104: GGML_CPU_VEC_DOT_Q50_ZMM=1 enables 512-bit VNNI fast paths for Q4_0/Q5_0 x Q8_0.
+// Default OFF. 2 blocks per ZMM; per-lane int32 sums are identical to the AVX2 path and the
+// float accumulation uses 2 independent ZMM accumulators (reordered fp sum; rel err ~1e-7).
+static int ggml_vec_dot_q50_zmm_flag = -1;
+static inline int ggml_vec_dot_q50_zmm_enabled(void) {
+    int f = __atomic_load_n(&ggml_vec_dot_q50_zmm_flag, __ATOMIC_RELAXED);
+    if (__builtin_expect(f < 0, 0)) {
+        const char * e = getenv("GGML_CPU_VEC_DOT_Q50_ZMM");
+        f = (e != NULL && e[0] == '1' && e[1] == '\0') ? 1 : 0;
+        __atomic_store_n(&ggml_vec_dot_q50_zmm_flag, f, __ATOMIC_RELAXED);
+    }
+    return f;
+}
+
+// 2x16 packed nibbles -> 64 bytes [lo0, hi0, lo1, hi1] in [0..15]
+static inline __m512i ggml_q50_zmm_nibbles_x2(const uint8_t * q0, const uint8_t * q1) {
+    const __m128i a = _mm_loadu_si128((const __m128i *) q0);
+    const __m128i b = _mm_loadu_si128((const __m128i *) q1);
+    __m512i z = _mm512_castsi128_si512(a);
+    z = _mm512_inserti32x4(z, a, 1);
+    z = _mm512_inserti32x4(z, b, 2);
+    z = _mm512_inserti32x4(z, b, 3);
+    z = _mm512_mask_blend_epi64(0xCC, z, _mm512_srli_epi16(z, 4));
+    return _mm512_and_si512(z, _mm512_set1_epi8(0x0F));
+}
+
+static inline __m512i ggml_q50_zmm_load_y_x2(const block_q8_0 * y) {
+    const __m256i y0 = _mm256_loadu_si256((const __m256i *) y[0].qs);
+    const __m256i y1 = _mm256_loadu_si256((const __m256i *) y[1].qs);
+    return _mm512_inserti64x4(_mm512_castsi256_si512(y0), y1, 1);
+}
+
+// lanes = sum4(u*y) - sum4(off*y)  (u unsigned in [0..31], off = 8 or 16), as float
+static inline __m512 ggml_q50_zmm_dot2(__m512i u, __m512i yv, __m512i off) {
+    const __m512i zero = _mm512_setzero_si512();
+    return _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_dpbusd_epi32(zero, u, yv), _mm512_dpbusd_epi32(zero, off, yv)));
+}
+
+static inline __m512 ggml_q50_zmm_scale2(float d0, float d1) {
+    return _mm512_insertf32x8(_mm512_set1_ps(d0), _mm256_set1_ps(d1), 1);
+}
+#endif
+
 void ggml_vec_dot_q4_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     const int qk = QK8_0;
     const int nb = n / qk;
@@ -977,6 +1021,23 @@ void ggml_vec_dot_q4_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 #if defined(__AVX2__)
     // Initialize accumulator with zeros
     __m256 acc = _mm256_setzero_ps();
+
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+    if (nb >= 4 && ggml_vec_dot_q50_zmm_enabled()) {
+        const __m512i off = _mm512_set1_epi8(8);
+        __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+        for (; ib + 3 < nb; ib += 4) {
+            const __m512 p0 = ggml_q50_zmm_dot2(ggml_q50_zmm_nibbles_x2(x[ib].qs, x[ib + 1].qs), ggml_q50_zmm_load_y_x2(y + ib), off);
+            const __m512 p1 = ggml_q50_zmm_dot2(ggml_q50_zmm_nibbles_x2(x[ib + 2].qs, x[ib + 3].qs), ggml_q50_zmm_load_y_x2(y + ib + 2), off);
+            a0 = _mm512_fmadd_ps(ggml_q50_zmm_scale2(GGML_CPU_FP16_TO_FP32(x[ib].d) * GGML_CPU_FP16_TO_FP32(y[ib].d),
+                                                     GGML_CPU_FP16_TO_FP32(x[ib + 1].d) * GGML_CPU_FP16_TO_FP32(y[ib + 1].d)), p0, a0);
+            a1 = _mm512_fmadd_ps(ggml_q50_zmm_scale2(GGML_CPU_FP16_TO_FP32(x[ib + 2].d) * GGML_CPU_FP16_TO_FP32(y[ib + 2].d),
+                                                     GGML_CPU_FP16_TO_FP32(x[ib + 3].d) * GGML_CPU_FP16_TO_FP32(y[ib + 3].d)), p1, a1);
+        }
+        a0 = _mm512_add_ps(a0, a1);
+        acc = _mm256_add_ps(_mm512_castps512_ps256(a0), _mm512_extractf32x8_ps(a0, 1));
+    }
+#endif
 
     // Main loop
     for (; ib < nb; ++ib) {
@@ -1548,6 +1609,32 @@ void ggml_vec_dot_q5_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 #if defined(__AVX2__)
     // Initialize accumulator with zeros
     __m256 acc = _mm256_setzero_ps();
+
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+    if (nb >= 4 && ggml_vec_dot_q50_zmm_enabled()) {
+        const __m512i off = _mm512_set1_epi8(16);
+        __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+        for (; ib + 3 < nb; ib += 4) {
+            uint32_t h0, h1, h2, h3;
+            memcpy(&h0, x[ib].qh, 4);
+            memcpy(&h1, x[ib + 1].qh, 4);
+            memcpy(&h2, x[ib + 2].qh, 4);
+            memcpy(&h3, x[ib + 3].qh, 4);
+            __m512i u0 = ggml_q50_zmm_nibbles_x2(x[ib].qs, x[ib + 1].qs);
+            __m512i u1 = ggml_q50_zmm_nibbles_x2(x[ib + 2].qs, x[ib + 3].qs);
+            u0 = _mm512_mask_add_epi8(u0, (__mmask64) h0 | ((__mmask64) h1 << 32), u0, off);
+            u1 = _mm512_mask_add_epi8(u1, (__mmask64) h2 | ((__mmask64) h3 << 32), u1, off);
+            const __m512 p0 = ggml_q50_zmm_dot2(u0, ggml_q50_zmm_load_y_x2(y + ib), off);
+            const __m512 p1 = ggml_q50_zmm_dot2(u1, ggml_q50_zmm_load_y_x2(y + ib + 2), off);
+            a0 = _mm512_fmadd_ps(ggml_q50_zmm_scale2(GGML_CPU_FP16_TO_FP32(x[ib].d) * GGML_CPU_FP16_TO_FP32(y[ib].d),
+                                                     GGML_CPU_FP16_TO_FP32(x[ib + 1].d) * GGML_CPU_FP16_TO_FP32(y[ib + 1].d)), p0, a0);
+            a1 = _mm512_fmadd_ps(ggml_q50_zmm_scale2(GGML_CPU_FP16_TO_FP32(x[ib + 2].d) * GGML_CPU_FP16_TO_FP32(y[ib + 2].d),
+                                                     GGML_CPU_FP16_TO_FP32(x[ib + 3].d) * GGML_CPU_FP16_TO_FP32(y[ib + 3].d)), p1, a1);
+        }
+        a0 = _mm512_add_ps(a0, a1);
+        acc = _mm256_add_ps(_mm512_castps512_ps256(a0), _mm512_extractf32x8_ps(a0, 1));
+    }
+#endif
 
     // Main loop
     for (; ib < nb; ++ib) {
