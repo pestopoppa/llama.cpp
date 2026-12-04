@@ -14392,10 +14392,17 @@ static void ggml_compute_forward_timestep_embedding_f32(
                 const __mmask16 sneg = _mm512_test_epi32_mask(q, _mm512_set1_epi32(2));
                 const __mmask16 cneg = _mm512_test_epi32_mask(_mm512_add_epi32(q, _mm512_set1_epi32(1)), _mm512_set1_epi32(2));
                 const __m512 sgn = _mm512_set1_ps(-0.0f);
-                const __m512 os = _mm512_mask_xor_ps(vs, sneg, vs, sgn);
-                const __m512 oc = _mm512_mask_xor_ps(vc, cneg, vc, sgn);
+                const __m512 os = _mm512_castsi512_ps(_mm512_mask_xor_epi32(_mm512_castps_si512(vs), sneg, _mm512_castps_si512(vs), _mm512_castps_si512(sgn)));
+                const __m512 oc = _mm512_castsi512_ps(_mm512_mask_xor_epi32(_mm512_castps_si512(vc), cneg, _mm512_castps_si512(vc), _mm512_castps_si512(sgn)));
                 _mm512_mask_storeu_ps(embed_data + j0, m, oc);
                 _mm512_mask_storeu_ps(embed_data + j0 + half, m, os);
+                for (int t = 0; t < n; t++) {
+                    const float arg = ((const float *) src0->data)[i] * fr[t];
+                    if (!std::isfinite(arg) || fabsf(arg) > 8192.0f) {
+                        embed_data[j0 + t] = cosf(arg);
+                        embed_data[j0 + t + half] = sinf(arg);
+                    }
+                }
             }
         }
         if (dim % 2 != 0 && ith == 0) {
