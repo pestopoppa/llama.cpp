@@ -1382,6 +1382,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     bool               specfit_enabled     = false;
     bool               specfit_cumulative  = true;
     std::vector<float> specfit_costs;
+    float              specfit_d0_sunk     = 0.0f; // DS41-VERIFY-0: sunk DSpark draft cost charged to d=0
     size_t             specfit_cycles      = 0;
     size_t             specfit_early_stops = 0;
     size_t             specfit_sum_d       = 0;
@@ -1609,17 +1610,41 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             if (env_cum != nullptr && env_cum[0] != '\0') {
                 specfit_cumulative = std::atoi(env_cum) != 0;
             }
-            specfit_costs = llama_specfit_parse_costs(getenv("LLAMA_DSPARK_SPECFIT_COSTS"));
-            if (specfit_costs.size() < 2) {
+            // DS41-VERIFY-0-SPECFIT-AUDIT-1: fail-closed, depth-keyed cost table. The built-in default is
+            // used ONLY when the env var is unset/empty; a set-but-malformed or short table aborts
+            // instead of silently falling back or truncating the reachable depth.
+            const char * env_costs = getenv("LLAMA_DSPARK_SPECFIT_COSTS");
+            const bool   costs_set = env_costs != nullptr && env_costs[0] != '\0';
+            specfit_costs = llama_specfit_parse_costs(env_costs);
+            if (!costs_set) {
                 // Default calibrated relative verify+draft step costs for hybrid -ncmoe 37 DS41+DSpark
                 // (d = 0..8; d=0 is 1-token verify, d=k is (1+k)-token verify + DSpark draft).
                 specfit_costs = { 1.00f, 1.38f, 1.72f, 2.04f, 2.34f, 2.63f, 2.91f, 3.18f, 3.45f };
             }
+            // d=0 sunk DSpark draft latency: the draft forward (llama_decode(ctx_dft, batch) in draft())
+            // runs BEFORE confidences exist, so stopping at d=0 does not refund it. Unset -> charge the
+            // conservative upper bound c1 - c0 (whole d=1 increment attributed to the draft).
+            const int32_t sf_kmax = std::min<int32_t>(this->params.n_max, 16);
+            const float   d0_fallback = specfit_costs.size() >= 2 && std::isfinite(specfit_costs[0]) && std::isfinite(specfit_costs[1])
+                    ? std::max(0.0f, specfit_costs[1] - specfit_costs[0]) : 0.0f;
+            specfit_d0_sunk = llama_specfit_parse_d0_sunk(getenv("LLAMA_DSPARK_SPECFIT_D0_SUNK"), d0_fallback);
+            if (specfit_enabled && !llama_specfit_costs_valid(specfit_costs.data(), (int32_t) specfit_costs.size(),
+                                                              sf_kmax, specfit_d0_sunk)) {
+                LOG_ERR("%s: SpecFit cost table invalid for n_max=%d: need finite > 0 costs for EVERY depth d=0..%d "
+                        "(got %zu slots from LLAMA_DSPARK_SPECFIT_COSTS='%s', d0_sunk=%f); use depth-keyed '0:c0,1:c1,...,%d:c%d'\n",
+                        __func__, sf_kmax, sf_kmax, specfit_costs.size(), costs_set ? env_costs : "<default>",
+                        (double) specfit_d0_sunk, sf_kmax, sf_kmax);
+                GGML_ABORT("DS41-VERIFY-0: SpecFit cost table rejected (fail-closed)");
+            }
             if (specfit_enabled) {
-                LOG_INF("%s: - SpecFit O(K) adaptive depth stopper ENABLED (cum=%d, n_costs=%zu, c0=%.2f, c1=%.2f, c4=%.2f)\n",
-                        __func__, (int) specfit_cumulative, specfit_costs.size(),
-                        specfit_costs[0], specfit_costs[1],
-                        specfit_costs[std::min<size_t>(4, specfit_costs.size() - 1)]);
+                std::string costs_str;
+                for (int32_t d = 0; d <= sf_kmax; ++d) {
+                    char buf[32];
+                    snprintf(buf, sizeof(buf), "%s%d:%.3f", d ? "," : "", d, (double) specfit_costs[d]);
+                    costs_str += buf;
+                }
+                LOG_INF("%s: - SpecFit O(K) adaptive depth stopper ENABLED (cum=%d, K=%d, costs={%s}, d0_sunk_draft=%.3f)\n",
+                        __func__, (int) specfit_cumulative, sf_kmax, costs_str.c_str(), (double) specfit_d0_sunk);
             }
         }
 
@@ -2530,7 +2555,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         d_limit = llama_specfit_select_depth(
                                 probs, k_cap, params.n_min,
                                 specfit_costs.data(), (int32_t) specfit_costs.size(),
-                                specfit_cumulative);
+                                specfit_cumulative, specfit_d0_sunk);
+                        // Validated at init for K=min(n_max,16) >= k_cap; -1 here is an invariant breach.
+                        GGML_ASSERT(d_limit >= 0 && "DS41-VERIFY-0: SpecFit cost table does not cover k_cap");
                         ++specfit_cycles;
                         specfit_sum_d     += (size_t) d_limit;
                         specfit_sum_max_d += (size_t) k_cap;
