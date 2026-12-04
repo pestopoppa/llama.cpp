@@ -5246,7 +5246,7 @@ void iqk_convert_q6_k_q80_r16u(int n, const void * vx, size_t bx, void * vy, int
                 }
             }
             for (int ib32 = 0; ib32 < QK_K/32; ++ib32) {
-                _mm256_storeu_si256((__m256i *) y[ib32].d, _mm512_cvtps_ph(_mm512_load_ps(dsc[ib32]), _MM_FROUND_TO_NEAREST_INT));
+                _mm256_storeu_si256((__m256i *) y[ib32].d, _mm512_cvtps_ph(_mm512_max_ps(_mm512_min_ps(_mm512_load_ps(dsc[ib32]), _mm512_set1_ps(65504.f)), _mm512_set1_ps(-65504.f)), _MM_FROUND_TO_NEAREST_INT));
                 __m512i z[8], u[8];
                 for (int r = 0; r < 4; ++r) {
                     z[r]     = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_load_si256((const __m256i *) tmp[ib32][r    ])),
