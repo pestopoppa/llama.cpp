@@ -2492,6 +2492,30 @@ static void ggml_compute_forward_mean_f32(
     const int64_t ir0 = dr * params->ith;
     const int64_t ir1 = MIN(ir0 + dr, ne01);
 
+#if defined(__AVX512F__)
+    // OPT-265: env-gated (GGML_CPU_SUM_ROWS_MEAN_AVX512=1, default OFF) 4x16-wide ZMM row sum
+    // for contiguous rows (nb00 == sizeof(float)); reassociated f32 sum, so not bit-identical.
+    static std::atomic<int> opt265_enabled{-1};
+    int opt265 = opt265_enabled.load(std::memory_order_relaxed);
+    if (opt265 < 0) {
+        const char * env = getenv("GGML_CPU_SUM_ROWS_MEAN_AVX512");
+        opt265 = (env != nullptr && atoi(env) != 0) ? 1 : 0;
+        opt265_enabled.store(opt265, std::memory_order_relaxed);
+    }
+    if (opt265 && !params->use_ref && nb00 == sizeof(float)) {
+        for (int64_t i03 = 0; i03 < ne03; i03++) {
+            for (int64_t i02 = 0; i02 < ne02; i02++) {
+                for (int64_t i01 = ir0; i01 < ir1; i01++) {
+                    const float * src = (const float *) ((const char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
+                    *(float *) ((char *) dst->data + i01*nb1 + i02*nb2 + i03*nb3) =
+                        ggml_sum_row_f32_avx512(ne00, src) / (float) ne00;
+                }
+            }
+        }
+        return;
+    }
+#endif
+
     for (int64_t i03 = 0; i03 < ne03; i03++) {
         for (int64_t i02 = 0; i02 < ne02; i02++) {
             for (int64_t i01 = ir0; i01 < ir1; i01++) {
