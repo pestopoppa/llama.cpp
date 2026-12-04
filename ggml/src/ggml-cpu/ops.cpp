@@ -11677,6 +11677,72 @@ void ggml_compute_forward_pool_1d(
     ggml_compute_forward_pool_1d_ksp(params, op, k0, s0, p0, dst);
 }
 
+#if defined(__AVX512F__)
+// gather-free AVX-512 POOL_2D for k0 == s0 in {2, 4}, p0 == p1 == 0, k1 == s1.
+// contiguous ZMM loads + permutex2var deinterleave; accumulation order (ky outer, kx inner)
+// and max semantics (_mm512_max_ps(res, v) == std::max(v, res)) match the scalar path bit-exactly.
+template <bool avg, int K0>
+static void ggml_pool_2d_avx512(const ggml_tensor * src, ggml_tensor * dst, int k1) {
+    static_assert(K0 == 2 || K0 == 4, "K0 must be 2 or 4");
+    const int64_t px = dst->ne[0];
+    const int64_t py = dst->ne[1];
+    const char * cdata = (const char *) src->data;
+    const char * const end = cdata + ggml_nbytes(src);
+    float * dplane = (float *) dst->data;
+    const __m512i ev = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+    const __m512i od = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+    const float ka = (float) (K0 * k1);
+    const __m512 divisor = _mm512_set1_ps(ka);
+    auto acc = [](__m512 r, __m512 v) { return avg ? _mm512_add_ps(r, v) : _mm512_max_ps(r, v); };
+    while (cdata < end) {
+        for (int64_t oy = 0; oy < py; ++oy) {
+            float * out = dplane + oy * px;
+            const char * rows = cdata + src->nb[1] * (oy * k1);
+            int64_t ox = 0;
+            for (; ox + 16 <= px; ox += 16) {
+                __m512 res = _mm512_set1_ps(avg ? 0.0f : -FLT_MAX);
+                for (int ky = 0; ky < k1; ++ky) {
+                    const float * row = (const float *) (rows + src->nb[1] * ky) + ox * K0;
+                    if constexpr (K0 == 2) {
+                        const __m512 a = _mm512_loadu_ps(row);
+                        const __m512 b = _mm512_loadu_ps(row + 16);
+                        res = acc(res, _mm512_permutex2var_ps(a, ev, b));
+                        res = acc(res, _mm512_permutex2var_ps(a, od, b));
+                    } else {
+                        const __m512 a = _mm512_loadu_ps(row);
+                        const __m512 b = _mm512_loadu_ps(row + 16);
+                        const __m512 c = _mm512_loadu_ps(row + 32);
+                        const __m512 d = _mm512_loadu_ps(row + 48);
+                        const __m512 abe = _mm512_permutex2var_ps(a, ev, b);
+                        const __m512 abo = _mm512_permutex2var_ps(a, od, b);
+                        const __m512 cde = _mm512_permutex2var_ps(c, ev, d);
+                        const __m512 cdo = _mm512_permutex2var_ps(c, od, d);
+                        res = acc(res, _mm512_permutex2var_ps(abe, ev, cde));
+                        res = acc(res, _mm512_permutex2var_ps(abo, ev, cdo));
+                        res = acc(res, _mm512_permutex2var_ps(abe, od, cde));
+                        res = acc(res, _mm512_permutex2var_ps(abo, od, cdo));
+                    }
+                }
+                if (avg) res = _mm512_div_ps(res, divisor);
+                _mm512_storeu_ps(out + ox, res);
+            }
+            for (; ox < px; ++ox) {
+                float res = avg ? 0.0f : -FLT_MAX;
+                for (int ky = 0; ky < k1; ++ky) {
+                    const float * row = (const float *) (rows + src->nb[1] * ky) + ox * K0;
+                    for (int kx = 0; kx < K0; ++kx) {
+                        res = avg ? res + row[kx] : std::max(row[kx], res);
+                    }
+                }
+                out[ox] = avg ? res / ka : res;
+            }
+        }
+        cdata += src->nb[2];
+        dplane += px * py;
+    }
+}
+#endif
+
 // ggml_compute_forward_pool_2d
 
 void ggml_compute_forward_pool_2d(
@@ -11712,6 +11778,21 @@ void ggml_compute_forward_pool_2d(
     const int ka = k0 * k1;
     const int offset0 = -p0;
     const int offset1 = -p1;
+
+#if defined(__AVX512F__)
+    static std::atomic<int> pool2d_avx512{-1};
+    if (!params->use_ref && src->type == GGML_TYPE_F32 && p0 == 0 && p1 == 0 &&
+        (k0 == 2 || k0 == 4) && k0 == s0 && k1 > 0 && k1 == s1 &&
+        src->nb[0] == sizeof(float) && px <= src->ne[0] / k0 && py <= src->ne[1] / k1 &&
+        ggml_opt_enabled(pool2d_avx512, "GGML_CPU_POOL2D_AVX512")) {
+        const bool avg = op == GGML_OP_POOL_AVG;
+        if (op == GGML_OP_POOL_AVG || op == GGML_OP_POOL_MAX) {
+            if (k0 == 2) { avg ? ggml_pool_2d_avx512<true, 2>(src, dst, k1) : ggml_pool_2d_avx512<false, 2>(src, dst, k1); }
+            else         { avg ? ggml_pool_2d_avx512<true, 4>(src, dst, k1) : ggml_pool_2d_avx512<false, 4>(src, dst, k1); }
+            return;
+        }
+    }
+#endif
 
     while (cdata < data_end) {
         for (int oy = 0; oy < py; ++oy) {
