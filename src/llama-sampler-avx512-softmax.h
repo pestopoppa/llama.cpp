@@ -4,12 +4,16 @@
 #include "llama.h"
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+static_assert(offsetof(llama_token_data, id) == 0, "OPT-83 AoS layout");
+static_assert(offsetof(llama_token_data, logit) == 4, "OPT-83 AoS layout");
+static_assert(offsetof(llama_token_data, p) == 8, "OPT-83 AoS layout");
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
 #include <immintrin.h>
 
 static inline __m512 llama_opt83_expf16(__m512 x) {
-    // valid for x <= 0; x < -87.3 (incl. -inf) -> 0
-    const __m512 lo = _mm512_set1_ps(-87.33654f);
+    // valid for x <= 0; x < -103.97 (incl. -inf) -> 0; scalef yields IEEE subnormals down to 2^-149 (parity with expf)
+    const __m512 lo = _mm512_set1_ps(-103.97208f);
     __mmask16 ok = _mm512_cmp_ps_mask(x, lo, _CMP_GE_OQ);
     x = _mm512_max_ps(x, lo);
     __m512 n = _mm512_roundscale_ps(_mm512_mul_ps(x, _mm512_set1_ps(1.44269504088896341f)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
