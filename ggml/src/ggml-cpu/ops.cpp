@@ -22378,7 +22378,9 @@ void ggml_compute_forward_cross_entropy_loss_back(
 }
 
 // OPT-186: env-gated GGML_CPU_OPT_BACK_AVX512=1 (default OFF) AVX-512 opt_step_adamw F32.
-// Bit-exact vs scalar (same mul/add order, no FMA, IEEE sqrt/div). Masked tail.
+// Exact float parity vs scalar under -ffp-contract=off (same mul/add order, IEEE sqrt/div);
+// if the compiler contracts the scalar path into FMA, results differ by <= 1.4e-6 rel. Masked tail.
+// Falls back to scalar if any of the w/g/m/v row buffers overlap (aliasing).
 // cross_entropy_loss_back / soft_max_ext_back already use SIMD ggml_vec_* helpers (not changed).
 #if defined(__AVX512F__)
 static bool ggml_cpu_opt_back_avx512_enabled() {
@@ -22390,6 +22392,17 @@ static bool ggml_cpu_opt_back_avx512_enabled() {
         cached.store(v, std::memory_order_relaxed);
     }
     return v != 0;
+}
+
+static inline bool ggml_opt186_disjoint(const void * a, const void * b, size_t nbytes) {
+    const uintptr_t pa = (uintptr_t) a, pb = (uintptr_t) b;
+    return pa + nbytes <= pb || pb + nbytes <= pa;
+}
+
+static inline bool ggml_opt186_rows_disjoint(const float * w, const float * g, const float * m, const float * v, int64_t n) {
+    const size_t nb = (size_t) n * sizeof(float);
+    return ggml_opt186_disjoint(w, g, nb) && ggml_opt186_disjoint(w, m, nb) && ggml_opt186_disjoint(w, v, nb) &&
+           ggml_opt186_disjoint(g, m, nb) && ggml_opt186_disjoint(g, v, nb) && ggml_opt186_disjoint(m, v, nb);
 }
 
 static void ggml_opt186_adamw_row_avx512(int64_t n, float * w, const float * g, float * m, float * v,
@@ -22475,7 +22488,8 @@ static void ggml_compute_forward_opt_step_adamw_f32(
         float       * v = (float       *) ((char       *) src0_grad_v->data + offset);
 
 #if defined(__AVX512F__)
-        if (!params->use_ref && ggml_cpu_opt_back_avx512_enabled()) {
+        if (!params->use_ref && ggml_cpu_opt_back_avx512_enabled() &&
+                ggml_opt186_rows_disjoint(w, g, m, v, ne00)) {
             ggml_opt186_adamw_row_avx512(ne00, w, g, m, v, alpha, beta1, beta2, eps, beta1h, beta2h, keep);
             continue;
         }
