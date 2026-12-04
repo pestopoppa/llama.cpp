@@ -9693,6 +9693,19 @@ void ggml_compute_forward_diag_mask_zero(
 
 // ggml_compute_forward_soft_max
 
+// OPT-279: GGML_CPU_SOFTMAX_SHARD_3D=1 shards the flattened (i01,i02,i03) rows evenly across threads
+// instead of only i01 (ne01=1..5 with many heads left most threads idle). Per-row math is unchanged.
+static bool ggml_softmax_shard_3d_enabled() {
+    static std::atomic<int> cached{-1};
+    int enabled = cached.load(std::memory_order_relaxed);
+    if (enabled < 0) {
+        const char * env = getenv("GGML_CPU_SOFTMAX_SHARD_3D");
+        enabled = env && strcmp(env, "1") == 0;
+        cached.store(enabled, std::memory_order_relaxed);
+    }
+    return enabled != 0;
+}
+
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
 static bool ggml_softmax_fused_enabled() {
     static std::atomic<int> cached{-1};
@@ -9753,9 +9766,22 @@ static void ggml_compute_forward_soft_max_f32(
     // sinks
     const float * sk = src2 ? (float *)((char *) src2->data) : nullptr;
 
-    for (int64_t i03 = 0; i03 < ne03; i03++) {
-        for (int64_t i02 = 0; i02 < ne02; i02++) {
-            for (int64_t i01 = ith; i01 < ne01; i01 += nth) {
+    // OPT-279: default visits i01 = ith, ith+nth, ... for every (i02,i03) (unchanged row set);
+    // shard_3d assigns each thread a balanced contiguous range of flattened rows.
+    const bool shard_3d = !params->use_ref && ggml_softmax_shard_3d_enabled();
+    const int64_t nr = ne01*ne02*ne03;
+    const int64_t r0 = shard_3d ? (nr*ith)/nth     : 0;
+    const int64_t r1 = shard_3d ? (nr*(ith + 1))/nth : nr;
+
+    for (int64_t r = r0; r < r1; r++) {
+        {
+            {
+                const int64_t i01 = r % ne01;
+                const int64_t i02 = (r / ne01) % ne02;
+                const int64_t i03 = r / (ne01*ne02);
+                if (!shard_3d && i01 % nth != ith) {
+                    continue;
+                }
                 const int64_t i11 = i01;
                 const int64_t i12 = i02%ne12;
                 const int64_t i13 = i03%ne13;
