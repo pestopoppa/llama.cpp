@@ -22215,19 +22215,19 @@ static inline void gdn_chunk_tr16(const float * src, int64_t lds, float * dst, i
 static bool ggml_compute_forward_gated_delta_net_chunk_avx512(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
-    static std::atomic<int> chunk_opt{-1};
     static std::atomic<int> chunk_cs{-1};
-    int mode = chunk_opt.load(std::memory_order_relaxed);
-    if (mode < 0) {
+    int cs = chunk_cs.load(std::memory_order_relaxed);
+    if (cs < 0) {
         const char * s = getenv("GGML_CPU_GDN_CHUNK_OPT");
-        mode = (s != nullptr && atoi(s) == 1) ? 1 : 0;
-        chunk_opt.store(mode, std::memory_order_relaxed);
-        const char * c = getenv("GGML_CPU_GDN_CHUNK_CS");
-        int cs = c != nullptr ? atoi(c) : 32;
-        if (cs != 16 && cs != 32 && cs != 48 && cs != 64) cs = 32;
+        cs = 0;
+        if (s != nullptr && atoi(s) == 1) {
+            const char * c = getenv("GGML_CPU_GDN_CHUNK_CS");
+            cs = c != nullptr ? atoi(c) : 32;
+            if (cs != 16 && cs != 32 && cs != 48 && cs != 64) cs = 32;
+        }
         chunk_cs.store(cs, std::memory_order_relaxed);
     }
-    if (mode == 0 || params->use_ref) {
+    if (cs == 0 || params->use_ref) {
         return false;
     }
 
@@ -22288,7 +22288,7 @@ static bool ggml_compute_forward_gated_delta_net_chunk_avx512(
         ggml_cpu_gdn_fwd_lookup(params, dst, &fwd_R_in, &fwd_dst_out);
     }
 
-    const int64_t CS = chunk_cs.load(std::memory_order_relaxed);
+    const int64_t CS = cs;
     const int64_t nr = H * n_seqs;
     const int64_t n_vec_head = S_v / 16;
     const int nth = params->nth;
@@ -22372,15 +22372,45 @@ static bool ggml_compute_forward_gated_delta_net_chunk_avx512(
 
             // gather k, q, g, beta
             float gsum = 0.0f;
+            bool serial = false;
             for (int64_t t = 0; t < Cc; ++t) {
                 const int64_t tt = c0 + t;
                 const float * k_d = (const float *)((const char *)src_k->data + ik3 * nbk3 + tt * nbk2 + ik1 * nbk1);
                 const float * q_d = (const float *)((const char *)src_q->data + iq3 * nbq3 + tt * nbq2 + iq1 * nbq1);
                 memcpy(KQ + t * S,        k_d, S * sizeof(float));
                 memcpy(KQ + (Cc + t) * S, q_d, S * sizeof(float));
-                gsum += *(const float *)((const char *)src_g->data + iv3 * nbg3 + tt * nbg2 + iv1 * nbg1);
+                const float gate = *(const float *)((const char *)src_g->data + iv3 * nbg3 + tt * nbg2 + iv1 * nbg1);
+                gsum += gate;
+                serial |= !std::isfinite(gate) || gate > 0.0f || gsum < -60.0f;
                 Gc[t] = gsum;
                 Bt[t] = *(const float *)((const char *)src_beta->data + iv3 * nbb3 + tt * nbb2 + iv1 * nbb1);
+            }
+            if (serial) {
+                for (int64_t t = 0; t < Cc; ++t) {
+                    const int64_t tt = c0 + t;
+                    const float gate = *(const float *)((const char *)src_g->data + iv3 * nbg3 + tt * nbg2 + iv1 * nbg1);
+                    const __m512 decay = _mm512_set1_ps(expf(gate));
+                    const __m512 beta = _mm512_set1_ps(Bt[t]);
+                    const float * v = (const float *)((const char *)src_v->data + iv3 * nbv3 + tt * nbv2 + iv1 * nbv1) + jb;
+                    float * out = attn_head_base + tt * (S * H) + jb;
+                    for (int64_t j = 0; j < Jw; j += 16) {
+                        __m512 dot = _mm512_setzero_ps();
+                        for (int64_t i = 0; i < S; ++i) {
+                            const __m512 state = _mm512_mul_ps(_mm512_loadu_ps(St + i * Jw + j), decay);
+                            _mm512_storeu_ps(St + i * Jw + j, state);
+                            dot = _mm512_fmadd_ps(state, _mm512_set1_ps(KQ[t * S + i]), dot);
+                        }
+                        const __m512 delta = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(v + j), dot), beta);
+                        __m512 result = _mm512_setzero_ps();
+                        for (int64_t i = 0; i < S; ++i) {
+                            const __m512 state = _mm512_fmadd_ps(_mm512_set1_ps(KQ[t * S + i]), delta, _mm512_loadu_ps(St + i * Jw + j));
+                            _mm512_storeu_ps(St + i * Jw + j, state);
+                            result = _mm512_fmadd_ps(state, _mm512_set1_ps(KQ[(Cc + t) * S + i]), result);
+                        }
+                        _mm512_storeu_ps(out + j, _mm512_mul_ps(result, _mm512_set1_ps(scale)));
+                    }
+                }
+                continue;
             }
             const float Gl = Gc[Cc - 1];
 
