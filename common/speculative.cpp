@@ -351,7 +351,8 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
 
-                for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
+                // OPT-170: zero string formatting unless debug logging is active
+                for (int k = 0; LOG_LEVEL_DEBUG <= common_log_get_verbosity_thold() && k < std::min(3, (int) cur_p->size); ++k) {
                     SPC_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
                             seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
                             common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
@@ -1183,7 +1184,8 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 
                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
 
-                for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
+                // OPT-170: zero string formatting unless debug logging is active
+                for (int k = 0; LOG_LEVEL_DEBUG <= common_log_get_verbosity_thold() && k < std::min(3, (int) cur_p->size); ++k) {
                     SPC_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
                             seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
                             common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
@@ -2597,7 +2599,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
                     const auto * cur_p = common_sampler_get_candidates(smpl, true);
 
-                    for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
+                    // OPT-170: zero string formatting unless debug logging is active
+                    for (int k = 0; LOG_LEVEL_DEBUG <= common_log_get_verbosity_thold() && k < std::min(3, (int) cur_p->size); ++k) {
                         LOG_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
                                 seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
                                 common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
@@ -2625,7 +2628,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
                     const auto * cur_p = common_sampler_get_candidates(smpl, true);
 
-                    for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
+                    // OPT-170: zero string formatting unless debug logging is active
+                    for (int k = 0; LOG_LEVEL_DEBUG <= common_log_get_verbosity_thold() && k < std::min(3, (int) cur_p->size); ++k) {
                         LOG_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
                                 seq_id, k, i - 1, cur_p->data[k].id, cur_p->data[k].p,
                                 common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
@@ -3246,7 +3250,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
 
-                for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
+                // OPT-170: zero string formatting unless debug logging is active
+                for (int k = 0; LOG_LEVEL_DEBUG <= common_log_get_verbosity_thold() && k < std::min(3, (int) cur_p->size); ++k) {
                     SPC_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
                             seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
                             common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
