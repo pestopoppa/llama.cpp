@@ -18859,6 +18859,103 @@ static void ggml_compute_forward_ssm_conv_f32(
         return;
     }
 
+#if defined(__AVX512F__)
+    // [OPT-210] GGML_CPU_SSM_CONV_PREFILL_AVX512=1: per 16-channel block, transpose 16x16 tiles of the
+    // channel-major history so each ZMM holds one time column; the d_conv=4 window then slides in
+    // registers. Same mul + 3x fmadd chain per lane as ggml_ssm_conv_rows_f32 (bit-exact).
+    {
+        static std::atomic<int> opt210_env{-1};
+        int opt210 = opt210_env.load(std::memory_order_relaxed);
+        if (opt210 < 0) {
+            const char * e = getenv("GGML_CPU_SSM_CONV_PREFILL_AVX512");
+            opt210 = (e && atoi(e) == 1) ? 1 : 0;
+            opt210_env.store(opt210, std::memory_order_relaxed);
+        }
+        if (opt210 == 1 && !params->use_ref && nc == 4 && n_t >= 16 && ir >= 16) {
+            const int nb1f = (int) (dst->nb[1] / sizeof(float));
+            const int irv  = ir & ~15;
+            alignas(64) float cb[64];
+            for (int i3 = 0; i3 < n_s; ++i3) {
+                const float * s3 = (const float *) ((const char *) src0->data + ir0*(src0->nb[1]) + i3*(src0->nb[2]));
+                const float * c3 = (const float *) ((const char *) src1->data + ir0*(src1->nb[1]));
+                float * x3 = (float *) ((char *) dst->data + ir0*(dst->nb[0]) + i3*(dst->nb[2]));
+                // time tiles of 16 columns (overlap 3) -> 13 outputs each; channel blocks inner so
+                // consecutive stores stay contiguous in dst (avoids 4K-aliased strided stores)
+                for (int t0 = 0; t0 < n_t; t0 += 13) {
+                    const int nout = MIN(13, n_t - t0);
+                    const int np = nout + 3;
+                    const __mmask16 m = (__mmask16) ((1u << np) - 1);
+                    for (int i1 = 0; i1 < irv; i1 += 16) {
+                        for (int l = 0; l < 16; ++l) {
+                            for (int k = 0; k < 4; ++k) {
+                                cb[k*16 + l] = c3[(size_t) (i1 + l)*4 + k];
+                            }
+                        }
+                        const __m512 c0 = _mm512_load_ps(cb), c1 = _mm512_load_ps(cb + 16),
+                                     c2 = _mm512_load_ps(cb + 32), c3v = _mm512_load_ps(cb + 48);
+                        const float * sb = s3 + (size_t) i1*ncs + t0;
+                        float * xb = x3 + (size_t) t0*nb1f + i1;
+                        __m512 r[16];
+                        for (int l = 0; l < 16; ++l) {
+                            r[l] = _mm512_maskz_loadu_ps(m, sb + (size_t) l*ncs);
+                        }
+                        // 16x16 transpose: r[l][p] -> r[p][l]
+                        __m512 t[16];
+                        for (int l = 0; l < 16; l += 2) {
+                            t[l]     = _mm512_unpacklo_ps(r[l], r[l + 1]);
+                            t[l + 1] = _mm512_unpackhi_ps(r[l], r[l + 1]);
+                        }
+                        for (int l = 0; l < 16; l += 4) {
+                            r[l]     = _mm512_shuffle_ps(t[l],     t[l + 2], 0x44);
+                            r[l + 1] = _mm512_shuffle_ps(t[l],     t[l + 2], 0xEE);
+                            r[l + 2] = _mm512_shuffle_ps(t[l + 1], t[l + 3], 0x44);
+                            r[l + 3] = _mm512_shuffle_ps(t[l + 1], t[l + 3], 0xEE);
+                        }
+                        for (int l = 0; l < 4; ++l) {
+                            t[l]      = _mm512_shuffle_f32x4(r[l],     r[l + 4],  0x88);
+                            t[l + 4]  = _mm512_shuffle_f32x4(r[l],     r[l + 4],  0xDD);
+                            t[l + 8]  = _mm512_shuffle_f32x4(r[l + 8], r[l + 12], 0x88);
+                            t[l + 12] = _mm512_shuffle_f32x4(r[l + 8], r[l + 12], 0xDD);
+                        }
+                        for (int l = 0; l < 4; ++l) {
+                            r[l]      = _mm512_shuffle_f32x4(t[l],     t[l + 8],  0x88);
+                            r[l + 8]  = _mm512_shuffle_f32x4(t[l],     t[l + 8],  0xDD);
+                            r[l + 4]  = _mm512_shuffle_f32x4(t[l + 4], t[l + 12], 0x88);
+                            r[l + 12] = _mm512_shuffle_f32x4(t[l + 4], t[l + 12], 0xDD);
+                        }
+#define OPT210_COL(p) r[(p)]
+                        __m512 w0 = OPT210_COL(0), w1 = OPT210_COL(1), w2 = OPT210_COL(2);
+                        for (int j = 0; j < nout; ++j) {
+                            const __m512 v = OPT210_COL(j + 3);
+                            __m512 acc = _mm512_mul_ps(w0, c0);
+                            acc = _mm512_fmadd_ps(w1, c1, acc);
+                            acc = _mm512_fmadd_ps(w2, c2, acc);
+                            acc = _mm512_fmadd_ps(v,  c3v, acc);
+                            _mm512_storeu_ps(xb + (size_t) j*nb1f, acc);
+                            w0 = w1; w1 = w2; w2 = v;
+                        }
+#undef OPT210_COL
+                    }
+                }
+                if (irv < ir) {
+                    for (int i2 = 0; i2 < n_t; ++i2) {
+                        ggml_ssm_conv_rows_f32(s3 + (size_t) irv*ncs + i2, ncs, c3 + (size_t) irv*nc, nc,
+                                               x3 + (size_t) i2*nb1f + irv, ir - irv);
+                    }
+                }
+                if (bias) {
+                    for (int i2 = 0; i2 < n_t; ++i2) {
+                        float * x = x3 + (size_t) i2*nb1f;
+                        ggml_vec_add_f32(ir, x, x, (const float *) bias->data + ir0);
+                        ggml_vec_silu_f32(ir, x, x);
+                    }
+                }
+            }
+            return;
+        }
+    }
+#endif
+
     for (int i3 = 0; i3 < n_s; ++i3) {
         for (int i2 = 0; i2 < n_t; ++i2) {
             // {d_conv - 1 + n_t, d_inner, n_seqs}
