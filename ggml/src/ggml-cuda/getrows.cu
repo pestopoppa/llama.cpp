@@ -122,6 +122,25 @@ static __global__ void k_get_rows_float(
     }
 }
 
+#if defined(GGML_USE_HIP)
+static __global__ void k_get_rows_wave6d(
+        const float * src, const int32_t * idx, float * dst, const int64_t n4,
+        const int64_t ne11, const uint3 ne12_fdv, const size_t s1, const size_t s2, const size_t s3,
+        const size_t nb01, const size_t nb02, const size_t nb03,
+        const size_t s10, const size_t s11, const size_t s12) {
+    for (int64_t z = blockIdx.z; z < ne11 * (int64_t) ne12_fdv.z; z += gridDim.z) {
+        const uint2 dm = fast_div_modulo((uint32_t) z, ne12_fdv);
+        const int64_t row = blockIdx.x;
+        const int i01 = idx[row*s10 + dm.x*s11 + dm.y*s12];
+        const float4 * in = (const float4 *) ((const char *) src + i01*nb01 + dm.x*nb02 + dm.y*nb03);
+        float4 * out = (float4 *) (dst + row*s1 + dm.x*s2 + dm.y*s3);
+        for (int64_t col = blockIdx.y*blockDim.x + threadIdx.x; col < n4; col += gridDim.y*blockDim.x) {
+            out[col] = in[col];
+        }
+    }
+}
+#endif
+
 template<typename src0_t, typename dst_t, bool use_f4>
 __launch_bounds__(256, 4)
 static __global__ void k_get_rows_float_small(
@@ -293,6 +312,23 @@ static void get_rows_cuda_float(
     const uint3 ne12_fdv = init_fastdiv_values(ne12);
 
     constexpr bool both_f32 = std::is_same_v<src0_t, float> && std::is_same_v<dst_t, float>;
+#if defined(GGML_USE_HIP)
+    static const bool wave6d = [] {
+        const char * v = getenv("GGML_HIP_Q4_WAVE6D");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    if constexpr (both_f32) {
+        if (wave6d && GGML_CUDA_CC_IS_CDNA2(ggml_cuda_info().devices[ggml_cuda_get_device()].cc) &&
+            ne00 >= 256 && ne00 % 4 == 0 &&
+            (((uintptr_t) src0_d | (uintptr_t) dst_d | nb01 | nb02 | nb03 | nb1 | nb2 | nb3) & 15u) == 0) {
+            const dim3 grid((unsigned) ne10, (unsigned) MIN((ne00/4 + 255)/256, UINT16_MAX),
+                            (unsigned) MIN(ne11*ne12, UINT16_MAX));
+            k_get_rows_wave6d<<<grid, 256, 0, stream>>>(src0_d, src1_d, dst_d, ne00/4, ne11, ne12_fdv,
+                s1, s2, s3, nb01, nb02, nb03, s10, s11, s12);
+            return;
+        }
+    }
+#endif
     const auto sp = ggml_wave9_cpy_getrows_detail::plan_getrows_smallrow(
         ne00, ne10, both_f32,
         (uintptr_t) src0_d, (uintptr_t) dst_d,

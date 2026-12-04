@@ -4,8 +4,81 @@
 #include "mmvf.cuh"
 #include "convert.cuh"
 
+// WAVE 6G (GGML_HIP_MMVF_WAVE6G, default ON): batched-load row dot for the CDNA2 M=1 GEMVs.
+// The U=1 form is the original Wave 19B loop: one 16B load pair, then s_waitcnt vmcnt(0), per iteration,
+// i.e. ncols/(64*vec) serialized HBM round trips per wave (8 for a 2048-col F32 router). U>1 issues up to U
+// iterations' loads back-to-back before the first FMA. The per-lane FMA chain visits the same k in the same
+// order with the same expression and the guarded tail is a prefix, so results are bit-identical to U=1.
+template <typename T, int U>
+static __device__ __forceinline__ float mmvf_cdna_m1_row_dot(
+        const T * __restrict__ x_row, const float * __restrict__ y, const int ncols, const int lane) {
+    float sum = 0.0f;
+    if constexpr (std::is_same_v<T, float>) {
+        const float4 * x4 = (const float4 *) x_row;
+        const float4 * y4 = (const float4 *) y;
+        const int n4 = ncols >> 2;
+        for (int k0 = lane; k0 < n4; k0 += 64*U) {
+            float4 xv[U];
+            float4 yv[U];
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                // past-the-end slots re-load k0 (always valid, L2 hit) and are skipped below: no predicated loads.
+                const int k = (U == 1 || k0 + 64*u < n4) ? k0 + 64*u : k0;
+                xv[u] = x4[k];
+                yv[u] = y4[k];
+            }
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                if (U == 1 || k0 + 64*u < n4) {
+                    sum = fmaf(xv[u].x, yv[u].x, fmaf(xv[u].y, yv[u].y, fmaf(xv[u].z, yv[u].z, fmaf(xv[u].w, yv[u].w, sum))));
+                }
+            }
+        }
+    } else {
+        const uint4  * x8 = (const uint4  *) x_row;
+        const float4 * y4 = (const float4 *) y;
+        const int n8 = ncols >> 3;
+        for (int k0 = lane; k0 < n8; k0 += 64*U) {
+            uint4  raw[U];
+            float4 y0[U];
+            float4 y1[U];
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                const int k = (U == 1 || k0 + 64*u < n8) ? k0 + 64*u : k0;
+                raw[u] = x8[k];
+                y0[u]  = y4[2 * k];
+                y1[u]  = y4[2 * k + 1];
+            }
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                if (!(U == 1 || k0 + 64*u < n8)) {
+                    continue;
+                }
+                if constexpr (std::is_same_v<T, half>) {
+                    const float2 h0 = __half22float2(*reinterpret_cast<const half2 *>(&raw[u].x));
+                    const float2 h1 = __half22float2(*reinterpret_cast<const half2 *>(&raw[u].y));
+                    const float2 h2 = __half22float2(*reinterpret_cast<const half2 *>(&raw[u].z));
+                    const float2 h3 = __half22float2(*reinterpret_cast<const half2 *>(&raw[u].w));
+                    sum = fmaf(h0.x, y0[u].x, fmaf(h0.y, y0[u].y, fmaf(h1.x, y0[u].z, fmaf(h1.y, y0[u].w, sum))));
+                    sum = fmaf(h2.x, y1[u].x, fmaf(h2.y, y1[u].y, fmaf(h3.x, y1[u].z, fmaf(h3.y, y1[u].w, sum))));
+                } else {
+                    sum = fmaf(__uint_as_float(raw[u].x << 16),          y0[u].x,
+                          fmaf(__uint_as_float(raw[u].x & 0xFFFF0000u),  y0[u].y,
+                          fmaf(__uint_as_float(raw[u].y << 16),          y0[u].z,
+                          fmaf(__uint_as_float(raw[u].y & 0xFFFF0000u),  y0[u].w, sum))));
+                    sum = fmaf(__uint_as_float(raw[u].z << 16),          y1[u].x,
+                          fmaf(__uint_as_float(raw[u].z & 0xFFFF0000u),  y1[u].y,
+                          fmaf(__uint_as_float(raw[u].w << 16),          y1[u].z,
+                          fmaf(__uint_as_float(raw[u].w & 0xFFFF0000u),  y1[u].w, sum))));
+                }
+            }
+        }
+    }
+    return sum;
+}
+
 // WAVE 19B (GGML_HIP_MMVF_CDNA_M1=1): 1-wave64 zero-LDS zero-barrier 16B-vectorized M=1 GEMV for CDNA2.
-template <typename T>
+template <typename T, int U = 1>
 __launch_bounds__(64, 8)
 static __global__ void mul_mat_vec_f_cdna_m1(
         const T * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst,
@@ -14,50 +87,7 @@ static __global__ void mul_mat_vec_f_cdna_m1(
     const int row  = (int) blockIdx.x;
     const int lane = (int) threadIdx.x;
     const T * x_row = x + (int64_t) row * stride_row;
-    float sum = 0.0f;
-
-    if constexpr (std::is_same_v<T, float>) {
-        const float4 * x4 = (const float4 *) x_row;
-        const float4 * y4 = (const float4 *) y;
-        const int n4 = ncols >> 2;
-        for (int k = lane; k < n4; k += 64) {
-            const float4 xv = x4[k];
-            const float4 yv = y4[k];
-            sum = fmaf(xv.x, yv.x, fmaf(xv.y, yv.y, fmaf(xv.z, yv.z, fmaf(xv.w, yv.w, sum))));
-        }
-    } else if constexpr (std::is_same_v<T, half>) {
-        const uint4  * x8 = (const uint4  *) x_row;
-        const float4 * y4 = (const float4 *) y;
-        const int n8 = ncols >> 3;
-        for (int k = lane; k < n8; k += 64) {
-            const uint4  raw = x8[k];
-            const float4 y0  = y4[2 * k];
-            const float4 y1  = y4[2 * k + 1];
-            const float2 h0  = __half22float2(*reinterpret_cast<const half2 *>(&raw.x));
-            const float2 h1  = __half22float2(*reinterpret_cast<const half2 *>(&raw.y));
-            const float2 h2  = __half22float2(*reinterpret_cast<const half2 *>(&raw.z));
-            const float2 h3  = __half22float2(*reinterpret_cast<const half2 *>(&raw.w));
-            sum = fmaf(h0.x, y0.x, fmaf(h0.y, y0.y, fmaf(h1.x, y0.z, fmaf(h1.y, y0.w, sum))));
-            sum = fmaf(h2.x, y1.x, fmaf(h2.y, y1.y, fmaf(h3.x, y1.z, fmaf(h3.y, y1.w, sum))));
-        }
-    } else {
-        const uint4  * x8 = (const uint4  *) x_row;
-        const float4 * y4 = (const float4 *) y;
-        const int n8 = ncols >> 3;
-        for (int k = lane; k < n8; k += 64) {
-            const uint4  raw = x8[k];
-            const float4 y0  = y4[2 * k];
-            const float4 y1  = y4[2 * k + 1];
-            sum = fmaf(__uint_as_float(raw.x << 16),          y0.x,
-                  fmaf(__uint_as_float(raw.x & 0xFFFF0000u),  y0.y,
-                  fmaf(__uint_as_float(raw.y << 16),          y0.z,
-                  fmaf(__uint_as_float(raw.y & 0xFFFF0000u),  y0.w, sum))));
-            sum = fmaf(__uint_as_float(raw.z << 16),          y1.x,
-                  fmaf(__uint_as_float(raw.z & 0xFFFF0000u),  y1.y,
-                  fmaf(__uint_as_float(raw.w << 16),          y1.z,
-                  fmaf(__uint_as_float(raw.w & 0xFFFF0000u),  y1.w, sum))));
-        }
-    }
+    float sum = mmvf_cdna_m1_row_dot<T, U>(x_row, y, ncols, lane);
 
     sum = warp_reduce_sum<64, true>(sum);
     if (lane == 0) {
@@ -70,7 +100,7 @@ static __global__ void mul_mat_vec_f_cdna_m1(
 }
 
 // WAVE 25A: Twin M=1 GEMV (flat grid n0+n1, zero wasted WGs) fusing two adjacent small-N M=1 GEMVs (bit-exact).
-template <typename T>
+template <typename T, int U = 1>
 __launch_bounds__(64, 8)
 static __global__ void mul_mat_vec_f_cdna_m1_pair(
         const T * __restrict__ x0, const int64_t stride0, const int n0,
@@ -92,50 +122,7 @@ static __global__ void mul_mat_vec_f_cdna_m1_pair(
 
     const int lane = (int) threadIdx.x;
     const T * x_row = x_base + (int64_t) row * stride;
-    float sum = 0.0f;
-
-    if constexpr (std::is_same_v<T, float>) {
-        const float4 * x4 = (const float4 *) x_row;
-        const float4 * y4 = (const float4 *) y;
-        const int n4 = ncols >> 2;
-        for (int k = lane; k < n4; k += 64) {
-            const float4 xv = x4[k];
-            const float4 yv = y4[k];
-            sum = fmaf(xv.x, yv.x, fmaf(xv.y, yv.y, fmaf(xv.z, yv.z, fmaf(xv.w, yv.w, sum))));
-        }
-    } else if constexpr (std::is_same_v<T, half>) {
-        const uint4  * x8 = (const uint4  *) x_row;
-        const float4 * y4 = (const float4 *) y;
-        const int n8 = ncols >> 3;
-        for (int k = lane; k < n8; k += 64) {
-            const uint4  raw = x8[k];
-            const float4 y0  = y4[2 * k];
-            const float4 y1  = y4[2 * k + 1];
-            const float2 h0  = __half22float2(*reinterpret_cast<const half2 *>(&raw.x));
-            const float2 h1  = __half22float2(*reinterpret_cast<const half2 *>(&raw.y));
-            const float2 h2  = __half22float2(*reinterpret_cast<const half2 *>(&raw.z));
-            const float2 h3  = __half22float2(*reinterpret_cast<const half2 *>(&raw.w));
-            sum = fmaf(h0.x, y0.x, fmaf(h0.y, y0.y, fmaf(h1.x, y0.z, fmaf(h1.y, y0.w, sum))));
-            sum = fmaf(h2.x, y1.x, fmaf(h2.y, y1.y, fmaf(h3.x, y1.z, fmaf(h3.y, y1.w, sum))));
-        }
-    } else {
-        const uint4  * x8 = (const uint4  *) x_row;
-        const float4 * y4 = (const float4 *) y;
-        const int n8 = ncols >> 3;
-        for (int k = lane; k < n8; k += 64) {
-            const uint4  raw = x8[k];
-            const float4 y0  = y4[2 * k];
-            const float4 y1  = y4[2 * k + 1];
-            sum = fmaf(__uint_as_float(raw.x << 16),          y0.x,
-                  fmaf(__uint_as_float(raw.x & 0xFFFF0000u),  y0.y,
-                  fmaf(__uint_as_float(raw.y << 16),          y0.z,
-                  fmaf(__uint_as_float(raw.y & 0xFFFF0000u),  y0.w, sum))));
-            sum = fmaf(__uint_as_float(raw.z << 16),          y1.x,
-                  fmaf(__uint_as_float(raw.z & 0xFFFF0000u),  y1.y,
-                  fmaf(__uint_as_float(raw.w << 16),          y1.z,
-                  fmaf(__uint_as_float(raw.w & 0xFFFF0000u),  y1.w, sum))));
-        }
-    }
+    float sum = mmvf_cdna_m1_row_dot<T, U>(x_row, y, ncols, lane);
 
     sum = warp_reduce_sum<64, true>(sum);
     if (lane == 0) {
@@ -146,6 +133,115 @@ static __global__ void mul_mat_vec_f_cdna_m1_pair(
     NO_DEVICE_CODE;
 #endif
 }
+
+// WAVE 6G (GGML_HIP_MMVF_WAVE6G, default ON): CDNA2 multi-column (ncols_dst = 2..8) GEMV.
+// Bit-exact mirror of mul_mat_vec_f<T, float, ncols_dst, 128> (no ids/fusion, 1 channel/sample): same thread->col2
+// mapping, same per-column FMA order, same 2-wave DPP reduce + LDS pair add. The generic loop issues one 8B x load +
+// ncols_dst 8B y loads and then waits vmcnt(0) every iteration (ncols/256 serialized HBM round trips: 8 for K=2048);
+// here U iterations' loads are issued back-to-back before the first FMA so a row costs ~ceil(niter/U) round trips.
+template <typename T, int ncols_dst, int U>
+__launch_bounds__(128, 4)
+static __global__ void mul_mat_vec_f_cdna_mt(
+        const T * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst,
+        const int ncols2, const int64_t stride_row, const int stride_col_y2, const int stride_col_dst) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+    using raw_t = std::conditional_t<std::is_same_v<T, float>, float2, std::conditional_t<std::is_same_v<T, half>, half2, int>>;
+    constexpr int block_size = 128;
+    constexpr int warp_size  = 64;
+    const int row = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+
+    const raw_t  * x2 = (const raw_t *) (x + (int64_t) row * stride_row);
+    const float2 * y2 = (const float2 *) y;
+
+    float sumf[ncols_dst] = {0.0f};
+
+    for (int c0 = tid; c0 < ncols2; c0 += U*block_size) {
+        raw_t  xr[U];
+        float2 yr[U][ncols_dst];
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            // past-the-end slots re-load c0 (always valid) and are skipped in the FMA loop: no predicated loads.
+            const int col2 = c0 + u*block_size < ncols2 ? c0 + u*block_size : c0;
+            xr[u] = x2[col2];
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                yr[u][j] = y2[j*stride_col_y2 + col2];
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            if (c0 + u*block_size >= ncols2) {
+                continue;
+            }
+            float2 tmpx;
+            if constexpr (std::is_same_v<T, float>) {
+                tmpx = xr[u];
+            } else if constexpr (std::is_same_v<T, half>) {
+                tmpx = __half22float2(xr[u]);
+            } else {
+                tmpx.x = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&xr[u])[0]);
+                tmpx.y = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&xr[u])[1]);
+            }
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                ggml_cuda_mad(sumf[j], tmpx.x, yr[u][j].x);
+                ggml_cuda_mad(sumf[j], tmpx.y, yr[u][j].y);
+            }
+        }
+    }
+
+    __shared__ float buf_iw[2*ncols_dst];
+    const int w = tid / warp_size;
+    const int l = tid % warp_size;
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        sumf[j] = warp_reduce_sum<warp_size, true>(sumf[j]);
+        if (l == 0) {
+            buf_iw[w * ncols_dst + j] = sumf[j];
+        }
+    }
+    __syncthreads();
+    if (tid >= ncols_dst) {
+        return;
+    }
+    dst[tid*stride_col_dst + row] = buf_iw[tid] + buf_iw[ncols_dst + tid];
+#else
+    GGML_UNUSED_VARS(x, y, dst, ncols2, stride_row, stride_col_y2, stride_col_dst);
+    NO_DEVICE_CODE;
+#endif
+}
+
+#if defined(GGML_USE_HIP)
+static bool ggml_hip_mmvf_wave6g_enabled() {
+    static const bool en = []() {
+        const char * v = getenv("GGML_HIP_MMVF_WAVE6G");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    return en;
+}
+
+template <typename T>
+static void ggml_hip_mmvf_cdna_mt_launch(
+        const T * x, const float * y, float * dst, const int64_t ncols, const int64_t nrows, const int64_t ncols_dst,
+        const int64_t stride_row, const int64_t stride_col_y, const int64_t stride_col_dst, cudaStream_t stream) {
+    const dim3 grid((unsigned) nrows, 1, 1);
+    const dim3 block(128, 1, 1);
+    const int ncols2 = (int) (ncols / 2);
+    const int sy2    = (int) (stride_col_y / 2);
+    const int sd     = (int) stride_col_dst;
+    switch (ncols_dst) {
+        case 2: mul_mat_vec_f_cdna_mt<T, 2, 8><<<grid, block, 0, stream>>>(x, y, dst, ncols2, stride_row, sy2, sd); break;
+        case 3: mul_mat_vec_f_cdna_mt<T, 3, 8><<<grid, block, 0, stream>>>(x, y, dst, ncols2, stride_row, sy2, sd); break;
+        case 4: mul_mat_vec_f_cdna_mt<T, 4, 8><<<grid, block, 0, stream>>>(x, y, dst, ncols2, stride_row, sy2, sd); break;
+        case 5: mul_mat_vec_f_cdna_mt<T, 5, 4><<<grid, block, 0, stream>>>(x, y, dst, ncols2, stride_row, sy2, sd); break;
+        case 6: mul_mat_vec_f_cdna_mt<T, 6, 4><<<grid, block, 0, stream>>>(x, y, dst, ncols2, stride_row, sy2, sd); break;
+        case 7: mul_mat_vec_f_cdna_mt<T, 7, 4><<<grid, block, 0, stream>>>(x, y, dst, ncols2, stride_row, sy2, sd); break;
+        case 8: mul_mat_vec_f_cdna_mt<T, 8, 4><<<grid, block, 0, stream>>>(x, y, dst, ncols2, stride_row, sy2, sd); break;
+        default: GGML_ABORT("fatal error");
+    }
+}
+#endif // defined(GGML_USE_HIP)
 
 template <typename T, typename type_acc, int ncols_dst, int block_size, bool has_fusion = false, bool is_multi_token_id = false>
 static __global__ void mul_mat_vec_f(
@@ -890,18 +986,55 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
         ne02 == 1 && ne12 == 1 && ne03 == 1 && ne13 == 1 &&
         (((uintptr_t) src0->data) & 15u) == 0 && (((uintptr_t) src1->data) & 15u) == 0) {
         if (src0->type == GGML_TYPE_F32 && (ne00 & 3) == 0 && (s01 & 3) == 0) {
-            mul_mat_vec_f_cdna_m1<float><<<(unsigned) ne01, 64, 0, ctx.stream()>>>(
-                (const float *) src0->data, src1_d, dst_d, (int) ne00, s01);
+            if (ggml_hip_mmvf_wave6g_enabled()) {
+                mul_mat_vec_f_cdna_m1<float, 8><<<(unsigned) ne01, 64, 0, ctx.stream()>>>(
+                    (const float *) src0->data, src1_d, dst_d, (int) ne00, s01);
+            } else {
+                mul_mat_vec_f_cdna_m1<float><<<(unsigned) ne01, 64, 0, ctx.stream()>>>(
+                    (const float *) src0->data, src1_d, dst_d, (int) ne00, s01);
+            }
             return;
         }
         if (src0->type == GGML_TYPE_F16 && prec == GGML_PREC_F32 && (ne00 & 7) == 0 && (s01 & 7) == 0) {
-            mul_mat_vec_f_cdna_m1<half><<<(unsigned) ne01, 64, 0, ctx.stream()>>>(
-                (const half *) src0->data, src1_d, dst_d, (int) ne00, s01);
+            if (ggml_hip_mmvf_wave6g_enabled()) {
+                mul_mat_vec_f_cdna_m1<half, 4><<<(unsigned) ne01, 64, 0, ctx.stream()>>>(
+                    (const half *) src0->data, src1_d, dst_d, (int) ne00, s01);
+            } else {
+                mul_mat_vec_f_cdna_m1<half><<<(unsigned) ne01, 64, 0, ctx.stream()>>>(
+                    (const half *) src0->data, src1_d, dst_d, (int) ne00, s01);
+            }
             return;
         }
         if (src0->type == GGML_TYPE_BF16 && (ne00 & 7) == 0 && (s01 & 7) == 0) {
-            mul_mat_vec_f_cdna_m1<nv_bfloat16><<<(unsigned) ne01, 64, 0, ctx.stream()>>>(
-                (const nv_bfloat16 *) src0->data, src1_d, dst_d, (int) ne00, s01);
+            if (ggml_hip_mmvf_wave6g_enabled()) {
+                mul_mat_vec_f_cdna_m1<nv_bfloat16, 4><<<(unsigned) ne01, 64, 0, ctx.stream()>>>(
+                    (const nv_bfloat16 *) src0->data, src1_d, dst_d, (int) ne00, s01);
+            } else {
+                mul_mat_vec_f_cdna_m1<nv_bfloat16><<<(unsigned) ne01, 64, 0, ctx.stream()>>>(
+                    (const nv_bfloat16 *) src0->data, src1_d, dst_d, (int) ne00, s01);
+            }
+            return;
+        }
+    }
+    // WAVE 6G: CDNA2 ncols_dst = 2..8 (np>1 decode, MTP verify) -> batched-load bit-exact mirror of the
+    // mul_mat_vec_f<T, float, ncols_dst, 128> instance the generic path would pick (block 128 iff ne00 > 128 on CDNA).
+    if (ggml_hip_mmvf_wave6g_enabled() && GGML_CUDA_CC_IS_CDNA2(cc) && ncols_dst >= 2 && ncols_dst <= 8 &&
+        ids == nullptr && fusion == nullptr && ne02 == 1 && ne12 == 1 && ne03 == 1 && ne13 == 1 &&
+        ne00 > 128 && ne00 <= INT32_MAX && (ne00 & 1) == 0 && (s01 & 1) == 0 && (stride_col_y & 1) == 0 &&
+        ne01 <= INT32_MAX && stride_col_dst <= INT32_MAX) {
+        if (src0->type == GGML_TYPE_F32) {
+            ggml_hip_mmvf_cdna_mt_launch((const float *) src0->data, src1_d, dst_d, ne00, ne01, ncols_dst,
+                s01, stride_col_y, stride_col_dst, ctx.stream());
+            return;
+        }
+        if (src0->type == GGML_TYPE_F16 && prec != GGML_PREC_DEFAULT) {
+            ggml_hip_mmvf_cdna_mt_launch((const half *) src0->data, src1_d, dst_d, ne00, ne01, ncols_dst,
+                s01, stride_col_y, stride_col_dst, ctx.stream());
+            return;
+        }
+        if (src0->type == GGML_TYPE_BF16) {
+            ggml_hip_mmvf_cdna_mt_launch((const nv_bfloat16 *) src0->data, src1_d, dst_d, ne00, ne01, ncols_dst,
+                s01, stride_col_y, stride_col_dst, ctx.stream());
             return;
         }
     }
@@ -1386,20 +1519,41 @@ bool ggml_cuda_mmvf_cdna_m1_pair_try(ggml_backend_cuda_context & ctx, ggml_tenso
     cudaStream_t  stream = ctx.stream();
 
     if (a0->type == GGML_TYPE_F32) {
-        mul_mat_vec_f_cdna_m1_pair<float><<<grid, block, 0, stream>>>(
-            (const float *) a0->data, s01_0, n0, (const float *) b0->data, (float *) mm0->data,
-            (const float *) a1->data, s01_1, n1, (const float *) b1->data, (float *) mm1->data,
-            ncols);
+        if (ggml_hip_mmvf_wave6g_enabled()) {
+            mul_mat_vec_f_cdna_m1_pair<float, 8><<<grid, block, 0, stream>>>(
+                (const float *) a0->data, s01_0, n0, (const float *) b0->data, (float *) mm0->data,
+                (const float *) a1->data, s01_1, n1, (const float *) b1->data, (float *) mm1->data,
+                ncols);
+        } else {
+            mul_mat_vec_f_cdna_m1_pair<float><<<grid, block, 0, stream>>>(
+                (const float *) a0->data, s01_0, n0, (const float *) b0->data, (float *) mm0->data,
+                (const float *) a1->data, s01_1, n1, (const float *) b1->data, (float *) mm1->data,
+                ncols);
+        }
     } else if (a0->type == GGML_TYPE_F16) {
-        mul_mat_vec_f_cdna_m1_pair<half><<<grid, block, 0, stream>>>(
-            (const half *) a0->data, s01_0, n0, (const float *) b0->data, (float *) mm0->data,
-            (const half *) a1->data, s01_1, n1, (const float *) b1->data, (float *) mm1->data,
-            ncols);
+        if (ggml_hip_mmvf_wave6g_enabled()) {
+            mul_mat_vec_f_cdna_m1_pair<half, 4><<<grid, block, 0, stream>>>(
+                (const half *) a0->data, s01_0, n0, (const float *) b0->data, (float *) mm0->data,
+                (const half *) a1->data, s01_1, n1, (const float *) b1->data, (float *) mm1->data,
+                ncols);
+        } else {
+            mul_mat_vec_f_cdna_m1_pair<half><<<grid, block, 0, stream>>>(
+                (const half *) a0->data, s01_0, n0, (const float *) b0->data, (float *) mm0->data,
+                (const half *) a1->data, s01_1, n1, (const float *) b1->data, (float *) mm1->data,
+                ncols);
+        }
     } else if (a0->type == GGML_TYPE_BF16) {
-        mul_mat_vec_f_cdna_m1_pair<nv_bfloat16><<<grid, block, 0, stream>>>(
-            (const nv_bfloat16 *) a0->data, s01_0, n0, (const float *) b0->data, (float *) mm0->data,
-            (const nv_bfloat16 *) a1->data, s01_1, n1, (const float *) b1->data, (float *) mm1->data,
-            ncols);
+        if (ggml_hip_mmvf_wave6g_enabled()) {
+            mul_mat_vec_f_cdna_m1_pair<nv_bfloat16, 4><<<grid, block, 0, stream>>>(
+                (const nv_bfloat16 *) a0->data, s01_0, n0, (const float *) b0->data, (float *) mm0->data,
+                (const nv_bfloat16 *) a1->data, s01_1, n1, (const float *) b1->data, (float *) mm1->data,
+                ncols);
+        } else {
+            mul_mat_vec_f_cdna_m1_pair<nv_bfloat16><<<grid, block, 0, stream>>>(
+                (const nv_bfloat16 *) a0->data, s01_0, n0, (const float *) b0->data, (float *) mm0->data,
+                (const nv_bfloat16 *) a1->data, s01_1, n1, (const float *) b1->data, (float *) mm1->data,
+                ncols);
+        }
     } else {
         return false;
     }

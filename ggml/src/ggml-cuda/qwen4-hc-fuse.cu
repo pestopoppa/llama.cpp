@@ -382,9 +382,19 @@ static __device__ __forceinline__ void q4hc_down_role(const q4hc_down_args & a, 
 // quantized block is exactly quantize(dst) and dst itself is unchanged.
 static __device__ unsigned int g_q4hc_preq_cnt[Q4HC_PREQ_MAXQB];
 
-template <ggml_type WT, int NT, bool WAIT, bool W3>
+// Wave6A: the up role rebuilds lo itself from the down role's per-chunk dot partials (see q4w6_down_role).
+struct q4w6_lo_args {
+    const float * part;  // [T][Rout][8] chunk partials, written by the down role of the same launch
+    int           Rout;
+    float         s_lo, b_lo;
+    float *       lo;    // up block 0 still publishes lo[t, 0:Rout] (rows R..Rout-1 feed the inject tail)
+    int64_t       lo_ld;
+};
+
+template <ggml_type WT, int NT, bool WAIT, bool W3, bool W6 = false>
 static __device__ __forceinline__ void q4hc_up_role(const q4hc_up_args & a, const int bu, q4hc_smem_up<NT> & sm,
-                                                    const unsigned int * ready, const unsigned int need) {
+                                                    const unsigned int * ready, const unsigned int need,
+                                                    const q4w6_lo_args * w6 = nullptr) {
     const int tid  = threadIdx.x;
     const int lane = tid & 63;
     const int wave = tid >> 6;
@@ -407,8 +417,18 @@ static __device__ __forceinline__ void q4hc_up_role(const q4hc_up_args & a, cons
 
     if constexpr (WAIT) {
         if (tid == 0) {
-            while (__hip_atomic_load(ready, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < need) {
-                __builtin_amdgcn_s_sleep(1);
+            if constexpr (W6) {
+                // Wave6A: relaxed (glc, L1-bypassing) poll, ONE acquire fence after it. The acquire load polled
+                // with s_waitcnt + buffer_wbinvl1_vol every 64 clk, wiping the CU's L1 under co-resident blocks.
+                // relaxed read of the released value + acquire fence == acquire load (fence synchronizes-with).
+                while (__hip_atomic_load(ready, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < need) {
+                    __builtin_amdgcn_s_sleep(1);
+                }
+                __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+            } else {
+                while (__hip_atomic_load(ready, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < need) {
+                    __builtin_amdgcn_s_sleep(1);
+                }
             }
         }
         __syncthreads();
@@ -418,8 +438,29 @@ static __device__ __forceinline__ void q4hc_up_role(const q4hc_up_args & a, cons
     // stage silu(lo) (the SILU node) and this block's xn slice
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
-        for (int i = tid; i < a.R; i += Q4HC_NTH) {
-            ((float *) sm.los[t])[i] = q4hc_silu(a.lo[t * a.lo_ld + i]);
+        if constexpr (W6) {
+            // lo = SCALE(sum of the 8 chunk partials in chunk order from 0.0f): the exact expression and operand
+            // order of q4hc_down_role step 4, so lo / silu(lo) are bit-identical to the mix1 path.
+            const int nrow = bu == 0 ? w6->Rout : a.R;
+            for (int i = tid; i < nrow; i += Q4HC_NTH) {
+                const float4 * pp = (const float4 *) (w6->part + ((size_t) t * w6->Rout + i) * 8);
+                const float4   p0 = pp[0];
+                const float4   p1 = pp[1];
+                float          v  = 0.0f;
+                v += p0.x; v += p0.y; v += p0.z; v += p0.w;
+                v += p1.x; v += p1.y; v += p1.z; v += p1.w;
+                const float l = w6->s_lo * v + w6->b_lo;
+                if (i < a.R) {
+                    ((float *) sm.los[t])[i] = q4hc_silu(l);
+                }
+                if (bu == 0) {
+                    w6->lo[t * w6->lo_ld + i] = l;
+                }
+            }
+        } else {
+            for (int i = tid; i < a.R; i += Q4HC_NTH) {
+                ((float *) sm.los[t])[i] = q4hc_silu(a.lo[t * a.lo_ld + i]);
+            }
         }
         if (tid < 64) {
             const int s = tid / EB;
@@ -532,6 +573,186 @@ __launch_bounds__(Q4HC_NTH) static __global__ void k_q4hc_mix1(const q4hc_down_a
             atomicExch(&sync[0], 0u);
             atomicExch(&sync[1], 0u);
             atomicExch(&sync[2], 0u);
+        }
+    }
+}
+
+
+// ================================================================================== Wave6A (GGML_HIP_Q4_WAVE6A=1)
+// k_q4hc_mix1 is not HBM-bound: BF16 and Q8_0 take the same ~24 us at T=1 although Q8_0 streams half the bytes.
+//  (1) every one of the 130 down blocks re-reads ALL of x[T] and gamma (64 KB at T=1, 160 KB at T=4) to rebuild
+//      the per-stream rms: 8.3 MB (T=1) / 20.8 MB (T=4) of L1-miss traffic vs 4.26 MB BF16 / 2.26 MB Q8_0 weights;
+//  (2) xv[NT][4] (16*NT VGPRs) lives across the ssq barrier -> 131 VGPR at Q8_0 T=4 = 1 block/CU = 104 slots for
+//      258 blocks: up blocks spin on CUs while down blocks queue -> 3 serialized residency rounds (2 for BF16 T=4).
+// Wave6A split-D down role: a block owns ONE hc stream (both 1024-chunks of it) and Q4W6_DR = 16 rows; wave
+// (j = w & 1, p = w >> 1) owns chunk 2s+j for rows 4p..4p+3. The rms needs only this stream, so each wave squares
+// both chunks itself (no LDS / barrier, x never held across tokens) and writes its per-chunk wave-reduced dot to
+// part[t][o][c]. The up role sums the 8 partials in chunk order -> lo. Per (row, chunk, token) the lane mapping,
+// FMA chain, butterfly and chunk-order sum are those of q4hc_down_role, so lo / xn / dst are bit-identical.
+// Grid: 4*ceil(Rout/16) = 68 down + 128 up = 196 blocks, <= 128 VGPR (amdgpu_waves_per_eu(4)) -> 2 blocks/CU =
+// 208 slots: one residency round for every T in 1..8. Unique x/gamma traffic: 1.1 MB (T=1), 2.7 MB (T=4).
+#define Q4W6_RW 4                // rows per wave
+#define Q4W6_DR (4 * Q4W6_RW)    // rows per down block (4 wave pairs)
+#define Q4W6_MAX_ROUT 512
+static __device__ __align__(16) float g_q4w6_part[8 * Q4W6_MAX_ROUT * 8];  // [T<=8][Rout<=512][8 chunks]
+// [0] role ticket, [64] down blocks done, [128] blocks retired: 256 B apart, so the 196 tickets, the up-block polls
+// and the retire count do not serialize on one L2 line. Same reset / single-stream contract as g_q4hc_mix1_sync.
+static __device__ unsigned int g_q4w6_sync[192];
+
+// Keeps the PACKED weights live across the token loop: without it LICM hoists get() (the fp32 dequant, 2x the
+// registers of BF16 / 2.7x of Q8_0) out of the loop and the kernel spills from T = 2. Empty asm: values unchanged.
+static __device__ __forceinline__ void q4w6_opaque(q4hc_wg<GGML_TYPE_F32> & g) {
+    asm volatile("" : "+v"(g.a.x), "+v"(g.a.y), "+v"(g.a.z), "+v"(g.a.w), "+v"(g.b.x), "+v"(g.b.y), "+v"(g.b.z), "+v"(g.b.w));
+}
+static __device__ __forceinline__ void q4w6_opaque(q4hc_wg<GGML_TYPE_BF16> & g) {
+    asm volatile("" : "+v"(g.q.x), "+v"(g.q.y), "+v"(g.q.z), "+v"(g.q.w));
+}
+static __device__ __forceinline__ void q4w6_opaque(q4hc_wg<GGML_TYPE_F16> & g) {
+    asm volatile("" : "+v"(g.q.x), "+v"(g.q.y), "+v"(g.q.z), "+v"(g.q.w));
+}
+static __device__ __forceinline__ void q4w6_opaque(q4hc_wg<GGML_TYPE_Q8_0> & g) {
+    asm volatile("" : "+v"(g.q0), "+v"(g.q1), "+v"(g.d));
+}
+static __device__ __forceinline__ void q4w6_opaque(q4hc_wg_q8w3 & g) {
+    asm volatile("" : "+v"(g.q0), "+v"(g.q1), "+v"(g.d));
+}
+
+// both 1024-chunks of one stream for one token: [jj][2h + {0,1}] = x[jj*1024 + h*512 + lane*8 + {0..3, 4..7}]
+static __device__ __forceinline__ void q4w6_load_x(float4 (&xv)[2][4], const float * xs) {
+#pragma unroll
+    for (int jj = 0; jj < 2; ++jj) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const float4 * xp = (const float4 *) (xs + jj * 1024 + h * 512);
+            xv[jj][2 * h + 0] = xp[0];
+            xv[jj][2 * h + 1] = xp[1];
+        }
+    }
+}
+
+template <ggml_type WT, int NT, bool W3>
+static __device__ __forceinline__ void q4w6_down_role(const q4hc_down_args & a, const int bd) {
+    const int tid  = threadIdx.x;
+    const int lane = tid & 63;
+    const int w    = tid >> 6;
+    const int j    = w & 1;           // chunk within the stream
+    const int p    = w >> 1;          // row quad
+    const int sh   = bd % a.H;        // stream
+    const int rg   = bd / a.H;        // row group
+    const int c    = sh * 2 + j;      // global chunk (E == 2048: 2 chunks per stream)
+    const int d0   = c * 1024;
+    const int o0   = rg * Q4W6_DR + p * Q4W6_RW;
+
+    // 1. weights first (Q4W6_RW rows x 2 x 8 elems per lane; rows past Rout re-read the last row, never stored)
+    q4hc_wgt<WT, W3> wr[Q4W6_RW][2];
+#pragma unroll
+    for (int rb = 0; rb < Q4W6_RW; ++rb) {
+        const char * wrow = a.W + (size_t) min(o0 + rb, a.Rout - 1) * a.w_nb1;
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            wr[rb][h].load(wrow, d0 + h * 512 + lane * 8);
+        }
+    }
+    float4 gv[4];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const float4 * gp = (const float4 *) (a.gamma + d0 + h * 512 + lane * 8);
+        gv[2 * h + 0] = gp[0];
+        gv[2 * h + 1] = gp[1];
+    }
+    const bool store_xn = rg == 0 && p == 0;  // each chunk stored exactly once
+
+    // The token loop stays rolled and x is loaded per token: unrolling (or a one-token prefetch, +32 VGPR) hoists
+    // the loads and spills from T = 2 under the 128-VGPR budget that keeps 2 blocks/CU (208 slots >= 196 blocks).
+    const float * xs = a.x + sh * a.x_s1 + lane * 8;
+#pragma unroll 1
+    for (int t = 0; t < NT; ++t) {
+        float4 xc[2][4];  // [chunk j'][k]: both chunks of this stream, token t
+        q4w6_load_x(xc, xs + t * a.x_s2);
+        float ssc[2];
+#pragma unroll
+        for (int jj = 0; jj < 2; ++jj) {  // per-chunk sum of squares: same lane mapping / order as q4hc_down_role
+            float s = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                s += xc[jj][k].x * xc[jj][k].x;
+                s += xc[jj][k].y * xc[jj][k].y;
+                s += xc[jj][k].z * xc[jj][k].z;
+                s += xc[jj][k].w * xc[jj][k].w;
+            }
+            ssc[jj] = q4hc_wave_sum(s);  // xor butterfly: every lane holds the bits lane 0 stored to sm.ssq
+        }
+        float sq = 0.0f;  // chunk order 2s, 2s+1 from 0.0f
+        sq += ssc[0];
+        sq += ssc[1];
+        const float r = rsqrtf(sq / (float) a.E + a.eps);
+        float4      y[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float4 xo = j ? xc[1][k] : xc[0][k];
+            y[k].x = r * xo.x * gv[k].x;
+            y[k].y = r * xo.y * gv[k].y;
+            y[k].z = r * xo.z * gv[k].z;
+            y[k].w = r * xo.w * gv[k].w;
+        }
+        if (store_xn) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                float4 * xo = (float4 *) (a.xn + (size_t) t * (a.E * a.H) + d0 + h * 512 + lane * 8);
+                xo[0] = y[2 * h + 0];
+                xo[1] = y[2 * h + 1];
+            }
+        }
+        // 3. per-row chunk partial -> part[t][o][c]
+#pragma unroll
+        for (int rb = 0; rb < Q4W6_RW; ++rb) {
+            float s = 0.0f;
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                float wf[8];
+                if constexpr (NT > 1) {
+                    q4w6_opaque(wr[rb][h]);
+                }
+                wr[rb][h].get(wf);
+                s = q4hc_dot8(wf, y[2 * h + 0], y[2 * h + 1], s);
+            }
+            const float v = q4hc_wave_sum(s);
+            const int   o = o0 + rb;
+            if (lane == 0 && o < a.Rout) {
+                g_q4w6_part[((size_t) t * a.Rout + o) * 8 + c] = v;
+            }
+        }
+    }
+}
+
+template <ggml_type WT, int NT, bool W3>
+__launch_bounds__(Q4HC_NTH) __attribute__((amdgpu_waves_per_eu(4))) static __global__
+void k_q4hc_mix6(const q4hc_down_args da, const q4hc_up_args ua, const int n_down, const int n_up) {
+    __shared__ q4hc_smem_up<NT> sm;
+    __shared__ int              role;
+    unsigned int * sync = g_q4w6_sync;
+    if (threadIdx.x == 0) {
+        role = (int) atomicAdd(&sync[0], 1u);
+    }
+    __syncthreads();
+    const int b = role;
+    if (b < n_down) {
+        q4w6_down_role<WT, NT, W3>(da, b);
+        __threadfence();  // every thread's part / xn stores reach L2 before the release below
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            __hip_atomic_fetch_add(&sync[64], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        }
+    } else {
+        const q4w6_lo_args la = { g_q4w6_part, da.Rout, da.s_lo, da.b_lo, da.lo, da.lo_ld };
+        q4hc_up_role<WT, NT, true, W3, true>(ua, b - n_down, sm, &sync[64], (unsigned int) n_down, &la);
+    }
+    if (threadIdx.x == 0) {
+        const unsigned int f = atomicAdd(&sync[128], 1u);
+        if (f == (unsigned int) (n_down + n_up - 1)) {  // last block out: every spinner has passed
+            atomicExch(&sync[0], 0u);
+            atomicExch(&sync[64], 0u);
+            atomicExch(&sync[128], 0u);
         }
     }
 }
@@ -654,6 +875,28 @@ static void q4hc_launch_mix1(const ggml_cuda_q4hc_anchor & an, ggml_tensor * dst
     k_q4hc_mix1<WT, NT, false><<<nd + nu, Q4HC_NTH, 0, stream>>>(q4hc_make_down(an), ua, (int) nd, (int) nu);
 }
 
+// Wave6A launch: split-D down role + lo-from-partials up role (bit-identical outputs to q4hc_launch_mix1).
+template <ggml_type WT, int NT>
+static void q4hc_launch_mix6(const ggml_cuda_q4hc_anchor & an, ggml_tensor * dst, cudaStream_t stream, bool w3,
+                             int32_t * aq, float * ad) {
+    if constexpr (WT == GGML_TYPE_F32) {  // F32 weights (not shipped) need 2x the weight VGPRs and spill at T = 2
+        q4hc_launch_mix1<WT, NT>(an, dst, stream, w3, aq, ad);
+    } else {
+        const unsigned nd = (unsigned) (an.H * ((an.Rout + Q4W6_DR - 1) / Q4W6_DR)), nu = q4hc_n_up(an);
+        q4hc_up_args   ua = q4hc_make_up(an, dst);
+        if constexpr (q4hc_w3_inst<WT, NT>) {
+            if (w3) {
+                ua.aq = aq;
+                ua.ad = ad;
+                k_q4hc_mix6<WT, NT, true><<<nd + nu, Q4HC_NTH, 0, stream>>>(q4hc_make_down(an), ua, (int) nd, (int) nu);
+                return;
+            }
+        }
+        GGML_UNUSED_VARS(w3, aq, ad);
+        k_q4hc_mix6<WT, NT, false><<<nd + nu, Q4HC_NTH, 0, stream>>>(q4hc_make_down(an), ua, (int) nd, (int) nu);
+    }
+}
+
 #define Q4HC_NT_SWITCH(FN, WT, ...)                     \
     switch (an.T) {                                     \
         case 1: FN<WT, 1>(__VA_ARGS__); break;          \
@@ -688,6 +931,18 @@ static bool q4hc_wave3a() {
     return v;
 }
 
+// GGML_HIP_Q4_WAVE6A default 1: k_q4hc_mix6 replaces k_q4hc_mix1 where its shape contract holds (E == 2048 ->
+// 2 chunks per stream, H == 4 -> 8 chunk partials, R in {256, 512}, R <= Rout <= 512). 0 = k_q4hc_mix1 exactly.
+static bool q4hc_wave6a() {
+    static const bool v = q4hc_env_int("GGML_HIP_Q4_WAVE6A", 1) != 0;
+    return v;
+}
+
+static bool q4hc_wave6a_ok(const ggml_cuda_q4hc_anchor & an) {
+    return an.E == 2048 && an.H == 4 && (an.R == 256 || an.R == 512) && an.R <= an.Rout && an.Rout <= Q4W6_MAX_ROUT &&
+           an.T >= 1 && an.T <= 8;
+}
+
 static void q4hc_run_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_q4hc_anchor & an) {
     cudaStream_t stream = ctx.stream();
     const bool   w3     = q4hc_wave3a();
@@ -705,6 +960,11 @@ static void q4hc_run_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst, con
     }
 #endif
     if (q4hc_onepass() && an.w_down->type == an.w_up->type) {
+        if (q4hc_wave6a() && q4hc_wave6a_ok(an)) {
+            Q4HC_TYPE_SWITCH(an.w_down->type, q4hc_launch_mix6, an, dst, stream, w3, aq, ad);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
         Q4HC_TYPE_SWITCH(an.w_down->type, q4hc_launch_mix1, an, dst, stream, w3, aq, ad);
         CUDA_CHECK(cudaGetLastError());
         return;
@@ -795,7 +1055,8 @@ static const ggml_cuda_q4hc_opts & q4hc_opts() {
 int ggml_cuda_q4hc_mode_sig() {
     const ggml_cuda_q4hc_opts & o = q4hc_opts();
     return (q4hc_mode() & 0xF) | ((o.allow_q8 ? 1 : 0) << 4) | ((int) o.max_t << 5) | ((q4hc_onepass() ? 1 : 0) << 9) | ((o.wave2b ? 1 : 0) << 10) |
-           ((q4hc_wave3a() ? 1 : 0) << 11) | ((o.wave3b ? 1 : 0) << 12);
+           ((q4hc_wave3a() ? 1 : 0) << 11) | ((o.wave3b ? 1 : 0) << 12) |
+           ((q4hc_wave6a() ? 1 : 0) << 13);
 }
 
 void ggml_cuda_q4hc_add_alloc_deps(ggml_cgraph * cgraph, void (*add_alloc_dep)(void *, ggml_tensor *, ggml_tensor *),

@@ -758,7 +758,10 @@ public:
 
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
-        mctx->set_input_qsa(cell_blk, blk_cells, blk_pos, bias, ubatch, ratio, blk_bias, idxk_on ? idxk_c : 0);
+        if (cell_blk->buffer != nullptr || blk_cells->buffer != nullptr ||
+            blk_pos->buffer != nullptr || bias->buffer != nullptr) {
+            mctx->set_input_qsa(cell_blk, blk_cells, blk_pos, bias, ubatch, ratio, blk_bias, idxk_on ? idxk_c : 0);
+        }
 
         // [TAG_QSA_IDXK_CACHE] this graph writes rows [idxk_c, n_blocks) of idxk_layers layers
         if (idxk_on) {
@@ -886,6 +889,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         qsa_inps.emplace((uint32_t) r, inp);
     }
 
+    static const bool short_skip_enabled = [] {
+        const char * v = getenv("LLAMA_Q4_QSA_SHORT_SKIP");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    const bool short_skip = short_skip_enabled && n_kv <= (int64_t) hparams.indexer_top_k;
+
     static const bool wave2b = [] {
         const char * v = getenv("GGML_HIP_Q4_WAVE2B");
         return v == nullptr || atoi(v) != 0;
@@ -894,7 +903,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
     // cached indexer keys are raw: pooling precedes norm and rotation, so apply neither
     ggml_tensor * k_raw = build_lora_mm(model.layers[il].index_k_proj, cur);
     ggml_tensor * q = nullptr;
-    if (wave2b && n_tokens == 1) {
+    if (!short_skip && wave2b && n_tokens == 1) {
         q = build_lora_mm(model.layers[il].index_q_proj, cur);
         ggml_build_forward_expand(gf, k_raw);
         ggml_build_forward_expand(gf, q);
@@ -903,6 +912,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
     cb(k_raw, "indexer_k_raw", il);
 
     ggml_build_forward_expand(gf, mctx_idx->cpy_k(ctx0, k_raw, inp->k_idxs, il));
+
+    if (short_skip && !inp->idxk_on) {
+        return nullptr;
+    }
 
     // one key head, so rows are contiguous. get_k gives [idx_dim, n_head_kv, n_kv, n_stream].
     ggml_tensor * k_all = mctx_idx->get_k(ctx0, il);
@@ -943,6 +956,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
                 idxk_rows->nb[1], idxk_rows->nb[2], idxk_c*idxk_rows->nb[1] + s0*idxk_rows->nb[2]);
         ggml_build_forward_expand(gf, ggml_cpy(ctx0, pooled, dst));
         inp->idxk_layers++;
+
+        if (short_skip) {
+            return nullptr;
+        }
 
         pooled = ggml_view_3d(ctx0, idxk_rows, idx_dim, n_blocks, n_stream,
                 idxk_rows->nb[1], idxk_rows->nb[2], s0*idxk_rows->nb[2]);
@@ -1057,31 +1074,36 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
     ggml_tensor * kq_mask = inp->get_kq_mask();
 
-    // prepare new kq mask - starts filled with -INFINITY
-    ggml_tensor * kq_mask_all = ggml_fill(ctx0, kq_mask, -INFINITY);
+    ggml_tensor * top_k_3d = nullptr;
+    ggml_tensor * kq_mask_top_k = kq_mask;
+    if (top_k) {
+        // prepare new kq mask - starts filled with -INFINITY
+        ggml_tensor * kq_mask_all = ggml_fill(ctx0, kq_mask, -INFINITY);
 
-    // reshape KQ mask into tensor with rows of size 1:
-    // [n_kv, n_batch, 1, n_stream] -> [1, n_kv, n_batch, n_stream]
-    kq_mask_all = ggml_view_4d(ctx0, kq_mask_all, 1, kq_mask_all->ne[0], kq_mask_all->ne[1], kq_mask_all->ne[3], kq_mask_all->nb[0], kq_mask_all->nb[1], kq_mask_all->nb[2], 0);
+        // reshape KQ mask into tensor with rows of size 1:
+        // [n_kv, n_batch, 1, n_stream] -> [1, n_kv, n_batch, n_stream]
+        kq_mask_all = ggml_view_4d(ctx0, kq_mask_all, 1, kq_mask_all->ne[0], kq_mask_all->ne[1], kq_mask_all->ne[3], kq_mask_all->nb[0], kq_mask_all->nb[1], kq_mask_all->nb[2], 0);
 
-    // reshape top_k indices: [n_top_k, n_batch, 1, n_stream] -> [n_top_k, n_batch, n_stream, 1]
-    ggml_tensor * top_k_3d = ggml_view_4d(ctx0, top_k, top_k->ne[0], top_k->ne[1], top_k->ne[3], 1, top_k->nb[1], top_k->nb[2], top_k->ne[3]*top_k->nb[3], 0);
+        // reshape top_k indices: [n_top_k, n_batch, 1, n_stream] -> [n_top_k, n_batch, n_stream, 1]
+        top_k_3d = ggml_view_4d(ctx0, top_k, top_k->ne[0], top_k->ne[1], top_k->ne[3], 1, top_k->nb[1], top_k->nb[2], top_k->ne[3]*top_k->nb[3], 0);
 
-    // prepare zero-filled tensor with rows of size 1: [1, n_top_k, n_batch, n_stream]
-    // this will be our source of zero values for unmasking top k mask elements
-    ggml_tensor * zeros = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, top_k_3d->ne[0], top_k_3d->ne[1], top_k_3d->ne[2]);
-    zeros = ggml_fill(ctx0, zeros, 0.0f);
+        // prepare zero-filled tensor with rows of size 1: [1, n_top_k, n_batch, n_stream]
+        // this will be our source of zero values for unmasking top k mask elements
+        ggml_tensor * zeros = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, top_k_3d->ne[0], top_k_3d->ne[1], top_k_3d->ne[2]);
+        zeros = ggml_fill(ctx0, zeros, 0.0f);
 
-    // modify KQ mask by unmasking elements that are in top_k indices
-    // ggml_set_rows([1, n_kv, n_batch, n_stream], [1, n_top_k, n_batch, n_stream], [n_top_k, n_batch, n_stream, 1])
-    ggml_tensor * kq_mask_top_k = ggml_set_rows(ctx0, kq_mask_all, zeros, top_k_3d);
+        // modify KQ mask by unmasking elements that are in top_k indices
+        // ggml_set_rows([1, n_kv, n_batch, n_stream], [1, n_top_k, n_batch, n_stream], [n_top_k, n_batch, n_stream, 1])
+        kq_mask_top_k = ggml_set_rows(ctx0, kq_mask_all, zeros, top_k_3d);
 
-    // reshape to restore the original shape of KQ mask:
-    // [1, n_kv, n_batch, n_stream] -> [n_kv, n_batch, 1, n_stream]
-    kq_mask_top_k = ggml_view_4d(ctx0, kq_mask_top_k, kq_mask_top_k->ne[1], kq_mask_top_k->ne[2], 1, kq_mask_top_k->ne[3], kq_mask_top_k->nb[2], kq_mask_top_k->nb[3], kq_mask_top_k->nb[3], 0);
+        // reshape to restore the original shape of KQ mask:
+        // [1, n_kv, n_batch, n_stream] -> [n_kv, n_batch, 1, n_stream]
+        kq_mask_top_k = ggml_view_4d(ctx0, kq_mask_top_k, kq_mask_top_k->ne[1], kq_mask_top_k->ne[2], 1, kq_mask_top_k->ne[3], kq_mask_top_k->nb[2], kq_mask_top_k->nb[3], kq_mask_top_k->nb[3], 0);
 
-    // combine with the original kq mask
-    kq_mask_top_k = ggml_add(ctx0, kq_mask_top_k, kq_mask);
+        // combine with the original kq mask
+        kq_mask_top_k = ggml_add(ctx0, kq_mask_top_k, kq_mask);
+
+    }
 
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
@@ -1093,7 +1115,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     // (src[5], src[6]) so a backend that fuses this composition (ggml-cuda qsa-sparse) reads tensors that
     // are kept alive until the FA runs and are copied to its backend by the scheduler. Without the edge the
     // graph allocator may reuse top_k's memory after SET_ROWS, before the FA. Other backends ignore them.
-    {
+    if (top_k) {
         ggml_tensor * fa = cur;
         while (fa && fa->op != GGML_OP_FLASH_ATTN_EXT &&
                (fa->op == GGML_OP_PERMUTE || fa->op == GGML_OP_RESHAPE || fa->op == GGML_OP_VIEW || fa->op == GGML_OP_CONT)) {
@@ -1187,7 +1209,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
-    if (top_k) {
+    if (qsa) {
         cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, top_k, kq_scale, il);
     } else {
         cur = build_attn(inp,

@@ -11,7 +11,7 @@
 //   + GATED_DELTA_NET (+ state snapshot scatter)[single-pass S^T k + S^T q, strict __fmul_rn/__fmaf_rn]
 //   + RMS_NORM + MUL(ssm_norm) + SILU(z) + MUL  [in-LDS for CTAS=1; deterministic last-WG atomicInc for CTAS=2]
 //
-// Default OFF (0). Enable via GGML_HIP_GDN_SUBLAYER=1 (read dynamically per call for clean ABBA & in-process parity).
+// Default ON on HIP; GGML_HIP_GDN_SUBLAYER=0 disables (read dynamically per call).
 // Optional CTAS override: GGML_HIP_GDN_SUBLAYER_CTAS=1|2 (default auto: CTAS=2 when S_v==128 && H_v*B<=64 else 1).
 
 #include "gdn-sublayer.cuh"
@@ -454,6 +454,7 @@ gdn_sublayer_cuda(const gdn_sublayer_params<state_t> p) {
     // -------------------------------------------------------------------------
     const int64_t state_row  = p.state_idx ? (int64_t) p.state_idx[sequence] : (int64_t) sequence;
     const int64_t state_in_head  = state_row * p.state_in_s3 + (int64_t) h_idx * S_v * S_v;
+    // Indexed reads do not change the contiguous sequence-indexed destination.
     const int64_t state_dst_head = ((int64_t) sequence * p.H_v + h_idx) * S_v * S_v;
     const state_t * curr_state = p.state_in  + state_in_head  + (int64_t) col * S_v;
     state_t       * state_out  = p.state_dst + state_dst_head + (int64_t) col * S_v;
@@ -947,6 +948,7 @@ void ggml_cuda_gdn_sublayer_run(ggml_backend_cuda_context & ctx, const ggml_cuda
         if (ce != nullptr && (ce[0] == '1' || ce[0] == '2')) {
             ctas = ce[0] - '0';
         } else {
+            // C=2 means CTAS=2; C=4 means CTAS=1 (not four CTAs).
             // Fill MI210 104 CUs at np=1 (48*2 = 96 WGs = 92% fill); avoid peer traffic at np>=2 (>=96 WGs at CTAS=1)
             ctas = (an.H_v * an.B <= 64) ? 2 : 1;
         }

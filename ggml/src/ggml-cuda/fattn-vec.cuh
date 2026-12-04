@@ -16,7 +16,8 @@ static constexpr __device__ int ggml_cuda_fattn_vec_get_nthreads_device() {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wpass-failed"
 #endif // __clang__
-template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool fuse_combine = false> // D == head size
+template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool fuse_combine = false,
+         bool dead_skip_d256 = false> // D == head size
 __launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device(), 1)
 static __global__ void flash_attn_ext_vec(
         const char * Q_ptr,
@@ -294,6 +295,20 @@ static __global__ void flash_attn_ext_vec(
                     continue;
                 }
 #endif
+            }
+        }
+
+        // Wave 6C (GGML_HIP_Q4_WAVE6C): per-warp skip of fully -INF KV chunks for D == 256 decode. The D <= 128 skip
+        // above does not cover D = 256 (Qwen4 full attention), so at short context a single-token FA walked the whole
+        // 256-padded KV (2 serial 128-cell iterations per block, 16 blocks on 104 CUs) although only n_past cells are
+        // live. Each warp only reads/writes its own KQ slice in this loop (no block barrier), so a warp-uniform
+        // continue is exact: the skipped cells would contribute exp(-inf) = 0 and leave KQ_max/KQ_sum/VKQ unchanged.
+        if constexpr (dead_skip_d256 && ncols == 1 && D == 256) {
+            if (mask) {
+                const uint16_t m_bits = __half_as_ushort(maskh[threadIdx.y*WARP_SIZE + threadIdx.x]);
+                if (!warp_reduce_any<WARP_SIZE>(m_bits != 0xFC00u)) {
+                    continue;
+                }
             }
         }
 
@@ -792,6 +807,20 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
     const int nthreads = ggml_cuda_fattn_vec_get_nthreads_host(cc);
     const int nwarps   = nthreads / WARP_SIZE;
     fattn_kernel_t fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap>;
+#ifdef GGML_USE_HIP
+    // Wave 6C: D = 256 single-column decode skips fully masked 32-cell KV chunks (GGML_HIP_Q4_WAVE6C=0 disables).
+    // Instantiated for the same-type F16 and Q8_0 caches only, to bound the extra template instances.
+    if constexpr (D == 256 && cols_per_block == 1 && type_K == type_V &&
+                  (type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_Q8_0)) {
+        static const bool wave6c = [] {
+            const char * e = getenv("GGML_HIP_Q4_WAVE6C");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        if (wave6c && dst->src[3] != nullptr) {
+            fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, false, true>;
+        }
+    }
+#endif // GGML_USE_HIP
     const bool need_f16_K = type_K == GGML_TYPE_F16;
     const bool need_f16_V = type_V == GGML_TYPE_F16;
     constexpr size_t nbytes_shared = 0;
