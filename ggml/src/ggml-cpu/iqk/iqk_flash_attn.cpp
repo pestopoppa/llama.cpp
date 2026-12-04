@@ -30,6 +30,9 @@ extern "C" unsigned long long lb49_route_count(int z) { return g_lb49_routes[z].
 #include <unordered_set>
 #include <atomic>
 #include <cstdlib>
+#if defined(__AVX512F__)
+#include <immintrin.h>
+#endif
 
 namespace {
 inline uint32_t simple_gcd(uint32_t a, uint32_t b) {
@@ -75,6 +78,140 @@ static bool iqk_fa_balanced_split_enabled() {
     return v == 1;
 }
 
+// OPT-235: env-gated GGML_IQK_FA_MLA_MERGE_AVX512=1 (default OFF). MLA (nek2 == 1) decode split-KV:
+// (a) the post-barrier merge of the nth partials is sharded over (head, 16-col chunk) tiles instead of
+// heads (rk2=128 over 48T left a 3-vs-2 head straggler), with one global max per head, one expf weight
+// per live shard (M == -inf / S == 0 shards skipped) and a single AVX-512 FMA pass (scalar fallback);
+// (b) the split-KV gate drops from >= 4 to >= 2 KV blocks per thread (kv 4096..6143 at 48T).
+// The partial slot count stays nth. Slots get kMlaMergeSlotPad extra bytes (sized for in
+// iqk_fa_work_buffer_size under the same flag): (512+16)*128*4 is a multiple of 4 KiB, so the 48 partials
+// a merge tile reads at the same offset alias to the same cache sets (1.7x slower merge, synthetic).
+static constexpr size_t kMlaMergeSlotPad = 64;
+static bool iqk_fa_mla_merge_avx512_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_IQK_FA_MLA_MERGE_AVX512");
+        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+}
+
+namespace {
+// Partial layout per shard (size_thread bytes): R[rk2][Dv], M[rk2], S[rk2]; R is unnormalized.
+// Fills the live shards of head j with w = exp(M_s - Mt), Mt = max(max_s M_s, sink); returns false
+// when every shard is fully masked (the caller then writes zeros, as the head-strided merge does).
+inline bool mla_merge_weights(const char * rb, size_t size_thread, int Dv, int rk2, int nth, int j,
+                              const float * sinks, int * act, float * w, int & nact, float & norm) {
+    float Mmax = -INFINITY;
+    for (int s = 0; s < nth; ++s) {
+        const float * Ms = (const float *)(rb + s*size_thread) + Dv*rk2;
+        if (Ms[j] > Mmax) Mmax = Ms[j];
+    }
+    nact = 0;
+    if (Mmax == -INFINITY) return false;
+    float Mt = Mmax;
+    if (sinks && sinks[j] > Mt) Mt = sinks[j];
+    float S = 0;
+    for (int s = 0; s < nth; ++s) {
+        const float * Ms = (const float *)(rb + s*size_thread) + Dv*rk2;
+        float Sj = Ms[rk2 + j];
+        if (Ms[j] == -INFINITY || Sj == 0) continue;
+        float ws = expf(Ms[j] - Mt);
+        if (ws == 0) continue;
+        act[nact] = s; w[nact] = ws; ++nact;
+        S += ws*Sj;
+    }
+    if (sinks) S += expf(sinks[j] - Mt);
+    norm = S > 0 ? 1/S : 1;
+    return true;
+}
+// out[c0..c1) = norm * sum_a w[a] * R_{act[a]}[j][c0..c1)
+inline void mla_merge_cols(const char * rb, size_t size_thread, int Dv, int j, const int * act, const float * w,
+                           int nact, float norm, int c0, int c1, float * out) {
+    int c = c0;
+#if defined(__AVX512F__)
+    const __m512 vn = _mm512_set1_ps(norm);
+    for (; c + 64 <= c1; c += 64) {
+        // two shard-parity accumulator sets: 8 independent FMA chains over the nact shards
+        __m512 a0 = _mm512_setzero_ps(), a1 = a0, a2 = a0, a3 = a0, b0 = a0, b1 = a0, b2 = a0, b3 = a0;
+        int a = 0;
+        for (; a + 1 < nact; a += 2) {
+            const float * R = (const float *)(rb + act[a+0]*size_thread) + j*Dv + c;
+            const float * Q = (const float *)(rb + act[a+1]*size_thread) + j*Dv + c;
+            __m512 vw = _mm512_set1_ps(w[a+0]);
+            __m512 vu = _mm512_set1_ps(w[a+1]);
+            a0 = _mm512_fmadd_ps(vw, _mm512_loadu_ps(R +  0), a0);
+            a1 = _mm512_fmadd_ps(vw, _mm512_loadu_ps(R + 16), a1);
+            a2 = _mm512_fmadd_ps(vw, _mm512_loadu_ps(R + 32), a2);
+            a3 = _mm512_fmadd_ps(vw, _mm512_loadu_ps(R + 48), a3);
+            b0 = _mm512_fmadd_ps(vu, _mm512_loadu_ps(Q +  0), b0);
+            b1 = _mm512_fmadd_ps(vu, _mm512_loadu_ps(Q + 16), b1);
+            b2 = _mm512_fmadd_ps(vu, _mm512_loadu_ps(Q + 32), b2);
+            b3 = _mm512_fmadd_ps(vu, _mm512_loadu_ps(Q + 48), b3);
+        }
+        if (a < nact) {
+            const float * R = (const float *)(rb + act[a]*size_thread) + j*Dv + c;
+            __m512 vw = _mm512_set1_ps(w[a]);
+            a0 = _mm512_fmadd_ps(vw, _mm512_loadu_ps(R +  0), a0);
+            a1 = _mm512_fmadd_ps(vw, _mm512_loadu_ps(R + 16), a1);
+            a2 = _mm512_fmadd_ps(vw, _mm512_loadu_ps(R + 32), a2);
+            a3 = _mm512_fmadd_ps(vw, _mm512_loadu_ps(R + 48), a3);
+        }
+        a0 = _mm512_add_ps(a0, b0); a1 = _mm512_add_ps(a1, b1);
+        a2 = _mm512_add_ps(a2, b2); a3 = _mm512_add_ps(a3, b3);
+        _mm512_storeu_ps(out + c +  0, _mm512_mul_ps(a0, vn));
+        _mm512_storeu_ps(out + c + 16, _mm512_mul_ps(a1, vn));
+        _mm512_storeu_ps(out + c + 32, _mm512_mul_ps(a2, vn));
+        _mm512_storeu_ps(out + c + 48, _mm512_mul_ps(a3, vn));
+    }
+    for (; c < c1; c += 16) {
+        const __mmask16 m = c + 16 <= c1 ? (__mmask16)0xffff : (__mmask16)((1u << (c1 - c)) - 1);
+        __m512 a0 = _mm512_setzero_ps();
+        for (int a = 0; a < nact; ++a) {
+            const float * R = (const float *)(rb + act[a]*size_thread) + j*Dv + c;
+            a0 = _mm512_fmadd_ps(_mm512_set1_ps(w[a]), _mm512_maskz_loadu_ps(m, R), a0);
+        }
+        _mm512_mask_storeu_ps(out + c, m, _mm512_mul_ps(a0, vn));
+    }
+#else
+    for (int i = c; i < c1; ++i) out[i] = 0;
+    for (int a = 0; a < nact; ++a) {
+        const float * R = (const float *)(rb + act[a]*size_thread) + j*Dv;
+        const float wa = w[a];
+        for (int i = c; i < c1; ++i) out[i] += wa*R[i];
+    }
+    for (int i = c; i < c1; ++i) out[i] *= norm;
+#endif
+}
+// Thread ith of nth merges a contiguous range of the rk2 x ceil(Dv/16) (head, 16-col) tiles.
+inline void mla_merge_tiles(const char * rb, size_t size_thread, int Dv, int rk2, int nth, int ith,
+                            const float * sinks, float * qkv, long nb1) {
+    thread_local std::vector<int>   act;
+    thread_local std::vector<float> w;
+    if ((int)act.size() < nth) { act.resize(nth); w.resize(nth); }
+    const int64_t nch = (Dv + 15)/16;
+    const int64_t ntiles = nch*rk2;
+    int64_t t  = ntiles*ith/nth;
+    int64_t t1 = ntiles*(ith + 1)/nth;
+    while (t < t1) {
+        const int j = int(t/nch);
+        const int64_t te = std::min<int64_t>(t1, (j + 1)*nch);
+        const int c0 = int(t - j*nch)*16;
+        const int c1 = std::min<int>(Dv, int(te - j*nch)*16);
+        float * out = qkv + j*nb1/sizeof(float);
+        int nact; float norm;
+        if (!mla_merge_weights(rb, size_thread, Dv, rk2, nth, j, sinks, act.data(), w.data(), nact, norm)) {
+            std::memset(out + c0, 0, (c1 - c0)*sizeof(float));
+        } else {
+            mla_merge_cols(rb, size_thread, Dv, j, act.data(), w.data(), nact, norm, c0, c1, out);
+        }
+        t = te;
+    }
+}
+}
+
 // AKX-ALL-LB4.6: ik_llama #2442 (GQA, nek2 > 1) + #2710 (MLA/MQA, nek2 == 1) verbatim, i.e. ik master
 // c12b5ac L50-L90 without the ik-only indexer pre-block. The old formula sized the split-KV partials
 // from the untrimmed K->ne[1], while the kernel re-partitions on the nek1 the -inf range trim leaves
@@ -108,6 +245,7 @@ size_t iqk_fa_work_buffer_size(const struct ggml_tensor * dst, int nth) {
             if (nstep_k < nth) nstep_k = nth;
         }
         size_t result_size = (V->ne[0] + 16)*rk2*sizeof(float);
+        if (iqk_fa_mla_merge_avx512_enabled()) result_size += kMlaMergeSlotPad; // OPT-235 consumer pad
         size += nstep_k*result_size;
         return size;
     }
@@ -261,7 +399,8 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
     // I think it would also speed up things for GQA, but I'm leaving this for another day.
     if (neq3 == 1 && rk2 > 1 && neq1 == 1 && nth >= 1 && nek1/32 > 1 && nek2 == 1) {
         int nstep_k = nek1/32;
-        if (nstep_k >= 4*nth) {
+        const bool mla_merge = iqk_fa_mla_merge_avx512_enabled();
+        if (nstep_k >= (mla_merge ? 2 : 4)*nth) {
             LB49_ROUTE(0);
             int nstep_k_per_thread = (nstep_k + nth - 1)/nth;
             int ith_mid = nth;
@@ -283,6 +422,7 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
 
             auto work = (char *)work_buffer;
             auto size_thread = (Dv + 16)*rk2*sizeof(float);
+            if (mla_merge) size_thread += kMlaMergeSlotPad;
             auto result_buffer = work;
             auto work_this_thread = (float *)(result_buffer + ith*size_thread);
             if (!iqk_flash_attn_impl(int_type_k, int_type_v,
@@ -292,6 +432,11 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
                      work_this_thread, work_this_thread + (Dv+0)*rk2, work_this_thread + (Dv+1)*rk2)) return false;
 
             barrier(barrier_data);
+
+            if (mla_merge) {
+                mla_merge_tiles(result_buffer, size_thread, Dv, rk2, nth, ith, (const float *)sinks, qkv, nb1);
+                return true;
+            }
 
             for (int j = ith; j < rk2; j += nth) {
                 auto Racc = qkv + j*nb1/sizeof(float);
