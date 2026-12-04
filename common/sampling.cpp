@@ -898,7 +898,7 @@ llama_token common_sampler_dspark_host_argmax(struct common_sampler * gsmpl, str
         return LLAMA_TOKEN_NULL;
     }
     const auto & p = gsmpl->params;
-    if (p.mirostat != 0 || p.n_probs != 0 || p.has_logit_bias() || p.top_k <= 0 ||
+    if (p.mirostat != 0 || p.n_probs != 0 || p.has_logit_bias() || p.top_k <= 0 || p.top_k > 128 ||
         p.samplers.size() != 1 || p.samplers[0] != COMMON_SAMPLER_TYPE_TOP_K) {
         return LLAMA_TOKEN_NULL;
     }
