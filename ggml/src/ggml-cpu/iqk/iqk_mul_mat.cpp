@@ -56,6 +56,21 @@
 // For fp16/fp32 matri multiplications tiling is used to improve
 // performance.
 
+#if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
+void iqk_nvfp4_panel(int n, const void * vx, size_t bx, const DataInfo& info, int nx, int ny);
+
+static bool iqk_nvfp4_panel_enabled() {
+    static std::atomic<int> enabled{-1};
+    int value = enabled.load(std::memory_order_relaxed);
+    if (value < 0) {
+        const char * s = std::getenv("GGML_IQK_NVFP4_PANEL");
+        value = s && std::atoi(s) == 1;
+        enabled.store(value, std::memory_order_relaxed);
+    }
+    return value != 0;
+}
+#endif
+
 namespace {
 
 static bool iqk_iq4_nl_r16u_enabled() {
@@ -136,6 +151,9 @@ static inline void iqk_prefetch_nta_range(const char * base, size_t total, size_
 struct MulMat {
     std::array<mul_mat_t, IQK_MAX_NY> funcs = {};
     mul_mat_t func16 = nullptr;
+#if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
+    bool nvfp4_panel = false;
+#endif
     inline void mul_mat_NxM(int n, const void * vx, size_t bx, DataInfo& info, int nrc_x, int nrc_y) {
 #ifdef __aarch64__
         constexpr int k_x_step = 64; //8192; // Tiling does not seem to help on my M2 Max (but difference to tiling is small)
@@ -156,6 +174,14 @@ struct MulMat {
             info.cur_y = nrc_y;
             return;
         }
+#if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
+        const int panel_ny = nrc_y - info.cur_y;
+        if (nvfp4_panel && panel_ny >= 16 && panel_ny % 8 == 0 && n % 128 == 0) {
+            iqk_nvfp4_panel(n, vx, bx, info, nrc_x, panel_ny);
+            info.cur_y = nrc_y;
+            return;
+        }
+#endif
         if (func16 && nrc_y >= 16) {
             int n_step = (nrc_y - info.cur_y)/16;
             for (int ix = 0; ix < nrc_x; ix += k_x_step) {
@@ -1378,6 +1404,10 @@ bool MulMat::prepare(int typeA, int typeB, int ne00, MulMat& mm, int Ny) {
 
     (void)Ny;
 
+#if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
+    mm.nvfp4_panel = typeA == GGML_TYPE_NVFP4 && typeB == GGML_TYPE_Q8_2_X4_H &&
+        iqk_nvfp4_enabled() && iqk_nvfp4_panel_enabled();
+#endif
     switch (typeA) {
         case GGML_TYPE_F16:
         case GGML_TYPE_F32:

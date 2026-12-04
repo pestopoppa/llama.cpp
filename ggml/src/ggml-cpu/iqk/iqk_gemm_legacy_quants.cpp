@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <type_traits>
+#include <vector>
 
 #ifdef IQK_IMPLEMENT
 
@@ -5203,6 +5204,78 @@ bool iqk_convert_legacy_quants_q8_r8(int type, int n, const void * vx, size_t bx
     }
     return true;
 }
+
+#if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
+void iqk_nvfp4_panel(int n, const void * vx, size_t bx, const DataInfo& info, int nx, int ny);
+
+template <int R>
+static void iqk_nvfp4_panel_rows(int n, const void * vx, size_t bx, const DataInfo& info, int nx, int ny) {
+    struct DecodedBlock {
+        uint8_t mag[64];
+        float scales[4];
+        __mmask64 neg;
+    };
+    const int nb = n / QK_NVFP4;
+    // Reuse two decoded rows across all column slices without requantization.
+    thread_local std::vector<DecodedBlock> panel;
+    panel.resize(R * nb);
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i idx = _mm512_set_epi32(3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0);
+    for (int ix = 0; ix < nx; ix += R) {
+        for (int r = 0; r < R; ++r) {
+            const auto * x = (const block_nvfp4 *) ((const char *) vx + (ix + r) * bx);
+            for (int b = 0; b < nb; ++b) {
+                __m512i mag;
+                iqk_nvfp4_unpack_imm50(x + b, _mm512_set1_epi8(15), load_mxfp4_mag_values_512(),
+                    _mm512_set1_epi8(8), mag, panel[r * nb + b].neg);
+                _mm512_storeu_si512(panel[r * nb + b].mag, mag);
+                _mm_storeu_ps(panel[r * nb + b].scales, iqk_nvfp4_wscale4(x[b].d));
+            }
+        }
+        for (int iy = 0; iy < ny; iy += 8) {
+            auto slice = info;
+            slice.cur_y += iy;
+            Q8<8, block_q8_2_x4> q8(slice);
+            __m512 acc[R][8];
+            for (int r = 0; r < R; ++r) {
+                for (int j = 0; j < 8; ++j) acc[r][j] = _mm512_setzero_ps();
+            }
+            for (int i4 = 0; i4 < nb / 2; ++i4) {
+                alignas(16) float da[8][4];
+                for (int j = 0; j < 8; ++j) {
+                    _mm_store_ps(da[j], _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *) q8.y[j][i4].d)));
+                }
+                for (int h = 0; h < 2; ++h) {
+                    for (int r = 0; r < R; ++r) {
+                        const auto& p = panel[r * nb + 2 * i4 + h];
+                        const __m512i mag = _mm512_loadu_si512(p.mag);
+                        const __m512 vw = _mm512_permutexvar_ps(idx, _mm512_castps128_ps512(_mm_loadu_ps(p.scales)));
+                        for (int j = 0; j < 8; ++j) {
+                            const __m512i ay = _mm512_loadu_si512(q8.y[j][i4].qs + 64 * h);
+                            const __m512i d = _mm512_dpbusd_epi32(zero, mag, _mm512_mask_sub_epi8(ay, p.neg, zero, ay));
+                            acc[r][j] = _mm512_fmadd_ps(_mm512_mul_ps(vw, iqk_mxfp4_vda_pair(da[j] + 2 * h)),
+                                _mm512_cvtepi32_ps(d), acc[r][j]);
+                        }
+                    }
+                }
+            }
+            for (int r = 0; r < R; ++r) {
+                for (int j = 0; j < 8; ++j) slice.store(ix + r, j, _mm512_reduce_add_ps(acc[r][j]));
+            }
+        }
+    }
+}
+
+void iqk_nvfp4_panel(int n, const void * vx, size_t bx, const DataInfo& info, int nx, int ny) {
+    const int pairs = nx & ~1;
+    iqk_nvfp4_panel_rows<2>(n, vx, bx, info, pairs, ny);
+    if (pairs < nx) {
+        auto tail = info;
+        tail.s += pairs;
+        iqk_nvfp4_panel_rows<1>(n, (const char *) vx + pairs * bx, bx, tail, 1, ny);
+    }
+}
+#endif
 
 bool iqk_set_kernels_legacy_quants(int ne00, int typeA, int typeB, std::array<mul_mat_t, IQK_MAX_NY>& kernels, mul_mat_t& func16) {
 
