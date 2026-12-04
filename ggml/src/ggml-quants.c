@@ -359,7 +359,103 @@ void quantize_row_q5_0_ref(const float * GGML_RESTRICT x, block_q5_0 * GGML_REST
     }
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define GGML_QUANT_REF2_AVX512 1
+// OPT-143: env-gated (GGML_CPU_QUANT_REF2_AVX512=1) AVX-512 quantize_row_{q5_1,mxfp4}_ref, bit-exact vs scalar.
+static int ggml_quant_ref2_avx512_enabled(void) {
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_QUANT_REF2_AVX512");
+        __builtin_cpu_init();
+        v = (e && atoi(e) == 1 && __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")) ? 1 : 0;
+        __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+
+__attribute__((target("avx512f,avx512bw")))
+static void quantize_row_q5_1_avx512(const float * GGML_RESTRICT x, block_q5_1 * GGML_RESTRICT y, int nb) {
+    const __m512i m4 = _mm512_set1_epi32(0x0F), b4 = _mm512_set1_epi32(0x10), mff = _mm512_set1_epi32(0xFF);
+    const __m512 z = _mm512_setzero_ps();
+    for (int i = 0; i < nb; i++) {
+        const float * xb = x + i*QK5_1;
+        const __m512 a = _mm512_loadu_ps(xb), b = _mm512_loadu_ps(xb + 16);
+        const __mmask16 oa = _mm512_cmp_ps_mask(a, a, _CMP_ORD_Q), ob = _mm512_cmp_ps_mask(b, b, _CMP_ORD_Q);
+        float min = FLT_MAX, max = -FLT_MAX;
+        if (oa | ob) {
+            min = _mm512_reduce_min_ps(_mm512_min_ps(_mm512_mask_mov_ps(_mm512_set1_ps(FLT_MAX), oa, a),
+                                                     _mm512_mask_mov_ps(_mm512_set1_ps(FLT_MAX), ob, b)));
+            max = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_mask_mov_ps(_mm512_set1_ps(-FLT_MAX), oa, a),
+                                                     _mm512_mask_mov_ps(_mm512_set1_ps(-FLT_MAX), ob, b)));
+            // equal non-zero values are bit-identical; only +-0 needs scalar first-occurrence selection
+            if (min == 0.0f || max == 0.0f) {
+                const uint32_t zm = (uint32_t) _mm512_cmp_ps_mask(a, z, _CMP_EQ_OQ) | ((uint32_t) _mm512_cmp_ps_mask(b, z, _CMP_EQ_OQ) << 16);
+                const float z0 = xb[__builtin_ctz(zm)];
+                if (min == 0.0f) min = z0;
+                if (max == 0.0f) max = z0;
+            }
+        }
+        const float d  = (max - min) / ((1 << 5) - 1);
+        const float id = d ? 1.0f/d : 0.0f;
+        y[i].d = GGML_FP32_TO_FP16(d);
+        y[i].m = GGML_FP32_TO_FP16(min);
+        const __m512 vid = _mm512_set1_ps(id), vmin = _mm512_set1_ps(min), off = _mm512_set1_ps(0.5f);
+        const __m512i q0 = _mm512_and_si512(_mm512_cvttps_epi32(_mm512_add_ps(_mm512_mul_ps(_mm512_sub_ps(a, vmin), vid), off)), mff);
+        const __m512i q1 = _mm512_and_si512(_mm512_cvttps_epi32(_mm512_add_ps(_mm512_mul_ps(_mm512_sub_ps(b, vmin), vid), off)), mff);
+        const __m512i qs = _mm512_or_si512(_mm512_and_si512(q0, m4), _mm512_slli_epi32(_mm512_and_si512(q1, m4), 4));
+        _mm_storeu_si128((__m128i *) y[i].qs, _mm512_cvtepi32_epi8(qs));
+        const uint32_t qh = (uint32_t) _mm512_test_epi32_mask(q0, b4) | ((uint32_t) _mm512_test_epi32_mask(q1, b4) << 16);
+        memcpy(&y[i].qh, &qh, sizeof(qh));
+    }
+}
+
+// first-minimum-error index over kvalues_mxfp4 (strict <, NaN -> 0), as best_index_mxfp4
+__attribute__((target("avx512f,avx512bw")))
+static inline __m512i ggml_qref2_mxfp4_idx(__m512 v, float d) {
+    const __m512i sm = _mm512_set1_epi32(0x7FFFFFFF);
+    __m512 best = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(
+        _mm512_sub_ps(_mm512_set1_ps((float) kvalues_mxfp4[0]*d), v)), sm));
+    __m512i idx = _mm512_setzero_si512();
+    for (int k = 1; k < 16; k++) {
+        const __m512 err = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(
+            _mm512_sub_ps(_mm512_set1_ps((float) kvalues_mxfp4[k]*d), v)), sm));
+        const __mmask16 m = _mm512_cmp_ps_mask(err, best, _CMP_LT_OQ);
+        best = _mm512_mask_mov_ps(best, m, err);
+        idx  = _mm512_mask_mov_epi32(idx, m, _mm512_set1_epi32(k));
+    }
+    return idx;
+}
+
+__attribute__((target("avx512f,avx512bw")))
+static void quantize_row_mxfp4_avx512(const float * GGML_RESTRICT x, block_mxfp4 * GGML_RESTRICT y, int nb) {
+    const __m512i sm = _mm512_set1_epi32(0x7FFFFFFF);
+    for (int i = 0; i < nb; i++) {
+        const float * xb = x + i*QK_MXFP4;
+        const __m512 a = _mm512_loadu_ps(xb), b = _mm512_loadu_ps(xb + 16);
+        __m512 aa = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(a), sm));
+        __m512 ab = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(b), sm));
+        aa = _mm512_maskz_mov_ps(_mm512_cmp_ps_mask(a, a, _CMP_ORD_Q), aa);
+        ab = _mm512_maskz_mov_ps(_mm512_cmp_ps_mask(b, b, _CMP_ORD_Q), ab);
+        const float amax = _mm512_reduce_max_ps(_mm512_max_ps(aa, ab));
+        const uint8_t e = amax > 0.0f ? (uint8_t) (floorf(log2f(amax)) - 2 + 127) : 0;
+        const float d = GGML_E8M0_TO_FP32_HALF(e);
+        y[i].e = e;
+        const __m512i q0 = ggml_qref2_mxfp4_idx(a, d), q1 = ggml_qref2_mxfp4_idx(b, d);
+        _mm_storeu_si128((__m128i *) y[i].qs, _mm512_cvtepi32_epi8(_mm512_or_si512(q0, _mm512_slli_epi32(q1, 4))));
+    }
+}
+#pragma GCC pop_options
+#endif
+
 void quantize_row_q5_1_ref(const float * GGML_RESTRICT x, block_q5_1 * GGML_RESTRICT y, int64_t k) {
+#ifdef GGML_QUANT_REF2_AVX512
+    if (ggml_quant_ref2_avx512_enabled()) { quantize_row_q5_1_avx512(x, y, (int)(k / QK5_1)); return; }
+#endif
     const int qk = QK5_1;
 
     assert(k % qk == 0);
@@ -479,6 +575,9 @@ static inline int best_index_mxfp4(float x, float e) {
 }
 
 void quantize_row_mxfp4_ref(const float * GGML_RESTRICT x, block_mxfp4 * GGML_RESTRICT y, int64_t k) {
+#ifdef GGML_QUANT_REF2_AVX512
+    if (ggml_quant_ref2_avx512_enabled()) { quantize_row_mxfp4_avx512(x, y, (int)(k / QK_MXFP4)); return; }
+#endif
     static const int qk = QK_MXFP4;
 
     assert(k % qk == 0);
