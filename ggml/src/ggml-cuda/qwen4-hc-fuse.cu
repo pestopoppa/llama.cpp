@@ -382,29 +382,6 @@ static __device__ __forceinline__ void q4hc_down_role(const q4hc_down_args & a, 
 // quantized block is exactly quantize(dst) and dst itself is unchanged.
 static __device__ unsigned int g_q4hc_preq_cnt[Q4HC_PREQ_MAXQB];
 
-// Wave9D / Wave13C folded combine (see k_q4hc_cmix8 / k_q4hc_cmix6).
-struct q4w9_cmb_args {
-    const float * res;
-    int64_t       res_s1;  // floats
-    const float * bo;
-    const float * inj;     // [H] (nb0 == 4, T == 1)
-    float *       out;     // [E, H] contiguous (== the mix x)
-    int           has_s1;
-    float         s1, b1, s2, b2;
-    int64_t       res_s2;  // floats; Wave13C k_q4hc_cmix6 (T > 1) only
-    int64_t       bo_s2;   // floats
-    int64_t       inj_s1;  // floats
-};
-
-// SCALE(SIGMOID([SCALE(inj)]), 2): the single expression shared with k_q4hc_combine (identical codegen / contraction)
-static __device__ __forceinline__ float q4hc_cmb_w(float v, const int has_s1, const float s1, const float b1,
-                                                   const float s2, const float b2) {
-    if (has_s1) {
-        v = s1 * v + b1;                             // SCALE(inject, 1/hc)  (un-merged form only)
-    }
-    return s2 * q4hc_sigmoid(v) + b2;                // SCALE(SIGMOID(.), 2)
-}
-
 // Wave6A: the up role rebuilds lo itself from the down role's per-chunk dot partials (see q4w6_down_role).
 struct q4w6_lo_args {
     const float * part;  // [T][Rout][8] chunk partials, written by the down role of the same launch
@@ -414,11 +391,10 @@ struct q4w6_lo_args {
     int64_t       lo_ld;
 };
 
-template <ggml_type WT, int NT, bool WAIT, bool W3, bool W6 = false, bool CF = false>
+template <ggml_type WT, int NT, bool WAIT, bool W3, bool W6 = false>
 static __device__ __forceinline__ void q4hc_up_role(const q4hc_up_args & a, const int bu, q4hc_smem_up<NT> & sm,
                                                     const unsigned int * ready, const unsigned int need,
-                                                    const q4w6_lo_args * w6 = nullptr,
-                                                    const q4w9_cmb_args * cb = nullptr) {
+                                                    const q4w6_lo_args * w6 = nullptr) {
     const int tid  = threadIdx.x;
     const int lane = tid & 63;
     const int wave = tid >> 6;
@@ -436,23 +412,6 @@ static __device__ __forceinline__ void q4hc_up_role(const q4hc_up_args & a, cons
             const int s  = j / EB;
             const int e  = bu * EB + (j - s * EB);
             wr[i].load(a.W + (size_t) (s * a.E + e) * a.w_nb1, kg * 8);
-        }
-    }
-
-    // Wave13C CF: prefetch this block's combine slice, thread tid < NT*64 -> (t, s, e) = (tid / 64, l / EB,
-    // bu*EB + l % EB), l = tid % 64 (the same 64 (s, e) pairs whose xn this block stages). Down blocks never write
-    // res / bo / inj and no other up block touches this slice, so reading before the poll is safe even if res == out.
-    float cr = 0.0f, cbo = 0.0f, ci = 0.0f;
-    if constexpr (CF) {
-        static_assert(WAIT && W6, "q4hc_up_role CF: k_q4hc_cmix6 only");
-        if (tid < NT * 64) {
-            const int t = tid >> 6;
-            const int l = tid & 63;
-            const int s = l / EB;
-            const int e = bu * EB + (l - s * EB);
-            cr  = cb->res[t * cb->res_s2 + s * cb->res_s1 + e];
-            cbo = cb->bo[t * cb->bo_s2 + e];
-            ci  = cb->inj[t * cb->inj_s1 + s];
         }
     }
 
@@ -474,17 +433,6 @@ static __device__ __forceinline__ void q4hc_up_role(const q4hc_up_args & a, cons
         }
         __syncthreads();
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");  // every wave: drop stale L1 lines before reading lo / xn
-    }
-
-    if constexpr (CF) {  // every down block is past its res reads: publish the combine output (the residual)
-        if (tid < NT * 64) {
-            const int   t   = tid >> 6;
-            const int   l   = tid & 63;
-            const int   s   = l / EB;
-            const int   e   = bu * EB + (l - s * EB);
-            const float wsc = q4hc_cmb_w(ci, cb->has_s1, cb->s1, cb->b1, cb->s2, cb->b2);
-            cb->out[((size_t) t * a.H + s) * a.E + e] = __fadd_rn(cr, __fmul_rn(cbo, wsc));  // k_q4hc_combine ops
-        }
     }
 
     // stage silu(lo) (the SILU node) and this block's xn slice
@@ -682,9 +630,8 @@ static __device__ __forceinline__ void q4w6_load_x(float4 (&xv)[2][4], const flo
     }
 }
 
-template <ggml_type WT, int NT, bool W3, bool CF = false>
-static __device__ __forceinline__ void q4w6_down_role(const q4hc_down_args & a, const int bd,
-                                                      const q4w9_cmb_args * cb = nullptr) {
+template <ggml_type WT, int NT, bool W3>
+static __device__ __forceinline__ void q4w6_down_role(const q4hc_down_args & a, const int bd) {
     const int tid  = threadIdx.x;
     const int lane = tid & 63;
     const int w    = tid >> 6;
@@ -721,32 +668,7 @@ static __device__ __forceinline__ void q4w6_down_role(const q4hc_down_args & a, 
 #pragma unroll 1
     for (int t = 0; t < NT; ++t) {
         float4 xc[2][4];  // [chunk j'][k]: both chunks of this stream, token t
-        if constexpr (CF) {
-            // Wave13C: x[t, sh, :] = ADD(res, MUL(REPEAT(bo), w)) built in registers, element for element the
-            // k_q4hc_combine ops (same q4hc_cmb_w, __fadd_rn / __fmul_rn) -> bit-identical x, no global round trip.
-            // One chunk of bo at a time (16 VGPRs live, not 32): the rolled token loop keeps the weights resident.
-            const float wsc = q4hc_cmb_w(cb->inj[t * cb->inj_s1 + sh], cb->has_s1, cb->s1, cb->b1, cb->s2, cb->b2);
-            q4w6_load_x(xc, cb->res + t * cb->res_s2 + sh * cb->res_s1 + lane * 8);
-            const float * bp = cb->bo + t * cb->bo_s2 + lane * 8;
-#pragma unroll
-            for (int jj = 0; jj < 2; ++jj) {
-#pragma unroll
-                for (int h = 0; h < 2; ++h) {
-                    const float4 * bq = (const float4 *) (bp + jj * 1024 + h * 512);
-#pragma unroll
-                    for (int q = 0; q < 2; ++q) {
-                        const float4 b4 = bq[q];
-                        float4 &     x4 = xc[jj][2 * h + q];
-                        x4.x = __fadd_rn(x4.x, __fmul_rn(b4.x, wsc));
-                        x4.y = __fadd_rn(x4.y, __fmul_rn(b4.y, wsc));
-                        x4.z = __fadd_rn(x4.z, __fmul_rn(b4.z, wsc));
-                        x4.w = __fadd_rn(x4.w, __fmul_rn(b4.w, wsc));
-                    }
-                }
-            }
-        } else {
-            q4w6_load_x(xc, xs + t * a.x_s2);
-        }
+        q4w6_load_x(xc, xs + t * a.x_s2);
         float ssc[2];
 #pragma unroll
         for (int jj = 0; jj < 2; ++jj) {  // per-chunk sum of squares: same lane mapping / order as q4hc_down_role
@@ -824,41 +746,6 @@ void k_q4hc_mix6(const q4hc_down_args da, const q4hc_up_args ua, const int n_dow
     } else {
         const q4w6_lo_args la = { g_q4w6_part, da.Rout, da.s_lo, da.b_lo, da.lo, da.lo_ld };
         q4hc_up_role<WT, NT, true, W3, true>(ua, b - n_down, sm, &sync[64], (unsigned int) n_down, &la);
-    }
-    if (threadIdx.x == 0) {
-        const unsigned int f = atomicAdd(&sync[128], 1u);
-        if (f == (unsigned int) (n_down + n_up - 1)) {  // last block out: every spinner has passed
-            atomicExch(&sync[0], 0u);
-            atomicExch(&sync[64], 0u);
-            atomicExch(&sync[128], 0u);
-        }
-    }
-}
-
-// Wave13C (GGML_HIP_Q4_CMIX6): k_q4hc_combine (plain, any T <= 8) + k_q4hc_mix6 in one launch. Same grid, sync words,
-// role split and outputs as k_q4hc_mix6, plus the combine dst (== the mix x): the down role builds x[t] from
-// res / bo / inj in registers, up block bu stores x[t, s, bu*EB .. bu*EB + EB-1] for all (t, s) after its poll.
-template <ggml_type WT, int NT, bool W3>
-__launch_bounds__(Q4HC_NTH) __attribute__((amdgpu_waves_per_eu(4))) static __global__
-void k_q4hc_cmix6(const q4hc_down_args da, const q4hc_up_args ua, const int n_down, const int n_up, const q4w9_cmb_args cb) {
-    __shared__ q4hc_smem_up<NT> sm;
-    __shared__ int              role;
-    unsigned int * sync = g_q4w6_sync;
-    if (threadIdx.x == 0) {
-        role = (int) atomicAdd(&sync[0], 1u);
-    }
-    __syncthreads();
-    const int b = role;
-    if (b < n_down) {
-        q4w6_down_role<WT, NT, W3, true>(da, b, &cb);
-        __threadfence();  // every thread's part / xn stores reach L2 before the release below
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            __hip_atomic_fetch_add(&sync[64], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-        }
-    } else {
-        const q4w6_lo_args la = { g_q4w6_part, da.Rout, da.s_lo, da.b_lo, da.lo, da.lo_ld };
-        q4hc_up_role<WT, NT, true, W3, true, true>(ua, b - n_down, sm, &sync[64], (unsigned int) n_down, &la, &cb);
     }
     if (threadIdx.x == 0) {
         const unsigned int f = atomicAdd(&sync[128], 1u);
@@ -1021,6 +908,24 @@ static __device__ __forceinline__ q4w10_pair q4w10_dot2(const q4hc_wg<GGML_TYPE_
 // up role:   block bu stores x[s, 32 bu .. 32 bu + 31] for all s to `out` (the combine dst) AFTER its poll: every down
 //            block has finished reading res by then, so an exact res == out alias (in-place residual) is safe; each
 //            up block reads and writes only its own disjoint slice, so up blocks never race with each other.
+struct q4w9_cmb_args {
+    const float * res;
+    int64_t       res_s1;  // floats
+    const float * bo;
+    const float * inj;     // [H] (nb0 == 4, T == 1)
+    float *       out;     // [E, H] contiguous (== the mix x)
+    int           has_s1;
+    float         s1, b1, s2, b2;
+};
+
+// SCALE(SIGMOID([SCALE(inj)]), 2): the single expression shared with k_q4hc_combine (identical codegen / contraction)
+static __device__ __forceinline__ float q4hc_cmb_w(float v, const int has_s1, const float s1, const float b1,
+                                                   const float s2, const float b2) {
+    if (has_s1) {
+        v = s1 * v + b1;                             // SCALE(inject, 1/hc)  (un-merged form only)
+    }
+    return s2 * q4hc_sigmoid(v) + b2;                // SCALE(SIGMOID(.), 2)
+}
 
 // q4w6_down_role at NT == 1 (same lane mapping, FMA chains, butterflies and chunk-order sums).
 template <ggml_type WT, bool CF, bool W10, bool W12>
@@ -1500,54 +1405,6 @@ static void q4hc_launch_mix6(const ggml_cuda_q4hc_anchor & an, ggml_tensor * dst
     }
 }
 
-// Wave13C launch (2 <= T <= 8, Wave6A shape contract): same grid as q4hc_launch_mix6. false: weight type not covered.
-template <ggml_type WT, int NT>
-static bool q4hc_launch_cmix6_t(const ggml_cuda_q4hc_anchor & an, ggml_tensor * dst, cudaStream_t stream, bool w3,
-                                const q4w9_cmb_args & cb) {
-    if constexpr (WT == GGML_TYPE_Q8_0 && NT <= 6) {
-        // Q8_0 at NT 2..6 spills 4-8 VGPRs at the 128-VGPR / 4-wave cap: not instantiated, caller runs the
-        // deferred combine + k_q4hc_mix6 (bit-identical, one extra launch).
-        GGML_UNUSED(an); GGML_UNUSED(dst); GGML_UNUSED(stream); GGML_UNUSED(w3); GGML_UNUSED(cb);
-        return false;
-    } else {
-    const unsigned nd = (unsigned) (an.H * ((an.Rout + Q4W6_DR - 1) / Q4W6_DR)), nu = q4hc_n_up(an);
-    const q4hc_up_args ua = q4hc_make_up(an, dst);  // aq / ad stay nullptr (T > 1)
-    if constexpr (q4hc_w3_inst<WT, NT>) {
-        if (w3) {
-            k_q4hc_cmix6<WT, NT, true><<<nd + nu, Q4HC_NTH, 0, stream>>>(q4hc_make_down(an), ua, (int) nd, (int) nu, cb);
-            return true;
-        }
-    }
-    k_q4hc_cmix6<WT, NT, false><<<nd + nu, Q4HC_NTH, 0, stream>>>(q4hc_make_down(an), ua, (int) nd, (int) nu, cb);
-    return true;
-    }
-}
-
-template <ggml_type WT>
-static bool q4hc_launch_cmix6_wt(const ggml_cuda_q4hc_anchor & an, ggml_tensor * dst, cudaStream_t stream, bool w3,
-                                 const q4w9_cmb_args & cb) {
-    switch (an.T) {
-        case 2: return q4hc_launch_cmix6_t<WT, 2>(an, dst, stream, w3, cb);
-        case 3: return q4hc_launch_cmix6_t<WT, 3>(an, dst, stream, w3, cb);
-        case 4: return q4hc_launch_cmix6_t<WT, 4>(an, dst, stream, w3, cb);
-        case 5: return q4hc_launch_cmix6_t<WT, 5>(an, dst, stream, w3, cb);
-        case 6: return q4hc_launch_cmix6_t<WT, 6>(an, dst, stream, w3, cb);
-        case 7: return q4hc_launch_cmix6_t<WT, 7>(an, dst, stream, w3, cb);
-        case 8: return q4hc_launch_cmix6_t<WT, 8>(an, dst, stream, w3, cb);
-        default: return false;
-    }
-}
-
-static bool q4hc_launch_cmix6(const ggml_cuda_q4hc_anchor & an, ggml_tensor * dst, cudaStream_t stream, bool w3,
-                              const q4w9_cmb_args & cb) {
-    switch (an.w_down->type) {  // F32 (not shipped) is mix1-only: not covered
-        case GGML_TYPE_BF16: return q4hc_launch_cmix6_wt<GGML_TYPE_BF16>(an, dst, stream, w3, cb);
-        case GGML_TYPE_F16:  return q4hc_launch_cmix6_wt<GGML_TYPE_F16>(an, dst, stream, w3, cb);
-        case GGML_TYPE_Q8_0: return q4hc_launch_cmix6_wt<GGML_TYPE_Q8_0>(an, dst, stream, w3, cb);
-        default: return false;
-    }
-}
-
 // Q8_0 mix8: direct SDWA decode, paired FP32 rows, and one sigmoid stage.
 static bool q4hc_wave10a() {
     static const bool v = q4hc_env_int("GGML_HIP_Q4_WAVE10A", 1) != 0;
@@ -1675,28 +1532,6 @@ static bool q4hc_wave9d() {
     return v;
 }
 
-// GGML_HIP_Q4_CMIX6 default 1: extend the Wave9D fold to 2 <= T <= 8 via k_q4hc_cmix6 (needs
-// COMBINE_MIX_FUSE=1). Bit-identical outputs; part of ggml_cuda_q4hc_mode_sig (it changes the plan / launch count).
-static bool q4hc_cmix6() {
-    static const bool v = q4hc_env_int("GGML_HIP_Q4_CMIX6", 1) != 0;
-    return v;
-}
-
-static q4w9_cmb_args q4hc_make_cmb(const ggml_cuda_q4hc_anchor & can, ggml_tensor * cdst) {
-    q4w9_cmb_args cb;
-    cb.res    = (const float *) can.res->data;
-    cb.res_s1 = (int64_t) (can.res->nb[1] / sizeof(float));
-    cb.res_s2 = (int64_t) (can.res->nb[2] / sizeof(float));
-    cb.bo     = (const float *) can.bo->data;
-    cb.bo_s2  = (int64_t) (can.bo->nb[2] / sizeof(float));
-    cb.inj    = (const float *) can.inj->data;
-    cb.inj_s1 = (int64_t) (can.inj->nb[1] / sizeof(float));
-    cb.out    = (float *) cdst->data;
-    cb.has_s1 = can.has_s1 ? 1 : 0;
-    cb.s1 = can.s1; cb.b1 = can.b1; cb.s2 = can.s2; cb.b2 = can.b2;
-    return cb;
-}
-
 static void q4hc_run_combine(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_q4hc_anchor & an);
 
 // cdst / can: the folded combine (its dst is an.x), or nullptr. If the fused k_q4hc_cmix8 cannot run for this anchor,
@@ -1727,16 +1562,15 @@ static void q4hc_run_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst, con
         if (q4hc_wave6a() && q4hc_wave6a_ok(an)) {
             const bool m8 = w3 && q4hc_wave8a() && an.T == 1 && an.R == Q4W8_R;
             if (m8 && can && !can->experts && can->T == 1 && can->E == an.E && can->H == an.H) {
-                const q4w9_cmb_args cb = q4hc_make_cmb(*can, cdst);
+                q4w9_cmb_args cb;
+                cb.res    = (const float *) can->res->data;
+                cb.res_s1 = (int64_t) (can->res->nb[1] / sizeof(float));
+                cb.bo     = (const float *) can->bo->data;
+                cb.inj    = (const float *) can->inj->data;
+                cb.out    = (float *) cdst->data;
+                cb.has_s1 = can->has_s1 ? 1 : 0;
+                cb.s1 = can->s1; cb.b1 = can->b1; cb.s2 = can->s2; cb.b2 = can->b2;
                 if (q4hc_launch_mix8(an, dst, stream, aq, ad, &cb)) {
-                    CUDA_CHECK(cudaGetLastError());
-                    return;
-                }
-            }
-            if (q4hc_cmix6() && an.T > 1 && can && !can->experts && can->T == an.T && can->E == an.E &&
-                    can->H == an.H && ggml_is_contiguous(cdst) && can->inj->nb[0] == sizeof(float) &&
-                    can->inj->nb[1] % sizeof(float) == 0) {
-                if (q4hc_launch_cmix6(an, dst, stream, w3, q4hc_make_cmb(*can, cdst))) {
                     CUDA_CHECK(cudaGetLastError());
                     return;
                 }
@@ -1867,7 +1701,6 @@ static const ggml_cuda_q4hc_opts & q4hc_opts() {
         const int t = q4hc_env_int("GGML_HIP_Q4_HC_FUSE_MAX_T", 8);
         o.max_t    = t < 1 ? 1 : (t > 8 ? 8 : t);
         o.fold     = q4hc_wave9d() && o.mix && o.combine;
-        o.fold_t   = o.fold && q4hc_cmix6();
         return o;
     }();
     return opts;
@@ -1878,8 +1711,7 @@ int ggml_cuda_q4hc_mode_sig() {
     return (q4hc_mode() & 0xF) | ((o.allow_q8 ? 1 : 0) << 4) | ((int) o.max_t << 5) | ((q4hc_onepass() ? 1 : 0) << 9) | ((o.wave2b ? 1 : 0) << 10) |
            ((q4hc_wave3a() ? 1 : 0) << 11) | ((o.wave3b ? 1 : 0) << 12) |
            ((q4hc_wave6a() ? 1 : 0) << 13) | ((q4hc_wave8a() ? 1 : 0) << 14) |
-           ((q4hc_opts().fold ? 1 : 0) << 15) | ((q4hc_wave10a() ? 1 : 0) << 16) | ((q4hc_wave12b() ? 1 : 0) << 17) |
-           ((q4hc_opts().fold_t ? 1 : 0) << 18);
+           ((q4hc_opts().fold ? 1 : 0) << 15) | ((q4hc_wave10a() ? 1 : 0) << 16) | ((q4hc_wave12b() ? 1 : 0) << 17);
 }
 
 void ggml_cuda_q4hc_add_alloc_deps(ggml_cgraph * cgraph, void (*add_alloc_dep)(void *, ggml_tensor *, ggml_tensor *),
