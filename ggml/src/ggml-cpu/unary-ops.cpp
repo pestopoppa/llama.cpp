@@ -324,9 +324,51 @@ void ggml_compute_forward_sigmoid(const ggml_compute_params * params, ggml_tenso
     unary_op<op_sigmoid>(params, dst);
 }
 
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+static bool ggml_cpu_tanh_avx512_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_TANH_AVX512");
+        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+}
+
+static void ggml_vec_tanh_f32_avx512(const int n, float * y, const float * x) {
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512 sign = _mm512_set1_ps(-0.0f);
+    const __m512 nine = _mm512_set1_ps(9.0f);
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m512 vx = _mm512_loadu_ps(x + i);
+        const __m512 ax = _mm512_andnot_ps(sign, vx);
+        const __m512 bounded = _mm512_min_ps(ax, nine);
+        const __m512 e = ggml_v_expf(_mm512_mul_ps(_mm512_set1_ps(-2.0f), bounded));
+        __m512 r = _mm512_div_ps(_mm512_sub_ps(one, e), _mm512_add_ps(one, e));
+        r = _mm512_mask_mov_ps(r, _mm512_cmp_ps_mask(ax, nine, _CMP_GE_OQ), one);
+        r = _mm512_or_ps(r, _mm512_and_ps(vx, sign));
+        r = _mm512_mask_mov_ps(r, _mm512_cmp_ps_mask(ax, _mm512_setzero_ps(), _CMP_EQ_OQ), vx);
+        r = _mm512_mask_mov_ps(r, _mm512_cmp_ps_mask(vx, vx, _CMP_UNORD_Q), vx);
+        _mm512_storeu_ps(y + i, r);
+    }
+    for (; i < n; ++i) {
+        y[i] = tanhf(x[i]);
+    }
+}
+#endif
+
 void ggml_compute_forward_tanh(const ggml_compute_params * params, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
 
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    if (!params->use_ref && ggml_cpu_tanh_avx512_enabled() && src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous_rows(src0) && ggml_is_contiguous_rows(dst) && ggml_are_same_shape(src0, dst)) {
+        apply_unary_op_rowfn<ggml_vec_tanh_f32_avx512>(params, dst);
+        return;
+    }
+#endif
     if (ggml_vec_tanh_enabled() && src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
             ggml_is_contiguous_rows(src0) && ggml_is_contiguous_rows(dst) && ggml_are_same_shape(src0, dst)) {
         apply_unary_op_rowfn<ggml_vec_tanh_f32>(params, dst);
