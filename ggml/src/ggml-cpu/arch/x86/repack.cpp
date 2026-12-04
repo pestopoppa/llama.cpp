@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstdlib> // for qsort
 #include <cstdio>  // for GGML_ASSERT
+#include <atomic>
 
 #define GGML_CPU_CLANG_WORKAROUND
 #include "../../repack.h"
@@ -177,6 +178,136 @@ static inline __m256i mul_sum_i8_pairs_acc_int32x8(const __m256i acc, const __m2
 }
 #endif
 
+// OPT-253: GGML_CPU_REPACK_Q8_ZMM_4ROW=1 (default OFF) -- AVX-512F+BW+DQ 4-row Q8_0/Q8_K matrix quantizer/packer.
+// Bit-identical to the AVX2 paths below: same fp32 scale math (127/max, max/127, 1/iscale), ties-to-even
+// rounding, int32->int16->int8 signed saturation, FP16 scale conversion, Q8_K sign rule (negative iscale iff
+// +amax occurs in the super-block), byte layout and interleaved bsums.
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__)
+static bool opt253_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * s = getenv("GGML_CPU_REPACK_Q8_ZMM_4ROW");
+        v = s && s[0] == '1' && s[1] == '\0';
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+// Quantize 16 floats of each of 4 rows and emit the 4x8 interleaved 64-byte group:
+// r0[0:8] r1[0:8] r2[0:8] r3[0:8] r0[8:16] r1[8:16] r2[8:16] r3[8:16].
+// Returns the packed (pre-permute) bytes: 128-bit lane l = r0[4l:4l+4] r1[..] r2[..] r3[..].
+static inline __m512i opt253_quant16x4(__m512 a0, __m512 a1, __m512 a2, __m512 a3,
+                                        __m512 s0, __m512 s1, __m512 s2, __m512 s3, int8_t * dst) {
+    const int rnd = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
+    const __m512i i0 = _mm512_cvt_roundps_epi32(_mm512_mul_ps(a0, s0), rnd);
+    const __m512i i1 = _mm512_cvt_roundps_epi32(_mm512_mul_ps(a1, s1), rnd);
+    const __m512i i2 = _mm512_cvt_roundps_epi32(_mm512_mul_ps(a2, s2), rnd);
+    const __m512i i3 = _mm512_cvt_roundps_epi32(_mm512_mul_ps(a3, s3), rnd);
+    const __m512i p  = _mm512_packs_epi16(_mm512_packs_epi32(i0, i1), _mm512_packs_epi32(i2, i3));
+    // dword 4*d + r holds row r bytes [4d, 4d+4); output dword order: (r0 d0,d1)(r1 d0,d1)..(r3 d2,d3)
+    const __m512i perm = _mm512_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7, 8, 12, 9, 13, 10, 14, 11, 15);
+    _mm512_storeu_si512((void *) dst, _mm512_permutexvar_epi32(perm, p));
+    return p;
+}
+
+static void opt253_quantize_mat_q8_0_4x8(const float * GGML_RESTRICT x, block_q8_0x4 * GGML_RESTRICT y, int64_t k, int nb) {
+    const float * x0 = x;
+    const float * x1 = x + k;
+    const float * x2 = x + 2 * k;
+    const float * x3 = x + 3 * k;
+    for (int i = 0; i < nb; i++) {
+        const __m512 a0 = _mm512_loadu_ps(x0 + i * 32), b0 = _mm512_loadu_ps(x0 + i * 32 + 16);
+        const __m512 a1 = _mm512_loadu_ps(x1 + i * 32), b1 = _mm512_loadu_ps(x1 + i * 32 + 16);
+        const __m512 a2 = _mm512_loadu_ps(x2 + i * 32), b2 = _mm512_loadu_ps(x2 + i * 32 + 16);
+        const __m512 a3 = _mm512_loadu_ps(x3 + i * 32), b3 = _mm512_loadu_ps(x3 + i * 32 + 16);
+        const __m512 m0 = _mm512_max_ps(_mm512_abs_ps(a0), _mm512_abs_ps(b0));
+        const __m512 m1 = _mm512_max_ps(_mm512_abs_ps(a1), _mm512_abs_ps(b1));
+        const __m512 m2 = _mm512_max_ps(_mm512_abs_ps(a2), _mm512_abs_ps(b2));
+        const __m512 m3 = _mm512_max_ps(_mm512_abs_ps(a3), _mm512_abs_ps(b3));
+        // transpose-reduce: lane r of u = row r partials
+        const __m512 t01 = _mm512_max_ps(_mm512_shuffle_f32x4(m0, m1, 0x44), _mm512_shuffle_f32x4(m0, m1, 0xEE));
+        const __m512 t23 = _mm512_max_ps(_mm512_shuffle_f32x4(m2, m3, 0x44), _mm512_shuffle_f32x4(m2, m3, 0xEE));
+        __m512 u = _mm512_max_ps(_mm512_shuffle_f32x4(t01, t23, 0x88), _mm512_shuffle_f32x4(t01, t23, 0xDD));
+        u = _mm512_max_ps(u, _mm512_permute_ps(u, 0x4E));
+        u = _mm512_max_ps(u, _mm512_permute_ps(u, 0xB1)); // every dword of lane r = amax(row r)
+        const __m128 mx = _mm512_castps512_ps128(_mm512_permutexvar_ps(_mm512_setr_epi32(0, 4, 8, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), u));
+        const __m128 d  = _mm_div_ps(mx, _mm_set1_ps(127.f));
+#if defined(__F16C__)
+        _mm_storel_epi64((__m128i *) y[i].d, _mm_cvtps_ph(d, _MM_FROUND_TO_NEAREST_INT));
+#else
+        float dd[4];
+        _mm_storeu_ps(dd, d);
+        for (int r = 0; r < 4; r++) y[i].d[r] = GGML_CPU_FP32_TO_FP16(dd[r]);
+#endif
+        const __mmask16 nz = _mm512_cmp_ps_mask(u, _mm512_setzero_ps(), _CMP_NEQ_UQ);
+        const __m512 id = _mm512_maskz_div_ps(nz, _mm512_set1_ps(127.f), u);
+        const __m512 s0 = _mm512_shuffle_f32x4(id, id, 0x00);
+        const __m512 s1 = _mm512_shuffle_f32x4(id, id, 0x55);
+        const __m512 s2 = _mm512_shuffle_f32x4(id, id, 0xAA);
+        const __m512 s3 = _mm512_shuffle_f32x4(id, id, 0xFF);
+        opt253_quant16x4(a0, a1, a2, a3, s0, s1, s2, s3, y[i].qs);
+        opt253_quant16x4(b0, b1, b2, b3, s0, s1, s2, s3, y[i].qs + 64);
+    }
+}
+
+static inline float opt253_q8k_iscale(const float * GGML_RESTRICT xr) {
+    __m512 mabs = _mm512_setzero_ps();
+    __m512 msgn = _mm512_set1_ps(-INFINITY);
+    for (int j = 0; j < QK_K; j += 32) {
+        const __m512 v0 = _mm512_loadu_ps(xr + j);
+        const __m512 v1 = _mm512_loadu_ps(xr + j + 16);
+        mabs = _mm512_max_ps(mabs, _mm512_max_ps(_mm512_abs_ps(v0), _mm512_abs_ps(v1)));
+        msgn = _mm512_max_ps(msgn, _mm512_max_ps(v0, v1));
+    }
+    const float amax = _mm512_reduce_max_ps(mabs);
+    if (amax == 0.0f) {
+        return 0.0f;
+    }
+    // AVX2 path: iscale = -127/amax iff some element equals +amax, i.e. iff max(x) == amax
+    return _mm512_reduce_max_ps(msgn) == amax ? -127.f / amax : 127.f / amax;
+}
+
+static void opt253_quantize_mat_q8_K_4x8(const float * GGML_RESTRICT x, block_q8_Kx4 * GGML_RESTRICT y, int64_t k, int nb) {
+    const __m512i ones8  = _mm512_set1_epi8(1);
+    const __m512i ones16 = _mm512_set1_epi16(1);
+    // u dword 4*s + r -> bsums order 4*r + s
+    const __m512i bperm = _mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+    for (int i = 0; i < nb; i++) {
+        const float * x0 = x + i * QK_K;
+        const float * x1 = x0 + k;
+        const float * x2 = x0 + 2 * k;
+        const float * x3 = x0 + 3 * k;
+        float isc[4];
+        isc[0] = opt253_q8k_iscale(x0);
+        isc[1] = opt253_q8k_iscale(x1);
+        isc[2] = opt253_q8k_iscale(x2);
+        isc[3] = opt253_q8k_iscale(x3);
+        for (int r = 0; r < 4; r++) {
+            y[i].d[r] = isc[r] != 0.0f ? 1 / isc[r] : 0;
+        }
+        const __m512 s0 = _mm512_set1_ps(isc[0]);
+        const __m512 s1 = _mm512_set1_ps(isc[1]);
+        const __m512 s2 = _mm512_set1_ps(isc[2]);
+        const __m512 s3 = _mm512_set1_ps(isc[3]);
+        for (int q = 0; q < 4; q++) {
+            __m512i A[4];
+            for (int s = 0; s < 4; s++) {
+                const int e = q * 64 + s * 16;
+                const __m512i p = opt253_quant16x4(_mm512_loadu_ps(x0 + e), _mm512_loadu_ps(x1 + e),
+                                                   _mm512_loadu_ps(x2 + e), _mm512_loadu_ps(x3 + e),
+                                                   s0, s1, s2, s3, y[i].qs + e * 4);
+                A[s] = _mm512_madd_epi16(_mm512_maddubs_epi16(ones8, p), ones16); // lane l dword r
+            }
+            const __m512i t01 = _mm512_add_epi32(_mm512_shuffle_i32x4(A[0], A[1], 0x44), _mm512_shuffle_i32x4(A[0], A[1], 0xEE));
+            const __m512i t23 = _mm512_add_epi32(_mm512_shuffle_i32x4(A[2], A[3], 0x44), _mm512_shuffle_i32x4(A[2], A[3], 0xEE));
+            const __m512i u   = _mm512_add_epi32(_mm512_shuffle_i32x4(t01, t23, 0x88), _mm512_shuffle_i32x4(t01, t23, 0xDD));
+            _mm256_storeu_si256((__m256i *)(y[i].bsums + 16 * q), _mm512_cvtepi32_epi16(_mm512_permutexvar_epi32(bperm, u)));
+        }
+    }
+}
+#endif // __AVX512F__ && __AVX512BW__ && __AVX512DQ__
+
 void ggml_quantize_mat_q8_0_4x8(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
     assert(QK8_0 == 32);
     assert(k % QK8_0 == 0);
@@ -184,6 +315,12 @@ void ggml_quantize_mat_q8_0_4x8(const float * GGML_RESTRICT x, void * GGML_RESTR
 
     block_q8_0x4 * GGML_RESTRICT y = (block_q8_0x4 *) vy;
 
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__)
+    if (opt253_enabled()) {
+        opt253_quantize_mat_q8_0_4x8(x, y, k, nb);
+        return;
+    }
+#endif
 #if defined(__AVX2__) || defined(__AVX__)
     float id[4];
     __m256 srcv[4][4];
@@ -296,6 +433,12 @@ void ggml_quantize_mat_q8_K_4x8(const float * GGML_RESTRICT x, void * GGML_RESTR
 
     block_q8_Kx4 * GGML_RESTRICT y = (block_q8_Kx4 *) vy;
 
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__)
+    if (opt253_enabled()) {
+        opt253_quantize_mat_q8_K_4x8(x, y, k, nb);
+        return;
+    }
+#endif
 #if defined(__AVX2__)
     float iscale[4];
     __m256 srcv[4][32];
