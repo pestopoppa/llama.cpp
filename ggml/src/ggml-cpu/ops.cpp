@@ -15590,6 +15590,7 @@ static inline float ggml_fa_w66_score_row(float * x, int KV, int kv_tile, float 
         const __m512 vcap   = _mm512_set1_ps(softcap);
         const __m512 ninf   = _mm512_set1_ps(-INFINITY);
         __m512 vmax = ninf;
+        __mmask16 has_nan = 0;
         for (int tk = 0; tk < KV; tk += 16) {
             __m512 v = _mm512_mul_ps(_mm512_loadu_ps(x + tk), vscale);
             if (tk + 16 > kv_tile) {
@@ -15604,7 +15605,14 @@ static inline float ggml_fa_w66_score_row(float * x, int KV, int kv_tile, float 
                 v = _mm512_add_ps(v, _mm512_loadu_ps(mrow + tk));
             }
             _mm512_storeu_ps(x + tk, v);
+            has_nan |= _mm512_cmp_ps_mask(v, v, _CMP_UNORD_Q);
             vmax = _mm512_max_ps(vmax, v);
+        }
+        if (has_nan) {
+            // MAX is order-dependent for NaNs; preserve the reference's left-to-right scan.
+            float m;
+            ggml_vec_max_f32(KV, &m, x);
+            return m;
         }
         return _mm512_reduce_max_ps(vmax);
     }
