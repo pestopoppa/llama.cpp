@@ -17803,7 +17803,7 @@ static void ggml_compute_forward_ssm_scan_f32(
                                 const __m512 vC = _mm512_maskz_loadu_ps(m, C  + i0 + g*nc);
                                 const __m512 vs = _mm512_maskz_loadu_ps(m, s0 + i0 + ii*nc);
                                 const __m512 st = _mm512_fmadd_ps(vs, ggml_v_expf(_mm512_mul_ps(vdt, vA)), _mm512_mul_ps(vB, vxdt));
-                                acc = _mm512_fmadd_ps(st, vC, acc);
+                                acc = _mm512_mask3_fmadd_ps(st, vC, acc, m);
                                 _mm512_mask_storeu_ps(s + i0 + ii*nc, m, st);
                             }
                             y[ii] = _mm512_reduce_add_ps(acc);
