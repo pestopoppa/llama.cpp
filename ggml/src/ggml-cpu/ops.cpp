@@ -1740,6 +1740,32 @@ void ggml_compute_forward_sum(
 
 // ggml_compute_forward_cumsum
 
+#if defined(__AVX512F__)
+static inline void ggml_cumsum_f32_avx512(const int64_t n, float * dst, const float * src) {
+    const __m512i idx1 = _mm512_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14);
+    const __m512i idx2 = _mm512_setr_epi32(0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13);
+    const __m512i idx4 = _mm512_setr_epi32(0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11);
+    const __m512i idx8 = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7);
+    __m512 carry = _mm512_setzero_ps();
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m512 v = _mm512_loadu_ps(src + i);
+        v = _mm512_mask_add_ps(v, 0xfffe, v, _mm512_permutexvar_ps(idx1, v));
+        v = _mm512_mask_add_ps(v, 0xfffc, v, _mm512_permutexvar_ps(idx2, v));
+        v = _mm512_mask_add_ps(v, 0xfff0, v, _mm512_permutexvar_ps(idx4, v));
+        v = _mm512_mask_add_ps(v, 0xff00, v, _mm512_permutexvar_ps(idx8, v));
+        v = _mm512_add_ps(v, carry);
+        _mm512_storeu_ps(dst + i, v);
+        carry = _mm512_permutexvar_ps(_mm512_set1_epi32(15), v);
+    }
+    float sum = _mm_cvtss_f32(_mm512_castps512_ps128(carry));
+    for (; i < n; ++i) {
+        sum += src[i];
+        dst[i] = sum;
+    }
+}
+#endif
+
 static void ggml_compute_forward_cumsum_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -1758,6 +1784,10 @@ static void ggml_compute_forward_cumsum_f32(
 
     const auto [ir0, ir1] = get_thread_range(params, src0);
 
+#if defined(__AVX512F__)
+    static std::atomic<int> cached{-1};
+    const bool avx512 = ne00 >= 32 && !params->use_ref && ggml_opt_enabled(cached, "GGML_CPU_CUMSUM_AVX512");
+#endif
     for (int64_t ir = ir0; ir < ir1; ++ir) {
         const int64_t i03 = ir/(ne02*ne01);
         const int64_t i02 = (ir - i03*ne02*ne01)/ne01;
@@ -1766,7 +1796,14 @@ static void ggml_compute_forward_cumsum_f32(
         float * src_row = (float *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
         float * dst_row = (float *) ((char *) dst->data  + i01*nb1  + i02*nb2  + i03*nb3);
 
-        ggml_vec_cumsum_f32(ne00, dst_row, src_row);
+#if defined(__AVX512F__)
+        if (avx512) {
+            ggml_cumsum_f32_avx512(ne00, dst_row, src_row);
+        } else
+#endif
+        {
+            ggml_vec_cumsum_f32(ne00, dst_row, src_row);
+        }
     }
 }
 
