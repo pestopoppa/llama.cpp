@@ -10,6 +10,7 @@
 #include "unary-ops.h"
 #include "vec.h"
 #include "get-rows-iq-avx512.h" // OPT-92
+#include "argsort-avx512.h" // OPT-155
 #ifdef GGML_IQK_FLASH_ATTENTION
 #include "iqk/iqk_mul_mat.h" // AKX-ALL-LB4: iqk_flash_attn_noalibi
 #include <functional>
@@ -12879,10 +12880,25 @@ static void ggml_compute_forward_argsort_f32(
         return s == nullptr || atoi(s) != 0;
     }();
 
+#if defined(__AVX512F__)
+    // OPT-155: AVX-512 bitonic network on (key<<32|idx) u64; bit-identical to the stable radix path.
+    static std::atomic<int> argsort_avx512_cached{-1};
+    const bool argsort_avx512 = ne0 <= 512 && !params->use_ref &&
+        (order == GGML_SORT_ORDER_ASC || order == GGML_SORT_ORDER_DESC) &&
+        ggml_opt_enabled(argsort_avx512_cached, "GGML_CPU_ARGSORT_AVX512");
+#endif
+
     for (int64_t i = ith; i < nr; i += nth) {
         const float * src_data = (float *)((char *) src0->data + i*nb01);
 
         int32_t * dst_data = (int32_t *)((char *) dst->data + i*nb1);
+
+#if defined(__AVX512F__)
+        if (argsort_avx512 &&
+            ggml_argsort_f32_avx512(src_data, dst_data, ne0, order == GGML_SORT_ORDER_DESC)) {
+            continue;
+        }
+#endif
 
         // Wave 23C: branchless 8-bit LSB radix sort on (order_preserving_f32_key, idx) for router-sized rows (32..1024).
         if (argsort_radix_on && ne0 >= 32 && ne0 <= 1024 &&
