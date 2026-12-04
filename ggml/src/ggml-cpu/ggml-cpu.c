@@ -5642,6 +5642,17 @@ void ggml_threadpool_resume(struct ggml_threadpool * threadpool) {
 #endif
 }
 
+static bool ggml_cpu_rms_pad_partials_enabled(void) {
+    static atomic_int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_RMS_PAD_PARTIALS");
+        v = (e && atoi(e) != 0) ? 1 : 0;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
+    }
+    return v != 0;
+}
+
 struct ggml_cplan ggml_graph_plan(
           const struct ggml_cgraph * cgraph,
                                int   n_threads,
@@ -5707,10 +5718,7 @@ struct ggml_cplan ggml_graph_plan(
                     } break;
                 case GGML_OP_RMS_NORM:
                     {
-                        // OPT-280: GGML_CPU_RMS_PAD_PARTIALS=1 -> one 64-byte line per worker partial (ops.cpp).
-                        static int rms_pad = -1;
-                        if (rms_pad < 0) { const char * e = getenv("GGML_CPU_RMS_PAD_PARTIALS"); rms_pad = (e && atoi(e) != 0) ? 1 : 0; }
-                        cur = (rms_pad ? (size_t) 64 : sizeof(double)) * (size_t) n_tasks;
+                        cur = (ggml_cpu_rms_pad_partials_enabled() ? (size_t) 64 : sizeof(double)) * (size_t) n_tasks;
                     } break;
                 case GGML_OP_COUNT_EQUAL:
                     {
