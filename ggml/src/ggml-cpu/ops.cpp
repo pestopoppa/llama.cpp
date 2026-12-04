@@ -5119,7 +5119,7 @@ static void ggml_compute_forward_rms_norm_f32(
 
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
         if constexpr (FUSE_OP == GGML_RMS_NORM_FUSE_OP_NONE || FUSE_OP == GGML_RMS_NORM_FUSE_OP_MUL) {
-            if (ggml_cpu_rms_norm_zmm_enabled()) {
+            if (!params->use_ref && ggml_cpu_rms_norm_zmm_enabled()) {
                 __m512d a0 = _mm512_setzero_pd(), a1 = a0, a2 = a0, a3 = a0;
                 int64_t i = 0;
                 for (; i + 32 <= ne00; i += 32) {
