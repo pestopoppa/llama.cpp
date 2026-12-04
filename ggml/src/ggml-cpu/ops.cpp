@@ -17996,7 +17996,17 @@ static bool ggml_compute_forward_gated_delta_net_rowtile_avx512(
     }
     // Mode 1 (default): engage on K==1 prefill (n_tokens>=8, +2.5-3.2% L1d win) and K==1 oversubscribed nth>H*n_seqs (96T).
     // Avoid K>1 multi-snapshot verify where j-outer cycles across K distant 3 MiB WC streams; mode=2 forces all.
-    if (row_tile_mode == 1 && (K > 1 || (n_tokens < 8 && params->nth <= H * n_seqs))) {
+    // OPT-44 (GGML_CPU_GDN_VERIFY_TILE=1, default OFF): also engage on K==1 single-snapshot spec-verify
+    // T=2..7 at nth<=H*n_seqs (48T). Stack-only 4-row tile, no extra wsize, no barriers; bit-exact vs t-outer.
+    static std::atomic<int> verify_tile_mode{-1};
+    int vt = verify_tile_mode.load(std::memory_order_relaxed);
+    if (vt < 0) {
+        const char * s = getenv("GGML_CPU_GDN_VERIFY_TILE");
+        vt = (s != nullptr && atoi(s) == 1) ? 1 : 0;
+        verify_tile_mode.store(vt, std::memory_order_relaxed);
+    }
+    const bool verify_ok = vt == 1 && K == 1 && n_tokens >= 2 && n_tokens < 8;
+    if (row_tile_mode == 1 && (K > 1 || (n_tokens < 8 && params->nth <= H * n_seqs && !verify_ok))) {
         return false;
     }
 
