@@ -3,7 +3,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <type_traits>
-#if defined(__AVX512F__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
 #include <immintrin.h>
 #endif
 
@@ -65,7 +65,7 @@ static bool ggml_cpu_binary_splat_enabled() {
     return v == 1;
 }
 
-#if defined(__AVX512F__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
 template <float (*op)(float, float)>
 static inline void vec_binary_op_splat_f32(const int64_t n, float * z, const float * x, const float s) {
     const __m512 vs = _mm512_set1_ps(s);
@@ -104,7 +104,7 @@ static bool ggml_cpu_binary_ops_avx512_enabled() {
     return v == 1;
 }
 
-#if defined(__AVX512F__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
 template <float (*op)(float, float)>
 static inline __m512 opt154_vop(__m512 a, __m512 b) {
     if constexpr (op == op_add) { return _mm512_add_ps(a, b); }
@@ -182,7 +182,7 @@ static void apply_binary_op(const ggml_compute_params * params, ggml_tensor * ds
     }
 #endif
 
-#if defined(__AVX512F__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
     constexpr bool splat_types = std::is_same_v<src0_t, float> && std::is_same_v<src1_t, float> && std::is_same_v<dst_t, float>;
     const bool dst_src1_overlap =
         (const char *) dst->data  < (const char *) src1->data + ggml_nbytes(src1) &&
@@ -217,7 +217,7 @@ static void apply_binary_op(const ggml_compute_params * params, ggml_tensor * ds
         const src0_t * src0_ptr = (const src0_t *) ((const char *) src0->data + i03*nb03 + i02*nb02 + i01*nb01);
         const src1_t * src1_ptr = (const src1_t *) ((const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11);
 
-#if defined(__AVX512F__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
         if constexpr (splat_types) {
             if (use_splat) {
                 // ne10 == 1: every element of the row uses the same src1 scalar.
@@ -227,7 +227,7 @@ static void apply_binary_op(const ggml_compute_params * params, ggml_tensor * ds
         }
 #endif
 
-#if defined(__AVX512F__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
         if constexpr (opt154_types) {
             if (use_opt154) {
                 if (ne10 == 1) {
