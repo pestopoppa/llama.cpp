@@ -1718,6 +1718,90 @@ static void gemm_q4_b32_8x8_q8_0_lut_avx(int n, float * GGML_RESTRICT s, size_t 
 
 #endif // defined(__AVX2__) || defined(__AVX512F__)
 
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+// [OPT-295 / W63-02] Repacked Q4_0 8x8 GEMV with 512-bit VNNI: 16 output columns (2 x block_q4_0x8) per
+// iteration. Nibbles were XOR-0x8'd at repack time, so LUT maps raw nibble -> signed value + 128 (unsigned
+// operand for dpbusd); exact correction subtracts 128*sum(a). Per-lane FP math mirrors the YMM LUT path
+// (fma(dot, col_d*row_d, acc)) so results are bit-identical. Default OFF: GGML_CPU_W63_Q40_Q80_Q81_ZMM=1.
+static int opt295_zmm_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_W63_Q40_Q80_Q81_ZMM");
+        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
+
+static void opt295_gemv_q4_0_8x8_q8_0_zmm(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    const int nb = n / QK8_0;
+    const block_q4_0x8 * b_ptr_start = (const block_q4_0x8 *) vx;
+    const block_q8_0   * a_ptr_start = (const block_q8_0   *) vy;
+
+    const __m512i m4b = _mm512_set1_epi8(0x0F);
+    const __m512i lut = _mm512_broadcast_i32x4(_mm_setr_epi8(
+        (char)128, (char)129, (char)130, (char)131, (char)132, (char)133, (char)134, (char)135,
+        (char)120, (char)121, (char)122, (char)123, (char)124, (char)125, (char)126, (char)127));
+    const __m512i idx_even = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+    const __m512i idx_odd  = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+    const __m256i c128_u8  = _mm256_set1_epi8((char) 0x80);
+
+    const int64_t n_pairs = (nc / 8) / 2;
+
+    for (int64_t y = 0; y < nr; ++y) {
+        const block_q8_0 * a_ptr = a_ptr_start + y * nb;
+        float * s_row = s + y * nr; // mirrors the YMM path's addressing
+
+        for (int64_t p = 0; p < n_pairs; ++p) {
+            const block_q4_0x8 * b0 = b_ptr_start + (p * 2 + 0) * nb;
+            const block_q4_0x8 * b1 = b_ptr_start + (p * 2 + 1) * nb;
+            __m512 acc = _mm512_setzero_ps();
+
+            for (int64_t b = 0; b < nb; ++b) {
+                const __m256i va = _mm256_loadu_si256((const __m256i *) a_ptr[b].qs);
+                const __m512i a0 = _mm512_broadcastq_epi64(_mm256_castsi256_si128(va));
+                const __m512i a1 = _mm512_broadcastq_epi64(_mm_srli_si128(_mm256_castsi256_si128(va), 8));
+                const __m128i vh = _mm256_extracti128_si256(va, 1);
+                const __m512i a2 = _mm512_broadcastq_epi64(vh);
+                const __m512i a3 = _mm512_broadcastq_epi64(_mm_srli_si128(vh, 8));
+
+                const __m512i r00 = _mm512_loadu_si512((const void *) (b0[b].qs));
+                const __m512i r01 = _mm512_loadu_si512((const void *) (b0[b].qs + 64));
+                const __m512i r10 = _mm512_loadu_si512((const void *) (b1[b].qs));
+                const __m512i r11 = _mm512_loadu_si512((const void *) (b1[b].qs + 64));
+
+                __m512i i0 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), _mm512_shuffle_epi8(lut, _mm512_and_si512(r00, m4b)), a0);
+                i0 = _mm512_dpbusd_epi32(i0, _mm512_shuffle_epi8(lut, _mm512_and_si512(r01, m4b)), a1);
+                i0 = _mm512_dpbusd_epi32(i0, _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(r00, 4), m4b)), a2);
+                i0 = _mm512_dpbusd_epi32(i0, _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(r01, 4), m4b)), a3);
+                __m512i i1 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), _mm512_shuffle_epi8(lut, _mm512_and_si512(r10, m4b)), a0);
+                i1 = _mm512_dpbusd_epi32(i1, _mm512_shuffle_epi8(lut, _mm512_and_si512(r11, m4b)), a1);
+                i1 = _mm512_dpbusd_epi32(i1, _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(r10, 4), m4b)), a2);
+                i1 = _mm512_dpbusd_epi32(i1, _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(r11, 4), m4b)), a3);
+
+                // signed-nibble correction: sum_k (w+128)*a - 128*sum(a)
+                const __m256i s8 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), c128_u8, va);
+                const __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(s8), _mm256_extracti128_si256(s8, 1));
+                const __m128i s2 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0x4E));
+                const __m128i s1 = _mm_add_epi32(s2, _mm_shuffle_epi32(s2, 0xB1));
+
+                __m512i i16 = _mm512_add_epi32(_mm512_permutex2var_epi32(i0, idx_even, i1),
+                                               _mm512_permutex2var_epi32(i0, idx_odd,  i1));
+                i16 = _mm512_sub_epi32(i16, _mm512_broadcastd_epi32(s1));
+
+                const __m512 col = _mm512_cvtph_ps(_mm256_inserti128_si256(
+                    _mm256_castsi128_si256(_mm_loadu_si128((const __m128i *) b0[b].d)),
+                    _mm_loadu_si128((const __m128i *) b1[b].d), 1));
+                const __m512 row = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(a_ptr[b].d));
+                acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(i16), _mm512_mul_ps(col, row), acc);
+            }
+            _mm512_storeu_ps(s_row + p * 16, acc);
+        }
+    }
+}
+#endif
+
 void ggml_gemv_q4_0_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
 #if defined(__AVX2__) || defined(__AVX512F__)
     {
@@ -1725,6 +1809,21 @@ void ggml_gemv_q4_0_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
         __m256i signextendlut = _mm256_castsi128_si256(_mm_set_epi8(-1, -2, -3, -4, -5, -6, -7, -8, 7, 6, 5, 4, 3, 2, 1, 0));
         signextendlut = _mm256_permute2f128_si256(signextendlut, signextendlut, 0);
 
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+        if (opt295_zmm_enabled() && nc >= 16) {
+            const int nc16 = nc & ~15;
+            opt295_gemv_q4_0_8x8_q8_0_zmm(n, s, vx, vy, nr, nc16);
+            if (nc16 < nc) {
+                // odd trailing 8-column group: YMM path on the remaining slab
+                const block_q4_0x8 * bx = (const block_q4_0x8 *) vx + (int64_t)(nc16 / 8) * (n / QK8_0);
+                for (int y = 0; y < nr; ++y) {
+                    gemv_q4_b32_8x8_q8_0_lut_avx<block_q4_0x8>(n, s + y * nr + nc16, bs, bx,
+                        (const block_q8_0 *) vy + (int64_t) y * (n / QK8_0), 1, nc - nc16, signextendlut);
+                }
+            }
+            return;
+        }
+#endif
         gemv_q4_b32_8x8_q8_0_lut_avx<block_q4_0x8>(n, s, bs, vx, vy, nr, nc, signextendlut);
 
         return;
