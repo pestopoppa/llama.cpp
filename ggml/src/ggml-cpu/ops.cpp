@@ -3463,6 +3463,46 @@ void ggml_compute_forward_concat(
 
 // ggml_compute_forward_gelu
 
+#if defined(__AVX512F__) && defined(GGML_GELU_FP16) && defined(GGML_GELU_QUICK_FP16)
+// OPT-103: AVX-512 vectorized FP16-table GELU / GELU_QUICK (GGML_CPU_GELU_AVX512=1).
+// Bit-exact with the default GGML_GELU_FP16 / GGML_GELU_QUICK_FP16 scalar paths:
+// vcvtps2ph (RNE, same as _cvtss_sh(x,0)) -> 16-bit table gather -> vcvtph2ps.
+// The gather reads aligned 32-bit words (index>>1) so it never touches past the table end.
+static inline __m512 ggml_gelu_table_lookup_avx512(const ggml_fp16_t * table, __m512 vx) {
+    const __m512i idx  = _mm512_cvtepu16_epi32(_mm512_cvtps_ph(vx, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    const __m512i word = _mm512_i32gather_epi32(_mm512_srli_epi32(idx, 1), (const void *) table, 4);
+    const __m512i sh   = _mm512_slli_epi32(_mm512_and_si512(idx, _mm512_set1_epi32(1)), 4);
+    const __m512i h    = _mm512_and_si512(_mm512_srlv_epi32(word, sh), _mm512_set1_epi32(0xFFFF));
+    return _mm512_cvtph_ps(_mm512_cvtepi32_epi16(h));
+}
+
+static void ggml_vec_gelu_f32_avx512(const int n, float * y, const float * x) {
+    int i = 0;
+    const __m512 lo = _mm512_set1_ps(-10.0f);
+    const __m512 hi = _mm512_set1_ps( 10.0f);
+    for (; i + 16 <= n; i += 16) {
+        const __m512 vx = _mm512_loadu_ps(x + i);
+        __m512 r = ggml_gelu_table_lookup_avx512(ggml_table_gelu_f16, vx);
+        r = _mm512_mask_mov_ps(r, _mm512_cmp_ps_mask(vx, hi, _CMP_GE_OQ), vx);
+        r = _mm512_mask_mov_ps(r, _mm512_cmp_ps_mask(vx, lo, _CMP_LE_OQ), _mm512_setzero_ps());
+        _mm512_storeu_ps(y + i, r);
+    }
+    if (i < n) {
+        ggml_vec_gelu_f32(n - i, y + i, x + i);
+    }
+}
+
+static void ggml_vec_gelu_quick_f32_avx512(const int n, float * y, const float * x) {
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        _mm512_storeu_ps(y + i, ggml_gelu_table_lookup_avx512(ggml_table_gelu_quick_f16, _mm512_loadu_ps(x + i)));
+    }
+    if (i < n) {
+        ggml_vec_gelu_quick_f32(n - i, y + i, x + i);
+    }
+}
+#endif
+
 static void ggml_compute_forward_gelu_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -3490,14 +3530,28 @@ static void ggml_compute_forward_gelu_f32(
     const int ir0 = dr*ith;
     const int ir1 = MIN(ir0 + dr, nr);
 
+#if defined(__AVX512F__) && defined(GGML_GELU_FP16) && defined(GGML_GELU_QUICK_FP16)
+    static std::atomic<int> cached{-1};
+    const bool avx512 = !params->use_ref && ggml_opt_enabled(cached, "GGML_CPU_GELU_AVX512");
+#endif
+
     for (int ir = ir0; ir < ir1; ++ir) {
         const int i3 = ir/(ne02*ne01);
         const int i2 = (ir - i3*ne02*ne01)/ne01;
         const int i1 = (ir - i3*ne02*ne01 - i2*ne01);
 
-        ggml_vec_gelu_f32(nc,
-                (float *) ((char *) dst->data  + i3*nb3  + i2*nb2  + i1*nb1),
-                (float *) ((char *) src0->data + i3*nb03 + i2*nb02 + i1*nb01));
+#if defined(__AVX512F__) && defined(GGML_GELU_FP16) && defined(GGML_GELU_QUICK_FP16)
+        if (avx512) {
+            ggml_vec_gelu_f32_avx512(nc,
+                    (float *) ((char *) dst->data  + i3*nb3  + i2*nb2  + i1*nb1),
+                    (float *) ((char *) src0->data + i3*nb03 + i2*nb02 + i1*nb01));
+        } else
+#endif
+        {
+            ggml_vec_gelu_f32(nc,
+                    (float *) ((char *) dst->data  + i3*nb3  + i2*nb2  + i1*nb1),
+                    (float *) ((char *) src0->data + i3*nb03 + i2*nb02 + i1*nb01));
+        }
 
 #ifndef NDEBUG
         for (int k = 0; k < nc; k++) {
@@ -3842,14 +3896,28 @@ static void ggml_compute_forward_gelu_quick_f32(
     const int ir0 = dr*ith;
     const int ir1 = MIN(ir0 + dr, nr);
 
+#if defined(__AVX512F__) && defined(GGML_GELU_FP16) && defined(GGML_GELU_QUICK_FP16)
+    static std::atomic<int> cached{-1};
+    const bool avx512 = !params->use_ref && ggml_opt_enabled(cached, "GGML_CPU_GELU_AVX512");
+#endif
+
     for (int ir = ir0; ir < ir1; ++ir) {
         const int i3 = ir/(ne02*ne01);
         const int i2 = (ir - i3*ne02*ne01)/ne01;
         const int i1 = (ir - i3*ne02*ne01 - i2*ne01);
 
-        ggml_vec_gelu_quick_f32(nc,
-                (float *) ((char *) dst->data  + i3*nb3  + i2*nb2  + i1*nb1),
-                (float *) ((char *) src0->data + i3*nb03 + i2*nb02 + i1*nb01));
+#if defined(__AVX512F__) && defined(GGML_GELU_FP16) && defined(GGML_GELU_QUICK_FP16)
+        if (avx512) {
+            ggml_vec_gelu_quick_f32_avx512(nc,
+                    (float *) ((char *) dst->data  + i3*nb3  + i2*nb2  + i1*nb1),
+                    (float *) ((char *) src0->data + i3*nb03 + i2*nb02 + i1*nb01));
+        } else
+#endif
+        {
+            ggml_vec_gelu_quick_f32(nc,
+                    (float *) ((char *) dst->data  + i3*nb3  + i2*nb2  + i1*nb1),
+                    (float *) ((char *) src0->data + i3*nb03 + i2*nb02 + i1*nb01));
+        }
 
 #ifndef NDEBUG
         for (int k = 0; k < nc; k++) {
