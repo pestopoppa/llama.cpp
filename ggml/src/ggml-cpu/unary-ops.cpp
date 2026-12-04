@@ -595,7 +595,60 @@ void ggml_compute_forward_tanh(const ggml_compute_params * params, ggml_tensor *
     unary_op<op_tanh>(params, dst);
 }
 
+// OPT-161: env-gated GGML_CPU_UNARY_EXP_AVX512=1 (default OFF) AVX-512 EXP/SQRT/HARDSWISH/HARDSIGMOID (F32).
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+static bool ggml_cpu_unary_exp_avx512_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_UNARY_EXP_AVX512");
+        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+}
+
+#define OPT161_ROWFN(name, VEXPR)                                           \
+static void name(const int n, float * y, const float * x) {                 \
+    int i = 0;                                                              \
+    for (; i + 16 <= n; i += 16) {                                          \
+        const __m512 v = _mm512_loadu_ps(x + i);                            \
+        _mm512_storeu_ps(y + i, VEXPR);                                     \
+    }                                                                       \
+    if (i < n) {                                                            \
+        const __mmask16 m = (__mmask16)((1u << (n - i)) - 1u);              \
+        const __m512 v = _mm512_maskz_loadu_ps(m, x + i);                   \
+        _mm512_mask_storeu_ps(y + i, m, VEXPR);                             \
+    }                                                                       \
+}
+
+static inline __m512 opt161_hsig(__m512 v) {
+    // (x + 3) / 6 then clamp; max/min with NaN in v propagates NaN like fmaxf? fmaxf(0,NaN)=0 -> match scalar.
+    const __m512 t = _mm512_div_ps(_mm512_add_ps(v, _mm512_set1_ps(3.0f)), _mm512_set1_ps(6.0f));
+    // _mm512_max_ps(a,b) returns b if either is NaN -> pass t as first arg so NaN yields 0, matching fmaxf(0,NaN)=0.
+    return _mm512_min_ps(_mm512_max_ps(t, _mm512_setzero_ps()), _mm512_set1_ps(1.0f));
+}
+
+OPT161_ROWFN(ggml_vec_exp_f32_opt161,         ggml_v_expf(v))
+OPT161_ROWFN(ggml_vec_sqrt_f32_opt161,        _mm512_sqrt_ps(v))
+OPT161_ROWFN(ggml_vec_hardsigmoid_f32_opt161, opt161_hsig(v))
+OPT161_ROWFN(ggml_vec_hardswish_f32_opt161,   _mm512_mul_ps(v, opt161_hsig(v)))
+#undef OPT161_ROWFN
+
+#define OPT161_DISPATCH(fn)                                                                          \
+    if (!params->use_ref && ggml_cpu_unary_exp_avx512_enabled() &&                                  \
+            dst->src[0]->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&                      \
+            ggml_is_contiguous_rows(dst->src[0]) && ggml_is_contiguous_rows(dst) &&                  \
+            ggml_are_same_shape(dst->src[0], dst)) {                                                 \
+        apply_unary_op_rowfn<fn>(params, dst);                                                       \
+        return;                                                                                      \
+    }
+#else
+#define OPT161_DISPATCH(fn)
+#endif
+
 void ggml_compute_forward_hardsigmoid(const ggml_compute_params * params, ggml_tensor * dst) {
+    OPT161_DISPATCH(ggml_vec_hardsigmoid_f32_opt161)
     unary_op<op_hardsigmoid>(params, dst);
 }
 
@@ -624,6 +677,7 @@ static void ggml_vec_exp_f32_avx512(const int n, float * y, const float * x) {
 #endif
 
 void ggml_compute_forward_exp(const ggml_compute_params * params, ggml_tensor * dst) {
+    OPT161_DISPATCH(ggml_vec_exp_f32_opt161)
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
     if (dst->src[0]->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ggml_cpu_binary_splat_enabled_unary()) {
         apply_unary_op_rowfn<ggml_vec_exp_f32_avx512>(params, dst);
@@ -634,6 +688,7 @@ void ggml_compute_forward_exp(const ggml_compute_params * params, ggml_tensor * 
 }
 
 void ggml_compute_forward_hardswish(const ggml_compute_params * params, ggml_tensor * dst) {
+    OPT161_DISPATCH(ggml_vec_hardswish_f32_opt161)
     unary_op<op_hardswish>(params, dst);
 }
 
@@ -642,6 +697,7 @@ void ggml_compute_forward_sqr(const ggml_compute_params * params, ggml_tensor * 
 }
 
 void ggml_compute_forward_sqrt(const ggml_compute_params * params, ggml_tensor * dst) {
+    OPT161_DISPATCH(ggml_vec_sqrt_f32_opt161)
     unary_op<op_sqrt>(params, dst);
 }
 
