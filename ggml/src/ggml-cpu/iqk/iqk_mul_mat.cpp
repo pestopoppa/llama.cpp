@@ -838,6 +838,27 @@ static bool iqk_skinny_balance_enabled() {
     return e;
 }
 
+// OPT-238 (GGML_IQK_PREFILL_Y_BLOCK=1, default OFF): in the dense dequant/repack prefill GEMM,
+// repack a larger weight panel and sweep Ny in L2-resident column blocks so each activation block
+// is fetched from L3 once per panel. Per-output dot products are unchanged.
+// Tuning: GGML_IQK_PREFILL_Y_BLOCK_XSTEP (panel rows, default 128), _NY (y block, default 64).
+static int iqk_prefill_y_block_enabled() {
+    static std::atomic<int> enabled{-1};
+    int value = enabled.load(std::memory_order_relaxed);
+    if (value < 0) {
+        const char * s = std::getenv("GGML_IQK_PREFILL_Y_BLOCK");
+        value = s != nullptr && std::atoi(s) == 1;
+        enabled.store(value, std::memory_order_relaxed);
+    }
+    return value;
+}
+static int iqk_prefill_y_block_param(const char * name, int def, int mult) {
+    const char * s = std::getenv(name);
+    int v = s ? std::atoi(s) : def;
+    if (v < mult) v = mult;
+    return (v / mult) * mult;
+}
+
 static bool iqk_skinny_repack_reuse_enabled() {
     static std::atomic<int> enabled{-1};
     int value = enabled.load(std::memory_order_relaxed);
@@ -1008,6 +1029,25 @@ static bool iqk_mul_mat_impl(long Nx, long Ny, long ne00,
         info.allow_rowexact = rowexact;
 
         auto& f = thread_local_work_buffer();
+
+        if (iqk_prefill_y_block_enabled()) {
+            static const int yb_x  = iqk_prefill_y_block_param("GGML_IQK_PREFILL_Y_BLOCK_XSTEP", 128, 32);
+            static const int yb_ny = iqk_prefill_y_block_param("GGML_IQK_PREFILL_Y_BLOCK_NY",     64, 16);
+            for (int ix = 0; ix < nrc_x; ix += yb_x) {
+                int this_nrc_x = ix + yb_x <= nrc_x ? yb_x : nrc_x - ix;
+                if (f.size() < row_size_qx*this_nrc_x) f.resize(row_size_qx*this_nrc_x);
+                if (!iqk_convert_repack(typeA, dequant_type, ne00, (const char *)A + (first_x + ix)*strideA, strideA, f.data(), ne00, this_nrc_x)) {
+                    GGML_ABORT("Fatal error");
+                }
+                for (int iy = 0; iy < Ny; iy += yb_ny) {
+                    auto this_info = info;
+                    this_info.s += ix;
+                    this_info.cur_y = iy;
+                    mm.mul_mat_NxM(ne00, f.data(), row_size_qx, this_info, this_nrc_x, std::min<int>(iy + yb_ny, Ny));
+                }
+            }
+            return true;
+        }
 
         for (int ix = 0; ix < nrc_x; ix += k_x_step) {
             auto this_info = info;
