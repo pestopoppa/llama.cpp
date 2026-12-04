@@ -31,6 +31,17 @@ static bool kv_seq_rm_fast_enabled() {
     return value == 1;
 }
 
+static bool kv_kshift_fast_enabled() {
+    static std::atomic<int> enabled {-1};
+    int value = enabled.load(std::memory_order_relaxed);
+    if (value < 0) {
+        const char * env = std::getenv("LLAMA_KV_KSHIFT_FAST");
+        value = env && std::strcmp(env, "1") == 0 ? 1 : 0;
+        enabled.store(value, std::memory_order_relaxed);
+    }
+    return value == 1;
+}
+
 static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
 }
@@ -2064,6 +2075,16 @@ void llama_kv_cache::set_input_k_shift(ggml_tensor * dst) const {
 
     for (uint32_t s = 0; s < n_stream; ++s) {
         const auto & cells = v_cells[s];
+
+        if (kv_kshift_fast_enabled()) {
+            int32_t * out = data + s*cells.size();
+            const uint32_t n = cells.get_has_shift() ? cells.used_max_p1() : 0;
+            if (n > 0) {
+                std::memcpy(out, cells.get_shift_data(), n*sizeof(*out));
+            }
+            std::memset(out + n, 0, (cells.size() - n)*sizeof(*out));
+            continue;
+        }
 
         for (uint32_t i = 0; i < cells.size(); ++i) {
             data[s*cells.size() + i] = cells.is_empty(i) ? 0 : cells.get_shift(i);

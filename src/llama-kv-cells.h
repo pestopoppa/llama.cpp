@@ -100,6 +100,10 @@ public:
         return has_shift;
     }
 
+    const llama_pos * get_shift_data() const {
+        return shift.data();
+    }
+
     // move cell isrc to idst (used during defrag)
     //void mv(uint32_t isrc, uint32_t idst) {
     //    assert(isrc < pos.size());
