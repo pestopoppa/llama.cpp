@@ -3167,7 +3167,13 @@ private:
     }
 
     void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress, bool is_begin = false) {
-        if (stream_batching && !is_progress && !is_begin && stream_pending) {
+        // OPT-176: the first decoded token (n_decoded == 1) is never coalesced: OAI chat / Anthropic formatters
+        // emit their first-chunk header (role / message_start) only when n_decoded == 1.
+        const bool can_batch = stream_batching && !is_progress && !is_begin && slot.n_decoded > 1;
+        if (!can_batch) {
+            flush_stream_pending();
+        }
+        if (can_batch && stream_pending) {
             stream_pending->content += tkn.text_to_send;
             stream_pending->tokens.push_back(tkn.tok);
             stream_pending->n_decoded = slot.n_decoded;
@@ -3215,7 +3221,7 @@ private:
             res->timings = slot.get_timings();
         }
 
-        if (stream_batching && !is_progress && !is_begin) {
+        if (can_batch && slot.stop == STOP_TYPE_NONE) {
             stream_pending = std::move(res);
             return;
         }
