@@ -231,6 +231,18 @@ static inline size_t iqk_fa_shared_q_bytes(int Dk, int rk2) {
     return row_size > 0 ? size_t(row_size)*rk2 + 64 : 0;
 }
 
+// Pair early and late query chunks to balance causal prefill work (opt-in).
+static bool iqk_fa_causal_pair_balance_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_IQK_FA_CAUSAL_PAIR_BALANCE");
+        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+}
+
 // AKX-ALL-LB4.6: ik_llama #2442 (GQA, nek2 > 1) + #2710 (MLA/MQA, nek2 == 1) verbatim, i.e. ik master
 // c12b5ac L50-L90 without the ik-only indexer pre-block. The old formula sized the split-KV partials
 // from the untrimmed K->ne[1], while the kernel re-partitions on the nek1 the -inf range trim leaves
@@ -763,22 +775,33 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
     //    else if (nth%2 == 0 && neq1%2 == 0 && work_per_slice >= (1 << 19)) ntg = 2;
     //}
     LB49_ROUTE(3);
+    const bool pair_balance = mask != nullptr && ntg > 1 && neq1 >= 2*ntg && iqk_fa_causal_pair_balance_enabled();
     int counter = 0;
     for (int64_t iq3 = 0; iq3 < neq3; iq3++) {
         for (int64_t iq2 = 0; iq2 < neq2; iq2++) {
             auto sinksf = sinks ? (const float *)sinks + iq2 : nullptr;
             if (counter++ % (nth/ntg) == ith/ntg) {
-                int iq1 = (ith%ntg)*neq1g;
-                int this_neq1 = std::min(neq1g, neq1-iq1);
-                if (this_neq1 > 0) {
-                if (!iqk_flash_attn_impl(int_type_k, int_type_v,
+                auto run_rows = [&](int iq1, int this_neq1) {
+                    if (this_neq1 <= 0) return true;
+                    return iqk_flash_attn_impl(int_type_k, int_type_v,
                         Dk, Dv, this_neq1, nek1, stride_q, stride_k, stride_v, stride_m, ne1*nb1/sizeof(float),
                         (const float *)((const char *)q + iq2*nbq2 + iq3*nbq3 + iq1*stride_q),
                         (const void  *)((const char *)k + iq2/rk2*nbk2 + iq3/rk3*nbk3),
                         (const void  *)((const char *)v + iq2/rv2*nbv2 + iq3/rv3*nbv3),
                         mask ? (const void  *)((const char *)mask + iq1*stride_m) : nullptr, sinksf, 1,
                         scale, softcap,
-                        (float *)((char *)qkv + (iq3*ne2*ne1 + iq2 + iq1*ne1)*nb1), nullptr, nullptr)) return false;
+                        (float *)((char *)qkv + (iq3*ne2*ne1 + iq2 + iq1*ne1)*nb1), nullptr, nullptr);
+                };
+                if (pair_balance) {
+                    // Floor boundaries cover every row once for uneven query counts.
+                    const int nc = 2*ntg, r = ith%ntg;
+                    for (int c : {r, nc - 1 - r}) {
+                        const int b0 = (int)((int64_t)c*neq1/nc), b1 = (int)((int64_t)(c + 1)*neq1/nc);
+                        if (!run_rows(b0, b1 - b0)) return false;
+                    }
+                } else {
+                    int iq1 = (ith%ntg)*neq1g;
+                    if (!run_rows(iq1, std::min(neq1g, neq1-iq1))) return false;
                 }
             }
         }
