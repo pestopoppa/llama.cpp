@@ -108,6 +108,28 @@ static inline bool iqk_dequant_enabled() {
     return f != 0;
 }
 
+// OPT-79: opt-in Q8_K_R16 repack for IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS at Ny >= 32 (default OFF).
+static inline bool iqk_iq2xxs_repack_enabled() {
+    static std::atomic<int> enabled{-1};
+    int value = enabled.load(std::memory_order_relaxed);
+    if (value < 0) {
+        const char * s = std::getenv("GGML_IQK_IQ2XXS_REPACK");
+        value = s && std::atoi(s) == 1;
+        enabled.store(value, std::memory_order_relaxed);
+    }
+    return value != 0;
+}
+// OPT-79: opt-in Q4_0/Q5_0 -> Q8_0_R16U (ZMM) repack at Ny >= 32 (default OFF).
+static inline bool iqk_q4_0_r16u_enabled() {
+    static std::atomic<int> enabled{-1};
+    int value = enabled.load(std::memory_order_relaxed);
+    if (value < 0) {
+        const char * s = std::getenv("GGML_IQK_Q4_0_R16U");
+        value = s && std::atoi(s) == 1;
+        enabled.store(value, std::memory_order_relaxed);
+    }
+    return value != 0;
+}
 #ifdef __AVX512F__
 static inline bool iqk_kq_prefill_r16u_enabled() {
     static std::atomic<int> enabled{-1};
@@ -393,6 +415,11 @@ struct MulMat {
         auto q8_k_type = GGML_TYPE_Q8_K_R8;
 #endif
 #if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
+        // OPT-79: Q4_0 1.18-1.60x at ny >= 32; Q5_0 0.94-1.10x at ny = 32 -> threshold 64 (1.12-1.53x).
+        if (((type == GGML_TYPE_Q4_0 && nrc_y >= 32) || (type == GGML_TYPE_Q5_0 && nrc_y >= 64)) &&
+            (typeB == GGML_TYPE_Q8_2_X4 || typeB == GGML_TYPE_Q8_2_X4_H) && iqk_q4_0_r16u_enabled()) {
+            return GGML_TYPE_Q8_0_R16U;
+        }
         // Requantization only amortizes at large batches; Q6_K already has a fast R8 converter.
         if (typeB == GGML_TYPE_Q8_2_X4 && nrc_y >= 256 && iqk_kq_prefill_r16u_enabled() &&
             (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K)) {
@@ -417,11 +444,14 @@ struct MulMat {
                 }();
                 return (repack_on && nrc_y >= 32) ? q8_k_type : type;
             }
+            // OPT-79 (GGML_IQK_IQ2XXS_REPACK=1): Q8_K_R16 now matches direct (NMSE vs fp32 <= 1e-4);
+            // Zen-5 1T 1.5-3.5x at ny >= 64; IQ2_XXS/XS/S only ~0.9-1.2x at ny = 32 -> threshold 64.
             case GGML_TYPE_IQ2_XXS:
             case GGML_TYPE_IQ2_XS:
             case GGML_TYPE_IQ2_S:
+                return (iqk_iq2xxs_repack_enabled() && nrc_y >= 64) ? q8_k_type : type;
             case GGML_TYPE_IQ3_XXS:
-                return type;
+                return (iqk_iq2xxs_repack_enabled() && nrc_y >= 32) ? q8_k_type : type;
             case GGML_TYPE_IQ1_S  : return nrc_y >= 32 ? q8_k_type : type;
             case GGML_TYPE_IQ1_M  : return nrc_y >= 32 ? q8_k_type : type;
             case GGML_TYPE_Q2_K   : return nrc_y >= 32 ? q8_k_type : type;
@@ -624,6 +654,43 @@ bool iqk_convert_repack(int typeA, int dequant_type, int n, const void * vx, siz
     }
 
 #if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
+    // OPT-79: Q4_0/Q5_0 codes are exact in int8 with the same fp16 scale -> lossless Q8_0.
+    if (dequant_type == GGML_TYPE_Q8_0_R16U && (typeA == GGML_TYPE_Q4_0 || typeA == GGML_TYPE_Q5_0)) {
+        GGML_ASSERT(nrc_x % 16 == 0 && n % QK8_0 == 0);
+        const int nb = n / QK8_0;
+        const size_t row_size = ggml_row_size(GGML_TYPE_Q8_0, n);
+        std::vector<block_q8_0> q8(16 * nb);
+        for (int ix = 0; ix < nrc_x; ix += 16) {
+            for (int r = 0; r < 16; ++r) {
+                const char * src = (const char *) vx + (ix + r) * bx;
+                block_q8_0 * dst = q8.data() + r * nb;
+                if (typeA == GGML_TYPE_Q4_0) {
+                    const block_q4_0 * x = (const block_q4_0 *) src;
+                    for (int ib = 0; ib < nb; ++ib) {
+                        dst[ib].d = x[ib].d;
+                        for (int j = 0; j < QK4_0/2; ++j) {
+                            dst[ib].qs[j]           = int8_t(x[ib].qs[j] & 0x0F) - 8;
+                            dst[ib].qs[j + QK4_0/2] = int8_t(x[ib].qs[j] >>   4) - 8;
+                        }
+                    }
+                } else {
+                    const block_q5_0 * x = (const block_q5_0 *) src;
+                    for (int ib = 0; ib < nb; ++ib) {
+                        uint32_t qh; std::memcpy(&qh, x[ib].qh, sizeof(qh));
+                        dst[ib].d = x[ib].d;
+                        for (int j = 0; j < QK5_0/2; ++j) {
+                            const int h0 = ((qh >> j) << 4) & 0x10;
+                            const int h1 = (qh >> (j + 12)) & 0x10;
+                            dst[ib].qs[j]           = int8_t(((x[ib].qs[j] & 0x0F) | h0) - 16);
+                            dst[ib].qs[j + QK5_0/2] = int8_t(((x[ib].qs[j] >>   4) | h1) - 16);
+                        }
+                    }
+                }
+            }
+            iqk_convert_q80_q80_r16u(n, q8.data(), row_size, (char *) vy + ix * row_size, 16);
+        }
+        return true;
+    }
     if (dequant_type == GGML_TYPE_Q8_0_R16U &&
         (typeA == GGML_TYPE_Q4_K || typeA == GGML_TYPE_Q5_K)) {
         GGML_ASSERT(nrc_x % 16 == 0);
