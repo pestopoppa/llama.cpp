@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstdlib>
+#include <cmath>
 
 static inline float op_abs(float x) {
     return fabsf(x);
@@ -947,7 +948,7 @@ void ggml_compute_forward_xielu(const ggml_compute_params * params, ggml_tensor 
 #if defined(GGML_OPT168_XIELU)
     {
         const ggml_tensor * src0 = dst->src[0];
-        if (!params->use_ref && src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && opt168_enabled() &&
+        if (!params->use_ref && src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && opt168_enabled() && !std::isnan(eps) &&
             ggml_is_contiguous_rows(src0) && ggml_is_contiguous_rows(dst) && ggml_are_same_shape(src0, dst)) {
             GGML_TENSOR_UNARY_OP_LOCALS
             const int64_t nrows = ggml_nrows(src0);
