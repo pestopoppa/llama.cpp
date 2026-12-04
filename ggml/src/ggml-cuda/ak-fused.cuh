@@ -16,3 +16,10 @@
 // Both return the number of graph nodes to skip (0 = pattern not taken, run unfused).
 int ggml_cuda_ak_h14_try(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i);
 int ggml_cuda_ak_h15_try(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i);
+
+// DFLASH2-DRAFT-FLOOR-FUSE: build_dflash2_conv fast path (K >= 2)
+//      CONT(coeffs_side) -> RESHAPE -> REPEAT -> ADD(base_side) -> PAD_EXT(blocks)
+//      -> MUL(w_tap0, values0) -> (MUL(w_tap_k, values_k) -> ADD(result, term_k)) x (K-1)
+//      grouped causal conv in one launch, bit-identical tap order (no FMA contraction).
+//      Default OFF; GGML_CUDA_AK_DF2_CONV_FUSE=1 opts in. Starts at the CONT node.
+int ggml_cuda_ak_df2_conv_try(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i);
