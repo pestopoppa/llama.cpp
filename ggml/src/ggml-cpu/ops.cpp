@@ -19266,6 +19266,219 @@ static void ggml_compute_forward_ssm_scan_f32_m2_shard(
     }
 }
 
+#if defined(__AVX512F__) && defined(__AVX512DQ__) && !defined(__ARM_FEATURE_SVE)
+// OPT-221: env-gated (GGML_CPU_MAMBA2_CHUNK64_PREFILL=1) Mamba-2 SSD chunked prefill (Q=64).
+// Per head and 64-token chunk: L = cumsum(softplus(dt)*A), M = exp(L[t]-L[s]) * (C B^T) (s<=t),
+// Y = M (dt*X) + exp(L) C S, S' = exp(L[q-1]) S + sum_s exp(L[q-1]-L[s]) B[s] (dt_s X[s])^T.
+// Restricted to d_state=128, dim=64, K=1, nt>=64, all A<=0 (so every exponent is <= 0).
+static bool ggml_ssm_scan_mamba2_chunk64(const ggml_compute_params * params, ggml_tensor * dst, int ih0, int ih1) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * src2 = dst->src[2];
+    const ggml_tensor * src3 = dst->src[3];
+    const ggml_tensor * src4 = dst->src[4];
+    const ggml_tensor * src5 = dst->src[5];
+    const ggml_tensor * src6 = dst->src[6];
+    constexpr int NC = 128, NR = 64, Q = 64;
+    const int64_t nh = src1->ne[1], ng = src4->ne[1], nt = src1->ne[2], ns = src1->ne[3];
+    if (src3->ne[0] != 1 || ggml_get_op_params_i32(dst, 0) != 1 || src0->ne[0] != NC || src0->ne[1] != NR || nt < Q) {
+        return false;
+    }
+    const float * A = (const float *) src3->data;
+    for (int64_t h = 0; h < nh; ++h) {
+        if (!(A[h] <= 0.0f)) { return false; } // also rejects NaN
+    }
+    if (ih0 >= ih1) { return true; }
+
+    const int64_t nchunk = (nt + Q - 1)/Q;
+    const size_t n_scr = (size_t) nchunk*Q*Q + 5*(size_t) Q*NC + 2*(size_t) Q*Q + 4*Q + 16;
+    static thread_local std::vector<float> scratch;
+    if (scratch.size() < n_scr) { scratch.resize(n_scr); }
+    float * base = (float *) (((uintptr_t) scratch.data() + 63) & ~(uintptr_t) 63);
+    float * CB  = base;                       // [nchunk][Q][Q]
+    float * ST  = CB  + (size_t) nchunk*Q*Q;  // [NC][NR] transposed state
+    float * BT  = ST  + NC*NR;                // [NC][Q]
+    float * BwT = BT  + NC*Q;                 // [NC][Q]
+    float * Ce  = BwT + NC*Q;                 // [Q][NC]
+    float * Xdt = Ce  + Q*NC + NC*Q;          // [Q][NR] (gap keeps 64B alignment)
+    float * M   = Xdt + Q*NR;                 // [Q][Q]
+    float * L   = M   + Q*Q;                  // [Q]
+    float * dts = L   + Q;                    // [Q]
+    float * eL  = dts + Q;                    // [Q]
+    float * w   = eL  + Q;                    // [Q]
+
+    const int32_t * ids = (const int32_t *) src6->data;
+    const int64_t s_off = ggml_nelements(src1) * ggml_element_size(src1);
+
+    for (int64_t i3 = 0; i3 < ns; ++i3) {
+        const float * s0 = (const float *) ((const char *) src0->data + ids[i3]*src0->nb[3]);
+              float * s  = (float *) ((char *) dst->data + i3*src0->nb[3] + s_off);
+        const char * xb = (const char *) src1->data + i3*src1->nb[3];
+        const char * db = (const char *) src2->data + i3*src2->nb[2];
+        const char * bb = (const char *) src4->data + i3*src4->nb[3];
+        const char * cb = (const char *) src5->data + i3*src5->nb[3];
+        float * yb = (float *) dst->data + i3*nt*nh*NR;
+        int64_t gcur = -1;
+        for (int64_t h = ih0; h < ih1; ++h) {
+            const int64_t g = h / (nh / ng);
+            if (g != gcur) {
+                // CB[c][t][s] = dot(C[t], B[s]) for the group, shared by all its heads
+                gcur = g;
+                for (int64_t c = 0; c < nchunk; ++c) {
+                    const int64_t t0 = c*Q;
+                    const int q = (int) MIN((int64_t) Q, nt - t0);
+                    for (int sx = 0; sx < Q; ++sx) {
+                        if (sx < q) {
+                            const float * Bs = (const float *) (bb + (t0 + sx)*src4->nb[2]) + g*NC;
+                            for (int n = 0; n < NC; ++n) { BT[n*Q + sx] = Bs[n]; }
+                        } else {
+                            for (int n = 0; n < NC; ++n) { BT[n*Q + sx] = 0.0f; }
+                        }
+                    }
+                    float * CBc = CB + c*Q*Q;
+                    for (int t = 0; t < q; ++t) {
+                        const float * Ct = (const float *) (cb + (t0 + t)*src5->nb[2]) + g*NC;
+                        __m512 a0 = _mm512_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
+                        for (int n = 0; n < NC; ++n) {
+                            const __m512 cv = _mm512_set1_ps(Ct[n]);
+                            const float * br = BT + n*Q;
+                            a0 = _mm512_fmadd_ps(cv, _mm512_load_ps(br +  0), a0);
+                            a1 = _mm512_fmadd_ps(cv, _mm512_load_ps(br + 16), a1);
+                            a2 = _mm512_fmadd_ps(cv, _mm512_load_ps(br + 32), a2);
+                            a3 = _mm512_fmadd_ps(cv, _mm512_load_ps(br + 48), a3);
+                        }
+                        _mm512_store_ps(CBc + t*Q +  0, a0);
+                        _mm512_store_ps(CBc + t*Q + 16, a1);
+                        _mm512_store_ps(CBc + t*Q + 32, a2);
+                        _mm512_store_ps(CBc + t*Q + 48, a3);
+                    }
+                }
+            }
+            // load state transposed: ST[n][d] = s0[h][d][n]
+            const float * sh0 = s0 + h*NR*NC;
+            for (int d = 0; d < NR; ++d) {
+                for (int n = 0; n < NC; ++n) { ST[n*NR + d] = sh0[d*NC + n]; }
+            }
+            const float Ah = A[h];
+            for (int64_t c = 0; c < nchunk; ++c) {
+                const int64_t t0 = c*Q;
+                const int q = (int) MIN((int64_t) Q, nt - t0);
+                float acc = 0.0f;
+                for (int t = 0; t < q; ++t) {
+                    const float dsp = ggml_compute_softplus_f32(((const float *) (db + (t0 + t)*src2->nb[1]))[h]);
+                    dts[t] = dsp;
+                    acc += dsp * Ah;
+                    L[t] = acc;
+                }
+                for (int t = q; t < Q; ++t) { L[t] = 0.0f; dts[t] = 0.0f; }
+                const float Lq = L[q - 1];
+                for (int t = 0; t < q; ++t) {
+                    eL[t] = expf(L[t]);
+                    w[t]  = expf(Lq - L[t]);
+                    const __m512 vd = _mm512_set1_ps(dts[t]);
+                    const float * xs = (const float *) (xb + (t0 + t)*src1->nb[2]) + h*NR;
+                    for (int d = 0; d < NR; d += 16) {
+                        _mm512_store_ps(Xdt + t*NR + d, _mm512_mul_ps(_mm512_loadu_ps(xs + d), vd));
+                    }
+                    const __m512 ve = _mm512_set1_ps(eL[t]);
+                    const float * Ct = (const float *) (cb + (t0 + t)*src5->nb[2]) + g*NC;
+                    for (int n = 0; n < NC; n += 16) {
+                        _mm512_store_ps(Ce + t*NC + n, _mm512_mul_ps(_mm512_loadu_ps(Ct + n), ve));
+                    }
+                    const float * Bs = (const float *) (bb + (t0 + t)*src4->nb[2]) + g*NC;
+                    for (int n = 0; n < NC; ++n) { BwT[n*Q + t] = w[t] * Bs[n]; }
+                    // M[t][s] = exp(L[t]-L[s]) * CB[t][s], s <= t, else 0
+                    const __m512 vLt = _mm512_set1_ps(L[t]);
+                    const float * CBt = CB + c*Q*Q + t*Q;
+                    for (int sx = 0; sx < Q; sx += 16) {
+                        const int rem = t + 1 - sx;
+                        const __mmask16 m = rem >= 16 ? (__mmask16) 0xFFFF : rem <= 0 ? (__mmask16) 0 : (__mmask16) ((1u << rem) - 1);
+                        const __m512 e = ggml_v_expf(_mm512_sub_ps(vLt, _mm512_load_ps(L + sx)));
+                        _mm512_store_ps(M + t*Q + sx, _mm512_maskz_mul_ps(m, e, _mm512_load_ps(CBt + sx)));
+                    }
+                }
+                // Y[t] = sum_{s<=t} M[t][s] Xdt[s] + sum_n Ce[t][n] ST[n], two rows at a time
+                int t = 0;
+                for (; t + 1 < q; t += 2) {
+                    __m512 a0 = _mm512_setzero_ps(), a1 = a0, a2 = a0, a3 = a0, b0 = a0, b1 = a0, b2 = a0, b3 = a0;
+                    for (int sx = 0; sx <= t + 1; ++sx) {
+                        const __m512 ma = _mm512_set1_ps(M[t*Q + sx]);
+                        const __m512 mb = _mm512_set1_ps(M[(t + 1)*Q + sx]);
+                        const float * xr = Xdt + sx*NR;
+                        const __m512 x0 = _mm512_load_ps(xr), x1 = _mm512_load_ps(xr + 16), x2 = _mm512_load_ps(xr + 32), x3 = _mm512_load_ps(xr + 48);
+                        a0 = _mm512_fmadd_ps(ma, x0, a0); a1 = _mm512_fmadd_ps(ma, x1, a1);
+                        a2 = _mm512_fmadd_ps(ma, x2, a2); a3 = _mm512_fmadd_ps(ma, x3, a3);
+                        b0 = _mm512_fmadd_ps(mb, x0, b0); b1 = _mm512_fmadd_ps(mb, x1, b1);
+                        b2 = _mm512_fmadd_ps(mb, x2, b2); b3 = _mm512_fmadd_ps(mb, x3, b3);
+                    }
+                    for (int n = 0; n < NC; ++n) {
+                        const __m512 ma = _mm512_set1_ps(Ce[t*NC + n]);
+                        const __m512 mb = _mm512_set1_ps(Ce[(t + 1)*NC + n]);
+                        const float * sr = ST + n*NR;
+                        const __m512 x0 = _mm512_load_ps(sr), x1 = _mm512_load_ps(sr + 16), x2 = _mm512_load_ps(sr + 32), x3 = _mm512_load_ps(sr + 48);
+                        a0 = _mm512_fmadd_ps(ma, x0, a0); a1 = _mm512_fmadd_ps(ma, x1, a1);
+                        a2 = _mm512_fmadd_ps(ma, x2, a2); a3 = _mm512_fmadd_ps(ma, x3, a3);
+                        b0 = _mm512_fmadd_ps(mb, x0, b0); b1 = _mm512_fmadd_ps(mb, x1, b1);
+                        b2 = _mm512_fmadd_ps(mb, x2, b2); b3 = _mm512_fmadd_ps(mb, x3, b3);
+                    }
+                    float * ya = yb + (t0 + t)*nh*NR + h*NR;
+                    float * yc = ya + nh*NR;
+                    _mm512_storeu_ps(ya, a0); _mm512_storeu_ps(ya + 16, a1); _mm512_storeu_ps(ya + 32, a2); _mm512_storeu_ps(ya + 48, a3);
+                    _mm512_storeu_ps(yc, b0); _mm512_storeu_ps(yc + 16, b1); _mm512_storeu_ps(yc + 32, b2); _mm512_storeu_ps(yc + 48, b3);
+                }
+                for (; t < q; ++t) {
+                    __m512 a0 = _mm512_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
+                    for (int sx = 0; sx <= t; ++sx) {
+                        const __m512 ma = _mm512_set1_ps(M[t*Q + sx]);
+                        const float * xr = Xdt + sx*NR;
+                        a0 = _mm512_fmadd_ps(ma, _mm512_load_ps(xr), a0);      a1 = _mm512_fmadd_ps(ma, _mm512_load_ps(xr + 16), a1);
+                        a2 = _mm512_fmadd_ps(ma, _mm512_load_ps(xr + 32), a2); a3 = _mm512_fmadd_ps(ma, _mm512_load_ps(xr + 48), a3);
+                    }
+                    for (int n = 0; n < NC; ++n) {
+                        const __m512 ma = _mm512_set1_ps(Ce[t*NC + n]);
+                        const float * sr = ST + n*NR;
+                        a0 = _mm512_fmadd_ps(ma, _mm512_load_ps(sr), a0);      a1 = _mm512_fmadd_ps(ma, _mm512_load_ps(sr + 16), a1);
+                        a2 = _mm512_fmadd_ps(ma, _mm512_load_ps(sr + 32), a2); a3 = _mm512_fmadd_ps(ma, _mm512_load_ps(sr + 48), a3);
+                    }
+                    float * ya = yb + (t0 + t)*nh*NR + h*NR;
+                    _mm512_storeu_ps(ya, a0); _mm512_storeu_ps(ya + 16, a1); _mm512_storeu_ps(ya + 32, a2); _mm512_storeu_ps(ya + 48, a3);
+                }
+                // S' = exp(L[q-1]) S + sum_s BwT[n][s] Xdt[s], two state rows at a time
+                const __m512 vdec = _mm512_set1_ps(eL[q - 1]);
+                for (int n = 0; n < NC; n += 2) {
+                    float * sa = ST + n*NR;
+                    float * sb = sa + NR;
+                    __m512 a0 = _mm512_mul_ps(vdec, _mm512_load_ps(sa)), a1 = _mm512_mul_ps(vdec, _mm512_load_ps(sa + 16));
+                    __m512 a2 = _mm512_mul_ps(vdec, _mm512_load_ps(sa + 32)), a3 = _mm512_mul_ps(vdec, _mm512_load_ps(sa + 48));
+                    __m512 b0 = _mm512_mul_ps(vdec, _mm512_load_ps(sb)), b1 = _mm512_mul_ps(vdec, _mm512_load_ps(sb + 16));
+                    __m512 b2 = _mm512_mul_ps(vdec, _mm512_load_ps(sb + 32)), b3 = _mm512_mul_ps(vdec, _mm512_load_ps(sb + 48));
+                    const float * wa = BwT + n*Q;
+                    const float * wb = wa + Q;
+                    for (int sx = 0; sx < q; ++sx) {
+                        const __m512 ma = _mm512_set1_ps(wa[sx]);
+                        const __m512 mb = _mm512_set1_ps(wb[sx]);
+                        const float * xr = Xdt + sx*NR;
+                        const __m512 x0 = _mm512_load_ps(xr), x1 = _mm512_load_ps(xr + 16), x2 = _mm512_load_ps(xr + 32), x3 = _mm512_load_ps(xr + 48);
+                        a0 = _mm512_fmadd_ps(ma, x0, a0); a1 = _mm512_fmadd_ps(ma, x1, a1);
+                        a2 = _mm512_fmadd_ps(ma, x2, a2); a3 = _mm512_fmadd_ps(ma, x3, a3);
+                        b0 = _mm512_fmadd_ps(mb, x0, b0); b1 = _mm512_fmadd_ps(mb, x1, b1);
+                        b2 = _mm512_fmadd_ps(mb, x2, b2); b3 = _mm512_fmadd_ps(mb, x3, b3);
+                    }
+                    _mm512_store_ps(sa, a0); _mm512_store_ps(sa + 16, a1); _mm512_store_ps(sa + 32, a2); _mm512_store_ps(sa + 48, a3);
+                    _mm512_store_ps(sb, b0); _mm512_store_ps(sb + 16, b1); _mm512_store_ps(sb + 32, b2); _mm512_store_ps(sb + 48, b3);
+                }
+            }
+            // store final state: s[h][d][n] = ST[n][d]
+            float * sh = s + h*NR*NC;
+            for (int d = 0; d < NR; ++d) {
+                for (int n = 0; n < NC; ++n) { sh[d*NC + n] = ST[n*NR + d]; }
+            }
+        }
+    }
+    return true;
+}
+#endif
+
 static void ggml_compute_forward_ssm_scan_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -19327,6 +19540,11 @@ static void ggml_compute_forward_ssm_scan_f32(
     // OPT-112: env-gated AVX-512 Mamba-1 SSM_SCAN (vector expf + state FMA + dot)
     static std::atomic<int> ssm_scan_cached{-1};
     const bool ssm_avx512 = !params->use_ref && ggml_opt_enabled(ssm_scan_cached, "GGML_CPU_SSM_SCAN_EXPF_AVX512");
+    static std::atomic<int> mamba2_chunk64_cached{-1};
+    if (!params->use_ref && ggml_opt_enabled(mamba2_chunk64_cached, "GGML_CPU_MAMBA2_CHUNK64_PREFILL") &&
+        ggml_ssm_scan_mamba2_chunk64(params, dst, ih0, ih1)) {
+        return;
+    }
 #endif
 
     // OPT-131 (GGML_CPU_MAMBA2_STATE_FWD=1): state slot k of seq i3 goes straight to the cache row of the
