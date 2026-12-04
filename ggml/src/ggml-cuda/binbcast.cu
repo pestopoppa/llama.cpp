@@ -214,6 +214,16 @@ static void launch_bin_bcast_pack(const ggml_tensor * src0, const ggml_tensor * 
         }
     }
 
+    // BINBCAST-SIZE1-STRIDE: a size-1 dim is only ever indexed at 0 (i*s == 0 and
+    // i1x % 1 == 0), so its byte stride is dead. Zero it so huge unused view strides
+    // (e.g. fa_mask with ne[2]==1, nb[2]/4 > UINT32_MAX) don't trip the uint32 asserts.
+    // Must come after collapse_nb (which multiplies cnb by cne). Host-only change.
+    for (int i = 1; i < 4; ++i) {
+        if (cne[i]  == 1) { cnb[i]  = 0; }
+        if (cne0[i] == 1) { cnb0[i] = 0; }
+        if (cne1[i] == 1) { cnb1[i] = 0; }
+    }
+
     {
         int64_t ne0 = cne[0];
         int64_t ne1 = cne[1];

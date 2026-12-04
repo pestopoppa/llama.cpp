@@ -2,6 +2,11 @@
 #include "ssm-conv.cuh"
 #include "unary.cuh"
 
+#include <atomic>
+#include <climits>
+#include <cstdio>
+#include <cstdlib>
+
 template <bool apply_silu, size_t split_d_inner, size_t d_conv>
 static __global__ void ssm_conv_f32(const float * src0_ptr, const float * src1_ptr,
                                     const float * bias_ptr,
@@ -57,6 +62,82 @@ static __global__ void ssm_conv_f32(const float * src0_ptr, const float * src1_p
     }
 }
 
+// [INK2-GDN-DEPTHMIX] d_conv == 4, n_t == 1 (GDN / short-conv decode): the thread's whole window and its weight row are
+// one 16-byte row each, so both are fetched with a single global_load_dwordx4 (the scalar kernel issues 4 strided dword
+// loads for each). The host gates this on 16 B aligned base pointers and 16 B row strides (scalar fallback otherwise).
+// Taps are summed in the scalar kernel's order (x0*w0 + x1*w1 + x2*w2 + x3*w3, then + b) -> identical results.
+// One channel per thread, tail-guarded (no nr % block_size requirement), no LDS, no PDL.
+template <bool apply_silu, int block_size>
+__launch_bounds__(block_size)
+static __global__ void ssm_conv_f32_vec4_t1(const float4 * __restrict__ x, const float4 * __restrict__ w,
+                                            const float * __restrict__ bias, float * __restrict__ dst,
+                                            const int64_t x_s2, const int64_t dst_s2, const int nr) {
+    const int s = blockIdx.x;
+    const int c = blockIdx.y * block_size + threadIdx.x;
+    if (c >= nr) {
+        return;
+    }
+    const float4 xv = x[s * x_s2 + c];
+    const float4 wv = w[c];
+    const float  b  = bias != nullptr ? bias[c] : 0.0f;
+
+    float sumf = 0.0f;
+    sumf += xv.x * wv.x;
+    sumf += xv.y * wv.y;
+    sumf += xv.z * wv.z;
+    sumf += xv.w * wv.w;
+    sumf += b;
+    dst[s * dst_s2 + c] = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
+}
+
+// [INK2-GDN-FUSION-AUDIT] alias-safe in-place SSM_CONV(+bias)(+SILU) (PR 33504 pattern). Only launched when
+// ggml_cuda_ssm_conv_classify_alias() proved that every element thread (s, c) writes lies inside thread (s, c)'s own
+// conv window (out[c, i, s] == x[s][c][k + i]). The whole window (d_conv - 1 + n_t <= d_conv - 1 + max_t floats,
+// constant-indexed -> VGPRs, no scratch) is read into registers before the first store, so the in-place overwrite
+// cannot feed back into this thread's taps and no other thread touches the window. x / dst are deliberately NOT
+// __restrict__ (they alias): the compiler must keep the program-order loads-before-stores.
+template <bool apply_silu, int d_conv, int max_t>
+static __global__ void ssm_conv_inplace_f32(const float * x, const float * __restrict__ w_base, const float * __restrict__ bias,
+                                            float * dst, const int64_t x_nb1, const int64_t x_nb2, const int64_t w_nb1,
+                                            const int64_t dst_nb0, const int64_t dst_nb1, const int64_t dst_nb2,
+                                            const int nr, const int n_t) {
+    constexpr int ncols_max = d_conv - 1 + max_t;
+    const int s = blockIdx.x;
+    const int c = blockIdx.y * blockDim.x + threadIdx.x;
+    if (c >= nr) {
+        return;
+    }
+    const int     ncols = d_conv - 1 + n_t;
+    const float * xr    = (const float *) ((const char *) x + s * x_nb2 + c * x_nb1);
+    const float * wr    = (const float *) ((const char *) w_base + c * w_nb1);
+
+    float win[ncols_max];
+#pragma unroll
+    for (int j = 0; j < ncols_max; ++j) {
+        win[j] = j < ncols ? xr[j] : 0.0f;
+    }
+    float w[d_conv];
+#pragma unroll
+    for (int j = 0; j < d_conv; ++j) {
+        w[j] = wr[j];
+    }
+    const float b = bias != nullptr ? bias[c] : 0.0f;
+
+    char * yr = (char *) dst + s * dst_nb2 + c * dst_nb0;
+#pragma unroll
+    for (int i = 0; i < max_t; ++i) {
+        if (i < n_t) {
+            float sumf = 0.0f;
+#pragma unroll
+            for (int j = 0; j < d_conv; ++j) {
+                sumf += win[i + j] * w[j];
+            }
+            sumf += b;
+            *(float *) (yr + i * dst_nb1) = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
+        }
+    }
+}
+
 template <bool apply_silu, size_t split_d_inner, size_t d_conv, int64_t split_n_t>
 static __global__ void ssm_conv_long_token_f32(const float * __restrict__ src0, const float * __restrict__ src1,
                                                const float * __restrict__ bias,
@@ -90,7 +171,7 @@ static __global__ void ssm_conv_long_token_f32(const float * __restrict__ src0, 
 #pragma unroll
     for (int idx = 0; idx < total_elems; idx += split_d_inner) {
         if (row < (int)split_d_inner) {
-            smem[row * n_cols + col] = x_block[row * stride_x + col];
+            smem[row * n_cols + col] = col < d_conv - 1 + local_n_t ? x_block[row * stride_x + col] : 0.0f;
         }
 
         col += split_d_inner;
@@ -329,6 +410,187 @@ static void ssm_conv_f32_cuda(const float * src0, const float * src1, const floa
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// [INK2-GDN-FUSION-AUDIT] fusion hit/miss/alias-reject counters (GGML_HIP_SSM_CONV_FUSION_STATS=1)
+static std::atomic<uint64_t> g_ssm_conv_stats[GGML_CUDA_SSM_CONV_STAT_COUNT];
+static std::atomic<uint64_t> g_ssm_conv_stats_evals{0};
+static std::atomic<uint64_t> g_ssm_conv_stats_logged_sum{0};
+
+bool ggml_cuda_ssm_conv_stats_enabled() {
+    static const bool on = []() {
+        const char * e = getenv("GGML_HIP_SSM_CONV_FUSION_STATS");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+void ggml_cuda_ssm_conv_stats_add(ggml_cuda_ssm_conv_stat s) {
+    if (ggml_cuda_ssm_conv_stats_enabled()) {
+        g_ssm_conv_stats[s].fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void ggml_cuda_ssm_conv_fusion_stats(uint64_t * out) {
+    for (int k = 0; k < GGML_CUDA_SSM_CONV_STAT_COUNT; ++k) {
+        out[k] = g_ssm_conv_stats[k].load(std::memory_order_relaxed);
+    }
+}
+
+static void ggml_cuda_ssm_conv_stats_log(const char * where) {
+    uint64_t v[GGML_CUDA_SSM_CONV_STAT_COUNT];
+    ggml_cuda_ssm_conv_fusion_stats(v);
+    fprintf(stderr, "ssm_conv fusion stats [%s, evals=%llu]: hit_silu=%llu hit_add_silu=%llu hit_inplace=%llu "
+            "alias_reject=%llu miss=%llu vec4=%llu scalar=%llu\n", where,
+            (unsigned long long) g_ssm_conv_stats_evals.load(std::memory_order_relaxed),
+            (unsigned long long) v[0], (unsigned long long) v[1], (unsigned long long) v[2], (unsigned long long) v[3],
+            (unsigned long long) v[4], (unsigned long long) v[5], (unsigned long long) v[6]);
+}
+
+// logged at power-of-two graph-eval counts (only when something changed) -> O(log n) lines per run
+void ggml_cuda_ssm_conv_stats_on_graph_eval() {
+    if (!ggml_cuda_ssm_conv_stats_enabled()) {
+        return;
+    }
+    const uint64_t n = g_ssm_conv_stats_evals.fetch_add(1, std::memory_order_relaxed) + 1;
+    if ((n & (n - 1)) != 0) {
+        return;
+    }
+    uint64_t v[GGML_CUDA_SSM_CONV_STAT_COUNT];
+    ggml_cuda_ssm_conv_fusion_stats(v);
+    uint64_t sum = 0;
+    for (uint64_t e : v) {
+        sum += e;
+    }
+    if (sum != g_ssm_conv_stats_logged_sum.exchange(sum, std::memory_order_relaxed)) {
+        ggml_cuda_ssm_conv_stats_log("graph-eval");
+    }
+}
+
+namespace {
+struct ggml_cuda_ssm_conv_stats_exit_logger {
+    ~ggml_cuda_ssm_conv_stats_exit_logger() {
+        if (ggml_cuda_ssm_conv_stats_enabled()) {
+            ggml_cuda_ssm_conv_stats_log("exit");
+        }
+    }
+};
+// declared after the counters -> destroyed before them
+static ggml_cuda_ssm_conv_stats_exit_logger g_ssm_conv_stats_exit_logger;
+}
+
+static bool ggml_cuda_ssm_conv_vec4_enabled() {
+    static const bool on = []() {
+        const char * e = getenv("GGML_HIP_SSM_CONV_VEC4");   // default ON; =0 forces the scalar kernels
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
+static bool ssm_conv_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    if (a == nullptr || b == nullptr || a->data == nullptr || b->data == nullptr) {
+        return false;
+    }
+    const uintptr_t a0 = (uintptr_t) a->data;
+    const uintptr_t b0 = (uintptr_t) b->data;
+    return a0 <= b0 ? b0 - a0 < ggml_nbytes(a) : a0 - b0 < ggml_nbytes(b);
+}
+
+static bool ssm_conv_nc_supported(int64_t nc) {
+    return nc == 3 || nc == 4 || nc == 5 || nc == 9 || nc == 15;
+}
+
+static constexpr int SSM_CONV_INPLACE_MAX_T = 8;
+
+ggml_cuda_ssm_conv_alias ggml_cuda_ssm_conv_classify_alias(const ggml_tensor * conv, const ggml_tensor * bias, const ggml_tensor * out) {
+    if (out == nullptr || out == conv) {
+        return GGML_CUDA_SSM_CONV_ALIAS_NONE;   // unfused: dst of a non-inplace op never overlaps its live srcs
+    }
+    const ggml_tensor * x = conv->src[0];
+    // weights, tree parent / token inputs / state destination, bias: never writable by the fused output
+    for (int k = 1; k < GGML_MAX_SRC; ++k) {
+        if (ssm_conv_ranges_overlap(out, conv->src[k])) {
+            return GGML_CUDA_SSM_CONV_ALIAS_UNSAFE;
+        }
+    }
+    if (bias != nullptr && ssm_conv_ranges_overlap(out, bias)) {
+        return GGML_CUDA_SSM_CONV_ALIAS_UNSAFE;
+    }
+    const bool tree = ggml_get_op_params_i32(conv, 0) == 1 || conv->src[2] != nullptr;
+    if (!ssm_conv_ranges_overlap(out, x)) {
+        // the chain kernels write dim 0 contiguously: a strided fused output is a layout reject
+        return out->nb[0] == sizeof(float) ? GGML_CUDA_SSM_CONV_ALIAS_NONE : GGML_CUDA_SSM_CONV_ALIAS_UNSAFE;
+    }
+    // overlap with the conv window: only the per-thread self-window placement is safe
+    if (tree || x->type != GGML_TYPE_F32 || out->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float)) {
+        return GGML_CUDA_SSM_CONV_ALIAS_UNSAFE;
+    }
+    const int64_t nc    = conv->src[1]->ne[0];
+    const int64_t ncols = x->ne[0];
+    const int64_t nr    = x->ne[1];
+    const int64_t n_t   = out->ne[1];
+    const int64_t n_s   = out->ne[2];
+    if (!ssm_conv_nc_supported(nc) || n_t < 1 || n_t > SSM_CONV_INPLACE_MAX_T || ncols != nc - 1 + n_t ||
+        out->ne[0] != nr || n_s != x->ne[2] || out->ne[3] != 1 || x->ne[3] != 1) {
+        return GGML_CUDA_SSM_CONV_ALIAS_UNSAFE;
+    }
+    if (out->nb[0] != x->nb[1] || out->nb[1] != sizeof(float) || (n_s > 1 && out->nb[2] != x->nb[2])) {
+        return GGML_CUDA_SSM_CONV_ALIAS_UNSAFE;
+    }
+    if (x->nb[1] < (size_t) ncols * sizeof(float) ||
+        (n_s > 1 && x->nb[2] < (size_t) (nr - 1) * x->nb[1] + (size_t) ncols * sizeof(float))) {
+        return GGML_CUDA_SSM_CONV_ALIAS_UNSAFE;
+    }
+    const uintptr_t x_addr = (uintptr_t) x->data;
+    const uintptr_t out_addr = (uintptr_t) out->data;
+    if (out_addr < x_addr || (out_addr - x_addr) % sizeof(float) != 0 ||
+        (out_addr - x_addr) / sizeof(float) > (size_t) (ncols - n_t)) {
+        return GGML_CUDA_SSM_CONV_ALIAS_UNSAFE;
+    }
+    return GGML_CUDA_SSM_CONV_ALIAS_INPLACE_SAFE;
+}
+
+template <bool apply_silu>
+static void ssm_conv_inplace_f32_cuda(const ggml_tensor * x, const ggml_tensor * w, const float * bias, const ggml_tensor * out,
+                                      cudaStream_t stream) {
+    const int nc  = (int) w->ne[0];
+    const int nr  = (int) x->ne[1];
+    const int n_t = (int) out->ne[1];
+    const int n_s = (int) out->ne[2];
+    const int threads = 64;   // one wave64 per block: decode grids (nr / 64 * n_s) cover the 104 CUs
+    const dim3 blocks(n_s, (nr + threads - 1) / threads, 1);
+    auto launch_kernel = [&](auto NC) {
+        constexpr int kNC = decltype(NC)::value;
+        ssm_conv_inplace_f32<apply_silu, kNC, SSM_CONV_INPLACE_MAX_T><<<blocks, threads, 0, stream>>>(
+            (const float *) x->data, (const float *) w->data, bias, (float *) out->data, x->nb[1], x->nb[2], w->nb[1],
+            out->nb[0], out->nb[1], out->nb[2], nr, n_t);
+    };
+    switch (nc) {
+        case 3:  launch_kernel(std::integral_constant<int, 3 >{}); break;
+        case 4:  launch_kernel(std::integral_constant<int, 4 >{}); break;
+        case 5:  launch_kernel(std::integral_constant<int, 5 >{}); break;
+        case 9:  launch_kernel(std::integral_constant<int, 9 >{}); break;
+        case 15: launch_kernel(std::integral_constant<int, 15>{}); break;
+        default: GGML_ABORT("in-place SSM_CONV supports kernel sizes 3, 4, 5, 9, 15");
+    }
+}
+
+// Prefer four waves per block when there are enough blocks to cover the device, otherwise use three.
+template <bool apply_silu>
+static void ssm_conv_f32_vec4_t1_cuda(const float * x, const float * w, const float * bias, float * dst,
+                                      const int64_t x_nb2, const int64_t dst_nb2, const int64_t nr, const int64_t n_s,
+                                      const int nsm, cudaStream_t stream) {
+    const bool big = ((nr + 255) / 256) * n_s >= nsm;
+    if (big) {
+        const dim3 blocks(n_s, (nr + 255) / 256, 1);
+        ssm_conv_f32_vec4_t1<apply_silu, 256><<<blocks, 256, 0, stream>>>(
+            (const float4 *) x, (const float4 *) w, bias, dst, x_nb2 / 16, dst_nb2 / (int64_t) sizeof(float), (int) nr);
+    } else {
+        const dim3 blocks(n_s, (nr + 191) / 192, 1);
+        ssm_conv_f32_vec4_t1<apply_silu, 192><<<blocks, 192, 0, stream>>>(
+            (const float4 *) x, (const float4 *) w, bias, dst, x_nb2 / 16, dst_nb2 / (int64_t) sizeof(float), (int) nr);
+    }
+}
+
 void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node, ggml_tensor * silu_dst) {
     const struct ggml_tensor * src0 = dst->src[0];  // conv_x
     const struct ggml_tensor * src1 = dst->src[1];  // conv1d.weight
@@ -344,8 +606,13 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
     // When fusing, write to silu_dst (the node downstream references).
     const struct ggml_tensor * out = fuse_silu ? silu_dst : dst;
 
+    // [INK2-GDN-FUSION-AUDIT] the dispatcher (ggml_cuda_try_fuse) already rejected UNSAFE aliasing
+    const ggml_cuda_ssm_conv_alias alias = ggml_cuda_ssm_conv_classify_alias(dst, bias, out);
+    GGML_ASSERT(alias != GGML_CUDA_SSM_CONV_ALIAS_UNSAFE);
+
     if (ggml_get_op_params_i32(dst, 0) == 1) {
         GGML_ASSERT(out->type == GGML_TYPE_F32 && out->nb[0] == sizeof(float));
+        ggml_cuda_ssm_conv_stats_add(GGML_CUDA_SSM_CONV_STAT_SCALAR);
         if (fuse_silu) {
             ssm_conv_tree_fused_f32_cuda<true>(dst, out, bias != nullptr ? (const float *) bias->data : nullptr, ctx.stream());
         } else {
@@ -383,6 +650,30 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
     if (parent_d != nullptr) {
         GGML_ASSERT(dst->src[2]->type == GGML_TYPE_I32 && ggml_is_contiguous(dst->src[2]));
     }
+
+    if (alias == GGML_CUDA_SSM_CONV_ALIAS_INPLACE_SAFE) {
+        GGML_ASSERT(fuse_silu && parent_d == nullptr);
+        ggml_cuda_ssm_conv_stats_add(GGML_CUDA_SSM_CONV_STAT_SCALAR);
+        ssm_conv_inplace_f32_cuda<true>(src0, src1, bias_d, out, stream);
+        return;
+    }
+
+    // [INK2-GDN-DEPTHMIX] float4 decode path (PR 33507 pattern), alignment-gated with the scalar kernels as fallback
+    const bool vec4 = ggml_cuda_ssm_conv_vec4_enabled() && parent_d == nullptr && nc == 4 && n_t == 1 &&
+        src0->nb[1] == 4 * sizeof(float) && src0->nb[2] % 16 == 0 && src1->nb[1] == 4 * sizeof(float) &&
+        out->nb[0] == sizeof(float) && out->nb[2] % sizeof(float) == 0 &&
+        (((uintptr_t) src0_d | (uintptr_t) src1_d) & 15u) == 0 && nr <= INT_MAX;
+    if (vec4) {
+        ggml_cuda_ssm_conv_stats_add(GGML_CUDA_SSM_CONV_STAT_VEC4);
+        const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
+        if (fuse_silu) {
+            ssm_conv_f32_vec4_t1_cuda<true>(src0_d, src1_d, bias_d, dst_d, src0->nb[2], out->nb[2], nr, n_s, nsm, stream);
+        } else {
+            ssm_conv_f32_vec4_t1_cuda<false>(src0_d, src1_d, bias_d, dst_d, src0->nb[2], out->nb[2], nr, n_s, nsm, stream);
+        }
+        return;
+    }
+    ggml_cuda_ssm_conv_stats_add(GGML_CUDA_SSM_CONV_STAT_SCALAR);
 
     if (fuse_silu) {
         ssm_conv_f32_cuda<true>(src0_d, src1_d, bias_d, src0->nb[0], src0->nb[1], src0->nb[2], src1->nb[1], dst_d, out->nb[0], out->nb[1],

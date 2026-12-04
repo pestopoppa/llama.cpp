@@ -8,6 +8,13 @@
 #include "llama-kv-cache-iswa.h"
 
 #include <atomic>
+#include <cstdio>
+#include <cmath>
+#include <cstring>
+#include <memory>
+#include <array>
+#include <map>
+#include <mutex>
 #include <cstdlib>
 #include <limits>
 #include <stdexcept>
@@ -1094,6 +1101,99 @@ static void build_lilicorr_scores(const llm_graph_context & g, const llama_model
 //   * token batch -> noise-block diffusion: attend over [committed, MASK...] to generate draft tokens
 //   * token+embd  -> noise block as above; the embd rows are per-token state (LiLiCorr anchor), the
 //                    champion's equivalent of upstream's llama_batch_ext embd_state
+
+// DF2-LAT (speculative-decoding.md DF2-LAT): env-gated lattice dump, LLAMA_DF2_LAT_DUMP=<jsonl path>.
+// When unset the graph is unchanged (zero overhead). When set, a CPU custom op passes the packed lattice through
+// unchanged and appends one JSON line per drafted block: anchor id, per slot the 16 candidate ids, unary logits,
+// full transition scores (unary + pair, [pred][succ] row-major) and the greedy prefix-first chosen ids (same
+// rule as the host/device chain: depth 1 reads predecessor 0, argmax ties to the lowest index).
+namespace {
+struct df2_lat_params { int64_t top_k, block_size, tokens_per_block, n_embd; };
+
+static const char * df2_lat_path() {
+    static const char * path = [] {
+        const char * p = std::getenv("LLAMA_DF2_LAT_DUMP");
+        return (p && *p) ? p : nullptr;
+    }();
+    return path;
+}
+
+static int df2_lat_id(float value) {
+    const double v = value;
+    return std::isfinite(v) && v >= std::numeric_limits<int>::min() &&
+           v <= std::numeric_limits<int>::max() ? static_cast<int>(v) : 0;
+}
+
+static void df2_lat_dump_op(ggml_tensor * dst, const ggml_tensor * a, const ggml_tensor * b, const ggml_tensor * c,
+                            int ith, int nth, void * userdata) {
+    (void) nth;
+    if (ith != 0) {
+        return;
+    }
+    const auto & P = *(const df2_lat_params *) userdata;
+    std::memcpy(dst->data, a->data, ggml_nbytes(a));
+    const float * lat    = (const float *) a->data;
+    const float * unary  = (const float *) b->data;
+    const float * anchor = (const float *) c->data;
+    const int64_t n_blocks = c->ne[0];
+    static std::mutex mtx;
+    static std::atomic<int64_t> step{0};
+    std::lock_guard<std::mutex> lock(mtx);
+    static FILE * f = std::fopen(df2_lat_path(), "a");
+    if (!f) {
+        return;
+    }
+    const int64_t K = P.top_k;
+    for (int64_t blk = 0; blk < n_blocks; ++blk) {
+        std::string s;
+        s.reserve(64 * 1024);
+        char buf[128];
+        snprintf(buf, sizeof(buf), "{\"step\":%lld,\"blk\":%lld,\"anchor\":%d,\"top_k\":%lld,\"slots\":[",
+                 (long long) step.fetch_add(1), (long long) blk, df2_lat_id(anchor[blk]), (long long) K);
+        s += buf;
+        int32_t pred = 0;
+        std::string chosen = "[";
+        for (int64_t pos = 1; pos < P.block_size; ++pos) {
+            const float * row = lat + (blk * P.block_size + pos) * P.n_embd;
+            const float * un  = unary + (blk * P.tokens_per_block + pos) * K;
+            s += pos > 1 ? ",{\"ids\":[" : "{\"ids\":[";
+            for (int64_t k = 0; k < K; ++k) { snprintf(buf, sizeof(buf), k ? ",%d" : "%d", df2_lat_id(row[k])); s += buf; }
+            s += "],\"unary\":[";
+            for (int64_t k = 0; k < K; ++k) { snprintf(buf, sizeof(buf), k ? ",%.6g" : "%.6g", std::isfinite(un[k]) ? un[k] : 0.0f); s += buf; }
+            s += "],\"scores\":[";
+            for (int64_t k = 0; k < K * K; ++k) { snprintf(buf, sizeof(buf), k ? ",%.6g" : "%.6g", std::isfinite(row[K + k]) ? row[K + k] : 0.0f); s += buf; }
+            s += "]}";
+            const float * sc = row + K + pred * K;
+            int32_t best = 0;
+            for (int32_t k = 1; k < K; ++k) { if (sc[k] > sc[best]) { best = k; } }
+            pred = best;
+            snprintf(buf, sizeof(buf), pos > 1 ? ",%d" : "%d", df2_lat_id(row[best]));
+            chosen += buf;
+        }
+        s += "],\"chosen\":" + chosen + "]}\n";
+        std::fwrite(s.data(), 1, s.size(), f);
+    }
+    std::fflush(f);
+}
+
+static ggml_tensor * df2_lat_maybe_dump(ggml_context * ctx, ggml_tensor * packed, ggml_tensor * unary,
+                                        ggml_tensor * anchor_ids, int64_t top_k, int64_t block_size,
+                                        int64_t tokens_per_block, int64_t n_embd) {
+    if (!df2_lat_path()) {
+        return packed;
+    }
+    static std::mutex mtx;
+    static std::map<std::array<int64_t, 4>, std::unique_ptr<df2_lat_params>> cache;
+    std::lock_guard<std::mutex> lock(mtx);
+    auto & slot = cache[{ top_k, block_size, tokens_per_block, n_embd }];
+    if (!slot) {
+        slot.reset(new df2_lat_params{ top_k, block_size, tokens_per_block, n_embd });
+    }
+    return ggml_map_custom3(ctx, packed, ggml_cont(ctx, unary), ggml_cast(ctx, anchor_ids, GGML_TYPE_F32),
+                            df2_lat_dump_op, 1, slot.get());
+}
+} // namespace
+
 template <>
 llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_graph_params & params) :
         llm_graph_context(params), model(model) {
@@ -1474,6 +1574,7 @@ void llama_model_dflash::graph<is_enc>::build_post_sampling() const {
     }
 
     packed = ggml_reshape_2d(ctx0, packed, n_embd, block_size * n_blocks);
+    packed = df2_lat_maybe_dump(ctx0, packed, unary, anchor_ids, top_k, block_size, tokens_per_block, n_embd);
     cb(packed, "dflash2_lattice", -1);
 
     // Q8-SERVED-DEV-SELECT-1 / Q8-SERVED-IDLE-1 (LLAMA_DFLASH_DEV_SELECT, default auto=ON when selector is on GPU):
