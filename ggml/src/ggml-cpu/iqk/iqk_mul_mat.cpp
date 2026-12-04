@@ -69,6 +69,20 @@ static bool iqk_nvfp4_panel_enabled() {
     }
     return value != 0;
 }
+
+// OPT-241: GGML_IQK_NVFP4_PREFILL_TILE=1 decode-once NVFP4 prefill tile (ny >= 16). Default OFF.
+void iqk_nvfp4_prefill_tile(int n, const void * vx, size_t bx, const DataInfo& info, int nx, int ny);
+
+static bool iqk_nvfp4_prefill_tile_enabled() {
+    static std::atomic<int> enabled{-1};
+    int value = enabled.load(std::memory_order_relaxed);
+    if (value < 0) {
+        const char * s = std::getenv("GGML_IQK_NVFP4_PREFILL_TILE");
+        value = s != nullptr && std::atoi(s) == 1;
+        enabled.store(value, std::memory_order_relaxed);
+    }
+    return value != 0;
+}
 #endif
 
 namespace {
@@ -192,6 +206,7 @@ struct MulMat {
     mul_mat_t func16 = nullptr;
 #if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
     bool nvfp4_panel = false;
+    bool nvfp4_prefill_tile = false;
 #endif
     inline void mul_mat_NxM(int n, const void * vx, size_t bx, DataInfo& info, int nrc_x, int nrc_y) {
 #ifdef __aarch64__
@@ -215,6 +230,11 @@ struct MulMat {
         }
 #if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
         const int panel_ny = nrc_y - info.cur_y;
+        if (nvfp4_prefill_tile && panel_ny >= 16 && n > 0 && n % 128 == 0) {
+            iqk_nvfp4_prefill_tile(n, vx, bx, info, nrc_x, panel_ny);
+            info.cur_y = nrc_y;
+            return;
+        }
         if (nvfp4_panel && panel_ny >= 16 && panel_ny % 8 == 0 && n % 128 == 0) {
             iqk_nvfp4_panel(n, vx, bx, info, nrc_x, panel_ny);
             info.cur_y = nrc_y;
@@ -1703,6 +1723,8 @@ bool MulMat::prepare(int typeA, int typeB, int ne00, MulMat& mm, int Ny) {
 #if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
     mm.nvfp4_panel = typeA == GGML_TYPE_NVFP4 && typeB == GGML_TYPE_Q8_2_X4_H &&
         iqk_nvfp4_enabled() && iqk_nvfp4_panel_enabled();
+    mm.nvfp4_prefill_tile = typeA == GGML_TYPE_NVFP4 && typeB == GGML_TYPE_Q8_2_X4_H &&
+        iqk_nvfp4_enabled() && iqk_nvfp4_prefill_tile_enabled();
 #endif
     switch (typeA) {
         case GGML_TYPE_F16:

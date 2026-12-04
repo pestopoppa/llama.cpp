@@ -1,6 +1,7 @@
 #include "iqk_gemm_legacy_quants.h"
 
 #include <atomic>
+#include <algorithm>
 #include <cstdio>
 #include <type_traits>
 #include <vector>
@@ -5697,6 +5698,114 @@ void iqk_nvfp4_panel(int n, const void * vx, size_t bx, const DataInfo& info, in
         auto tail = info;
         tail.s += pairs;
         iqk_nvfp4_panel_rows<1>(n, (const char *) vx + pairs * bx, bx, tail, 1, ny);
+    }
+}
+
+// GGML_IQK_NVFP4_PREFILL_TILE=1 reuses decoded row tiles across prefill columns.
+// For Q8 activations in [-127, 127], dpbusd(-128*sum(w), y + 128, w)
+// matches the stock signed dot product; preserve its FMA and reduction order.
+struct alignas(64) iqk_nvfp4_tile_block {
+    int8_t  w[64];
+    int32_t seed[16];
+    float   vw[16];
+};
+static_assert(sizeof(iqk_nvfp4_tile_block) == 192, "iqk_nvfp4_tile_block layout");
+
+template <int R, int NY>
+static inline void iqk_nvfp4_tile_kernel(int nb4, const iqk_nvfp4_tile_block * p0, int pstride,
+        const block_q8_2_x4 * const * y, const float * da, const DataInfo& info, int ix, int rel_y) {
+    const __m512i z_x80 = _mm512_set1_epi8((char) 0x80);
+    __m512 acc[R][NY];
+    for (int r = 0; r < R; ++r) for (int j = 0; j < NY; ++j) acc[r][j] = _mm512_setzero_ps();
+    for (int i4 = 0; i4 < nb4; ++i4) {
+        for (int h = 0; h < 2; ++h) {
+            const iqk_nvfp4_tile_block * p[R];
+            __m512i w[R];
+            __m512  vw[R];
+            for (int r = 0; r < R; ++r) {
+                p[r]  = p0 + r * pstride + 2 * i4 + h;
+                w[r]  = _mm512_load_si512((const __m512i *) p[r]->w);
+                vw[r] = _mm512_load_ps(p[r]->vw);
+            }
+            for (int j = 0; j < NY; ++j) {
+                const __m512i u   = _mm512_xor_si512(_mm512_loadu_si512((const __m512i *) (y[j][i4].qs + 64 * h)), z_x80);
+                const __m512  vda = iqk_mxfp4_vda_pair(da + (j * nb4 + i4) * 4 + 2 * h);
+                for (int r = 0; r < R; ++r) {
+                    const __m512i d = _mm512_dpbusd_epi32(_mm512_load_si512((const __m512i *) p[r]->seed), u, w[r]);
+                    acc[r][j] = _mm512_fmadd_ps(_mm512_mul_ps(vw[r], vda), _mm512_cvtepi32_ps(d), acc[r][j]);
+                }
+            }
+        }
+    }
+    for (int r = 0; r < R; ++r) for (int j = 0; j < NY; ++j) info.store(ix + r, rel_y + j, _mm512_reduce_add_ps(acc[r][j]));
+}
+
+template <int NY>
+static void iqk_nvfp4_tile_slice(int nb4, const iqk_nvfp4_tile_block * panel, int nb, int rows,
+        const DataInfo& info, int ix0, int rel_y, float * da) {
+    const block_q8_2_x4 * y[NY];
+    for (int j = 0; j < NY; ++j) {
+        y[j] = (const block_q8_2_x4 *) info.src1_row(rel_y + j);
+        for (int i4 = 0; i4 < nb4; ++i4) {
+            _mm_storeu_ps(da + (j * nb4 + i4) * 4, _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *) y[j][i4].d)));
+        }
+    }
+    int r = 0;
+    for (; r + 1 < rows; r += 2) {
+        iqk_nvfp4_tile_kernel<2, NY>(nb4, panel + r * nb, nb, y, da, info, ix0 + r, rel_y);
+    }
+    if (r < rows) {
+        iqk_nvfp4_tile_kernel<1, NY>(nb4, panel + r * nb, nb, y, da, info, ix0 + r, rel_y);
+    }
+}
+
+void iqk_nvfp4_prefill_tile(int n, const void * vx, size_t bx, const DataInfo& info, int nx, int ny);
+
+void iqk_nvfp4_prefill_tile(int n, const void * vx, size_t bx, const DataInfo& info, int nx, int ny) {
+    const int nb  = n / QK_NVFP4;
+    const int nb4 = nb / 2;
+    // Target 384 KiB of decoded weights in L2.
+    int rt = (384 * 1024) / (nb * (int) sizeof(iqk_nvfp4_tile_block));
+    rt = std::max(2, std::min(64, rt & ~1));
+    thread_local std::vector<iqk_nvfp4_tile_block> panel;
+    thread_local std::vector<float> da;
+    panel.resize((size_t) rt * nb);
+    da.resize((size_t) 8 * nb4 * 4);
+    const __m512i z_m0f     = _mm512_set1_epi8(0x0f);
+    const __m512i z_mag_lut = load_mxfp4_mag_values_512();
+    const __m512i z_sign8   = _mm512_set1_epi8(0x08);
+    const __m512i z_zero    = _mm512_setzero_si512();
+    const __m512i z_m128    = _mm512_set1_epi8((char) 0x80);
+    const __m512i z_s4_idx  = _mm512_set_epi32(3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0);
+    for (int ix0 = 0; ix0 < nx; ix0 += rt) {
+        const int rows = std::min(rt, nx - ix0);
+        for (int r = 0; r < rows; ++r) {
+            const block_nvfp4 * x = (const block_nvfp4 *) ((const char *) vx + (size_t) (ix0 + r) * bx);
+            iqk_nvfp4_tile_block * p = panel.data() + (size_t) r * nb;
+            for (int b = 0; b < nb; ++b) {
+                __m512i   mag;
+                __mmask64 neg;
+                iqk_nvfp4_unpack_imm50(x + b, z_m0f, z_mag_lut, z_sign8, mag, neg);
+                const __m512i w = _mm512_mask_sub_epi8(mag, neg, z_zero, mag);
+                // seed = -128 * sum_k w_k per 4-lane group (|seed| <= 128*48, exact in int32)
+                const __m512i seed = _mm512_sub_epi32(z_zero, _mm512_dpbusd_epi32(z_zero, z_m128, w));
+                _mm512_store_si512((__m512i *) p[b].w, w);
+                _mm512_store_si512((__m512i *) p[b].seed, seed);
+                _mm512_store_ps(p[b].vw, iqk_nvfp4_wscale16(x[b].d, z_s4_idx));
+            }
+        }
+        int iy = 0;
+        for (; iy + 8 <= ny; iy += 8) iqk_nvfp4_tile_slice<8>(nb4, panel.data(), nb, rows, info, ix0, iy, da.data());
+        switch (ny - iy) {
+            case 7: iqk_nvfp4_tile_slice<7>(nb4, panel.data(), nb, rows, info, ix0, iy, da.data()); break;
+            case 6: iqk_nvfp4_tile_slice<6>(nb4, panel.data(), nb, rows, info, ix0, iy, da.data()); break;
+            case 5: iqk_nvfp4_tile_slice<5>(nb4, panel.data(), nb, rows, info, ix0, iy, da.data()); break;
+            case 4: iqk_nvfp4_tile_slice<4>(nb4, panel.data(), nb, rows, info, ix0, iy, da.data()); break;
+            case 3: iqk_nvfp4_tile_slice<3>(nb4, panel.data(), nb, rows, info, ix0, iy, da.data()); break;
+            case 2: iqk_nvfp4_tile_slice<2>(nb4, panel.data(), nb, rows, info, ix0, iy, da.data()); break;
+            case 1: iqk_nvfp4_tile_slice<1>(nb4, panel.data(), nb, rows, info, ix0, iy, da.data()); break;
+            default: break;
+        }
     }
 }
 #endif
