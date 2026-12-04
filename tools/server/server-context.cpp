@@ -11,6 +11,7 @@
 #include "server-chunk-store.h"
 #include "speculative-tree.h"
 #include "server-chunk-recompute.h"
+#include "server-spec-clamp.h"
 
 #include "build-info.h"
 #include "common.h"
@@ -4857,6 +4858,15 @@ private:
         iterate(drafting, [&](server_slot & slot) {
             auto & draft = slot.spec_draft;
             auto & ckpt  = slot.spec_ckpt;
+
+            // OPT-282: clamp the draft to the recurrent rollback depth so no full checkpoint is needed
+            if (server_spec_clamp_draft_rs_enabled() && !draft.empty() && !use_serial_speculative_verify(slot)) {
+                const size_t n_keep = server_spec_clamp_draft_rs_len(true,
+                        ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS, llama_n_rs_seq(ctx_tgt), draft.size());
+                if (n_keep < draft.size()) {
+                    draft.resize(n_keep);
+                }
+            }
 
             slot.n_draft_total += draft.size();
             slot.n_draft_nodes += (int64_t) draft.size();
