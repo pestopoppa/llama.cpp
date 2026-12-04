@@ -13774,6 +13774,60 @@ static inline void ggml_fa_vec_mad_f32_q4_0_avx512(const int64_t n, float * GGML
         _mm512_storeu_ps(yb + 16, _mm512_fmadd_ps(q1, sc, _mm512_loadu_ps(yb + 16)));
     }
 }
+// OPT-140: fused Q4_1/Q5_0/Q5_1 dequant + scaled FMA into an FP32 accumulator (no V32 round-trip). n % 32 == 0.
+// q*d and +m use explicit-rounding intrinsics so the compiler cannot contract them into an FMA: same
+// rounding as dequantize_row_* (ggml-base, no FMA) followed by fma(., v, y) in ggml_vec_mad_f32 -> bit-identical.
+#define FA_RN (_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)
+static inline void ggml_fa_vacc_store2(float * GGML_RESTRICT yb, __m512 a, __m512 b, __m512 sc) {
+    _mm512_storeu_ps(yb,      _mm512_fmadd_ps(a, sc, _mm512_loadu_ps(yb)));
+    _mm512_storeu_ps(yb + 16, _mm512_fmadd_ps(b, sc, _mm512_loadu_ps(yb + 16)));
+}
+static inline void ggml_fa_nibbles(const uint8_t * qs, __m512i & lo, __m512i & hi) {
+    const __m512i q = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *) qs));
+    lo = _mm512_and_si512(q, _mm512_set1_epi32(0x0F));
+    hi = _mm512_srli_epi32(q, 4);
+}
+static inline void ggml_fa_vec_mad_f32_q4_1_avx512(const int64_t n, float * GGML_RESTRICT y, const block_q4_1 * GGML_RESTRICT x, const float v) {
+    const __m512 sc = _mm512_set1_ps(v);
+    for (int64_t ib = 0; ib < n / QK4_1; ++ib) {
+        const __m512 sd = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(x[ib].GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.d));
+        const __m512 sm = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(x[ib].GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.m));
+        __m512i lo, hi; ggml_fa_nibbles(x[ib].qs, lo, hi);
+        const __m512 a = _mm512_add_round_ps(_mm512_mul_round_ps(_mm512_cvtepi32_ps(lo), sd, FA_RN), sm, FA_RN);
+        const __m512 b = _mm512_add_round_ps(_mm512_mul_round_ps(_mm512_cvtepi32_ps(hi), sd, FA_RN), sm, FA_RN);
+        ggml_fa_vacc_store2(y + ib*QK4_1, a, b, sc);
+    }
+}
+static inline void ggml_fa_vec_mad_f32_q5_0_avx512(const int64_t n, float * GGML_RESTRICT y, const block_q5_0 * GGML_RESTRICT x, const float v) {
+    const __m512  sc  = _mm512_set1_ps(v);
+    const __m512i b16 = _mm512_set1_epi32(16);
+    for (int64_t ib = 0; ib < n / QK5_0; ++ib) {
+        const __m512 sd = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(x[ib].d));
+        uint32_t qh; memcpy(&qh, x[ib].qh, sizeof(qh));
+        __m512i lo, hi; ggml_fa_nibbles(x[ib].qs, lo, hi);
+        // element k takes high bit k of qh: (q | 16*bit) - 16 == bit ? q : q - 16
+        lo = _mm512_mask_sub_epi32(lo, (__mmask16) ~(qh & 0xFFFF), lo, b16);
+        hi = _mm512_mask_sub_epi32(hi, (__mmask16) ~(qh >> 16),    hi, b16);
+        ggml_fa_vacc_store2(y + ib*QK5_0, _mm512_mul_round_ps(_mm512_cvtepi32_ps(lo), sd, FA_RN),
+                                           _mm512_mul_round_ps(_mm512_cvtepi32_ps(hi), sd, FA_RN), sc);
+    }
+}
+static inline void ggml_fa_vec_mad_f32_q5_1_avx512(const int64_t n, float * GGML_RESTRICT y, const block_q5_1 * GGML_RESTRICT x, const float v) {
+    const __m512  sc  = _mm512_set1_ps(v);
+    const __m512i b16 = _mm512_set1_epi32(16);
+    for (int64_t ib = 0; ib < n / QK5_1; ++ib) {
+        const __m512 sd = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(x[ib].GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.d));
+        const __m512 sm = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(x[ib].GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.m));
+        uint32_t qh; memcpy(&qh, x[ib].qh, sizeof(qh));
+        __m512i lo, hi; ggml_fa_nibbles(x[ib].qs, lo, hi);
+        lo = _mm512_mask_or_epi32(lo, (__mmask16) (qh & 0xFFFF), lo, b16);
+        hi = _mm512_mask_or_epi32(hi, (__mmask16) (qh >> 16),    hi, b16);
+        const __m512 a = _mm512_add_round_ps(_mm512_mul_round_ps(_mm512_cvtepi32_ps(lo), sd, FA_RN), sm, FA_RN);
+        const __m512 b = _mm512_add_round_ps(_mm512_mul_round_ps(_mm512_cvtepi32_ps(hi), sd, FA_RN), sm, FA_RN);
+        ggml_fa_vacc_store2(y + ib*QK5_1, a, b, sc);
+    }
+}
+#undef FA_RN
 #endif
 
 static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
@@ -13908,6 +13962,9 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     static std::atomic<int> v_q40_cached{-1};
     const bool v_q40_fused = v->type == GGML_TYPE_Q4_0 && DV % QK4_0 == 0 && !params->use_ref &&
         ggml_opt_enabled(v_q40_cached, "GGML_CPU_FA_V_Q40_FUSED_AVX512");
+    static std::atomic<int> v_q4x_cached{-1};
+    const bool v_q4x_fused = (v->type == GGML_TYPE_Q4_1 || v->type == GGML_TYPE_Q5_0 || v->type == GGML_TYPE_Q5_1) &&
+        DV % 32 == 0 && !params->use_ref && ggml_opt_enabled(v_q4x_cached, "GGML_CPU_FA_V_Q41_Q50_FUSED_AVX512");
 #endif
 
     int ith = params->ith;
@@ -14025,6 +14082,14 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
                         ggml_fa_vec_mad_f32_q8_0_avx512(DV, VKQ32, (const block_q8_0 *) v_data, vs);
                     } else if (v_q40_fused) {
                         ggml_fa_vec_mad_f32_q4_0_avx512(DV, VKQ32, (const block_q4_0 *) v_data, vs);
+                    } else if (v_q4x_fused) {
+                        if (v->type == GGML_TYPE_Q4_1) {
+                            ggml_fa_vec_mad_f32_q4_1_avx512(DV, VKQ32, (const block_q4_1 *) v_data, vs);
+                        } else if (v->type == GGML_TYPE_Q5_0) {
+                            ggml_fa_vec_mad_f32_q5_0_avx512(DV, VKQ32, (const block_q5_0 *) v_data, vs);
+                        } else {
+                            ggml_fa_vec_mad_f32_q5_1_avx512(DV, VKQ32, (const block_q5_1 *) v_data, vs);
+                        }
 #endif
                     } else if (v_to_float) {
                         v_to_float(v_data, V32, DV);
