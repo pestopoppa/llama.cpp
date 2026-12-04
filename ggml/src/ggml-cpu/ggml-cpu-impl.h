@@ -577,6 +577,9 @@ int  ggml_iqk_mul_mat_sibling_act(const struct ggml_compute_params * params, con
 void ggml_iqk_mul_mat_siblings(const struct ggml_compute_params * params, struct ggml_tensor * const * sib, int k, int activation_type);
 // iqk port (Stage 2): MoE expert GEMM fast path for GGML_OP_MUL_MAT_ID.
 bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+bool ggml_iqk_try_mmid_down_wsum(const struct ggml_compute_params * params,
+        const struct ggml_tensor * dst, const struct ggml_tensor * wts, struct ggml_tensor * out,
+        const struct ggml_tensor * e1, const struct ggml_tensor * e2);
 // CH-19 Q8_0 single-token up+gate fusion; false preserves the unfused path.
 bool ggml_iqk_try_moe_up_gate(const struct ggml_compute_params * params,
         struct ggml_tensor * up, struct ggml_tensor * gate, struct ggml_tensor * glu);

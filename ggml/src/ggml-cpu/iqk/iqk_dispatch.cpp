@@ -29,6 +29,7 @@
 #include <csignal>
 #include <execinfo.h>
 #include <unistd.h>
+#include <vector>
 
 // iqk port DEBUG: SIGSEGV backtrace handler (no gdb on host). Installed once when
 // GGML_IQK_DEBUG_SEGV=1. Prints the crashing call stack to stderr.
@@ -1375,6 +1376,215 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
     return true;
 }
 
+// OPT-255: each thread owns output rows across all experts, using private quantized
+// activations and a tile of slot results. Fold slots in graph order, without a barrier.
+namespace {
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
+void iqk_mmid_wsum_fold_tile(const float * scr, int64_t tw, int64_t n_ids, int64_t m,
+        const char * wbase, size_t wnb1, size_t wnb2,
+        char * obase, size_t onb1, const char * e1b, size_t e1nb1, const char * e2b, size_t e2nb1,
+        int64_t row0) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    for (int64_t t = 0; t < m; ++t) {
+        const float * xs = scr + (size_t) t * n_ids * tw;
+        const char * wt = wbase + t * wnb2;
+        float * o = (float *) (obase + t * onb1) + row0;
+        const float * r1 = e1b ? (const float *) (e1b + t * e1nb1) + row0 : nullptr;
+        const float * r2 = e2b ? (const float *) (e2b + t * e2nb1) + row0 : nullptr;
+        const float w0 = *(const float *) wt;
+        int64_t i = 0;
+#if defined(__AVX512F__)
+        const __m512 vw0 = _mm512_set1_ps(w0);
+        for (; i + 16 <= tw; i += 16) {
+            __m512 acc = _mm512_mul_ps(_mm512_loadu_ps(xs + i), vw0);
+            for (int64_t k = 1; k < n_ids; ++k) {
+                const float wk = *(const float *) (wt + k * wnb1);
+                acc = _mm512_add_ps(acc, _mm512_mul_ps(_mm512_loadu_ps(xs + k * tw + i), _mm512_set1_ps(wk)));
+            }
+            if (r1) { acc = _mm512_add_ps(acc, _mm512_loadu_ps(r1 + i)); }
+            if (r2) { acc = _mm512_add_ps(acc, _mm512_loadu_ps(r2 + i)); }
+            _mm512_storeu_ps(o + i, acc);
+        }
+#endif
+        for (; i < tw; ++i) {
+            float acc = xs[i] * w0;
+            for (int64_t k = 1; k < n_ids; ++k) {
+                const float wk = *(const float *) (wt + k * wnb1);
+                const float p = xs[k * tw + i] * wk;
+                acc = acc + p;
+            }
+            if (r1) { acc = acc + r1[i]; }
+            if (r2) { acc = acc + r2[i]; }
+            o[i] = acc;
+        }
+    }
+}
+} // namespace
+
+extern "C" bool ggml_iqk_try_mmid_down_wsum(const struct ggml_compute_params * params,
+        const struct ggml_tensor * dst, const struct ggml_tensor * wts, struct ggml_tensor * out,
+        const struct ggml_tensor * e1, const struct ggml_tensor * e2) {
+    if (!iqk_enabled() || params->use_ref) return false;
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+    const struct ggml_tensor * ids  = dst->src[2];
+    if (!src0 || !src1 || !ids || src0->extra != nullptr) return false;
+    if (dst->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32) return false;
+    if (src0->data == nullptr || src1->data == nullptr || ids->data == nullptr || out->data == nullptr) return false;
+    // same admission as ggml_iqk_try_mul_mat_id: the fused path only replaces an iqk-owned MMID
+    const int tA = (int) src0->type;
+    if (tA != GGML_TYPE_MXFP4 && tA != GGML_TYPE_IQ4_NL && tA != GGML_TYPE_Q4_K) return false;
+    if (!iqk_typeA_supported_rt(tA)) return false;
+    if (!iqk_shape_supported(tA, src0->ne[1])) return false;
+    if (!iqk_mmid_shape_supported(tA, ids->ne[1])) return false;
+
+    const int64_t ne01 = src0->ne[1], ne02 = src0->ne[2];
+    const int64_t ne10 = src1->ne[0], ne11 = src1->ne[1], ne12 = src1->ne[2], ne13 = src1->ne[3];
+    const int64_t n_ids = ids->ne[0];
+    const int64_t m     = ids->ne[1];
+    constexpr int64_t MAX_M = 8, MAX_ENT = 128;
+    if (ne10 <= 0 || ne02 <= 0 || ne02 > INT32_MAX || ne13 != 1 || src0->ne[0] != ne10 || src0->ne[3] != 1 ||
+        src0->nb[0] != ggml_type_size(src0->type)) return false;
+    if (m < 1 || m > MAX_M || n_ids < 2 || n_ids > MAX_ENT / m || ne12 != m || ne11 < 1 || ne11 > n_ids || n_ids % ne11 != 0) return false;
+    if (ids->ne[2] != 1 || ids->ne[3] != 1 || ids->nb[0] != sizeof(int32_t) || src1->nb[0] != sizeof(float)) return false;
+    if (dst->ne[0] != ne01 || dst->ne[1] != n_ids || dst->ne[2] != m) return false;
+    if (out->type != GGML_TYPE_F32 || out->ne[0] != ne01 || out->ne[1] != m || out->nb[0] != sizeof(float)) return false;
+    const int activation_type = iqk_activation_type(tA);
+    if (ne10 % 32 != 0) return false;
+
+    const int n_as = (int) ne02;
+    const bool mmid_rowexact = !params->disable_rowexact && m > 1 && m <= ggml_cpu_rowexact_n();
+
+    // row map: (t, id) order, stable-grouped by expert ascending == the stock map order
+    iqk_mmid ent[MAX_ENT];
+    int32_t  ent_e[MAX_ENT];
+    bool     inactive[MAX_ENT] = {};
+    int      n_ent = 0;
+    for (int64_t t = 0; t < m; ++t) {
+        for (int64_t id = 0; id < n_ids; ++id) {
+            const int32_t e = *(const int32_t *) ((const char *) ids->data + t*ids->nb[1] + id*ids->nb[0]);
+            if (e < 0 || e >= n_as) { inactive[t*n_ids + id] = true; continue; }
+            int pos = n_ent;
+            while (pos > 0 && ent_e[pos-1] > e) { ent_e[pos] = ent_e[pos-1]; ent[pos] = ent[pos-1]; --pos; }
+            ent_e[pos] = e;
+            ent[pos]   = iqk_mmid{ (int32_t) id, (int32_t) t };
+            ++n_ent;
+        }
+    }
+    int grp_s[MAX_ENT], grp_n[MAX_ENT], n_grp = 0;
+    for (int i = 0; i < n_ent; ) {
+        int j = i;
+        while (j < n_ent && ent_e[j] == ent_e[i]) ++j;
+        if (j - i > 8) return false;
+        grp_s[n_grp] = i; grp_n[n_grp] = j - i; ++n_grp;
+        i = j;
+    }
+
+    const size_t act_row = iqk_activation_row_size(activation_type, ne10);
+    const size_t act_bytes = act_row * ne11 * ne12;
+    const size_t q8k_act = ggml_type_size(GGML_TYPE_Q8_K) * ggml_nelements(src1) / ggml_blck_size(GGML_TYPE_Q8_K);
+    const size_t stock_size = GGML_PAD(std::max(q8k_act, act_bytes), sizeof(int64_t)) +
+        n_as * sizeof(int64_t) + (size_t) n_as * n_ids * m * sizeof(iqk_mmid);
+    if (params->wsize < stock_size) return false;
+    // Keep the stock single-token private-activation route.
+    if (m == 1 && (n_ids > 64 || params->wsize / params->nth < act_bytes)) return false;
+
+    // mirror the stock kernel choice: moe_rows (slab paths, info.allow_rowexact unset) vs moe_range(rowexact)
+    bool use_rows;
+    int64_t slab_gran = 1;
+    if (m == 1) {
+        bool distinct = n_grp > 0;
+        for (int g = 0; g < n_grp; ++g) distinct = distinct && grp_n[g] == 1;
+        const int64_t bg = iqk_mul_mat_moe_row_granularity(tA);
+        const int64_t sg = (distinct && (tA == GGML_TYPE_MXFP4 && iqk_mxfp4_zmm_enabled()) && ne01 % 4 == 0) ? 4 : bg;
+        slab_gran = sg;
+        use_rows = iqk_mmid_slab_enabled() && distinct && sg > 0 && ne01 % sg == 0 && iqk_dequant_type(tA, 1) == tA;
+    } else {
+        const int64_t bg = iqk_mul_mat_moe_row_granularity(tA);
+        const int64_t sg = (tA == GGML_TYPE_MXFP4 && iqk_mxfp4_zmm_enabled() && ne01 % 4 == 0) ? 4 : bg;
+        slab_gran = sg;
+        use_rows = iqk_mmid_slab_enabled() && sg > 0 && ne01 > 0 && ne01 % sg == 0;
+        for (int g = 0; g < n_grp; ++g) {
+            if (iqk_dequant_type(tA, grp_n[g]) != tA) use_rows = false;
+        }
+    }
+    // MXFP4 ZMM tails use a different reduction; preserve full four-row groups.
+    if (tA == GGML_TYPE_MXFP4 && iqk_mxfp4_zmm_enabled() && (!use_rows || slab_gran != 4)) return false;
+    // kernel selection + granularity, identical on every thread, before any write
+    int64_t G = use_rows ? slab_gran : 1;
+    for (int g = 0; g < n_grp; ++g) {
+        const int64_t gg = use_rows ? iqk_mul_mat_moe_row_granularity(tA)
+                                    : iqk_mul_mat_moe_granularity_ny(tA, grp_n[g], mmid_rowexact);
+        if (gg <= 0) return false;
+        if (gg > G) { if (gg % G != 0) return false; G = gg; } else if (G % gg != 0) return false;
+    }
+    if (ne01 <= 0 || ne01 % G != 0) return false;
+    for (int g = 0; g < n_grp; ++g) {
+        const char * A = (const char *) src0->data + (size_t) ent_e[grp_s[g]] * src0->nb[2];
+        float dummy = 0.0f;
+        const bool ok = use_rows
+            ? iqk_mul_mat_moe_rows(ne01, grp_n[g], ne10, (int) ne11, tA, A, src0->nb[1],
+                    activation_type, nullptr, act_row, &dummy, 0, 0, ent + grp_s[g], 0, 0)
+            : iqk_mul_mat_moe_range(ne01, grp_n[g], ne10, (int) ne11, tA, A, src0->nb[1],
+                    activation_type, nullptr, act_row, &dummy, 0, 0, ent + grp_s[g], mmid_rowexact, 0, 0);
+        if (!ok) return false; // keep the stock MMID + fold nodes
+    }
+
+    // ---- committed: from here on every thread computes its own rows ----
+    const int ith = params->ith, nth = params->nth;
+    const size_t nbw1 = act_row, nbw2 = nbw1 * ne11;
+    static thread_local std::vector<char>  qact_buf;
+    static thread_local std::vector<float> scr_buf;
+    if (qact_buf.size() < nbw2 * ne12) qact_buf.resize(nbw2 * ne12);
+    char * qact = qact_buf.data();
+
+    const int64_t units = ne01 / G;
+    const int64_t r0 = units * ith / nth * G;
+    const int64_t r1 = units * (ith + 1) / nth * G;
+    if (r0 < r1) {
+        for (int64_t i12 = 0; i12 < ne12; ++i12) {
+            for (int64_t i11 = 0; i11 < ne11; ++i11) {
+                iqk_quantize_activation(activation_type,
+                        (const float *) ((const char *) src1->data + i12*src1->nb[2] + i11*src1->nb[1]),
+                        qact + i12*nbw2 + i11*nbw1, ne10);
+            }
+        }
+        const int64_t TILE = ((1024 + G - 1) / G) * G;
+        const size_t scr_n = (size_t) TILE * n_ids * m;
+        // Prefix space keeps C + x0 inside the allocation for the existing range API.
+        if (scr_buf.size() < ne01 + scr_n) scr_buf.resize(ne01 + scr_n);
+        float * C = scr_buf.data();
+        for (int64_t x0 = r0; x0 < r1; x0 += TILE) {
+            float * scr = C + x0;
+            const int64_t tw = std::min(TILE, r1 - x0);
+            const long snb1 = (long) (tw * sizeof(float));
+            const long snb2 = snb1 * (long) n_ids;
+            for (int64_t s = 0; s < n_ids * m; ++s) {
+                if (inactive[s]) std::memset(scr + s * tw, 0, tw * sizeof(float)); // stock zero row
+            }
+            for (int g = 0; g < n_grp; ++g) {
+                const char * A = (const char *) src0->data + (size_t) ent_e[grp_s[g]] * src0->nb[2];
+                const bool ok = use_rows
+                    ? iqk_mul_mat_moe_rows(ne01, grp_n[g], ne10, (int) ne11, tA, A, src0->nb[1],
+                            activation_type, qact, act_row, C, snb1, snb2, ent + grp_s[g], x0, tw)
+                    : iqk_mul_mat_moe_range(ne01, grp_n[g], ne10, (int) ne11, tA, A, src0->nb[1],
+                            activation_type, qact, act_row, C, snb1, snb2, ent + grp_s[g], mmid_rowexact, x0, tw);
+                GGML_ASSERT(ok); // selection verified above on every thread
+            }
+            iqk_mmid_wsum_fold_tile(scr, tw, n_ids, m,
+                    (const char *) wts->data, wts->nb[1], wts->nb[2],
+                    (char *) out->data, out->nb[1],
+                    e1 ? (const char *) e1->data : nullptr, e1 ? e1->nb[1] : 0,
+                    e2 ? (const char *) e2->data : nullptr, e2 ? e2->nb[1] : 0, x0);
+        }
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // CH-19: fused MoE up+gate+SwiGLU (Q8_0 opt-in only; --cpu-fused-moe-upgate on, GGML_IQK=1 and GGML_IQK_Q8_0=1).
 // Replaces MUL_MAT_ID(up) + MUL_MAT_ID(gate) + GLU(SWIGLU split) with one iqk_moe_fused_up_gate
@@ -2304,6 +2514,13 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
 extern "C" bool ggml_iqk_try_moe_up_gate(const struct ggml_compute_params * params,
         struct ggml_tensor * up, struct ggml_tensor * gate, struct ggml_tensor * glu) {
     (void) params; (void) up; (void) gate; (void) glu;
+    return false;
+}
+
+extern "C" bool ggml_iqk_try_mmid_down_wsum(const struct ggml_compute_params * params,
+        const struct ggml_tensor * dst, const struct ggml_tensor * wts, struct ggml_tensor * out,
+        const struct ggml_tensor * e1, const struct ggml_tensor * e2) {
+    (void) params; (void) dst; (void) wts; (void) out; (void) e1; (void) e2;
     return false;
 }
 

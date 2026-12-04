@@ -7887,6 +7887,63 @@ static void ggml_cpu_opt205_sig_compute(const struct ggml_compute_params * param
         atomic_fetch_add_explicit(&ggml_cpu_opt205_sig_hits, 1, memory_order_relaxed);
     }
 }
+#if defined(GGML_USE_IQK_MULMAT)
+static bool ggml_cpu_mmid_down_wsum_enabled(void) {
+    static atomic_int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_MMID_DOWN_WSUM_FUSE");
+        v = e != NULL && atoi(e) != 0;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+static int ggml_cpu_try_mmid_down_wsum(const struct ggml_cgraph * g, int n,
+                                      const struct ggml_compute_params * params) {
+    const struct ggml_tensor * x = g->nodes[n];
+    if (params->use_ref || !ggml_cpu_moe_wsum_fold || x->op != GGML_OP_MUL_MAT_ID ||
+        !ggml_cpu_mmid_down_wsum_enabled() || n + 1 >= g->n_nodes ||
+        (x->flags & GGML_TENSOR_FLAG_OUTPUT) || x->view_src || !ggml_node_has_n_uses(g, n, 1)) {
+        return 0;
+    }
+    const struct ggml_tensor * mul = g->nodes[n + 1];
+    if (mul->src[0] != x) {
+        return 0;
+    }
+    const int last = ggml_cpu_moe_wsum_match(g, n + 1);
+    if (last < 0) {
+        return 0;
+    }
+    const struct ggml_tensor * e[2] = { NULL, NULL };
+    const int nr = ggml_cpu_moe_wsum_resid_enabled() ? ggml_cpu_moe_wsum_resid_match(g, n + 1, last, e) : 0;
+    struct ggml_tensor * out = g->nodes[last + nr];
+    for (int j = n; j <= last + nr; ++j) {
+        const struct ggml_tensor * t = g->nodes[j];
+        if (!(t->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+            (t->flags & (GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR))) {
+            return 0;
+        }
+    }
+    const struct ggml_tensor * inputs[] = { x->src[0], x->src[1], x->src[2], mul->src[1], e[0], e[1] };
+    for (size_t j = 0; j < sizeof(inputs) / sizeof(inputs[0]); ++j) {
+        const struct ggml_tensor * t = inputs[j];
+        if (t && (!t->data || ggml_cpu_mm_ranges_overlap(out, t))) {
+            return 0;
+        }
+        // Every external input must already exist at the MMID node.
+        for (int k = n; t && k <= last + nr; ++k) {
+            if (t == g->nodes[k] || t->view_src == g->nodes[k]) {
+                return 0;
+            }
+        }
+    }
+    if (!ggml_iqk_try_mmid_down_wsum(params, x, mul->src[1], out, e[0], e[1])) {
+        return 0;
+    }
+    return last + nr - n;
+}
+#endif
 
 static bool ggml_cpu_sigmoid_mul_fuse_enabled(void) {
     static int v = -1;
@@ -9400,6 +9457,14 @@ static int ggml_cpu_try_fuse_ops(
             return 1;
         }
     }
+#if defined(GGML_USE_IQK_MULMAT)
+    if (!cplan->abort_callback) {
+        const int skip = ggml_cpu_try_mmid_down_wsum(cgraph, node_n, params);
+        if (skip > 0) {
+            return skip;
+        }
+    }
+#endif
 
     // AK-CPU-MOE-WSUM-FOLD: MUL(experts, weights) + the expert-sum ADD chain -> one pass, one barrier
     if (ggml_cpu_moe_wsum_fold && node->op == GGML_OP_MUL) {
