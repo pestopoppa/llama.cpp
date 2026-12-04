@@ -6028,6 +6028,50 @@ void ggml_compute_forward_qsa_idxk_pool_fused(
 //   SOFTPLUS(logits) -> SQRT -> [RESHAPE] -> [ADD(bias)] -> ARGSORT(DESC) -> VIEW(K) -> GET_ROWS ->
 //   [RESHAPE] -> SUM_ROWS -> CLAMP/SCALE -> DIV -> [RESHAPE] -> [SCALE(w_scale)]
 // Writes top-K expert indices into ids_dst and normalized/scaled weights into w_dst in one pass.
+// OPT-36 (GGML_CPU_DS41_MOE_ROUTE_AVX512=1, default OFF): AVX-512 softplus+sqrt (OPT-31b kernel, x > 20 -> x)
+// 16 lanes at a time + scalar tail, and insertion top-K (K <= 16) with identical DESC/index-ascending tie order.
+static bool ggml_ds41_moe_route_avx512_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_DS41_MOE_ROUTE_AVX512");
+        v = (e && strcmp(e, "1") == 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+static void ggml_ds41_route_probs_avx512(const int64_t E, const float * lp, const float * bias, float * probs, float * sel) {
+    const __m512 vzero = _mm512_setzero_ps(), vtwo = _mm512_set1_ps(2.0f), vone = _mm512_set1_ps(1.0f);
+    const __m512 c3 = _mm512_set1_ps(1.0f/3), c5 = _mm512_set1_ps(1.0f/5), c7 = _mm512_set1_ps(1.0f/7);
+    const __m512 c9 = _mm512_set1_ps(1.0f/9), c11 = _mm512_set1_ps(1.0f/11), c20 = _mm512_set1_ps(20.0f);
+    int64_t e = 0;
+    for (; e + 16 <= E; e += 16) {
+        const __m512 vx = _mm512_loadu_ps(lp + e);
+        const __m512 vu = ggml_v_expf(_mm512_sub_ps(vzero, _mm512_abs_ps(vx)));
+        const __m512 vz = _mm512_div_ps(vu, _mm512_add_ps(vtwo, vu));
+        const __m512 z2 = _mm512_mul_ps(vz, vz);
+        __m512 p = _mm512_fmadd_ps(z2, c11, c9);
+        p = _mm512_fmadd_ps(z2, p, c7);
+        p = _mm512_fmadd_ps(z2, p, c5);
+        p = _mm512_fmadd_ps(z2, p, c3);
+        p = _mm512_fmadd_ps(z2, p, vone);
+        __m512 sp = _mm512_add_ps(_mm512_max_ps(vx, vzero), _mm512_mul_ps(_mm512_mul_ps(vtwo, vz), p));
+        sp = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(vx, c20, _CMP_GT_OQ), sp, vx);
+        const __m512 pr = _mm512_sqrt_ps(sp);
+        _mm512_storeu_ps(probs + e, pr);
+        _mm512_storeu_ps(sel + e, bias ? _mm512_add_ps(pr, _mm512_loadu_ps(bias + e)) : pr);
+    }
+    for (; e < E; ++e) {
+        const float x  = lp[e];
+        const float pr = sqrtf((x > 20.0f) ? x : logf(1.0f + expf(x)));
+        probs[e] = pr;
+        sel[e]   = bias ? (pr + bias[e]) : pr;
+    }
+}
+#endif
+
 void ggml_compute_forward_ds41_moe_route_fused(
         const ggml_compute_params * params,
         const ggml_tensor * logits,
@@ -6054,8 +6098,35 @@ void ggml_compute_forward_ds41_moe_route_fused(
     float   sel[1024];
     int32_t idx[1024];
 
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    const bool route_avx512 = ggml_ds41_moe_route_avx512_enabled();
+#else
+    const bool route_avx512 = false;
+#endif
+
     for (int64_t t = ith; t < T; t += nth) {
         const float * lp = log_base + (size_t) t * (size_t) E;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+        if (route_avx512 && K <= 16 && K <= E) {
+            ggml_ds41_route_probs_avx512(E, lp, bias_base, probs, sel);
+            // insertion top-K: scan ascending e, insert after all entries with value >= v
+            // (== partial_sort with sel DESC, index ASC tie-break)
+            float   tv[16];
+            int64_t cnt = 0;
+            for (int64_t e = 0; e < E; ++e) {
+                const float v = sel[e];
+                if (cnt == K && !(v > tv[K - 1])) {
+                    continue;
+                }
+                int64_t j = cnt < K ? cnt++ : K - 1;
+                while (j > 0 && tv[j - 1] < v) {
+                    tv[j] = tv[j - 1]; idx[j] = idx[j - 1]; --j;
+                }
+                tv[j] = v; idx[j] = (int32_t) e;
+            }
+        } else
+#endif
+        {
         for (int64_t e = 0; e < E; ++e) {
             const float x  = lp[e];
             const float sp = (x > 20.0f) ? x : logf(1.0f + expf(x));
@@ -6076,6 +6147,7 @@ void ggml_compute_forward_ds41_moe_route_fused(
             std::partial_sort(idx, idx + K, idx + E, cmp_desc);
         } else {
             std::sort(idx, idx + E, cmp_desc);
+        }
         }
 
         int32_t * id_out = (int32_t *) ((char *) ids_dst->data + (size_t) t * ids_dst->nb[1]);
@@ -9236,6 +9308,22 @@ void ggml_compute_forward_rope_concat_fused(
     int64_t last_i2 = -1;
     const size_t nope_bytes = (size_t) nope_ne0 * sizeof(float);
 
+    // OPT-35 (GGML_CPU_ROPE_CONCAT_AVX512=1, default OFF): OPT-20 AVX-512 rotate + cache bounded to MIN(ne0, n_dims)
+    // (cache entries >= n_dims are never read: the tail is memcpy'd).
+#if defined(__AVX512F__)
+    static std::atomic<int> rc_avx512_cached{-1};
+    int rc_v = rc_avx512_cached.load(std::memory_order_relaxed);
+    if (rc_v < 0) {
+        const char * e = getenv("GGML_CPU_ROPE_CONCAT_AVX512");
+        rc_v = (e && strcmp(e, "1") == 0) ? 1 : 0;
+        rc_avx512_cached.store(rc_v, std::memory_order_relaxed);
+    }
+    const bool rc_avx512 = rc_v != 0;
+#else
+    const bool rc_avx512 = false;
+#endif
+    const int64_t cache_ne0 = rc_avx512 ? MIN(pe_ne0, (int64_t) n_dims) : pe_ne0;
+
     for (int ir = ir0; ir < ir1; ++ir) {
         const int64_t i3  = ir / (ne2 * ne1);
         const int64_t rem = ir - i3 * (ne2 * ne1);
@@ -9243,7 +9331,7 @@ void ggml_compute_forward_rope_concat_fused(
         const int64_t i1  = rem - i2 * ne1;
 
         if (last_i2 != i2) {
-            ggml_rope_cache_init(pos[i2], freq_scale, freq_factors, corr_dims, pe_ne0, ext_factor, attn_factor, cache, sin_sign, theta_scale);
+            ggml_rope_cache_init(pos[i2], freq_scale, freq_factors, corr_dims, cache_ne0, ext_factor, attn_factor, cache, sin_sign, theta_scale);
             last_i2 = i2;
         }
 
@@ -9254,6 +9342,15 @@ void ggml_compute_forward_rope_concat_fused(
         memcpy(dst_row, nope_row, nope_bytes);
 
         float * dst_pe = dst_row + nope_ne0;
+#if defined(__AVX512F__)
+        if (rc_avx512) {
+            if (mode == GGML_ROPE_TYPE_NORMAL) {
+                rotate_pairs_f32_avx512(n_dims, 1, cache, pe_row, dst_pe, 1);
+            } else {
+                rotate_pairs_f32_avx512(n_dims, n_dims / 2, cache, pe_row, dst_pe, 2);
+            }
+        } else
+#endif
         if (mode == GGML_ROPE_TYPE_NORMAL) {
             rotate_pairs<float>(n_dims, 1, cache, pe_row, dst_pe, 1);
         } else {
