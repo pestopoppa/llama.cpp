@@ -1549,33 +1549,54 @@ extern "C" bool ggml_iqk_try_moe_up_gate_slab(
         }
     }
 
+    static const bool verify_nobarrier = []() {
+        const char * s = getenv("GGML_IQK_VERIFY_NOBARRIER");
+        return s && atoi(s) == 1;
+    }();
+    alignas(64) char local_qact[32768];
+    int64_t local_counts[1024] = {};
+    int64_t local_offsets[1024];
+    iqk_mmid local_rows[MAX_IDS];
+    const bool use_local = verify_nobarrier && !dst_aliases_inputs && n_tok <= 5 &&
+        n_ids <= MAX_IDS / n_tok && n_as > 0 && n_as <= 1024 &&
+        nbw2 <= sizeof(local_qact) / (size_t) ne12;
+
     const size_t q8k_act = (size_t) ggml_type_size(GGML_TYPE_Q8_K) * (size_t) ggml_nelements(src1) /
                            (size_t) ggml_blck_size(GGML_TYPE_Q8_K);
     const size_t qact_bytes = std::max<size_t>(q8k_act, (size_t) ne12 * nbw2);
     char * base = (char *) params->wdata;
-    if (!base) {
+    if (!use_local && !base) {
         return false;
     }
-    char * qact = base;
-    char * wc   = base + GGML_PAD(qact_bytes, sizeof(int64_t));
-    int64_t * matrix_row_counts = (int64_t *) wc;
-    wc += GGML_PAD((size_t) n_as * sizeof(int64_t), sizeof(int64_t));
-    iqk_mmid * matrix_rows = (iqk_mmid *) wc;
-    wc += (size_t) n_as * (size_t) n_ids * (size_t) n_tok * sizeof(iqk_mmid);
-    if (params->wsize < (size_t)(wc - base)) {
-        return false;
+    char * qact = local_qact;
+    int64_t * matrix_row_counts = local_counts;
+    iqk_mmid * matrix_rows = local_rows;
+    if (!use_local) {
+        qact = base;
+        char * wc = base + GGML_PAD(qact_bytes, sizeof(int64_t));
+        matrix_row_counts = (int64_t *) wc;
+        wc += GGML_PAD((size_t) n_as * sizeof(int64_t), sizeof(int64_t));
+        matrix_rows = (iqk_mmid *) wc;
+        wc += (size_t) n_as * (size_t) n_ids * (size_t) n_tok * sizeof(iqk_mmid);
+        if (params->wsize < (size_t)(wc - base)) {
+            return false;
+        }
     }
+    auto expert_rows = [&](int expert) -> iqk_mmid * {
+        return matrix_rows + (use_local ? (size_t) local_offsets[expert] : (size_t) expert * n_ids * n_tok);
+    };
 
     const int64_t grain = activation_type == GGML_TYPE_Q8_K ? 256 : 128;
     const int64_t ngrain_row = (ne10 + grain - 1) / grain;
     const int64_t units = ne11 * ne12 * ngrain_row;
-    const int64_t quant_u0 = (int64_t) ith * units / nth;
-    const int64_t quant_u1 = (int64_t) (ith + 1) * units / nth;
+    const int64_t quant_u0 = use_local ? 0 : (int64_t) ith * units / nth;
+    const int64_t quant_u1 = use_local ? units : (int64_t) (ith + 1) * units / nth;
     for (int64_t u = quant_u0; u < quant_u1; ) {
         const int64_t r  = u / ngrain_row;
         const int64_t gs = u - r * ngrain_row;
         int64_t ge = quant_u1 - r * ngrain_row;
         if (ge > ngrain_row) ge = ngrain_row;
+        if (use_local) ge = gs + 1;
         const int64_t e0 = gs * grain;
         const int64_t e1 = (ge * grain < ne10) ? ge * grain : ne10;
         const int64_t i12 = r / ne11;
@@ -1587,7 +1608,21 @@ extern "C" bool ggml_iqk_try_moe_up_gate_slab(
         u = r * ngrain_row + ge;
     }
 
-    if (ith == 0) {
+    if (use_local) {
+        int64_t offset = 0;
+        for (int cur_a = 0; cur_a < n_as; ++cur_a) {
+            local_offsets[cur_a] = offset;
+            for (int64_t iid1 = 0; iid1 < n_tok; ++iid1) {
+                for (int64_t id = 0; id < n_ids; ++id) {
+                    const int32_t i02 = *(const int32_t *)((const char *) ids->data + iid1 * ids->nb[1] + id * ids->nb[0]);
+                    if (i02 == cur_a) {
+                        local_rows[offset++] = iqk_mmid{ (int32_t) id, (int32_t) iid1 };
+                        ++local_counts[cur_a];
+                    }
+                }
+            }
+        }
+    } else if (ith == 0) {
         memset(matrix_row_counts, 0, (size_t) n_as * sizeof(int64_t));
         for (int64_t iid1 = 0; iid1 < n_tok; ++iid1) {
             for (int64_t id = 0; id < n_ids; ++id) {
@@ -1603,7 +1638,9 @@ extern "C" bool ggml_iqk_try_moe_up_gate_slab(
     }
     // Publishes qact + matrix_row_counts + matrix_rows AND guarantees all reads of src1/ids
     // finished before any thread writes glu (safe even when dst_aliases_inputs is true).
-    ggml_barrier(params->threadpool);
+    if (!use_local) {
+        ggml_barrier(params->threadpool);
+    }
 
     bool slab_ok = true;
     unsigned checked_counts = 0;
@@ -1612,7 +1649,7 @@ extern "C" bool ggml_iqk_try_moe_up_gate_slab(
         if (cne1 == 0) continue;
         const char * Au = (const char *) Wu->data + (size_t) cur_a * Wu->nb[2];
         const char * Ag = (const char *) Wg->data + (size_t) cur_a * Wg->nb[2];
-        const iqk_mmid * rmap = matrix_rows + (size_t) cur_a * n_ids * n_tok;
+        const iqk_mmid * rmap = expert_rows(cur_a);
         for (int64_t off = 0; slab_ok && off < cne1; off += 8) {
             const int64_t chunk = (cne1 - off) > 8 ? 8 : (cne1 - off);
             if (iqk_dequant_type(tA, (int) chunk) != tA) {
@@ -1633,7 +1670,9 @@ extern "C" bool ggml_iqk_try_moe_up_gate_slab(
     }
     if (!slab_ok) {
         // Synchronize before returning false so unfused MUL_MAT_ID doesn't race wdata.
-        ggml_barrier(params->threadpool);
+        if (!use_local) {
+            ggml_barrier(params->threadpool);
+        }
         return false;
     }
 
@@ -1681,7 +1720,7 @@ extern "C" bool ggml_iqk_try_moe_up_gate_slab(
         if (unit0 < unit1) {
             const char * Au = (const char *) Wu->data + (size_t) cur_a * Wu->nb[2];
             const char * Ag = (const char *) Wg->data + (size_t) cur_a * Wg->nb[2];
-            const iqk_mmid * rmap = matrix_rows + (size_t) cur_a * n_ids * n_tok;
+            const iqk_mmid * rmap = expert_rows(cur_a);
             for (int64_t off = 0; off < cne1; off += 8) {
                 const int64_t chunk = (cne1 - off) > 8 ? 8 : (cne1 - off);
                 if (!iqk_moe_fused_up_gate_rows(ne01, chunk, ne10, (int) ne11, (int) GGML_UNARY_OP_SILU,
