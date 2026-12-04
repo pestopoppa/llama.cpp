@@ -19362,6 +19362,67 @@ void ggml_compute_forward_add_rel_pos(
 
 // ggml_compute_forward_rwkv_wkv6
 
+// OPT-183: env-gated GGML_CPU_WKV6_GLA_COLBLOCK_AVX512=1. Work is split over
+// (head, 16-column block) so the output accumulator stays in one ZMM register across
+// all head_size rows: no per-row dst RMW, no serial zeroing pass, no barrier.
+// Bit-exact: identical per-element FMA sequence (starting from +0.0f).
+#if defined(__AVX512F__)
+static bool ggml_wkv6_gla_colblock_enabled(const ggml_compute_params * params, int64_t head_size) {
+    static std::atomic<int> cached{-1};
+    return !params->use_ref && head_size % 16 == 0 && ggml_opt_enabled(cached, "GGML_CPU_WKV6_GLA_COLBLOCK_AVX512");
+}
+
+// is_gla: a0 = scaled q (GLA) / r (WKV6); a1 = g (GLA) / time_decay (WKV6); tf = time_faaaa (WKV6 only)
+template <bool is_gla>
+static void ggml_wkv6_gla_colblock_avx512(const ggml_compute_params * params, int64_t T, int64_t C, int64_t HEADS,
+        int64_t n_seqs, float * dst_data, float * state, const float * state_in,
+        const float * k, const float * v, const float * a0, const float * a1, const float * tf, float scale) {
+    const int64_t head_size = C / HEADS;
+    const int64_t nblk = head_size / 16;
+    const int64_t n_items = HEADS * nblk;
+    const int ith = params->ith, nth = params->nth;
+    const int64_t it0 = (n_items * ith) / nth;
+    const int64_t it1 = (n_items * (ith + 1)) / nth;
+    const int64_t T_seq = T / n_seqs;
+    for (int64_t it = it0; it < it1; ++it) {
+        const int64_t h = it / nblk;
+        const int64_t jb = (it % nblk) * 16;
+        const int64_t h_offset = h * head_size;
+        const int64_t h_2d_offset = h * head_size * head_size;
+        for (int64_t t = 0; t < T; t++) {
+            const int64_t t_h_offset = t * C + h_offset;
+            const int64_t state_offset = head_size * C * (t / T_seq);
+            float * state_cur = state + state_offset;
+            const float * state_prev = (t % T_seq) ? state_cur : state_in + state_offset;
+            const __m512 v_vec = _mm512_loadu_ps(v + t_h_offset + jb);
+            __m512 acc = _mm512_setzero_ps();
+            for (int64_t i = 0; i < head_size; i++) {
+                const int64_t ti = t_h_offset + i;
+                const int64_t so = h_2d_offset + i * head_size + jb;
+                const __m512 k_vec = _mm512_set1_ps(k[ti]);
+                const __m512 prev = _mm512_loadu_ps(state_prev + so);
+                const __m512 kv = _mm512_mul_ps(v_vec, k_vec);
+                if constexpr (is_gla) {
+                    const __m512 q_vec = _mm512_set1_ps(a0[ti] * scale);
+                    const __m512 g_vec = _mm512_set1_ps(a1[ti]);
+                    const __m512 temp = _mm512_fmadd_ps(prev, g_vec, kv);
+                    acc = _mm512_fmadd_ps(temp, q_vec, acc);
+                    _mm512_storeu_ps(state_cur + so, temp);
+                } else {
+                    const __m512 r_vec  = _mm512_set1_ps(a0[ti]);
+                    const __m512 tf_vec = _mm512_set1_ps(tf[h_offset + i]);
+                    const __m512 td_vec = _mm512_set1_ps(a1[ti]);
+                    const __m512 temp = _mm512_fmadd_ps(kv, tf_vec, prev);
+                    acc = _mm512_fmadd_ps(temp, r_vec, acc);
+                    _mm512_storeu_ps(state_cur + so, _mm512_fmadd_ps(prev, td_vec, kv));
+                }
+            }
+            _mm512_storeu_ps(dst_data + t_h_offset + jb, acc);
+        }
+    }
+}
+#endif
+
 static void ggml_compute_forward_rwkv_wkv6_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -19393,6 +19454,13 @@ static void ggml_compute_forward_rwkv_wkv6_f32(
     GGML_ASSERT(C % HEADS == 0); // C must be divisible by HEADS
     size_t h_stride_2d = head_size * head_size;
 
+#if defined(__AVX512F__)
+    if (ggml_wkv6_gla_colblock_enabled(params, head_size)) {
+        ggml_wkv6_gla_colblock_avx512<false>(params, T, C, HEADS, n_seqs, dst_data, state, (const float *) dst->src[5]->data,
+                k, v, r, time_decay, time_faaaa, 1.0f);
+        return;
+    }
+#endif
     if (ith == 0) {
         memset(dst_data, 0, T * C * sizeof(float));
     }
@@ -19605,6 +19673,13 @@ static void ggml_compute_forward_gla_f32(
     GGML_ASSERT(C % HEADS == 0); // C must be divisible by HEADS
     size_t h_stride_2d = head_size * head_size;
 
+#if defined(__AVX512F__)
+    if (ggml_wkv6_gla_colblock_enabled(params, head_size)) {
+        ggml_wkv6_gla_colblock_avx512<true>(params, T, C, HEADS, n_seqs, dst_data, state, (const float *) dst->src[4]->data,
+                k, v, q, g, nullptr, scale);
+        return;
+    }
+#endif
     if (ith == 0) {
         memset(dst_data, 0, T * C * sizeof(float));
     }
