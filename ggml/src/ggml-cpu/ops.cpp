@@ -12245,6 +12245,10 @@ void ggml_compute_forward_conv_2d_dw(
     }
 }
 
+
+// OPT-178: env-gated GGML_CPU_POOL1D_TSTEP_AVX512=1 (default OFF) AVX-512 pool_1d F32 avg/max (bit-exact).
+static std::atomic<int> opt178_cached{-1};
+
 // ggml_compute_forward_pool_1d_ksp
 static void ggml_compute_forward_pool_1d_ksp(
         const ggml_compute_params * params,
@@ -12266,6 +12270,55 @@ static void ggml_compute_forward_pool_1d_ksp(
     const int64_t OW = dst->ne[0];
 
     const int64_t nr = ggml_nrows(src);
+
+#if defined(__AVX512F__)
+    if (src->type == GGML_TYPE_F32 && !params->use_ref && op != GGML_OP_POOL_COUNT &&
+        ggml_opt_enabled(opt178_cached, "GGML_CPU_POOL1D_TSTEP_AVX512")) {
+        const bool avg = op == GGML_OP_POOL_AVG;
+        const __m512i lane = _mm512_setr_epi32(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15);
+        for (int64_t ir = 0; ir < nr; ++ir) {
+            const float * srow = (const float *) ((const char *) src->data + ir * src->nb[1]);
+            float       * drow = (float *) ((char *) dst->data + ir * dst->nb[1]);
+            for (int64_t ow0 = 0; ow0 < OW; ow0 += 16) {
+                const int64_t rem = OW - ow0;
+                const __mmask16 om = rem >= 16 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << rem) - 1);
+                const __m512i base = _mm512_sub_epi32(_mm512_mullo_epi32(_mm512_add_epi32(_mm512_set1_epi32((int) ow0), lane), _mm512_set1_epi32(s)), _mm512_set1_epi32(p));
+                __m512 res = avg ? _mm512_setzero_ps() : _mm512_set1_ps(-FLT_MAX);
+                __m512i cnt = _mm512_setzero_si512();
+                for (int ki = 0; ki < k; ++ki) {
+                    const __m512i j = _mm512_add_epi32(base, _mm512_set1_epi32(ki));
+                    const __mmask16 m = om & _mm512_cmpge_epi32_mask(j, _mm512_setzero_si512()) & _mm512_cmplt_epi32_mask(j, _mm512_set1_epi32((int) IW));
+                    __m512 v;
+                    if (s == 1) {
+                        v = _mm512_maskz_loadu_ps(m, srow + (ow0 - p + ki));
+                    } else if (s == 2) {
+                        // contiguous 32-float window, take even lanes; bounds-masked per element
+                        const int64_t off = 2*ow0 - p + ki;
+                        const __m512i pos0 = _mm512_add_epi32(_mm512_set1_epi32((int) off), lane);
+                        const __m512i pos1 = _mm512_add_epi32(pos0, _mm512_set1_epi32(16));
+                        const __m512i zero = _mm512_setzero_si512(), iw = _mm512_set1_epi32((int) IW);
+                        const __mmask16 m0 = _mm512_cmpge_epi32_mask(pos0, zero) & _mm512_cmplt_epi32_mask(pos0, iw);
+                        const __mmask16 m1 = _mm512_cmpge_epi32_mask(pos1, zero) & _mm512_cmplt_epi32_mask(pos1, iw);
+                        const __m512 lo = _mm512_maskz_loadu_ps(m0, srow + off);
+                        const __m512 hi = _mm512_maskz_loadu_ps(m1, srow + off + 16);
+                        const __m512i ev = _mm512_setr_epi32(0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30);
+                        v = _mm512_permutex2var_ps(lo, ev, hi);
+                    } else {
+                        v = _mm512_mask_i32gather_ps(_mm512_setzero_ps(), m, j, srow, 4);
+                    }
+                    res = avg ? _mm512_mask_add_ps(res, m, res, v) : _mm512_mask_max_ps(res, m, res, v);
+                    cnt = _mm512_mask_add_epi32(cnt, m, cnt, _mm512_set1_epi32(1));
+                }
+                if (avg) {
+                    const __mmask16 nz = _mm512_cmpgt_epi32_mask(cnt, _mm512_setzero_si512());
+                    res = _mm512_maskz_div_ps(nz, res, _mm512_cvtepi32_ps(cnt));
+                }
+                _mm512_mask_storeu_ps(drow + ow0, om, res);
+            }
+        }
+        return;
+    }
+#endif
 
     for (int64_t ir = 0; ir < nr; ++ir) {
         const char * srow_bytes =            (const char *) src->data + ir * src->nb[1];
