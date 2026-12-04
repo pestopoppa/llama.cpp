@@ -8302,7 +8302,8 @@ static void ggml_compute_forward_get_rows_q(
         (type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_NVFP4);
 #endif
 
-    const bool opt225 = !params->use_ref && nr >= 16 && ggml_get_rows_quant_prefetch_enabled();
+    const bool opt225 = !params->use_ref && nr >= 16 && ggml_regular_rows(dst) &&
+        ggml_disjoint(dst, src0) && ggml_disjoint(dst, src1) && ggml_get_rows_quant_prefetch_enabled();
     struct { int64_t key; int64_t i11, i12, ic0; const float * ptr; } opt225_cache[64];
     if (opt225) {
         for (int k = 0; k < 64; ++k) { opt225_cache[k].key = -1; }
