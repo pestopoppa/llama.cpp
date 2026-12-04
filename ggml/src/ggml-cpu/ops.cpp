@@ -981,6 +981,34 @@ static void ggml_compute_forward_add_q_f32(
     }
 }
 
+// OPT-207 (GGML_CPU_ADD3_RESIDUAL_FUSE=1): dst = (a + b) + c in one pass. Two IEEE adds per element in the
+// same order as the unfused ADD(ADD(a,b),c) graph -> bit-exact. fp-contract off (no FMA possible anyway).
+// Caller guarantees F32, contiguous, same shape, and dst either equals or does not overlap each input.
+void ggml_compute_forward_add3_f32_fused(const ggml_compute_params * params, ggml_tensor * dst,
+        const ggml_tensor * a, const ggml_tensor * b, const ggml_tensor * c) {
+    const int64_t n   = ggml_nelements(dst);
+    const int64_t blk = 64;
+    const int64_t nb  = (n + blk - 1) / blk;
+    const int64_t per = (nb + params->nth - 1) / params->nth;
+    const int64_t i0  = MIN(per * params->ith * blk, n);
+    const int64_t i1  = MIN(i0 + per * blk, n);
+    const float * pa = (const float *) a->data;
+    const float * pb = (const float *) b->data;
+    const float * pc = (const float *) c->data;
+    float * po = (float *) dst->data;
+    int64_t i = i0;
+#if defined(__AVX512F__)
+    for (; i + 16 <= i1; i += 16) {
+        const __m512 s = _mm512_add_ps(_mm512_loadu_ps(pa + i), _mm512_loadu_ps(pb + i));
+        _mm512_storeu_ps(po + i, _mm512_add_ps(s, _mm512_loadu_ps(pc + i)));
+    }
+#endif
+    for (; i < i1; i++) {
+        const float s = pa[i] + pb[i];
+        po[i] = s + pc[i];
+    }
+}
+
 void ggml_compute_forward_add(
         const ggml_compute_params * params,
         ggml_tensor * dst) {

@@ -35,6 +35,9 @@ void ggml_compute_forward_mamba2_conv(const struct ggml_compute_params * params,
         struct ggml_tensor * conv, const struct ggml_tensor * bias, struct ggml_tensor * out);
 void ggml_compute_forward_dup(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_add(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+// OPT-207: dst = (a + b) + c, all F32 contiguous same shape, exact left-to-right order (bit-exact vs 2 ADDs)
+void ggml_compute_forward_add3_f32_fused(const struct ggml_compute_params * params, struct ggml_tensor * dst,
+        const struct ggml_tensor * a, const struct ggml_tensor * b, const struct ggml_tensor * c);
 void ggml_compute_forward_add_id(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_add1(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_acc(const struct ggml_compute_params * params, struct ggml_tensor * dst);

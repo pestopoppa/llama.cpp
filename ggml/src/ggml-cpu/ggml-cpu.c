@@ -7447,6 +7447,66 @@ static int ggml_cpu_moe_wsum_resid_match(const struct ggml_cgraph * cgraph, int 
     return n;
 }
 
+// OPT-207 (GGML_CPU_ADD3_RESIDUAL_FUSE=1, default OFF): ADD(ADD(a,b),c) -> one pass (a+b)+c, bit-exact.
+// MoE tail moe_out + shared_expert + residual (DS41F deepseek2.cpp:412-416, Nemotron-H). Saves 1 barrier and
+// the intermediate write/read. Guards: both ADDs COMPUTE, F32, contiguous, same shape, adjacent; intermediate
+// has exactly 1 use, not OUTPUT, not a view, and c is not (a view of) it; dst == or disjoint from a/b/c.
+static atomic_llong ggml_cpu_add3_resid_hits = 0;
+
+long long ggml_cpu_add3_resid_count(void) {
+    return atomic_load_explicit(&ggml_cpu_add3_resid_hits, memory_order_relaxed);
+}
+
+static bool ggml_cpu_add3_resid_enabled(void) {
+    static atomic_int v = -1;
+    int r = atomic_load_explicit(&v, memory_order_relaxed);
+    if (r < 0) {
+        const char * e = getenv("GGML_CPU_ADD3_RESIDUAL_FUSE");
+        r = (e != NULL && atoi(e) != 0) ? 1 : 0;
+        atomic_store_explicit(&v, r, memory_order_relaxed);
+    }
+    return r != 0;
+}
+
+static bool ggml_cpu_add3_f32_ok(const struct ggml_tensor * t, const struct ggml_tensor * ref) {
+    return t != NULL && t->type == GGML_TYPE_F32 && t->data != NULL && ggml_is_contiguous(t) &&
+           ggml_are_same_shape(t, ref);
+}
+
+static bool ggml_cpu_add3_alias_ok(const struct ggml_tensor * dst, const struct ggml_tensor * x) {
+    return dst->data == x->data || !ggml_cpu_mm_ranges_overlap(dst, x);
+}
+
+// returns the fused dst (nodes[node_n+1]) and fills *c, or NULL
+static struct ggml_tensor * ggml_cpu_add3_resid_match(const struct ggml_cgraph * cgraph, int node_n,
+                                                      const struct ggml_tensor ** c) {
+    const struct ggml_tensor * A = cgraph->nodes[node_n];
+    if (A->op != GGML_OP_ADD || node_n + 1 >= cgraph->n_nodes) {
+        return NULL;
+    }
+    struct ggml_tensor * B = cgraph->nodes[node_n + 1];
+    if (B->op != GGML_OP_ADD || (A->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+        (B->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (A->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+        A->view_src != NULL || B->view_src != NULL || !ggml_node_has_n_uses(cgraph, node_n, 1)) {
+        return NULL;
+    }
+    const struct ggml_tensor * x = B->src[0] == A ? B->src[1] : (B->src[1] == A ? B->src[0] : NULL);
+    if (x == NULL || x == A || x->view_src == A || !ggml_cpu_add3_f32_ok(A, A) || !ggml_cpu_add3_f32_ok(B, A) ||
+        !ggml_cpu_add3_f32_ok(A->src[0], A) || !ggml_cpu_add3_f32_ok(A->src[1], A) || !ggml_cpu_add3_f32_ok(x, A)) {
+        return NULL;
+    }
+    if (!ggml_cpu_add3_alias_ok(B, A->src[0]) || !ggml_cpu_add3_alias_ok(B, A->src[1]) ||
+        !ggml_cpu_add3_alias_ok(B, x)) {
+        return NULL;
+    }
+    // do not steal B from an OPT-29 ADD->RMS_NORM fusion
+    if (ggml_cpu_add_rms_norm_fuse_enabled() && ggml_cpu_add_rms_norm_match(cgraph, node_n + 1) > 0) {
+        return NULL;
+    }
+    *c = x;
+    return B;
+}
+
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("fp-contract=off")))
 #endif
@@ -8968,6 +9028,19 @@ static int ggml_cpu_try_fuse_ops(
         }
     }
 
+    // OPT-207: ADD(ADD(a,b),c) -> one bit-exact pass
+    if (node->op == GGML_OP_ADD && !params->use_ref && ggml_cpu_add3_resid_enabled()) {
+        const struct ggml_tensor * c3 = NULL;
+        struct ggml_tensor * B = ggml_cpu_add3_resid_match(cgraph, node_n, &c3);
+        if (B != NULL) {
+            ggml_compute_forward_add3_f32_fused(params, B, node->src[0], node->src[1], c3);
+            if (params->ith == 0) {
+                atomic_fetch_add_explicit(&ggml_cpu_add3_resid_hits, 1, memory_order_relaxed);
+            }
+            return 1;
+        }
+    }
+
     // AK-CPU-MOE-WSUM-FOLD: MUL(experts, weights) + the expert-sum ADD chain -> one pass, one barrier
     if (ggml_cpu_moe_wsum_fold && node->op == GGML_OP_MUL) {
         const int last = ggml_cpu_moe_wsum_match(cgraph, node_n);
@@ -10374,7 +10447,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         // OPT-205: keep GDN dt / sigmoid-mul fusion heads out of tiny_solo
         const bool is_opt205_head = solo_fusion_live && ggml_cpu_opt205_enabled() &&
             ggml_cpu_opt205_sig_match(cgraph, node_n);
-        if (ggml_cpu_tiny_solo && params.nth > 1 && ggml_cpu_loop_node_is_solo(cgraph, node_n, solo_fusion_live, cplan->use_ref) && !is_ds41_route_head && !is_add_rms_head && !is_moe_sig_head && !is_opt205_head) {
+        const bool is_add3_head = (node->op == GGML_OP_ADD && solo_fusion_live && ggml_cpu_add3_resid_enabled() &&
+            ggml_cpu_add3_resid_match(cgraph, node_n, &(const struct ggml_tensor *){NULL}) != NULL);
+        if (ggml_cpu_tiny_solo && params.nth > 1 && ggml_cpu_loop_node_is_solo(cgraph, node_n, solo_fusion_live, cplan->use_ref) && !is_ds41_route_head && !is_add_rms_head && !is_moe_sig_head && !is_opt205_head && !is_add3_head) {
             ggml_cpu_sib_next(NULL);   // OPT-4: solo run (possibly multi-node, thread 0 only) -> no reuse across it
             int last = node_n;
             for (;;) {
