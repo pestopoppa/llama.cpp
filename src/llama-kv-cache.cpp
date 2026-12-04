@@ -2365,8 +2365,346 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
     }
 }
 
+// OPT-244: LLAMA_KV_FAST_MASK_BUILD=1 (default OFF) -- zero-hashmap, stateless KQ mask builder.
+// Per call: a flat int32 view per unique sequence (cell pos when the cell holds the sequence, -1 otherwise -- the
+// cells' own pos array when every non-empty cell holds it, else one bitset walk per stream) and the short list of cells near the batch (same cut-off as the stock
+// seq_idxs list). Every mask row is then "keep iff lo <= spos[j] <= hi" (causal / standard / chunked / symmetric SWA
+// all reduce to one [lo, hi] range), written by an AVX-512 compare+blend; later rows of the same sequence copy the
+// previous row and patch only the near-batch cells, exactly like the stock path. Nothing is cached across calls, so
+// seq_rm / kshift / defrag / rollback cannot leave stale state. Alibi, M-RoPE 2D, >8 sequences, unknown SWA types
+// and n_swa == 0 with SWA fall back to the stock loop.
+static std::atomic<int> g_kv_fast_mask_build{-1};
+
+static bool kv_fast_mask_build_enabled() {
+    int v = g_kv_fast_mask_build.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("LLAMA_KV_FAST_MASK_BUILD");
+        v = (e && atoi(e) != 0) ? 1 : 0;
+        g_kv_fast_mask_build.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+static constexpr int KV_FAST_MASK_MAX_SEQ = 8;
+
+static void kv_fast_mask_row_scalar(const int32_t * sp, int64_t j0, int64_t n, int32_t lo, int32_t hi, uint32_t keep, uint32_t drop, size_t ts, void * out) {
+    if (ts == 4) {
+        uint32_t * o = (uint32_t *) out;
+        for (int64_t j = j0; j < n; ++j) {
+            o[j] = (sp[j] >= lo && sp[j] <= hi) ? keep : drop;
+        }
+    } else {
+        uint16_t * o = (uint16_t *) out;
+        for (int64_t j = j0; j < n; ++j) {
+            o[j] = (uint16_t) ((sp[j] >= lo && sp[j] <= hi) ? keep : drop);
+        }
+    }
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+__attribute__((target("avx512f")))
+static void kv_fast_mask_row_avx512(const int32_t * sp, int64_t n, int32_t lo, int32_t hi, uint32_t keep, uint32_t drop, size_t ts, void * out) {
+    const __m512i vlo   = _mm512_set1_epi32(lo);
+    const __m512i vhi   = _mm512_set1_epi32(hi);
+    const __m512i vkeep = _mm512_set1_epi32((int32_t) keep);
+    const __m512i vdrop = _mm512_set1_epi32((int32_t) drop);
+    int64_t j = 0;
+    if (ts == 4) {
+        float * o = (float *) out;
+        for (; j + 16 <= n; j += 16) {
+            const __m512i   p = _mm512_loadu_si512((const void *) (sp + j));
+            const __mmask16 k = _mm512_cmpge_epi32_mask(p, vlo) & _mm512_cmple_epi32_mask(p, vhi);
+            _mm512_storeu_si512((void *) (o + j), _mm512_mask_blend_epi32(k, vdrop, vkeep));
+        }
+    } else {
+        uint16_t * o = (uint16_t *) out;
+        for (; j + 16 <= n; j += 16) {
+            const __m512i   p = _mm512_loadu_si512((const void *) (sp + j));
+            const __mmask16 k = _mm512_cmpge_epi32_mask(p, vlo) & _mm512_cmple_epi32_mask(p, vhi);
+            _mm256_storeu_si256((__m256i *) (o + j), _mm512_cvtepi32_epi16(_mm512_mask_blend_epi32(k, vdrop, vkeep)));
+        }
+    }
+    kv_fast_mask_row_scalar(sp, j, n, lo, hi, keep, drop, ts, out);
+}
+
+static bool kv_fast_mask_has_avx512() {
+    static const bool has = __builtin_cpu_supports("avx512f");
+    return has;
+}
+#endif
+
+static void kv_fast_mask_row(const int32_t * sp, int64_t n, int32_t lo, int32_t hi, uint32_t keep, uint32_t drop, size_t ts, void * out) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (kv_fast_mask_has_avx512()) {
+        kv_fast_mask_row_avx512(sp, n, lo, hi, keep, drop, ts, out);
+        return;
+    }
+#endif
+    kv_fast_mask_row_scalar(sp, 0, n, lo, hi, keep, drop, ts, out);
+}
+
+// one pass over the cells for up to KV_FAST_MASK_MAX_SEQ sequences: sp[u][j] = pos[j] if cell j holds seq[u], else -1
+static void kv_fast_mask_cells(const llama_pos * pos, const std::bitset<LLAMA_MAX_SEQ> * seq, const llama_seq_id * sids, int32_t * const * sp, int n_w, int64_t n) {
+    if (n_w == 1) {
+        const llama_seq_id sid = sids[0];
+        int32_t *          o   = sp[0];
+        for (int64_t j = 0; j < n; ++j) {
+            const llama_pos p  = pos[j];
+            const bool      ok = (p != -1) & (bool) seq[j][sid];
+            o[j] = ok ? p : -1;
+        }
+        return;
+    }
+    for (int64_t j = 0; j < n; ++j) {
+        const llama_pos p = pos[j];
+        const auto &    b = seq[j];
+        for (int w = 0; w < n_w; ++w) {
+            sp[w][j] = (p != -1 && b[sids[w]]) ? p : -1;
+        }
+    }
+}
+
+static void kv_fast_mask_near_scalar(const int32_t * sp, int64_t j0, int64_t n, int32_t nm, std::vector<uint32_t> & nidx, std::vector<int32_t> & npos) {
+    for (int64_t j = j0; j < n; ++j) {
+        if (sp[j] >= nm) {
+            nidx.push_back((uint32_t) j);
+            npos.push_back(sp[j]);
+        }
+    }
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx512f")))
+static void kv_fast_mask_near_avx512(const int32_t * sp, int64_t n, int32_t nm, std::vector<uint32_t> & nidx, std::vector<int32_t> & npos) {
+    const __m512i vnm  = _mm512_set1_epi32(nm);
+    const __m512i step = _mm512_set1_epi32(16);
+    __m512i       vj   = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    int64_t j = 0;
+    for (; j + 16 <= n; j += 16, vj = _mm512_add_epi32(vj, step)) {
+        const __m512i   p = _mm512_loadu_si512((const void *) (sp + j));
+        const __mmask16 k = _mm512_cmpge_epi32_mask(p, vnm);
+        if (k) {
+            const size_t off = nidx.size();
+            const int    c   = __builtin_popcount((unsigned) k);
+            nidx.resize(off + c);
+            npos.resize(off + c);
+            _mm512_mask_compressstoreu_epi32(nidx.data() + off, k, vj);
+            _mm512_mask_compressstoreu_epi32(npos.data() + off, k, p);
+        }
+    }
+    kv_fast_mask_near_scalar(sp, j, n, nm, nidx, npos);
+}
+#endif
+
+static void kv_fast_mask_near(const int32_t * sp, int64_t n, int32_t nm, std::vector<uint32_t> & nidx, std::vector<int32_t> & npos) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (kv_fast_mask_has_avx512()) {
+        kv_fast_mask_near_avx512(sp, n, nm, nidx, npos);
+        return;
+    }
+#endif
+    kv_fast_mask_near_scalar(sp, 0, n, nm, nidx, npos);
+}
+
+// returns false (nothing written) when the case is not covered -> caller runs the stock loop
+template<typename T>
+static bool set_input_kq_mask_fast(const args_set_input_kq_mask & args, T * data, bool causal) {
+    static_assert(sizeof(T) == 2 || sizeof(T) == 4, "unexpected mask type");
+
+    const auto & ubatch = args.ubatch;
+
+    if (args.hparams.use_alibi || ubatch->is_pos_2d()) {
+        return false;
+    }
+
+    const llama_swa_type swa_type = args.swa_type;
+    const int64_t        n_swa    = args.n_swa;
+    switch (swa_type) {
+        case LLAMA_SWA_TYPE_NONE: break;
+        case LLAMA_SWA_TYPE_STANDARD:
+        case LLAMA_SWA_TYPE_CHUNKED:
+        case LLAMA_SWA_TYPE_SYMMETRIC:
+            if (n_swa == 0) {
+                return false;
+            }
+            break;
+        default:
+            return false;
+    }
+
+    const int64_t  n_kv     = args.n_kv;
+    const uint32_t n_tokens = ubatch->n_tokens;
+    if (n_kv <= 0 || n_tokens == 0 || n_kv > INT32_MAX) {
+        return false;
+    }
+
+    // unique sequences (by seq_id[i][0], as in the stock loop) + their min batch position and first token
+    llama_seq_id useq[KV_FAST_MASK_MAX_SEQ];
+    llama_pos    upmin[KV_FAST_MASK_MAX_SEQ];
+    uint32_t     ufirst[KV_FAST_MASK_MAX_SEQ];
+    int          n_u = 0;
+
+    // token -> unique slot (small ubatches dominate; larger ones reuse a thread-local buffer)
+    thread_local std::vector<uint8_t> tok_u;
+    tok_u.resize(n_tokens);
+
+    for (uint32_t i = 0; i < n_tokens; ++i) {
+        const llama_seq_id seq_id = ubatch->seq_id[i][0];
+        int u = 0;
+        while (u < n_u && useq[u] != seq_id) {
+            ++u;
+        }
+        if (u == n_u) {
+            if (n_u == KV_FAST_MASK_MAX_SEQ || seq_id < 0 || seq_id >= LLAMA_MAX_SEQ) {
+                return false;
+            }
+            useq[u]   = seq_id;
+            upmin[u]  = ubatch->pos[i];
+            ufirst[u] = i;
+            ++n_u;
+        } else {
+            upmin[u] = std::min(upmin[u], ubatch->pos[i]);
+        }
+        tok_u[i] = (uint8_t) u;
+    }
+
+    // per-sequence cell-position view: valid cells hold pos >= 0, everything else -1 (so lo is clamped to >= 0 below).
+    // a sequence that every non-empty cell holds (the common single-sequence case) uses the cells' pos array directly
+    // and never touches the 32 B/cell seq bitsets; the others share one pass per stream.
+    thread_local std::vector<int32_t>  spos;  // [n_u][n_kv] for the walked sequences
+    thread_local std::vector<uint32_t> nidx;  // near-batch cells, concatenated per seq
+    thread_local std::vector<int32_t>  npos;  // their positions
+    spos.resize((size_t) n_u*n_kv);
+    nidx.clear();
+    npos.clear();
+
+    const int32_t * sp_u[KV_FAST_MASK_MAX_SEQ];
+    bool walked[KV_FAST_MASK_MAX_SEQ] = {};
+
+    for (int u = 0; u < n_u; ++u) {
+        const auto & cells = args.v_cells.at(args.seq_to_stream[useq[u]]);
+        if ((int64_t) cells.size() < n_kv) {
+            return false;
+        }
+        if (cells.seq_n_cells(useq[u]) == cells.get_used()) {
+            sp_u[u] = cells.pos_data();
+        } else {
+            sp_u[u] = nullptr;
+        }
+    }
+
+    for (int u = 0; u < n_u; ++u) {
+        if (sp_u[u] != nullptr || walked[u]) {
+            continue;
+        }
+        const uint32_t strm  = args.seq_to_stream[useq[u]];
+        const auto &   cells = args.v_cells.at(strm);
+        const int64_t  n_used = std::min<int64_t>(n_kv, cells.used_max_p1());
+
+        llama_seq_id sids[KV_FAST_MASK_MAX_SEQ];
+        int32_t *    dst [KV_FAST_MASK_MAX_SEQ];
+        int          n_w = 0;
+        for (int v = u; v < n_u; ++v) {
+            if (sp_u[v] == nullptr && !walked[v] && args.seq_to_stream[useq[v]] == strm) {
+                walked[v] = true;
+                sids[n_w] = useq[v];
+                dst [n_w] = spos.data() + (size_t) v*n_kv;
+                sp_u[v]   = dst[n_w];
+                ++n_w;
+            }
+        }
+        kv_fast_mask_cells(cells.pos_data(), cells.seq_data(), sids, dst, n_w, n_used);
+        for (int w = 0; w < n_w; ++w) {
+            std::fill(dst[w] + n_used, dst[w] + n_kv, -1);
+        }
+    }
+
+    size_t noff[KV_FAST_MASK_MAX_SEQ + 1];
+
+    for (int u = 0; u < n_u; ++u) {
+        // stock: record cells with p0 + (n_swa + 32) >= seq_pos_min (valid cells only -> threshold clamped to >= 0)
+        const int64_t near_min = (int64_t) upmin[u] - (int64_t) (int32_t) (args.n_swa + 32);
+        const int32_t nm       = (int32_t) std::max<int64_t>(near_min, 0);
+
+        noff[u] = nidx.size();
+        kv_fast_mask_near(sp_u[u], n_kv, nm, nidx, npos);
+    }
+    noff[n_u] = nidx.size();
+
+    const T mask_keep = llama_cast<T>(0.0f);
+    const T mask_drop = llama_cast<T>(-INFINITY);
+    uint32_t keep = 0;
+    uint32_t drop = 0;
+    std::memcpy(&keep, &mask_keep, sizeof(T));
+    std::memcpy(&drop, &mask_drop, sizeof(T));
+
+    int64_t last_row[KV_FAST_MASK_MAX_SEQ];
+    std::fill(last_row, last_row + KV_FAST_MASK_MAX_SEQ, (int64_t) -1);
+    llama_pos last_p1[KV_FAST_MASK_MAX_SEQ];
+
+    for (uint32_t i = 0; i < n_tokens; ++i) {
+        const int u = tok_u[i];
+        const uint32_t iq = args.block_uniform ? ufirst[u] : i;
+        const llama_pos p1 = ubatch->pos[iq];
+
+        // keep iff lo <= p0 <= hi; -1 marks cells not holding the sequence
+        int64_t lo = 0; // valid cells have pos >= 0; -1 marks cells outside the sequence
+        int64_t hi = INT32_MAX;
+        if (causal) {
+            hi = p1;
+        }
+        switch (swa_type) {
+            case LLAMA_SWA_TYPE_STANDARD:  lo = std::max<int64_t>(lo, (int64_t) p1 - n_swa + 1); break;
+            case LLAMA_SWA_TYPE_CHUNKED:   lo = std::max<int64_t>(lo, (int64_t) (p1 / (int32_t) n_swa) * (int32_t) n_swa); break;
+            case LLAMA_SWA_TYPE_SYMMETRIC:
+                {
+                    const int64_t half = (int32_t) n_swa / 2;
+                    lo = std::max<int64_t>(lo, (int64_t) p1 - half);
+                    hi = std::min<int64_t>(hi, (int64_t) p1 + half);
+                } break;
+            default: break;
+        }
+        const int32_t lo32 = (int32_t) lo;
+        const int32_t hi32 = (int32_t) std::min<int64_t>(hi, INT32_MAX);
+
+        T * row = data + (uint64_t) n_kv*i;
+
+        if (last_row[u] >= 0) {
+            const T * prev = data + (uint64_t) n_kv*last_row[u];
+            const size_t nn = noff[u + 1] - noff[u];
+            if (last_p1[u] == p1) {
+                std::memcpy(row, prev, n_kv*sizeof(T));
+                last_row[u] = i;
+                continue;
+            }
+            if ((int64_t) nn*8 < n_kv) {
+                // cells outside the near-batch list give the same result for every row of this sequence
+                std::memcpy(row, prev, n_kv*sizeof(T));
+                const uint32_t * ix = nidx.data() + noff[u];
+                const int32_t  * px = npos.data() + noff[u];
+                for (size_t k = 0; k < nn; ++k) {
+                    row[ix[k]] = (px[k] >= lo32 && px[k] <= hi32) ? mask_keep : mask_drop;
+                }
+                last_row[u] = i;
+                last_p1[u]  = p1;
+                continue;
+            }
+        }
+
+        kv_fast_mask_row(sp_u[u], n_kv, lo32, hi32, keep, drop, sizeof(T), row);
+        last_row[u] = i;
+        last_p1[u]  = p1;
+    }
+
+    return true;
+}
+
 template<typename T>
 static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data, bool causal_attn) {
+    if (kv_fast_mask_build_enabled() && set_input_kq_mask_fast<T>(args, data, causal_attn)) {
+        return;
+    }
     if (causal_attn) {
         set_input_kq_mask_impl<T, true> (args, data);
     } else {

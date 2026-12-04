@@ -49,6 +49,7 @@ public:
 
         for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
             seq_pos[s].clear();
+            seq_ncells[s] = 0;
         }
     }
 
@@ -422,6 +423,17 @@ public:
         return pos[i];
     }
 
+    // OPT-244: raw read-only views for the flat KQ mask builder (pos == -1 marks an empty cell)
+    const llama_pos * pos_data() const { return pos.data(); }
+    const std::bitset<LLAMA_MAX_SEQ> * seq_data() const { return seq.data(); }
+
+    // OPT-244: number of non-empty cells holding seq_id (== sum of the seq_pos[seq_id] counts, maintained with them)
+    // when it equals get_used(), every non-empty cell holds seq_id and the seq bitsets need not be read
+    uint32_t seq_n_cells(llama_seq_id seq_id) const {
+        assert(seq_id >= 0 && seq_id < LLAMA_MAX_SEQ);
+        return seq_ncells[seq_id];
+    }
+
     const llama_kv_cell_ext & ext_get(uint32_t i) const {
         assert(i < pos.size());
         assert(pos[i] != -1);
@@ -566,6 +578,9 @@ private:
     //
     std::map<llama_pos, int> seq_pos[LLAMA_MAX_SEQ];
 
+    // OPT-244: seq_ncells[s] == sum of seq_pos[s] counts (updated only in seq_pos_inc/seq_pos_dec/reset)
+    uint32_t seq_ncells[LLAMA_MAX_SEQ] = {};
+
     // helper functions for updating `seq_pos`, once cell at a time:
 
     void seq_pos_dec(llama_seq_id s, llama_pos p) {
@@ -575,10 +590,12 @@ private:
         if (--it->second == 0) {
             seq_pos[s].erase(it);
         }
+        seq_ncells[s]--;
     }
 
     void seq_pos_inc(llama_seq_id s, llama_pos p) {
         seq_pos[s][p]++;
+        seq_ncells[s]++;
     }
 
     // remove cell i
