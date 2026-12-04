@@ -39,8 +39,17 @@
 static inline float ds41_engram_gate_finish(double dot_sum, float inv_sqrt_n, float mask) {
     float d = (float) dot_sum;                          // sum_rows
     d = d * inv_sqrt_n;                                 // ggml_scale
-    const float mag = sqrtf(fmaxf(fabsf(d), 1e-6f));   // abs -> clamp(1e-6, inf) -> sqrt
-    const float stp = (-d > 0.0f) ? 1.0f : 0.0f;        // step(neg(dot))
+    // abs -> clamp(1e-6, inf) -> sqrt. Spelled exactly like ggml_compute_forward_clamp_f32
+    // (MAX(MIN(x, max), min); _mm512_max_ps(_mm512_min_ps(x, max), min) returns the same), not
+    // fmaxf: identical for every non-NaN dot, and a NaN dot clamps to +inf (gate 1) on both paths
+    // instead of fmaxf's 1e-6 (DS41-B3.1 edge-case parity with the unfused graph).
+    float c = fabsf(d);
+    c = (c < INFINITY) ? c : INFINITY;
+    c = (c > 1e-6f) ? c : 1e-6f;
+    const float mag = sqrtf(c);
+    // step(neg(dot)) -> scale_bias(-2, 1): +1 at dot == +0.0 (torch.copysign semantics, DS41-B3.1),
+    // exactly -1/+1 for every non-zero dot; -0.0 and NaN also give +1 (see deepseek41.cpp build_engram)
+    const float stp = (-d > 0.0f) ? 1.0f : 0.0f;
     const float sgn = stp * -2.0f + 1.0f;               // scale_bias(-2, 1)
     const float g   = 1.f / (1.f + expf(-(mag * sgn))); // sigmoid
     return g * mask;                                    // * gate_mask

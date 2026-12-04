@@ -512,7 +512,11 @@ ggml_tensor * llama_model_deepseek4::graph::build_engram(
     // signed sqrt with copysign semantics (DS41-B3.1): torch.copysign(y, +0.0) is +y, so the
     // sign is +1 at dot == +0.0 (ggml_sgn(0) is 0, which gave sigmoid(0) instead of sigmoid(1e-3)).
     // sign = 1 - 2*step(-dot): exactly +/-1 for every non-zero dot (bit-identical to ggml_sgn there),
-    // +1 at +0.0. -0.0 also maps to +1 (torch gives -1 there; ggml has no sign-bit read).
+    // +1 at +0.0. -0.0 also maps to +1 (torch gives -1 there; ggml has no sign-bit read). Decision
+    // (2026-12-04): accepted, -0.0 cannot reach this node -- sum_rows accumulates from +0.0 and
+    // (+0.0) + (-0.0) == +0.0, and ggml_scale by 1/sqrt(n_embd) > 0 keeps +0.0, so a zero-key row
+    // always arrives as +0.0 (pinned in tests/test-dsv41-engram-gate.cpp). A NaN dot gives gate 1
+    // (clamp maps NaN to +inf) where torch propagates NaN; the fused OPT-56 gate mirrors both.
     ggml_tensor * mag  = ggml_sqrt(ctx0, ggml_clamp(ctx0, ggml_abs(ctx0, dot), 1e-6f, INFINITY));
     ggml_tensor * sgn  = ggml_scale_bias(ctx0, ggml_step(ctx0, ggml_neg(ctx0, dot)), -2.0f, 1.0f);
     ggml_tensor * gate = ggml_sigmoid(ctx0, ggml_mul(ctx0, mag, sgn));
