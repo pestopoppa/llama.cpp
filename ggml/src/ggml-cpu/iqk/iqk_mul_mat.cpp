@@ -17,6 +17,7 @@
 #include <type_traits>
 #include <vector>
 #include <algorithm>
+#include <atomic>
 
 #include "ggml-impl.h"
 #include "ggml-cpu-impl.h"
@@ -1274,6 +1275,22 @@ extern "C" IQK_API bool iqk_q4_k_zmm_up_gate_rows(
         const void * vrow_mapping, float limit,
         long first_x, long nrc_x);
 
+// OPT-66-HYBRID: GGML_IQK_MXFP4_FUSED_HYBRID=1 (default OFF) routes MXFP4 up+gate rows with
+// Ny in {1,3,4,5} away from the 1-pass lockstep kernel to the 2-pass mul_mat_up_gate_NxM fallback
+// (gate GEMV -> clamp/SiLU, up GEMV -> clamp/mul) which streams fewer concurrent weight rows and is
+// 1.2-1.5x faster on cold DRAM on Zen 5. Ny in {2,6,7,8} keep the 1-pass kernel (1.2-1.5x faster
+// there). Both arms produce bit-identical output (same ZMM MXFP4 dot kernels).
+static inline bool iqk_mxfp4_fused_hybrid_two_pass(long Ny) {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * s = getenv("GGML_IQK_MXFP4_FUSED_HYBRID");
+        v = (s != nullptr && atoi(s) != 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0 && (Ny == 1 || Ny == 3 || Ny == 4 || Ny == 5);
+}
+
 // DS41F-C26 #35g + CPU-35G-FUSED-UPGATE-SWIGLU-QUANTS: flat-slab row-range fused MoE/dense
 // up+gate+clamp+SwiGLU for contiguous rows [first_x, first_x + nrc_x), no internal thread split.
 // Uses lockstep AVX-512 ZMM kernels for MXFP4 / Q8_0 / IQ4_XS / Q4_K when available (vrow_mapping
@@ -1290,7 +1307,7 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate_rows(
         const bool is_moe     = (vrow_mapping != nullptr);
         const int  fused_mode = iqk_cpu_fused_upgate_quants_mode();
         if (typeA == GGML_TYPE_MXFP4 && typeB == GGML_TYPE_Q8_2_X4_H && iqk_mxfp4_zmm_enabled()) {
-            if (iqk_mxfp4_zmm_up_gate_rows(Nx, Ny, ne00, ne11, Aup, Agate, strideA,
+            if (!iqk_mxfp4_fused_hybrid_two_pass(Ny) && iqk_mxfp4_zmm_up_gate_rows(Nx, Ny, ne00, ne11, Aup, Agate, strideA,
                     B, strideB, C, nb1, nb2, vrow_mapping, limit, first_x, nrc_x)) {
                 return true;
             }
