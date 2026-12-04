@@ -6,6 +6,8 @@
 
 #include <cmath>
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <cstdint>
 #include <set>
 #include <stdexcept>
@@ -1336,6 +1338,222 @@ struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & gra
     return result;
 }
 
+// OPT-259: LLAMA_GRAMMAR_FAST_APPLY=1 (default OFF) - exact first-byte pre-filter + flat decode buffer
+static bool llama_grammar_fast_apply_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("LLAMA_GRAMMAR_FAST_APPLY");
+        v = (e != nullptr && atoi(e) != 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+// same semantics as decode_utf8(const std::string &, llama_partial_utf8), but appends the
+// code points (incl. the terminating 0) to `out` instead of allocating a new vector
+static llama_partial_utf8 decode_utf8_append(
+        const std::string     & src,
+        llama_partial_utf8      partial_start,
+        std::vector<uint32_t> & out) {
+    static const int lookup[] = { 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 2, 2, 3, 4 };
+    const char * pos   = src.c_str();
+    const size_t start = out.size();
+    uint32_t value    = partial_start.value;
+    int      n_remain = partial_start.n_remain;
+
+    while (*pos != 0 && n_remain > 0) {
+        uint8_t next_byte = static_cast<uint8_t>(*pos);
+        if ((next_byte >> 6) != 2) {
+            out.push_back(0);
+            return llama_partial_utf8{ 0, -1 };
+        }
+        value = (value << 6) + (next_byte & 0x3F);
+        ++pos;
+        --n_remain;
+    }
+
+    if (partial_start.n_remain > 0 && n_remain == 0) {
+        out.push_back(value);
+    }
+
+    while (*pos != 0) {
+        uint8_t first_byte = static_cast<uint8_t>(*pos);
+        uint8_t highbits   = first_byte >> 4;
+        n_remain   = lookup[highbits] - 1;
+
+        if (n_remain < 0) {
+            out.resize(start);
+            out.push_back(0);
+            return llama_partial_utf8{ 0, n_remain };
+        }
+
+        uint8_t mask  = (1 << (7 - n_remain)) - 1;
+        value = first_byte & mask;
+
+        ++pos;
+        while (*pos != 0 && n_remain > 0) {
+            value = (value << 6) + (static_cast<uint8_t>(*pos) & 0x3F);
+            ++pos;
+            --n_remain;
+        }
+        if (n_remain == 0) {
+            out.push_back(value);
+        }
+    }
+    out.push_back(0);
+
+    return llama_partial_utf8{ value, n_remain };
+}
+
+static bool any_token_top_global(const struct llama_grammar & grammar) {
+    for (const auto & stack : grammar.stacks) {
+        if (!stack.empty() && (stack.back()->type == LLAMA_GRETYPE_TOKEN || stack.back()->type == LLAMA_GRETYPE_TOKEN_NOT)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void llama_grammar_apply_impl_fast(const struct llama_grammar & grammar, llama_token_data_array * cur_p, bool allow_eog) {
+    // Exact first-byte acceptance table (only valid when no partial UTF-8 sequence is pending,
+    // so the first byte of the piece starts the first code point):
+    //  - ASCII byte c: accepted iff some non-empty stack top is a token rule, or its char
+    //    element matches c. Every other stack rejects the candidate on its first code point
+    //    (empty stack: code_points non-empty -> reject; char top: match_char fails -> reject),
+    //    and a candidate is rejected overall iff every stack rejects it.
+    //  - 0x80..0xBF (stray continuation byte): decode yields {0} with n_remain = -1, which is
+    //    rejected by every stack kind -> always reject.
+    //  - 0xC0..0xFF (multi-byte lead): left to the exact slow path.
+    bool first_ok[256];
+    const bool prefilter = grammar.partial_utf8.n_remain == 0;
+    if (prefilter) {
+        bool any_token_top = false;
+        for (int c = 0; c < 256; ++c) {
+            first_ok[c] = c >= 0xC0;
+        }
+        for (const auto & stack : grammar.stacks) {
+            if (stack.empty()) {
+                continue;
+            }
+            const llama_grammar_element * top = stack.back();
+            if (top->type == LLAMA_GRETYPE_TOKEN || top->type == LLAMA_GRETYPE_TOKEN_NOT) {
+                any_token_top = true;
+                continue;
+            }
+            for (uint32_t c = 1; c < 0x80; ++c) {
+                if (!first_ok[c] && llama_grammar_match_char(top, c).first) {
+                    first_ok[c] = true;
+                }
+            }
+        }
+        if (any_token_top) {
+            for (int c = 1; c < 0x80; ++c) {
+                first_ok[c] = true;
+            }
+        }
+    }
+
+    // Exact second-byte table for ASCII first bytes c (only when no stack top is a token rule):
+    // after consuming c, the candidate is processed against the stacks obtained by matching c and
+    // advancing (the same transition the reject path performs). A following byte d is then
+    //  - 0 (single-char token): never rejected after c -> ok
+    //  - ASCII: ok iff some advanced stack is a token top or its char element matches d
+    //  - 0x80..0xBF: decode turns the whole token into {0}/n_remain=-1 -> always rejected
+    //  - 0xC0..0xFF: left to the exact slow path
+    const bool prefilter2 = prefilter && !any_token_top_global(grammar);
+    uint64_t second_ok[128][4];
+    if (prefilter2) {
+        llama_grammar_stacks next_stacks;
+        for (uint32_t c = 1; c < 0x80; ++c) {
+            if (!first_ok[c]) {
+                continue;
+            }
+            uint64_t * bits = second_ok[c];
+            bits[0] = 1; // d == 0
+            bits[1] = 0;
+            bits[2] = 0;
+            bits[3] = ~0ULL;
+            next_stacks.clear();
+            for (const auto & stack : grammar.stacks) {
+                if (stack.empty()) {
+                    continue;
+                }
+                const auto match = llama_grammar_match_char(stack.back(), c);
+                if (!match.first) {
+                    continue;
+                }
+                llama_grammar_stack stack_after(stack.begin(), stack.end() - 1);
+                if (!llama_grammar_is_end_of_sequence(match.second)) {
+                    stack_after.push_back(match.second);
+                }
+                llama_grammar_advance_stack(grammar.rules, stack_after, next_stacks);
+            }
+            bool all_ascii = false;
+            for (const auto & ns : next_stacks) {
+                if (ns.empty()) {
+                    continue;
+                }
+                const llama_grammar_element * top = ns.back();
+                if (top->type == LLAMA_GRETYPE_TOKEN || top->type == LLAMA_GRETYPE_TOKEN_NOT) {
+                    all_ascii = true;
+                    break;
+                }
+                for (uint32_t d = 1; d < 0x80; ++d) {
+                    if (!((bits[d >> 6] >> (d & 63)) & 1) && llama_grammar_match_char(top, d).first) {
+                        bits[d >> 6] |= 1ULL << (d & 63);
+                    }
+                }
+            }
+            if (all_ascii) {
+                bits[0] = ~0ULL;
+                bits[1] = ~0ULL;
+            }
+        }
+    }
+
+    thread_local std::vector<uint32_t> cp_buf;
+    thread_local std::vector<size_t>   cp_off;
+    cp_buf.clear();
+    cp_off.clear();
+
+    llama_grammar_candidates candidates_grammar;
+    candidates_grammar.reserve(cur_p->size);
+
+    for (size_t i = 0; i < cur_p->size; ++i) {
+        const llama_token id      = cur_p->data[i].id;
+        const std::string & piece = grammar.vocab->token_to_piece(id);
+
+        if (grammar.vocab->is_eog(id)) {
+            if (!allow_eog) {
+                cur_p->data[i].logit = -INFINITY;
+            }
+        } else if (piece.empty() || piece[0] == 0) {
+            cur_p->data[i].logit = -INFINITY;
+        } else if (prefilter && !first_ok[static_cast<uint8_t>(piece[0])]) {
+            cur_p->data[i].logit = -INFINITY;
+        } else if (prefilter2 && static_cast<uint8_t>(piece[0]) < 0x80 &&
+                   !((second_ok[static_cast<uint8_t>(piece[0])][static_cast<uint8_t>(piece[1]) >> 6] >>
+                      (static_cast<uint8_t>(piece[1]) & 63)) & 1)) {
+            // piece[1] is valid: piece is non-empty and std::string is NUL-terminated
+            cur_p->data[i].logit = -INFINITY;
+        } else {
+            cp_off.push_back(cp_buf.size());
+            const llama_partial_utf8 partial = decode_utf8_append(piece, grammar.partial_utf8, cp_buf);
+            candidates_grammar.push_back({ i, nullptr, partial, id });
+        }
+    }
+
+    for (size_t k = 0; k < candidates_grammar.size(); ++k) {
+        candidates_grammar[k].code_points = cp_buf.data() + cp_off[k];
+    }
+
+    const auto rejects = llama_grammar_reject_candidates(grammar.rules, grammar.stacks, candidates_grammar);
+    for (const auto & reject : rejects) {
+        cur_p->data[reject.index].logit = -INFINITY;
+    }
+}
+
 void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_data_array * cur_p) {
     GGML_ASSERT(grammar.vocab != nullptr);
 
@@ -1349,6 +1567,11 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
             allow_eog = true;
             break;
         }
+    }
+
+    if (llama_grammar_fast_apply_enabled()) {
+        llama_grammar_apply_impl_fast(grammar, cur_p, allow_eog);
+        return;
     }
 
     std::vector<std::pair<std::vector<uint32_t>, llama_partial_utf8>> candidates_decoded;
