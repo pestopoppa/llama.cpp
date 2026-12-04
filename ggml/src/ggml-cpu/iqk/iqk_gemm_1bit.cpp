@@ -1002,6 +1002,94 @@ void mul_mat_iq1_s_q8_2_x4(int n, const void * vx, size_t bx, const DataInfo& in
     }
 }
 
+#ifdef HAVE_FANCY_SIMD
+static inline bool iqk_iq1_r4_zmm_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_IQK_IQ1_R4_ZMM");
+        v = e && atoi(e) == 1 ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+}
+
+static inline void iq1_m_r4_load_grid_zmm(__m256i idx16, __m512i& qa, __m512i& qb) {
+    union { __m256i vec; uint16_t val[16]; } h;
+    h.vec = idx16;
+    // qa = [qx[0], qx[2]], qb = [qx[1], qx[3]].
+    qa = _mm512_set_epi64(iq1s_grid_us[h.val[11]], iq1s_grid_us[h.val[10]], iq1s_grid_us[h.val[3]], iq1s_grid_us[h.val[2]],
+                         iq1s_grid_us[h.val[9]], iq1s_grid_us[h.val[8]], iq1s_grid_us[h.val[1]], iq1s_grid_us[h.val[0]]);
+    qb = _mm512_set_epi64(iq1s_grid_us[h.val[15]], iq1s_grid_us[h.val[14]], iq1s_grid_us[h.val[7]], iq1s_grid_us[h.val[6]],
+                         iq1s_grid_us[h.val[13]], iq1s_grid_us[h.val[12]], iq1s_grid_us[h.val[5]], iq1s_grid_us[h.val[4]]);
+}
+
+template <int nrc_y>
+static void mul_mat_iq1_m_r4_q8_0_zmm(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
+    GGML_ASSERT(nrc_x%4 == 0);
+    Q8<nrc_y, block_q8_K128> q8(info);
+    int nb = n / 32;
+    GGML_ASSERT(nb%4 == 0);
+    auto shuffle0 = _mm256_set_epi64x(0x0909090909090909, 0x0808080808080808, 0x0101010101010101, 0x0000000000000000);
+    const auto shA = _mm512_inserti64x4(_mm512_castsi256_si512(shuffle0), _mm256_add_epi8(shuffle0, _mm256_set1_epi8(2)), 1);
+    const auto shB = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_add_epi8(shuffle0, _mm256_set1_epi8(4))),
+                                        _mm256_add_epi8(shuffle0, _mm256_set1_epi8(6)), 1);
+    const auto bias9 = _mm512_set1_epi8(9);
+    __m256  acc[nrc_y] = {};
+    __m256i isum[nrc_y] = {};
+    auto ms = _mm_set1_epi8(0x08);
+    for (int ix= 0; ix < nrc_x; ix += 4) {
+        auto dptr = (const ggml_half *)((const char *)vx + ix*bx);
+        auto d1 = _mm_mul_ps(_mm_set1_ps(0.125f), _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *)dptr)));
+        auto x = (const block_iq1_m_r4 *)(dptr + 4);
+        for (int ib = 0; ib < nb/4; ++ib) {
+            for (int k = 0; k < 4; ++k) {
+                auto qh = (const uint32_t *)x[4*ib+k].qh;
+                auto idxh = _mm_set_epi32(qh[1] >> 4, qh[1], qh[0] >> 4, qh[0]);
+                auto scales4 = _mm_set1_epi32(((const uint32_t *)x[4*ib+k].scales)[0]);
+                scales4 = _mm_and_si128(_mm_srlv_epi32(scales4, _mm_set_epi32(4, 0, 4, 0)), _mm_set1_epi8(0xf));
+                scales4 = _mm_cvtepu8_epi16(scales4);
+                auto scales = MM256_SET_M128I(_mm_unpackhi_epi16(scales4, scales4), _mm_unpacklo_epi16(scales4, scales4));
+                auto ubias = _mm512_broadcast_i32x4(_mm_andnot_si128(_mm_cmpeq_epi8(_mm_and_si128(idxh, ms), ms), _mm_set1_epi8(2)));
+                auto idxl = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)x[4*ib+k].qs));
+                idxh = _mm_and_si128(idxh, _mm_set1_epi8(0x07));
+                __m512i qa, qb;
+                iq1_m_r4_load_grid_zmm(_mm256_or_si256(idxl, _mm256_slli_epi16(_mm256_cvtepu8_epi16(idxh), 8)), qa, qb);
+                qa = _mm512_sub_epi8(_mm512_add_epi8(_mm512_slli_epi16(qa, 3), _mm512_shuffle_epi8(ubias, shA)), bias9);
+                qb = _mm512_sub_epi8(_mm512_add_epi8(_mm512_slli_epi16(qb, 3), _mm512_shuffle_epi8(ubias, shB)), bias9);
+                auto sa = _mm512_movepi8_mask(qa);
+                auto sb = _mm512_movepi8_mask(qb);
+                qa = _mm512_abs_epi8(qa);
+                qb = _mm512_abs_epi8(qb);
+                for (int iy = 0; iy < nrc_y; ++iy) {
+                    auto y = _mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i *)q8.y[iy][ib].qs + k));
+                    auto y1 = _mm512_shuffle_epi32(y, (_MM_PERM_ENUM)0x44);
+                    auto y2 = _mm512_shuffle_epi32(y, (_MM_PERM_ENUM)0xee);
+                    // Byte negation preserves the baseline PSIGNB wrap for -128.
+                    auto ya = _mm512_mask_sub_epi8(y1, sa, _mm512_setzero_si512(), y1);
+                    auto yb = _mm512_mask_sub_epi8(y2, sb, _mm512_setzero_si512(), y2);
+                    auto da = _mm512_dpbusd_epi32(_mm512_setzero_si512(), qa, ya);
+                    auto db = _mm512_dpbusd_epi32(da, qb, yb);
+                    auto sumi1 = _mm512_castsi512_si256(db);
+                    auto sumi2 = _mm512_extracti64x4_epi64(db, 1);
+                    auto sumi = _mm256_packs_epi32(sumi1, sumi2);
+                    isum[iy] = _mm256_add_epi32(isum[iy], _mm256_madd_epi16(scales, sumi));
+                }
+            }
+            for (int iy = 0; iy < nrc_y; ++iy) {
+                acc[iy] = _mm256_fmadd_ps(_mm256_set1_ps(q8.y[iy][ib].d), _mm256_cvtepi32_ps(isum[iy]), acc[iy]);
+                isum[iy] = _mm256_setzero_si256();
+            }
+        }
+        for (int iy = 0; iy < nrc_y; ++iy) {
+            auto sumf = _mm_add_ps(_mm256_castps256_ps128(acc[iy]), _mm256_extractf128_ps(acc[iy], 1));
+            info.store(ix, iy, _mm_mul_ps(d1, sumf));
+            acc[iy] = _mm256_setzero_ps();
+        }
+    }
+}
+#endif // HAVE_FANCY_SIMD
+
 template <int nrc_y>
 static void mul_mat_iq1_s_r4_q8_1(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
     GGML_ASSERT(nrc_x%4 == 0);
@@ -1092,6 +1180,12 @@ static void mul_mat_iq1_s_r4_q8_1(int n, const void * vx, size_t bx, const DataI
 template <int nrc_y>
 static void mul_mat_iq1_m_r4_q8_0(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
     GGML_ASSERT(nrc_x%4 == 0);
+#ifdef HAVE_FANCY_SIMD
+    if (nrc_y == 4 && iqk_iq1_r4_zmm_enabled()) {
+        mul_mat_iq1_m_r4_q8_0_zmm<nrc_y>(n, vx, bx, info, nrc_x);
+        return;
+    }
+#endif
     Q8<nrc_y, block_q8_K128> q8(info);
     int nb = n / 32;
     GGML_ASSERT(nb%4 == 0);
