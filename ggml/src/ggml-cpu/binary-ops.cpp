@@ -1,5 +1,12 @@
 #include "binary-ops.h"
 
+#include <atomic>
+#include <cstdlib>
+#include <type_traits>
+#if defined(__AVX512F__)
+#include <immintrin.h>
+#endif
+
 #if defined(GGML_USE_ACCELERATE)
 #include <Accelerate/Accelerate.h>
 
@@ -46,6 +53,43 @@ static inline void vec_binary_op_non_contiguous(const int64_t n, const int64_t n
     }
 }
 
+// OPT-34: env-gated GGML_CPU_BINARY_SPLAT=1 (default OFF) -- AVX-512 size-1 broadcast F32 binary ops.
+static bool ggml_cpu_binary_splat_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_BINARY_SPLAT");
+        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+}
+
+#if defined(__AVX512F__)
+template <float (*op)(float, float)>
+static inline void vec_binary_op_splat_f32(const int64_t n, float * z, const float * x, const float s) {
+    const __m512 vs = _mm512_set1_ps(s);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m512 vx = _mm512_loadu_ps(x + i);
+        __m512 vz;
+        if constexpr (op == op_add) {
+            vz = _mm512_add_ps(vx, vs);
+        } else if constexpr (op == op_sub) {
+            vz = _mm512_sub_ps(vx, vs);
+        } else if constexpr (op == op_mul) {
+            vz = _mm512_mul_ps(vx, vs);
+        } else {
+            vz = _mm512_div_ps(vx, vs);
+        }
+        _mm512_storeu_ps(z + i, vz);
+    }
+    for (; i < n; ++i) {
+        z[i] = op(x[i], s);
+    }
+}
+#endif
+
 template <float (*op)(float, float), typename src0_t, typename src1_t, typename dst_t>
 static void apply_binary_op(const ggml_compute_params * params, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
@@ -80,6 +124,14 @@ static void apply_binary_op(const ggml_compute_params * params, ggml_tensor * ds
     }
 #endif
 
+#if defined(__AVX512F__)
+    constexpr bool splat_types = std::is_same_v<src0_t, float> && std::is_same_v<src1_t, float> && std::is_same_v<dst_t, float>;
+    const bool dst_src1_overlap =
+        (const char *) dst->data  < (const char *) src1->data + ggml_nbytes(src1) &&
+        (const char *) src1->data < (const char *) dst->data  + ggml_nbytes(dst);
+    const bool use_splat = splat_types && ne10 == 1 && !dst_src1_overlap && ggml_cpu_binary_splat_enabled();
+#endif
+
     for (int64_t t = split.t0; t < split.t1; ++t) {
         int64_t ir, gc0, gc1;
         split.unpack(t, ne0, ir, gc0, gc1);
@@ -98,6 +150,16 @@ static void apply_binary_op(const ggml_compute_params * params, ggml_tensor * ds
         dst_t        * dst_ptr  = (dst_t  *)       ((char *)       dst->data  + i03*nb3  + i02*nb2  + i01*nb1 );
         const src0_t * src0_ptr = (const src0_t *) ((const char *) src0->data + i03*nb03 + i02*nb02 + i01*nb01);
         const src1_t * src1_ptr = (const src1_t *) ((const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11);
+
+#if defined(__AVX512F__)
+        if constexpr (splat_types) {
+            if (use_splat) {
+                // ne10 == 1: every element of the row uses the same src1 scalar.
+                vec_binary_op_splat_f32<op>(gc1 - gc0, dst_ptr + gc0, src0_ptr + gc0, *src1_ptr);
+                continue;
+            }
+        }
+#endif
 
         if (is_src1_contiguous_rows) {
             // src1 is broadcastable across src0 and dst in i1, i2, i3.

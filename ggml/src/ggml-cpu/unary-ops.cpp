@@ -340,7 +340,37 @@ void ggml_compute_forward_hardsigmoid(const ggml_compute_params * params, ggml_t
     unary_op<op_hardsigmoid>(params, dst);
 }
 
+// OPT-34: env-gated GGML_CPU_BINARY_SPLAT=1 (default OFF) -- AVX-512 ggml_v_expf rows.
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+static bool ggml_cpu_binary_splat_enabled_unary() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_BINARY_SPLAT");
+        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+}
+
+static void ggml_vec_exp_f32_avx512(const int n, float * y, const float * x) {
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        _mm512_storeu_ps(y + i, ggml_v_expf(_mm512_loadu_ps(x + i)));
+    }
+    for (; i < n; ++i) {
+        y[i] = expf(x[i]);
+    }
+}
+#endif
+
 void ggml_compute_forward_exp(const ggml_compute_params * params, ggml_tensor * dst) {
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    if (dst->src[0]->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ggml_cpu_binary_splat_enabled_unary()) {
+        apply_unary_op_rowfn<ggml_vec_exp_f32_avx512>(params, dst);
+        return;
+    }
+#endif
     unary_op<op_exp>(params, dst);
 }
 
