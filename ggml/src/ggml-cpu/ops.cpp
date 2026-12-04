@@ -4986,7 +4986,7 @@ static void ggml_compute_forward_swiglu_oai_f32(
             src1_p += swapped ? 0 : nc;
         }
 
-#if defined(__AVX512F__)
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
         if (use_avx512) {
             ggml_swiglu_oai_row_avx512(nc, dst_p, src0_p, src1_p, alpha, limit);
         } else
@@ -6425,7 +6425,7 @@ void ggml_compute_forward_gdn_gate_fused(
 
     auto run_range = [&](const float * ap, const float * bp, const float * wp, float * dp, int64_t i0, int64_t i1) {
         int64_t i = i0;
-#if defined(__AVX512F__)
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
         const __m512 vzero = _mm512_setzero_ps();
         const __m512 vtwo  = _mm512_set1_ps(2.0f);
         const __m512 vone  = _mm512_set1_ps(1.0f);

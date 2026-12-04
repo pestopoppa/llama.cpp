@@ -558,14 +558,16 @@ void ggml_cpu_hc_fuse_teardown(void * plan_ptr);
 void ggml_cpu_hc_fuse_free(void * plan_ptr);
 void ggml_cpu_hc_fuse_run(const struct ggml_compute_params * params, struct ggml_tensor * dst, const void * plan_ptr);
 
+// AVX-512 multi-column F32 and K-split F16 MUL_MAT fast path (DS41F pure-CPU #35h).
+// Defined unconditionally in ops.cpp (returns false without AVX-512); called unconditionally from ggml-cpu.c.
+bool ggml_cpu_try_mul_mat_float_avx512(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+
 #if defined(GGML_USE_IQK_MULMAT)
 // iqk port: dense quantized-GEMM fast path (ik_llama kernels); returns true if it
 // handled the mul_mat (env GGML_IQK=1 + supported type/dims), false to fall through.
 bool ggml_iqk_try_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 // iqk port (Stage 2): MoE expert GEMM fast path for GGML_OP_MUL_MAT_ID.
 bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * params, struct ggml_tensor * dst);
-// AVX-512 multi-column F32 and K-split F16 MUL_MAT fast path (DS41F pure-CPU #35h).
-bool ggml_cpu_try_mul_mat_float_avx512(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 // CH-19 Q8_0 single-token up+gate fusion; false preserves the unfused path.
 bool ggml_iqk_try_moe_up_gate(const struct ggml_compute_params * params,
         struct ggml_tensor * up, struct ggml_tensor * gate, struct ggml_tensor * glu);
