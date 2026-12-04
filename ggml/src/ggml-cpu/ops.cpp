@@ -26381,8 +26381,9 @@ void ggml_compute_forward_ink2_relbias_mask_fused(
 void ggml_compute_forward_post_silu_clamp_glu_fused(
         const ggml_compute_params * params,
         const ggml_tensor * up, const ggml_tensor * gate,
-        float umin, float umax, float gmin, float gmax, int up_writeback,
+        float umin, float umax, float gmin, float gmax,
         ggml_tensor * dst) {
+    // CLAMP(up) is observable through aliases even when up has only one direct consumer.
     const int64_t nc = dst->ne[0];
     const int64_t nr = ggml_nrows(dst);
     const int64_t BLK = 256;
@@ -26416,18 +26417,14 @@ void ggml_compute_forward_post_silu_clamp_glu_fused(
             const __m512 s  = ggml_v_silu(_mm512_loadu_ps(g_p + i));
             const __m512 ga = _mm512_max_ps(_mm512_min_ps(s, vgmax), vgmin);
             const __m512 uc = _mm512_max_ps(_mm512_min_ps(_mm512_loadu_ps(up_p + i), vumax), vumin);
-            if (up_writeback) {
-                _mm512_storeu_ps(up_p + i, uc);
-            }
+            _mm512_storeu_ps(up_p + i, uc);
             _mm512_storeu_ps(d_p + i, _mm512_mul_ps(ga, uc));
         }
         for (; i < c1; ++i) {
             const float s  = ggml_silu_f32(g_p[i]);
             const float ga = MAX(MIN(s, gmax), gmin);
             const float uc = MAX(MIN(up_p[i], umax), umin);
-            if (up_writeback) {
-                up_p[i] = uc;
-            }
+            up_p[i] = uc;
             d_p[i] = ga * uc;
         }
 #else
@@ -26435,9 +26432,7 @@ void ggml_compute_forward_post_silu_clamp_glu_fused(
         for (; i < c1; ++i) {
             const float ga = MAX(MIN(sbuf[i - c0], gmax), gmin);
             const float uc = MAX(MIN(up_p[i], umax), umin);
-            if (up_writeback) {
-                up_p[i] = uc;
-            }
+            up_p[i] = uc;
             d_p[i] = ga * uc;
         }
 #endif
