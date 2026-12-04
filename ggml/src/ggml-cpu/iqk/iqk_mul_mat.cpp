@@ -1155,12 +1155,19 @@ extern "C" IQK_API bool iqk_mul_mat_moe_range(long Nx, long Ny, long ne00, int n
     // INF-70 GDN-ROWEXACT: the small-batch exact mode stays on the direct-kernel (Ny=1) path
     auto dequant_type = allow_rowexact ? etypeA : MulMat::is_dequant_better(etypeA, Ny, typeB);
     if (dequant_type != etypeA) {
+        const auto nr = MulMat::num_rows(ggml_type(dequant_type));
+        if (Nx % nr != 0 || first_x % nr != 0 || nrc_x % nr != 0) {
+            dequant_type = etypeA;
+        }
+    }
+    if (dequant_type != etypeA) {
         if (!MulMat::prepare(dequant_type, typeB, ne00, mm, Ny)) {
             return false;
         }
         if (nrc_x <= 0) return true;
 
         constexpr int k_x_step = 32;
+
 
         size_t row_size_qx = iqk_row_size(dequant_type, ne00); // iqk port: ik-only-type-safe row size (was ggml_row_size -> OOB)
         size_t row_size_qy = strideB;
@@ -1243,7 +1250,8 @@ extern "C" IQK_API bool iqk_mul_mat_moe_rows(long Nx, long Ny, long ne00, int ne
     assert(row_mapping != nullptr);
 
     auto etypeA = ggml_type(typeA);
-    if (MulMat::is_dequant_better(etypeA, Ny, typeB) != etypeA) {
+    auto dequant_type = MulMat::is_dequant_better(etypeA, Ny, typeB);
+    if (dequant_type != etypeA && Nx % MulMat::num_rows(dequant_type) == 0) {
         return false;
     }
 

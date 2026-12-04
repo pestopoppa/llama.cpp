@@ -9,6 +9,8 @@
 
 #include <cstring>
 
+static inline float iqk_sat_fp16(float v) { return v > 65504.f ? 65504.f : (v < -65504.f ? -65504.f : v); }
+
 #ifdef __x86_64__
 
 namespace {
@@ -2768,7 +2770,7 @@ void iqk_convert_iq2_xxs_q8_k_r8(int n, const void * vx, size_t bx, void * vy, i
                     esh.sign_value(aux32[1], values[ib32]);
                 }
                 float dnew = convert_to_q8_k_r8<k_nr>(k, 1.f/124, values, ls, block, y[i].qs);
-                y[i].d[k] = GGML_FP32_TO_FP16(d*dnew);
+                y[i].d[k] = GGML_FP32_TO_FP16(iqk_sat_fp16(d*dnew));
             }
 #ifdef HAVE_FANCY_SIMD
             for (int l = 0; l < 64; ++l) {
@@ -2825,7 +2827,7 @@ void iqk_convert_iq2_xs_q8_k_r8(int n, const void * vx, size_t bx, void * vy, in
                 DequantizerIQ2XS::sign_values_helper(q2h, sign_helper, qx+4);
 #endif
                 float dnew = convert_to_q8_k_r8<k_nr>(k, 1.f/124, qx, helper.val, block, y[i].qs);
-                y[i].d[k] = GGML_FP32_TO_FP16(d*dnew);
+                y[i].d[k] = GGML_FP32_TO_FP16(iqk_sat_fp16(d*dnew));
             }
 #ifdef HAVE_FANCY_SIMD
             for (int l = 0; l < 64; ++l) {
@@ -3152,7 +3154,7 @@ void iqk_convert_iq2_s_q8_k_r8(int n, const void * vx, size_t bx, void * vy, int
                 DequantizerIQ2S::prepare(x8[k][i].qs+ 0, x8[k][i].qh+0, (const uint16_t *)(x8[k][i].qs + QK_K/8) + 0, sh, qx+0);
                 DequantizerIQ2S::prepare(x8[k][i].qs+16, x8[k][i].qh+4, (const uint16_t *)(x8[k][i].qs + QK_K/8) + 8, sh, qx+4);
                 float dnew = convert_to_q8_k_r8<k_nr>(k, 1.f/124, qx, helper.val, block, y[i].qs);
-                y[i].d[k] = GGML_FP32_TO_FP16(d*dnew);
+                y[i].d[k] = GGML_FP32_TO_FP16(iqk_sat_fp16(d*dnew));
             }
 #ifdef HAVE_FANCY_SIMD
             for (int l = 0; l < 64; ++l) {
@@ -3325,7 +3327,7 @@ void iqk_convert_iq3_xxs_q8_k_r8(int n, const void * vx, size_t bx, void * vy, i
                     qs += 8;
                 }
                 float dnew = convert_to_q8_k_r8<k_nr>(k, 1.f/124, values, ls, block, y[i].qs);
-                y[i].d[k] = GGML_FP32_TO_FP16(d*dnew);
+                y[i].d[k] = GGML_FP32_TO_FP16(iqk_sat_fp16(d*dnew));
             }
 #ifdef HAVE_FANCY_SIMD
             for (int l = 0; l < 64; ++l) {
@@ -3433,7 +3435,7 @@ void iqk_convert_iq3_s_q8_k_r8(int n, const void * vx, size_t bx, void * vy, int
                     ls[2*ib32 + 1] = ls[2*ib32 + 0];
                 }
                 float dnew = convert_to_q8_k_r8<k_nr>(k, 1.f/127, values, ls, block, y[i].qs);
-                y[i].d[k] = GGML_FP32_TO_FP16(d*dnew);
+                y[i].d[k] = GGML_FP32_TO_FP16(iqk_sat_fp16(d*dnew));
             }
 #ifdef HAVE_FANCY_SIMD
             for (int l = 0; l < 64; ++l) {
@@ -4326,7 +4328,7 @@ void iqk_convert_iq2_xxs_q8_k_r8(int n, const void * vx, size_t bx, void * vy, i
                     apply_signs_2((uint8x16_t *)xv[ib32].val, keven_signs, aux32[1]);
                 }
                 float dnew = convert_to_q8_k_r8(1.f/124, xv, ls, block, (uint32_t *)y[i].qs + k);
-                y[i].d[k] = GGML_FP32_TO_FP16(d*dnew);
+                y[i].d[k] = GGML_FP32_TO_FP16(iqk_sat_fp16(d*dnew));
             }
         }
         y += nb;
@@ -4368,7 +4370,7 @@ void iqk_convert_iq2_xs_q8_k_r8(int n, const void * vx, size_t bx, void * vy, in
                     xv[ib32].val[1] = vmulq_s8(xv[ib32].val[1], s2);
                 }
                 float dnew = convert_to_q8_k_r8(1.f/124, xv, helper.val, block, (uint32_t *)y[i].qs + k);
-                y[i].d[k] = GGML_FP32_TO_FP16(d*dnew);
+                y[i].d[k] = GGML_FP32_TO_FP16(iqk_sat_fp16(d*dnew));
             }
         }
         y += nb;
@@ -4411,7 +4413,7 @@ void iqk_convert_iq2_s_q8_k_r8(int n, const void * vx, size_t bx, void * vy, int
                     DequantizerIQ2S::make4(sh, signs16, qs+8, qh+2, (uint8x16_t *)&xv[4*j+2]);
                 }
                 float dnew = convert_to_q8_k_r8(1.f/124, xv, helper.val, block, (uint32_t *)y[i].qs + k);
-                y[i].d[k] = GGML_FP32_TO_FP16(d*dnew);
+                y[i].d[k] = GGML_FP32_TO_FP16(iqk_sat_fp16(d*dnew));
             }
         }
         y += nb;
@@ -4449,7 +4451,7 @@ void iqk_convert_iq3_xxs_q8_k_r8(int n, const void * vx, size_t bx, void * vy, i
                     qs += 8;
                 }
                 float dnew = convert_to_q8_k_r8(1.f/124, xv, ls, block, (uint32_t *)y[i].qs + k);
-                y[i].d[k] = GGML_FP32_TO_FP16(d*dnew);
+                y[i].d[k] = GGML_FP32_TO_FP16(iqk_sat_fp16(d*dnew));
             }
         }
         y += nb;
@@ -4550,7 +4552,7 @@ void iqk_convert_iq3_s_q8_k_r8(int n, const void * vx, size_t bx, void * vy, int
                     ls[2*ib32 + 0] = ls[2*ib32 + 1] = (2*((x8[k][i].scales[ib32/2] >> 4*(ib32%2)) & 0xf) + 1);
                 }
                 float dnew = convert_to_q8_k_r8(1.f/127, xv, ls, block, (uint32_t *)y[i].qs + k);
-                y[i].d[k] = GGML_FP32_TO_FP16(d*dnew);
+                y[i].d[k] = GGML_FP32_TO_FP16(iqk_sat_fp16(d*dnew));
             }
         }
         y += nb;
