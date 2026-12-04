@@ -2313,16 +2313,16 @@ static int ggml_dequant_iqzoo_avx512_enabled(void) {
         const char * e = getenv("GGML_CPU_DEQUANT_IQ_ZOO_AVX512");
         __builtin_cpu_init();
         v = (e && atoi(e) == 1 &&
-             __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")) ? 1 : 0;
+             __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx2")) ? 1 : 0;
         __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
     }
     return v;
 }
 
 #if defined(__clang__)
-#define GGML_IQZOO_TARGET __attribute__((target("avx512f,avx512bw")))
+#define GGML_IQZOO_TARGET __attribute__((target("avx512f,avx512bw,avx2")))
 #else
-#define GGML_IQZOO_TARGET __attribute__((target("avx512f,avx512bw"), optimize("fp-contract=off")))
+#define GGML_IQZOO_TARGET __attribute__((target("avx512f,avx512bw,avx2"), optimize("fp-contract=off")))
 #endif
 
 // y[0..15] = (db * grid_bytes), sign-flipped where mask bit set
