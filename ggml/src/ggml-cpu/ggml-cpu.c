@@ -7058,6 +7058,7 @@ static int ggml_cpu_match_gdn_gated_rmsnorm(const struct ggml_cgraph * cgraph, i
     const int cf = GGML_TENSOR_FLAG_COMPUTE;
     const int skipf = GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR;
     if ((rms->flags & cf) == 0 || (mw->flags & cf) == 0 || (silu->flags & cf) == 0 || (mg->flags & cf) == 0 ||
+        (skip && (cgraph->nodes[node_n + 2]->flags & cf) == 0) ||
         ((rms->flags | mw->flags | silu->flags | mg->flags) & skipf) != 0 ||
         ggml_cpu_node_conv_skipped(rms) || ggml_cpu_node_conv_skipped(mw) ||
         ggml_cpu_node_conv_skipped(silu) || ggml_cpu_node_conv_skipped(mg) ||
