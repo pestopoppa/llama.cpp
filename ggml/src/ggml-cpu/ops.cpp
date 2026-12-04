@@ -3631,6 +3631,56 @@ static void ggml_compute_forward_gelu_f32(
     }
 }
 
+// OPT-208 (GGML_CPU_GEMMA4_POST_FUSE=1, default OFF): Gemma-4 per-layer-embedding tail
+// y = GELU(x) * b in one pass (gemma4.cpp: ggml_gelu(per_layer_inp_gate) -> ggml_mul(., inp_this_layer)).
+// Bit-identical to stock: GELU uses the same FP16-table path (scalar or OPT-103 AVX-512 gather, both
+// bit-exact) and the product is a single F32 multiply. b may broadcast (ne[0] equal, ggml_can_repeat).
+void ggml_compute_forward_gelu_mul_fused(const ggml_compute_params * params, ggml_tensor * gelu, ggml_tensor * mul) {
+    const ggml_tensor * x = gelu->src[0];
+    const ggml_tensor * b = mul->src[0] == gelu ? mul->src[1] : mul->src[0];
+    const int64_t nc = x->ne[0];
+    const int64_t ne1 = mul->ne[1], ne2 = mul->ne[2];
+    const int64_t nr = ggml_nrows(mul);
+    // tiny tails (decode/short prefill) run on thread 0 only, mirroring tiny_solo (no cross-thread split)
+    const bool solo = ggml_nelements(mul) <= 8192;
+    const int nth = solo ? 1 : params->nth;
+    const int ith = solo ? 0 : params->ith;
+    if (ith != params->ith) {
+        return;
+    }
+    const int64_t dr = (nr + nth - 1) / nth;
+    const int64_t ir0 = dr * ith;
+    const int64_t ir1 = MIN(ir0 + dr, nr);
+    float tmp[256];
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t i3 = ir / (ne2 * ne1);
+        const int64_t i2 = (ir - i3 * ne2 * ne1) / ne1;
+        const int64_t i1 = ir - i3 * ne2 * ne1 - i2 * ne1;
+        const float * xr = (const float *) ((const char *) x->data + i1 * x->nb[1] + i2 * x->nb[2] + i3 * x->nb[3]);
+        const float * br = (const float *) ((const char *) b->data + (i1 % b->ne[1]) * b->nb[1] +
+                                            (i2 % b->ne[2]) * b->nb[2] + (i3 % b->ne[3]) * b->nb[3]);
+        float * yr = (float *) ((char *) mul->data + i1 * mul->nb[1] + i2 * mul->nb[2] + i3 * mul->nb[3]);
+        for (int64_t c0 = 0; c0 < nc; c0 += 256) {
+            const int n = (int) MIN((int64_t) 256, nc - c0);
+#if defined(__AVX512F__) && defined(__AVX512DQ__) && defined(GGML_GELU_FP16) && defined(GGML_GELU_QUICK_FP16)
+            ggml_vec_gelu_f32_avx512(n, tmp, xr + c0);
+            int i = 0;
+            for (; i + 16 <= n; i += 16) {
+                _mm512_storeu_ps(yr + c0 + i, _mm512_mul_ps(_mm512_loadu_ps(tmp + i), _mm512_loadu_ps(br + c0 + i)));
+            }
+            for (; i < n; ++i) {
+                yr[c0 + i] = tmp[i] * br[c0 + i];
+            }
+#else
+            ggml_vec_gelu_f32(n, tmp, xr + c0);
+            for (int i = 0; i < n; ++i) {
+                yr[c0 + i] = tmp[i] * br[c0 + i];
+            }
+#endif
+        }
+    }
+}
+
 static void ggml_compute_forward_gelu_f16(
     const ggml_compute_params * params,
     ggml_tensor * dst) {

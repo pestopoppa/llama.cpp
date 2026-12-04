@@ -8587,6 +8587,60 @@ static int ggml_cpu_ds41_mla_store_match(const struct ggml_cgraph * cgraph, cons
     return k;
 }
 
+// OPT-208 (GGML_CPU_GEMMA4_POST_FUSE=1, default OFF): Gemma-4 per-layer-embedding GELU -> MUL(inp_this_layer).
+static atomic_llong ggml_cpu_gemma4_post_hits = 0;
+long long ggml_cpu_gemma4_post_fuse_count(void) {
+    return atomic_load_explicit(&ggml_cpu_gemma4_post_hits, memory_order_relaxed);
+}
+static bool ggml_cpu_gemma4_post_fuse_enabled(void) {
+    static _Atomic int cached = -1;
+    int r = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (r < 0) {
+        const char * e = getenv("GGML_CPU_GEMMA4_POST_FUSE");
+        r = (e != NULL && atoi(e) != 0) ? 1 : 0;
+        atomic_store_explicit(&cached, r, memory_order_relaxed);
+    }
+    return r != 0;
+}
+// returns k > 0 if nodes[node_n] (GELU) and nodes[node_n + k] (MUL) form a safe fusable pair; nodes strictly
+// between them must be non-executing (VIEW/RESHAPE/... e.g. the per-layer-input slice view), never views of GELU.
+static int ggml_cpu_gemma4_post_match(const struct ggml_cgraph * cgraph, int node_n) {
+    const struct ggml_tensor * g = cgraph->nodes[node_n];
+    int k = node_n + 1;
+    for (; k < cgraph->n_nodes && k <= node_n + 4; k++) {
+        const struct ggml_tensor * v = cgraph->nodes[k];
+        if (!ggml_op_is_empty(v->op)) {
+            break;
+        }
+        if (v->view_src == g || v->src[0] == g) {
+            return 0;
+        }
+    }
+    if (k >= cgraph->n_nodes || ggml_op_is_empty(cgraph->nodes[k]->op)) {
+        return 0;
+    }
+    const struct ggml_tensor * m = cgraph->nodes[k];
+    if (g->op != GGML_OP_UNARY || ggml_get_unary_op(g) != GGML_UNARY_OP_GELU || m->op != GGML_OP_MUL) {
+        return 0;
+    }
+    const struct ggml_tensor * x = g->src[0];
+    const struct ggml_tensor * b = m->src[0] == g ? m->src[1] : (m->src[1] == g ? m->src[0] : NULL);
+    if (x == NULL || b == NULL || b == g || m->src[0] == m->src[1] ||
+        (g->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (m->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+        (g->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || !ggml_node_has_n_uses(cgraph, node_n, 1) ||
+        ((g->flags | m->flags) & (GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR)) != 0 ||
+        ggml_cpu_node_conv_skipped(g) || ggml_cpu_node_conv_skipped(m) ||
+        x->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 || g->type != GGML_TYPE_F32 || m->type != GGML_TYPE_F32 ||
+        x->data == NULL || b->data == NULL || m->data == NULL ||
+        !ggml_are_same_shape(x, m) || !ggml_are_same_shape(g, m) || !ggml_can_repeat(b, m) || b->ne[0] != m->ne[0] ||
+        x->nb[0] != sizeof(float) || b->nb[0] != sizeof(float) || m->nb[0] != sizeof(float) ||
+        !ggml_is_contiguous_rows(x) || !ggml_is_contiguous_rows(m) ||
+        ggml_cpu_mm_ranges_overlap(m, x) || ggml_cpu_mm_ranges_overlap(m, b)) {
+        return 0;
+    }
+    return k - node_n;
+}
+
 static int ggml_cpu_try_fuse_ops(
         const struct ggml_cgraph * cgraph,
         const int node_n,
@@ -8609,6 +8663,17 @@ static int ggml_cpu_try_fuse_ops(
         if (n > 0) {
             return n;
         }
+    }
+
+    // OPT-208: Gemma-4 GELU -> MUL(per-layer input) (GGML_CPU_GEMMA4_POST_FUSE=1, default OFF)
+    int g4k = 0;
+    if (node->op == GGML_OP_UNARY && !params->use_ref && ggml_cpu_gemma4_post_fuse_enabled() &&
+        (g4k = ggml_cpu_gemma4_post_match(cgraph, node_n)) > 0) {
+        ggml_compute_forward_gelu_mul_fused(params, node, cgraph->nodes[node_n + g4k]);
+        if (params->ith == 0) {
+            atomic_fetch_add_explicit(&ggml_cpu_gemma4_post_hits, 1, memory_order_relaxed);
+        }
+        return g4k;
     }
 
     const int mamba2 = ggml_cpu_try_mamba2(cgraph, node_n, params);
@@ -10451,7 +10516,10 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             ggml_cpu_opt205_sig_match(cgraph, node_n);
         const bool is_add3_head = (node->op == GGML_OP_ADD && solo_fusion_live && ggml_cpu_add3_resid_enabled() &&
             ggml_cpu_add3_resid_match(cgraph, node_n, &(const struct ggml_tensor *){NULL}) != NULL);
-        if (ggml_cpu_tiny_solo && params.nth > 1 && ggml_cpu_loop_node_is_solo(cgraph, node_n, solo_fusion_live, cplan->use_ref) && !is_ds41_route_head && !is_add_rms_head && !is_moe_sig_head && !is_opt205_head && !is_add3_head) {
+        // OPT-208: keep a GELU->MUL fusion head out of tiny_solo.
+        const bool is_g4_post_head = (node->op == GGML_OP_UNARY && solo_fusion_live &&
+            ggml_cpu_gemma4_post_fuse_enabled() && ggml_cpu_gemma4_post_match(cgraph, node_n) > 0);
+        if (ggml_cpu_tiny_solo && params.nth > 1 && ggml_cpu_loop_node_is_solo(cgraph, node_n, solo_fusion_live, cplan->use_ref) && !is_ds41_route_head && !is_add_rms_head && !is_moe_sig_head && !is_opt205_head && !is_add3_head && !is_g4_post_head) {
             ggml_cpu_sib_next(NULL);   // OPT-4: solo run (possibly multi-node, thread 0 only) -> no reuse across it
             int last = node_n;
             for (;;) {
@@ -10466,6 +10534,10 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
                 }
                 if (solo_fusion_live && ggml_cpu_opt205_enabled() &&
                     ggml_cpu_opt205_sig_match(cgraph, nx)) {
+                    break;
+                }
+                if (cgraph->nodes[nx]->op == GGML_OP_UNARY && solo_fusion_live &&
+                    ggml_cpu_gemma4_post_fuse_enabled() && ggml_cpu_gemma4_post_match(cgraph, nx) > 0) {
                     break;
                 }
                 if (cgraph->nodes[nx]->op == GGML_OP_ADD && ggml_cpu_add_rms_norm_fuse_enabled() &&

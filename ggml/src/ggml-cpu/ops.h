@@ -149,6 +149,7 @@ void ggml_compute_forward_csa2_softpool(const struct ggml_compute_params * param
 void ggml_compute_forward_dsv4_hc_comb(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_dsv4_hc_pre(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 int  ggml_cpu_hc_pre_norm_fuse_enabled(void);
+void ggml_compute_forward_gelu_mul_fused(const struct ggml_compute_params * params, struct ggml_tensor * gelu, struct ggml_tensor * mul);
 void ggml_compute_forward_dsv4_hc_pre_rms_norm_mul_fused(const struct ggml_compute_params * params, struct ggml_tensor * hc_pre, struct ggml_tensor * rms, struct ggml_tensor * mul);
 void ggml_compute_forward_dsv4_hc_post_add(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_dsv4_hc_post(const struct ggml_compute_params * params, struct ggml_tensor * dst);
