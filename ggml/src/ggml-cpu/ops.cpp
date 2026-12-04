@@ -8394,7 +8394,7 @@ static void ggml_compute_forward_soft_max_f32(
 
     const bool use_f16 = (src1 && src1->type == GGML_TYPE_F16);
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
-    const bool fused = ggml_softmax_fused_enabled();
+    const bool fused = !params->use_ref && ggml_softmax_fused_enabled();
 #endif
 
     // sinks
