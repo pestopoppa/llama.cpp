@@ -4963,6 +4963,20 @@ static bool ggml_cpu_fuse_expf_avx512_enabled() {
     return v != 0;
 }
 
+// OPT-76: GGML_CPU_RMS_NORM_ZMM=1 enables explicit AVX-512 sum-of-squares/scale in the
+// standalone RMS_NORM row loop (NONE/MUL). Products are rounded in FP32 like the scalar path and
+// accumulated in FP64, so output matches the default path (bit-exact in /tmp/opt76_bench).
+static bool ggml_cpu_rms_norm_zmm_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_RMS_NORM_ZMM");
+        v = (e && atoi(e) != 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
 enum ggml_rms_norm_fuse_op {
     GGML_RMS_NORM_FUSE_OP_NONE,
     GGML_RMS_NORM_FUSE_OP_MUL,
@@ -5103,6 +5117,55 @@ static void ggml_compute_forward_rms_norm_f32(
         const int64_t i01 = rem - i02 * ne01;
         const float * x = (float *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
 
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+        if constexpr (FUSE_OP == GGML_RMS_NORM_FUSE_OP_NONE || FUSE_OP == GGML_RMS_NORM_FUSE_OP_MUL) {
+            if (ggml_cpu_rms_norm_zmm_enabled()) {
+                __m512d a0 = _mm512_setzero_pd(), a1 = a0, a2 = a0, a3 = a0;
+                int64_t i = 0;
+                for (; i + 32 <= ne00; i += 32) {
+                    __m512 v = _mm512_loadu_ps(x + i);
+                    __m512 u = _mm512_loadu_ps(x + i + 16);
+                    v = _mm512_mul_ps(v, v);
+                    u = _mm512_mul_ps(u, u);
+                    a0 = _mm512_add_pd(a0, _mm512_cvtps_pd(_mm512_castps512_ps256(v)));
+                    a1 = _mm512_add_pd(a1, _mm512_cvtps_pd(_mm512_extractf32x8_ps(v, 1)));
+                    a2 = _mm512_add_pd(a2, _mm512_cvtps_pd(_mm512_castps512_ps256(u)));
+                    a3 = _mm512_add_pd(a3, _mm512_cvtps_pd(_mm512_extractf32x8_ps(u, 1)));
+                }
+                for (; i + 8 <= ne00; i += 8) {
+                    const __m256 q = _mm256_loadu_ps(x + i);
+                    a0 = _mm512_add_pd(a0, _mm512_cvtps_pd(_mm256_mul_ps(q, q)));
+                }
+                ggml_float sum = _mm512_reduce_add_pd(_mm512_add_pd(_mm512_add_pd(a0, a1), _mm512_add_pd(a2, a3)));
+                for (; i < ne00; ++i) {
+                    sum += (ggml_float)(x[i] * x[i]);
+                }
+                const float mean  = sum/ne00;
+                const float scale = 1.0f/sqrtf(mean + eps);
+                assert(scale > 0.0f);
+                float * y = (float *) ((char *) dst->data + i01*nb1 + i02*nb2 + i03*nb3);
+                const __m512 vs = _mm512_set1_ps(scale);
+                int64_t k = 0;
+                if constexpr (FUSE_OP == GGML_RMS_NORM_FUSE_OP_MUL) {
+                    const float * w = (float *) ((char *) src1->data + (i01 % ne11)*nb11 + (i02 % ne12)*nb12 + (i03 % ne13)*nb13);
+                    for (; k + 16 <= ne00; k += 16) {
+                        _mm512_storeu_ps(y + k, _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(x + k), vs), _mm512_loadu_ps(w + k)));
+                    }
+                    for (; k < ne00; ++k) {
+                        y[k] = x[k] * scale * w[k];
+                    }
+                } else {
+                    for (; k + 16 <= ne00; k += 16) {
+                        _mm512_storeu_ps(y + k, _mm512_mul_ps(_mm512_loadu_ps(x + k), vs));
+                    }
+                    for (; k < ne00; ++k) {
+                        y[k] = x[k] * scale;
+                    }
+                }
+                continue;
+            }
+        }
+#endif
         double sum0 = 0.0, sum1 = 0.0, sum2 = 0.0, sum3 = 0.0;
         double sum4 = 0.0, sum5 = 0.0, sum6 = 0.0, sum7 = 0.0;
         int64_t i00 = 0;
