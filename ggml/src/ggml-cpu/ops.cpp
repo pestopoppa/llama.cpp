@@ -13756,6 +13756,26 @@ static inline void ggml_fa_vec_mad_f32_q8_0_avx512(const int64_t n, float * GGML
 }
 #endif
 
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+// OPT-137: fused Q4_0 dequant + scaled FMA into an FP32 accumulator (no V32 round-trip). n % QK4_0 == 0.
+static inline void ggml_fa_vec_mad_f32_q4_0_avx512(const int64_t n, float * GGML_RESTRICT y, const block_q4_0 * GGML_RESTRICT x, const float v) {
+    // ((q-8)*d) then fma(., v, y): same rounding as dequantize_row_q4_0 + ggml_vec_mad_f32 -> bit-identical.
+    const int64_t nb = n / QK4_0;
+    const __m512  sc = _mm512_set1_ps(v);
+    const __m512i m4 = _mm512_set1_epi32(0xF);
+    const __m512i o8 = _mm512_set1_epi32(8);
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const __m512  sd = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(x[ib].d));
+        const __m512i b  = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *) x[ib].qs));
+        const __m512  q0 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_and_si512(b, m4), o8)), sd);
+        const __m512  q1 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_srli_epi32(b, 4), o8)), sd);
+        float * yb = y + ib*QK4_0;
+        _mm512_storeu_ps(yb,      _mm512_fmadd_ps(q0, sc, _mm512_loadu_ps(yb)));
+        _mm512_storeu_ps(yb + 16, _mm512_fmadd_ps(q1, sc, _mm512_loadu_ps(yb + 16)));
+    }
+}
+#endif
+
 static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const ggml_compute_params * params,
         ggml_tensor * dst,
@@ -13885,6 +13905,9 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     static std::atomic<int> v_q80_cached{-1};
     const bool v_q80_fused = v->type == GGML_TYPE_Q8_0 && DV % QK8_0 == 0 && !params->use_ref &&
         ggml_opt_enabled(v_q80_cached, "GGML_CPU_FA_V_Q80_FUSED_AVX512");
+    static std::atomic<int> v_q40_cached{-1};
+    const bool v_q40_fused = v->type == GGML_TYPE_Q4_0 && DV % QK4_0 == 0 && !params->use_ref &&
+        ggml_opt_enabled(v_q40_cached, "GGML_CPU_FA_V_Q40_FUSED_AVX512");
 #endif
 
     int ith = params->ith;
@@ -14000,6 +14023,8 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 #if defined(__AVX512F__) && defined(__AVX512BW__)
                     } else if (v_q80_fused) {
                         ggml_fa_vec_mad_f32_q8_0_avx512(DV, VKQ32, (const block_q8_0 *) v_data, vs);
+                    } else if (v_q40_fused) {
+                        ggml_fa_vec_mad_f32_q4_0_avx512(DV, VKQ32, (const block_q4_0 *) v_data, vs);
 #endif
                     } else if (v_to_float) {
                         v_to_float(v_data, V32, DV);
