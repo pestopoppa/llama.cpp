@@ -3935,7 +3935,24 @@ __attribute__((used)) static const char ggml_inf70_champion3_marker[] =
     "INF70_CHAMPION3_CPU_DEFAULT_ON=GGML_QSPLIT(multi-row-only,GGML_QSPLIT_MIN=INT64_MAX)"
     ";DEFAULT_INERT=GGML_TINY_SOLO_ROWS=1,GGML_TINY_SOLO_ROWS_MAX";
 
-static bool ggml_cpu_node_is_solo(const struct ggml_tensor * node) {
+// OPT-227 (GGML_CPU_TINY_SOLO_VERIFY=1, default OFF, ignored under use_ref): widen the tiny_solo row bound from
+// 5 to 8 rows and the multi-row element cap to 8192, so speculative-verify (m=2..8) tiny elementwise/norm nodes
+// run on thread 0 without a team barrier. Same op whitelist; per-row arithmetic unchanged -> bit-identical.
+static _Atomic int ggml_cpu_tiny_solo_verify_cached = -1;
+static inline bool ggml_cpu_tiny_solo_verify_enabled(void) {
+    int v = atomic_load_explicit(&ggml_cpu_tiny_solo_verify_cached, memory_order_relaxed);
+    if (v < 0) {
+        const char * s = getenv("GGML_CPU_TINY_SOLO_VERIFY");
+        v = (s != NULL && *s != '\0' && atoi(s) != 0) ? 1 : 0;
+        atomic_store_explicit(&ggml_cpu_tiny_solo_verify_cached, v, memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+static bool ggml_cpu_node_is_solo_impl(const struct ggml_tensor * node, bool use_ref) {
+    const bool verify = !use_ref && ggml_cpu_tiny_solo_verify_enabled();
+    const int64_t max_rows = verify ? 8 : 5;
+    const int64_t rows_max = verify && ggml_cpu_tiny_solo_rows_max < 8192 ? 8192 : ggml_cpu_tiny_solo_rows_max;
     // a node with no elements writes nothing: no publication, no barrier needed
     if (ggml_nelements(node) == 0) {
         return true;
@@ -3995,16 +4012,16 @@ static bool ggml_cpu_node_is_solo(const struct ggml_tensor * node) {
         ggml_nelements(node) <= 4096 && ggml_nelements(node->src[0]) <= 4096;
     const bool small_hc_comb = node->op == GGML_OP_DSV4_HC_COMB &&
         ggml_nelements(node) <= 1024;
-    if (!small_sum_rows && !small_hc_comb && ggml_nrows(node) > 5) {
+    if (!small_sum_rows && !small_hc_comb && ggml_nrows(node) > max_rows) {
         return false;
     }
-    if (!small_sum_rows && !small_hc_comb && node->src[0] && ggml_nrows(node->src[0]) > 5) {
+    if (!small_sum_rows && !small_hc_comb && node->src[0] && ggml_nrows(node->src[0]) > max_rows) {
         return false;
     }
-    if (ggml_nelements(node) > ggml_cpu_tiny_solo_max) {
+    if (ggml_nelements(node) > (verify && ggml_nrows(node) > 1 && ggml_cpu_tiny_solo_max < 8192 ? 8192 : ggml_cpu_tiny_solo_max)) {
         return false;
     }
-    if (!small_hc_comb && ggml_nrows(node) > 1 && ggml_nelements(node) > ggml_cpu_tiny_solo_rows_max) {
+    if (!small_hc_comb && ggml_nrows(node) > 1 && ggml_nelements(node) > rows_max) {
         return false;
     }
 
@@ -4030,7 +4047,7 @@ static bool ggml_cpu_node_is_solo(const struct ggml_tensor * node) {
         case GGML_OP_REPEAT:
             return solo_ext_cached != 0;
         case GGML_OP_CONCAT:
-            return node->src[1] && ggml_nrows(node->src[1]) <= 5;
+            return node->src[1] && ggml_nrows(node->src[1]) <= max_rows;
         case GGML_OP_CPY:
         case GGML_OP_CONT:
         case GGML_OP_DUP:
@@ -4039,6 +4056,8 @@ static bool ggml_cpu_node_is_solo(const struct ggml_tensor * node) {
             return false;
     }
 }
+
+#define ggml_cpu_node_is_solo(node) ggml_cpu_node_is_solo_impl((node), params->use_ref)
 
 // ---------------------------------------------------------------------------------------------
 // AK-CPU-CONV-STATE-FWD (GGML_CONV_STATE_FWD, default ON, =0 disables). The recurrent conv path is
@@ -4868,7 +4887,7 @@ static bool ggml_cpu_node_consumes(const struct ggml_tensor * c, const struct gg
 // RMS_NORM+MUL / RMS_NORM+MUL_MAT / CONT chains always reach ggml_cpu_try_fuse_ops unchanged.
 static bool ggml_cpu_loop_node_is_solo(const struct ggml_cgraph * cgraph, int i, bool fusion_live, bool use_ref) {
     const struct ggml_tensor * node = cgraph->nodes[i];
-    if (ggml_cpu_node_is_solo(node)) {
+    if (ggml_cpu_node_is_solo_impl(node, use_ref)) {
         return true;
     }
     if (use_ref || !ggml_cpu_solo_ext2_enabled() || !ggml_cpu_node_is_solo_ext2(node)) {
