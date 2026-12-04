@@ -18382,6 +18382,13 @@ static void ggml_compute_forward_ssm_scan_f32_m2_shard(
 
     const float * A = (const float *) src3->data; // {1, nh}
 
+    // OPT-131 (GGML_CPU_MAMBA2_STATE_FWD=1): the state CPY is skipped, so state slot k of seq i3 must go
+    // straight to its cache row fwd_out->data + i3*nb[1] + k*nb[2] (same rows/offsets the unsharded path
+    // uses). Setup guarantees the destination rows are pairwise disjoint and never alias another seq's
+    // source row; the only allowed alias is exact in-place s0 == slot-0 row of the same seq, which is safe
+    // here because each task reads and writes the very same [h, r0..r1) element range of that row.
+    const ggml_tensor * fwd_out = ggml_cpu_ssm_fwd_lookup(params, dst);
+
     for (int64_t t = t0; t < t1; ++t) {
         const int64_t i3  = t/(nh*ntiles);
         const int64_t rem = t - i3*nh*ntiles;
@@ -18391,7 +18398,9 @@ static void ggml_compute_forward_ssm_scan_f32_m2_shard(
         const int64_t g   = h/(nh/ng);
 
         const float * s0 = (const float *) ((const char *) src0->data + ids[i3]*(src0->nb[3]));
-              float * s  = (      float *) ((      char *) dst->data  + i3*(src0->nb[3]) + s_off);
+              float * s  = fwd_out != nullptr
+                  ? (float *) ((char *) fwd_out->data + (size_t) i3*fwd_out->nb[1])
+                  : (float *) ((char *) dst->data  + i3*(src0->nb[3]) + s_off);
 
         for (int64_t i2 = 0; i2 < nt; ++i2) {
             const float * x  = (const float *) ((const char *) src1->data + i2*(src1->nb[2]) + i3*(src1->nb[3]));
@@ -18411,7 +18420,9 @@ static void ggml_compute_forward_ssm_scan_f32_m2_shard(
 
             const int64_t slot = nt - 1 - i2;
             if (K > 1 && slot > 0 && slot < K) {
-                char * s_snapshot = (char *) dst->data + s_off + (slot*ns + i3)*(src0->nb[3]);
+                char * s_snapshot = fwd_out != nullptr
+                    ? (char *) fwd_out->data + (size_t) i3*fwd_out->nb[1] + (size_t) slot*fwd_out->nb[2]
+                    : (char *) dst->data + s_off + (slot*ns + i3)*(src0->nb[3]);
                 const size_t off = h*src0->nb[2] + r0*nc*sizeof(float);
                 memcpy(s_snapshot + off, (const char *) s + off, (r1 - r0)*nc*sizeof(float));
             }
