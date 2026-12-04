@@ -587,9 +587,11 @@ llama_kv_cache::llama_kv_cache(
 }
 
 void llama_kv_cache::clear(bool data) {
-    recent_cells.clear();
-    for (auto * cache = other; cache; cache = cache->other) {
-        cache->recent_cells.clear();
+    if (kv_seq_rm_fast_enabled()) {
+        recent_cells.clear();
+        for (auto * cache = other; cache; cache = cache->other) {
+            cache->recent_cells.clear();
+        }
     }
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
@@ -633,23 +635,25 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         uint32_t new_head = cells.size();
 
         // Tracked positions are strictly newer than every untracked cell of this sequence.
-        auto recent = recent_cells.find(seq_id);
-        if (kv_seq_rm_fast_enabled() && recent != recent_cells.end() && !recent->second.empty() &&
-                p0 >= recent->second.front().pos && p1 > cells.seq_pos_max(seq_id)) {
-            auto & entries = recent->second;
-            while (!entries.empty() && entries.back().pos >= p0) {
-                const uint32_t i = entries.back().idx;
-                if (cells.seq_rm(i, seq_id)) {
-                    new_head = std::min(new_head, i);
+        if (kv_seq_rm_fast_enabled()) {
+            auto recent = recent_cells.find(seq_id);
+            if (recent != recent_cells.end() && !recent->second.empty() &&
+                    p0 >= recent->second.front().pos && p1 > cells.seq_pos_max(seq_id)) {
+                auto & entries = recent->second;
+                while (!entries.empty() && entries.back().pos >= p0) {
+                    const uint32_t i = entries.back().idx;
+                    if (cells.seq_has(i, seq_id) && cells.seq_rm(i, seq_id)) {
+                        new_head = std::min(new_head, i);
+                    }
+                    entries.pop_back();
                 }
-                entries.pop_back();
+                if (new_head < head) {
+                    head = new_head;
+                }
+                return true;
             }
-            if (new_head < head) {
-                head = new_head;
-            }
-            return true;
+            recent_cells.clear();
         }
-        recent_cells.clear();
 
         for (uint32_t i = 0; i < cells.size(); ++i) {
             if (!cells.pos_in(i, p0, p1)) {
@@ -668,7 +672,9 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
             head = new_head;
         }
     } else {
-        recent_cells.clear();
+        if (kv_seq_rm_fast_enabled()) {
+            recent_cells.clear();
+        }
         // match any sequence
         for (uint32_t s = 0; s < n_stream; ++s) {
             auto & cells = v_cells[s];
@@ -699,7 +705,9 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 }
 
 void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
-    recent_cells.clear();
+    if (kv_seq_rm_fast_enabled()) {
+        recent_cells.clear();
+    }
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -792,7 +800,9 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
 }
 
 void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
-    recent_cells.clear();
+    if (kv_seq_rm_fast_enabled()) {
+        recent_cells.clear();
+    }
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -820,7 +830,9 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
 }
 
 void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
-    recent_cells.clear();
+    if (kv_seq_rm_fast_enabled()) {
+        recent_cells.clear();
+    }
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -874,7 +886,9 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
 }
 
 void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
-    recent_cells.clear();
+    if (kv_seq_rm_fast_enabled()) {
+        recent_cells.clear();
+    }
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -1061,7 +1075,9 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
 
     GGML_ASSERT(!states.empty() || !success);
 
-    recent_cells.clear();
+    if (kv_seq_rm_fast_enabled()) {
+        recent_cells.clear();
+    }
     // iterate backwards and restore the cells to their original state
     for (auto it = states.rbegin(); it != states.rend(); ++it) {
         const auto & sinfo = it->sinfo;
@@ -1083,7 +1099,7 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
 }
 
 bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_copy_info & sc_info) {
-    if (do_shift || !sc_info.empty()) {
+    if (kv_seq_rm_fast_enabled() && (do_shift || !sc_info.empty())) {
         recent_cells.clear();
     }
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
@@ -1402,8 +1418,10 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
             const auto idx = sinfo.idxs[s][ii];
 
             if (!cells.is_empty(idx)) {
-                overwritten = true;
-                recent_cells.clear();
+                if (kv_seq_rm_fast_enabled()) {
+                    overwritten = true;
+                    recent_cells.clear();
+                }
                 assert(cells.seq_count(idx) == 1);
 
                 const llama_seq_id seq_id = cells.seq_get(idx);
@@ -1455,7 +1473,7 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
         }
     }
 
-    if (overwritten) {
+    if (kv_seq_rm_fast_enabled() && overwritten) {
         recent_cells.clear();
     }
 
@@ -2467,7 +2485,9 @@ void llama_kv_cache::set_input_kq_mask_tree(ggml_tensor * dst, const llama_ubatc
 }
 
 bool llama_kv_cache::tree_accept(llama_seq_id seq_id, const int32_t * cols, int32_t n_cols) {
-    recent_cells.clear();
+    if (kv_seq_rm_fast_enabled()) {
+        recent_cells.clear();
+    }
     auto it = tree_cells.find(seq_id);
     if (it == tree_cells.end()) {
         return false;
@@ -3162,6 +3182,9 @@ bool llama_kv_cache::chunk_inject(llama_io_read_i & io, llama_seq_id seq_id, lla
     }
 
     apply_ubatch(sinfo, ubatch);
+    if (kv_seq_rm_fast_enabled()) {
+        recent_cells.clear();
+    }
 
     GGML_ASSERT(sinfo.n_stream() == 1);
     GGML_ASSERT(sinfo.idxs[0].size() == cell_count);
@@ -3796,7 +3819,9 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
 }
 
 bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, slot_info & sinfo, llama_seq_id dest_seq_id, const slot_info * sinfo_in, bool cont) {
-    recent_cells.clear();
+    if (kv_seq_rm_fast_enabled()) {
+        recent_cells.clear();
+    }
     auto & cells = v_cells[strm];
     auto & head  = v_heads[strm];
 
@@ -3893,7 +3918,9 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
         //       only ext.tok and the M-RoPE 2D position round-trip through it
         //       see: https://github.com/ggml-org/llama.cpp/pull/16825#issuecomment-3460868350
         apply_ubatch(sinfo, ubatch);
-        recent_cells.clear();
+        if (kv_seq_rm_fast_enabled()) {
+            recent_cells.clear();
+        }
 
         LLAMA_LOG_DEBUG("%s: cell_count = %d, dest_seq_id = %d\n", __func__, cell_count, dest_seq_id);
 
