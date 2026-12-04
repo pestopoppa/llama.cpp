@@ -7515,6 +7515,57 @@ void ggml_compute_forward_gather_rows_e4m3_e8m0(
     }
 }
 
+// Shared with the C scheduler; keep eligibility and the kernel partition identical.
+extern "C" int64_t ggml_cpu_set_rows_colsplit_chunks(const ggml_tensor * dst);
+
+extern "C" int64_t ggml_cpu_set_rows_colsplit_chunks(const ggml_tensor * dst) {
+    static std::atomic<int> enabled{-1};
+    int value = enabled.load(std::memory_order_relaxed);
+    if (value < 0) {
+        const char * env = getenv("GGML_CPU_SET_ROWS_COLSPLIT");
+        value = env && strcmp(env, "1") == 0;
+        enabled.store(value, std::memory_order_relaxed);
+    }
+    const ggml_tensor * src = dst->src[0];
+    if (!value || ggml_nelements(src) < 65536) {
+        return 1;
+    }
+    if (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F16 &&
+        dst->type != GGML_TYPE_BF16 && dst->type != GGML_TYPE_Q8_0) {
+        return 1;
+    }
+    const int64_t block = ggml_blck_size(dst->type);
+    const size_t bytes = ggml_type_size(dst->type);
+    const size_t row = ggml_row_size(dst->type, dst->ne[0]);
+    if (dst->ne[0] % block || dst->nb[0] != bytes ||
+        src->nb[0] != ggml_type_size(src->type) ||
+        dst->nb[1] < row || dst->nb[2] < dst->nb[1]*dst->ne[1] ||
+        dst->nb[3] < dst->nb[2]*dst->ne[2] ||
+        (uintptr_t) dst->data % 64 ||
+        (dst->ne[2] > 1 && dst->nb[2] % 64) ||
+        (dst->ne[3] > 1 && dst->nb[3] % 64)) {
+        return 1;
+    }
+    // Aliased inputs can depend on earlier writes even when output slices are disjoint.
+    const uintptr_t dst_begin = (uintptr_t) dst->data;
+    const uintptr_t dst_end = dst_begin + ggml_nbytes(dst);
+    const ggml_tensor * inputs[] = {src, dst->src[1]};
+    for (const ggml_tensor * input : inputs) {
+        const uintptr_t begin = (uintptr_t) input->data;
+        if (input->data && dst->data && begin < dst_end && dst_begin < begin + ggml_nbytes(input)) {
+            return 1;
+        }
+    }
+    // Whole heads remain safe even when individual quantized rows are unaligned.
+    int64_t blocks = 1;
+    while ((blocks*bytes) % 64) {
+        ++blocks;
+    }
+    const int64_t cols = dst->nb[1] % 64 == 0 ?
+        std::max<int64_t>(1, dst->ne[0]/(blocks*block)) : 1;
+    return cols*dst->ne[2]*dst->ne[3];
+}
+
 template<typename src_t, typename idx_t>
 static void ggml_compute_forward_set_rows_impl(
         const ggml_compute_params * params,
@@ -7538,49 +7589,63 @@ static void ggml_compute_forward_set_rows_impl(
     const int ith = params->ith;
     const int nth = params->nth;
 
-    // rows per thread
-    const int64_t dr = (nr + nth - 1)/nth;
-
-    // row range for this thread
-    const int64_t ir0 = dr*ith;
-    const int64_t ir1 = std::min(ir0 + dr, nr);
-
-    const size_t rs = ggml_row_size(src0->type, nc);
+    const int64_t chunks = ggml_cpu_set_rows_colsplit_chunks(dst);
+    const int64_t ncols = chunks/(ne02*ne03);
+    const bool split = chunks > 1 && nth > 1;
+    if (!split && ith != 0) {
+        return;
+    }
+    const int64_t begin = split ? chunks*ith/nth : 0;
+    const int64_t end = split ? chunks*(ith + 1)/nth : ne02*ne03;
+    int64_t col_align = ggml_blck_size(dst->type);
+    while (split && ggml_row_size(dst->type, col_align) % 64) {
+        col_align += ggml_blck_size(dst->type);
+    }
 
     ggml_from_float_t const from_float = ggml_get_type_traits_cpu(dst->type)->from_float;
 
-    for (int64_t i03 = 0; i03 < ne03; ++i03) {
-        for (int64_t i02 = 0; i02 < ne02; ++i02) {
-            for (int64_t i = ir0; i < ir1; ++i) {
-                const int64_t i12 = i03%ne12;
-                const int64_t i11 = i02%ne11;
-                const int64_t i10 = i;
+    for (int64_t chunk = begin; chunk < end;) {
+        const int64_t head = split ? chunk/ncols : chunk;
+        const int64_t i03 = head/ne02;
+        const int64_t i02 = head%ne02;
+        const int64_t col = split ? chunk%ncols : 0;
+        const int64_t next = split ? std::min(end, (head + 1)*ncols) : chunk + 1;
+        const int64_t c0 = split ? col*col_align : 0;
+        const int64_t c1 = split && next < (head + 1)*ncols ? (next%ncols)*col_align : nc;
+        chunk = next;
+        const int64_t count = c1 - c0;
+        const size_t src_off = c0*sizeof(src_t);
+        const size_t dst_off = c0/ggml_blck_size(dst->type)*ggml_type_size(dst->type);
+        // Every owner visits all source rows in order, preserving duplicate-index writes.
+        for (int64_t i = 0; i < nr; ++i) {
+            const int64_t i12 = i03%ne12;
+            const int64_t i11 = i02%ne11;
+            const int64_t i10 = i;
 
-                const int64_t i1 = *(idx_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
+            const int64_t i1 = *(idx_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
 
-                GGML_ASSERT(i1 >= 0 && i1 < ne1);
+            GGML_ASSERT(i1 >= 0 && i1 < ne1);
 
-                if constexpr (std::is_same_v<src_t, float>) {
-                    from_float(
-                            (const float *) ((char *) src0->data +  i*nb01 + i02*nb02 + i03*nb03),
-                                            ((char *)  dst->data + i1*nb1  + i02*nb2  + i03*nb3), nc);
-                } else if constexpr (std::is_same_v<src_t, ggml_fp16_t>) {
-                    if (dst->type == GGML_TYPE_F16) {
-                        memcpy(
-                                            ((char *)  dst->data + i1*nb1  + i02*nb2  + i03*nb3),
-                                            ((char *) src0->data +  i*nb01 + i02*nb02 + i03*nb03),
-                                            rs);
-                    } else {
-                        float * wdata = (float *) params->wdata + (nc + CACHE_LINE_SIZE_F32) * ith;
-                        ggml_fp16_to_fp32_row(
-                                (const ggml_fp16_t *) ((char *) src0->data + i*nb01 + i02*nb02 + i03*nb03),
-                                wdata, nc);
-                        from_float(wdata,
-                                ((char *) dst->data + i1*nb1 + i02*nb2 + i03*nb3), nc);
-                    }
+            if constexpr (std::is_same_v<src_t, float>) {
+                from_float(
+                        (const float *) ((char *) src0->data +  i*nb01 + i02*nb02 + i03*nb03 + src_off),
+                                        ((char *)  dst->data + i1*nb1  + i02*nb2  + i03*nb3 + dst_off), count);
+            } else if constexpr (std::is_same_v<src_t, ggml_fp16_t>) {
+                if (dst->type == GGML_TYPE_F16) {
+                    memcpy(
+                                        ((char *)  dst->data + i1*nb1  + i02*nb2  + i03*nb3 + dst_off),
+                                        ((char *) src0->data +  i*nb01 + i02*nb02 + i03*nb03 + src_off),
+                                        count*sizeof(src_t));
                 } else {
-                    GGML_ABORT("src0->type = %d (%s) not supported", src0->type, ggml_type_name(src0->type));
+                    float * wdata = (float *) params->wdata + (nc + CACHE_LINE_SIZE_F32) * ith;
+                    ggml_fp16_to_fp32_row(
+                            (const ggml_fp16_t *) ((char *) src0->data + i*nb01 + i02*nb02 + i03*nb03 + src_off),
+                            wdata, count);
+                    from_float(wdata,
+                            ((char *) dst->data + i1*nb1 + i02*nb2 + i03*nb3 + dst_off), count);
                 }
+            } else {
+                GGML_ABORT("src0->type = %d (%s) not supported", src0->type, ggml_type_name(src0->type));
             }
         }
     }

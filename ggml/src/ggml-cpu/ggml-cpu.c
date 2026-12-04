@@ -3835,6 +3835,8 @@ static void set_numa_thread_affinity(int thread_n) { UNUSED(thread_n);  }
 static void clear_numa_thread_affinity(void) {}
 #endif
 
+extern int64_t ggml_cpu_set_rows_colsplit_chunks(const struct ggml_tensor * dst);
+
 // minimum dst bytes for a multi-threaded get_rows; overridable for testing / tuning
 static int64_t ggml_get_rows_min_bytes(void) {
     static int64_t v = -1;
@@ -4663,10 +4665,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
             } break;
         case GGML_OP_SET_ROWS:
             {
-                // NOT parallelised: set_rows splits over source rows, but two source rows may
-                // carry the SAME destination index, so threads are not provably disjoint on the
-                // destination. Measured cost is 0.011 ms/token (INF-70 D0) - nothing to win.
-                n_tasks = 1;
+                // Column/head owners preserve sequential ordering for duplicate row indices.
+                n_tasks = MIN(n_threads, ggml_cpu_set_rows_colsplit_chunks(node));
             } break;
         case GGML_OP_SCALE:
             {
@@ -5369,7 +5369,7 @@ struct ggml_cplan ggml_graph_plan(
                 case GGML_OP_SET_ROWS:
                     {
                         if (node->src[0]->type == GGML_TYPE_F16 && node->type != GGML_TYPE_F16) {
-                            cur = ggml_type_size(GGML_TYPE_F32) * node->src[0]->ne[0] * n_tasks;
+                            cur = (ggml_type_size(GGML_TYPE_F32) * node->src[0]->ne[0] + CACHE_LINE_SIZE) * n_tasks;
                         }
                     } break;
                 case GGML_OP_SOFT_MAX:
