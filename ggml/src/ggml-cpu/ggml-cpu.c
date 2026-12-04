@@ -5707,7 +5707,10 @@ struct ggml_cplan ggml_graph_plan(
                     } break;
                 case GGML_OP_RMS_NORM:
                     {
-                        cur = sizeof(double) * (size_t) n_tasks;
+                        // OPT-280: GGML_CPU_RMS_PAD_PARTIALS=1 -> one 64-byte line per worker partial (ops.cpp).
+                        static int rms_pad = -1;
+                        if (rms_pad < 0) { const char * e = getenv("GGML_CPU_RMS_PAD_PARTIALS"); rms_pad = (e && atoi(e) != 0) ? 1 : 0; }
+                        cur = (rms_pad ? (size_t) 64 : sizeof(double)) * (size_t) n_tasks;
                     } break;
                 case GGML_OP_COUNT_EQUAL:
                     {

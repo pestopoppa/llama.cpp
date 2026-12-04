@@ -5717,6 +5717,19 @@ static bool ggml_cpu_rms_norm_zmm_enabled() {
     return v != 0;
 }
 
+// OPT-280 (W59-04): GGML_CPU_RMS_PAD_PARTIALS=1 (default OFF) pads each wide-RMS K-split FP64 partial to its
+// own 64-byte line (stride 8 doubles) to remove 48T cross-CCD false sharing. Same K split / summation order -> bit-exact.
+static bool ggml_cpu_rms_pad_partials_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_RMS_PAD_PARTIALS");
+        v = (e && atoi(e) != 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
 enum ggml_rms_norm_fuse_op {
     GGML_RMS_NORM_FUSE_OP_NONE,
     GGML_RMS_NORM_FUSE_OP_MUL,
@@ -5770,6 +5783,8 @@ static void ggml_compute_forward_rms_norm_f32(
         const int64_t k_splits = nth / nr;
         const int64_t n_active = nr * k_splits;
         double * partials = (double *) params->wdata;
+        const int64_t pstride = (ggml_cpu_rms_pad_partials_enabled() &&
+                params->wsize >= (size_t) nth * 64) ? 8 : 1;
         if (ith < n_active) {
             const int64_t ir  = ith / k_splits;
             const int64_t ks  = ith % k_splits;
@@ -5796,7 +5811,7 @@ static void ggml_compute_forward_rms_norm_f32(
             for (; k < k1; ++k) {
                 sum_local += (double) x[k] * (double) x[k];
             }
-            partials[ith] = sum_local;
+            partials[ith * pstride] = sum_local;
         }
         ggml_barrier(params->threadpool);
         if (ith < n_active) {
@@ -5811,7 +5826,7 @@ static void ggml_compute_forward_rms_norm_f32(
 
             double sum = 0.0;
             for (int64_t s = 0; s < k_splits; ++s) {
-                sum += partials[ir * k_splits + s];
+                sum += partials[(ir * k_splits + s) * pstride];
             }
             const float mean  = (float) (sum / ne00);
             const float scale = 1.0f / sqrtf(mean + eps);
@@ -6123,6 +6138,8 @@ void ggml_compute_forward_add_rms_norm_mul_fused(
         const int64_t k_splits = nth / nr;
         const int64_t n_active = nr * k_splits;
         double * partials = (double *) params->wdata;
+        const int64_t pstride = (ggml_cpu_rms_pad_partials_enabled() &&
+                params->wsize >= (size_t) nth * 64) ? 8 : 1;
         if (ith < n_active) {
             const int64_t ir = ith / k_splits;
             const int64_t ks = ith % k_splits;
@@ -6150,7 +6167,7 @@ void ggml_compute_forward_add_rms_norm_mul_fused(
                 s[k] = x;
                 sum_local += (double) x * (double) x;
             }
-            partials[ith] = sum_local;
+            partials[ith * pstride] = sum_local;
         }
         ggml_barrier(params->threadpool);
         if (ith < n_active) {
@@ -6160,7 +6177,7 @@ void ggml_compute_forward_add_rms_norm_mul_fused(
             float       * y = Y + ir * ne00;
             double sum = 0.0;
             for (int64_t sp = 0; sp < k_splits; ++sp) {
-                sum += partials[ir * k_splits + sp];
+                sum += partials[(ir * k_splits + sp) * pstride];
             }
             const float mean  = (float) (sum / ne00);
             const float scale = 1.0f / sqrtf(mean + eps);
@@ -23528,6 +23545,8 @@ void ggml_compute_forward_dsv4_hc_pre_rms_norm_mul_fused(
         const int64_t k_splits = nth / nr;
         const int64_t n_active = nr * k_splits;
         double * partials = (double *) params->wdata;
+        const int64_t pstride = (ggml_cpu_rms_pad_partials_enabled() &&
+                params->wsize >= (size_t) nth * 64) ? 8 : 1;
         const int64_t ir = ith / k_splits;
         const int64_t ks = ith % k_splits;
         const int64_t k0 = (ne00 * ks) / k_splits;
@@ -23550,13 +23569,13 @@ void ggml_compute_forward_dsv4_hc_pre_rms_norm_mul_fused(
             for (; k < k1; ++k) {
                 sum_local += (double) y[k] * (double) y[k];
             }
-            partials[ith] = sum_local;
+            partials[ith * pstride] = sum_local;
         }
         ggml_barrier(params->threadpool);
         if (ith < n_active) {
             double sum = 0.0;
             for (int64_t s = 0; s < k_splits; ++s) {
-                sum += partials[ir * k_splits + s];
+                sum += partials[(ir * k_splits + s) * pstride];
             }
             const float mean  = (float) (sum / ne00);
             const float scale = 1.0f / sqrtf(mean + eps);
