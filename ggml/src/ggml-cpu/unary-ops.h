@@ -34,6 +34,8 @@ void ggml_compute_forward_xielu(const struct ggml_compute_params * params, struc
 bool ggml_cpu_gelu_erf_sigmoid_avx512_enabled(void);
 void ggml_vec_gelu_erf_f32_opt105(const int n, float * y, const float * x);
 void ggml_vec_sigmoid_f32_opt105(const int n, float * y, const float * x);
+// OPT-162
+void ggml_cpu_sigmoid_row_f32(const int n, float * y, const float * x);
 
 #ifdef __cplusplus
 }

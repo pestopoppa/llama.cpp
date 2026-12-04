@@ -505,6 +505,22 @@ void ggml_vec_sigmoid_f32_opt105(const int n, float * y, const float * x) {
     }
 }
 
+// OPT-162: one contiguous F32 sigmoid row through the SAME implementation ggml_compute_forward_sigmoid
+// selects for a contiguous same-shape F32 node (OPT-105 AVX-512 > GGML_VEC_SIGMOID > scalar libm).
+void ggml_cpu_sigmoid_row_f32(const int n, float * y, const float * x) {
+    if (ggml_cpu_gelu_erf_sigmoid_avx512_enabled()) {
+        ggml_vec_sigmoid_f32_opt105(n, y, x);
+        return;
+    }
+    if (ggml_vec_sigmoid_enabled()) {
+        ggml_vec_sigmoid_f32(n, y, x);
+        return;
+    }
+    for (int i = 0; i < n; ++i) {
+        y[i] = op_sigmoid(x[i]);
+    }
+}
+
 void ggml_compute_forward_sigmoid(const ggml_compute_params * params, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
 

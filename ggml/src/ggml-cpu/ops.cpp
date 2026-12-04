@@ -13434,6 +13434,110 @@ void ggml_compute_forward_argsort(
     }
 }
 
+// OPT-162 (GGML_CPU_MOE_SIGMOID_ROUTER_FUSE=1, default OFF): SIGMOID MoE router chain (Nemotron-H MoE, Inkling-2):
+//   SIGMOID(logits) -> [ADD(bias)] -> ARGSORT(DESC) -> VIEW(K) -> RESHAPE -> GET_ROWS ->
+//   [RESHAPE -> SUM_ROWS -> CLAMP|SCALE_BIAS -> DIV -> [RESHAPE]] -> [SCALE(w_scale)]
+// One pass per token row, rows split across threads, zero internal barriers.  Expert IDs identical to the
+// unfused graph, weights within 1 ulp (normalize/scale tail): same sigmoid implementation, identical ADD,
+// argsort order reproduced exactly (radix path =
+// value DESC / index ASC with -0 == +0; NaN / E < 32 / E > 1024 / radix off -> the very same std::sort
+// call on the full row), SUM_ROWS via ggml_vec_sum_f32, then CLAMP|SCALE_BIAS, DIV, SCALE.
+void ggml_compute_forward_moe_sigmoid_route_fused(
+        const ggml_compute_params * params,
+        const ggml_tensor * logits,
+        const ggml_tensor * bias,
+        ggml_tensor * ids_dst,
+        ggml_tensor * w_dst,
+        int norm_mode,
+        float clamp_min,
+        float clamp_max,
+        float eps_scale,
+        float w_scale) {
+
+    static const bool argsort_radix_on = []() {
+        const char * s = getenv("GGML_CPU_ARGSORT_RADIX");
+        return s == nullptr || atoi(s) != 0;
+    }();
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t E = logits->ne[0];
+    const int64_t T = logits->ne[1];
+    const int64_t K = ids_dst->ne[0];
+
+    const float * bias_base = bias ? (const float *) bias->data : nullptr;
+
+    float   probs[1024];
+    float   sel[1024];
+    int32_t idx[1024];
+    float   wk[64];
+
+    for (int64_t t = ith; t < T; t += nth) {
+        const float * lp = (const float *) ((const char *) logits->data + (size_t) t * logits->nb[1]);
+        ggml_cpu_sigmoid_row_f32((int) E, probs, lp);
+        const float * sv = probs;
+        if (bias_base) {
+            for (int64_t e = 0; e < E; ++e) {
+                sel[e] = probs[e] + bias_base[e];
+            }
+            sv = sel;
+        }
+
+        bool has_nan = false;
+        for (int64_t e = 0; e < E; ++e) {
+            has_nan |= (sv[e] != sv[e]);
+        }
+
+        if (argsort_radix_on && E >= 32 && !has_nan) {
+            // stable top-K == radix argsort prefix: value DESC, index ASC on ties (-0.0f == +0.0f)
+            float   tv[64];
+            int64_t cnt = 0;
+            for (int64_t e = 0; e < E; ++e) {
+                const float v = sv[e];
+                if (cnt == K && !(v > tv[K - 1])) {
+                    continue;
+                }
+                int64_t j = cnt < K ? cnt++ : K - 1;
+                while (j > 0 && tv[j - 1] < v) {
+                    tv[j] = tv[j - 1]; idx[j] = idx[j - 1]; --j;
+                }
+                tv[j] = v; idx[j] = (int32_t) e;
+            }
+        } else {
+            for (int64_t e = 0; e < E; ++e) {
+                idx[e] = (int32_t) e;
+            }
+            std::sort(idx, idx + E, cmp_argsort<GGML_SORT_ORDER_DESC>{sv});
+        }
+
+        int32_t * id_out = (int32_t *) ((char *) ids_dst->data + (size_t) t * ids_dst->nb[1]);
+        for (int64_t j = 0; j < K; ++j) {
+            id_out[j] = idx[j];
+            wk[j]     = probs[idx[j]];
+        }
+
+        float denom = 1.0f;
+        if (norm_mode != 0) {
+            ggml_vec_sum_f32((int) K, &denom, wk);
+            if (norm_mode == 1) {
+                denom = MAX(MIN(denom, clamp_max), clamp_min);
+            } else if (norm_mode == 2) {
+                denom = denom * 1.0f + eps_scale;
+            }
+        }
+
+        float * w_out = (float *) w_dst->data + (size_t) t * (size_t) K;
+        for (int64_t j = 0; j < K; ++j) {
+            float w = norm_mode != 0 ? wk[j] / denom : wk[j];
+            if (w_scale != 1.0f) {
+                w *= w_scale;
+            }
+            w_out[j] = w;
+        }
+    }
+}
+
 // ggml_compute_forward_top_k
 
 // Wave26 P2: threads-per-row cap for the exact radix TOP_K (default 16 = previous behavior).
