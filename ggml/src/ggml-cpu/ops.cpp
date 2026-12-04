@@ -15546,6 +15546,140 @@ static inline bool ggml_fa_mask_run_is_neginf(const ggml_fp16_t * mp, const int6
     return diff == 0;
 }
 
+// OPT-303 (W66-01/03/04, default OFF): GGML_CPU_W66_FA_OPT=1 for the non-IQK FA paths:
+//  - tiled: GEMMs/softmax run on the tile_rows valid query rows only (no zero-filled dummy Q rows),
+//  - tiled: score scale / KV padding / logit_softcap / mask add / row max fused into one ZMM pass per row
+//    (same op order and the same tanh as ggml_vec_tanh_f32 -> bit-identical scores), vectorized mask tile load,
+//  - split-KV: SIMD live-window bound scan over raw F16 mask cells (exact same [kv_start, kv_end)).
+static bool ggml_cpu_w66_fa_opt_enabled(void) {
+    static std::atomic<int> cached{-1};
+    return ggml_opt_enabled(cached, "GGML_CPU_W66_FA_OPT");
+}
+
+// mask32[0..kv_tile) = slope * mask_f16[0..kv_tile), mask32[kv_tile..KV) = -INF; returns true if any value != -INF
+static inline bool ggml_fa_w66_load_mask_row(float * mask32, const ggml_fp16_t * mp, int kv_tile, int KV, float slope) {
+    int tk = 0;
+    bool live = false;
+#if defined(__AVX512F__)
+    const __m512 vs   = _mm512_set1_ps(slope);
+    const __m512 ninf = _mm512_set1_ps(-INFINITY);
+    __mmask16 any = 0;
+    for (; tk + 16 <= kv_tile; tk += 16) {
+        const __m512 v = _mm512_mul_ps(vs, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(mp + tk))));
+        _mm512_storeu_ps(mask32 + tk, v);
+        any |= _mm512_cmp_ps_mask(v, ninf, _CMP_NEQ_UQ);
+    }
+    live = any != 0;
+#endif
+    for (; tk < kv_tile; tk++) {
+        mask32[tk] = slope * GGML_CPU_FP16_TO_FP32(mp[tk]);
+        live |= mask32[tk] != -INFINITY;
+    }
+    for (; tk < KV; tk++) {
+        mask32[tk] = -INFINITY;
+    }
+    return live;
+}
+
+// One-pass tiled score epilogue for one row of KV floats (KV % 16 == 0 on the SIMD path), in the reference order:
+// x *= scale; x[kv_tile..) = -INF; if softcap: x = tanh(x) * softcap; if mrow: x += mrow; returns max(x).
+static inline float ggml_fa_w66_score_row(float * x, int KV, int kv_tile, float scale, float softcap, const float * mrow) {
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    if (KV % 16 == 0) {
+        const __m512 vscale = _mm512_set1_ps(scale);
+        const __m512 vcap   = _mm512_set1_ps(softcap);
+        const __m512 ninf   = _mm512_set1_ps(-INFINITY);
+        __m512 vmax = ninf;
+        for (int tk = 0; tk < KV; tk += 16) {
+            __m512 v = _mm512_mul_ps(_mm512_loadu_ps(x + tk), vscale);
+            if (tk + 16 > kv_tile) {
+                const int nv = kv_tile > tk ? kv_tile - tk : 0;
+                const __mmask16 pad = (__mmask16) ~((1u << nv) - 1u);
+                v = _mm512_mask_mov_ps(v, pad, ninf);
+            }
+            if (softcap != 0.0f) {
+                v = _mm512_mul_ps(ggml_v_tanh(v), vcap);
+            }
+            if (mrow) {
+                v = _mm512_add_ps(v, _mm512_loadu_ps(mrow + tk));
+            }
+            _mm512_storeu_ps(x + tk, v);
+            vmax = _mm512_max_ps(vmax, v);
+        }
+        return _mm512_reduce_max_ps(vmax);
+    }
+#endif
+    // scalar / non-AVX512DQ fallback: the reference vec ops, applied per row (cache-local)
+    ggml_vec_scale_f32(KV, x, scale);
+    for (int tk = kv_tile; tk < KV; tk++) {
+        x[tk] = -INFINITY;
+    }
+    if (softcap != 0.0f) {
+        ggml_vec_tanh_f32(KV, x, x);
+        ggml_vec_scale_f32(KV, x, softcap);
+    }
+    if (mrow) {
+        ggml_vec_add_f32(KV, x, x, mrow);
+    }
+    float m;
+    ggml_vec_max_f32(KV, &m, x);
+    return m;
+}
+
+// live-column bits of mask cells [c, c + len) OR-ed over nrows rows (bit i <-> column c + i), len <= 32
+static inline uint32_t ggml_fa_w66_live_bits(const char * base, size_t nb1, int64_t nrows, int64_t c, int len) {
+    uint32_t bits = 0;
+#if defined(__AVX512BW__)
+    const __mmask32 lm   = len >= 32 ? (__mmask32) 0xFFFFFFFFu : (__mmask32) ((1u << len) - 1u);
+    const __m512i  ninf = _mm512_set1_epi16((short) 0xFC00);
+    for (int64_t r = 0; r < nrows && bits != (uint32_t) lm; ++r) {
+        const uint16_t * mp = (const uint16_t *) (base + r * nb1) + c;
+        bits |= (uint32_t) _mm512_mask_cmpneq_epi16_mask(lm, _mm512_maskz_loadu_epi16(lm, mp), ninf);
+    }
+#else
+    for (int64_t r = 0; r < nrows; ++r) {
+        const uint16_t * mp = (const uint16_t *) (base + r * nb1) + c;
+        int i = 0;
+#if defined(__AVX512F__)
+        const __m512i ninf = _mm512_set1_epi32(0xFC00);
+        for (; i + 16 <= len; i += 16) {
+            const __m512i v = _mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *)(mp + i)));
+            bits |= (uint32_t) _mm512_cmpneq_epi32_mask(v, ninf) << i;
+        }
+#endif
+        for (; i < len; ++i) {
+            bits |= (uint32_t) (mp[i] != 0xFC00u) << i;
+        }
+    }
+#endif
+    return bits;
+}
+
+// exact live window: kv_end = last column with any row != -INF (+1), kv_start = first such column; both 0 if none
+static void ggml_fa_w66_live_bounds(const char * base, size_t nb1, int64_t nrows, int64_t n, int64_t & lo, int64_t & hi) {
+    constexpr int W = 32;
+    hi = 0;
+    for (int64_t end = n; end > 0; ) {
+        const int     len   = (int) std::min<int64_t>(W, end);
+        const int64_t start = end - len;
+        const uint32_t bits = ggml_fa_w66_live_bits(base, nb1, nrows, start, len);
+        if (bits) {
+            hi = start + (31 - __builtin_clz(bits)) + 1;
+            break;
+        }
+        end = start;
+    }
+    lo = hi;
+    for (int64_t start = 0; start < hi; start += W) {
+        const int len = (int) std::min<int64_t>(W, hi - start);
+        const uint32_t bits = ggml_fa_w66_live_bits(base, nb1, nrows, start, len);
+        if (bits) {
+            lo = start + __builtin_ctz(bits);
+            break;
+        }
+    }
+}
+
 #if defined(__AVX512F__)
 // workspace-ec Option A: register-resident FP32 VKQ accumulator for F16 V, DV <= 256 (NR = DV/16 zmm registers); DV = 512 as two
 // halves of 16 registers (fa_vacc_f16_block_x2).
@@ -16601,6 +16735,9 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
         return e != nullptr && atoi(e) != 0;
     }();
 
+    // OPT-303 (default OFF): valid-row GEMMs + fused score epilogue + vectorized mask tile load
+    const bool w66 = !params->use_ref && ggml_cpu_w66_fa_opt_enabled();
+
     int ir = ir0;
     while (ir < ir1) {
         // q indices for the start of this tile
@@ -16677,7 +16814,8 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
         for (int64_t ic = 0; ic < nek1; ic += KV_TILE_SZ) {
             const int kv_tile = (int)std::min((int64_t)KV_TILE_SZ, nek1 - ic);
 
-            int gemm_rows = Q_TILE_SZ;  // rows (slots) fed to the GEMMs / softmax
+            // OPT-303 W66-01: without compaction slots == tile rows, so slots >= tile_rows are dummies -> drop them
+            int gemm_rows = w66 ? tile_rows : Q_TILE_SZ;  // rows (slots) fed to the GEMMs / softmax
             int mask_rows = tile_rows;  // rows (slots) the mask is added to
 
             if (compact_rows) {
@@ -16730,6 +16868,14 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                 }
 
                 bool can_skip = true;
+                if (w66) {
+                    for (int tq = 0; tq < tile_rows; tq++) {
+                        const ggml_fp16_t * mp_row = (const ggml_fp16_t *)((const char *) mask->data + (iq1 + tq)*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]);
+                        if (ggml_fa_w66_load_mask_row(mask32 + tq * KV_TILE_SZ, mp_row + ic, kv_tile, KV_TILE_SZ, slope)) {
+                            can_skip = false;
+                        }
+                    }
+                } else
                 for (int tq = 0; tq < tile_rows; tq++) {
                     const ggml_fp16_t * mp_row = (const ggml_fp16_t *)((const char *) mask->data + (iq1 + tq)*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]);
                     for (int tk = 0; tk < kv_tile; tk++) {
@@ -16803,8 +16949,17 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                     }
                 }
             }
-            memset(KQ, 0, Q_TILE_SZ * KV_TILE_SZ * sizeof(float));
+            memset(KQ, 0, (w66 ? gemm_rows : Q_TILE_SZ) * KV_TILE_SZ * sizeof(float));
             simd_gemm(KQ, (const float *)Q_q, K_f32, gemm_rows, DK, KV_TILE_SZ);
+
+            float row_max[Q_TILE_SZ];
+            if (w66) {
+                // OPT-303 W66-03: scale / pad / softcap / mask / max in one pass per row
+                for (int tq = 0; tq < gemm_rows; tq++) {
+                    const float * mrow = (mask && tq < mask_rows) ? mask32 + tq * KV_TILE_SZ : nullptr;
+                    row_max[tq] = ggml_fa_w66_score_row(KQ + tq * KV_TILE_SZ, KV_TILE_SZ, kv_tile, scale, logit_softcap, mrow);
+                }
+            } else {
             ggml_vec_scale_f32(gemm_rows * KV_TILE_SZ, KQ, scale);
 
             // Set padded KQ entries to -inf so softmax gives them zero weight
@@ -16824,6 +16979,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
             if (mask) {
                 ggml_vec_add_f32(mask_rows * KV_TILE_SZ, KQ, KQ, mask32);
             }
+            }
 
             bool skip[Q_TILE_SZ] = {};
 
@@ -16831,7 +16987,11 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                 float * kq_row = KQ + tq * KV_TILE_SZ;
 
                 float tile_max;
-                ggml_vec_max_f32(KV_TILE_SZ, &tile_max, kq_row);
+                if (w66) {
+                    tile_max = row_max[tq];
+                } else {
+                    ggml_vec_max_f32(KV_TILE_SZ, &tile_max, kq_row);
+                }
 
                 if (tile_max == -INFINITY) {
                     skip[tq] = true;
@@ -19084,6 +19244,11 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         int64_t kv_end   = nek1;
         const ggml_tensor * mask = dst->src[3];
         if (mask != nullptr && mask->type == GGML_TYPE_F16 &&
+                mask->nb[0] == sizeof(ggml_fp16_t) && mask->ne[0] >= nek1 &&
+                mask->ne[2] == 1 && mask->ne[3] == 1 && neq1 <= mask->ne[1] && ggml_cpu_w66_fa_opt_enabled()) {
+            // OPT-303 W66-04: SIMD scan, identical bounds to the scalar coarse-to-fine scan below
+            ggml_fa_w66_live_bounds((const char *) mask->data, mask->nb[1], neq1, nek1, kv_start, kv_end);
+        } else if (mask != nullptr && mask->type == GGML_TYPE_F16 &&
                 mask->nb[0] == sizeof(ggml_fp16_t) && mask->ne[0] >= nek1 &&
                 mask->ne[2] == 1 && mask->ne[3] == 1 && neq1 <= mask->ne[1]) {
             auto col_all_neginf = [&](int64_t ic) -> bool {
