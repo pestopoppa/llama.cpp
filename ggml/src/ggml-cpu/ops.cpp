@@ -18187,7 +18187,7 @@ void ggml_compute_forward_dsv4_hc_pre_rms_norm_mul_fused(
 
 static void ggml_compute_forward_dsv4_hc_post_f32(
         const ggml_compute_params * params,
-        ggml_tensor * dst) {
+        ggml_tensor * dst, const ggml_tensor * add_a, const ggml_tensor * add_b) {
     const ggml_tensor * x        = dst->src[0];
     const ggml_tensor * residual = dst->src[1];
     const ggml_tensor * post     = dst->src[2];
@@ -18238,6 +18238,8 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
             const int64_t i0_start = ir - row * n_embd;
             const int64_t i0_end   = MIN(n_embd, i0_start + (ir1 - ir));
             const float * x_ptr    = (const float *) ((const char *) x->data + it * nbx1);
+            const float * a_ptr    = add_a ? (const float *) ((const char *) add_a->data + it * add_a->nb[1]) : nullptr;
+            const float * b_ptr    = add_b ? (const float *) ((const char *) add_b->data + it * add_b->nb[1]) : nullptr;
             const char *  r_base   = (const char *) residual->data + it * nbr2;
             const char *  c_base   = (const char *) comb->data + idst * nbc0 + it * nbc2;
             const float   pv       = *(const float *) ((const char *) post->data + idst * nbp0 + it * nbp1);
@@ -18260,7 +18262,8 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
                 const __m512 vc2 = _mm512_set1_ps(c2);
                 const __m512 vc3 = _mm512_set1_ps(c3);
                 for (; i0 + 16 <= i0_end; i0 += 16) {
-                    __m512 acc = _mm512_mul_ps(_mm512_loadu_ps(x_ptr + i0), vpv);
+                    const __m512 vx = a_ptr ? _mm512_add_ps(_mm512_loadu_ps(a_ptr + i0), _mm512_loadu_ps(b_ptr + i0)) : _mm512_loadu_ps(x_ptr + i0);
+                    __m512 acc = _mm512_mul_ps(vx, vpv);
                     acc = _mm512_fmadd_ps(_mm512_loadu_ps(r0 + i0), vc0, acc);
                     acc = _mm512_fmadd_ps(_mm512_loadu_ps(r1 + i0), vc1, acc);
                     acc = _mm512_fmadd_ps(_mm512_loadu_ps(r2 + i0), vc2, acc);
@@ -18269,7 +18272,8 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
                 }
 #endif
                 for (; i0 < i0_end; ++i0) {
-                    dst_ptr[i0] = x_ptr[i0] * pv + r0[i0] * c0 + r1[i0] * c1 + r2[i0] * c2 + r3[i0] * c3;
+                    const float xv = a_ptr ? a_ptr[i0] + b_ptr[i0] : x_ptr[i0];
+                    dst_ptr[i0] = xv * pv + r0[i0] * c0 + r1[i0] * c1 + r2[i0] * c2 + r3[i0] * c3;
                 }
             } else {
                 {
@@ -18277,11 +18281,13 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
 #if defined(__AVX512F__)
                     const __m512 vpv = _mm512_set1_ps(pv);
                     for (; i0 + 16 <= i0_end; i0 += 16) {
-                        _mm512_storeu_ps(dst_ptr + i0, _mm512_mul_ps(_mm512_loadu_ps(x_ptr + i0), vpv));
+                        const __m512 vx = a_ptr ? _mm512_add_ps(_mm512_loadu_ps(a_ptr + i0), _mm512_loadu_ps(b_ptr + i0)) : _mm512_loadu_ps(x_ptr + i0);
+                        _mm512_storeu_ps(dst_ptr + i0, _mm512_mul_ps(vx, vpv));
                     }
 #endif
                     for (; i0 < i0_end; ++i0) {
-                        dst_ptr[i0] = x_ptr[i0] * pv;
+                        const float xv = a_ptr ? a_ptr[i0] + b_ptr[i0] : x_ptr[i0];
+                        dst_ptr[i0] = xv * pv;
                     }
                 }
                 for (int64_t isrc = 0; isrc < hc; ++isrc) {
@@ -18311,7 +18317,9 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
         const int64_t idst   = (ir / n_embd) % hc;
         const int64_t it     = ir / (n_embd * hc);
 
-        const float xv = *(const float *) ((const char *) x->data    + i0*nbx0 + it*nbx1);
+        const float xv = add_a ? *(const float *) ((const char *) add_a->data + i0*add_a->nb[0] + it*add_a->nb[1]) +
+                                 *(const float *) ((const char *) add_b->data + i0*add_b->nb[0] + it*add_b->nb[1]) :
+                                 *(const float *) ((const char *) x->data + i0*nbx0 + it*nbx1);
         const float pv = *(const float *) ((const char *) post->data + idst*nbp0 + it*nbp1);
 
         float sum = xv * pv;
@@ -18333,13 +18341,18 @@ void ggml_compute_forward_dsv4_hc_post(
     switch (src0->type) {
         case GGML_TYPE_F32:
             {
-                ggml_compute_forward_dsv4_hc_post_f32(params, dst);
+                ggml_compute_forward_dsv4_hc_post_f32(params, dst, nullptr, nullptr);
             } break;
         default:
             {
                 GGML_ABORT("fatal error");
             }
     }
+}
+
+void ggml_compute_forward_dsv4_hc_post_add(
+        const ggml_compute_params * params, ggml_tensor * dst) {
+    ggml_compute_forward_dsv4_hc_post_f32(params, dst, dst->src[0]->src[0], dst->src[0]->src[1]);
 }
 
 // ggml_compute_forward_rwkv_wkv7

@@ -7138,6 +7138,35 @@ static int ggml_cpu_try_fuse_ops(
         }
     }
 
+    if (node->op == GGML_OP_ADD && node_n + 1 < cgraph->n_nodes) {
+        static atomic_int enabled = ATOMIC_VAR_INIT(-1);
+        int fuse = atomic_load_explicit(&enabled, memory_order_relaxed);
+        if (fuse < 0) {
+            const char * env = getenv("GGML_CPU_HC_POST_ADD_FUSE");
+            fuse = env && strcmp(env, "1") == 0;
+            atomic_store_explicit(&enabled, fuse, memory_order_relaxed);
+        }
+        struct ggml_tensor * out = cgraph->nodes[node_n + 1];
+        const struct ggml_tensor * a = node->src[0];
+        const struct ggml_tensor * b = node->src[1];
+        if (fuse && out->op == GGML_OP_DSV4_HC_POST && out->src[0] == node &&
+                !(out->flags & (GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR)) &&
+                !(node->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_get_use_count(cgraph, node_n) == 1 &&
+                node->type == GGML_TYPE_F32 && a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(node) && ggml_is_contiguous(a) && ggml_is_contiguous(b) &&
+                ggml_are_same_shape(node, a) && ggml_are_same_shape(node, b) &&
+                !ggml_cpu_mm_ranges_overlap(node, a) && !ggml_cpu_mm_ranges_overlap(node, b) &&
+                !ggml_cpu_mm_ranges_overlap(out, node) && !ggml_cpu_mm_ranges_overlap(out, a) &&
+                !ggml_cpu_mm_ranges_overlap(out, b) &&
+                !ggml_cpu_mm_ranges_overlap(out, out->src[1]) && !ggml_cpu_mm_ranges_overlap(out, out->src[2]) &&
+                !ggml_cpu_mm_ranges_overlap(out, out->src[3]) &&
+                !ggml_cpu_mm_ranges_overlap(node, out->src[1]) && !ggml_cpu_mm_ranges_overlap(node, out->src[2]) &&
+                !ggml_cpu_mm_ranges_overlap(node, out->src[3])) {
+            ggml_compute_forward_dsv4_hc_post_add(params, out);
+            return 1;
+        }
+    }
+
     // Wave17B: Inkling-2-Mini pure-CPU clip() & LLM_FFN_SITU fusions (GGML_CPU_INK2_FUSE=1 default ON, =0 disables)
     {
         static int ink2_fuse_cached = -1;
