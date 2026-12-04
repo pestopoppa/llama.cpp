@@ -310,6 +310,24 @@ static void ggml_dup_transpose_16x16(const char * src, size_t stride, float * ds
 
 #endif
 
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+// OPT-233: 16x16 transpose of 16-bit elements (F16/BF16 bit patterns); widen to 32-bit lanes, reuse the f32
+// permute network (bit-preserving), then narrow. src rows are 'stride' bytes apart, dst rows dst_stride elems.
+static void ggml_dup_transpose_16x16_b16(const char * src, size_t stride, uint16_t * dst, size_t dst_stride) {
+    alignas(64) uint32_t a[256];
+    alignas(64) uint32_t b[256];
+    for (int i = 0; i < 16; ++i) {
+        _mm512_store_si512((__m512i *) (a + 16*i),
+            _mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *) (src + i*stride))));
+    }
+    ggml_dup_transpose_16x16((const char *) a, 64, (float *) b, 16);
+    for (int i = 0; i < 16; ++i) {
+        _mm256_storeu_si256((__m256i *) (dst + i*dst_stride),
+            _mm512_cvtepi32_epi16(_mm512_load_si512((const __m512i *) (b + 16*i))));
+    }
+}
+#endif
+
 template<typename src_t, typename dst_t>
 static void ggml_compute_forward_dup_flt(
         const ggml_compute_params * params,
@@ -749,6 +767,39 @@ static void ggml_compute_forward_dup_bytes(
                         for (; y < ir1; ++y) {
                             for (int64_t x = 0; x < ne00; ++x) {
                                 memcpy(out + y*ne00 + x, src + x*nb00 + y*nb01, sizeof(float));
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+#endif
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+            // OPT-233 (GGML_CPU_CONT_TRANSPOSE4D_AVX512=1, default OFF): 16-bit (F16/BF16) dim0/dim1-swapped CONT,
+            // e.g. cont(transpose(V)) for non-FA attention, batched over ne02/ne03.
+            static std::atomic<int> enabled_t16{-1};
+            if (type_size == 2 && !params->use_ref && nb01 == 2 && nb0 == 2 &&
+                dst != src0 && ggml_disjoint(dst, src0) &&
+                ggml_opt_enabled(enabled_t16, "GGML_CPU_CONT_TRANSPOSE4D_AVX512")) {
+                for (int64_t i03 = 0; i03 < ne03; ++i03) {
+                    for (int64_t i02 = 0; i02 < ne02; ++i02) {
+                        const char * src = (const char *) src0->data + i02*nb02 + i03*nb03;
+                        uint16_t * out = (uint16_t *) dst->data + (i03*ne02 + i02)*ne01*ne00;
+                        int64_t y = ir0;
+                        for (; y + 16 <= ir1; y += 16) {
+                            int64_t x = 0;
+                            for (; x + 16 <= ne00; x += 16) {
+                                ggml_dup_transpose_16x16_b16(src + x*nb00 + y*nb01, nb00, out + y*ne00 + x, ne00);
+                            }
+                            for (int64_t j = y; j < y + 16; ++j) {
+                                for (int64_t i = x; i < ne00; ++i) {
+                                    memcpy(out + j*ne00 + i, src + i*nb00 + j*nb01, 2);
+                                }
+                            }
+                        }
+                        for (; y < ir1; ++y) {
+                            for (int64_t x = 0; x < ne00; ++x) {
+                                memcpy(out + y*ne00 + x, src + x*nb00 + y*nb01, 2);
                             }
                         }
                     }
