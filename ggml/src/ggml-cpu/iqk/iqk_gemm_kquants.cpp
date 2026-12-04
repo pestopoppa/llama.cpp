@@ -1852,99 +1852,91 @@ static void mul_mat_iq4_xs_r8_q8_k_avx2(int n, const void * vx, size_t bx, const
     }
 }
 
-#ifdef HAVE_FANCY_SIMD
+#if defined(HAVE_FANCY_SIMD) && defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VNNI__)
+// OPT-263: GGML_IQK_IQ4XS_R8_ZMM=1 (default OFF). The previous HAVE_FANCY_SIMD body here was
+// dead (early return into AVX2) and wrong for R8: it used the IQ4_XS_R4 layout (second 4-row block at
+// ix+4, qs+2*ib, 16-byte scales_l per half). This kernel keeps the exact R8 layout and the AVX2
+// fancy-path float ops/order (bit-identical result); only the exact int32 dot products are widened:
+// bits1=[chunk 4ib+0 | 4ib+2], bits2=[4ib+1 | 4ib+3] pair with y lanes [q0..15 x2 | q16..31 x2],
+// halving pshufd/vpdpbusd/vpmulld count per (ib, iy). Halves are folded once per 256-block.
+static bool iqk_iq4xs_r8_zmm_enabled() {
+    static std::atomic<int> cached{-1};
+    return iqk_env_enabled(cached, "GGML_IQK_IQ4XS_R8_ZMM");
+}
+
 template <int nrc_y>
-static void mul_mat_iq4_xs_r8_q8_k(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
-    mul_mat_iq4_xs_r8_q8_k_avx2<nrc_y>(n, vx, bx, info, nrc_x);
-    return;
-    if constexpr (nrc_y == 1){
-        mul_mat_iq4_xs_r8_q8_k_avx2<1>(n, vx, bx, info, nrc_x);
-    } else {
+static void mul_mat_iq4_xs_r8_q8_k_zmm(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
     GGML_ASSERT(nrc_x%8 == 0);
     Q8<nrc_y, block_q8_K> q8(info);
-    auto m4 = _mm512_set1_epi8(0xf);
-    auto values = load_iq4nl_values_512();
-    int nbl = n / QK_K;
-    __m512  acc[nrc_y] = {};
-    __m512i isum[nrc_y] = {};
-    __m512i qx[4];
+    const __m256i m4_256 = _mm256_set1_epi8(0xf);
+    const __m256i m30 = _mm256_set1_epi8(0x30);
+    const __m256i m32 = _mm256_set1_epi8(32);
+    const __m512i m4 = _mm512_set1_epi8(0xf);
+    const __m512i values = load_iq4nl_values_512();
+    const int nbl = n / QK_K;
+    __m256 acc[nrc_y] = {};
     for (int ix = 0; ix < nrc_x; ix += 8) {
-        const block_iq4_xs_r8 * iq4l = (const block_iq4_xs_r8 *)((const char *)vx + (ix+0)*bx);
-        const block_iq4_xs_r8 * iq4h = (const block_iq4_xs_r8 *)((const char *)vx + (ix+4)*bx);
-        for (int ibl = 0; ibl < nbl; ++ibl) { // Block of 256
-            auto dl = _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *)iq4l[ibl].d));
-            auto dh = _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *)iq4h[ibl].d));
-            auto d4 = _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_set_m128(dl, dl)), _mm256_set_m128(dh, dh), 1);
-            auto d4x64 = _mm512_mul_ps(d4, _mm512_set1_ps(-64.f));
-            auto slbits_l = _mm_loadu_si128((const __m128i *)iq4l[ibl].scales_l);
-            auto shbits_l = _mm_loadu_si128((const __m128i *)iq4h[ibl].scales_l);
-            auto sl_l = MM256_SET_M128I(_mm_srli_epi16(slbits_l, 4), slbits_l);
-            auto sh_l = MM256_SET_M128I(_mm_srli_epi16(shbits_l, 4), shbits_l);
-            auto slb = _mm512_and_si512(_mm512_inserti32x8(_mm512_castsi256_si512(sl_l), sh_l, 1), m4);
-            auto aux64 = (const uint64_t *)iq4l[ibl].scales_h;
-            auto slbits_h = _mm_set_epi64x(aux64[0] >> 2, aux64[0]);
-            aux64 = (const uint64_t *)iq4h[ibl].scales_h;
-            auto shbits_h = _mm_set_epi64x(aux64[0] >> 2, aux64[0]);
-            auto sl_h = MM256_SET_M128I(slbits_h, _mm_slli_epi16(slbits_h, 4));
-            auto sh_h = MM256_SET_M128I(shbits_h, _mm_slli_epi16(shbits_h, 4));
-            auto shb = _mm512_and_si512(_mm512_inserti32x8(_mm512_castsi256_si512(sl_h), sh_h, 1), _mm512_set1_epi8(0x30));
-            const __m512i hv  = _mm512_sub_epi8(_mm512_or_si512(slb, shb), _mm512_set1_epi8(32));
-            const __m128i hv0 = _mm512_extracti32x4_epi32(hv, 0), hv1 = _mm512_extracti32x4_epi32(hv, 1);
-            const __m128i hv2 = _mm512_extracti32x4_epi32(hv, 2), hv3 = _mm512_extracti32x4_epi32(hv, 3);
-            const __m128i l0 = _mm_unpacklo_epi32(hv0, hv0), l1 = _mm_unpackhi_epi32(hv0, hv0);
-            const __m128i h0 = _mm_unpacklo_epi32(hv2, hv2), h1 = _mm_unpackhi_epi32(hv2, hv2);
-            const __m128i l2 = _mm_unpacklo_epi32(hv1, hv1), l3 = _mm_unpackhi_epi32(hv1, hv1);
-            const __m128i h2 = _mm_unpacklo_epi32(hv3, hv3), h3 = _mm_unpackhi_epi32(hv3, hv3);
-            const __m128i s128[8] = {
-                _mm_unpacklo_epi64(l0, h0), _mm_unpackhi_epi64(l0, h0),
-                _mm_unpacklo_epi64(l1, h1), _mm_unpackhi_epi64(l1, h1),
-                _mm_unpacklo_epi64(l2, h2), _mm_unpackhi_epi64(l2, h2),
-                _mm_unpacklo_epi64(l3, h3), _mm_unpackhi_epi64(l3, h3),
+        const block_iq4_xs_r8 * iq4 = (const block_iq4_xs_r8 *)((const char *)vx + (ix+0)*bx);
+        for (int ibl = 0; ibl < nbl; ++ibl) {
+            auto d4 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)iq4[ibl].d));
+            auto slbits = _mm256_loadu_si256((const __m256i *)iq4[ibl].scales_l);
+            auto sl1 = _mm256_and_si256(slbits, m4_256);
+            auto sl2 = _mm256_and_si256(_mm256_srli_epi16(slbits, 4), m4_256);
+            auto shbits = _mm_loadu_si128((const __m128i*)iq4[ibl].scales_h);
+            auto sh = MM256_SET_M128I(_mm_srli_epi16(shbits, 2), shbits);
+            const __m256i hv0 = _mm256_sub_epi8(_mm256_or_si256(sl1, _mm256_and_si256(_mm256_slli_epi16(sh, 4), m30)), m32);
+            const __m256i hv1 = _mm256_sub_epi8(_mm256_or_si256(sl2, _mm256_and_si256(sh, m30)), m32);
+            const __m128i hv0l = _mm256_castsi256_si128(hv0), hv0h = _mm256_extracti128_si256(hv0, 1);
+            const __m128i hv1l = _mm256_castsi256_si128(hv1), hv1h = _mm256_extracti128_si256(hv1, 1);
+            const __m128i h64[8] = {
+                _mm_unpacklo_epi64(hv0l, hv0l), _mm_unpackhi_epi64(hv0l, hv0l),
+                _mm_unpacklo_epi64(hv0h, hv0h), _mm_unpackhi_epi64(hv0h, hv0h),
+                _mm_unpacklo_epi64(hv1l, hv1l), _mm_unpackhi_epi64(hv1l, hv1l),
+                _mm_unpacklo_epi64(hv1h, hv1h), _mm_unpackhi_epi64(hv1h, hv1h),
             };
+            __m512i isum[nrc_y] = {};
             for (int ib = 0; ib < QK_K/32; ++ib) {
-                auto iscales = _mm512_cvtepi8_epi32(s128[ib]);
-                auto scales  = _mm512_cvtepi32_ps(iscales);
-                auto scales_m = _mm512_mul_ps(scales, d4x64);
-                auto bits1 = _mm512_inserti32x8(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *)iq4l[ibl].qs+2*ib+0)),
-                                                                       _mm256_loadu_si256((const __m256i *)iq4h[ibl].qs+2*ib+0), 1);
-                auto bits2 = _mm512_inserti32x8(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *)iq4l[ibl].qs+2*ib+1)),
-                                                                       _mm256_loadu_si256((const __m256i *)iq4h[ibl].qs+2*ib+1), 1);
-                qx[0] = _mm512_shuffle_epi8(values, _mm512_and_si512(bits1, m4));
-                qx[1] = _mm512_shuffle_epi8(values, _mm512_and_si512(bits2, m4));
-                qx[2] = _mm512_shuffle_epi8(values, _mm512_and_si512(_mm512_srli_epi16(bits1, 4), m4));
-                qx[3] = _mm512_shuffle_epi8(values, _mm512_and_si512(_mm512_srli_epi16(bits2, 4), m4));
+                auto iscales  = _mm256_cvtepi8_epi32(h64[ib]);
+                auto scales   = _mm256_mul_ps(d4, _mm256_cvtepi32_ps(iscales));
+                auto scales_m = _mm256_mul_ps(scales, _mm256_set1_ps(-128.f));
                 for (int iy = 0; iy < nrc_y; ++iy) {
-                    auto y8 = _mm256_loadu_si256((const __m256i*)q8.y[iy][ibl].qs+ib);
-                    auto y = _mm512_inserti32x8(_mm512_castsi256_si512(y8), y8, 1);
-                    auto sumi = _mm512_setzero_si512();
-                    sumi = _mm512_dpbusd_epi32(sumi, qx[0], _mm512_shuffle_epi32(y, _MM_PERM_ENUM(0x00)));
-                    sumi = _mm512_dpbusd_epi32(sumi, qx[1], _mm512_shuffle_epi32(y, _MM_PERM_ENUM(0x55)));
-                    sumi = _mm512_dpbusd_epi32(sumi, qx[2], _mm512_shuffle_epi32(y, _MM_PERM_ENUM(0xaa)));
-                    sumi = _mm512_dpbusd_epi32(sumi, qx[3], _mm512_shuffle_epi32(y, _MM_PERM_ENUM(0xff)));
-                    isum[iy] = _mm512_add_epi32(isum[iy], _mm512_mullo_epi32(iscales, sumi));
                     float m8 = ((const float *)q8.y[iy][ibl].bsums)[ib];
-                    acc[iy] = _mm512_fmadd_ps(scales_m, _mm512_set1_ps(m8), acc[iy]);
+                    acc[iy] = _mm256_fmadd_ps(scales_m, _mm256_set1_ps(m8), acc[iy]);
+                }
+                // h64[ib] holds the 8 row scales twice -> 16 x int32 [s0..s7, s0..s7]
+                auto iscales512 = _mm512_cvtepi8_epi32(h64[ib]);
+                const __m256i * qs = (const __m256i *)iq4[ibl].qs + 4*ib;
+                {   // SW prefetch 8 super-blocks (~8.5 KiB) ahead; R8 row groups are contiguous, so this
+                    // runs into the next row group; prefetch is non-faulting past the end. 8 x 160 B covers 1088 B.
+                    const char * pf = (const char *)(iq4 + ibl + 8) + 160*ib;
+                    _mm_prefetch(pf, _MM_HINT_T0); _mm_prefetch(pf + 64, _MM_HINT_T0);
+                }
+                auto bits1 = _mm512_inserti32x8(_mm512_castsi256_si512(_mm256_loadu_si256(qs+0)), _mm256_loadu_si256(qs+2), 1);
+                auto bits2 = _mm512_inserti32x8(_mm512_castsi256_si512(_mm256_loadu_si256(qs+1)), _mm256_loadu_si256(qs+3), 1);
+                auto qx0 = _mm512_shuffle_epi8(values, _mm512_and_si512(bits1, m4));
+                auto qx1 = _mm512_shuffle_epi8(values, _mm512_and_si512(_mm512_srli_epi16(bits1, 4), m4));
+                auto qx2 = _mm512_shuffle_epi8(values, _mm512_and_si512(bits2, m4));
+                auto qx3 = _mm512_shuffle_epi8(values, _mm512_and_si512(_mm512_srli_epi16(bits2, 4), m4));
+                for (int iy = 0; iy < nrc_y; ++iy) {
+                    auto y = _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *)q8.y[iy][ibl].qs + ib));
+                    y = _mm512_shuffle_i32x4(y, y, 0x50); // [q0..15, q0..15, q16..31, q16..31]
+                    auto sumi = _mm512_dpbusd_epi32(_mm512_setzero_si512(), qx0, _mm512_shuffle_epi32(y, _MM_PERM_AAAA));
+                    sumi = _mm512_dpbusd_epi32(sumi, qx1, _mm512_shuffle_epi32(y, _MM_PERM_BBBB));
+                    sumi = _mm512_dpbusd_epi32(sumi, qx2, _mm512_shuffle_epi32(y, _MM_PERM_CCCC));
+                    sumi = _mm512_dpbusd_epi32(sumi, qx3, _mm512_shuffle_epi32(y, _MM_PERM_DDDD));
+                    isum[iy] = _mm512_add_epi32(isum[iy], _mm512_mullo_epi32(iscales512, sumi));
                 }
             }
             for (int iy = 0; iy < nrc_y; ++iy) {
-                acc[iy] = _mm512_fmadd_ps(_mm512_mul_ps(d4, _mm512_set1_ps(q8.scale(iy, ibl))), _mm512_cvtepi32_ps(isum[iy]), acc[iy]);
-                isum[iy] = _mm512_setzero_si512();
+                auto s = _mm256_add_epi32(_mm512_castsi512_si256(isum[iy]), _mm512_extracti32x8_epi32(isum[iy], 1));
+                acc[iy] = _mm256_fmadd_ps(_mm256_mul_ps(d4, _mm256_set1_ps(q8.scale(iy, ibl))), _mm256_cvtepi32_ps(s), acc[iy]);
             }
         }
         for (int iy = 0; iy < nrc_y; ++iy) {
-            auto sum1 = _mm_add_ps(_mm512_extractf32x4_ps(acc[iy], 0), _mm512_extractf32x4_ps(acc[iy], 1));
-            auto sum2 = _mm_add_ps(_mm512_extractf32x4_ps(acc[iy], 2), _mm512_extractf32x4_ps(acc[iy], 3));
-            info.store(ix+0, iy, sum1);
-            info.store(ix+4, iy, sum2);
-            acc[iy] = _mm512_setzero_ps();
+            info.store(ix, iy, acc[iy]);
+            acc[iy] = _mm256_setzero_ps();
         }
     }
-    }
-}
-#else
-template <int nrc_y>
-static void mul_mat_iq4_xs_r8_q8_k(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
-    mul_mat_iq4_xs_r8_q8_k_avx2<nrc_y>(n, vx, bx, info, nrc_x);
 }
 #endif
 
@@ -4412,6 +4404,12 @@ bool iqk_set_kernels_kquants(int ne00, int typeA, int typeB, std::array<mul_mat_
 #endif
             break;
         case GGML_TYPE_IQ4_XS_R8:
+#if defined(HAVE_FANCY_SIMD) && defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VNNI__)
+            if (iqk_iq4xs_r8_zmm_enabled()) {
+                IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_iq4_xs_r8_q8_k_zmm, kernels)
+                break;
+            }
+#endif
             IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_iq4_xs_r8_q8_k_avx2, kernels)
             break;
         case GGML_TYPE_Q8_K_R8:
