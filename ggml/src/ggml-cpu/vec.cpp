@@ -69,6 +69,60 @@ ggml_fp16_t ggml_table_gelu_f16[1 << 16];
 // precomputed quick gelu table for f16 (128 KB)
 ggml_fp16_t ggml_table_gelu_quick_f16[1 << 16];
 
+// OPT-264: env-gated GGML_CPU_F16_ACTIVATION_ZMM=1 (default OFF).
+int ggml_cpu_f16_act_zmm_enabled(void) {
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__F16C__)
+    static std::atomic<int> enabled{-1};
+    int value = enabled.load(std::memory_order_relaxed);
+    if (value < 0) {
+        const char * env = std::getenv("GGML_CPU_F16_ACTIVATION_ZMM");
+        value = env && std::strcmp(env, "1") == 0;
+        enabled.store(value, std::memory_order_relaxed);
+    }
+    return value;
+#else
+    return 0;
+#endif
+}
+
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__F16C__)
+// Exact 16-wide lookup of a 65536-entry fp16 table. To never read out of bounds (incl. idx 0xFFFF),
+// gather the 32-bit word at dword index (idx >> 1) (max 32767, fully inside the 128 KB table) and
+// select the low/high half by (idx & 1). Pure bit movement -> bit-identical to the scalar lookup.
+static inline __m256i ggml_opt264_lookup16(const ggml_fp16_t * table, __m256i idx16) {
+    const __m512i idx  = _mm512_cvtepu16_epi32(idx16);
+    const __m512i w    = _mm512_i32gather_epi32(_mm512_srli_epi32(idx, 1), (const void *) table, 4);
+    const __m512i sh   = _mm512_slli_epi32(_mm512_and_si512(idx, _mm512_set1_epi32(1)), 4);
+    return _mm512_cvtepi32_epi16(_mm512_srlv_epi32(w, sh));
+}
+#endif
+
+int ggml_vec_geglu_f16_opt264(int n, ggml_fp16_t * y, const ggml_fp16_t * x, const ggml_fp16_t * g) {
+    int i = 0;
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__F16C__)
+    for (; i + 16 <= n; i += 16) {
+        const __m256i v  = _mm256_loadu_si256((const __m256i *) (x + i));
+        const __m512  t  = _mm512_cvtph_ps(ggml_opt264_lookup16(ggml_table_gelu_f16, v));
+        const __m512  gv = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (g + i)));
+        // single fp32 multiply + RNE fp32->fp16, same as scalar GGML_CPU_FP32_TO_FP16(t * g)
+        const __m512  p  = _mm512_mul_ps(t, gv);
+        __m512i h = _mm512_cvtepu16_epi32(_mm512_cvtps_ph(p, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        // scalar ggml_compute_fp32_to_fp16 canonicalizes NaN to sign|0x7E00 (no payload propagation)
+        const __mmask16 nan = _mm512_cmp_ps_mask(p, p, _CMP_UNORD_Q);
+        // NaN sign (x86 semantics of the scalar mulss(t, g)): first NaN operand t, else NaN g, else the
+        // generated default NaN (0 * inf) which is negative. Explicit so vmulps operand order is irrelevant.
+        __m512 ns = _mm512_mask_mov_ps(_mm512_set1_ps(-0.0f), _mm512_cmp_ps_mask(gv, gv, _CMP_UNORD_Q), gv);
+        ns = _mm512_mask_mov_ps(ns, _mm512_cmp_ps_mask(t, t, _CMP_UNORD_Q), t);
+        const __m512i qnan = _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi32(_mm512_castps_si512(ns), 16), _mm512_set1_epi32(0x8000)), _mm512_set1_epi32(0x7E00));
+        h = _mm512_mask_mov_epi32(h, nan, qnan);
+        _mm256_storeu_si256((__m256i *) (y + i), _mm512_cvtepi32_epi16(h));
+    }
+#else
+    GGML_UNUSED(y); GGML_UNUSED(x); GGML_UNUSED(g); GGML_UNUSED(n);
+#endif
+    return i;
+}
+
 void ggml_vec_dot_f32(int n, float * GGML_RESTRICT s, size_t bs, const float * GGML_RESTRICT x, size_t bx, const float * GGML_RESTRICT y, size_t by, int nrc) {
    assert(nrc == 1);
    GGML_UNUSED(nrc);
