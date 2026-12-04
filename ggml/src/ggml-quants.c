@@ -6114,6 +6114,54 @@ size_t quantize_iq1_m(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst,
 
 // ============================ 4-bit non-linear quants
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define GGML_W69_IQ4_INDEX_SIMD 1
+// OPT-322: env-gated (GGML_CPU_W69_IQ4_INDEX_SIMD=1) AVX-512 branchless replacement of the scalar
+// best_index_int8 binary search used by IQ4_NL/IQ4_XS quantization. Bit-exact: for a strictly sorted
+// codebook the binary-search lower index equals count(!(x < val[i])), i=1..14 (NaN -> 14 as in scalar),
+// followed by the identical subtract-and-compare tie rule and the x<=val[0] / x>=val[15] early outs.
+// Only the index search is vectorized; all scalar reductions keep their original order.
+static int ggml_w69_iq4_index_simd_enabled(void) {
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_W69_IQ4_INDEX_SIMD");
+        __builtin_cpu_init();
+        v = (e && atoi(e) == 1 && __builtin_cpu_supports("avx512f")) ? 1 : 0;
+        __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+
+// L[j] = best_index_int8(16, values, id*x[j]) for j in [0,32)
+__attribute__((target("avx512f")))
+static void ggml_w69_iq4_best_index32_avx512(const int8_t * values, float id, const float * x, uint8_t * L) {
+    const __m512  tab  = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *) values)));
+    const __m512  vid  = _mm512_set1_ps(id);
+    const __m512  v0   = _mm512_set1_ps((float) values[0]);
+    const __m512  v15  = _mm512_set1_ps((float) values[15]);
+    const __m512i one  = _mm512_set1_epi32(1);
+    const __m512i i15  = _mm512_set1_epi32(15);
+    for (int h = 0; h < 32; h += 16) {
+        const __m512 v = _mm512_mul_ps(vid, _mm512_loadu_ps(x + h));
+        __m512i ml = _mm512_setzero_si512();
+        for (int i = 1; i < 15; ++i) {
+            const __mmask16 m = _mm512_cmp_ps_mask(v, _mm512_set1_ps((float) values[i]), _CMP_NLT_UQ);
+            ml = _mm512_mask_add_epi32(ml, m, ml, one);
+        }
+        const __m512i mu = _mm512_add_epi32(ml, one);
+        const __m512  lo = _mm512_permutexvar_ps(ml, tab);
+        const __m512  hi = _mm512_permutexvar_ps(mu, tab);
+        const __mmask16 mlo = _mm512_cmp_ps_mask(_mm512_sub_ps(v, lo), _mm512_sub_ps(hi, v), _CMP_LT_OQ);
+        __m512i r = _mm512_mask_blend_epi32(mlo, mu, ml);
+        r = _mm512_mask_blend_epi32(_mm512_cmp_ps_mask(v, v15, _CMP_GE_OQ), r, i15);
+        r = _mm512_maskz_mov_epi32(~_mm512_cmp_ps_mask(v, v0, _CMP_LE_OQ), r);
+        _mm_storeu_si128((__m128i *)(L + h), _mm512_cvtepi32_epi8(r));
+    }
+}
+#endif
+
 static void quantize_row_iq4_nl_impl(const int super_block_size, const int block_size, const float * GGML_RESTRICT x,
         ggml_fp16_t * dh, uint8_t * q4, uint16_t * scales_h, uint8_t * scales_l,
         float * scales, float * weight, uint8_t * L,
@@ -6121,6 +6169,10 @@ static void quantize_row_iq4_nl_impl(const int super_block_size, const int block
         const float * quant_weights,
         const int ntry) {
 
+#ifdef GGML_W69_IQ4_INDEX_SIMD
+    const int use_simd = block_size == 32 && values == kvalues_iq4nl && ggml_w69_iq4_index_simd_enabled();
+    uint8_t Ls[32];
+#endif
     float sigma2 = 0;
     for (int j = 0; j < super_block_size; ++j) sigma2 += x[j]*x[j];
     sigma2 *= 2.f/super_block_size;
@@ -6152,6 +6204,17 @@ static void quantize_row_iq4_nl_impl(const int super_block_size, const int block
         float d = ntry > 0 ? -max/values[0] : max/values[0];
         float id = 1/d;
         float sumqx = 0, sumq2 = 0;
+#ifdef GGML_W69_IQ4_INDEX_SIMD
+        if (use_simd) {
+            ggml_w69_iq4_best_index32_avx512(values, id, xb, Lb);
+            for (int j = 0; j < block_size; ++j) {
+                float q = values[Lb[j]];
+                float w = weight[j];
+                sumqx += w*q*xb[j];
+                sumq2 += w*q*q;
+            }
+        } else
+#endif
         for (int j = 0; j < block_size; ++j) {
             float al = id*xb[j];
             int l = best_index_int8(16, values, al);
@@ -6166,6 +6229,17 @@ static void quantize_row_iq4_nl_impl(const int super_block_size, const int block
         for (int itry = -ntry; itry <= ntry; ++itry) {
             id = (itry + values[0])/max;
             sumqx = sumq2 = 0;
+#ifdef GGML_W69_IQ4_INDEX_SIMD
+            if (use_simd) {
+                ggml_w69_iq4_best_index32_avx512(values, id, xb, Ls);
+                for (int j = 0; j < block_size; ++j) {
+                    float q = values[Ls[j]];
+                    float w = weight[j];
+                    sumqx += w*q*xb[j];
+                    sumq2 += w*q*q;
+                }
+            } else
+#endif
             for (int j = 0; j < block_size; ++j) {
                 float al = id*xb[j];
                 int l = best_index_int8(16, values, al);
@@ -6198,6 +6272,11 @@ static void quantize_row_iq4_nl_impl(const int super_block_size, const int block
             float idl = dl ? 1/dl : 0.f;
             uint8_t * Lb = L + ib*block_size;
             const float * xb = x + ib*block_size;
+#ifdef GGML_W69_IQ4_INDEX_SIMD
+            if (use_simd) {
+                ggml_w69_iq4_best_index32_avx512(values, idl, xb, Lb);
+            } else
+#endif
             for (int j = 0; j < block_size; ++j) {
                 Lb[j] = best_index_int8(16, values, idl*xb[j]);
             }
@@ -6212,6 +6291,11 @@ static void quantize_row_iq4_nl_impl(const int super_block_size, const int block
         dh[0] = GGML_FP32_TO_FP16(scales[0]);
         if (ntry > 0) {
             float id = scales[0] ? 1/scales[0] : 0;
+#ifdef GGML_W69_IQ4_INDEX_SIMD
+            if (use_simd && super_block_size == 32) {
+                ggml_w69_iq4_best_index32_avx512(values, id, x, L);
+            } else
+#endif
             for (int j = 0; j < super_block_size; ++j) {
                 L[j] = best_index_int8(16, values, id*x[j]);
             }
