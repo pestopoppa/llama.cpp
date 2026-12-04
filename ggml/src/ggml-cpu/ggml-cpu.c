@@ -8280,6 +8280,14 @@ static int ggml_cpu_ds41_mla_store_match(const struct ggml_cgraph * cgraph, cons
         return 0;
     }
     const struct ggml_tensor * cat = cgraph->nodes[c_idx];
+    if ((rope->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (cat->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+        return 0;
+    }
+    if (ggml_cpu_mm_ranges_overlap(cat, nope) || ggml_cpu_mm_ranges_overlap(cat, rope->src[0]) ||
+        ggml_cpu_mm_ranges_overlap(cat, rope->src[1]) ||
+        (rope->src[2] && ggml_cpu_mm_ranges_overlap(cat, rope->src[2]))) {
+        return 0;
+    }
     if (ggml_node_get_use_count(cgraph, c_idx) != 1 ||
         (cat->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
         !ggml_is_contiguous(cat) || cat->ne[0] > 1024) {
@@ -8297,6 +8305,7 @@ static int ggml_cpu_ds41_mla_store_match(const struct ggml_cgraph * cgraph, cons
         }
         if ((n->op != GGML_OP_VIEW && n->op != GGML_OP_RESHAPE) ||
             ggml_node_get_use_count(cgraph, k) != 1 || (n->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+            (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
             n->data != cat->data || !ggml_is_contiguous(n) ||
             n->ne[0] != cat->ne[0] || ggml_nelements(n) != ggml_nelements(cat)) {
             return 0;
@@ -8310,7 +8319,7 @@ static int ggml_cpu_ds41_mla_store_match(const struct ggml_cgraph * cgraph, cons
     const struct ggml_tensor * idx = sr->src[1];
     const int64_t nr = ggml_nrows(cat);
     if (sr->op != GGML_OP_SET_ROWS || sr->src[0] != prev || idx == NULL ||
-        (sr->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+        (sr->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || (sr->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
         return 0;
     }
     if (prev->type != GGML_TYPE_F32 || prev->ne[1] != nr || prev->ne[2] != 1 || prev->ne[3] != 1 ||
@@ -8327,6 +8336,7 @@ static int ggml_cpu_ds41_mla_store_match(const struct ggml_cgraph * cgraph, cons
     }
     if (ggml_cpu_mm_ranges_overlap(sr, nope) || ggml_cpu_mm_ranges_overlap(sr, rope->src[0]) ||
         ggml_cpu_mm_ranges_overlap(sr, rope->src[1]) || ggml_cpu_mm_ranges_overlap(sr, idx) ||
+        ggml_cpu_mm_ranges_overlap(sr, cat) ||
         (rope->src[2] && ggml_cpu_mm_ranges_overlap(sr, rope->src[2]))) {
         return 0;
     }
