@@ -13765,7 +13765,14 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         auto accumulate_reg = [&]() {
             constexpr int64_t BLK = GGML_FA_REG_BLK;
             float        sb[BLK];
+            float        mb[BLK];
             const char * vr[BLK];
+#if defined(__AVX512DQ__)
+            static std::atomic<int> sc_cached{-1};
+            const bool sc_vec = !params->use_ref && ggml_opt_enabled(sc_cached, "GGML_CPU_FA_SOFTCAP_EXP_AVX512");
+#else
+            constexpr bool sc_vec = false;
+#endif
 
             S = 0.0f;
             M = -INFINITY;
@@ -13788,6 +13795,13 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
                     const char * k_data = (const char *) k->data + (ic*nbk1 + ik2*nbk2 + ik3*nbk3);
                     kq_vec_dot(DK, &s, 0, k_data, 0, Q_q, 0, 1);
                     s = s*scale;
+                    if (sc_vec) {
+                        sb[n] = s;
+                        mb[n] = mv;
+                        vr[n] = (const char *) v->data + (ic*nbv1 + iv2*nbv2 + iv3*nbv3);
+                        ++n;
+                        continue;
+                    }
                     if (logit_softcap != 0.0f) {
                         s = logit_softcap*tanhf(s);
                     }
@@ -13798,6 +13812,22 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
                 if (n == 0) {
                     continue;
                 }
+#if defined(__AVX512DQ__)
+                if (sc_vec) {
+                    // OPT-106: 16-wide softcap tanh + mask add (NaN scores propagate like tanhf)
+                    const __m512 vcap = _mm512_set1_ps(logit_softcap);
+                    for (int j = 0; j < n; j += 16) {
+                        const __mmask16 km = n - j >= 16 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << (n - j)) - 1);
+                        __m512 x = _mm512_maskz_loadu_ps(km, sb + j);
+                        if (logit_softcap != 0.0f) {
+                            const __mmask16 nan = _mm512_cmp_ps_mask(x, x, _CMP_UNORD_Q);
+                            x = _mm512_mask_blend_ps(nan, _mm512_mul_ps(vcap, ggml_v_tanh(x)), x);
+                        }
+                        x = _mm512_add_ps(x, _mm512_maskz_loadu_ps(km, mb + j));
+                        _mm512_mask_storeu_ps(sb + j, km, x);
+                    }
+                }
+#endif
                 float bm = sb[0];
                 for (int j = 1; j < n; ++j) {
                     bm = std::max(bm, sb[j]);
@@ -13808,6 +13838,20 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
                 }
                 const float ms = M == -INFINITY ? 0.0f : expf(M - Mnew);
                 float bs = 0.0f;
+#if defined(__AVX512DQ__)
+                if (sc_vec) {
+                    // OPT-106: 16-wide online-softmax exp
+                    const __m512 vM = _mm512_set1_ps(Mnew);
+                    __m512 acc = _mm512_setzero_ps();
+                    for (int j = 0; j < n; j += 16) {
+                        const __mmask16 km = n - j >= 16 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << (n - j)) - 1);
+                        const __m512 e = ggml_v_expf(_mm512_sub_ps(_mm512_maskz_loadu_ps(km, sb + j), vM));
+                        acc = _mm512_mask_add_ps(acc, km, acc, e);
+                        _mm512_mask_storeu_ps(sb + j, km, e);
+                    }
+                    bs = _mm512_reduce_add_ps(acc);
+                } else
+#endif
                 for (int j = 0; j < n; ++j) {
                     sb[j] = expf(sb[j] - Mnew);
                     bs += sb[j];
