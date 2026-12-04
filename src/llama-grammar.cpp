@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstdint>
+#include <cstdlib>
 #include <set>
 #include <stdexcept>
 
@@ -1322,6 +1323,9 @@ struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & gra
         grammar.trigger_patterns,
     };
 
+    // OPT-260: share the immutable decode cache with the clone (same vocab)
+    std::atomic_store(&result->utf8_cache, std::atomic_load(&grammar.utf8_cache));
+
     // redirect elements in stacks to point to new rules
     for (size_t is = 0; is < result->stacks.size(); is++) {
         for (size_t ie = 0; ie < result->stacks[is].size(); ie++) {
@@ -1554,6 +1558,80 @@ static void llama_grammar_apply_impl_fast(const struct llama_grammar & grammar, 
     }
 }
 
+//
+// OPT-260: LLAMA_GRAMMAR_CACHE_UTF8=1 flat CSR vocab UTF-8 decode cache (default OFF)
+//
+
+enum : uint8_t {
+    LLAMA_GRAMMAR_UTF8_KIND_NORMAL  = 0, // decoded code points in the CSR arena
+    LLAMA_GRAMMAR_UTF8_KIND_EOG     = 1, // end-of-generation token
+    LLAMA_GRAMMAR_UTF8_KIND_INVALID = 2, // empty piece or piece starting with NUL -> always rejected
+};
+
+struct llama_grammar_utf8_cache {
+    const llama_vocab *             vocab = nullptr;
+    std::vector<uint8_t>            kind;    // [n_tokens]
+    std::vector<uint32_t>           offs;    // [n_tokens] start into cps (0-terminated run per token)
+    std::vector<llama_partial_utf8> partial; // [n_tokens] partial state after decoding from a clean state
+    std::vector<uint32_t>           cps;     // flat arena of 0-terminated code point runs
+};
+
+static bool llama_grammar_cache_utf8_enabled() {
+    static std::atomic<int> enabled{-1};
+    int v = enabled.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("LLAMA_GRAMMAR_CACHE_UTF8");
+        v = (e != nullptr && atoi(e) != 0) ? 1 : 0;
+        enabled.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+static std::shared_ptr<const llama_grammar_utf8_cache> llama_grammar_build_utf8_cache(const llama_vocab * vocab) {
+    auto c = std::make_shared<llama_grammar_utf8_cache>();
+    c->vocab = vocab;
+
+    const uint32_t n_tokens = vocab->n_tokens();
+    c->kind   .resize(n_tokens, LLAMA_GRAMMAR_UTF8_KIND_INVALID);
+    c->offs   .resize(n_tokens, 0);
+    c->partial.resize(n_tokens, llama_partial_utf8{ 0, 0 });
+
+    size_t total = 0;
+    for (uint32_t id = 0; id < n_tokens; ++id) {
+        total += vocab->token_to_piece(id).size() + 1;
+    }
+    c->cps.reserve(total);
+
+    for (uint32_t id = 0; id < n_tokens; ++id) {
+        const std::string & piece = vocab->token_to_piece(id);
+        if (vocab->is_eog(id)) {
+            c->kind[id] = LLAMA_GRAMMAR_UTF8_KIND_EOG;
+        } else if (piece.empty() || piece[0] == 0) {
+            c->kind[id] = LLAMA_GRAMMAR_UTF8_KIND_INVALID;
+        } else {
+            // exact same decoder as the uncached path, from a clean partial state
+            auto decoded = decode_utf8(piece, llama_partial_utf8{ 0, 0 });
+            GGML_ASSERT(c->cps.size() + decoded.first.size() <= UINT32_MAX);
+            c->kind[id]    = LLAMA_GRAMMAR_UTF8_KIND_NORMAL;
+            c->offs[id]    = (uint32_t) c->cps.size();
+            c->partial[id] = decoded.second;
+            c->cps.insert(c->cps.end(), decoded.first.begin(), decoded.first.end());
+        }
+    }
+
+    return c;
+}
+
+// thread-safe per grammar instance: the cache is immutable; racing builders produce identical content
+static std::shared_ptr<const llama_grammar_utf8_cache> llama_grammar_get_utf8_cache(const llama_grammar & grammar) {
+    auto c = std::atomic_load(&grammar.utf8_cache);
+    if (!c || c->vocab != grammar.vocab || c->kind.size() != grammar.vocab->n_tokens()) {
+        c = llama_grammar_build_utf8_cache(grammar.vocab);
+        std::atomic_store(&grammar.utf8_cache, c);
+    }
+    return c;
+}
+
 void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_data_array * cur_p) {
     GGML_ASSERT(grammar.vocab != nullptr);
 
@@ -1571,6 +1649,40 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
 
     if (llama_grammar_fast_apply_enabled()) {
         llama_grammar_apply_impl_fast(grammar, cur_p, allow_eog);
+        return;
+    }
+
+    // OPT-260: the decode of a piece from a clean partial state (n_remain == 0) depends only on the piece
+    // -> serve it from the per-vocab flat CSR cache (no per-token UTF-8 decode, no per-token allocation)
+    if (llama_grammar_cache_utf8_enabled() && grammar.partial_utf8.n_remain == 0) {
+        const auto cache = llama_grammar_get_utf8_cache(grammar);
+
+        llama_grammar_candidates candidates_grammar;
+        candidates_grammar.reserve(cur_p->size);
+
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            const llama_token id = cur_p->data[i].id;
+            GGML_ASSERT(id >= 0 && (size_t) id < cache->kind.size());
+
+            switch (cache->kind[id]) {
+                case LLAMA_GRAMMAR_UTF8_KIND_EOG:
+                    if (!allow_eog) {
+                        cur_p->data[i].logit = -INFINITY;
+                    }
+                    break;
+                case LLAMA_GRAMMAR_UTF8_KIND_INVALID:
+                    cur_p->data[i].logit = -INFINITY;
+                    break;
+                default:
+                    candidates_grammar.push_back({ i, cache->cps.data() + cache->offs[id], cache->partial[id], id });
+                    break;
+            }
+        }
+
+        const auto rejects = llama_grammar_reject_candidates(grammar.rules, grammar.stacks, candidates_grammar);
+        for (const auto & reject : rejects) {
+            cur_p->data[reject.index].logit = -INFINITY;
+        }
         return;
     }
 
