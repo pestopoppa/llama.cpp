@@ -4003,6 +4003,95 @@ void ggml_compute_forward_silu_back(
 
 // ggml_compute_forward_reglu
 
+// OPT-96: env-gated GGML_CPU_GEGLU_REGLU_AVX512=1 (default OFF) AVX-512 F32 REGLU / GEGLU / GEGLU_QUICK row kernels.
+static bool ggml_cpu_geglu_reglu_avx512_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_GEGLU_REGLU_AVX512");
+        v = (e && atoi(e) != 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+// true when the OPT-96 vector path may be used: env on, !use_ref, dst does not overlap any input.
+static bool ggml_glu_opt96_use(const ggml_compute_params * params, const ggml_tensor * dst) {
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    if (params->use_ref || !ggml_cpu_geglu_reglu_avx512_enabled()) {
+        return false;
+    }
+    const char * d0 = (const char *) dst->data;
+    const char * d1 = d0 + ggml_nbytes(dst);
+    for (int i = 0; i < 2; ++i) {
+        const ggml_tensor * t = dst->src[i];
+        if (!t) continue;
+        const char * s0 = (const char *) t->data;
+        const char * s1 = s0 + ggml_nbytes(t);
+        if (!(d1 <= s0 || s1 <= d0)) return false;
+    }
+    return true;
+#else
+    GGML_UNUSED(params);
+    GGML_UNUSED(dst);
+    return false;
+#endif
+}
+
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+#define GGML_OPT96_MASK(nc, k) ((nc) - (k) >= 16 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << ((nc) - (k))) - 1u))
+
+// y = x > 0 ? x*g : 0  (bit-exact vs scalar, NaN x -> 0 like scalar)
+static inline void ggml_reglu_row_avx512(int nc, float * y, const float * x, const float * g) {
+    const __m512 zero = _mm512_setzero_ps();
+    for (int k = 0; k < nc; k += 16) {
+        const __mmask16 m = GGML_OPT96_MASK(nc, k);
+        const __m512 vx = _mm512_maskz_loadu_ps(m, x + k);
+        const __m512 vg = _mm512_maskz_loadu_ps(m, g + k);
+        const __mmask16 pos = _mm512_cmp_ps_mask(vx, zero, _CMP_GT_OQ);
+        _mm512_mask_storeu_ps(y + k, m, _mm512_maskz_mul_ps(pos, vx, vg));
+    }
+}
+
+// y = x*sigmoid(1.702x)*g = x/(1+exp(-1.702x))*g
+static inline void ggml_geglu_quick_row_avx512(int nc, float * y, const float * x, const float * g) {
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512 c   = _mm512_set1_ps(GELU_QUICK_COEF);
+    for (int k = 0; k < nc; k += 16) {
+        const __mmask16 m = GGML_OPT96_MASK(nc, k);
+        const __m512 vx = _mm512_maskz_loadu_ps(m, x + k);
+        const __m512 vg = _mm512_maskz_loadu_ps(m, g + k);
+        const __m512 e  = ggml_v_expf(_mm512_mul_ps(c, vx));
+        const __m512 r  = _mm512_div_ps(vx, _mm512_add_ps(one, e));
+        _mm512_mask_storeu_ps(y + k, m, _mm512_mul_ps(r, vg));
+    }
+}
+
+// y = 0.5x(1+tanh(z))*g = x/(1+exp(-2z))*g, z = sqrt(2/pi)*x*(1+0.044715x^2);
+// x <= -10 -> 0, x >= 10 -> x*g (same saturation as scalar table path; keeps +/-inf finite-safe), NaN propagates.
+static inline void ggml_geglu_row_avx512(int nc, float * y, const float * x, const float * g) {
+    const __m512 one  = _mm512_set1_ps(1.0f);
+    const __m512 ca   = _mm512_set1_ps(GELU_COEF_A);
+    const __m512 cs   = _mm512_set1_ps(-2.0f*SQRT_2_OVER_PI);
+    const __m512 lo   = _mm512_set1_ps(-10.0f);
+    const __m512 hi   = _mm512_set1_ps(10.0f);
+    for (int k = 0; k < nc; k += 16) {
+        const __mmask16 m = GGML_OPT96_MASK(nc, k);
+        const __m512 vx = _mm512_maskz_loadu_ps(m, x + k);
+        const __m512 vg = _mm512_maskz_loadu_ps(m, g + k);
+        const __m512 x2 = _mm512_mul_ps(vx, vx);
+        const __m512 t  = _mm512_mul_ps(_mm512_mul_ps(cs, vx), _mm512_fmadd_ps(ca, x2, one));
+        const __m512 e  = ggml_v_expf(t);
+        __m512 r = _mm512_div_ps(vx, _mm512_add_ps(one, e));
+        r = _mm512_mask_mov_ps(r, _mm512_cmp_ps_mask(vx, hi, _CMP_GE_OQ), vx);
+        r = _mm512_mask_mul_ps(r, ~_mm512_cmp_ps_mask(vx, lo, _CMP_LE_OQ), r, vg);
+        r = _mm512_mask_mov_ps(r, _mm512_cmp_ps_mask(vx, lo, _CMP_LE_OQ), _mm512_setzero_ps());
+        _mm512_mask_storeu_ps(y + k, m, r);
+    }
+}
+#undef GGML_OPT96_MASK
+#endif
+
 static void ggml_compute_forward_reglu_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -4032,6 +4121,8 @@ static void ggml_compute_forward_reglu_f32(
     GGML_ASSERT(ggml_nrows(dst) == nr);
 
     const int32_t swapped = ggml_get_op_params_i32(dst, 1);
+    const bool use_opt96 = ggml_glu_opt96_use(params, dst);
+    GGML_UNUSED(use_opt96);
 
     // rows per thread
     const int dr = (nr + nth - 1)/nth;
@@ -4049,7 +4140,14 @@ static void ggml_compute_forward_reglu_f32(
             src1_p += swapped ? 0 : nc;
         }
 
-        ggml_vec_reglu_f32(nc, (float *) ((char *) dst->data + i1*(dst->nb[1])), src0_p, src1_p);
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+        if (use_opt96) {
+            ggml_reglu_row_avx512(nc, (float *) ((char *) dst->data + i1*(dst->nb[1])), src0_p, src1_p);
+        } else
+#endif
+        {
+            ggml_vec_reglu_f32(nc, (float *) ((char *) dst->data + i1*(dst->nb[1])), src0_p, src1_p);
+        }
 
 #ifndef NDEBUG
         for (int k = 0; k < nc; k++) {
@@ -4175,6 +4273,8 @@ static void ggml_compute_forward_geglu_f32(
     GGML_ASSERT(ggml_nrows(dst) == nr);
 
     const int32_t swapped = ggml_get_op_params_i32(dst, 1);
+    const bool use_opt96 = ggml_glu_opt96_use(params, dst);
+    GGML_UNUSED(use_opt96);
 
     // rows per thread
     const int dr = (nr + nth - 1)/nth;
@@ -4192,7 +4292,14 @@ static void ggml_compute_forward_geglu_f32(
             src1_p += swapped ? 0 : nc;
         }
 
-        ggml_vec_geglu_f32(nc, (float *) ((char *) dst->data + i1*(dst->nb[1])), src0_p, src1_p);
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+        if (use_opt96) {
+            ggml_geglu_row_avx512(nc, (float *) ((char *) dst->data + i1*(dst->nb[1])), src0_p, src1_p);
+        } else
+#endif
+        {
+            ggml_vec_geglu_f32(nc, (float *) ((char *) dst->data + i1*(dst->nb[1])), src0_p, src1_p);
+        }
 
 #ifndef NDEBUG
         for (int k = 0; k < nc; k++) {
@@ -4747,6 +4854,8 @@ static void ggml_compute_forward_geglu_quick_f32(
     GGML_ASSERT(ggml_nrows(dst) == nr);
 
     const int32_t swapped = ggml_get_op_params_i32(dst, 1);
+    const bool use_opt96 = ggml_glu_opt96_use(params, dst);
+    GGML_UNUSED(use_opt96);
 
     // rows per thread
     const int dr = (nr + nth - 1)/nth;
@@ -4764,7 +4873,14 @@ static void ggml_compute_forward_geglu_quick_f32(
             src1_p += swapped ? 0 : nc;
         }
 
-        ggml_vec_geglu_quick_f32(nc, (float *) ((char *) dst->data + i1*(dst->nb[1])), src0_p, src1_p);
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+        if (use_opt96) {
+            ggml_geglu_quick_row_avx512(nc, (float *) ((char *) dst->data + i1*(dst->nb[1])), src0_p, src1_p);
+        } else
+#endif
+        {
+            ggml_vec_geglu_quick_f32(nc, (float *) ((char *) dst->data + i1*(dst->nb[1])), src0_p, src1_p);
+        }
 
 #ifndef NDEBUG
         for (int k = 0; k < nc; k++) {
