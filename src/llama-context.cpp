@@ -18,6 +18,7 @@ bool llama_gdn_snap_inplace_enabled(); // [Q38FN-GDN-SNAP] src/models/delta-net-
 #include "llama-ext.h"
 #include "llama-dflash-select.h"
 #include "llama-fused-guard.h"
+#include "llama-fast-copy.h"
 #include "llama.h"
 
 #include <cinttypes>
@@ -3712,6 +3713,44 @@ private:
     size_t size_written = 0;
 };
 
+// OPT-203 (W49-3): LLAMA_RECURRENT_FAST_CHECKPOINT=1 fast host copy for large state transfers.
+// Returns false (nothing copied) unless enabled, every tensor lives in a plain CPU buffer (whose
+// get/set_tensor is a memcpy at tensor->data + offset) and the total is large enough to exceed the LLC.
+// to_host: tensor -> host buffer (state_seq_get_data); otherwise host buffer -> tensor (set_data).
+template <typename INFO>
+static bool llama_state_fast_copy(const std::vector<INFO> & infos, bool to_host) {
+    if (infos.empty() || !llama_recurrent_fast_checkpoint_enabled()) {
+        return false;
+    }
+    static const ggml_backend_buffer_type_t buft_cpu = ggml_backend_cpu_buffer_type();
+    size_t total = 0;
+    for (const auto & info : infos) {
+        const ggml_tensor * t = info.tensor;
+        const ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+        if (buf == nullptr || t->data == nullptr || ggml_backend_buffer_get_type(buf) != buft_cpu ||
+            info.offset + info.size > ggml_nbytes(t)) {
+            return false;
+        }
+        total += info.size;
+    }
+    if (total < LLAMA_FAST_CKPT_MIN_TOTAL) {
+        return false;
+    }
+    for (const auto & info : infos) {
+        uint8_t * tdata = (uint8_t *) info.tensor->data + info.offset;
+        uint8_t * hdata = (uint8_t *) info.ptr;
+        uint8_t * dst   = to_host ? hdata : tdata;
+        const uint8_t * src = to_host ? tdata : hdata;
+        if (info.size >= LLAMA_FAST_CKPT_MIN_CHUNK) {
+            llama_fast_copy_nt(dst, src, info.size);
+        } else if (info.size > 0) {
+            memcpy(dst, src, info.size);
+        }
+    }
+    llama_fast_copy_fence();
+    return true;
+}
+
 class llama_io_write_host : public llama_io_write_i {
 public:
     llama_io_write_host(
@@ -3723,6 +3762,11 @@ public:
 
     void commit() override {
         if (discarded || committed) {
+            return;
+        }
+if (llama_state_fast_copy(winfos, /*to_host=*/true)) {
+            committed = true;
+            winfos.clear();
             return;
         }
 #ifdef LLAMA_LB7_PROBES
@@ -3822,6 +3866,11 @@ public:
 
     void commit() override {
         if (discarded || committed) {
+            return;
+        }
+if (llama_state_fast_copy(rinfos, /*to_host=*/false)) {
+            committed = true;
+            rinfos.clear();
             return;
         }
 #ifdef LLAMA_LB7_PROBES
