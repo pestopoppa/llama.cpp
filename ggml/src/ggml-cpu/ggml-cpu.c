@@ -7398,12 +7398,12 @@ static int ggml_cpu_match_logit_softcap(const struct ggml_cgraph * cgraph, int n
         !ggml_are_same_shape(x, s1) || !ggml_are_same_shape(x, th) || !ggml_are_same_shape(x, s2)) {
         return 0;
     }
-    // dst may alias x only exactly (element-wise in place). An in-place intermediate that overlaps x
-    // would have left x modified in the unfused graph -> only accept that when dst is x itself.
-    const bool dst_is_x = s2->data == x->data;
-    if ((ggml_cpu_mm_ranges_overlap(s2, x) && !dst_is_x) ||
-        (ggml_cpu_mm_ranges_overlap(s1, x) && !dst_is_x) ||
-        (ggml_cpu_mm_ranges_overlap(th, x) && !dst_is_x)) {
+    // Skipped writes through views can be observed through aliases outside the chain.
+    if (s1->view_src != NULL || th->view_src != NULL ||
+        ggml_cpu_mm_ranges_overlap(s1, x) || ggml_cpu_mm_ranges_overlap(th, x) ||
+        (ggml_cpu_mm_ranges_overlap(s2, x) && s2->data != x->data) ||
+        (ggml_cpu_mm_ranges_overlap(th, s1) && th->data != s1->data) ||
+        (ggml_cpu_mm_ranges_overlap(s2, th) && s2->data != th->data)) {
         return 0;
     }
     *inv_cap = sc1;
@@ -9148,7 +9148,7 @@ static int ggml_cpu_try_fuse_ops(
 
     // OPT-290 (GGML_CPU_LOGIT_SOFTCAP_FUSE=1, default OFF): Gemma/Inkling final logit softcap
     //   SCALE(x, 1/cap) -> UNARY(TANH) -> SCALE(cap) in one 16-wide pass (2 barriers + 2 full logit passes saved).
-    if (node->op == GGML_OP_SCALE && ggml_cpu_logit_softcap_fuse_enabled()) {
+    if (node->op == GGML_OP_SCALE && !params->use_ref && ggml_cpu_logit_softcap_fuse_enabled()) {
         float inv_cap = 0.0f, cap = 0.0f;
         if (ggml_cpu_match_logit_softcap(cgraph, node_n, &inv_cap, &cap) == 2) {
             ggml_compute_forward_logit_softcap_fused(params, node->src[0], cgraph->nodes[node_n + 2], inv_cap, cap);

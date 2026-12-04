@@ -7977,37 +7977,41 @@ extern "C" bool ggml_cpu_scale_split_eligible(const struct ggml_tensor * dst) {
 #endif
 }
 
-// OPT-290: fused logit softcap dst = cap * tanh(src * inv_cap) (SCALE -> TANH -> SCALE in one pass).
-// src/dst contiguous F32, same shape; dst may alias src exactly (element-wise). Sharded on 16-float (64 B)
-// chunks. AVX-512 uses the same ggml_v_tanh as the default TANH path (GGML_VEC_TANH) with the same
-// op order (x*inv_cap, tanh, *cap) -> bit-identical to the unfused graph for non-NaN inputs; NaN propagates.
+// Keep TANH row tails and dispatch identical to the unfused operation.
 void ggml_compute_forward_logit_softcap_fused(
         const ggml_compute_params * params,
         const ggml_tensor * src,
         ggml_tensor * dst,
         const float inv_cap,
         const float cap) {
-    const int ith = params->ith;
-    const int nth = params->nth;
-    const int64_t count  = ggml_nelements(dst);
-    const int64_t blocks = (count + 15)/16;
-    int64_t       i  = MIN(count, blocks*ith/nth*16);
-    const int64_t i1 = MIN(count, blocks*(ith + 1)/nth*16);
+    const int64_t nc = dst->ne[0];
+    const ggml_rowcol_split split = get_rowcol_split(params, ggml_nrows(dst), nc, sizeof(float));
+    const ggml_tanh_f32_t tanh_row = ggml_cpu_get_tanh_f32(params);
     const float * x = (const float *) src->data;
     float       * y = (float *) dst->data;
+    for (int64_t task = split.t0; task < split.t1; ++task) {
+        int64_t row, c0, c1;
+        split.unpack(task, nc, row, c0, c1);
+        for (int64_t c = c0; c < c1; c += 16) {
+            const int n = (int) MIN(INT64_C(16), c1 - c);
+            const int64_t i = row*nc + c;
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
-    const __m512 vinv = _mm512_set1_ps(inv_cap);
-    const __m512 vcap = _mm512_set1_ps(cap);
-    for (; i + 16 <= i1; i += 16) {
-        const __m512 v = _mm512_loadu_ps(x + i);
-        const __m512 t = ggml_v_tanh(_mm512_mul_ps(v, vinv));
-        __m512 r = _mm512_mul_ps(t, vcap);
-        r = _mm512_mask_mov_ps(r, _mm512_cmp_ps_mask(v, v, _CMP_UNORD_Q), v);
-        _mm512_storeu_ps(y + i, r);
-    }
+            if (n == 16 && tanh_row == ggml_vec_tanh_f32) {
+                const __m512 v = _mm512_mul_ps(_mm512_loadu_ps(x + i), _mm512_set1_ps(inv_cap));
+                const __m512 t = ggml_v_tanh(v);
+                _mm512_storeu_ps(y + i, _mm512_mul_ps(t, _mm512_set1_ps(cap)));
+                continue;
+            }
 #endif
-    for (; i < i1; ++i) {
-        y[i] = tanhf(x[i]*inv_cap)*cap;
+            float v[16];
+            for (int j = 0; j < n; ++j) {
+                v[j] = x[i + j]*inv_cap;
+            }
+            tanh_row(n, v, v);
+            for (int j = 0; j < n; ++j) {
+                y[i + j] = v[j]*cap;
+            }
+        }
     }
 }
 

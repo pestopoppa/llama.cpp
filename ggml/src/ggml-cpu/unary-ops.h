@@ -10,6 +10,8 @@ void ggml_compute_forward_abs(const struct ggml_compute_params * params, struct 
 void ggml_compute_forward_sgn(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_neg(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_step(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+typedef void (*ggml_tanh_f32_t)(int, float *, const float *);
+ggml_tanh_f32_t ggml_cpu_get_tanh_f32(const struct ggml_compute_params * params);
 void ggml_compute_forward_tanh(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_elu(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_relu(const struct ggml_compute_params * params, struct ggml_tensor * dst);

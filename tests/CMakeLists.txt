@@ -199,6 +199,13 @@ llama_build(test-spec-dtree-verify.cpp)
 llama_build(test-dtree-batch.cpp)
 llama_build_and_test(test-dtree-greedy.cpp ARGS ${PROJECT_SOURCE_DIR}/tests/dtree-greedy-rounds.txt)
 
+if (GGML_CPU)
+    add_executable(test-logit-softcap-fuse test-logit-softcap-fuse.cpp)
+    target_link_libraries(test-logit-softcap-fuse PRIVATE ggml)
+    add_test(NAME test-logit-softcap-fuse COMMAND test-logit-softcap-fuse)
+    set_tests_properties(test-logit-softcap-fuse PROPERTIES ENVIRONMENT "GGML_CPU_LOGIT_SOFTCAP_FUSE=1")
+endif()
+
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
     llama_build_and_test(test-sampling.cpp)

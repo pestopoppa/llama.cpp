@@ -584,6 +584,21 @@ static void ggml_vec_tanh_f32_avx512(const int n, float * y, const float * x) {
 }
 #endif
 
+static void ggml_tanh_f32_scalar(const int n, float * y, const float * x) {
+    vec_unary_op<op_tanh>(n, y, x);
+}
+
+ggml_tanh_f32_t ggml_cpu_get_tanh_f32(const ggml_compute_params * params) {
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    if (!params->use_ref && ggml_cpu_tanh_avx512_enabled()) {
+        return ggml_vec_tanh_f32_avx512;
+    }
+#else
+    GGML_UNUSED(params);
+#endif
+    return ggml_vec_tanh_enabled() ? ggml_vec_tanh_f32 : ggml_tanh_f32_scalar;
+}
+
 void ggml_compute_forward_tanh(const ggml_compute_params * params, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
 
