@@ -7473,6 +7473,32 @@ static int ggml_cpu_try_fuse_ops(
     }
 #endif
 
+    // [OPT-19 LID-TOPK-FUSED] GGML_CPU_LID_TOPK_FUSED=1 (default OFF): LIGHTNING_INDEXER -> TOP_K [-> CONT]
+    if (node->op == GGML_OP_LIGHTNING_INDEXER && node_n + 1 < cgraph->n_nodes && ggml_cpu_lid_topk_fused_enabled()) {
+        const uint32_t skip_f = GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR;
+        struct ggml_tensor * topk = cgraph->nodes[node_n + 1];
+        if (topk->op == GGML_OP_TOP_K && topk->src[0] == node && topk->type == GGML_TYPE_I32 && topk->ne[0] > 0 &&
+                (topk->flags & skip_f) == 0 && (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                ggml_node_get_use_count(cgraph, node_n) == 1 &&
+                ggml_is_contiguous(node) && ggml_is_contiguous(topk) && !ggml_cpu_mm_ranges_overlap(topk, node)) {
+            struct ggml_tensor * out = topk;
+            int n = 1;
+            if (node_n + 2 < cgraph->n_nodes) {
+                struct ggml_tensor * cont = cgraph->nodes[node_n + 2];
+                if (cont->op == GGML_OP_CONT && cont->src[0] == topk && cont->type == GGML_TYPE_I32 &&
+                        (cont->flags & skip_f) == 0 && (topk->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                        ggml_node_get_use_count(cgraph, node_n + 1) == 1 &&
+                        ggml_is_contiguous(cont) && ggml_are_same_shape(cont, topk) &&
+                        !ggml_cpu_mm_ranges_overlap(cont, node)) {
+                    out = cont;
+                    n = 2;
+                }
+            }
+            ggml_compute_forward_lid_topk_fused(params, node, topk, out);
+            return n;
+        }
+    }
+
     // AK-Q38FN-CPU-GDNPROJ-FUSE: adjacent single-row MUL_MATs sharing src1 -> one pass, one barrier
     if (node->op == GGML_OP_MUL_MAT && ggml_cpu_mm_sibling_fuse && node_n + 1 < cgraph->n_nodes) {
         const int k = ggml_cpu_mm_sibling_group(cgraph, node_n, params);

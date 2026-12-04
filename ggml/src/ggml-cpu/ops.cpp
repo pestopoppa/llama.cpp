@@ -19068,6 +19068,215 @@ void ggml_compute_forward_lightning_indexer(
     }
 }
 
+// [OPT-19 LID-TOPK-FUSED] GGML_CPU_LID_TOPK_FUSED=1 (default OFF): LIGHTNING_INDEXER -> TOP_K [-> CONT] in one node.
+//   generic: LID kernel (all OPT-10/11/VNNI paths unchanged) | barrier | TOP_K kernel writing straight into the CONT dst
+//            (drops the TOP_K->CONT barrier + the index copy).
+//   decode (1 score row, the unfused TOP_K would take the TOPK_EXACT=2 radix path): pass-1 histogram is taken by each
+//            thread over its own still-hot LID rows [ir0, ir1) and pass-2 uses a second histogram bank, so the
+//            chain LID|B|hist|B|b1|B|cand|B|final|B|CONT (5 barriers + copy) becomes LID+hist|B|b1+cand|B|final (2).
+//            Output is identical: the radix result only depends on contiguous ascending slices being concatenated in
+//            ascending order (gt set, eq set, nth_element input), not on where the slice boundaries fall.
+extern "C" int ggml_cpu_lid_topk_fused_enabled(void) {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_LID_TOPK_FUSED");
+        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
+
+void ggml_compute_forward_lid_topk_fused(
+        const ggml_compute_params * params,
+        ggml_tensor * lid,
+        ggml_tensor * topk,
+        ggml_tensor * out) {
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t ne00 = lid->ne[0];
+    const int64_t nr   = ggml_nrows(lid);
+    const int64_t k    = topk->ne[0];
+
+    // replicate the unfused TOP_K radix-path decision exactly
+    const int64_t tpr_avail = nr > 0 ? nth / nr : 0;
+    const int64_t tpr = std::min<int64_t>(tpr_avail, ggml_cpu_topk_tpr_max());
+    constexpr int64_t BINS = 2048;
+    const bool unfused_radix = ggml_cpu_topk_exact_enabled() == 2 && tpr >= 2 && ne00 >= 4096 && k > 0 && k < ne00 &&
+        ne00 <= (int64_t) INT32_MAX &&
+        (size_t) nr * (size_t) (tpr * BINS + 2 * (ne00 + 16) + 2 * tpr + 32) * sizeof(int32_t) <= params->wsize;
+
+    // fused-radix scratch lives after the LID per-thread K scratch (other threads may still be inside the LID kernel)
+    const size_t lid_bytes = (size_t) nth * (size_t) (lid->src[1]->ne[0] + CACHE_LINE_SIZE_F32) * sizeof(float);
+    const size_t lid_off   = (lid_bytes + 63) & ~(size_t) 63;
+    const size_t fuse_i32  = (size_t) (2 * nth * BINS + 2 * (ne00 + 16) + 3 * nth + 32);
+    const bool fused_radix = unfused_radix && nr == 1 && lid_off + fuse_i32 * sizeof(int32_t) <= params->wsize;
+
+    if (!fused_radix) {
+        ggml_compute_forward_lightning_indexer(params, lid);
+        ggml_barrier(params->threadpool);
+        if (out == topk) {
+            ggml_compute_forward_top_k(params, topk);
+        } else {
+            ggml_tensor tk = *topk;   // same shape/strides (checked by the matcher), redirected to the CONT buffer
+            tk.data = out->data;
+            ggml_compute_forward_top_k(params, &tk);
+        }
+        return;
+    }
+
+    ggml_compute_forward_lightning_indexer(params, lid);
+
+    int32_t * hist_a  = (int32_t *) ((char *) params->wdata + lid_off);
+    int32_t * hist_b  = hist_a  + nth * BINS;
+    int32_t * cand_gt = hist_b  + nth * BINS;
+    int32_t * cand_eq = cand_gt + (ne00 + 16);
+    int32_t * cnt_gt  = cand_eq + (ne00 + 16);
+    int32_t * cnt_eq  = cnt_gt  + nth;
+    int32_t * nan_f   = cnt_eq  + nth;
+
+    const float * src_data = (const float *) lid->data;
+    const int64_t dr = (ne00 + nth - 1) / nth;   // == LID row partition
+    const int64_t c0 = std::min<int64_t>(dr * ith, ne00);
+    const int64_t c1 = std::min<int64_t>(c0 + dr, ne00);
+
+    // pass 1: histogram of this thread's own LID rows (L1/L2-hot)
+    {
+        int32_t * h = hist_a + ith * BINS;
+        memset(h, 0, BINS * sizeof(int32_t));
+        bool has_nan = false;
+        int64_t j = c0;
+#if defined(__AVX512F__)
+        alignas(64) uint32_t obuf[16];
+        for (; j + 16 <= c1; j += 16) {
+            const __m512 vx = _mm512_loadu_ps(src_data + j);
+            if (_mm512_cmp_ps_mask(vx, vx, _CMP_UNORD_Q)) { has_nan = true; break; }
+            _mm512_store_si512((__m512i *) obuf, _mm512_srli_epi32(ggml_topk_f32_to_ord_512(vx), 21));
+            for (int u = 0; u < 16; ++u) h[obuf[u]]++;
+        }
+#endif
+        if (!has_nan) {
+            for (; j < c1; ++j) {
+                if (std::isnan(src_data[j])) { has_nan = true; break; }
+                h[ggml_topk_f32_to_ord(src_data[j]) >> 21]++;
+            }
+        }
+        nan_f[ith] = has_nan ? 1 : 0;
+    }
+    ggml_barrier(params->threadpool);
+
+    bool row_nan = false;
+    for (int t = 0; t < nth; ++t) if (nan_f[t]) { row_nan = true; break; }
+    uint32_t b1 = 0;
+    if (!row_nan) {
+        int64_t acc = 0;
+        for (int64_t b = BINS - 1; b >= 0; --b) {
+            int64_t s = 0;
+            for (int t = 0; t < nth; ++t) s += hist_a[t * BINS + b];
+            if (acc + s >= k) { b1 = (uint32_t) b; break; }
+            acc += s;
+        }
+    }
+    // no barrier: pass 2 writes only hist_b / cand_* / cnt_* (hist_a and nan_f stay read-only until the node ends)
+    int32_t ng = 0, neq = 0;
+    if (!row_nan) {
+        int32_t * h2   = hist_b + ith * BINS;
+        int32_t * o_gt = cand_gt + c0;
+        int32_t * o_eq = cand_eq + c0;
+        memset(h2, 0, BINS * sizeof(int32_t));
+        int64_t j = c0;
+#if defined(__AVX512F__)
+        const __m512i vb1 = _mm512_set1_epi32((int) b1);
+        const __m512i v16 = _mm512_set1_epi32(16);
+        __m512i vidx = _mm512_add_epi32(_mm512_set1_epi32((int32_t) c0),
+                _mm512_setr_epi32(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15));
+        for (; j + 16 <= c1; j += 16) {
+            const __m512i vo  = ggml_topk_f32_to_ord_512(_mm512_loadu_ps(src_data + j));
+            const __m512i vhi = _mm512_srli_epi32(vo, 21);
+            const __mmask16 m_gt = _mm512_cmpgt_epu32_mask(vhi, vb1);
+            const __mmask16 m_eq = _mm512_cmpeq_epi32_mask(vhi, vb1);
+            if (m_gt) {
+                _mm512_mask_compressstoreu_epi32(o_gt + ng, m_gt, vidx);
+                ng += __builtin_popcount((unsigned) m_gt);
+            }
+            if (m_eq) {
+                _mm512_mask_compressstoreu_epi32(o_eq + neq, m_eq, vidx);
+                uint32_t eq_m = (uint32_t) m_eq;
+                alignas(64) uint32_t obuf[16];
+                _mm512_store_si512((__m512i *) obuf, vo);
+                while (eq_m) {
+                    const int lane = __builtin_ctz(eq_m);
+                    h2[(obuf[lane] >> 10) & 0x7ffu]++;
+                    eq_m &= eq_m - 1;
+                }
+                neq += __builtin_popcount((unsigned) m_eq);
+            }
+            vidx = _mm512_add_epi32(vidx, v16);
+        }
+#endif
+        for (; j < c1; ++j) {
+            const uint32_t o  = ggml_topk_f32_to_ord(src_data[j]);
+            const uint32_t hi = o >> 21;
+            if (hi > b1)       o_gt[ng++] = (int32_t) j;
+            else if (hi == b1) { o_eq[neq++] = (int32_t) j; h2[(o >> 10) & 0x7ffu]++; }
+        }
+    }
+    cnt_gt[ith] = ng;
+    cnt_eq[ith] = neq;
+    ggml_barrier(params->threadpool);
+
+    if (ith != 0) {
+        return;
+    }
+    int32_t * dst_data = (int32_t *) out->data;
+    if (row_nan) {
+        ggml_topk_exact_row(src_data, ne00, k, (ggml_topk_pair *) cand_gt, dst_data);
+        return;
+    }
+    int64_t out_n = 0;
+    for (int t = 0; t < nth; ++t) {
+        const int64_t t0 = std::min<int64_t>(dr * t, ne00);
+        memcpy(dst_data + out_n, cand_gt + t0, (size_t) cnt_gt[t] * sizeof(int32_t));
+        out_n += cnt_gt[t];
+    }
+    if (out_n < k) {
+        const int64_t rem = k - out_n;
+        uint32_t b2 = 0;
+        int64_t acc2 = 0;
+        for (int64_t b = BINS - 1; b >= 0; --b) {
+            int64_t s = 0;
+            for (int t = 0; t < nth; ++t) s += hist_b[t * BINS + b];
+            if (acc2 + s >= rem) { b2 = (uint32_t) b; break; }
+            acc2 += s;
+        }
+        int32_t * res = cand_gt;
+        int64_t n_res = 0;
+        for (int t = 0; t < nth; ++t) {
+            const int64_t t0 = std::min<int64_t>(dr * t, ne00);
+            const int32_t * eq = cand_eq + t0;
+            const int32_t   en = cnt_eq[t];
+            for (int32_t i = 0; i < en; ++i) {
+                const int32_t idx = eq[i];
+                const uint32_t mid = (ggml_topk_f32_to_ord(src_data[idx]) >> 10) & 0x7ffu;
+                if (mid > b2)       dst_data[out_n++] = idx;
+                else if (mid == b2) res[n_res++] = idx;
+            }
+        }
+        if (out_n < k) {
+            const int64_t need = k - out_n;
+            if (n_res > need) {
+                std::nth_element(res, res + need, res + n_res,
+                    [src_data](int32_t a, int32_t b) {
+                        return src_data[a] != src_data[b] ? (src_data[a] > src_data[b]) : (a < b);
+                    });
+            }
+            memcpy(dst_data + out_n, res, (size_t) need * sizeof(int32_t));
+        }
+    }
+}
+
 #if defined(__AVX512F__)
 // Wave11: Compile-time NC tile with BR=16-row L1D staging + 4-way SIMD horizontal reduce +
 // full 64B cache-line flush. Eliminates 3x pooled re-read at ne11=20 (Q38FN MTP D5 indexer)
