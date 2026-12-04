@@ -148,6 +148,52 @@ static inline void opt154_vec(const int64_t n, T * z, const T * x, const T * y, 
 }
 #endif
 
+// OPT-273: env-gated GGML_CPU_BINARY_BCAST_AVX512=1 (default OFF) -- AVX-512 BF16 binary ops
+// (bf16.bf16->bf16, bf16.f32->bf16, bf16.f32->f32) scalar broadcast (ne10 == 1); bit-exact
+// vs scalar GGML_FP32_TO_BF16 (RNE, NaN -> quiet (u>>16)|64).
+static bool ggml_cpu_binary_bcast_avx512_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_BINARY_BCAST_AVX512");
+        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+}
+
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+template <typename T> static inline __m512 opt273_load(const T * p, __mmask16 m);
+template <> inline __m512 opt273_load<float>(const float * p, __mmask16 m) { return _mm512_maskz_loadu_ps(m, p); }
+template <> inline __m512 opt273_load<ggml_bf16_t>(const ggml_bf16_t * p, __mmask16 m) {
+    return _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_maskz_loadu_epi16(m, p)), 16));
+}
+template <typename T> static inline void opt273_store(T * p, __m512 v, __mmask16 m);
+template <> inline void opt273_store<float>(float * p, __m512 v, __mmask16 m) { _mm512_mask_storeu_ps(p, m, v); }
+template <> inline void opt273_store<ggml_bf16_t>(ggml_bf16_t * p, __m512 v, __mmask16 m) {
+    const __m512i u   = _mm512_castps_si512(v);
+    const __m512i rne = _mm512_srli_epi32(_mm512_add_epi32(_mm512_add_epi32(u, _mm512_set1_epi32(0x7fff)),
+                            _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1))), 16);
+    const __m512i qn  = _mm512_or_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(64));
+    const __mmask16 nan = _mm512_cmp_ps_mask(v, v, _CMP_UNORD_Q);
+    _mm256_mask_storeu_epi16(p, m, _mm512_cvtepi32_epi16(_mm512_mask_blend_epi32(nan, rne, qn)));
+}
+template <float (*op)(float, float), typename src0_t, typename src1_t, typename dst_t>
+static inline void opt273_vec(const int64_t n, dst_t * z, const src0_t * x, const src1_t * y, const bool y_splat) {
+    const __m512 vsb = _mm512_set1_ps(y_splat ? type_conversion_table<src1_t>::to_f32(*y) : 0.0f);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m512 b = y_splat ? vsb : opt273_load<src1_t>(y + i, 0xFFFF);
+        opt273_store<dst_t>(z + i, opt154_vop<op>(opt273_load<src0_t>(x + i, 0xFFFF), b), 0xFFFF);
+    }
+    if (i < n) {
+        const __mmask16 m = (__mmask16) ((1u << (n - i)) - 1);
+        const __m512 b = y_splat ? vsb : opt273_load<src1_t>(y + i, m);
+        opt273_store<dst_t>(z + i, opt154_vop<op>(opt273_load<src0_t>(x + i, m), b), m);
+    }
+}
+#endif
+
 template <float (*op)(float, float), typename src0_t, typename src1_t, typename dst_t>
 static void apply_binary_op(const ggml_compute_params * params, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
@@ -196,6 +242,13 @@ static void apply_binary_op(const ggml_compute_params * params, ggml_tensor * ds
     const bool use_opt154 = opt154_types && !params->use_ref && is_src1_contiguous_rows && opt154_alias_ok &&
                             (ne10 == 1 || std::is_same_v<dst_t, ggml_fp16_t>) &&
                             ggml_cpu_binary_ops_avx512_enabled();
+    constexpr bool opt273_types = std::is_same_v<src0_t, ggml_bf16_t> &&
+                                  (std::is_same_v<src1_t, ggml_bf16_t> || std::is_same_v<src1_t, float>) &&
+                                  (std::is_same_v<dst_t, ggml_bf16_t> || std::is_same_v<dst_t, float>) &&
+                                  !(std::is_same_v<src1_t, ggml_bf16_t> && std::is_same_v<dst_t, float>);
+    // only exact same-shape aliasing of src1 with dst is elementwise-safe
+    const bool use_opt273 = opt273_types && !params->use_ref && ne10 == 1 && opt154_alias_ok &&
+                            ggml_cpu_binary_bcast_avx512_enabled();
 #endif
 
     for (int64_t t = split.t0; t < split.t1; ++t) {
@@ -239,6 +292,13 @@ static void apply_binary_op(const ggml_compute_params * params, ggml_tensor * ds
                         opt154_vec<op, dst_t>(c1 - c0, dst_ptr + r*ne10 + c0, src0_ptr + r*ne10 + c0, (const dst_t *) src1_ptr + c0, false);
                     }
                 }
+                continue;
+            }
+        }
+        if constexpr (opt273_types) {
+            if (use_opt273) {
+                // ne10 == 1: whole row uses one src1 scalar (contiguous BF16 is already auto-vectorized, ~1.1x only)
+                opt273_vec<op>(gc1 - gc0, dst_ptr + gc0, src0_ptr + gc0, src1_ptr, true);
                 continue;
             }
         }
