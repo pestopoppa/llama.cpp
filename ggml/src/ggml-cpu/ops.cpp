@@ -4431,6 +4431,40 @@ static void ggml_compute_forward_swiglu(
 
 // ggml_compute_forward_swiglu_oai
 
+// OPT-63: env-gated GGML_CPU_GLU_AVX512=1 (default OFF) AVX-512 SWIGLU_OAI row kernel.
+static bool ggml_cpu_glu_avx512_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_GLU_AVX512");
+        v = (e && atoi(e) != 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+#if defined(__AVX512F__)
+// NaN semantics match scalar std::min(x, limit) / std::clamp(y, -limit, limit) (NaN propagates).
+static inline void ggml_swiglu_oai_row_avx512(int nc, float * dst, const float * a, const float * b,
+                                              float alpha, float limit) {
+    const __m512 vlim  = _mm512_set1_ps(limit);
+    const __m512 vnlim = _mm512_set1_ps(-limit);
+    const __m512 vnalp = _mm512_set1_ps(-alpha);
+    const __m512 one   = _mm512_set1_ps(1.0f);
+    for (int k = 0; k < nc; k += 16) {
+        const int rem = nc - k;
+        const __mmask16 m = rem >= 16 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << rem) - 1u);
+        const __m512 x0 = _mm512_maskz_loadu_ps(m, a + k);
+        const __m512 y0 = _mm512_maskz_loadu_ps(m, b + k);
+        const __m512 x  = _mm512_min_ps(vlim, x0);                       // NaN x -> x
+        const __m512 y  = _mm512_min_ps(vlim, _mm512_max_ps(vnlim, y0)); // NaN y -> y
+        const __m512 e  = ggml_v_expf(_mm512_mul_ps(vnalp, x));
+        const __m512 g  = _mm512_div_ps(x, _mm512_add_ps(one, e));
+        _mm512_mask_storeu_ps(dst + k, m, _mm512_mul_ps(g, _mm512_add_ps(y, one)));
+    }
+}
+#endif
+
 static void ggml_compute_forward_swiglu_oai_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -4463,6 +4497,23 @@ static void ggml_compute_forward_swiglu_oai_f32(
     const float alpha = ggml_get_op_params_f32(dst, 2);
     const float limit = ggml_get_op_params_f32(dst, 3);
 
+    // OPT-63: vector path only when dst does not overlap any input (conservative in-place hazard guard).
+    bool use_avx512 = false;
+#if defined(__AVX512F__)
+    if (!params->use_ref && ggml_cpu_glu_avx512_enabled()) {
+        const char * d0 = (const char *) dst->data;
+        const char * d1 = d0 + ggml_nbytes(dst);
+        auto ok = [&](const ggml_tensor * t) {
+            if (!t) return true;
+            const char * s0 = (const char *) t->data;
+            const char * s1 = s0 + ggml_nbytes(t);
+            return d1 <= s0 || s1 <= d0;
+        };
+        use_avx512 = ok(src0) && ok(src1);
+    }
+#endif
+    GGML_UNUSED(use_avx512);
+
     // rows per thread
     const int dr = (nr + nth - 1)/nth;
 
@@ -4480,6 +4531,11 @@ static void ggml_compute_forward_swiglu_oai_f32(
             src1_p += swapped ? 0 : nc;
         }
 
+#if defined(__AVX512F__)
+        if (use_avx512) {
+            ggml_swiglu_oai_row_avx512(nc, dst_p, src0_p, src1_p, alpha, limit);
+        } else
+#endif
         for (int k = 0; k < nc; k++) {
             const float x = std::min(src0_p[k], limit);
             const float y = std::clamp(src1_p[k], -limit, limit);
