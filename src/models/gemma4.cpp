@@ -1,5 +1,8 @@
 #include "models.h"
 
+#include <atomic>
+#include <cstdlib>
+
 void llama_model_gemma4::load_arch_hparams(llama_model_loader & ml) {
     hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
     ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.is_swa_impl, hparams.n_layer());
@@ -290,10 +293,26 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
         // feed-forward network
         const bool is_moe_layer = model.layers[il].ffn_gate_inp != nullptr;
         if (is_moe_layer) {
+            // OPT-289: LLAMA_GEMMA4_SHARED_NORM=1 (default OFF -> graph below unchanged).
+            // ffn_norm, ffn_pre_norm_2 and the router all RMS-normalize the SAME attn_out with the
+            // SAME eps (f_norm_rms_eps), with no residual in between -> compute the bare RMS_NORM once
+            // and apply each branch's own weight. Saves 2 row-reduction passes per MoE layer.
+            static const std::atomic<int> shared_norm_env{[]() {
+                const char * e = std::getenv("LLAMA_GEMMA4_SHARED_NORM");
+                return (e && std::atoi(e) == 1) ? 1 : 0;
+            }()};
+            ggml_tensor * attn_out_rms = nullptr;
+            if (shared_norm_env.load(std::memory_order_relaxed) == 1) {
+                attn_out_rms = ggml_rms_norm(ctx0, attn_out, hparams.f_norm_rms_eps);
+                cb(attn_out_rms, "norm", il);
+            }
+
             // MLP (shared exp)
-            ggml_tensor * cur_mlp = build_norm(attn_out,
-                    model.layers[il].ffn_norm, nullptr,
-                    LLM_NORM_RMS, il);
+            ggml_tensor * cur_mlp = attn_out_rms
+                    ? ggml_mul(ctx0, attn_out_rms, model.layers[il].ffn_norm)
+                    : build_norm(attn_out,
+                        model.layers[il].ffn_norm, nullptr,
+                        LLM_NORM_RMS, il);
             cb(cur_mlp, "ffn_norm_1", il);
 
             cur_mlp = build_ffn(cur_mlp,
@@ -308,13 +327,15 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
             cb(cur_mlp, "ffn_mlp", il);
 
             // Expert FFN
-            ggml_tensor * cur_moe = build_norm(attn_out,
-                    model.layers[il].ffn_pre_norm_2, nullptr,
-                    LLM_NORM_RMS, il);
+            ggml_tensor * cur_moe = attn_out_rms
+                    ? ggml_mul(ctx0, attn_out_rms, model.layers[il].ffn_pre_norm_2)
+                    : build_norm(attn_out,
+                        model.layers[il].ffn_pre_norm_2, nullptr,
+                        LLM_NORM_RMS, il);
             cb(cur_moe, "ffn_norm_2", il);
 
             // custom MoE logits calculation (router operates on attn_out, not cur)
-            ggml_tensor * tmp = ggml_rms_norm(ctx0, attn_out, hparams.f_norm_rms_eps);
+            ggml_tensor * tmp = attn_out_rms ? attn_out_rms : ggml_rms_norm(ctx0, attn_out, hparams.f_norm_rms_eps);
             tmp = ggml_scale(ctx0, tmp, 1.0f / sqrtf((float) n_embd));
             tmp = ggml_mul(ctx0, tmp, model.layers[il].ffn_gate_inp_s);
             ggml_tensor * logits = build_lora_mm(model.layers[il].ffn_gate_inp, tmp); // [n_expert, n_tokens]
