@@ -1,6 +1,7 @@
 #include <atomic>
 #include "models.h"
 #include "deepseek4-fa-mask-capture.h"
+#include "deepseek41-engram-gate.h"
 
 #include "llama-kv-cache-dsv4.h"
 
@@ -466,6 +467,21 @@ ggml_tensor * llama_model_deepseek4::graph::build_engram(
 
     ggml_tensor * kv = ggml_mul_mat(ctx0, layer.engram_kv, flat); // [n_embd*(hc+1), n_tokens]
     cb(kv, "engram_kv", il);
+
+    // OPT-56: GGML_CPU_DS41_ENGRAM_GATE_FUSED=1 collapses key/val split + gate + write (~21 nodes)
+    // into one custom CPU node. Default OFF -> baseline graph below, unchanged.
+    static const std::atomic<int> engram_gate_fused_env{[]() {
+        const char * e = std::getenv("GGML_CPU_DS41_ENGRAM_GATE_FUSED");
+        return (e && std::atoi(e) == 1) ? 1 : 0;
+    }()};
+    if (engram_gate_fused_env.load(std::memory_order_relaxed) == 1) {
+        ggml_tensor * fused = ds41_engram_gate_fused_build(ctx0, h, kv,
+                layer.engram_q_norm, layer.engram_k_norm, inp->gate_mask, eps);
+        if (fused != nullptr) {
+            cb(fused, "engram_out", il);
+            return fused;
+        }
+    }
 
     // engram.py:354 splits [hc_mult*dim | dim]: hc_mult per-stream keys, then one shared value.
     ggml_tensor * key = ggml_cont(ctx0, ggml_view_3d(ctx0, kv,
