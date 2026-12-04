@@ -8258,6 +8258,81 @@ static inline bool ggml_cpu_moe_sig_route_head(const struct ggml_cgraph * g, int
         !ggml_cpu_disable_fusion && ggml_cpu_moe_sig_route_enabled() && ggml_cpu_moe_sig_route_match(g, node_n, NULL);
 }
 
+// OPT-164 (GGML_CPU_DS41_MLA_STORE_FUSE=1, default OFF): extend the Wave 21B ROPE+CONCAT match with the
+// trailing [VIEW/RESHAPE]* -> SET_ROWS(K_cache, cat_rows, idx) of the DS41 MLA compressed-latent store
+// (src/models/deepseek41.cpp comp_ctx->cpy_k, k_rot off).  The concat must have no consumer other than the
+// view chain (use_count 1, not OUTPUT), the chain must be a flat row-preserving alias of the contiguous
+// concat, and K_cache must not overlap any input.  Returns the SET_ROWS node index, or 0 for no match.
+static bool ggml_cpu_ds41_mla_store_fuse_enabled(void) {
+    static atomic_int v = -1;
+    int c = (int) atomic_load_explicit(&v, memory_order_relaxed);
+    if (c < 0) {
+        const char * env = getenv("GGML_CPU_DS41_MLA_STORE_FUSE");
+        c = (env != NULL && atoi(env) != 0) ? 1 : 0;
+        atomic_store_explicit(&v, c, memory_order_relaxed);
+    }
+    return c != 0;
+}
+
+static int ggml_cpu_ds41_mla_store_match(const struct ggml_cgraph * cgraph, const struct ggml_tensor * rope,
+        const struct ggml_tensor * nope, int c_idx) {
+    if (!ggml_cpu_ds41_mla_store_fuse_enabled()) {
+        return 0;
+    }
+    const struct ggml_tensor * cat = cgraph->nodes[c_idx];
+    if (ggml_node_get_use_count(cgraph, c_idx) != 1 ||
+        (cat->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+        !ggml_is_contiguous(cat) || cat->ne[0] > 1024) {
+        return 0;
+    }
+    const struct ggml_tensor * prev = cat;
+    int k = c_idx + 1;
+    for (; k < cgraph->n_nodes; ++k) {
+        const struct ggml_tensor * n = cgraph->nodes[k];
+        if (!ggml_op_is_empty(n->op)) {
+            break;
+        }
+        if (n->src[0] != prev) {
+            continue;   // unrelated no-op node (e.g. the K_cache reshape): nothing to compute
+        }
+        if ((n->op != GGML_OP_VIEW && n->op != GGML_OP_RESHAPE) ||
+            ggml_node_get_use_count(cgraph, k) != 1 || (n->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+            n->data != cat->data || !ggml_is_contiguous(n) ||
+            n->ne[0] != cat->ne[0] || ggml_nelements(n) != ggml_nelements(cat)) {
+            return 0;
+        }
+        prev = n;
+    }
+    if (k >= cgraph->n_nodes) {
+        return 0;
+    }
+    struct ggml_tensor * sr = cgraph->nodes[k];
+    const struct ggml_tensor * idx = sr->src[1];
+    const int64_t nr = ggml_nrows(cat);
+    if (sr->op != GGML_OP_SET_ROWS || sr->src[0] != prev || idx == NULL ||
+        (sr->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+        return 0;
+    }
+    if (prev->type != GGML_TYPE_F32 || prev->ne[1] != nr || prev->ne[2] != 1 || prev->ne[3] != 1 ||
+        (idx->type != GGML_TYPE_I64 && idx->type != GGML_TYPE_I32) || !ggml_is_contiguous(idx) ||
+        idx->ne[0] != nr || idx->ne[1] != 1 || idx->ne[2] != 1 || idx->ne[3] != 1) {
+        return 0;
+    }
+    if ((sr->type != GGML_TYPE_F32 && sr->type != GGML_TYPE_F16 &&
+         sr->type != GGML_TYPE_BF16 && sr->type != GGML_TYPE_Q8_0) ||
+        sr->ne[0] != cat->ne[0] || sr->ne[2] != 1 || sr->ne[3] != 1 ||
+        sr->ne[0] % ggml_blck_size(sr->type) != 0 || sr->nb[0] != ggml_type_size(sr->type) ||
+        sr->nb[1] < ggml_row_size(sr->type, sr->ne[0])) {
+        return 0;
+    }
+    if (ggml_cpu_mm_ranges_overlap(sr, nope) || ggml_cpu_mm_ranges_overlap(sr, rope->src[0]) ||
+        ggml_cpu_mm_ranges_overlap(sr, rope->src[1]) || ggml_cpu_mm_ranges_overlap(sr, idx) ||
+        (rope->src[2] && ggml_cpu_mm_ranges_overlap(sr, rope->src[2]))) {
+        return 0;
+    }
+    return k;
+}
+
 static int ggml_cpu_try_fuse_ops(
         const struct ggml_cgraph * cgraph,
         const int node_n,
@@ -9618,6 +9693,13 @@ static int ggml_cpu_try_fuse_ops(
                         cat->ne[1] == node->ne[1] && cat->ne[2] == node->ne[2] && cat->ne[3] == node->ne[3] &&
                         !ggml_cpu_mm_ranges_overlap(cat, nope) &&
                         !ggml_cpu_mm_ranges_overlap(cat, node->src[0])) {
+                        const int s_idx = ggml_cpu_ds41_mla_store_match(cgraph, node, nope, c_idx);
+                        if (s_idx > 0) {
+                            struct ggml_tensor * sr = cgraph->nodes[s_idx];
+                            ggml_compute_forward_rope_concat_set_rows_fused(
+                                params, node, nope, cat, sr, sr->src[1], node->op == GGML_OP_ROPE ? 1 : 0);
+                            return s_idx - node_n;
+                        }
                         ggml_compute_forward_rope_concat_fused(
                             params, node, nope, cat, node->op == GGML_OP_ROPE ? 1 : 0);
                         return c_idx - node_n;

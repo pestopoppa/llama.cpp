@@ -10372,6 +10372,87 @@ void ggml_compute_forward_rope_back(
     }
 }
 
+// OPT-35 (GGML_CPU_ROPE_CONCAT_AVX512=1, default OFF): OPT-20 AVX-512 rotate + cache bounded to MIN(ne0, n_dims)
+// (cache entries >= n_dims are never read: the tail is memcpy'd).
+static bool ggml_rope_concat_avx512_enabled() {
+#if defined(__AVX512F__)
+    static std::atomic<int> rc_avx512_cached{-1};
+    int rc_v = rc_avx512_cached.load(std::memory_order_relaxed);
+    if (rc_v < 0) {
+        const char * e = getenv("GGML_CPU_ROPE_CONCAT_AVX512");
+        rc_v = (e && strcmp(e, "1") == 0) ? 1 : 0;
+        rc_avx512_cached.store(rc_v, std::memory_order_relaxed);
+    }
+    return rc_v != 0;
+#else
+    return false;
+#endif
+}
+
+struct ggml_rope_concat_setup {
+    float freq_scale, ext_factor, attn_factor, theta_scale, sin_sign;
+    float corr_dims[2];
+    int n_dims, mode;
+    int64_t pe_ne0, nope_ne0, cache_ne0;
+    const float * freq_factors;
+    const int32_t * pos;
+    bool avx512;
+};
+
+static void ggml_rope_concat_setup_init(ggml_rope_concat_setup & st, const ggml_tensor * rope_node,
+        const ggml_tensor * nope_src, int forward) {
+    float freq_base, beta_fast, beta_slow;
+    st.n_dims            = ((const int32_t *) rope_node->op_params)[1];
+    st.mode              = ((const int32_t *) rope_node->op_params)[2];
+    const int n_ctx_orig = ((const int32_t *) rope_node->op_params)[4];
+    memcpy(&freq_base,      (const int32_t *) rope_node->op_params +  5, sizeof(float));
+    memcpy(&st.freq_scale,  (const int32_t *) rope_node->op_params +  6, sizeof(float));
+    memcpy(&st.ext_factor,  (const int32_t *) rope_node->op_params +  7, sizeof(float));
+    memcpy(&st.attn_factor, (const int32_t *) rope_node->op_params +  8, sizeof(float));
+    memcpy(&beta_fast,      (const int32_t *) rope_node->op_params +  9, sizeof(float));
+    memcpy(&beta_slow,      (const int32_t *) rope_node->op_params + 10, sizeof(float));
+    st.pe_ne0      = rope_node->ne[0];
+    st.nope_ne0    = nope_src->ne[0];
+    st.theta_scale = powf(freq_base, -2.0f / st.n_dims);
+    ggml_rope_yarn_corr_dims(st.n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, st.corr_dims);
+    st.freq_factors = rope_node->src[2] ? (const float *) rope_node->src[2]->data : nullptr;
+    st.sin_sign     = forward ? 1.0f : -1.0f;
+    st.pos          = (const int32_t *) rope_node->src[1]->data;
+    st.avx512       = ggml_rope_concat_avx512_enabled();
+    st.cache_ne0    = st.avx512 ? MIN(st.pe_ne0, (int64_t) st.n_dims) : st.pe_ne0;
+}
+
+static inline void ggml_rope_concat_cache(const ggml_rope_concat_setup & st, int64_t i2, float * cache) {
+    float corr_dims[2] = { st.corr_dims[0], st.corr_dims[1] };
+    ggml_rope_cache_init(st.pos[i2], st.freq_scale, st.freq_factors, corr_dims, st.cache_ne0,
+            st.ext_factor, st.attn_factor, cache, st.sin_sign, st.theta_scale);
+}
+
+// One output row: [nope_row | rope(pe_row)] -> dst_row (nope_ne0 + pe_ne0 floats).
+static inline void ggml_rope_concat_row(const ggml_rope_concat_setup & st, const float * cache,
+        const float * nope_row, const float * pe_row, float * dst_row) {
+    memcpy(dst_row, nope_row, (size_t) st.nope_ne0 * sizeof(float));
+    float * dst_pe = dst_row + st.nope_ne0;
+    const int n_dims = st.n_dims;
+#if defined(__AVX512F__)
+    if (st.avx512) {
+        if (st.mode == GGML_ROPE_TYPE_NORMAL) {
+            rotate_pairs_f32_avx512(n_dims, 1, cache, pe_row, dst_pe, 1);
+        } else {
+            rotate_pairs_f32_avx512(n_dims, n_dims / 2, cache, pe_row, dst_pe, 2);
+        }
+    } else
+#endif
+    if (st.mode == GGML_ROPE_TYPE_NORMAL) {
+        rotate_pairs<float>(n_dims, 1, cache, pe_row, dst_pe, 1);
+    } else {
+        rotate_pairs<float>(n_dims, n_dims / 2, cache, pe_row, dst_pe);
+    }
+    if (n_dims < st.pe_ne0) {
+        memcpy(dst_pe + n_dims, pe_row + n_dims, (size_t) (st.pe_ne0 - n_dims) * sizeof(float));
+    }
+}
+
 // Wave 21B (GGML_CPU_DS41_ROPE_CONCAT_FUSE): Pure-CPU fused ROPE[_BACK](pe) + CONCAT(nope, rope, dim=0)
 // Eliminates intermediate rope buffer R+W and 1 barrier per call (~128 barriers/tok on DS41).
 void ggml_compute_forward_rope_concat_fused(
@@ -10382,26 +10463,13 @@ void ggml_compute_forward_rope_concat_fused(
         int forward) {
 
     const ggml_tensor * src0 = rope_node->src[0];
-    const ggml_tensor * src1 = rope_node->src[1];
-    const ggml_tensor * src2 = rope_node->src[2];
 
-    float freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow;
-    const int n_dims     = ((const int32_t *) rope_node->op_params)[1];
-    const int mode       = ((const int32_t *) rope_node->op_params)[2];
-    const int n_ctx_orig = ((const int32_t *) rope_node->op_params)[4];
+    ggml_rope_concat_setup st;
+    ggml_rope_concat_setup_init(st, rope_node, nope_src, forward);
 
-    memcpy(&freq_base,   (const int32_t *) rope_node->op_params +  5, sizeof(float));
-    memcpy(&freq_scale,  (const int32_t *) rope_node->op_params +  6, sizeof(float));
-    memcpy(&ext_factor,  (const int32_t *) rope_node->op_params +  7, sizeof(float));
-    memcpy(&attn_factor, (const int32_t *) rope_node->op_params +  8, sizeof(float));
-    memcpy(&beta_fast,   (const int32_t *) rope_node->op_params +  9, sizeof(float));
-    memcpy(&beta_slow,   (const int32_t *) rope_node->op_params + 10, sizeof(float));
-
-    const int64_t pe_ne0   = rope_node->ne[0];
-    const int64_t nope_ne0 = nope_src->ne[0];
-    const int64_t ne1      = concat_dst->ne[1];
-    const int64_t ne2      = concat_dst->ne[2];
-    const int64_t ne3      = concat_dst->ne[3];
+    const int64_t ne1 = concat_dst->ne[1];
+    const int64_t ne2 = concat_dst->ne[2];
+    const int64_t ne3 = concat_dst->ne[3];
 
     const int ith = params->ith;
     const int nth = params->nth;
@@ -10410,33 +10478,8 @@ void ggml_compute_forward_rope_concat_fused(
     const int ir0 = dr * ith;
     const int ir1 = MIN(ir0 + dr, nr);
 
-    const float theta_scale = powf(freq_base, -2.0f / n_dims);
-    float corr_dims[2];
-    ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, corr_dims);
-
-    const float * freq_factors = src2 ? (const float *) src2->data : nullptr;
-    const float sin_sign = forward ? 1.0f : -1.0f;
-    const int32_t * pos = (const int32_t *) src1->data;
-
     float cache[512];
     int64_t last_i2 = -1;
-    const size_t nope_bytes = (size_t) nope_ne0 * sizeof(float);
-
-    // OPT-35 (GGML_CPU_ROPE_CONCAT_AVX512=1, default OFF): OPT-20 AVX-512 rotate + cache bounded to MIN(ne0, n_dims)
-    // (cache entries >= n_dims are never read: the tail is memcpy'd).
-#if defined(__AVX512F__)
-    static std::atomic<int> rc_avx512_cached{-1};
-    int rc_v = rc_avx512_cached.load(std::memory_order_relaxed);
-    if (rc_v < 0) {
-        const char * e = getenv("GGML_CPU_ROPE_CONCAT_AVX512");
-        rc_v = (e && strcmp(e, "1") == 0) ? 1 : 0;
-        rc_avx512_cached.store(rc_v, std::memory_order_relaxed);
-    }
-    const bool rc_avx512 = rc_v != 0;
-#else
-    const bool rc_avx512 = false;
-#endif
-    const int64_t cache_ne0 = rc_avx512 ? MIN(pe_ne0, (int64_t) n_dims) : pe_ne0;
 
     for (int ir = ir0; ir < ir1; ++ir) {
         const int64_t i3  = ir / (ne2 * ne1);
@@ -10445,7 +10488,7 @@ void ggml_compute_forward_rope_concat_fused(
         const int64_t i1  = rem - i2 * ne1;
 
         if (last_i2 != i2) {
-            ggml_rope_cache_init(pos[i2], freq_scale, freq_factors, corr_dims, cache_ne0, ext_factor, attn_factor, cache, sin_sign, theta_scale);
+            ggml_rope_concat_cache(st, i2, cache);
             last_i2 = i2;
         }
 
@@ -10453,26 +10496,70 @@ void ggml_compute_forward_rope_concat_fused(
         const float * pe_row   = (const float *) ((const char *) src0->data     + i3 * src0->nb[3]     + i2 * src0->nb[2]     + i1 * src0->nb[1]);
         float       * dst_row  = (float *)       ((char *)       concat_dst->data + i3 * concat_dst->nb[3] + i2 * concat_dst->nb[2] + i1 * concat_dst->nb[1]);
 
-        memcpy(dst_row, nope_row, nope_bytes);
+        ggml_rope_concat_row(st, cache, nope_row, pe_row, dst_row);
+    }
+}
 
-        float * dst_pe = dst_row + nope_ne0;
-#if defined(__AVX512F__)
-        if (rc_avx512) {
-            if (mode == GGML_ROPE_TYPE_NORMAL) {
-                rotate_pairs_f32_avx512(n_dims, 1, cache, pe_row, dst_pe, 1);
-            } else {
-                rotate_pairs_f32_avx512(n_dims, n_dims / 2, cache, pe_row, dst_pe, 2);
-            }
-        } else
-#endif
-        if (mode == GGML_ROPE_TYPE_NORMAL) {
-            rotate_pairs<float>(n_dims, 1, cache, pe_row, dst_pe, 1);
-        } else {
-            rotate_pairs<float>(n_dims, n_dims / 2, cache, pe_row, dst_pe);
+// OPT-164 (GGML_CPU_DS41_MLA_STORE_FUSE=1, default OFF): ROPE + CONCAT + [VIEW/RESHAPE] + SET_ROWS(K_cache).
+// Each flattened concat row r is built in a stack buffer (same per-row code as Wave 21B) and stored with
+// from_float into K_cache row idx[r] -- bit-identical to the unfused SET_ROWS (from_float is block/element-local).
+// Rows are owned by destination (idx % nth): every thread scans rows in order, so duplicate indices keep
+// sequential last-writer-wins semantics with no barrier and no concat scratch round-trip.
+void ggml_compute_forward_rope_concat_set_rows_fused(
+        const ggml_compute_params * params,
+        const ggml_tensor * rope_node,
+        const ggml_tensor * nope_src,
+        const ggml_tensor * concat_shape,
+        ggml_tensor * set_rows_dst,
+        const ggml_tensor * idxs,
+        int forward) {
+
+    const ggml_tensor * src0 = rope_node->src[0];
+
+    ggml_rope_concat_setup st;
+    ggml_rope_concat_setup_init(st, rope_node, nope_src, forward);
+
+    const int64_t ne1 = concat_shape->ne[1];
+    const int64_t ne2 = concat_shape->ne[2];
+    const int64_t ne3 = concat_shape->ne[3];
+    const int64_t nr  = ne1 * ne2 * ne3;
+    const int64_t nc  = set_rows_dst->ne[0];
+    const int64_t n_dst_rows = set_rows_dst->ne[1];
+
+    GGML_ASSERT(nc == st.nope_ne0 + st.pe_ne0 && nc <= 1024);
+
+    const int64_t ith = params->ith;
+    const int64_t nth = params->nth;
+    const bool idx64 = idxs->type == GGML_TYPE_I64;
+
+    ggml_from_float_t const from_float = ggml_get_type_traits_cpu(set_rows_dst->type)->from_float;
+
+    alignas(64) float row[1024 + 16];
+    float cache[512];
+    int64_t last_i2 = -1;
+
+    for (int64_t ir = 0; ir < nr; ++ir) {
+        const int64_t d = idx64 ? ((const int64_t *) idxs->data)[ir] : (int64_t) ((const int32_t *) idxs->data)[ir];
+        GGML_ASSERT(d >= 0 && d < n_dst_rows);
+        if (d % nth != ith) {
+            continue;
         }
-        if (n_dims < pe_ne0) {
-            memcpy(dst_pe + n_dims, pe_row + n_dims, (size_t) (pe_ne0 - n_dims) * sizeof(float));
+
+        const int64_t i3  = ir / (ne2 * ne1);
+        const int64_t rem = ir - i3 * (ne2 * ne1);
+        const int64_t i2  = rem / ne1;
+        const int64_t i1  = rem - i2 * ne1;
+
+        if (last_i2 != i2) {
+            ggml_rope_concat_cache(st, i2, cache);
+            last_i2 = i2;
         }
+
+        const float * nope_row = (const float *) ((const char *) nope_src->data + i3 * nope_src->nb[3] + i2 * nope_src->nb[2] + i1 * nope_src->nb[1]);
+        const float * pe_row   = (const float *) ((const char *) src0->data     + i3 * src0->nb[3]     + i2 * src0->nb[2]     + i1 * src0->nb[1]);
+
+        ggml_rope_concat_row(st, cache, nope_row, pe_row, row);
+        from_float(row, (char *) set_rows_dst->data + d * set_rows_dst->nb[1], nc);
     }
 }
 
