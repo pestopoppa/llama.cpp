@@ -1218,6 +1218,23 @@ ggml_tensor * llama_model_deepseek41::graph::build_compressed_attention(
     const int64_t n_raw    = raw_k->ne[2];
 
     const char * dump_fa_mask = std::getenv("AUTOKERNEL_DUMP_FA_MASK");
+    const char * prefill_gather_env = std::getenv("LLAMA_DSV41_PREFILL_SPARSE_GATHER");
+    const char * zero_concat = std::getenv("LLAMA_DSV41_ZERO_CONCAT");
+    const char * mqa512 = std::getenv("GGML_FA_MQA512");
+    const bool chunk_gather = prefill_gather_env && std::atoi(prefill_gather_env) == 1 &&
+            sparse && cparams.flash_attn && !(dump_fa_mask && dump_fa_mask[0]) &&
+            raw_mask->type == GGML_TYPE_F16 && inp_comp.kq_mask->type == GGML_TYPE_F16 &&
+            k_sel < n_comp && n_stream == 1 && ubatch.n_seqs_unq == 1 && nt > 32 &&
+            (!zero_concat || !zero_concat[0] || std::atoi(zero_concat) != 0) &&
+            (!mqa512 || !mqa512[0] || std::atoi(mqa512) != 0) &&
+            model->n_gpu_layers() == 0 &&
+            ((raw_k->type == GGML_TYPE_F16 && ggml_cpu_has_avx512() && ggml_cpu_has_f16c()) ||
+             (raw_k->type == GGML_TYPE_Q8_0 && ggml_cpu_has_avx512() && ggml_cpu_has_f16c() && ggml_cpu_has_avx512_vnni())) &&
+            n_embd_head == 512 && n_head >= 8 && (n_head % 8) == 0 && raw_k->ne[1] == 1 &&
+            fa_split_kv_override != 1 && hparams.f_max_alibi_bias == 0.0f && fa_sparse_topk == nullptr &&
+            q->type == GGML_TYPE_F32 && q->ne[3] == 1 && raw_k->ne[3] == 1 &&
+            raw_mask->ne[1] == nt && raw_mask->ne[2] == 1 && raw_mask->ne[3] == 1 &&
+            inp_comp.kq_mask->ne[1] == nt && inp_comp.kq_mask->ne[2] == 1 && inp_comp.kq_mask->ne[3] == 1;
     const bool gather = sparse && cparams.flash_attn &&
             !(dump_fa_mask && dump_fa_mask[0]) &&
             raw_mask->type == GGML_TYPE_F16 && inp_comp.kq_mask->type == GGML_TYPE_F16 &&
@@ -1225,7 +1242,43 @@ ggml_tensor * llama_model_deepseek41::graph::build_compressed_attention(
             ((n_stream == 1 && nt <= 32) || nt == n_stream);
 
     ggml_tensor * out = nullptr;
-    if (gather) {
+    if (chunk_gather) {
+        ggml_tensor *& sel = gather_sel_of[shared_topk_il];
+        if (!sel) {
+            GGML_ASSERT(n_comp <= (INT64_C(1) << 24));
+            ggml_tensor * ids = ggml_reshape_2d(ctx0, top_k, k_sel, nt);
+            ggml_tensor * ord = ggml_argsort(ctx0, ggml_cast(ctx0, ids, GGML_TYPE_F32), GGML_SORT_ORDER_ASC);
+            sel = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, ids, 1, k_sel, nt), ord), k_sel, nt);
+            cb(sel, "v41_comp_top_k_sorted", il);
+        }
+        const char * chunk_env = std::getenv("LLAMA_DSV41_PREFILL_SPARSE_CHUNK");
+        const int64_t chunk_sz = chunk_env ? std::max(1, std::min(32, std::atoi(chunk_env))) : 32;
+        ggml_tensor * src_rows = ggml_view_3d(ctx0, comp_k_full, n_embd_head, n_comp, 1,
+                comp_k_full->nb[2], comp_k_full->nb[3], 0);
+        for (int64_t start = 0; start < nt; start += chunk_sz) {
+            const int64_t count = std::min(chunk_sz, nt - start);
+            ggml_tensor * q_chunk = ggml_view_4d(ctx0, q, q->ne[0], q->ne[1], count, 1,
+                    q->nb[1], q->nb[2], q->nb[3], start*q->nb[2]);
+            ggml_tensor * sel_chunk = ggml_view_2d(ctx0, sel, k_sel, count, sel->nb[1], start*sel->nb[1]);
+            ggml_tensor * comp_k = ggml_get_rows(ctx0, src_rows, ggml_reshape_1d(ctx0, sel_chunk, k_sel*count));
+            if (comp_k->type != raw_k->type) {
+                comp_k = ggml_cast(ctx0, comp_k, raw_k->type);
+            }
+            ggml_tensor * comp_mask = ggml_view_3d(ctx0, inp_comp.kq_mask, 1, n_comp, count,
+                    inp_comp.kq_mask->nb[0], inp_comp.kq_mask->nb[1], start*inp_comp.kq_mask->nb[1]);
+            ggml_tensor * sel_mask = ggml_get_rows(ctx0, comp_mask, sel_chunk);
+            sel_mask = ggml_cast(ctx0, ggml_reshape_2d(ctx0, sel_mask, k_sel, count), GGML_TYPE_F16);
+            ggml_tensor * raw_mask_chunk = ggml_view_4d(ctx0, raw_mask, raw_mask->ne[0], 1, 1, count,
+                    raw_mask->nb[1], raw_mask->nb[1], raw_mask->nb[1], start*raw_mask->nb[1]);
+            fa_seg1_k = ggml_reshape_4d(ctx0, comp_k, n_embd_head, k_sel, 1, count);
+            fa_seg1_mask = sel_mask;
+            ggml_tensor * chunk_out = build_attn_mha(q_chunk, raw_k, raw_k, nullptr, raw_mask_chunk,
+                    layer.attn_sinks, nullptr, kq_scale, il);
+            fa_seg1_k = nullptr;
+            fa_seg1_mask = nullptr;
+            out = out ? ggml_concat(ctx0, out, chunk_out, 1) : chunk_out;
+        }
+    } else if (gather) {
         // DS41F #35c: sort top-k row ids once per index-selection owner (shared_topk_il: 2,8,14,20,24,28,32,36)
         // so FA sums gathered rows deterministically; note layers 24/28/32/36 share idx_src_il=20's indexer keys
         // but compute distinct top-k selections, so gather maps MUST be keyed by shared_topk_il, not idx_src_il.
