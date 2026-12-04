@@ -14,6 +14,8 @@
 #if defined IQK_IMPLEMENT && defined GGML_IQK_FLASH_ATTENTION
 
 #include <cstring>
+#include <atomic>
+#include <cstdlib>
 #include <type_traits>
 #include <vector>
 
@@ -31,6 +33,19 @@
 // clang-format off
 
 namespace {
+
+#if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
+inline bool iqk_fa_v_reg_tile_enabled() {
+    static std::atomic<int> cached{-1};
+    int enabled = cached.load(std::memory_order_relaxed);
+    if (enabled < 0) {
+        const char * value = std::getenv("GGML_IQK_FA_V_REG_TILE");
+        enabled = value && std::strcmp(value, "1") == 0;
+        cached.store(enabled, std::memory_order_relaxed);
+    }
+    return enabled == 1;
+}
+#endif
 
 struct BaseHelper {
     BaseHelper(const char * data, int stride) : data(data), block(data), stride(stride) {}
@@ -1004,6 +1019,35 @@ struct FlashQKV {
                 }
             }
         }
+#if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
+        if constexpr (std::is_same_v<VHelper, HelperQ80> && q_step >= 2 && q_step <= 4) {
+            if (iqk_fa_v_reg_tile_enabled()) {
+                for (int i = 0; i < D/F16::block_size; i += 2) {
+                    F16::Data a[q_step], b[q_step];
+                    for (int j = 0; j < q_step; ++j) {
+                        auto R = qkv_cache + D*j + F16::block_size*i;
+                        a[j] = F16::load(R);
+                        b[j] = F16::load(R + F16::block_size);
+                    }
+                    for (int l = 0; l < k_step; ++l) {
+                        F16::Data v0, v1;
+                        vh.load(l, i, v0, v1);
+                        for (int j = 0; j < q_step; ++j) {
+                            auto weight = F16::set1(fms.cache[k_step*j + l]);
+                            a[j] = F16::fmadd(a[j], v0, weight);
+                            b[j] = F16::fmadd(b[j], v1, weight);
+                        }
+                    }
+                    for (int j = 0; j < q_step; ++j) {
+                        auto R = qkv_cache + D*j + F16::block_size*i;
+                        F16::store(R, a[j]);
+                        F16::store(R + F16::block_size, b[j]);
+                    }
+                }
+                return;
+            }
+        }
+#endif
 #ifdef __AVX512F__
         if constexpr ((D/F16::block_size)%4 == 0) {
             F16::Data v[16];
