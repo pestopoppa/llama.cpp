@@ -8686,6 +8686,93 @@ static bool ggml_cpu_moe_sig_route_match(const struct ggml_cgraph * g, int node_
     return true;
 }
 
+// OPT-251: default-off ARGSORT -> VIEW(K) -> MOE_TOPK_NORM fusion.
+static int ggml_cpu_moe_smx_topk_enabled(void) {
+    static _Atomic int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_MOE_SOFTMAX_TOPK_FUSE");
+        v = (e != NULL && atoi(e) == 1) ? 1 : 0;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
+    }
+    return v;
+}
+
+static atomic_llong ggml_cpu_moe_smx_topk_hits = 0;
+long long ggml_cpu_moe_smx_topk_count(void);
+long long ggml_cpu_moe_smx_topk_count(void) {
+    return atomic_load_explicit(&ggml_cpu_moe_smx_topk_hits, memory_order_relaxed);
+}
+
+static void ggml_cpu_moe_smx_topk_views(const struct ggml_cgraph * g, bool setup) {
+    // Nested views can expose the unwritten sort tail, even outside this graph slice.
+    const struct ggml_hash_set * visited = &g->visited_hash_set;
+    for (size_t word = 0; word < ggml_bitset_size(visited->size); ++word) {
+        const ggml_bitset_t used = visited->used[word];
+        if (used == 0) {
+            continue;
+        }
+        for (size_t bit = 0; bit <= BITSET_MASK; ++bit) {
+            if ((used & (1u << bit)) == 0) {
+                continue;
+            }
+            const struct ggml_tensor * t = visited->keys[(word << BITSET_SHR) + bit];
+            struct ggml_tensor * base = t->view_src;
+            if (base && base->op == GGML_OP_ARGSORT && t->src[0] != base) {
+                if (setup) {
+                    base->flags |= GGML_CPU_TFLAG_MOE_SORT_TAIL;
+                } else {
+                    base->flags &= ~GGML_CPU_TFLAG_MOE_SORT_TAIL;
+                }
+            }
+        }
+    }
+}
+
+static bool ggml_cpu_moe_smx_topk_match(const struct ggml_cgraph * g, int node_n) {
+    const struct ggml_tensor * srt = g->nodes[node_n];
+    if (srt->op != GGML_OP_ARGSORT || node_n + 2 >= g->n_nodes) {
+        return false;
+    }
+    const struct ggml_tensor * lg = srt->src[0];
+    if (!lg || lg->type != GGML_TYPE_F32 || srt->type != GGML_TYPE_I32 ||
+        ggml_get_op_params_i32(srt, 0) != GGML_SORT_ORDER_DESC ||
+        !ggml_is_contiguous(lg) || !ggml_is_contiguous(srt) || srt->view_src != NULL ||
+        (srt->flags & GGML_CPU_TFLAG_MOE_SORT_TAIL) != 0 ||
+        lg->ne[0] < 2 || lg->ne[1] < 1 || lg->ne[2] != 1 || lg->ne[3] != 1 || !ggml_are_same_shape(lg, srt) ||
+        !ggml_cpu_msr_inner_ok(g, node_n, 1)) {
+        return false;
+    }
+    const struct ggml_tensor * ids = g->nodes[node_n + 1];
+    if (ids->op != GGML_OP_VIEW || ids->view_src != srt || ids->src[0] != srt || ids->view_offs != 0 ||
+        ids->type != GGML_TYPE_I32 || ids->ne[0] < 1 || ids->ne[0] > 64 || ids->ne[0] > lg->ne[0] ||
+        ids->ne[1] != lg->ne[1] || ids->ne[2] != 1 || ids->ne[3] != 1 ||
+        ids->nb[0] != sizeof(int32_t) || ids->nb[1] != srt->nb[1] || ids->data != srt->data) {
+        return false;
+    }
+    const struct ggml_tensor * w = g->nodes[node_n + 2];
+    if (w->op != GGML_OP_MOE_TOPK_NORM || w->src[0] != lg || w->src[1] != ids || w->type != GGML_TYPE_F32 ||
+        w->view_src != NULL || !ggml_is_contiguous(w) ||
+        w->ne[0] != 1 || w->ne[1] != ids->ne[0] || w->ne[2] != lg->ne[1] || w->ne[3] != 1) {
+        return false;
+    }
+    for (int i = node_n; i <= node_n + 2; ++i) {
+        if ((g->nodes[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            return false;
+        }
+    }
+    if (ggml_cpu_mm_ranges_overlap(srt, lg) || ggml_cpu_mm_ranges_overlap(w, lg) ||
+        ggml_cpu_mm_ranges_overlap(w, srt)) {
+        return false;
+    }
+    return true;
+}
+
+static inline bool ggml_cpu_moe_smx_topk_head(const struct ggml_cgraph * g, int node_n, bool use_ref) {
+    return g->nodes[node_n]->op == GGML_OP_ARGSORT && !use_ref && !ggml_cpu_disable_fusion &&
+        ggml_cpu_moe_smx_topk_enabled() && ggml_cpu_moe_smx_topk_match(g, node_n);
+}
+
 static inline bool ggml_cpu_moe_sig_route_head(const struct ggml_cgraph * g, int node_n, bool use_ref) {
     const struct ggml_tensor * n = g->nodes[node_n];
     return n->op == GGML_OP_UNARY && ggml_get_unary_op(n) == GGML_UNARY_OP_SIGMOID && !use_ref &&
@@ -10273,6 +10360,16 @@ static int ggml_cpu_try_fuse_ops(
         }
     }
 
+    // OPT-251: ARGSORT -> VIEW(K) -> MOE_TOPK_NORM SOFTMAX router -> one fused pass.
+    if (node->op == GGML_OP_ARGSORT && !params->use_ref && ggml_cpu_moe_smx_topk_enabled() &&
+        ggml_cpu_moe_smx_topk_match(cgraph, node_n)) {
+        ggml_compute_forward_moe_softmax_topk_fused(params, node, cgraph->nodes[node_n + 1], cgraph->nodes[node_n + 2]);
+        if (params->ith == 0) {
+            atomic_fetch_add_explicit(&ggml_cpu_moe_smx_topk_hits, 1, memory_order_relaxed);
+        }
+        return 2;
+    }
+
     // OPT-162: SIGMOID(+bias) MoE router chain -> one fused pass (see ggml_cpu_moe_sig_route_match).
     if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID &&
         !params->use_ref && ggml_cpu_moe_sig_route_enabled()) {
@@ -10871,6 +10968,16 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
                         if (skip_k) {
                             continue;
                         }
+                        if (k + 2 <= last && nk->op == GGML_OP_ARGSORT &&
+                            ggml_cpu_moe_smx_topk_head(cgraph, k, cplan->use_ref)) {
+                            ggml_compute_forward_moe_softmax_topk_fused(&sp, nk, cgraph->nodes[k + 1], cgraph->nodes[k + 2]);
+                            atomic_fetch_add_explicit(&ggml_cpu_moe_smx_topk_hits, 1, memory_order_relaxed);
+#ifdef GGML_CPU_PROF
+                            solo_n++;
+#endif
+                            k += 2;
+                            continue;
+                        }
                         ggml_compute_forward(&sp, nk);
 #ifdef GGML_CPU_PROF
                         solo_n++;
@@ -11367,6 +11474,11 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         }
     }
 
+    const bool moe_smx_topk = !cplan->use_ref && !ggml_cpu_disable_fusion && ggml_cpu_moe_smx_topk_enabled();
+    if (moe_smx_topk) {
+        ggml_cpu_moe_smx_topk_views(cgraph, true);
+    }
+
 #ifdef GGML_USE_OPENMP
     if (n_threads > 1) {
         #pragma omp parallel num_threads(n_threads)
@@ -11406,6 +11518,10 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 
     // don't leave affinity set on the main thread
     clear_numa_thread_affinity();
+
+    if (moe_smx_topk) {
+        ggml_cpu_moe_smx_topk_views(cgraph, false);
+    }
 
     ggml_cpu_hc_fuse_teardown(threadpool->hc_plan);
     threadpool->hc_plan = NULL;

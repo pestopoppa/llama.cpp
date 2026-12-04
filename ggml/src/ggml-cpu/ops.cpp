@@ -2615,6 +2615,58 @@ void ggml_compute_forward_mean_d1(
 // the sum clamped at 6.103515625e-5 (F16 min). Matches the decomposed
 // soft_max -> get_rows -> sum_rows -> clamp -> div chain bit for bit:
 // same max, same sequential exp/sum accumulation, same exact /.
+static void ggml_moe_topk_norm_row_f32(const float * lp, const int32_t * ip, int64_t n_expert, int64_t n_used,
+                                       char * drow, size_t nb1_dst) {
+    float maxv = -INFINITY;
+    int64_t e0 = 0;
+#if defined(__AVX512F__)
+    // max is order-independent => vectorizing it is bit-exact
+    if (n_expert >= 16) {
+        __m512 vm = _mm512_set1_ps(-INFINITY);
+        for (; e0 + 16 <= n_expert; e0 += 16) {
+            vm = _mm512_max_ps(vm, _mm512_loadu_ps(lp + e0));
+        }
+        maxv = _mm512_reduce_max_ps(vm);
+    }
+#endif
+    for (int64_t e = e0; e < n_expert; e++) {
+        maxv = MAX(maxv, lp[e]);
+    }
+
+    // exp is computed once per expert (same expf, same sequential sum order => bit-identical) and reused
+    // for the selected entries instead of calling expf again.
+    constexpr int64_t EXP_CACHE_MAX = 1024;
+    float exp_cache[EXP_CACHE_MAX];
+    const bool use_cache = n_expert <= EXP_CACHE_MAX;
+
+    float sum = 0.0f;
+    if (use_cache) {
+        for (int64_t e = 0; e < n_expert; e++) {
+            const float x = expf(lp[e] - maxv);
+            exp_cache[e] = x;
+            sum += x;
+        }
+    } else {
+        for (int64_t e = 0; e < n_expert; e++) {
+            sum += expf(lp[e] - maxv);
+        }
+    }
+
+    float wsum = 0.0f;
+    for (int64_t j = 0; j < n_used; j++) {
+        const float ex = use_cache ? exp_cache[ip[j]] : expf(lp[ip[j]] - maxv);
+        const float w = ex / sum;
+        *(float *) ((char *) drow + j*nb1_dst) = w;
+        wsum += w;
+    }
+
+    const float s = MAX(wsum, 6.103515625e-5f);
+    for (int64_t j = 0; j < n_used; j++) {
+        float * wj = (float *) ((char *) drow + j*nb1_dst);
+        *wj /= s;
+    }
+}
+
 static void ggml_compute_forward_moe_topk_norm_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -2647,55 +2699,7 @@ static void ggml_compute_forward_moe_topk_norm_f32(
     for (int64_t it = t0; it < t1; it++) {
         const float   * lp = (const float *) ((const char *) logits->data  + it*nb1_logits);
         const int32_t * ip = (const int32_t *) ((const char *) indices->data + it*nb1_indices);
-
-        float maxv = -INFINITY;
-        int64_t e0 = 0;
-#if defined(__AVX512F__)
-        // max is order-independent => vectorizing it is bit-exact
-        if (n_expert >= 16) {
-            __m512 vm = _mm512_set1_ps(-INFINITY);
-            for (; e0 + 16 <= n_expert; e0 += 16) {
-                vm = _mm512_max_ps(vm, _mm512_loadu_ps(lp + e0));
-            }
-            maxv = _mm512_reduce_max_ps(vm);
-        }
-#endif
-        for (int64_t e = e0; e < n_expert; e++) {
-            maxv = MAX(maxv, lp[e]);
-        }
-
-        // exp is computed once per expert (same expf, same sequential sum order => bit-identical) and reused
-        // for the selected entries instead of calling expf again.
-        constexpr int64_t EXP_CACHE_MAX = 1024;
-        float exp_cache[EXP_CACHE_MAX];
-        const bool use_cache = n_expert <= EXP_CACHE_MAX;
-
-        float sum = 0.0f;
-        if (use_cache) {
-            for (int64_t e = 0; e < n_expert; e++) {
-                const float x = expf(lp[e] - maxv);
-                exp_cache[e] = x;
-                sum += x;
-            }
-        } else {
-            for (int64_t e = 0; e < n_expert; e++) {
-                sum += expf(lp[e] - maxv);
-            }
-        }
-
-        float wsum = 0.0f;
-        for (int64_t j = 0; j < n_used; j++) {
-            const float ex = use_cache ? exp_cache[ip[j]] : expf(lp[ip[j]] - maxv);
-            const float w = ex / sum;
-            *(float *) ((char *) dst->data + j*nb1_dst + it*nb2_dst) = w;
-            wsum += w;
-        }
-
-        const float s = MAX(wsum, 6.103515625e-5f);
-        for (int64_t j = 0; j < n_used; j++) {
-            float * wj = (float *) ((char *) dst->data + j*nb1_dst + it*nb2_dst);
-            *wj /= s;
-        }
+        ggml_moe_topk_norm_row_f32(lp, ip, n_expert, n_used, (char *) dst->data + it*nb2_dst, nb1_dst);
     }
 }
 
@@ -13972,6 +13976,106 @@ struct cmp_argsort {
     }
 };
 
+static bool ggml_cpu_argsort_radix_on(void) {
+    static const bool on = []() {
+        const char * s = getenv("GGML_CPU_ARGSORT_RADIX");
+        return s == nullptr || atoi(s) != 0;
+    }();
+    return on;
+}
+
+#if defined(__AVX512F__)
+static std::atomic<int> ggml_cpu_argsort_avx512_cached{-1};
+#endif
+
+// one row of the stock F32 argsort (shared by ARGSORT and the OPT-251 fused router; identical code path)
+static void ggml_argsort_f32_row(const float * src, int32_t * dst, int64_t ne0, ggml_sort_order order,
+                                 bool argsort_avx512, bool argsort_radix_on) {
+    GGML_UNUSED(argsort_avx512);
+#if defined(__AVX512F__)
+    if (argsort_avx512 &&
+        ggml_argsort_f32_avx512(src, dst, ne0, order == GGML_SORT_ORDER_DESC)) {
+        return;
+    }
+#endif
+
+    // Wave 23C: branchless 8-bit LSB radix sort on (order_preserving_f32_key, idx) for router-sized rows (32..1024).
+    if (argsort_radix_on && ne0 >= 32 && ne0 <= 1024 &&
+        (order == GGML_SORT_ORDER_ASC || order == GGML_SORT_ORDER_DESC)) {
+        uint64_t buf0[1024];
+        uint64_t buf1[1024];
+        bool has_nan = false;
+        uint32_t k_or  = 0u;
+        uint32_t k_and = 0xFFFFFFFFu;
+        const uint32_t desc_mask = (order == GGML_SORT_ORDER_DESC) ? 0xFFFFFFFFu : 0u;
+        for (int64_t j = 0; j < ne0; ++j) {
+            uint32_t u;
+            memcpy(&u, src + j, sizeof(uint32_t));
+            if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+                has_nan = true;
+                break;
+            }
+            if (u == 0x80000000u) {
+                u = 0u; // canonicalize -0.0f to +0.0f
+            }
+            const uint32_t flip = (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+            const uint32_t key  = flip ^ desc_mask;
+            k_or  |= key;
+            k_and &= key;
+            buf0[j] = ((uint64_t) key << 32) | (uint32_t) j;
+        }
+        if (!has_nan) {
+            const uint32_t k_diff = k_or ^ k_and;
+            uint64_t * src_buf = buf0;
+            uint64_t * dst_buf = buf1;
+            for (int p = 0; p < 4; ++p) {
+                const int shift = 32 + p * 8;
+                if (((k_diff >> (p * 8)) & 0xFFu) == 0u) {
+                    continue;
+                }
+                uint16_t cnt[256] = {};
+                for (int64_t j = 0; j < ne0; ++j) {
+                    cnt[(src_buf[j] >> shift) & 0xFFu]++;
+                }
+                uint16_t sum = 0;
+                for (int b = 0; b < 256; ++b) {
+                    const uint16_t c = cnt[b];
+                    cnt[b] = sum;
+                    sum += c;
+                }
+                for (int64_t j = 0; j < ne0; ++j) {
+                    const uint64_t v = src_buf[j];
+                    dst_buf[cnt[(v >> shift) & 0xFFu]++] = v;
+                }
+                uint64_t * tmp = src_buf;
+                src_buf = dst_buf;
+                dst_buf = tmp;
+            }
+            for (int64_t j = 0; j < ne0; ++j) {
+                dst[j] = (int32_t) (src_buf[j] & 0xFFFFFFFFu);
+            }
+            return;
+        }
+    }
+
+    for (int64_t j = 0; j < ne0; j++) {
+        dst[j] = j;
+    }
+
+    switch (order) {
+        case GGML_SORT_ORDER_ASC:
+            std::sort(dst, dst + ne0, cmp_argsort<GGML_SORT_ORDER_ASC>{src});
+            break;
+
+        case GGML_SORT_ORDER_DESC:
+            std::sort(dst, dst + ne0, cmp_argsort<GGML_SORT_ORDER_DESC>{src});
+            break;
+
+        default:
+            GGML_ABORT("invalid sort order");
+    }
+}
+
 static void ggml_compute_forward_argsort_f32(
     const ggml_compute_params * params,
     ggml_tensor * dst) {
@@ -13989,106 +14093,19 @@ static void ggml_compute_forward_argsort_f32(
 
     ggml_sort_order order = (ggml_sort_order) ggml_get_op_params_i32(dst, 0);
 
-    static const bool argsort_radix_on = []() {
-        const char * s = getenv("GGML_CPU_ARGSORT_RADIX");
-        return s == nullptr || atoi(s) != 0;
-    }();
-
+    const bool argsort_radix_on = ggml_cpu_argsort_radix_on();
+    bool argsort_avx512 = false;
 #if defined(__AVX512F__)
     // OPT-155: AVX-512 bitonic network on (key<<32|idx) u64; bit-identical to the stable radix path.
-    static std::atomic<int> argsort_avx512_cached{-1};
-    const bool argsort_avx512 = ne0 <= 512 && !params->use_ref &&
+    argsort_avx512 = ne0 <= 512 && !params->use_ref &&
         (order == GGML_SORT_ORDER_ASC || order == GGML_SORT_ORDER_DESC) &&
-        ggml_opt_enabled(argsort_avx512_cached, "GGML_CPU_ARGSORT_AVX512");
+        ggml_opt_enabled(ggml_cpu_argsort_avx512_cached, "GGML_CPU_ARGSORT_AVX512");
 #endif
 
     for (int64_t i = ith; i < nr; i += nth) {
         const float * src_data = (float *)((char *) src0->data + i*nb01);
-
         int32_t * dst_data = (int32_t *)((char *) dst->data + i*nb1);
-
-#if defined(__AVX512F__)
-        if (argsort_avx512 &&
-            ggml_argsort_f32_avx512(src_data, dst_data, ne0, order == GGML_SORT_ORDER_DESC)) {
-            continue;
-        }
-#endif
-
-        // Wave 23C: branchless 8-bit LSB radix sort on (order_preserving_f32_key, idx) for router-sized rows (32..1024).
-        if (argsort_radix_on && ne0 >= 32 && ne0 <= 1024 &&
-            (order == GGML_SORT_ORDER_ASC || order == GGML_SORT_ORDER_DESC)) {
-            uint64_t buf0[1024];
-            uint64_t buf1[1024];
-            bool has_nan = false;
-            uint32_t k_or  = 0u;
-            uint32_t k_and = 0xFFFFFFFFu;
-            const uint32_t desc_mask = (order == GGML_SORT_ORDER_DESC) ? 0xFFFFFFFFu : 0u;
-            for (int64_t j = 0; j < ne0; ++j) {
-                uint32_t u;
-                memcpy(&u, src_data + j, sizeof(uint32_t));
-                if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
-                    has_nan = true;
-                    break;
-                }
-                if (u == 0x80000000u) {
-                    u = 0u; // canonicalize -0.0f to +0.0f
-                }
-                const uint32_t flip = (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
-                const uint32_t key  = flip ^ desc_mask;
-                k_or  |= key;
-                k_and &= key;
-                buf0[j] = ((uint64_t) key << 32) | (uint32_t) j;
-            }
-            if (!has_nan) {
-                const uint32_t k_diff = k_or ^ k_and;
-                uint64_t * src_buf = buf0;
-                uint64_t * dst_buf = buf1;
-                for (int p = 0; p < 4; ++p) {
-                    const int shift = 32 + p * 8;
-                    if (((k_diff >> (p * 8)) & 0xFFu) == 0u) {
-                        continue;
-                    }
-                    uint16_t cnt[256] = {};
-                    for (int64_t j = 0; j < ne0; ++j) {
-                        cnt[(src_buf[j] >> shift) & 0xFFu]++;
-                    }
-                    uint16_t sum = 0;
-                    for (int b = 0; b < 256; ++b) {
-                        const uint16_t c = cnt[b];
-                        cnt[b] = sum;
-                        sum += c;
-                    }
-                    for (int64_t j = 0; j < ne0; ++j) {
-                        const uint64_t v = src_buf[j];
-                        dst_buf[cnt[(v >> shift) & 0xFFu]++] = v;
-                    }
-                    uint64_t * tmp = src_buf;
-                    src_buf = dst_buf;
-                    dst_buf = tmp;
-                }
-                for (int64_t j = 0; j < ne0; ++j) {
-                    dst_data[j] = (int32_t) (src_buf[j] & 0xFFFFFFFFu);
-                }
-                continue;
-            }
-        }
-
-        for (int64_t j = 0; j < ne0; j++) {
-            dst_data[j] = j;
-        }
-
-        switch (order) {
-            case GGML_SORT_ORDER_ASC:
-                std::sort(dst_data, dst_data + ne0, cmp_argsort<GGML_SORT_ORDER_ASC>{src_data});
-                break;
-
-            case GGML_SORT_ORDER_DESC:
-                std::sort(dst_data, dst_data + ne0, cmp_argsort<GGML_SORT_ORDER_DESC>{src_data});
-                break;
-
-            default:
-                GGML_ABORT("invalid sort order");
-        }
+        ggml_argsort_f32_row(src_data, dst_data, ne0, order, argsort_avx512, argsort_radix_on);
     }
 }
 
@@ -14107,6 +14124,103 @@ void ggml_compute_forward_argsort(
             {
                 GGML_ABORT("fatal error");
             }
+    }
+}
+
+// Stable top-K (value DESC, index ASC, signed zeros equal), then the stock normalization.
+// Unsupported sorting modes and NaN rows retain the stock argsort path and its tie order.
+void ggml_compute_forward_moe_softmax_topk_fused(
+        const ggml_compute_params * params,
+        ggml_tensor * srt,
+        ggml_tensor * ids,
+        ggml_tensor * w_dst) {
+    const ggml_tensor * logits = srt->src[0];
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t E = logits->ne[0];
+    const int64_t T = logits->ne[1];
+    const int64_t K = ids->ne[0];
+
+    const bool radix_on = ggml_cpu_argsort_radix_on();
+    bool argsort_avx512 = false;
+#if defined(__AVX512F__)
+    argsort_avx512 = E <= 512 && !params->use_ref &&
+        ggml_opt_enabled(ggml_cpu_argsort_avx512_cached, "GGML_CPU_ARGSORT_AVX512");
+#endif
+    const bool fast = radix_on && E >= 32 && E <= 1024 && K <= 64;
+    // Integer keys preserve subnormal ordering under caller-controlled flush modes.
+    const auto sort_key = [](const float * p) {
+        uint32_t u;
+        memcpy(&u, p, sizeof(u));
+        if (u == 0x80000000u) {
+            u = 0;
+        }
+        return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+    };
+
+    for (int64_t t = ith; t < T; t += nth) {
+        const float * lp  = (const float *) ((const char *) logits->data + (size_t) t * logits->nb[1]);
+        int32_t     * out = (int32_t *) ((char *) srt->data + (size_t) t * srt->nb[1]);
+
+        bool done = false;
+        if (fast) {
+            uint32_t tv[64];
+            int32_t ti[64];
+            bool has_nan = false;
+            int64_t e = 0;
+            for (; e < K; ++e) {
+                const uint32_t v = sort_key(lp + e);
+                if (v > 0xFF800000u || v < 0x007FFFFFu) { has_nan = true; break; }
+                int64_t j = e;
+                while (j > 0 && tv[j - 1] < v) {
+                    tv[j] = tv[j - 1]; ti[j] = ti[j - 1]; --j;
+                }
+                tv[j] = v; ti[j] = (int32_t) e;
+            }
+#define OPT251_INSERT(EE) do { \
+                const uint32_t v_ = sort_key(lp + (EE)); \
+                if (v_ > tv[K - 1]) { \
+                    int64_t j_ = K - 1; \
+                    while (j_ > 0 && tv[j_ - 1] < v_) { tv[j_] = tv[j_ - 1]; ti[j_] = ti[j_ - 1]; --j_; } \
+                    tv[j_] = v_; ti[j_] = (int32_t) (EE); \
+                } \
+            } while (0)
+#if defined(__AVX512F__)
+            for (; !has_nan && e + 16 <= E; e += 16) {
+                __m512i u = _mm512_loadu_si512(lp + e);
+                const __m512i sign = _mm512_set1_epi32((int) 0x80000000u);
+                if (_mm512_cmpgt_epu32_mask(_mm512_and_si512(u, _mm512_set1_epi32(0x7FFFFFFF)),
+                                            _mm512_set1_epi32(0x7F800000))) { has_nan = true; break; }
+                u = _mm512_mask_mov_epi32(u, _mm512_cmpeq_epi32_mask(u, sign), _mm512_setzero_si512());
+                const __m512i key = _mm512_mask_xor_epi32(_mm512_xor_si512(u, sign),
+                    _mm512_test_epi32_mask(u, sign), u, _mm512_set1_epi32(-1));
+                unsigned msk = (unsigned) _mm512_cmpgt_epu32_mask(key, _mm512_set1_epi32((int) tv[K - 1]));
+                while (msk) {
+                    const int b = __builtin_ctz(msk);
+                    msk &= msk - 1;
+                    OPT251_INSERT(e + b);
+                }
+            }
+#endif
+            for (; !has_nan && e < E; ++e) {
+                const uint32_t key = sort_key(lp + e);
+                if (key > 0xFF800000u || key < 0x007FFFFFu) { has_nan = true; break; }
+                OPT251_INSERT(e);
+            }
+#undef OPT251_INSERT
+            if (!has_nan) {
+                memcpy(out, ti, (size_t) K * sizeof(int32_t));
+                done = true;
+            }
+        }
+        if (!done) {
+            ggml_argsort_f32_row(lp, out, E, GGML_SORT_ORDER_DESC, argsort_avx512, radix_on);
+        }
+
+        const int32_t * ip = (const int32_t *) ((const char *) ids->data + (size_t) t * ids->nb[1]);
+        ggml_moe_topk_norm_row_f32(lp, ip, E, K, (char *) w_dst->data + (size_t) t * w_dst->nb[2], w_dst->nb[1]);
     }
 }
 

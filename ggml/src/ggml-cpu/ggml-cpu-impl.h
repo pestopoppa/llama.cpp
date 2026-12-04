@@ -541,6 +541,7 @@ void ggml_barrier(struct ggml_threadpool * tp);
 // AK-CPU-CONV-STATE-FWD (GGML_CONV_STATE_FWD, default off): CPU-private tensor flag bits set for the
 // duration of one ggml_graph_compute. CONV_SKIP marks a conv-state GET_ROWS whose rows the CONCAT reads
 // straight from the cache; CONV_FWD marks that CONCAT.
+#define GGML_CPU_TFLAG_MOE_SORT_TAIL (1 << 24)
 #define GGML_CPU_TFLAG_CONV_SKIP (1 << 25)
 #define GGML_CPU_TFLAG_CONV_FWD  (1 << 26)
 #define GGML_CPU_TFLAG_HC_SKIP   (1 << 27)
