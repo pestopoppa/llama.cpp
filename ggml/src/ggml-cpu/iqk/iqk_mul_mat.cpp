@@ -340,7 +340,7 @@ struct MulMat {
         }
     }
     static bool prepare(int typeA, int typeB, int ne00, MulMat& mm, int Ny);
-    static inline ggml_type is_dequant_better(ggml_type type, int nrc_y) {
+    static inline ggml_type is_dequant_better(ggml_type type, int nrc_y, int typeB = GGML_TYPE_Q8_2_X4) {
         // INF-70: the GGML_IQK_DEQUANT=0 kill-switch must gate BOTH SIMD arms, not just
         // __AVX2__. Lifted above the #ifdef so there is exactly one guard, no duplication.
         if (!iqk_dequant_enabled()) return type;
@@ -352,7 +352,7 @@ struct MulMat {
 #endif
 #if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
         // Requantization only amortizes at large batches; Q6_K already has a fast R8 converter.
-        if (nrc_y >= 256 && iqk_kq_prefill_r16u_enabled() &&
+        if (typeB == GGML_TYPE_Q8_2_X4 && nrc_y >= 256 && iqk_kq_prefill_r16u_enabled() &&
             (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K)) {
             return GGML_TYPE_Q8_0_R16U;
         }
@@ -387,8 +387,8 @@ struct MulMat {
             // iqk port: dequant/repack path RE-ENABLED — the crash was an OOB type_traits[]
             // read from passing these ik-only dequant targets to v6's ggml_row_size; fixed
             // by routing the dequant row-size through iqk_row_size() (see call sites below).
-            case GGML_TYPE_Q4_K   : return nrc_y >= 32 ? GGML_TYPE_Q8_1    : type;
-            case GGML_TYPE_Q5_K   : return nrc_y >= 32 ? GGML_TYPE_Q8_1    : type;
+            case GGML_TYPE_Q4_K   : return nrc_y >= 32 ? (typeB == GGML_TYPE_Q8_2_X4 ? GGML_TYPE_Q8_1 : q8_k_type) : type;
+            case GGML_TYPE_Q5_K   : return nrc_y >= 32 ? (typeB == GGML_TYPE_Q8_2_X4 ? GGML_TYPE_Q8_1 : q8_k_type) : type;
             case GGML_TYPE_Q6_K   : return nrc_y >= 64 ? GGML_TYPE_Q8_0_R8 : type;
             case GGML_TYPE_IQ2_KS : return nrc_y >= 32 ? q8_k_type : type;
             case GGML_TYPE_IQ2_K  : return nrc_y >= 32 ? q8_k_type : type;
@@ -813,7 +813,7 @@ static bool iqk_mul_mat_impl(long Nx, long Ny, long ne00,
     int npt = (Nx + nth - 1)/nth;
 
     auto etypeA = ggml_type(typeA);
-    if (auto dequant_type = MulMat::is_dequant_better(etypeA, Ny); !rowexact && npt >= 16 &&
+    if (auto dequant_type = MulMat::is_dequant_better(etypeA, Ny, typeB); !rowexact && npt >= 16 &&
              dequant_type != etypeA && MulMat::prepare(dequant_type, typeB, ne00, mm, Ny) &&
              Nx%MulMat::num_rows(ggml_type(dequant_type)) == 0) {
 
@@ -1020,7 +1020,7 @@ extern "C" IQK_API bool iqk_mul_mat_moe(long Nx, long Ny, long ne00, int ne11,
     auto etypeA = ggml_type(typeA);
     //auto etypeB = ggml_type(typeB);
     // INF-70 GDN-ROWEXACT: the small-batch exact mode stays on the direct-kernel (Ny=1) path
-    auto dequant_type = allow_rowexact ? etypeA : MulMat::is_dequant_better(etypeA, Ny);
+    auto dequant_type = allow_rowexact ? etypeA : MulMat::is_dequant_better(etypeA, Ny, typeB);
     //if (etypeB != GGML_TYPE_F32) {
     //    if (ith == 0) printf("%s: typeA = %s, typeB = %s, dequant_type = %s\n", __func__, ggml_type_name(etypeA), ggml_type_name(etypeB), ggml_type_name(dequant_type));
     //}
@@ -1104,7 +1104,7 @@ extern "C" IQK_API bool iqk_mul_mat_moe_rows(long Nx, long Ny, long ne00, int ne
     assert(row_mapping != nullptr);
 
     auto etypeA = ggml_type(typeA);
-    if (MulMat::is_dequant_better(etypeA, Ny) != etypeA) {
+    if (MulMat::is_dequant_better(etypeA, Ny, typeB) != etypeA) {
         return false;
     }
 
@@ -1144,7 +1144,7 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int n
     MulMat mm;
 
     auto etypeA = ggml_type(typeA);
-    if (auto dequant_type = (Ny > 1 && Ny <= iqk_rowexact_n()) ? etypeA : MulMat::is_dequant_better(etypeA, Ny); dequant_type != etypeA) {
+    if (auto dequant_type = (Ny > 1 && Ny <= iqk_rowexact_n()) ? etypeA : MulMat::is_dequant_better(etypeA, Ny, typeB); dequant_type != etypeA) {
         if (MulMat::prepare(dequant_type, typeB, ne00, mm, Ny)) {
 
             constexpr int k_x_step = 64;
@@ -1294,7 +1294,7 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate_rows(
     }
 
     auto etypeA = ggml_type(typeA);
-    if (MulMat::is_dequant_better(etypeA, Ny) != etypeA) {
+    if (MulMat::is_dequant_better(etypeA, Ny, typeB) != etypeA) {
         return false;
     }
 
