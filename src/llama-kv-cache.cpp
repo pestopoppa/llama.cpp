@@ -57,6 +57,21 @@ static bool kv_kshift_fast_enabled() {
     return value == 1;
 }
 
+// OPT-284: for a single ubatch, prepare() only needs the find_slot() result on the current state.
+// The backup/apply/restore simulation cannot influence it (nothing is placed before the one find_slot),
+// and every non-restored simulation side effect (SWA purge, tree_cells, host-mirror marks) is redone
+// identically by the real apply_ubatch() of the same (sinfo, ubatch). recent_cells is still cleared.
+static bool kv_single_ubatch_plan_enabled() {
+    static std::atomic<int> enabled {-1};
+    int value = enabled.load(std::memory_order_relaxed);
+    if (value < 0) {
+        const char * env = std::getenv("LLAMA_KV_SINGLE_UBATCH_PLAN");
+        value = env && std::strcmp(env, "1") == 0 ? 1 : 0;
+        enabled.store(value, std::memory_order_relaxed);
+    }
+    return value == 1;
+}
+
 static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
 }
@@ -1098,6 +1113,18 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool 
 
 llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches) {
     llama_kv_cache::slot_info_vec_t res;
+
+    if (ubatches.size() == 1 && kv_single_ubatch_plan_enabled()) {
+        auto sinfo = find_slot(ubatches[0], false);
+        if (kv_seq_rm_fast_enabled()) {
+            recent_cells.clear(); // keep the post-prepare state bit-identical to the simulation path
+        }
+        if (sinfo.empty()) {
+            return {};
+        }
+        res.push_back(std::move(sinfo));
+        return res;
+    }
 
     struct state_t {
         slot_info sinfo; // slot info for the ubatch
