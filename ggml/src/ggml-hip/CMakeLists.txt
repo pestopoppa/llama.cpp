@@ -379,3 +379,52 @@ if (GGML_HIP_RCCL)
 endif()
 
 target_link_libraries(ggml-hip PRIVATE ggml-base hip::host roc::rocblas roc::hipblas)
+
+# Configuration identity for the generated FA/CK blobs and compiled attention instances.
+# The checked-in gfx90a code objects remain immutable and SHA256-validated above.
+get_cmake_property(GGML_HIP_FA_AOT_VARIABLES VARIABLES)
+list(SORT GGML_HIP_FA_AOT_VARIABLES)
+set(GGML_HIP_FA_AOT_IDENTITY "schema=1\nartifact_arch=gfx90a\nhip=${hip_VERSION}\n")
+foreach(GGML_HIP_FA_AOT_VAR IN LISTS GGML_HIP_FA_AOT_VARIABLES)
+    if (GGML_HIP_FA_AOT_VAR MATCHES "^(GGML_CUDA_(FA|FA_ALL_QUANTS)|GGML_HIP_(FA_ASM_GFX90A|CK_FMHA_HD256|CK_FMHA_COMMIT|CK_FMHA_DIR|ROCWMMA_FATTN|FP_CONTRACT_ON|EXPORT_METRICS)|CMAKE_(HIP|CXX)_(FLAGS.*|COMPILER.*|ARCHITECTURES)|GPU_TARGETS|AMDGPU_TARGETS|ROCM_PATH|CMAKE_BUILD_TYPE)$"
+        AND NOT GGML_HIP_FA_AOT_VAR MATCHES "^GGML_HIP_FA_AOT_")
+        string(APPEND GGML_HIP_FA_AOT_IDENTITY "${GGML_HIP_FA_AOT_VAR}=${${GGML_HIP_FA_AOT_VAR}}\n")
+    endif()
+endforeach()
+if (EXISTS "${ROCM_PATH}/.info/version")
+    file(READ "${ROCM_PATH}/.info/version" GGML_HIP_FA_AOT_ROCM_VERSION)
+    string(APPEND GGML_HIP_FA_AOT_IDENTITY "rocm=${GGML_HIP_FA_AOT_ROCM_VERSION}\n")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ROCM_PATH}/.info/version")
+endif()
+# Bind head dimensions, quantization variants, kernel ABI and per-source CK flags to the key.
+file(GLOB GGML_HIP_FA_AOT_CONFIG CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda/fattn*.cuh"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda/fattn*.cu"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda/template-instances/fattn*.cu"
+    "${CMAKE_CURRENT_SOURCE_DIR}/ck-fmha-gfx90a/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/fa-asm-gfx90a/*.co"
+    "${CMAKE_CURRENT_SOURCE_DIR}/ck-fmha-gfx90a/*.co")
+list(APPEND GGML_HIP_FA_AOT_CONFIG "${CMAKE_CURRENT_LIST_FILE}")
+list(SORT GGML_HIP_FA_AOT_CONFIG)
+set(GGML_HIP_FA_AOT_CONFIG_IDENTITY "")
+foreach(GGML_HIP_FA_AOT_FILE IN LISTS GGML_HIP_FA_AOT_CONFIG)
+    file(SHA256 "${GGML_HIP_FA_AOT_FILE}" GGML_HIP_FA_AOT_SHA)
+    file(RELATIVE_PATH GGML_HIP_FA_AOT_NAME "${CMAKE_CURRENT_SOURCE_DIR}" "${GGML_HIP_FA_AOT_FILE}")
+    string(APPEND GGML_HIP_FA_AOT_CONFIG_IDENTITY "${GGML_HIP_FA_AOT_NAME}=${GGML_HIP_FA_AOT_SHA}\n")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${GGML_HIP_FA_AOT_FILE}")
+endforeach()
+string(SHA256 GGML_HIP_FA_AOT_CONFIG_HASH "${GGML_HIP_FA_AOT_CONFIG_IDENTITY}")
+string(APPEND GGML_HIP_FA_AOT_IDENTITY "config=${GGML_HIP_FA_AOT_CONFIG_HASH}\n")
+string(SHA256 GGML_HIP_FA_AOT_CACHE_KEY "${GGML_HIP_FA_AOT_IDENTITY}")
+set(GGML_HIP_FA_AOT_STAMP "${CMAKE_CURRENT_BINARY_DIR}/fa-aot-cache.key")
+if (EXISTS "${GGML_HIP_FA_AOT_STAMP}")
+    file(READ "${GGML_HIP_FA_AOT_STAMP}" GGML_HIP_FA_AOT_OLD_KEY)
+    if (NOT GGML_HIP_FA_AOT_OLD_KEY STREQUAL GGML_HIP_FA_AOT_CACHE_KEY)
+        message(STATUS "HIP FA AOT cache identity changed; rebuilding attention objects and embedded blobs")
+    endif()
+endif()
+# A changed compile command invalidates object/ccache entries, including the generated blob TUs.
+# No build-tree deletion or relabeling of a precompiled HSACO is needed.
+target_compile_definitions(ggml-hip PRIVATE "GGML_HIP_FA_AOT_CACHE_KEY=\"${GGML_HIP_FA_AOT_CACHE_KEY}\"")
+file(WRITE "${GGML_HIP_FA_AOT_STAMP}.tmp" "${GGML_HIP_FA_AOT_CACHE_KEY}")
+configure_file("${GGML_HIP_FA_AOT_STAMP}.tmp" "${GGML_HIP_FA_AOT_STAMP}" COPYONLY)
