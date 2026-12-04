@@ -1024,6 +1024,26 @@ static bool llama_device_accept_enabled() {
     return v;
 }
 
+// OPT-195: LLAMA_LAZY_VERIFY_ARGMAX=1 (default OFF) -> multi-output decodes whose logits tensor lives in a
+// host buffer skip the bulk n_outputs*n_vocab copy; get_logits_ith() serves rows straight from the graph
+// tensor and get_logits()/any compute/reserve/output_reserve materializes the rest via logits_lazy_flush().
+static bool llama_lazy_verify_argmax_enabled() {
+    static std::atomic<int> v{-1};
+    int cur = v.load(std::memory_order_relaxed);
+    if (cur < 0) {
+        const char * e = getenv("LLAMA_LAZY_VERIFY_ARGMAX");
+        cur = (e != nullptr && e[0] == '1') ? 1 : 0;
+        v.store(cur, std::memory_order_relaxed);
+    }
+    return cur == 1;
+}
+
+static bool llama_logits_tensor_host_rows(const ggml_tensor * t, int64_t n_vocab) {
+    return t != nullptr && t->buffer != nullptr && t->data != nullptr && ggml_backend_buffer_is_host(t->buffer) &&
+           t->type == GGML_TYPE_F32 && t->ne[0] == n_vocab && t->nb[0] == sizeof(float) &&
+           t->nb[1] == (size_t) n_vocab*sizeof(float);
+}
+
 void llama_context::logits_lazy_flush() {
     if (logits_lazy_t == nullptr) {
         return;
@@ -1078,6 +1098,21 @@ int64_t llama_context::output_resolve_row(int32_t i) const {
 
 float * llama_context::get_logits_ith(int32_t i) {
     output_reorder();
+
+    // OPT-195: zero-copy row from the host-resident logits tensor (valid until the next compute/reserve,
+    // each of which flushes first, so the tensor is never read after it is overwritten or freed)
+    if (logits_lazy_t != nullptr && llama_lazy_verify_argmax_enabled() &&
+        llama_logits_tensor_host_rows(logits_lazy_t, model.vocab.n_tokens())) {
+        try {
+            const int64_t j = output_resolve_row(i);
+            if (j < logits_lazy_n) {
+                return (float *) ((char *) logits_lazy_t->data + j*logits_lazy_t->nb[1]);
+            }
+        } catch (const std::exception &) {
+            // fall through to the materialized path for the error report
+        }
+    }
+
     logits_lazy_flush();
 
     try {
@@ -2752,7 +2787,12 @@ int llama_context::decode(const llama_batch & batch_inp) {
             const bool last_ubatch = n_tokens_prev == 0 && (int64_t) ubatch.n_tokens == (int64_t) n_tokens_all;
             const bool lazy = llama_device_accept_enabled() && argmax_valid && res->t_argmax != nullptr &&
                               n_outputs_prev == 0 && n_outputs == n_outputs_all && last_ubatch;
-            if (lazy) {
+            // OPT-195: same last/only-ubatch guards, no device argmax needed; host-resident logits only
+            const bool lazy_host = !lazy && llama_lazy_verify_argmax_enabled() && n_outputs > 1 &&
+                                   n_outputs_prev == 0 && n_outputs == n_outputs_all && last_ubatch &&
+                                   llama_logits_tensor_host_rows(t_logits, n_vocab) &&
+                                   ggml_nrows(t_logits) >= n_outputs;
+            if (lazy || lazy_host) {
                 logits_lazy_t       = t_logits;
                 logits_lazy_backend = backend_res;
                 logits_lazy_n       = n_outputs;
@@ -3279,6 +3319,12 @@ ggml_cgraph * llama_context::graph_reserve(
     if (n_tokens % n_seqs != 0) {
         n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs; // round to next multiple of n_seqs
         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
+    }
+
+    // a deferred logits download must complete before the compute buffers are reset/reallocated
+    if (logits_lazy_t != nullptr) {
+        synchronize();
+        logits_lazy_flush();
     }
 
     ggml_backend_sched_reset(sched.get());
