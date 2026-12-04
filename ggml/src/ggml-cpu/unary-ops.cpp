@@ -662,15 +662,15 @@ static bool ggml_cpu_sin_cos_avx512_enabled() {
 }
 
 template <int COS>
-static inline void ggml_vec_sincos_f32_avx512(const int n, float * y, const float * x) {
+static inline void ggml_vec_sincos_f32_avx512(const int64_t n, float * y, const float * x) {
     const __m512 two_over_pi = _mm512_set1_ps(0.636619772367581343f);
     const __m512 p1 = _mm512_set1_ps(1.5703125f);
     const __m512 p2 = _mm512_set1_ps(4.837512969970703125e-4f);
     const __m512 p3 = _mm512_set1_ps(7.54978995489188216e-8f);
     const __m512 lim = _mm512_set1_ps(8192.0f);
     const __m512 absmask = _mm512_castsi512_ps(_mm512_set1_epi32(0x7fffffff));
-    for (int i = 0; i < n; i += 16) {
-        const int cnt = n - i < 16 ? n - i : 16;
+    for (int64_t i = 0; i < n; i += 16) {
+        const int cnt = (int) (n - i < 16 ? n - i : 16);
         const __mmask16 lm = (__mmask16) ((1u << cnt) - 1u);
         const __m512 vx = _mm512_maskz_loadu_ps(lm, x + i);
         const __m512 ax = _mm512_and_ps(vx, absmask);
