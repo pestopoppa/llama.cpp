@@ -22698,3 +22698,72 @@ void ggml_compute_forward_ink2_dynconv_fused(
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC pop_options
 #endif
+
+// OPT-128 (GGML_CPU_INKLING_RELBIAS_FA=1, default OFF): Inkling-2-Mini FA relative-position bias + mask
+//   dst[k,t,h,s] = f16( table[h, idx[k, s*n_tps+t], s*n_tps+t] + f32(mask[k, t, h%, s%]) )
+// replaces GET_ROWS -> CONT(PERMUTE) -> [CPY mask->F32] -> ADD -> CPY(F16): one pass, one dispatch,
+// no F32 [nh, n_kv, n_tps] / [n_kv, n_tps, nh] intermediates. Single f32 add + RNE f16 store -> bit-exact.
+void ggml_compute_forward_ink2_relbias_mask_fused(
+        const ggml_compute_params * params,
+        const ggml_tensor * table,
+        const ggml_tensor * idx,
+        const ggml_tensor * mask,
+        ggml_tensor * dst) {
+    const int64_t n_kv    = dst->ne[0];
+    const int64_t n_tps   = dst->ne[1];
+    const int64_t nh      = dst->ne[2];
+    const int64_t streams = dst->ne[3];
+    const int64_t n_bucket = table->ne[1];
+    const int64_t m2 = mask->ne[2];
+    const int64_t m3 = mask->ne[3];
+    const bool mask_f16 = mask->type == GGML_TYPE_F16;
+
+    constexpr int64_t CK = 1024;
+    const int64_t n_chunk = (n_kv + CK - 1)/CK;
+    const int64_t n_rows  = n_tps*nh*streams;
+    const int64_t n_task  = n_rows*n_chunk;
+    const int64_t per = (n_task + params->nth - 1)/params->nth;
+    const int64_t t0 = per*params->ith;
+    const int64_t t1 = std::min(n_task, t0 + per);
+
+    const int64_t tstride = (int64_t) (table->nb[1]/sizeof(float));
+    GGML_ASSERT(tstride*(n_bucket - 1) + nh <= INT32_MAX);
+
+    float buf[CK];
+    for (int64_t task = t0; task < t1; ++task) {
+        const int64_t row = task/n_chunk;
+        const int64_t k0  = (task - row*n_chunk)*CK;
+        const int64_t k1  = std::min(n_kv, k0 + CK);
+        const int64_t t = row % n_tps;
+        const int64_t h = (row/n_tps) % nh;
+        const int64_t s = row/(n_tps*nh);
+        const int64_t tok = s*n_tps + t;
+
+        const float   * tb = (const float *) ((const char *) table->data + h*table->nb[0] + tok*table->nb[2]);
+        const int32_t * ix = (const int32_t *) ((const char *) idx->data + tok*idx->nb[1]);
+        const char    * mr = (const char *) mask->data + t*mask->nb[1] + (h % m2)*mask->nb[2] + (s % m3)*mask->nb[3];
+        ggml_fp16_t   * out = (ggml_fp16_t *) ((char *) dst->data + t*dst->nb[1] + h*dst->nb[2] + s*dst->nb[3]);
+
+        int64_t k = k0;
+#if defined(__AVX512F__)
+        const __m512i vstr = _mm512_set1_epi32((int32_t) tstride);
+        const __m512i vnb  = _mm512_set1_epi32((int32_t) n_bucket);
+        for (; k + 16 <= k1; k += 16) {
+            const __m512i vi = _mm512_loadu_si512((const void *) (ix + k));
+            GGML_ASSERT(_mm512_cmp_epu32_mask(vi, vnb, _MM_CMPINT_NLT) == 0);
+            const __m512 b = _mm512_i32gather_ps(_mm512_mullo_epi32(vi, vstr), tb, 4);
+            const __m512 m = mask_f16
+                ? _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) ((const ggml_fp16_t *) mr + k)))
+                : _mm512_loadu_ps((const float *) mr + k);
+            _mm512_storeu_ps(buf + (k - k0), _mm512_add_ps(b, m));
+        }
+#endif
+        for (; k < k1; ++k) {
+            const int32_t d = ix[k];
+            GGML_ASSERT(d >= 0 && d < n_bucket);
+            const float m = mask_f16 ? GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t *) mr)[k]) : ((const float *) mr)[k];
+            buf[k - k0] = tb[d*tstride] + m;
+        }
+        ggml_cpu_fp32_to_fp16(buf, out + k0, k1 - k0);
+    }
+}

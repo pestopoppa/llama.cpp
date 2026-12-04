@@ -63,6 +63,7 @@ void ggml_compute_forward_rms_norm_concat2_fused(const struct ggml_compute_param
 void ggml_compute_forward_ink2_tanh_mul_addsub_fused(const struct ggml_compute_params * params, const struct ggml_tensor * raw, const struct ggml_tensor * x, const struct ggml_tensor * acc_src, struct ggml_tensor * dst, int is_sub);
 void ggml_compute_forward_add_scale_fused(const struct ggml_compute_params * params, const struct ggml_tensor * a, const struct ggml_tensor * b, struct ggml_tensor * dst, float s, float bias);
 void ggml_compute_forward_ink2_dynconv_fused(const struct ggml_compute_params * params, const struct ggml_tensor * out0, const struct ggml_tensor * cur, const struct ggml_tensor * const * wins, const struct ggml_tensor * const * taps, int n_lags, struct ggml_tensor * dst, float s);
+void ggml_compute_forward_ink2_relbias_mask_fused(const struct ggml_compute_params * params, const struct ggml_tensor * table, const struct ggml_tensor * idx, const struct ggml_tensor * mask, struct ggml_tensor * dst);
 void ggml_compute_forward_concat_dim1_rms_norm_fused(const struct ggml_compute_params * params, const struct ggml_tensor * const * srcs, int n_srcs, struct ggml_tensor * dst, float eps);
 void ggml_compute_forward_gdn_gate_fused(const struct ggml_compute_params * params, const struct ggml_tensor * src_a, const struct ggml_tensor * src_b, const struct ggml_tensor * src_w, struct ggml_tensor * dst);
 void ggml_compute_forward_block8_maxpool_fused(const struct ggml_compute_params * params, const struct ggml_tensor * src, struct ggml_tensor * dst);

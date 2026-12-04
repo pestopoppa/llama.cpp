@@ -7313,6 +7313,109 @@ static bool ggml_cpu_ink_inner_ok(const struct ggml_cgraph * cgraph, int i) {
            (t->flags & (GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR | GGML_CPU_TFLAG_CONV_SKIP)) == 0;
 }
 
+// OPT-128: GGML_CPU_INKLING_RELBIAS_FA=1 (default OFF) Inkling-2-Mini FA relative-position bias + mask:
+//   GET_ROWS(table[nh,n_bucket,T], dist[n_kv,T]) -> CONT(PERMUTE(RESHAPE)) -> [CPY(mask->F32)] -> ADD(mask)
+//   -> CPY(F16)  ==> one pass writing the F16 per-head FA mask directly (no F32 intermediates, 4-5 -> 1 dispatch).
+static bool ggml_cpu_inkling_relbias_fa_enabled(void) {
+    static atomic_int v = -1;
+    int c = atomic_load_explicit(&v, memory_order_relaxed);
+    if (c < 0) {
+        const char * e = getenv("GGML_CPU_INKLING_RELBIAS_FA");
+        c = (e && atoi(e) == 1) ? 1 : 0;
+        atomic_store_explicit(&v, c, memory_order_relaxed);
+    }
+    return c == 1;
+}
+
+static int ggml_cpu_try_fuse_inkling_relbias(
+        const struct ggml_cgraph * cgraph, const int node_n,
+        const struct ggml_compute_params * params) {
+    const struct ggml_tensor * g = cgraph->nodes[node_n];
+    if (g->op != GGML_OP_GET_ROWS || (ggml_cpu_tiny_solo && params->nth > 1 && ggml_cpu_node_is_solo(g)) ||
+        !ggml_cpu_ink_inner_ok(cgraph, node_n) || !ggml_is_contiguous(g)) {
+        return 0;
+    }
+    const struct ggml_tensor * table = g->src[0];
+    const struct ggml_tensor * idx   = g->src[1];
+    if (!table || !idx || table->type != GGML_TYPE_F32 || idx->type != GGML_TYPE_I32 ||
+        table->nb[0] != sizeof(float) || idx->nb[0] != sizeof(int32_t) ||
+        table->ne[3] != 1 || idx->ne[2] != 1 || idx->ne[3] != 1 || idx->ne[1] != table->ne[2] ||
+        table->ne[1] < 1 || table->nb[1] % sizeof(float) != 0) {
+        return 0;
+    }
+    const int64_t nh = g->ne[0], n_kv = g->ne[1], T = g->ne[2];
+    const int jc = ggml_cpu_ink_next_ne(cgraph, node_n);
+    if (jc >= cgraph->n_nodes) return 0;
+    const struct ggml_tensor * c = cgraph->nodes[jc];
+    const struct ggml_tensor * p = c->src[0];
+    const struct ggml_tensor * r = p ? p->src[0] : NULL;
+    if (c->op != GGML_OP_CONT || !ggml_cpu_ink_inner_ok(cgraph, jc) || !ggml_is_contiguous(c) ||
+        !p || p->op != GGML_OP_PERMUTE || !r || r->op != GGML_OP_RESHAPE || r->src[0] != g ||
+        p->data != g->data || c->ne[0] != n_kv || c->ne[2] != nh || c->ne[1] * c->ne[3] != T ||
+        p->nb[0] != g->nb[1] || p->nb[1] != g->nb[2] || p->nb[2] != g->nb[0] ||
+        p->nb[3] != g->nb[2] * c->ne[1]) {
+        return 0;
+    }
+    int ja = ggml_cpu_ink_next_ne(cgraph, jc);
+    if (ja >= cgraph->n_nodes) return 0;
+    const struct ggml_tensor * cm = NULL;
+    if (cgraph->nodes[ja]->op == GGML_OP_CPY) {
+        cm = cgraph->nodes[ja];
+        // ggml_cast has a self-reference in src[1], counted along with the ADD consumer.
+        if (cm->src[1] != cm || ggml_node_get_use_count(cgraph, ja) != 2 ||
+            cm->type != GGML_TYPE_F32 || (cm->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+            (cm->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+            (cm->flags & (GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR | GGML_CPU_TFLAG_CONV_SKIP)) != 0 ||
+            !cm->src[0] || cm->src[0]->type != GGML_TYPE_F16 ||
+            !ggml_is_contiguous(cm) || !ggml_are_same_shape(cm, cm->src[0])) {
+            return 0;
+        }
+        ja = ggml_cpu_ink_next_ne(cgraph, ja);
+        if (ja >= cgraph->n_nodes) return 0;
+    }
+    const struct ggml_tensor * a = cgraph->nodes[ja];
+    if (a->op != GGML_OP_ADD || !ggml_cpu_ink_inner_ok(cgraph, ja) || a->src[0] != c || !a->src[1] ||
+        (cm && a->src[1] != cm) || (!cm && a->src[1]->type != GGML_TYPE_F32) ||
+        !ggml_is_contiguous(a) || !ggml_are_same_shape(a, c)) {
+        return 0;
+    }
+    const struct ggml_tensor * m = cm ? cm->src[0] : a->src[1];
+    if (m->ne[0] != n_kv || m->ne[1] != c->ne[1] || c->ne[2] % m->ne[2] != 0 || c->ne[3] % m->ne[3] != 0 ||
+        m->nb[0] != ggml_type_size(m->type)) {
+        return 0;
+    }
+    const int jo = ggml_cpu_ink_next_ne(cgraph, ja);
+    if (jo >= cgraph->n_nodes) return 0;
+    struct ggml_tensor * o = cgraph->nodes[jo];
+    if (o->op != GGML_OP_CPY || o->src[0] != a || o->type != GGML_TYPE_F16 || !ggml_is_contiguous(o) ||
+        !ggml_are_same_shape(o, a) || (o->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_cpu_node_conv_skipped(o) ||
+        (o->flags & (GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR | GGML_CPU_TFLAG_CONV_SKIP)) != 0) {
+        return 0;
+    }
+    // empty views of fused intermediates must have no consumer outside the chain
+    const struct ggml_tensor * inner[4] = { g, c, a, cm };
+    for (int k = node_n; k < jo; ++k) {
+        const struct ggml_tensor * t = cgraph->nodes[k];
+        if ((t->flags & (GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR | GGML_CPU_TFLAG_CONV_SKIP)) != 0) {
+            return 0;
+        }
+        if (!ggml_op_is_empty(t->op)) continue;
+        for (int q = 0; q < 4; ++q) {
+            if (inner[q] && (t->src[0] == inner[q] || t->view_src == inner[q])) {
+                if (ggml_node_get_use_count(cgraph, k) != 1 || (t->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+                    return 0;
+                }
+            }
+        }
+    }
+    if (ggml_cpu_mm_ranges_overlap(o, table) || ggml_cpu_mm_ranges_overlap(o, idx) ||
+        ggml_cpu_mm_ranges_overlap(o, m)) {
+        return 0;
+    }
+    ggml_compute_forward_ink2_relbias_mask_fused(params, table, idx, m, o);
+    return jo - node_n;
+}
+
 #define GGML_CPU_INK_MAX_LAGS 8
 
 static int ggml_cpu_try_fuse_inkling_dynconv(
@@ -7450,6 +7553,14 @@ static int ggml_cpu_try_fuse_ops(
 
     if ((node->flags & (GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR)) != 0) {
         return 0;
+    }
+
+    // OPT-128: Inkling-2-Mini FA relative-position bias + mask (GGML_CPU_INKLING_RELBIAS_FA=1, default OFF)
+    if (node->op == GGML_OP_GET_ROWS && ggml_cpu_inkling_relbias_fa_enabled()) {
+        const int n = ggml_cpu_try_fuse_inkling_relbias(cgraph, node_n, params);
+        if (n > 0) {
+            return n;
+        }
     }
 
     const int mamba2 = ggml_cpu_try_mamba2(cgraph, node_n, params);
