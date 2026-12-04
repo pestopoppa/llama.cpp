@@ -550,18 +550,48 @@ void dequantize_row_q5_1(const block_q5_1 * GGML_RESTRICT x, float * GGML_RESTRI
     }
 }
 
-#if defined(__AVX512F__) && defined(__AVX512BW__)
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
+#define GGML_DEQUANT_AVX512 1
 // OPT-124: env-gated (GGML_CPU_DEQUANT_Q80_AVX512=1) AVX-512 dequant for q8_0 / mxfp4, bit-exact.
+// ggml-base is built without -mavx512f, so use target attributes + runtime CPUID.
 static int ggml_dequant_avx512_enabled(void) {
     static int cached = -1;
     int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_DEQUANT_Q80_AVX512");
-        v = (e && atoi(e) == 1) ? 1 : 0;
+        __builtin_cpu_init();
+        v = (e && atoi(e) == 1 && __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")) ? 1 : 0;
         __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
     }
     return v;
+}
+
+__attribute__((target("avx512f,avx512bw")))
+static void dequantize_row_q8_0_avx512(const block_q8_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int nb) {
+    const int qk = QK8_0;
+    for (int i = 0; i < nb; i++) {
+        const __m512 vd = _mm512_set1_ps(GGML_FP16_TO_FP32(x[i].d));
+        const __m128i q0 = _mm_loadu_si128((const __m128i *)(x[i].qs + 0));
+        const __m128i q1 = _mm_loadu_si128((const __m128i *)(x[i].qs + 16));
+        _mm512_storeu_ps(y + i*qk + 0,  _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q0)), vd));
+        _mm512_storeu_ps(y + i*qk + 16, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q1)), vd));
+    }
+}
+
+__attribute__((target("avx512f,avx512bw")))
+static void dequantize_row_mxfp4_avx512(const block_mxfp4 * GGML_RESTRICT x, float * GGML_RESTRICT y, int nb) {
+    const int qk = QK_MXFP4;
+    const __m512 lut = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)kvalues_mxfp4)));
+    const __m512i m4 = _mm512_set1_epi32(0x0F);
+    for (int i = 0; i < nb; i++) {
+        const __m512 vd = _mm512_set1_ps(GGML_E8M0_TO_FP32_HALF(x[i].e));
+        const __m512i b = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)x[i].qs));
+        const __m512 lo = _mm512_permutexvar_ps(_mm512_and_si512(b, m4), lut);
+        const __m512 hi = _mm512_permutexvar_ps(_mm512_srli_epi32(b, 4), lut);
+        _mm512_storeu_ps(y + i*qk + 0,  _mm512_mul_ps(lo, vd));
+        _mm512_storeu_ps(y + i*qk + 16, _mm512_mul_ps(hi, vd));
+    }
 }
 #endif
 
@@ -572,15 +602,9 @@ void dequantize_row_q8_0(const block_q8_0 * GGML_RESTRICT x, float * GGML_RESTRI
 
     const int nb = k / qk;
 
-#if defined(__AVX512F__) && defined(__AVX512BW__)
+#ifdef GGML_DEQUANT_AVX512
     if (ggml_dequant_avx512_enabled()) {
-        for (int i = 0; i < nb; i++) {
-            const __m512 vd = _mm512_set1_ps(GGML_FP16_TO_FP32(x[i].d));
-            const __m128i q0 = _mm_loadu_si128((const __m128i *)(x[i].qs + 0));
-            const __m128i q1 = _mm_loadu_si128((const __m128i *)(x[i].qs + 16));
-            _mm512_storeu_ps(y + i*qk + 0,  _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q0)), vd));
-            _mm512_storeu_ps(y + i*qk + 16, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q1)), vd));
-        }
+        dequantize_row_q8_0_avx512(x, y, nb);
         return;
     }
 #endif
@@ -601,18 +625,9 @@ void dequantize_row_mxfp4(const block_mxfp4 * GGML_RESTRICT x, float * GGML_REST
 
     const int nb = k / qk;
 
-#if defined(__AVX512F__) && defined(__AVX512BW__)
+#ifdef GGML_DEQUANT_AVX512
     if (ggml_dequant_avx512_enabled()) {
-        const __m512 lut = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)kvalues_mxfp4)));
-        const __m512i m4 = _mm512_set1_epi32(0x0F);
-        for (int i = 0; i < nb; i++) {
-            const __m512 vd = _mm512_set1_ps(GGML_E8M0_TO_FP32_HALF(x[i].e));
-            const __m512i b = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)x[i].qs));
-            const __m512 lo = _mm512_permutexvar_ps(_mm512_and_si512(b, m4), lut);
-            const __m512 hi = _mm512_permutexvar_ps(_mm512_srli_epi32(b, 4), lut);
-            _mm512_storeu_ps(y + i*qk + 0,  _mm512_mul_ps(lo, vd));
-            _mm512_storeu_ps(y + i*qk + 16, _mm512_mul_ps(hi, vd));
-        }
+        dequantize_row_mxfp4_avx512(x, y, nb);
         return;
     }
 #endif
