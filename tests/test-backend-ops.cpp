@@ -160,12 +160,15 @@ static std::mt19937 suite_seed_rng() {
     return std::mt19937(sequence);
 }
 
+static thread_local bool canary_initializing = false;
+
 static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float max = 1.0f) {
     size_t nels = ggml_nelements(tensor);
     std::vector<float> data(nels);
     {
         // parallel initialization
-        static const size_t n_threads = N_THREADS;
+        static const size_t default_n_threads = N_THREADS;
+        const size_t n_threads = canary_initializing ? 1 : default_n_threads;
         const autokernel_tensor_seed seed = suite_seed_next_tensor();
 
         auto init_thread = [&](size_t start, size_t end) {
@@ -2450,6 +2453,10 @@ struct akx_guard {
     }
 };
 
+static bool canary_boundary = false;
+static int canary_race = 0;
+static std::string canary_fault = "none";
+
 struct test_case {
     virtual ~test_case() {}
 
@@ -2661,6 +2668,85 @@ struct test_case {
         }
     }
 
+    bool canary_case = false;
+    bool canary_repeat_case = false;
+    bool canary_boundary_injected = false;
+    std::string canary_output_name;
+
+    bool canary_repeat_probe(ggml_backend_t backend, ggml_tensor * out, int & completed,
+                             bool & injected, bool & caught) {
+        std::vector<ggml_tensor *> outputs = fusion_test_nodes();
+        if (outputs.empty()) {
+            outputs.push_back(out);
+        }
+        std::vector<std::vector<uint8_t>> baseline(outputs.size());
+        bool all_ok = true;
+        const int fault_run = 1 + suite_seed % (canary_race - 1);
+        for (int run = 0; run < canary_race; ++run) {
+            auto copy = ggml_backend_graph_copy(backend, gf);
+            if (!copy.buffer) {
+                return false;
+            }
+            // Poison fresh computed storage, preserving leaves and aliased inputs.
+            for (int i = 0; i < ggml_graph_n_nodes(copy.graph); ++i) {
+                ggml_tensor * t = ggml_graph_node(copy.graph, i);
+                if (t->op != GGML_OP_NONE && !t->view_src) {
+                    std::vector<uint8_t> poison(ggml_nbytes(t), run % 2 ? 0xFF : 0xA5);
+                    ggml_backend_tensor_set(t, poison.data(), 0, poison.size());
+                }
+            }
+            bool ok = ggml_backend_graph_compute(backend, copy.graph) == GGML_STATUS_SUCCESS;
+            ggml_backend_synchronize(backend);
+            for (size_t i = 0; ok && i < outputs.size(); ++i) {
+                ggml_tensor * t = nullptr;
+                for (int node = 0; node < ggml_graph_n_nodes(gf); ++node) {
+                    if (ggml_graph_node(gf, node) == outputs[i]) {
+                        t = ggml_graph_node(copy.graph, node);
+                        break;
+                    }
+                }
+                if (!t || !ggml_nbytes(t)) {
+                    ok = false;
+                    break;
+                }
+                std::vector<uint8_t> bytes(ggml_nbytes(t));
+                ggml_backend_tensor_get(t, bytes.data(), 0, bytes.size());
+                if (canary_fault == "race" && run == fault_run && i == 0) {
+                    // Flip one mantissa LSB (or index LSB) in exactly one seeded launch.
+                    bytes[0] ^= 1;
+                    ggml_backend_tensor_set(t, bytes.data(), 0, bytes.size());
+                    ggml_backend_tensor_get(t, bytes.data(), 0, bytes.size());
+                    injected = true;
+                }
+                if (!ggml_is_contiguous(t)) {
+                    // Compare logical output bytes, excluding gaps in strided index views.
+                    std::vector<uint8_t> packed;
+                    const size_t row_size = t->ne[0] * ggml_type_size(t->type);
+                    for (int64_t i3 = 0; i3 < t->ne[3]; ++i3) {
+                        for (int64_t i2 = 0; i2 < t->ne[2]; ++i2) {
+                            for (int64_t i1 = 0; i1 < t->ne[1]; ++i1) {
+                                const size_t offset = i3*t->nb[3] + i2*t->nb[2] + i1*t->nb[1];
+                                packed.insert(packed.end(), bytes.begin() + offset,
+                                              bytes.begin() + offset + row_size);
+                            }
+                        }
+                    }
+                    bytes = std::move(packed);
+                }
+                if (run == 0) {
+                    baseline[i] = bytes;
+                } else if (bytes != baseline[i]) {
+                    caught = injected;
+                    ok = false;
+                }
+            }
+            ggml_backend_graph_copy_free(copy);
+            ++completed;
+            all_ok = all_ok && ok;
+        }
+        return all_ok;
+    }
+
     test_status_t eval(ggml_backend_t backend1,
                        ggml_backend_t backend2,
                        const char *   op_names_filter,
@@ -2672,6 +2758,7 @@ struct test_case {
                        bool           autokernel_stateful,
                        bool           reference_mode_active) {
         mode = MODE_TEST;
+        const int64_t canary_start_us = canary_case ? ggml_time_us() : 0;
 
         ggml_init_params params = {
             /* .mem_size = */ ggml_tensor_overhead()*128 + ggml_graph_overhead(),
@@ -2695,6 +2782,9 @@ struct test_case {
 
         ggml_tensor * out = build_graph(ctx.get(), ctx_weights.get());
         current_op_name   = op_desc(out);
+        if (canary_case) {
+            canary_output_name = out->name;
+        }
         if (suite_seeded) {
             suite_seed_begin(suite_seed, suite_case_index, current_op_name);
         }
@@ -2805,6 +2895,14 @@ struct test_case {
             initialize_tensors(ctx_weights.get());
         }
         guard.snapshot();
+        int canary_completed = 0;
+        bool canary_injected = false;
+        bool canary_caught = false;
+        bool canary_repeat_ok = true;
+        if (canary_repeat_case && canary_race) {
+            canary_repeat_ok = canary_repeat_probe(backend1, out, canary_completed,
+                                                 canary_injected, canary_caught);
+        }
 
         std::vector<autokernel_value_source> value_sources;
         std::string value_source_error;
@@ -2878,6 +2976,12 @@ struct test_case {
                 return true;
             }
 
+            if (ud->tc->canary_case && canary_fault == "boundary" &&
+                    ud->tc->canary_output_name == t1->name && ggml_nbytes(t1) >= 4) {
+                const uint32_t tail = t1->type == GGML_TYPE_I32 ? 0x000FFFFF : 0x7F7FFFFF;
+                ggml_backend_tensor_set(t1, &tail, ggml_nbytes(t1) - 4, 4);
+                ud->tc->canary_boundary_injected = true;
+            }
             std::vector<float> f1 = tensor_to_float(t1);
             std::vector<float> f2 = tensor_to_float(t2);
 
@@ -3071,7 +3175,17 @@ struct test_case {
             printf("%s ", witness_reason.c_str());
             ud.ok = false;
         }
-        bool        test_passed = ud.ok && cmp_ok;
+        if (canary_case) {
+            if (canary_boundary_injected) {
+                canary_injected = true;
+                canary_caught = !ud.ok;
+            }
+            printf("P8_CANARY op=%s case=%zu repeats=%d injected=%d caught=%d passed=%d elapsed_us=%" PRId64 " shape=%s\n",
+                   current_op_name.c_str(), suite_case_index, canary_completed, canary_injected,
+                   canary_caught, ud.ok && cmp_ok && canary_repeat_ok,
+                   ggml_time_us() - canary_start_us, vars().c_str());
+        }
+        bool        test_passed = ud.ok && cmp_ok && canary_repeat_ok;
         std::string error_msg   = test_passed ? "" : (!cmp_ok ? "compare failed" : "test failed");
         if (!guard_reason.empty()) {
             error_msg = guard_reason;
@@ -13836,6 +13950,77 @@ static void mmvf_add_mmid_odd_ne00_cases(std::vector<std::unique_ptr<test_case>>
     }
 }
 
+template<class T> struct test_p8_canary : T {
+    template<class... Args> test_p8_canary(Args... args) : T(args...) { this->canary_case = true; }
+    std::string vars() override { return T::vars() + ",canary=p8"; }
+    void initialize_tensors(ggml_context * ctx) override {
+        // Avoid spawning a hardware-sized host team for each small canary tensor.
+        canary_initializing = true;
+        T::initialize_tensors(ctx);
+        canary_initializing = false;
+    }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = T::build_graph(ctx);
+        ggml_set_name(out, "p8_out");
+        return out;
+    }
+};
+
+struct test_p8_qsa : test_p8_canary<test_qsa_sparse_attn> {
+    using test_p8_canary<test_qsa_sparse_attn>::test_p8_canary;
+    std::string op_desc(ggml_tensor *) override { return "QSA_SPARSE_ATTN"; }
+};
+
+static void p8_add_canaries(std::vector<std::unique_ptr<test_case>> & cases) {
+    std::vector<int64_t> sizes;
+    if (canary_boundary) {
+        sizes = {1, 3, 7, 15, 17, 31, 33, 63, 65, 127, 129, 255, 257};
+    }
+    if (canary_race) {
+        sizes.push_back(1025);
+    }
+    for (int64_t n : sizes) {
+        const size_t begin = cases.size();
+        const int64_t rows = n == 1025 ? 65 : 3;
+        cases.emplace_back(new test_p8_canary<test_soft_max>(GGML_TYPE_F32,
+            std::array<int64_t, 4>{n, rows, 1, 1}, true));
+        // ROCm0 (no CUB) supports ARGSORT only for ncols <= 1024 (ggml-cuda.cu supports_op),
+        // so the 1025 LDS stress shape is capped at that backend boundary for ARGSORT/TOPK_MOE.
+        const int64_t n_sort = std::min<int64_t>(n, 1024);
+        cases.emplace_back(new test_p8_canary<test_argsort>(GGML_TYPE_F32,
+            std::array<int64_t, 4>{n_sort, rows, 1, 1}));
+        cases.emplace_back(new test_p8_canary<test_top_k>(GGML_TYPE_F32,
+            std::array<int64_t, 4>{n, rows, 1, 1}, int(std::min<int64_t>(n, 7))));
+        cases.emplace_back(new test_p8_canary<test_topk_moe>(
+            std::array<int64_t, 4>{n_sort, rows, 1, 1}, int(std::min<int64_t>(n, 7)), true));
+        cases.emplace_back(new test_p8_canary<test_topk_moe>(
+            std::array<int64_t, 4>{256, n == 1025 ? rows : n, 1, 1}, 8, true));
+        cases.emplace_back(new test_p8_canary<test_moe_weighted_reduction>(n, 3, rows));
+        for (int dim = 0; dim < 4; ++dim) {
+            cases.emplace_back(new test_p8_canary<test_concat>(GGML_TYPE_F32,
+                std::array<int64_t, 4>{n, rows, 1, 1}, 1, dim));
+        }
+        for (int64_t hs : {64, 128, 256}) {
+            cases.emplace_back(new test_p8_canary<test_flash_attn_ext>(hs, hs, 1,
+                std::array<int64_t, 2>{3, 1}, n, n == 1025 ? 17 : 1));
+        }
+        cases.emplace_back(new test_p8_qsa(64, 3, 1, n, n == 1025 ? 17 : 1,
+            std::min<int64_t>(n, 7)));
+        // D=256 and GQA=12 reach the sparse kernel; odd GQA above tests its fallback.
+        // Small-k stress avoids the radix selector's intentionally unordered output.
+        cases.emplace_back(new test_p8_qsa(256, 12, 1, n == 1025 ? 4097 : 16*n + 1,
+            n == 1025 ? 17 : 1, n == 1025 ? 7 : n));
+        for (size_t i = begin; i < cases.size(); ++i) {
+            cases[i]->canary_repeat_case = n == 1025;
+        }
+    }
+    if (canary_boundary) {
+        // CONCAT permits an empty source while retaining a nonempty result.
+        cases.emplace_back(new test_p8_canary<test_concat>(GGML_TYPE_F32,
+            std::array<int64_t, 4>{17, 3, 1, 1}, 0, 0));
+    }
+}
+
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     mmvf_add_i64_offset_cases(test_cases);      // MMVF-I64-OFFSET
@@ -16496,6 +16681,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    if (canary_boundary || canary_race) {
+        p8_add_canaries(test_cases);
+    }
     return test_cases;
 }
 #ifdef _MSC_VER
@@ -17504,6 +17692,9 @@ static bool autokernel_stateful_self_test() {
 static void usage(char ** argv) {
     printf("Usage: %s [mode] [-o <op,..>] [-b <backend>] [-p <params regex>] [--output <console|sql|csv>] [--list-ops]", argv[0]);
     printf(" [--show-coverage] [--test-file <path>] [-j <n>] [--suite-seed <u64>] [--repeat-suite <n>] [--autokernel-properties] [--autokernel-layouts] [--autokernel-value-transforms] [--autokernel-hostile-distributions] [--autokernel-stateful]\n");
+    printf("    --canary-boundary adds P8 tail/edge shapes (select with -p canary=p8)\n");
+    printf("    --canary-race [N] adds fresh-buffer bitwise repeat probes (default 100, range 2..10000)\n");
+    printf("    --canary-fault-inject <boundary|race|none> seeds harness validation defects\n");
     printf("    valid modes:\n");
     printf("      - test (default, compare with CPU backend for correctness)\n");
     printf("      - grad (compare gradients from backpropagation with method of finite differences)\n");
@@ -17641,6 +17832,20 @@ int main(int argc, char ** argv) {
                 usage(argv);
                 return 1;
             }
+        } else if (strcmp(argv[i], "--canary-boundary") == 0) {
+            canary_boundary = true;
+        } else if (strcmp(argv[i], "--canary-race") == 0) {
+            canary_race = 100;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                char * end = nullptr;
+                const long n = strtol(argv[++i], &end, 10);
+                if (!argv[i][0] || *end || n < 2 || n > 10000) { return 1; }
+                canary_race = int(n);
+            }
+        } else if (strcmp(argv[i], "--canary-fault-inject") == 0) {
+            if (++i == argc) { return 1; }
+            canary_fault = argv[i];
+            if (canary_fault != "none" && canary_fault != "boundary" && canary_fault != "race") { return 1; }
         } else if (strcmp(argv[i], "--autokernel-properties") == 0) {
             autokernel_properties = true;
         } else if (strcmp(argv[i], "--autokernel-layouts") == 0) {
@@ -17662,6 +17867,18 @@ int main(int argc, char ** argv) {
             usage(argv);
             return 1;
         }
+    }
+
+    if ((canary_boundary || canary_race || canary_fault != "none") &&
+            (mode != MODE_TEST || parallel_workers != 1 || test_file_path ||
+             (canary_fault == "boundary" && !canary_boundary) ||
+             (canary_fault == "race" && !canary_race))) {
+        fprintf(stderr, "canaries require test mode, -j 1, built-in cases, and matching fault gate\n");
+        return 1;
+    }
+    if ((canary_boundary || canary_race) && !suite_seed_enabled) {
+        suite_seed_enabled = true;
+        suite_seed = 8;
     }
 
     if (autokernel_properties && (mode != MODE_TEST || !suite_seed_enabled)) {
