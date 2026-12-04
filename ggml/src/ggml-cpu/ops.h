@@ -27,6 +27,12 @@ static const size_t CACHE_LINE_SIZE_F32 = CACHE_LINE_SIZE/sizeof(float);
 extern "C" {
 #endif
 
+bool ggml_cpu_mamba2_fuse_enabled(void);
+void ggml_compute_forward_mamba2_tail(const struct ggml_compute_params * params,
+        struct ggml_tensor * mul, struct ggml_tensor * add, struct ggml_tensor * gate,
+        struct ggml_tensor * rms, struct ggml_tensor * out);
+void ggml_compute_forward_mamba2_conv(const struct ggml_compute_params * params,
+        struct ggml_tensor * conv, const struct ggml_tensor * bias, struct ggml_tensor * out);
 void ggml_compute_forward_dup(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_add(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_add_id(const struct ggml_compute_params * params, struct ggml_tensor * dst);

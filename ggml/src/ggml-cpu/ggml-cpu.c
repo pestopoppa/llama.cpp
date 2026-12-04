@@ -7103,6 +7103,78 @@ static int ggml_cpu_csa2_softpool_match(
     return mode;
 }
 
+static bool ggml_cpu_mamba2_private(const struct ggml_cgraph * g, int first, int count) {
+    for (int i = first; i < first + count; ++i) {
+        if (g->nodes[i]->type != GGML_TYPE_F32 || ggml_node_get_use_count(g, i) != 1 ||
+                (g->nodes[i]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool ggml_cpu_mamba2_disjoint(const struct ggml_tensor * out, const struct ggml_tensor * input) {
+    return input && input->type == GGML_TYPE_F32 && !ggml_cpu_mm_ranges_overlap(out, input);
+}
+
+static int ggml_cpu_try_mamba2(const struct ggml_cgraph * g, int i, const struct ggml_compute_params * params) {
+    struct ggml_tensor * n = g->nodes[i];
+    if (!ggml_cpu_mamba2_fuse_enabled() || n->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    if (n->op == GGML_OP_SSM_CONV && i + 2 < g->n_nodes && !n->src[2] &&
+            ggml_get_op_params_i32(n, 0) == 0 && ggml_is_contiguous(n)) {
+        struct ggml_tensor * add = g->nodes[i + 1];
+        struct ggml_tensor * act = g->nodes[i + 2];
+        const struct ggml_tensor * b = add->src[1];
+        if (add->op == GGML_OP_ADD && add->src[0] == n &&
+                act->op == GGML_OP_UNARY && ggml_get_unary_op(act) == GGML_UNARY_OP_SILU && act->src[0] == add &&
+                ggml_cpu_mamba2_private(g, i, 2) && ggml_is_contiguous(act) && act->type == GGML_TYPE_F32 &&
+                ggml_are_same_shape(n, add) && ggml_are_same_shape(n, act) &&
+                b && ggml_is_vector(b) && ggml_is_contiguous(b) && b->ne[0] == n->ne[0] &&
+                ggml_cpu_mamba2_disjoint(act, n->src[0]) && ggml_cpu_mamba2_disjoint(act, n->src[1]) &&
+                ggml_cpu_mamba2_disjoint(act, b)) {
+            ggml_compute_forward_mamba2_conv(params, n, b, act);
+            return 2;
+        }
+    }
+    if (n->op == GGML_OP_MUL && i + 5 < g->n_nodes && ggml_cpu_mamba2_private(g, i, 5)) {
+        struct ggml_tensor * add = g->nodes[i + 1];
+        struct ggml_tensor * gate = g->nodes[i + 2];
+        struct ggml_tensor * view = g->nodes[i + 3];
+        struct ggml_tensor * rms = g->nodes[i + 4];
+        struct ggml_tensor * out = g->nodes[i + 5];
+        const struct ggml_tensor * x = n->src[0];
+        const struct ggml_tensor * d = n->src[1];
+        const struct ggml_tensor * z = gate->src[0];
+        const struct ggml_tensor * w = out->src[1];
+        if (add->op != GGML_OP_ADD || add->src[1] != n || gate->op != GGML_OP_GLU ||
+                ggml_get_glu_op(gate) != GGML_GLU_OP_SWIGLU || gate->src[1] != add ||
+                ggml_get_op_params_i32(gate, 1) != 0 ||
+                view->op != GGML_OP_RESHAPE || view->src[0] != gate ||
+                rms->op != GGML_OP_RMS_NORM || rms->src[0] != view ||
+                out->op != GGML_OP_MUL || out->src[0] != rms || !w || !z ||
+                x->ne[0] != 64 || x->ne[1] != 128 || rms->ne[0] != 1024 || rms->ne[1] != 8 ||
+                d->ne[0] != 1 || d->ne[1] != x->ne[1] || d->ne[2] != 1 || d->ne[3] != 1 ||
+                w->ne[0] != rms->ne[0] || w->ne[1] != rms->ne[1] || w->ne[2] != 1 || w->ne[3] != 1 ||
+                rms->ne[2] != x->ne[2] || rms->ne[3] != x->ne[3] ||
+                !ggml_are_same_shape(x, n) || !ggml_are_same_shape(x, add) || !ggml_are_same_shape(x, gate) ||
+                !ggml_are_same_shape(x, add->src[0]) || !ggml_are_same_shape(x, z) ||
+                out->type != GGML_TYPE_F32 || !ggml_are_same_shape(rms, out) || !ggml_is_contiguous(out) || !ggml_is_contiguous(w) ||
+                !ggml_is_contiguous(x) || !ggml_is_contiguous(add->src[0]) || !ggml_is_contiguous(z) ||
+                !ggml_cpu_mamba2_disjoint(gate, x) || !ggml_cpu_mamba2_disjoint(gate, d) ||
+                !ggml_cpu_mamba2_disjoint(gate, add->src[0]) || !ggml_cpu_mamba2_disjoint(gate, z) ||
+                !ggml_cpu_mamba2_disjoint(gate, w) || !ggml_cpu_mamba2_disjoint(out, gate) ||
+                !ggml_cpu_mamba2_disjoint(out, w) || !ggml_is_contiguous(gate) ||
+                view->data != gate->data) {
+            return 0;
+        }
+        ggml_compute_forward_mamba2_tail(params, n, add, gate, rms, out);
+        return 5;
+    }
+    return 0;
+}
+
 // OPT-28: GGML_CPU_SIGMOID_MUL_AVX512=1 (default OFF) vectorizes the SIGMOID->MUL fusion body via ggml_v_sigmoid
 static bool ggml_cpu_sigmoid_mul_avx512_enabled(void) {
     static atomic_int v = -1;
@@ -7126,6 +7198,12 @@ static int ggml_cpu_try_fuse_ops(
     }
 
     struct ggml_tensor * node = cgraph->nodes[node_n];
+
+    const int mamba2 = ggml_cpu_try_mamba2(cgraph, node_n, params);
+    if (mamba2) {
+        return mamba2;
+    }
+
 
     if ((node->flags & (GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR)) != 0) {
         return 0;

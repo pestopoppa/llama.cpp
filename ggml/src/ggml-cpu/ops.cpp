@@ -16507,7 +16507,7 @@ static __attribute__((noinline)) void ggml_ssm_conv_rows_f32(
 
 static void ggml_compute_forward_ssm_conv_f32(
         const ggml_compute_params * params,
-        ggml_tensor * dst) {
+        ggml_tensor * dst, const ggml_tensor * bias = nullptr) {
     const ggml_tensor * src0 = dst->src[0]; // conv_x
     const ggml_tensor * src1 = dst->src[1]; // conv1d.weight
 
@@ -16710,6 +16710,10 @@ static void ggml_compute_forward_ssm_conv_f32(
 
             // TODO: transpose the output for smaller strides for big batches?
             ggml_ssm_conv_rows_f32(s, ncs, c, nc, x, ir);
+            if (bias && ir > 0) {
+                ggml_vec_add_f32(ir, x, x, (const float *) bias->data + ir0);
+                ggml_vec_silu_f32(ir, x, x);
+            }
         }
     }
 }
@@ -16727,6 +16731,49 @@ void ggml_compute_forward_ssm_conv(
                 GGML_ABORT("fatal error");
             }
     }
+}
+
+bool ggml_cpu_mamba2_fuse_enabled(void) {
+    static std::atomic<int> cached{-1};
+    int enabled = cached.load(std::memory_order_relaxed);
+    if (enabled < 0) {
+        const char * value = getenv("GGML_CPU_MAMBA2_FUSE");
+        enabled = value && strcmp(value, "1") == 0;
+        cached.store(enabled, std::memory_order_relaxed);
+    }
+    return enabled == 1;
+}
+
+void ggml_compute_forward_mamba2_conv(const ggml_compute_params * params,
+        ggml_tensor * conv, const ggml_tensor * bias, ggml_tensor * out) {
+    ggml_tensor dst = *conv;
+    dst.data = out->data;
+    ggml_compute_forward_ssm_conv_f32(params, &dst, bias);
+}
+
+void ggml_compute_forward_mamba2_tail(const ggml_compute_params * params,
+        ggml_tensor * mul, ggml_tensor * add, ggml_tensor * gate,
+        ggml_tensor * rms, ggml_tensor * out) {
+    const ggml_tensor * x = mul->src[0];
+    const ggml_tensor * d = mul->src[1];
+    const ggml_tensor * scan = add->src[0];
+    const ggml_tensor * z = gate->src[0];
+    const int64_t rows = ggml_nrows(x);
+    for (int64_t row = params->ith; row < rows; row += params->nth) {
+        const int64_t head = row % x->ne[1];
+        const float * xp = (const float *) x->data + row*x->ne[0];
+        const float * yp = (const float *) scan->data + row*x->ne[0];
+        const float * zp = (const float *) z->data + row*x->ne[0];
+        const float dh = *(const float *) ((const char *) d->data + head*d->nb[1]);
+        float tmp[64];
+        float * dst = (float *) gate->data + row*x->ne[0];
+        for (int k = 0; k < 64; ++k) { tmp[k] = xp[k] * dh; }
+        ggml_vec_add_f32(64, tmp, yp, tmp);
+        ggml_vec_swiglu_f32(64, dst, zp, tmp);
+    }
+    // The allocator may reuse z for out; finish every gate read before normalization writes.
+    ggml_barrier(params->threadpool);
+    ggml_compute_forward_rms_norm_mul_fused(params, rms, out);
 }
 
 // ggml_compute_forward_ssm_scan
