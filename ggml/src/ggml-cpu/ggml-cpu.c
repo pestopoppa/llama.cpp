@@ -829,12 +829,15 @@ void ggml_barrier(struct ggml_threadpool * tp) {
         return;
     }
 
-    if (tp->ccd_barrier && n_threads > GGML_CCD_BAR_MIN_THREADS) {
+#ifndef GGML_USE_OPENMP
+    if (tp->ccd_barrier && n_threads > GGML_CCD_BAR_MIN_THREADS && n_threads <= GGML_MAX_N_THREADS) {
         ggml_barrier_ccd(tp, n_threads);
         return;
     }
+#endif
 
 #ifdef GGML_USE_OPENMP
+    // Let the runtime park oversubscribed workers and perform its barrier task scheduling.
     #pragma omp barrier
 #else
     int n_passed = atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed);
