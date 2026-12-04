@@ -586,11 +586,27 @@ void quantize_row_q8_1(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
 // magic-number add of nearest_int() into a single FMA, which rounds once instead of twice and
 // flips the occasional nearest-integer tie.  Measured: 4 mismatching rows in 140 x 10240
 // elements with contraction on, 0 with it off.
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__)
+// OPT-254: default OFF; GGML_CPU_Q8H_BATCH_SCALE=1 enables packed Q8_K bsum reduction. Cached (-1 unread).
+static int ggml_cpu_q8h_batch_scale_flag = -1;
+static inline int ggml_cpu_q8h_batch_scale_enabled(void) {
+    int v = __atomic_load_n(&ggml_cpu_q8h_batch_scale_flag, __ATOMIC_RELAXED);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_Q8H_BATCH_SCALE");
+        v = (e && atoi(e) != 0) ? 1 : 0;
+        __atomic_store_n(&ggml_cpu_q8h_batch_scale_flag, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+#endif
 __attribute__((optimize("-ffp-contract=off")))
 static void quantize_row_q8_K_avx512(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
     assert(k % QK_K == 0);
     const int64_t nb = k / QK_K;
     block_q8_K * GGML_RESTRICT y = (block_q8_K *) vy;
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__)
+    const int bsum_pack = ggml_cpu_q8h_batch_scale_enabled();
+#endif
 
     const __m512  absmask = _mm512_castsi512_ps(_mm512_set1_epi32(0x7fffffff));
     const __m512  magic   = _mm512_set1_ps(12582912.f);
@@ -627,6 +643,41 @@ static void quantize_row_q8_K_avx512(const float * GGML_RESTRICT x, void * GGML_
 
         const float iscale = -127.f/max;
         const __m512 viscale = _mm512_set1_ps(iscale);
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__)
+        // OPT-254 (GGML_CPU_Q8H_BATCH_SCALE=1): build 64-code ZMMs in-register and form all 16 bsums with one
+        // maddubs/madd/packs tree instead of 16 horizontal reductions. Integer sums: exact, bit-identical.
+        if (bsum_pack) {
+            __m512i qb[4];
+            for (int g = 0; g < 4; ++g) {
+                __m512i acc = _mm512_setzero_si512();
+                for (int l = 0; l < 4; ++l) {
+                    const int j = 64*g + 16*l;
+                    const __m512  v = _mm512_mul_ps(viscale, _mm512_loadu_ps(xb + j));
+                    const __m512i b = _mm512_castps_si512(_mm512_add_ps(v, magic));
+                    __m512i q = _mm512_sub_epi32(_mm512_and_si512(b, mmant), mbias);
+                    q = _mm512_min_epi32(q, m127);
+                    switch (l) {  // lane index must be an immediate
+                        case 0: acc = _mm512_inserti32x4(acc, _mm512_cvtepi32_epi8(q), 0); break;
+                        case 1: acc = _mm512_inserti32x4(acc, _mm512_cvtepi32_epi8(q), 1); break;
+                        case 2: acc = _mm512_inserti32x4(acc, _mm512_cvtepi32_epi8(q), 2); break;
+                        default: acc = _mm512_inserti32x4(acc, _mm512_cvtepi32_epi8(q), 3); break;
+                    }
+                }
+                _mm512_storeu_si512((void *)(y[i].qs + 64*g), acc);
+                qb[g] = acc;
+            }
+            const __m512i o8 = _mm512_set1_epi8(1), o16 = _mm512_set1_epi16(1);
+            __m512i s[4];
+            for (int g = 0; g < 4; ++g) s[g] = _mm512_madd_epi16(_mm512_maddubs_epi16(o8, qb[g]), o16);
+            const __m512i t0 = _mm512_madd_epi16(_mm512_packs_epi32(s[0], s[1]), o16);
+            const __m512i t1 = _mm512_madd_epi16(_mm512_packs_epi32(s[2], s[3]), o16);
+            __m512i u = _mm512_madd_epi16(_mm512_packs_epi32(t0, t1), o16); // 128-bit lane L: groups L, 4+L, 8+L, 12+L
+            u = _mm512_permutexvar_epi32(_mm512_setr_epi32(0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15), u);
+            _mm256_storeu_si256((__m256i *) y[i].bsums, _mm512_cvtepi32_epi16(u));
+            y[i].d = 1/iscale;
+            continue;
+        }
+#endif
         for (int j = 0; j < QK_K; j += 16) {
             const __m512  v = _mm512_mul_ps(viscale, _mm512_loadu_ps(xb + j));
             const __m512i b = _mm512_castps_si512(_mm512_add_ps(v, magic));
