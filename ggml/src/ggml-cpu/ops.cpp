@@ -21944,14 +21944,15 @@ static void ggml_compute_forward_rwkv_wkv7_f32(
                         d1 = _mm512_fmadd_ps(A[3], S[rr][3], d1);
                         const __m512 sa = _mm512_set1_ps(_mm512_reduce_add_ps(_mm512_add_ps(d0, d1)));
                         const __m512 vv = _mm512_set1_ps(v[o + i0 + rr]);
-                        __m512 acc = _mm512_setzero_ps();
+                        __m512 P[4];
                         for (int c = 0; c < 4; c++) {
                             __m512 st = _mm512_fmadd_ps(S[rr][c], W[c], _mm512_mul_ps(vv, K[c]));
                             st = _mm512_fmadd_ps(sa, B[c], st);
                             S[rr][c] = st;
-                            acc = _mm512_fmadd_ps(st, R[c], acc);
+                            P[c] = _mm512_mul_ps(st, R[c]);
                         }
-                        dst_data[o + i0 + rr] = _mm512_reduce_add_ps(acc);
+                        dst_data[o + i0 + rr] = _mm512_reduce_add_ps(
+                            _mm512_add_ps(_mm512_add_ps(P[0], P[1]), _mm512_add_ps(P[2], P[3])));
                     }
                 }
                 for (int rr = 0; rr < 4; rr++) for (int c = 0; c < 4; c++)
