@@ -27,6 +27,59 @@ from conversion import (
 )
 
 
+def is_exl3_checkpoint(hparams: dict) -> bool:
+    qc = hparams.get("quantization_config")
+    return isinstance(qc, dict) and str(qc.get("quant_method", "")).lower() == "exl3"
+
+
+def make_exl3_model_class(model_class: type[ModelBase]) -> type[ModelBase]:
+    """Subclass `model_class` so EXL3 trellis linears are written natively (EXL3{,M}_K + suh/svh).
+
+    Only the tensor *name* goes through the architecture's mapping; tensor transforms done by
+    modify_tensors (q/k rope permutes, V-head reorders, expert stacking) are not applied to
+    trellis data, so such tensors must be refused rather than silently mis-ordered.
+    """
+    from gguf import exl3 as gexl3
+
+    class Exl3Model(model_class):  # type: ignore[valid-type, misc]
+        _exl3_src: dict
+        _exl3_bases: list
+
+        def dequant_model(self):
+            names = list(self.model_tensors.keys())
+            self._exl3_bases = gexl3.find_exl3_bases(names)
+            self._exl3_src = {}
+            for base in self._exl3_bases:
+                if ".experts." in base:
+                    raise NotImplementedError(f"EXL3 per-expert tensor {base!r}: expert stacking not supported yet")
+                for sfx in gexl3.EXL3_SUFFIXES + gexl3.EXL3_UNSUPPORTED_SUFFIXES:
+                    if base + sfx in self.model_tensors:
+                        self._exl3_src[base + sfx] = self.model_tensors.pop(base + sfx)
+            qc = self.hparams.get("quantization_config")
+            self.hparams.pop("quantization_config", None)
+            try:
+                super().dequant_model()
+            finally:
+                self.hparams["quantization_config"] = qc
+
+        def prepare_tensors(self):
+            super().prepare_tensors()
+            packed = []
+            for base in self._exl3_bases:
+                eager = {n: gguf.LazyBase.to_eager(g()) for n, g in self._exl3_src.items() if n.startswith(base + ".")}
+                p = gexl3.pack_exl3(base, eager)
+                new_name = self.map_tensor_name(base + ".weight")
+                logger.info(f"{new_name}: EXL3 trellis --> {p.qtype.name}, shape = {{{p.k}, {p.n}}}, out_scales={p.out_scales}")
+                gexl3.write_exl3(self.gguf_writer, new_name, p)
+                packed.append((new_name, p))
+                del eager
+            for key, val in gexl3.exl3_file_kv(packed).items():
+                self.gguf_writer.add_string(key, val)
+
+    Exl3Model.__name__ = f"Exl3{model_class.__name__}"
+    return Exl3Model
+
+
 def split_str_to_n_bytes(split_str: str) -> int:
     if split_str.endswith("K"):
         n = int(split_str[:-1]) * 1000
@@ -266,6 +319,10 @@ def main() -> None:
                 model_class.no_mtp = True
             if args.mtp:
                 model_class.mtp_only = True
+
+        if is_exl3_checkpoint(hparams):
+            logger.info("EXL3 checkpoint detected: trellis linears are packed natively (band8-v1)")
+            model_class = make_exl3_model_class(model_class)
 
         model_instance = model_class(dir_model, output_type, fname_out,
                                      is_big_endian=args.bigendian, use_temp_file=args.use_temp_file,

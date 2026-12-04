@@ -102,7 +102,8 @@ if (CUDAToolkit_FOUND)
     file(GLOB   GGML_HEADERS_CUDA "*.cuh")
     list(APPEND GGML_HEADERS_CUDA "../../include/ggml-cuda.h")
 
-    file(GLOB   GGML_SOURCES_CUDA "*.cu")
+    # Includes cafe7-mxfp4.cu and exl3.cu; HIP also discovers them through its shared-source glob.
+    file(GLOB   GGML_SOURCES_CUDA CONFIGURE_DEPENDS "*.cu")
     # CAFE-7 (P4): opt-in direct-packed MXFP4 exact-parity TU (cafe7-mxfp4.cu, picked up by the glob above):
     # no FMA contraction on device (matches the CPU MXFP4 scale/accumulation order).
     set_source_files_properties(cafe7-mxfp4.cu APPEND PROPERTY COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-fmad=false>")
