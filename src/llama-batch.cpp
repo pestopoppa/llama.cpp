@@ -56,8 +56,8 @@ bool llama_batch_allocr::init(
     // validate input batch
     //
 
-    if (n_seq_max > LLAMA_MAX_SEQ) {
-        LLAMA_LOG_ERROR("%s: n_seq_max = %d > %d\n", __func__, n_seq_max, LLAMA_MAX_SEQ);
+    if (n_seq_max == 0 || n_seq_max > LLAMA_MAX_SEQ) {
+        LLAMA_LOG_ERROR("%s: invalid n_seq_max = %d (maximum %d)\n", __func__, n_seq_max, LLAMA_MAX_SEQ);
         return false;
     }
 
@@ -174,6 +174,20 @@ bool llama_batch_allocr::init(
 
     has_cpl = false;
 
+    const bool lazy_clear = llama_batch_lazy_clear_enabled();
+    if (lazy_clear) {
+        lazy_all_dirty = true;
+        for (int32_t i = 0; i < batch.n_tokens; ++i) {
+            for (int32_t s = 0; s < batch.n_seq_id[i]; ++s) {
+                const llama_seq_id id = batch.seq_id[i][s];
+                if (!lazy_touched[id]) {
+                    lazy_touched_ids.push_back(id);
+                    lazy_touched[id] = true;
+                }
+            }
+        }
+    }
+
     // determine coupled sequences
     // these are pairs of sequences that have at least one token in the input batch that is assigned to both of them
     for (int32_t i = 0; i < batch.n_tokens; ++i) {
@@ -181,11 +195,6 @@ bool llama_batch_allocr::init(
 
         for (int32_t s = 0; s < batch.n_seq_id[i]; ++s) {
             const llama_seq_id s1 = batch.seq_id[i][s];
-
-            if (!lazy_touched[s1]) {
-                lazy_touched[s1] = true;
-                lazy_touched_ids.push_back(s1);
-            }
 
             seq_pos[s1].insert(batch.pos[i]);
 
@@ -431,6 +440,9 @@ bool llama_batch_allocr::init(
 
     split_reset();
 
+    if (lazy_clear) {
+        lazy_all_dirty = false;
+    }
     return true;
 }
 
@@ -793,9 +805,11 @@ void llama_batch_allocr::clear() {
 
         std::fill(seq_idx.begin(), seq_idx.end(), -1);
     }
-    lazy_touched.reset();
-    lazy_touched_ids.clear();
-    lazy_all_dirty = false;
+    if (llama_batch_lazy_clear_enabled()) {
+        lazy_touched.reset();
+        lazy_touched_ids.clear();
+        lazy_all_dirty = false;
+    }
 
     seq_set.clear();
 
