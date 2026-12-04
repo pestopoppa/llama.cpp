@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <atomic>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -1032,6 +1033,19 @@ static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, stru
     }
 }
 
+// OPT-318 (W67-03): GGML_BACKEND_SCHED_CPU_FAST=1 (default off) - with a single backend, passes 2/3
+// reduce to "every unassigned non-view node supported by backend 0 gets backend 0"; do that in pass 1
+static bool ggml_backend_sched_cpu_fast_enabled(void) {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_BACKEND_SCHED_CPU_FAST");
+        v = (e != NULL && atoi(e) != 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
 // assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend
 void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     // reset splits
@@ -1064,7 +1078,23 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         }
     }
 
-    for (int i = 0; i < graph->n_nodes; i++) {
+    const bool single_fast = sched->n_backends == 1 && ggml_backend_sched_cpu_fast_enabled();
+    if (single_fast) {
+        // identical outcome to passes 1-3 for n_backends == 1: gpu expansions and upgrades are no-ops,
+        // and rest-expansion / best-input selection both resolve to backend 0 iff it supports the op
+        for (int i = 0; i < graph->n_nodes; i++) {
+            struct ggml_tensor * node = graph->nodes[i];
+            int * node_backend_id = &tensor_backend_id(node);
+            if (*node_backend_id == -1) {
+                *node_backend_id = ggml_backend_sched_backend_id_from_cur(sched, node);
+            }
+            if (*node_backend_id == -1 && !ggml_is_view_op(node->op)) {
+                ggml_backend_sched_set_if_supported(sched, node, 0, node_backend_id);
+            }
+        }
+    }
+
+    for (int i = 0; !single_fast && i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];
         int * node_backend_id = &tensor_backend_id(node);
         // do not overwrite user assignments
@@ -1091,6 +1121,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         }
     }
 
+    if (!single_fast) {
     // pass 2: expand current backend assignments
     // assign the same backend to adjacent nodes
     // expand gpu backends (i.e. non last prio) up and down, ignoring cpu (the lowest priority backend)
@@ -1231,6 +1262,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             }
         }
     }
+
+    } // !single_fast
 
     // pass 4: assign backends to remaining src from dst and view_src
     for (int i = 0; i < graph->n_nodes; i++) {

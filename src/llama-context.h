@@ -381,6 +381,8 @@ private:
     uint32_t n_outputs = 0; // number of actually-used outputs in the current ubatch or last logical batch
 
     std::vector<int32_t> output_ids; // map batch token positions to ids of the logits and embd buffers
+    std::vector<int32_t> output_ids_touched;          // OPT-318: indices written since the last output_reserve
+    bool                 output_ids_touched_valid = false;
     // DTREE-A: device argmax per output row (LLAMA_DEVICE_ARGMAX=1); empty / -1 when not computed
     std::vector<int32_t> argmax_out;
     bool                 argmax_valid = false;

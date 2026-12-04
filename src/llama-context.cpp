@@ -96,6 +96,18 @@ static bool llama_mmap_eviction_callback(ggml_tensor * tensor, bool ask, void * 
     return static_cast<llama_context *>(user_data)->mmap_eviction_eval(tensor, ask);
 }
 
+// OPT-318 (W67-04/05/06): LLAMA_CPU_SCHED_OUTPUT_FAST=1 (default off)
+static bool llama_cpu_sched_output_fast() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("LLAMA_CPU_SCHED_OUTPUT_FAST");
+        v = (e != nullptr && atoi(e) != 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -1880,7 +1892,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // every cached graph keeps the scheduler that split and allocated it, so a hit swaps both in and
     // runs exactly like the reuse of the previous graph (no build, no sched reset/split/alloc)
     bool cache_hit = false;
-    if (graph_cache_slots > 1 && !mmap_eviction_enabled && !(!graph_reuse_disable && res->can_reuse(gparams))) {
+    // OPT-318 W67-04: remember the active-result probe verdict; valid only while res/gparams are unchanged
+    int active_reuse_verdict = -1;
+    if (graph_cache_slots > 1 && !mmap_eviction_enabled && !graph_reuse_disable) {
+        active_reuse_verdict = res->can_reuse(gparams) ? 1 : 0;
+    }
+    if (graph_cache_slots > 1 && !mmap_eviction_enabled && !(!graph_reuse_disable && active_reuse_verdict == 1)) {
+        active_reuse_verdict = -1; // the cache branch may swap res/sched: discard the verdict
         for (size_t i = 0; i < gf_res_cache.size(); ++i) {
             if (gf_res_cache[i]->can_reuse(gparams)) {
                 // the hit becomes active, the previous graph + scheduler go to the front of the LRU
@@ -1930,7 +1948,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (cache_hit) {
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
         n_graph_cache_hits++;
-    } else if (!graph_reuse_disable && res->can_reuse(gparams)) {
+    } else if (!graph_reuse_disable &&
+               ((active_reuse_verdict == 1 && llama_cpu_sched_output_fast()) || res->can_reuse(gparams))) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         // with pipeline parallelism, the previous graph_compute_async may still be running
@@ -2338,6 +2357,11 @@ int llama_context::encode(const llama_batch & batch_inp) {
 
     for (uint32_t i = 0; i < n_tokens; ++i) {
         output_ids[i] = i;
+    }
+    if (llama_cpu_sched_output_fast()) {
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            output_ids_touched.push_back((int32_t) i);
+        }
     }
 
     n_outputs = n_tokens;
@@ -3021,9 +3045,13 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
         GGML_ASSERT(out_ids.size() == (size_t) n_outputs);
 
+        const bool out_fast = llama_cpu_sched_output_fast();
         for (int64_t i = 0; i < n_outputs; ++i) {
             int64_t out_id = out_ids[i];
             output_ids[out_id] = i;
+            if (out_fast) {
+                output_ids_touched.push_back((int32_t) out_id);
+            }
             if (out_id != i) {
                 sorted_output = false;
             }
@@ -3034,6 +3062,37 @@ int llama_context::decode(const llama_batch & batch_inp) {
         if (!sorted_output && n_outputs > 1) {
             GGML_ASSERT((size_t) n_outputs == out_ids.size());
 
+            if (out_fast) {
+                // OPT-318 W67-06: same swap sequence as the selection sort below, in O(N log N).
+                // out_ids are unique, so selection step i always picks the element of rank i
+                const uint32_t n = (uint32_t) n_outputs;
+                std::vector<uint32_t> by_rank(n); // by_rank[r] = current position of the rank-r element
+                for (uint32_t i = 0; i < n; ++i) {
+                    by_rank[i] = i;
+                }
+                std::sort(by_rank.begin(), by_rank.end(), [&](uint32_t a, uint32_t b) { return out_ids[a] < out_ids[b]; });
+                std::vector<uint32_t> rank_at(n); // rank_at[p] = rank of element currently at position p
+                for (uint32_t r = 0; r < n; ++r) {
+                    rank_at[by_rank[r]] = r;
+                }
+                for (uint32_t i = 0; i + 1 < n; ++i) {
+                    const uint32_t j_min = by_rank[i];
+                    if (j_min == i) {
+                        continue;
+                    }
+                    std::swap(out_ids[i], out_ids[j_min]);
+                    const uint32_t r_i = rank_at[i];
+                    rank_at[j_min] = r_i;
+                    by_rank[r_i]   = j_min;
+                    rank_at[i]     = i;
+                    by_rank[i]     = i;
+                    output_swaps.push_back({ i, j_min });
+                }
+                // the set of mapped indices is unchanged, so no full invalidation is needed
+                for (uint32_t i = 0; i < n; ++i) {
+                    output_ids[out_ids[i]] = i;
+                }
+            } else {
             // TODO: is there something more efficient which also minimizes swaps?
             // selection sort, to minimize swaps (from https://en.wikipedia.org/wiki/Selection_sort)
             for (uint32_t i = 0; i < n_outputs - 1; ++i) {
@@ -3056,6 +3115,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
             for (uint32_t i = 0; i < n_outputs; ++i) {
                 output_ids[out_ids[i]] = i;
+            }
             }
         }
     }
@@ -3232,7 +3292,16 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     }
 
     // set all ids as invalid (negative)
-    std::fill(output_ids.begin(), output_ids.end(), -1);
+    // OPT-318 W67-05: only reset the previously written entries when they are known and sparse
+    if (llama_cpu_sched_output_fast() && output_ids_touched_valid && output_ids_touched.size()*4 < output_ids.size()) {
+        for (const int32_t idx : output_ids_touched) {
+            output_ids[idx] = -1;
+        }
+    } else {
+        std::fill(output_ids.begin(), output_ids.end(), -1);
+    }
+    output_ids_touched.clear();
+    output_ids_touched_valid = llama_cpu_sched_output_fast();
 
     this->n_outputs = 0;
 
