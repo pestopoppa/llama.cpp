@@ -7515,6 +7515,21 @@ static inline void ggml_get_rows_dequant_q8_0_avx512(const char * GGML_RESTRICT 
 }
 #endif
 
+// OPT-90: env-gated GGML_CPU_GET_ROWS_Q_AVX512=1 (default OFF) AVX-512 dequant for MXFP4/IQ4_NL/Q4_K/Q6_K.
+#define GROWS_Q_FP16_TO_FP32(x) GGML_CPU_FP16_TO_FP32(x)
+#include "get-rows-q-avx512.h"
+
+static bool ggml_get_rows_q_avx512_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_GET_ROWS_Q_AVX512");
+        v = (e && atoi(e) != 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
 static void ggml_compute_forward_get_rows_q(
         const ggml_compute_params * params,
               ggml_tensor * dst) {
@@ -7547,6 +7562,19 @@ static void ggml_compute_forward_get_rows_q(
 #if defined(__AVX512F__)
     const bool opt21_q8 = opt21 && type == GGML_TYPE_Q8_0 && ggml_type_size(type) == 34 && blck == 32;
 #endif
+#if defined(GGML_GET_ROWS_Q_AVX512_AVAILABLE)
+    typedef void (*grq_fn_t)(const char *, float *, int64_t);
+    grq_fn_t opt90_fn = nullptr;
+    if (!params->use_ref && ggml_get_rows_q_avx512_enabled()) {
+        switch (type) {
+            case GGML_TYPE_MXFP4:  opt90_fn = ggml_get_rows_dequant_mxfp4_avx512;  break;
+            case GGML_TYPE_IQ4_NL: opt90_fn = ggml_get_rows_dequant_iq4_nl_avx512; break;
+            case GGML_TYPE_Q4_K:   opt90_fn = ggml_get_rows_dequant_q4_K_avx512;   break;
+            case GGML_TYPE_Q6_K:   opt90_fn = ggml_get_rows_dequant_q6_K_avx512;   break;
+            default: break;
+        }
+    }
+#endif
 
     for (int64_t t = split.t0; t < split.t1; ++t) {
         if (opt21) {
@@ -7572,6 +7600,13 @@ static void ggml_compute_forward_get_rows_q(
             ggml_get_rows_dequant_q8_0_avx512(
                 (const char *) ((char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03 + (ic0/blck)*nb00),
                            (float *) ((char *)  dst->data + i10*nb1  + i11*nb2  + i12*nb3) + ic0, ic1 - ic0);
+            continue;
+        }
+#endif
+#if defined(GGML_GET_ROWS_Q_AVX512_AVAILABLE)
+        if (opt90_fn && (ic1 - ic0) % blck == 0) {
+            opt90_fn((const char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03 + (ic0/blck)*nb00,
+                     (float *) ((char *) dst->data + i10*nb1 + i11*nb2 + i12*nb3) + ic0, ic1 - ic0);
             continue;
         }
 #endif
