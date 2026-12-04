@@ -7199,14 +7199,13 @@ static int ggml_cpu_try_fuse_ops(
 
     struct ggml_tensor * node = cgraph->nodes[node_n];
 
+    if ((node->flags & (GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR)) != 0) {
+        return 0;
+    }
+
     const int mamba2 = ggml_cpu_try_mamba2(cgraph, node_n, params);
     if (mamba2) {
         return mamba2;
-    }
-
-
-    if ((node->flags & (GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR)) != 0) {
-        return 0;
     }
 
 #if defined(__AVX512F__)
