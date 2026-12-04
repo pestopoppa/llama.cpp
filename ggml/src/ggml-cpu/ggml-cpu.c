@@ -7635,7 +7635,10 @@ static int ggml_cpu_try_fuse_rope_set_rows(const struct ggml_cgraph * cgraph, in
     if ((dt != GGML_TYPE_F32 && dt != GGML_TYPE_F16 && dt != GGML_TYPE_BF16 && dt != GGML_TYPE_Q8_0) ||
         s0->type != GGML_TYPE_F32 || s0->nb[0] != sizeof(float) || sr->data == NULL || ix == NULL ||
         (ix->type != GGML_TYPE_I64 && ix->type != GGML_TYPE_I32) || ix->nb[0] != ggml_type_size(ix->type) ||
-        sr->nb[0] != ggml_type_size(dt)) {
+        sr->nb[0] != ggml_type_size(dt) || !(sr->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+        // disjoint destination rows (matches SET_ROWS column-split guard)
+        sr->nb[1] < ggml_row_size(dt, sr->ne[0]) || sr->nb[2] < (size_t) sr->ne[1]*sr->nb[1] ||
+        sr->nb[3] < (size_t) sr->ne[2]*sr->nb[2]) {
         return 0;
     }
     const int64_t d = rope->ne[0];
