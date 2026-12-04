@@ -11,6 +11,7 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <climits>
 #include <cmath>
@@ -1084,10 +1085,20 @@ llama_token common_sampler_spec_reject_step(
     const auto & q = dists_i;
     GGML_ASSERT(q.ids.size() == q.probs.size());
 
+    static const std::atomic<int> lazy_map{[] {
+        const char * e = getenv("LLAMA_SPEC_VERIFY_LAZY_MAP");
+        return e != nullptr && strcmp(e, "1") == 0 ? 1 : 0;
+    }()};
+    const bool lazy = lazy_map.load(std::memory_order_relaxed) != 0;
     std::unordered_map<llama_token, float> q_probs;
-    q_probs.reserve(q.ids.size());
-    for (size_t j = 0; j < q.ids.size(); ++j) {
-        q_probs[q.ids[j]] += q.probs[j];
+    const auto fill_q_probs = [&] {
+        q_probs.reserve(q.ids.size());
+        for (size_t j = 0; j < q.ids.size(); ++j) {
+            q_probs[q.ids[j]] += q.probs[j];
+        }
+    };
+    if (!lazy) {
+        fill_q_probs();
     }
     const auto q_prob = [&](llama_token id) {
         const auto it = q_probs.find(id);
@@ -1096,7 +1107,16 @@ llama_token common_sampler_spec_reject_step(
 
     auto * p = common_sampler_get_candidates(gsmpl, false);
     float p_draft = 0.0f;
-    const float q_draft = q_prob(draft_tok);
+    float q_draft = 0.0f;
+    if (lazy) {
+        for (size_t j = 0; j < q.ids.size(); ++j) {
+            if (q.ids[j] == draft_tok) {
+                q_draft += q.probs[j];
+            }
+        }
+    } else {
+        q_draft = q_prob(draft_tok);
+    }
     for (size_t j = 0; j < p->size; ++j) {
         if (p->data[j].id == draft_tok) {
             p_draft = p->data[j].p;
@@ -1115,6 +1135,9 @@ llama_token common_sampler_spec_reject_step(
     }
     *accepted = false;
 
+    if (lazy) {
+        fill_q_probs();
+    }
     std::vector<float> residual(p->size);
     float residual_sum = 0.0f;
     for (size_t j = 0; j < p->size; ++j) {
