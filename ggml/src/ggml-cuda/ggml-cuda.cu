@@ -29,6 +29,7 @@
 #include "ggml-cuda/fattn-gqa-verify.cuh"
 #include "ggml-cuda/fattn-asm-gfx90a.cuh"
 #include "ggml-cuda/fwht.cuh"
+#include "ggml-cuda/exl3.cuh"
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/getrows-kquant.h"
 #include "ggml-cuda/kv-host-mirror.cuh"
@@ -1975,6 +1976,9 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
                                           const ggml_tensor * ffn_gate_bias = nullptr,
                                           const ggml_tensor * ffn_up_scale = nullptr,
                                           const ggml_tensor * ffn_gate_scale = nullptr) {
+    if (ggml_type_is_exl3(ffn_up->src[0]->type) || ggml_type_is_exl3(ffn_gate->src[0]->type)) {
+        return false;
+    }
     const bool has_bias = ffn_up_bias != nullptr || ffn_gate_bias != nullptr;
     const bool has_scale = ffn_up_scale != nullptr || ffn_gate_scale != nullptr;
 
@@ -2092,6 +2096,9 @@ static bool ggml_cuda_should_fuse_glu_mmq(const ggml_tensor * glu, const ggml_te
     }
 
     const ggml_tensor * weight = dst->src[0];
+    if (ggml_type_is_exl3(weight->type)) {
+        return false;
+    }
     const ggml_tensor * gate   = glu->src[0];
     const ggml_tensor * up     = glu->src[1] != nullptr ? glu->src[1] : gate;
 
@@ -2159,6 +2166,9 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
 
 static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, const ggml_cuda_mm_fusion_args_host * fusion = nullptr) {
     ggml_tensor *       src0 = tensor->src[0];
+    if (ggml_type_is_exl3(src0->type)) {
+        return false;
+    }
     if (ggml_cuda_q8ip_is_packed(src0)) {
         return false;
     }
@@ -2254,6 +2264,10 @@ static void ggml_cuda_log_mul_mat_route(
 }
 
 static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    if (ggml_type_is_exl3(src0->type)) {
+        ggml_cuda_exl3_mul_mat(ctx, dst);
+        return;
+    }
     GGML_TENSOR_BINARY_OP_LOCALS
 
     const int32_t hint = ggml_get_op_params_i32(dst, 1);
@@ -2413,6 +2427,10 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 }
 
 static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (ggml_type_is_exl3(dst->src[0]->type)) {
+        ggml_cuda_exl3_mul_mat(ctx, dst);
+        return;
+    }
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
     const ggml_tensor * ids  = dst->src[2];
@@ -7513,6 +7531,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             {
                 struct ggml_tensor * a = op->src[0];
                 struct ggml_tensor * b = op->src[1];
+                if (ggml_type_is_exl3(a->type)) {
+                    return ggml_cuda_exl3_supports(op, dev_ctx->device);
+                }
                 if (a->nb[0] != ggml_element_size(a) || b->nb[0] != ggml_element_size(b)) {
                     return false; // TODO this could in principle be implemented though currently there is no use case.
                 }
