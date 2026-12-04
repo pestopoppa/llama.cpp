@@ -10021,6 +10021,9 @@ static void ggml_compute_forward_rope_flt(
     const bool rope_avx512 = ggml_rope_avx512_enabled();
 #if defined(__AVX512F__)
     const bool rope_f16_avx512 = src0->type == GGML_TYPE_F16 && !params->use_ref && ggml_rope_f16_avx512_enabled();
+    static std::atomic<int> vision_cached{-1};
+    const bool vision_avx512 = is_vision && src0->type == GGML_TYPE_F16 && !params->use_ref &&
+        ggml_opt_enabled(vision_cached, "GGML_CPU_ROPE_VISION_AVX512");
 #endif
 
     if (mrope_used) {
@@ -10077,7 +10080,9 @@ static void ggml_compute_forward_rope_flt(
                 T * dst_data  = (T *)((char *)  dst->data + i3*nb3  + i2*nb2  + i1*nb1);
 
 #if defined(__AVX512F__)
-                if (rope_f16_avx512 &&
+                if (vision_avx512) {
+                    rotate_pairs_f16_avx512(ne0, n_dims, cache, (const ggml_fp16_t *) src, (ggml_fp16_t *) dst_data, 2);
+                } else if (rope_f16_avx512 &&
                     (mode == GGML_ROPE_TYPE_NORMAL || mode == GGML_ROPE_TYPE_NEOX ||
                      mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE)) {
                     const int scale = mode == GGML_ROPE_TYPE_NORMAL ? 1 : 2;
