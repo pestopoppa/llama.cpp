@@ -622,8 +622,11 @@ llama_context::~llama_context() {
                 __func__, graph_cache_slots, n_reused, n_graph_cache_hits, n_graph_cache_miss);
     }
     if (llama_device_accept_enabled()) {
-        fprintf(stderr, "llama_device_accept: lazy_skipped=%lld flushed=%lld borrowed=%lld\n",
-                (long long) n_logits_lazy_skip, (long long) n_logits_lazy_flush, (long long) n_logits_borrow);
+        fprintf(stderr, "llama_device_accept: lazy_skipped=%lld flushed=%lld\n",
+                (long long) n_logits_lazy_skip, (long long) n_logits_lazy_flush);
+        if (n_logits_borrow > 0) {
+            fprintf(stderr, "llama_verify_borrow_host_logits: borrowed=%lld\n", (long long) n_logits_borrow);
+        }
     }
     if (llama_lazy_verify_argmax_enabled() && n_logits_lazy_skip > 0) {
         fprintf(stderr, "lazy_verify_argmax [OPT-195]: lazy_batches=%lld rows_copied_ith=%lld flushes=%lld rows_discarded=%lld\n",
