@@ -1839,7 +1839,7 @@ void ggml_gemv_iq4_nl_8x8_q8_0_zmm(int n, float * GGML_RESTRICT s, size_t bs, co
                 const float  row_scale     = use_stack_cache ? a_scale_buf[b] : GGML_CPU_FP16_TO_FP32(a_ptr[b].d);
                 const __m512 row_scale_f32 = _mm512_set1_ps(row_scale);
 
-                acc_row = _mm512_fmadd_ps(_mm512_cvtepi32_ps(iacc16), _mm512_mul_ps(col_scale_f32, row_scale_f32), acc_row);
+                acc_row = _mm512_add_ps(acc_row, _mm512_mul_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(iacc16), col_scale_f32), row_scale_f32)); // generic order: (dot*e)*d
             }
 
             _mm512_storeu_ps(s_row + p * 16, acc_row);
@@ -1900,7 +1900,7 @@ void ggml_gemv_iq4_nl_8x8_q8_0_zmm(int n, float * GGML_RESTRICT s, size_t bs, co
                 const float  row_scale     = use_stack_cache ? a_scale_buf[b] : GGML_CPU_FP16_TO_FP32(a_ptr[b].d);
                 const __m256 row_scale_f32 = _mm256_set1_ps(row_scale);
 
-                acc_row = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc8), _mm256_mul_ps(col_scale_f32, row_scale_f32), acc_row);
+                acc_row = _mm256_add_ps(acc_row, _mm256_mul_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(iacc8), col_scale_f32), row_scale_f32)); // generic order: (dot*e)*d
             }
 
             _mm256_storeu_ps(s_row + x * 8, acc_row);
@@ -2123,7 +2123,7 @@ void ggml_gemv_iq4_nl_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const 
 
 // [OPT-189] GGML_CPU_REPACK_MXFP4_AVX512=1 (default OFF): 512-bit ZMM GEMV for repacked
 // block_mxfp4x8 x block_q8_0, mirroring the IQ4_NL ZMM GEMV with kvalues_mxfp4 and E8M0 (half) scales.
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)  // VNNI required: non-VNNI sign-trick wraps q8=-128
 static int opt189_mxfp4_zmm_enabled() {
     static std::atomic<int> cached{-1};
     int v = cached.load(std::memory_order_relaxed);
@@ -2292,7 +2292,7 @@ static void opt189_gemv_mxfp4_8x8_q8_0_zmm(int n, float * GGML_RESTRICT s, size_
                 const float  row_scale     = use_stack_cache ? a_scale_buf[b] : GGML_CPU_FP16_TO_FP32(a_ptr[b].d);
                 const __m512 row_scale_f32 = _mm512_set1_ps(row_scale);
 
-                acc_row = _mm512_fmadd_ps(_mm512_cvtepi32_ps(iacc16), _mm512_mul_ps(col_scale_f32, row_scale_f32), acc_row);
+                acc_row = _mm512_add_ps(acc_row, _mm512_mul_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(iacc16), col_scale_f32), row_scale_f32)); // generic order: (dot*e)*d
             }
 
             _mm512_storeu_ps(s_row + p * 16, acc_row);
@@ -2353,7 +2353,7 @@ static void opt189_gemv_mxfp4_8x8_q8_0_zmm(int n, float * GGML_RESTRICT s, size_
                 const float  row_scale     = use_stack_cache ? a_scale_buf[b] : GGML_CPU_FP16_TO_FP32(a_ptr[b].d);
                 const __m256 row_scale_f32 = _mm256_set1_ps(row_scale);
 
-                acc_row = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc8), _mm256_mul_ps(col_scale_f32, row_scale_f32), acc_row);
+                acc_row = _mm256_add_ps(acc_row, _mm256_mul_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(iacc8), col_scale_f32), row_scale_f32)); // generic order: (dot*e)*d
             }
 
             _mm256_storeu_ps(s_row + x * 8, acc_row);
@@ -2363,7 +2363,7 @@ static void opt189_gemv_mxfp4_8x8_q8_0_zmm(int n, float * GGML_RESTRICT s, size_
 #endif
 
 void ggml_gemv_mxfp4_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
     if (opt189_mxfp4_zmm_enabled() != 0) {
         opt189_gemv_mxfp4_8x8_q8_0_zmm(n, s, bs, vx, vy, nr, nc);
         return;
