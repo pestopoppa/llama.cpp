@@ -53,6 +53,35 @@ static bool ggml_static_chunks(void) {
 #endif
 #endif // GGML_CPU_PROF
 
+static bool ggml_opt_enabled(std::atomic<int> & cached, const char * name) {
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * s = getenv(name);
+        v = s && s[0] == '1' && s[1] == '\0';
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+static bool ggml_disjoint(const ggml_tensor * a, const ggml_tensor * b) {
+    if (!a || !b || !a->data || !b->data) return true;
+    const uintptr_t x = (uintptr_t) a->data, y = (uintptr_t) b->data;
+    return x <= y ? y - x >= ggml_nbytes(a) : x - y >= ggml_nbytes(b);
+}
+
+static bool ggml_regular_rows(const ggml_tensor * t) {
+    return t->nb[1] >= ggml_row_size(t->type, t->ne[0]) &&
+           t->nb[2] >= t->nb[1]*(size_t)t->ne[1] &&
+           t->nb[3] >= t->nb[2]*(size_t)t->ne[2];
+}
+
+static size_t ggml_row_offset(const ggml_tensor * t, int64_t row) {
+    const int64_t i1 = row % t->ne[1];
+    const int64_t i2 = (row / t->ne[1]) % t->ne[2];
+    const int64_t i3 = row / (t->ne[1]*t->ne[2]);
+    return i1*t->nb[1] + i2*t->nb[2] + i3*t->nb[3];
+}
+
 // ggml_compute_forward_dup
 
 // C11-CPU-SSM-CPY: balanced row copy, default ON (champion C11 fold); GGML_CPY_BALANCE=0 disables.
@@ -6883,6 +6912,25 @@ static void ggml_compute_forward_scale_f32(
     const int ith = params->ith;
     const int nth = params->nth;
 
+#if defined(__AVX512F__) && !defined(GGML_USE_ACCELERATE)
+    static std::atomic<int> scale_split{-1};
+    const int64_t count = ggml_nelements(src0);
+    if (b == 0.0f && count >= 4096 && ((uintptr_t) dst->data % 64) == 0 &&
+        ggml_disjoint(src0, dst) && ggml_opt_enabled(scale_split, "GGML_CPU_SCALE_SPLIT")) {
+        const int64_t blocks = (count + 15)/16;
+        int64_t start = MIN(count, blocks*ith/nth*16);
+        const int64_t end = MIN(count, blocks*(ith + 1)/nth*16);
+        const float * x = (const float *) src0->data;
+        float * y = (float *) dst->data;
+        const __m512 factor = _mm512_set1_ps(s);
+        for (; start + 16 <= end; start += 16) {
+            _mm512_storeu_ps(y + start, _mm512_mul_ps(_mm512_loadu_ps(x + start), factor));
+        }
+        for (; start < end; ++start) y[start] = x[start]*s;
+        return;
+    }
+#endif
+
     const int nc = src0->ne[0];
     const int nr = ggml_nrows(src0);
 
@@ -7133,6 +7181,74 @@ void ggml_compute_forward_set(
 void ggml_compute_forward_cpy(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
+    const ggml_tensor * src = dst->src[0];
+    static std::atomic<int> q8_split{-1};
+    static std::atomic<int> f16_split{-1};
+    if (src->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_Q8_0 &&
+        ggml_opt_enabled(q8_split, "GGML_CPU_CPY_Q8_SPLIT") && ggml_nelements(src) > 0 &&
+        src->nb[0] == sizeof(float) && ggml_is_contiguous(dst) && src->ne[0] % 32 == 0 &&
+        ggml_regular_rows(src) && ggml_disjoint(src, dst) && ggml_disjoint(src, dst->src[1])) {
+        const int64_t per_row = src->ne[0]/32;
+        const int64_t blocks = ggml_nelements(src)/32;
+        int64_t begin = blocks*params->ith/params->nth;
+        const int64_t end = blocks*(params->ith + 1)/params->nth;
+        auto quantize = ggml_get_type_traits_cpu(dst->type)->from_float;
+        while (begin < end) {
+            const int64_t row = begin/per_row, col = begin%per_row;
+            const int64_t n = MIN(end - begin, per_row - col);
+            quantize((const float *) ((const char *) src->data + ggml_row_offset(src, row)) + 32*col,
+                     (char *) dst->data + begin*ggml_type_size(dst->type), n*32);
+            begin += n;
+        }
+        return;
+    }
+#if defined(__AVX512F__)
+    if (((src->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F16) ||
+         (src->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32)) &&
+        ggml_opt_enabled(f16_split, "GGML_CPU_CPY_STRIDED_F16") && ggml_nelements(src) > 0 &&
+        !(ggml_is_contiguous(src) && ggml_is_contiguous(dst)) && ggml_are_same_shape(src, dst) &&
+        src->nb[0] == ggml_type_size(src->type) && dst->nb[0] == ggml_type_size(dst->type) &&
+        ggml_regular_rows(src) && ggml_regular_rows(dst) && ggml_disjoint(src, dst) &&
+        ggml_disjoint(src, dst->src[1])) {
+        const int64_t rows = ggml_nrows(src);
+        const int64_t desired = rows < params->nth ? (params->nth + rows - 1)/rows : 1;
+        const int64_t span = ((src->ne[0] + desired - 1)/desired + 15)/16*16;
+        const int64_t chunks = (src->ne[0] + span - 1)/span;
+        const int64_t tasks = rows*chunks;
+        const int64_t first = tasks*params->ith/params->nth;
+        const int64_t last = tasks*(params->ith + 1)/params->nth;
+        for (int64_t task = first; task < last; ++task) {
+            const int64_t row = task/chunks, chunk = task%chunks;
+            const int64_t start = chunk*span;
+            const int64_t n = MIN(span, src->ne[0] - start);
+            const char * x = (const char *) src->data + ggml_row_offset(src, row) + start*src->nb[0];
+            char * y = (char *) dst->data + ggml_row_offset(dst, row) + start*dst->nb[0];
+            if (src->type == GGML_TYPE_F32) {
+                ggml_cpu_fp32_to_fp16((const float *) x, (ggml_fp16_t *) y, n);
+                const float * values = (const float *) x;
+                ggml_fp16_t * result = (ggml_fp16_t *) y;
+                int64_t i = 0;
+                for (; i + 16 <= n; i += 16) {
+                    const __m512 v = _mm512_loadu_ps(values + i);
+                    unsigned mask = _mm512_cmp_ps_mask(v, v, _CMP_UNORD_Q);
+                    if (mask) {
+                        for (int bit = 0; bit < 16; ++bit) {
+                            if (mask & (1u << bit)) {
+                                result[i + bit] = type_conversion_table<ggml_fp16_t>::from_f32(values[i + bit]);
+                            }
+                        }
+                    }
+                }
+                for (; i < n; ++i) {
+                    if (std::isnan(values[i])) result[i] = type_conversion_table<ggml_fp16_t>::from_f32(values[i]);
+                }
+            } else {
+                ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) x, (float *) y, n);
+            }
+        }
+        return;
+    }
+#endif
     ggml_compute_forward_dup(params, dst);
 }
 
