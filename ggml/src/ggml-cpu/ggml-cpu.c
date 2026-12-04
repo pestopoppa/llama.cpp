@@ -7029,6 +7029,18 @@ static int ggml_cpu_csa2_softpool_match(
     return mode;
 }
 
+// OPT-28: GGML_CPU_SIGMOID_MUL_AVX512=1 (default OFF) vectorizes the SIGMOID->MUL fusion body via ggml_v_sigmoid
+static bool ggml_cpu_sigmoid_mul_avx512_enabled(void) {
+    static atomic_int v = -1;
+    int c = atomic_load_explicit(&v, memory_order_relaxed);
+    if (c < 0) {
+        const char * e = getenv("GGML_CPU_SIGMOID_MUL_AVX512");
+        c = (e && atoi(e) == 1) ? 1 : 0;
+        atomic_store_explicit(&v, c, memory_order_relaxed);
+    }
+    return c == 1;
+}
+
 static int ggml_cpu_try_fuse_ops(
         const struct ggml_cgraph * cgraph,
         const int node_n,
@@ -7369,7 +7381,16 @@ static int ggml_cpu_try_fuse_ops(
                 const int64_t per   = (nchk + params->nth - 1) / params->nth;
                 const int64_t i0    = MIN(N, per * params->ith * 16);
                 const int64_t i1    = MIN(N, (per * params->ith + per) * 16);
-                for (int64_t i = i0; i < i1; i++) {
+                int64_t i = i0;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+                if (ggml_cpu_sigmoid_mul_avx512_enabled()) {
+                    for (; i + 16 <= i1; i += 16) {
+                        const __m512 s = ggml_v_sigmoid(_mm512_loadu_ps(zp + i));
+                        _mm512_storeu_ps(mp + i, _mm512_mul_ps(_mm512_loadu_ps(ap + i), s));
+                    }
+                }
+#endif
+                for (; i < i1; i++) {
                     const float s = 1.f / (1.f + expf(-zp[i]));
                     mp[i] = ap[i] * s;
                 }
