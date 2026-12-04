@@ -57,6 +57,21 @@
 
 namespace {
 
+static bool iqk_iq4_nl_r16u_enabled() {
+#if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
+    static std::atomic<int> enabled{-1};
+    int value = enabled.load(std::memory_order_relaxed);
+    if (value < 0) {
+        const char * s = std::getenv("GGML_IQK_IQ4_NL_R16U");
+        value = s != nullptr && std::atoi(s) == 1;
+        enabled.store(value, std::memory_order_relaxed);
+    }
+    return value != 0;
+#else
+    return false;
+#endif
+}
+
 // INF-70 GDN-ROWEXACT: small-batch row-exact mode. For 1 < Ny <= N the Ny activation rows are
 // multiplied one at a time with the Ny=1 kernel (funcs[0]) inside the existing 64-row x tiles, so
 // every output element is produced by exactly the instruction sequence the single-token decode
@@ -406,7 +421,8 @@ struct MulMat {
             case GGML_TYPE_Q5_0   : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
             case GGML_TYPE_Q5_1   : return nrc_y >= 32 ? GGML_TYPE_Q8_1    : type;
             case GGML_TYPE_Q6_0   : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
-            case GGML_TYPE_IQ4_NL : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
+            case GGML_TYPE_IQ4_NL : return (iqk_iq4_nl_r16u_enabled() && typeB == GGML_TYPE_Q8_2_X4_H && nrc_y >= 32)
+                                           ? GGML_TYPE_Q8_0_R16U : (nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type);
             case GGML_TYPE_MXFP4  : return (iqk_mxfp4_zmm_enabled() && nrc_y >= 32) ? GGML_TYPE_Q8_0_R16U
                                            : (nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type);
             case GGML_TYPE_NVFP4  : return type; // Wave16: 16-elem UE4M3 sub-blocks stay direct (zero-spill ZMM nyN<8>)
@@ -445,7 +461,8 @@ struct MulMat {
             case GGML_TYPE_Q8_0   : return iqk_q8_0_zmm_enabled()
                                                ? (nrc_y >= iqk_q8_0_zmm_repack_min_ny() ? GGML_TYPE_Q8_0_R16U : type)
                                                : (nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type);
-            case GGML_TYPE_IQ4_NL : return nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type;
+            case GGML_TYPE_IQ4_NL : return (iqk_iq4_nl_r16u_enabled() && typeB == GGML_TYPE_Q8_2_X4_H && nrc_y >= 32)
+                                           ? GGML_TYPE_Q8_0_R16U : (nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type);
             case GGML_TYPE_MXFP4  : return (iqk_mxfp4_zmm_enabled() && nrc_y >= 32) ? GGML_TYPE_Q8_0_R16U
                                            : (nrc_y >= 32 ? GGML_TYPE_Q8_0_R8 : type);
             case GGML_TYPE_NVFP4  : return type; // Wave16: 16-elem UE4M3 sub-blocks stay direct (zero-spill ZMM nyN<8>)
@@ -597,6 +614,10 @@ bool iqk_convert_repack(int typeA, int dequant_type, int n, const void * vx, siz
         }
         return true;
     }
+    if (dequant_type == GGML_TYPE_Q8_0_R16U && typeA == GGML_TYPE_IQ4_NL) {
+        iqk_convert_iq4_nl_q80_r16u(n, vx, bx, vy, nrc_x);
+        return true;
+    }
 #endif
 
     switch (typeA) {
@@ -745,9 +766,11 @@ static bool iqk_mul_mat_impl(long Nx, long Ny, long ne00,
         MulMat mm_r16u;
         const bool r16u_q8_ok    = (typeA == GGML_TYPE_Q8_0  && iqk_q8_0_zmm_enabled()  && Ny >= iqk_q8_0_zmm_repack_min_ny());
         const bool r16u_mxfp4_ok = (typeA == GGML_TYPE_MXFP4 && iqk_mxfp4_zmm_enabled() && Ny >= 32);
-        const bool use_r16u_skinny = !rowexact && (r16u_q8_ok || r16u_mxfp4_ok) &&
+        const bool r16u_iq4_nl_ok = typeA == GGML_TYPE_IQ4_NL && iqk_iq4_nl_r16u_enabled() &&
+            iqk_dequant_enabled() && typeB == GGML_TYPE_Q8_2_X4_H && Ny >= 32;
+        const bool use_r16u_skinny = !rowexact && (r16u_q8_ok || r16u_mxfp4_ok || r16u_iq4_nl_ok) &&
             MulMat::prepare(GGML_TYPE_Q8_0_R16U, typeB, ne00, mm_r16u, Ny);
-        const int    r16u_min_ny = r16u_mxfp4_ok ? 32 : iqk_q8_0_zmm_repack_min_ny();
+        const int    r16u_min_ny = (r16u_mxfp4_ok || r16u_iq4_nl_ok) ? 32 : iqk_q8_0_zmm_repack_min_ny();
         const size_t r16u_row_sz = use_r16u_skinny ? iqk_row_size(GGML_TYPE_Q8_0_R16U, ne00) : 0;
 
         // Wave 19C: Skinny-branch Q8_K_R16 (or Q8_K_R8) repack for IQ4_XS and IQ3_S when Nx/nth < 32
@@ -789,6 +812,11 @@ static bool iqk_mul_mat_impl(long Nx, long Ny, long ne00,
             if (use_r16u_skinny && (nrc_x & 15) == 0 && nrc_y >= r16u_min_ny) {
                 auto & f = thread_local_work_buffer();
                 if (f.size() < r16u_row_sz * (size_t) nrc_x) f.resize(r16u_row_sz * (size_t) nrc_x);
+#if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
+                if (r16u_iq4_nl_ok) {
+                    iqk_convert_iq4_nl_q80_r16u(ne00, (const char *)A + ix*row_size_qx, row_size_qx, f.data(), nrc_x);
+                } else
+#endif
                 if (r16u_mxfp4_ok) {
                     iqk_convert_mxfp4_q80_r16u(ne00, (const char *)A + ix*row_size_qx, row_size_qx, f.data(), nrc_x);
                 } else {

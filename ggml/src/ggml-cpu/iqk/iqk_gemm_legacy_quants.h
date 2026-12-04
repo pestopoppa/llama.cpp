@@ -17,4 +17,8 @@ void iqk_convert_q80_q80_r16u(int n, const void * vx, size_t bx, void * vy, int 
 
 void iqk_convert_mxfp4_q80_r16u(int n, const void * vx, size_t bx, void * vy, int nrc_x);
 
+#if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
+void iqk_convert_iq4_nl_q80_r16u(int n, const void * vx, size_t bx, void * vy, int nrc_x);
+#endif
+
 #endif

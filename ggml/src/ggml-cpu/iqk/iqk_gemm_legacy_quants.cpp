@@ -5115,12 +5115,12 @@ void iqk_convert_q80_q80_r16u(int n, const void * vx, size_t bx, void * vy, int 
 #endif
 }
 
-void iqk_convert_mxfp4_q80_r16u(int n, const void * vx, size_t bx, void * vy, int nrc_x) {
-    GGML_ASSERT(n % QK_MXFP4 == 0);
+#if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
+template <typename Block>
+static void iqk_convert_nl_q80_r16u(int n, const void * vx, size_t bx, void * vy, int nrc_x) {
+    GGML_ASSERT(n % QK8_0 == 0);
     GGML_ASSERT(nrc_x % 16 == 0);
-#ifdef HAVE_FANCY_SIMD
-    // Vectorized AVX-512 MXFP4 -> Q8_0_R16U prefill converter:
-    // Bakes +128 (XOR 0x80) directly into the 16-byte vpshufb LUT and maps E8M0/2 -> FP16 via 256-entry LUT.
+    // Decode directly to unsigned bytes before the shared 16-row transpose.
     static const std::array<uint16_t, 256> k_e8m0_half_f16 = []() {
         std::array<uint16_t, 256> t{};
         for (int e = 0; e < 256; ++e) {
@@ -5132,18 +5132,24 @@ void iqk_convert_mxfp4_q80_r16u(int n, const void * vx, size_t bx, void * vy, in
         128, 129, 130, 131, 132, 134, 136, 140,
         128, 127, 126, 125, 124, 122, 120, 116,
     };
-    const __m512i z_lut = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *) kvalues_mxfp4_r16u));
+    const __m512i z_lut = std::is_same_v<Block, block_iq4_nl>
+        ? _mm512_xor_si512(_mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *) iq4k_values)), _mm512_set1_epi8((char) 0x80))
+        : _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *) kvalues_mxfp4_r16u));
     const __m512i z_m0f = _mm512_set1_epi8(0x0f);
     const int nb = n / QK_MXFP4;
     block_q8_0_r16u * y = (block_q8_0_r16u *) vy;
-    const block_mxfp4 * x16[16];
+    const Block * x16[16];
     for (int ix = 0; ix < nrc_x; ix += 16) {
         for (int r = 0; r < 16; ++r) {
-            x16[r] = (const block_mxfp4 *) ((const char *) vx + (size_t) (ix + r) * bx);
+            x16[r] = (const Block *) ((const char *) vx + (size_t) (ix + r) * bx);
         }
         for (int ib = 0; ib < nb; ++ib) {
             for (int r = 0; r < 16; ++r) {
-                y[ib].d[r] = k_e8m0_half_f16[x16[r][ib].e];
+                if constexpr (std::is_same_v<Block, block_iq4_nl>) {
+                    y[ib].d[r] = x16[r][ib].d;
+                } else {
+                    y[ib].d[r] = k_e8m0_half_f16[x16[r][ib].e];
+                }
             }
             __m512i z[8], u[8];
             for (int r = 0; r < 4; ++r) {
@@ -5167,6 +5173,16 @@ void iqk_convert_mxfp4_q80_r16u(int n, const void * vx, size_t bx, void * vy, in
         }
         y += nb;
     }
+}
+
+void iqk_convert_iq4_nl_q80_r16u(int n, const void * vx, size_t bx, void * vy, int nrc_x) {
+    iqk_convert_nl_q80_r16u<block_iq4_nl>(n, vx, bx, vy, nrc_x);
+}
+#endif
+
+void iqk_convert_mxfp4_q80_r16u(int n, const void * vx, size_t bx, void * vy, int nrc_x) {
+#if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
+    iqk_convert_nl_q80_r16u<block_mxfp4>(n, vx, bx, vy, nrc_x);
 #else
     GGML_UNUSED(n); GGML_UNUSED(vx); GGML_UNUSED(bx); GGML_UNUSED(vy); GGML_UNUSED(nrc_x);
     GGML_ABORT("iqk_convert_mxfp4_q80_r16u requires HAVE_FANCY_SIMD (AVX-512 VNNI)");
