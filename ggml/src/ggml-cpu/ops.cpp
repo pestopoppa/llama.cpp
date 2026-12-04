@@ -11890,10 +11890,14 @@ static void ggml_compute_forward_upscale_f32(
         static std::atomic<int> cached{-1};
         const bool bic = mode == GGML_SCALE_MODE_BICUBIC;
         const bool bil = mode == GGML_SCALE_MODE_BILINEAR && !(mode_flags & GGML_SCALE_FLAG_ANTIALIAS);
-        std::vector<int32_t> xi; std::vector<float> xw;
         if ((bic || bil) && !params->use_ref && nb00 == sizeof(float) && nb0 == sizeof(float) &&
-            ggml_opt_enabled(cached, "GGML_CPU_UPSCALE_AVX512") &&
-            ggml_upscale_xtables(ne0, ne00, sf0, pixel_offset, bic, xi, xw)) {
+            ggml_opt_enabled(cached, "GGML_CPU_UPSCALE_AVX512")) {
+            // planes are distributed as i2 = ith, ith+nth, ... : idle threads own none -> no allocation
+            if (ith >= ne2) {
+                return;
+            }
+            std::vector<int32_t> xi; std::vector<float> xw;
+            if (ggml_upscale_xtables(ne0, ne00, sf0, pixel_offset, bic, xi, xw)) {
             for (int64_t i3 = 0; i3 < ne3; i3++) {
                 const int64_t i03 = i3 / sf3;
                 for (int64_t i2 = ith; i2 < ne2; i2 += nth) {
@@ -11904,6 +11908,7 @@ static void ggml_compute_forward_upscale_f32(
                 }
             }
             return;
+            }
         }
     }
 #endif
