@@ -6920,6 +6920,43 @@ static int ggml_cpu_try_fuse_ops(
         return 0;
     }
 
+#if defined(__AVX512F__)
+    // OPT-23: GGML_CPU_HC_PRE_NORM_FUSE=1 (default OFF): DS41F DSV4_HC_PRE -> RMS_NORM -> MUL(gamma).
+    // Bit-exact; drops 2 graph barriers (+1 internal K-split barrier kept) and 2 F32 round-trips per site.
+    if (node->op == GGML_OP_DSV4_HC_PRE && node_n + 2 < cgraph->n_nodes &&
+        ggml_cpu_hc_pre_norm_fuse_enabled()) {
+        struct ggml_tensor * rms = cgraph->nodes[node_n + 1];
+        struct ggml_tensor * mul = cgraph->nodes[node_n + 2];
+        const struct ggml_tensor * x  = node->src[0];
+        const struct ggml_tensor * hw = node->src[1];
+        const struct ggml_tensor * gm = (mul->op == GGML_OP_MUL && mul->src[0] == rms) ? mul->src[1] :
+                                        (mul->op == GGML_OP_MUL && mul->src[1] == rms) ? mul->src[0] : NULL;
+        if (rms->op == GGML_OP_RMS_NORM && rms->src[0] == node && gm != NULL && gm != rms &&
+            ggml_node_get_use_count(cgraph, node_n)     == 1 &&
+            ggml_node_get_use_count(cgraph, node_n + 1) == 1 &&
+            (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+            (rms->flags  & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+            (rms->flags  & (GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR)) == 0 &&
+            (mul->flags  & (GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR)) == 0 &&
+            (rms->flags  & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+            (mul->flags  & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+            !ggml_cpu_node_conv_skipped(rms) && !ggml_cpu_node_conv_skipped(mul) &&
+            x && hw &&
+            x->type == GGML_TYPE_F32 && hw->type == GGML_TYPE_F32 && gm->type == GGML_TYPE_F32 &&
+            node->type == GGML_TYPE_F32 && rms->type == GGML_TYPE_F32 && mul->type == GGML_TYPE_F32 &&
+            x->ne[1] == 4 && x->ne[3] == 1 && x->ne[0] >= 1 && x->ne[2] >= 1 &&
+            x->nb[0] == sizeof(float) && hw->nb[0] == sizeof(float) &&
+            ggml_is_contiguous(node) && ggml_is_contiguous(mul) && ggml_is_contiguous(gm) &&
+            ggml_are_same_shape(node, rms) && ggml_are_same_shape(node, mul) &&
+            gm->ne[0] == node->ne[0] && ggml_nrows(gm) == 1 &&
+            !ggml_cpu_mm_ranges_overlap(mul, x) && !ggml_cpu_mm_ranges_overlap(mul, hw) &&
+            !ggml_cpu_mm_ranges_overlap(mul, gm)) {
+            ggml_compute_forward_dsv4_hc_pre_rms_norm_mul_fused(params, node, rms, mul);
+            return 2;
+        }
+    }
+#endif
+
     // Wave17B: Inkling-2-Mini pure-CPU clip() & LLM_FFN_SITU fusions (GGML_CPU_INK2_FUSE=1 default ON, =0 disables)
     {
         static int ink2_fuse_cached = -1;

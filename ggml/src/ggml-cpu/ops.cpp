@@ -17778,6 +17778,203 @@ void ggml_compute_forward_dsv4_hc_pre(
     }
 }
 
+// OPT-23: env-gated GGML_CPU_HC_PRE_NORM_FUSE=1 (default OFF) DSV4_HC_PRE -> RMS_NORM -> MUL(gamma).
+// Bit-exact to the unfused sequence at the same nth: every hc_pre element reproduces the lane/tail
+// arithmetic (FMA chain vs mul/add chain) that the reference hc_pre partition would assign it, and the
+// FP64 sum-of-squares mirrors rms_norm_f32's K-split (1 barrier) or row path (0 barriers) selection.
+extern "C" int ggml_cpu_hc_pre_norm_fuse_enabled(void) {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_HC_PRE_NORM_FUSE");
+        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
+
+#if defined(__AVX512F__)
+// y[c0..c1) = hc_pre(token it) with the per-element arithmetic of the reference nth-way hc_pre partition.
+static inline void ggml_hc_pre4_cols_ref_exact(
+        const char * x_base, size_t nbx1, const float * w4, float * y,
+        int64_t it, int64_t n_embd, int64_t nr, int64_t dr, int64_t c0, int64_t c1) {
+    const float * x0 = (const float *) (x_base + 0 * nbx1);
+    const float * x1 = (const float *) (x_base + 1 * nbx1);
+    const float * x2 = (const float *) (x_base + 2 * nbx1);
+    const float * x3 = (const float *) (x_base + 3 * nbx1);
+    const float w0 = w4[0], w1 = w4[1], w2 = w4[2], w3 = w4[3];
+    const __m512 vw0 = _mm512_set1_ps(w0);
+    const __m512 vw1 = _mm512_set1_ps(w1);
+    const __m512 vw2 = _mm512_set1_ps(w2);
+    const __m512 vw3 = _mm512_set1_ps(w3);
+    const int64_t row0 = it * n_embd;
+    int64_t g = row0 + c0;
+    const int64_t gend = row0 + c1;
+    while (g < gend) {
+        const int64_t t     = g / dr;
+        const int64_t seg_s = MAX(t * dr, row0);
+        const int64_t seg_e = MIN(MIN((t + 1) * dr, nr), row0 + n_embd);
+        const int64_t vend  = seg_s + ((seg_e - seg_s) / 16) * 16;
+        const int64_t e     = MIN(gend, seg_e);
+        int64_t i = g - row0;
+        const int64_t iv = MIN(e, vend) - row0;
+        for (; i + 16 <= iv; i += 16) {
+            __m512 acc = _mm512_mul_ps(_mm512_loadu_ps(x0 + i), vw0);
+            acc = _mm512_fmadd_ps(_mm512_loadu_ps(x1 + i), vw1, acc);
+            acc = _mm512_fmadd_ps(_mm512_loadu_ps(x2 + i), vw2, acc);
+            acc = _mm512_fmadd_ps(_mm512_loadu_ps(x3 + i), vw3, acc);
+            _mm512_storeu_ps(y + i, acc);
+        }
+        if (i < iv) {
+            const __mmask16 m = (__mmask16) ((1u << (iv - i)) - 1u);
+            __m512 acc = _mm512_mul_ps(_mm512_maskz_loadu_ps(m, x0 + i), vw0);
+            acc = _mm512_fmadd_ps(_mm512_maskz_loadu_ps(m, x1 + i), vw1, acc);
+            acc = _mm512_fmadd_ps(_mm512_maskz_loadu_ps(m, x2 + i), vw2, acc);
+            acc = _mm512_fmadd_ps(_mm512_maskz_loadu_ps(m, x3 + i), vw3, acc);
+            _mm512_mask_storeu_ps(y + i, m, acc);
+            i = iv;
+        }
+        for (; i < e - row0; ++i) {
+            y[i] = x0[i] * w0 + x1[i] * w1 + x2[i] * w2 + x3[i] * w3;
+        }
+        g = e;
+    }
+}
+#endif
+
+void ggml_compute_forward_dsv4_hc_pre_rms_norm_mul_fused(
+        const ggml_compute_params * params,
+        ggml_tensor * hc_pre,
+        ggml_tensor * rms,
+        ggml_tensor * mul) {
+#if defined(__AVX512F__)
+    const ggml_tensor * x       = hc_pre->src[0];
+    const ggml_tensor * weights = hc_pre->src[1];
+    const ggml_tensor * gamma   = (mul->src[0] == rms) ? mul->src[1] : mul->src[0];
+
+    GGML_ASSERT(x->ne[1] == 4 && x->nb[0] == sizeof(float) && hc_pre->nb[0] == sizeof(float));
+    GGML_ASSERT(mul->nb[0] == sizeof(float) && gamma->nb[0] == sizeof(float));
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t n_embd = x->ne[0];
+    const int64_t T      = x->ne[2];
+    const size_t  nbx1   = x->nb[1];
+    const size_t  nbx2   = x->nb[2];
+    const size_t  nbw1   = weights->nb[1];
+    const size_t  nby1   = mul->nb[1];
+    const float * w      = (const float *) gamma->data;
+
+    // reference hc_pre partition (flattened n_embd*T, ceil split)
+    const int64_t nr_hc = n_embd * T;
+    const int64_t dr_hc = (nr_hc + nth - 1) / nth;
+
+    float eps;
+    memcpy(&eps, rms->op_params, sizeof(float));
+    GGML_ASSERT(eps >= 0.0f);
+
+    const int64_t ne00 = n_embd;
+    const int64_t nr   = T;
+
+    if (!params->use_ref && ne00 >= 4096 && nr > 0 && nr <= 16 && nth >= 2 * nr &&
+            params->wdata != nullptr && params->wsize >= (size_t) nth * sizeof(double)) {
+        const int64_t k_splits = nth / nr;
+        const int64_t n_active = nr * k_splits;
+        double * partials = (double *) params->wdata;
+        const int64_t ir = ith / k_splits;
+        const int64_t ks = ith % k_splits;
+        const int64_t k0 = (ne00 * ks) / k_splits;
+        const int64_t k1 = (ne00 * (ks + 1)) / k_splits;
+        float * y = ith < n_active ? (float *) ((char *) mul->data + ir * nby1) : nullptr;
+        if (ith < n_active) {
+            ggml_hc_pre4_cols_ref_exact((const char *) x->data + ir * nbx2, nbx1,
+                    (const float *) ((const char *) weights->data + ir * nbw1), y,
+                    ir, n_embd, nr_hc, dr_hc, k0, k1);
+            __m512d vsum0 = _mm512_setzero_pd();
+            __m512d vsum1 = _mm512_setzero_pd();
+            int64_t k = k0;
+            for (; k + 15 < k1; k += 16) {
+                __m512d d0 = _mm512_cvtps_pd(_mm256_loadu_ps(y + k));
+                __m512d d1 = _mm512_cvtps_pd(_mm256_loadu_ps(y + k + 8));
+                vsum0 = _mm512_fmadd_pd(d0, d0, vsum0);
+                vsum1 = _mm512_fmadd_pd(d1, d1, vsum1);
+            }
+            double sum_local = _mm512_reduce_add_pd(_mm512_add_pd(vsum0, vsum1));
+            for (; k < k1; ++k) {
+                sum_local += (double) y[k] * (double) y[k];
+            }
+            partials[ith] = sum_local;
+        }
+        ggml_barrier(params->threadpool);
+        if (ith < n_active) {
+            double sum = 0.0;
+            for (int64_t s = 0; s < k_splits; ++s) {
+                sum += partials[ir * k_splits + s];
+            }
+            const float mean  = (float) (sum / ne00);
+            const float scale = 1.0f / sqrtf(mean + eps);
+            const __m512 vscale = _mm512_set1_ps(scale);
+            int64_t k = k0;
+            for (; k + 15 < k1; k += 16) {
+                __m512 vx = _mm512_loadu_ps(y + k);
+                __m512 vw = _mm512_loadu_ps(w + k);
+                _mm512_storeu_ps(y + k, _mm512_mul_ps(_mm512_mul_ps(vx, vscale), vw));
+            }
+            for (; k < k1; ++k) {
+                y[k] = y[k] * scale * w[k];
+            }
+        }
+        return;
+    }
+
+    // row path: 0 internal barriers
+    const int64_t ir0 = (nr * ith) / nth;
+    const int64_t ir1 = (nr * (ith + 1)) / nth;
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        float * y = (float *) ((char *) mul->data + ir * nby1);
+        ggml_hc_pre4_cols_ref_exact((const char *) x->data + ir * nbx2, nbx1,
+                (const float *) ((const char *) weights->data + ir * nbw1), y,
+                ir, n_embd, nr_hc, dr_hc, 0, n_embd);
+
+        double sum0 = 0.0, sum1 = 0.0, sum2 = 0.0, sum3 = 0.0;
+        double sum4 = 0.0, sum5 = 0.0, sum6 = 0.0, sum7 = 0.0;
+        int64_t i00 = 0;
+        for (; i00 + 7 < ne00; i00 += 8) {
+            sum0 += (double)(y[i00 + 0] * y[i00 + 0]);
+            sum1 += (double)(y[i00 + 1] * y[i00 + 1]);
+            sum2 += (double)(y[i00 + 2] * y[i00 + 2]);
+            sum3 += (double)(y[i00 + 3] * y[i00 + 3]);
+            sum4 += (double)(y[i00 + 4] * y[i00 + 4]);
+            sum5 += (double)(y[i00 + 5] * y[i00 + 5]);
+            sum6 += (double)(y[i00 + 6] * y[i00 + 6]);
+            sum7 += (double)(y[i00 + 7] * y[i00 + 7]);
+        }
+        ggml_float sum = sum0;
+        sum += sum1;
+        sum += sum2;
+        sum += sum3;
+        sum += sum4;
+        sum += sum5;
+        sum += sum6;
+        sum += sum7;
+        for (; i00 < ne00; i00++) {
+            sum += (ggml_float)(y[i00] * y[i00]);
+        }
+
+        const float mean  = sum/ne00;
+        const float scale = 1.0f/sqrtf(mean + eps);
+
+        for (int64_t i = 0; i < ne00; i++) {
+            y[i] = y[i] * scale * w[i];
+        }
+    }
+#else
+    GGML_UNUSED(params); GGML_UNUSED(hc_pre); GGML_UNUSED(rms); GGML_UNUSED(mul);
+    GGML_ABORT("hc_pre_rms_norm_mul fusion requires AVX-512");
+#endif
+}
+
 // ggml_compute_forward_dsv4_hc_post
 
 static void ggml_compute_forward_dsv4_hc_post_f32(
