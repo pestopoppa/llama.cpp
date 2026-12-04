@@ -73,6 +73,23 @@ static bool iqk_nvfp4_panel_enabled() {
 
 namespace {
 
+// OPT-95: GGML_IQK_Q6_K_R16U_ZMM=1 repacks Q6_K (ny >= 64) to Q8_0_R16U via a direct ZMM converter
+// instead of the YMM Q8_0_R8 path. Default OFF.
+static bool iqk_q6_k_r16u_enabled() {
+#if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
+    static std::atomic<int> enabled{-1};
+    int value = enabled.load(std::memory_order_relaxed);
+    if (value < 0) {
+        const char * s = std::getenv("GGML_IQK_Q6_K_R16U_ZMM");
+        value = s != nullptr && std::atoi(s) == 1;
+        enabled.store(value, std::memory_order_relaxed);
+    }
+    return value != 0;
+#else
+    return false;
+#endif
+}
+
 static bool iqk_iq4_nl_r16u_enabled() {
 #if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
     static std::atomic<int> enabled{-1};
@@ -461,7 +478,10 @@ struct MulMat {
             // by routing the dequant row-size through iqk_row_size() (see call sites below).
             case GGML_TYPE_Q4_K   : return nrc_y >= 32 ? (typeB == GGML_TYPE_Q8_2_X4 ? GGML_TYPE_Q8_1 : q8_k_type) : type;
             case GGML_TYPE_Q5_K   : return nrc_y >= 32 ? (typeB == GGML_TYPE_Q8_2_X4 ? GGML_TYPE_Q8_1 : q8_k_type) : type;
-            case GGML_TYPE_Q6_K   : return nrc_y >= 64 ? GGML_TYPE_Q8_0_R8 : type;
+            case GGML_TYPE_Q6_K   : return nrc_y >= 64
+                                           ? ((iqk_q6_k_r16u_enabled() && (typeB == GGML_TYPE_Q8_2_X4 || typeB == GGML_TYPE_Q8_2_X4_H))
+                                              ? GGML_TYPE_Q8_0_R16U : GGML_TYPE_Q8_0_R8)
+                                           : type;
             case GGML_TYPE_IQ2_KS : return nrc_y >= 32 ? q8_k_type : type;
             case GGML_TYPE_IQ2_K  : return nrc_y >= 32 ? q8_k_type : type;
             case GGML_TYPE_IQ2_KL : return nrc_y >= 32 ? q8_k_type : type;
@@ -710,6 +730,10 @@ bool iqk_convert_repack(int typeA, int dequant_type, int n, const void * vx, siz
     }
     if (dequant_type == GGML_TYPE_Q8_0_R16U && typeA == GGML_TYPE_IQ4_NL) {
         iqk_convert_iq4_nl_q80_r16u(n, vx, bx, vy, nrc_x);
+        return true;
+    }
+    if (dequant_type == GGML_TYPE_Q8_0_R16U && typeA == GGML_TYPE_Q6_K) {
+        iqk_convert_q6_k_q80_r16u(n, vx, bx, vy, nrc_x);
         return true;
     }
 #endif

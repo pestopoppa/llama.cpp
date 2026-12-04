@@ -5181,6 +5181,91 @@ void iqk_convert_iq4_nl_q80_r16u(int n, const void * vx, size_t bx, void * vy, i
 }
 #endif
 
+#if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
+// OPT-95: direct ZMM Q6_K -> Q8_0_R16U. Each 32-elem Q8_0 block covers two Q6_K 16-elem sub-blocks with
+// different int8 scales; the scaled int16 products are requantized with exactly the numerics of
+// iqk_convert_q6_k_q8_0_r8 (max/127, 1/max, round-to-nearest-even), then XOR 0x80 + 16-row transpose.
+void iqk_convert_q6_k_q80_r16u(int n, const void * vx, size_t bx, void * vy, int nrc_x) {
+    GGML_ASSERT(n % QK_K == 0);
+    GGML_ASSERT(nrc_x % 16 == 0);
+    const int nb = n / QK_K;
+    block_q8_0_r16u * y = (block_q8_0_r16u *) vy;
+    const block_q6_K * x16[16];
+    alignas(64) uint8_t tmp[QK_K/32][16][32];
+    alignas(64) float   dsc[QK_K/32][16];
+    const __m512i ml   = _mm512_set1_epi8(0x0f);
+    const __m512i mh   = _mm512_set1_epi8(0x30);
+    const __m512i m32  = _mm512_set1_epi8(32);
+    const __m512i off8 = _mm512_set1_epi8((char) 0x80);
+    const __m512i shl  = _mm512_set_epi64(2, 2, 2, 2, 4, 4, 4, 4);   // low 256 (even ib32): <<4, high 256 (odd): <<2; mh masks off cross-byte bits
+    const __m512i shr  = _mm512_set_epi64(2, 2, 2, 2, 0, 0, 0, 0);
+    const __m512i sidx = _mm512_set_epi16(1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0);
+    for (int ix = 0; ix < nrc_x; ix += 16) {
+        for (int r = 0; r < 16; ++r) {
+            x16[r] = (const block_q6_K *) ((const char *) vx + (size_t) (ix + r) * bx);
+        }
+        for (int i = 0; i < nb; ++i) {
+            for (int r = 0; r < 16; ++r) {
+                const block_q6_K & xb = x16[r][i];
+                const float d = GGML_FP16_TO_FP32(xb.d);
+                const __m512i sc = _mm512_cvtepi8_epi16(_mm256_zextsi128_si256(_mm_loadu_si128((const __m128i *) xb.scales)));
+                for (int i128 = 0; i128 < 2; ++i128) {
+                    const __m512i L = _mm512_loadu_si512((const __m512i *) (xb.ql + 64*i128));
+                    const __m512i H = _mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i *) (xb.qh + 32*i128)));
+                    __m512i v[2];
+                    v[0] = _mm512_or_si512(_mm512_and_si512(L, ml), _mm512_and_si512(_mm512_sllv_epi64(H, shl), mh));
+                    v[1] = _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(L, 4), ml), _mm512_and_si512(_mm512_srlv_epi64(H, shr), mh));
+                    for (int h = 0; h < 2; ++h) {
+                        const __m512i q8 = _mm512_sub_epi8(v[h], m32);
+                        for (int k = 0; k < 2; ++k) {
+                            const int ib32 = 4*i128 + 2*h + k;
+                            const __m256i q8h = k == 0 ? _mm512_castsi512_si256(q8) : _mm512_extracti64x4_epi64(q8, 1);
+                            const __m512i s16 = _mm512_permutexvar_epi16(_mm512_add_epi16(sidx, _mm512_set1_epi16((short) (2*ib32))), sc);
+                            const __m512i q16 = _mm512_mullo_epi16(_mm512_cvtepi8_epi16(q8h), s16);
+                            const __m512i a16 = _mm512_abs_epi16(q16);
+                            __m256i m = _mm256_max_epu16(_mm512_castsi512_si256(a16), _mm512_extracti64x4_epi64(a16, 1));
+                            __m128i m8 = _mm_max_epu16(_mm256_castsi256_si128(m), _mm256_extracti128_si256(m, 1));
+                            m8 = _mm_max_epu16(m8, _mm_srli_si128(m8, 8));
+                            m8 = _mm_max_epu16(m8, _mm_srli_si128(m8, 4));
+                            m8 = _mm_max_epu16(m8, _mm_srli_si128(m8, 2));
+                            const int imax = _mm_extract_epi16(m8, 0);
+                            const float max = float(imax) / 127;
+                            dsc[ib32][r] = d*max;
+                            __m256i out;
+                            if (max > 1e-9f) {
+                                const __m512 scale = _mm512_set1_ps(1/max);
+                                const __m512i i0 = _mm512_cvtps_epi32(_mm512_mul_ps(scale, _mm512_cvtepi32_ps(_mm512_cvtepi16_epi32(_mm512_castsi512_si256(q16)))));
+                                const __m512i i1 = _mm512_cvtps_epi32(_mm512_mul_ps(scale, _mm512_cvtepi32_ps(_mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(q16, 1)))));
+                                out = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm512_cvtepi32_epi8(i0)), _mm512_cvtepi32_epi8(i1), 1);
+                            } else {
+                                out = _mm256_setzero_si256();
+                            }
+                            _mm256_store_si256((__m256i *) tmp[ib32][r], _mm256_xor_si256(out, _mm512_castsi512_si256(off8)));
+                        }
+                    }
+                }
+            }
+            for (int ib32 = 0; ib32 < QK_K/32; ++ib32) {
+                _mm256_storeu_si256((__m256i *) y[ib32].d, _mm512_cvtps_ph(_mm512_load_ps(dsc[ib32]), _MM_FROUND_TO_NEAREST_INT));
+                __m512i z[8], u[8];
+                for (int r = 0; r < 4; ++r) {
+                    z[r]     = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_load_si256((const __m256i *) tmp[ib32][r    ])),
+                                                  _mm256_load_si256((const __m256i *) tmp[ib32][r +  4]), 1);
+                    z[r + 4] = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_load_si256((const __m256i *) tmp[ib32][r +  8])),
+                                                  _mm256_load_si256((const __m256i *) tmp[ib32][r + 12]), 1);
+                }
+                iqk_transpose_16x32_stage02_from_z(z, u);
+                for (int p = 0; p < 4; ++p) {
+                    _mm512_storeu_si512((__m512i *) (y[ib32].qs + 64 * p),       _mm512_shuffle_i32x4(u[p], u[p + 4], 0x88));
+                    _mm512_storeu_si512((__m512i *) (y[ib32].qs + 64 * (p + 4)), _mm512_shuffle_i32x4(u[p], u[p + 4], 0xDD));
+                }
+            }
+            y += QK_K/32;
+        }
+    }
+}
+#endif
+
 void iqk_convert_mxfp4_q80_r16u(int n, const void * vx, size_t bx, void * vy, int nrc_x) {
 #if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
     iqk_convert_nl_q80_r16u<block_mxfp4>(n, vx, bx, vy, nrc_x);
