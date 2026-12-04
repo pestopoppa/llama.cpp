@@ -38,6 +38,7 @@
 #include <fstream>
 #include <condition_variable>
 #include <mutex>
+#include <atomic>
 #include <thread>
 
 // INF-70 E2a: exactness modes for greedy speculative verification, read once from LLAMA_SPEC_EXACT.
@@ -3142,7 +3143,39 @@ private:
         return true;
     }
 
+    // OPT-176: LLAMA_SERVER_BATCH_STREAM_TOKENS=1 coalesces the partial responses of one speculative accept round
+    // into a single chunk (concatenated content, all tokens, last n_decoded). Default OFF.
+    static bool batch_stream_tokens_enabled() {
+        static std::atomic<int> cached{-1};
+        int v = cached.load(std::memory_order_relaxed);
+        if (v < 0) {
+            const char * e = getenv("LLAMA_SERVER_BATCH_STREAM_TOKENS");
+            v = (e && atoi(e) == 1) ? 1 : 0;
+            cached.store(v, std::memory_order_relaxed);
+        }
+        return v == 1;
+    }
+
+    bool stream_batching = false;
+    std::unique_ptr<server_task_result_cmpl_partial> stream_pending;
+
+    void flush_stream_pending() {
+        if (stream_pending) {
+            queue_results.send(std::move(stream_pending));
+            stream_pending.reset();
+        }
+    }
+
     void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress, bool is_begin = false) {
+        if (stream_batching && !is_progress && !is_begin && stream_pending) {
+            stream_pending->content += tkn.text_to_send;
+            stream_pending->tokens.push_back(tkn.tok);
+            stream_pending->n_decoded = slot.n_decoded;
+            if (slot.stop != STOP_TYPE_NONE) {
+                stream_pending->timings = slot.get_timings();
+            }
+            return;
+        }
         auto res = std::make_unique<server_task_result_cmpl_partial>();
 
         res->id    = slot.task->id;
@@ -3182,6 +3215,10 @@ private:
             res->timings = slot.get_timings();
         }
 
+        if (stream_batching && !is_progress && !is_begin) {
+            stream_pending = std::move(res);
+            return;
+        }
         queue_results.send(std::move(res));
     }
 
@@ -6736,6 +6773,14 @@ private:
             };
 
             scoped_timer t_emit(t_zos2_emit, n_zos2_emit);
+            // OPT-176: coalesce this round's streamed tokens (no per-token metadata in the chunk)
+            stream_batching = ids.size() > 1 && batch_stream_tokens_enabled() && slot.task->params.stream &&
+                slot.task->params.sampling.n_probs == 0 && !slot.task->params.timings_per_token &&
+                slot.task->params.res_type != TASK_RESPONSE_TYPE_OAI_RESP;
+            struct stream_batch_guard {
+                server_context_impl & ctx;
+                ~stream_batch_guard() { ctx.flush_stream_pending(); ctx.stream_batching = false; }
+            } stream_guard{*this};
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;
 
@@ -6799,6 +6844,8 @@ private:
                     trim_memory();
 
                     slot.print_timings();
+                    flush_stream_pending();
+                    stream_batching = false;
                     send_final_response(slot);
                     checkpoint_after_generation(slot);
                     metrics.on_prediction(slot);
