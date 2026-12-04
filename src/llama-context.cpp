@@ -1054,9 +1054,21 @@ void llama_context::logits_lazy_flush() {
     logits_lazy_t = nullptr;
     logits_lazy_backend = nullptr;
     logits_lazy_n = 0;
+    const uint64_t copied = logits_lazy_copied;
+    logits_lazy_copied = 0;
     GGML_ASSERT(logits.data != nullptr);
-    ggml_backend_tensor_get_async(b, t, logits.data, 0, n*model.vocab.n_tokens()*sizeof(float));
-    ggml_backend_synchronize(b);
+    if (copied != 0) {
+        // OPT-195: per-row lazy path (host tensor, n <= 64) -> copy only rows not yet served by get_logits_ith()
+        const int64_t n_vocab = model.vocab.n_tokens();
+        for (int64_t r = 0; r < n; ++r) {
+            if (!(copied & (1ull << r))) {
+                memcpy(logits.data + r*n_vocab, (const char *) t->data + r*t->nb[1], n_vocab*sizeof(float));
+            }
+        }
+    } else {
+        ggml_backend_tensor_get_async(b, t, logits.data, 0, n*model.vocab.n_tokens()*sizeof(float));
+        ggml_backend_synchronize(b);
+    }
     n_logits_lazy_flush++;
 }
 
@@ -1099,14 +1111,21 @@ int64_t llama_context::output_resolve_row(int32_t i) const {
 float * llama_context::get_logits_ith(int32_t i) {
     output_reorder();
 
-    // OPT-195: zero-copy row from the host-resident logits tensor (valid until the next compute/reserve,
-    // each of which flushes first, so the tensor is never read after it is overwritten or freed)
-    if (logits_lazy_t != nullptr && llama_lazy_verify_argmax_enabled() &&
-        llama_logits_tensor_host_rows(logits_lazy_t, model.vocab.n_tokens())) {
+    // OPT-195: per-row lazy copy from the host-resident logits tensor into logits.data, so the returned
+    // pointer always aliases get_logits() + j*n_vocab; remaining rows are copied by logits_lazy_flush()
+    if (logits_lazy_t != nullptr && llama_lazy_verify_argmax_enabled() && logits_lazy_n <= 64 &&
+        logits.data != nullptr && llama_logits_tensor_host_rows(logits_lazy_t, model.vocab.n_tokens())) {
         try {
             const int64_t j = output_resolve_row(i);
             if (j < logits_lazy_n) {
-                return (float *) ((char *) logits_lazy_t->data + j*logits_lazy_t->nb[1]);
+                const int64_t n_vocab = model.vocab.n_tokens();
+                float * dst = logits.data + j*n_vocab;
+                if (!(logits_lazy_copied & (1ull << j))) {
+                    memcpy(dst, (const char *) logits_lazy_t->data + j*logits_lazy_t->nb[1], n_vocab*sizeof(float));
+                    logits_lazy_copied |= (1ull << j);
+                    n_logits_lazy_rows++;
+                }
+                return dst;
             }
         } catch (const std::exception &) {
             // fall through to the materialized path for the error report
@@ -2650,6 +2669,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
     logits_lazy_t = nullptr;
     logits_lazy_backend = nullptr;
     logits_lazy_n = 0;
+    logits_lazy_copied = 0;
 
     // reserve output buffer
     if (output_reserve(n_outputs_all) < n_outputs_all) {
@@ -2796,6 +2816,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
                 logits_lazy_t       = t_logits;
                 logits_lazy_backend = backend_res;
                 logits_lazy_n       = n_outputs;
+                logits_lazy_copied  = 0;
                 n_logits_lazy_skip++;
             } else if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
@@ -3322,7 +3343,7 @@ ggml_cgraph * llama_context::graph_reserve(
     }
 
     // a deferred logits download must complete before the compute buffers are reset/reallocated
-    if (logits_lazy_t != nullptr) {
+    if (llama_lazy_verify_argmax_enabled() && logits_lazy_t != nullptr) {
         synchronize();
         logits_lazy_flush();
     }
