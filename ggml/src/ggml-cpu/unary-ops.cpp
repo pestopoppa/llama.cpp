@@ -452,36 +452,41 @@ bool ggml_cpu_gelu_erf_sigmoid_avx512_enabled(void) {
 #endif
 }
 
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+static inline __m512 ggml_v_gelu_erf_opt105(const __m512 vx) {
+    const __m512 vrs2 = _mm512_set1_ps(0.70710678118654752f), vhalf = _mm512_set1_ps(0.5f);
+    const __m512 vone = _mm512_set1_ps(1.0f), vzero = _mm512_setzero_ps(), vbig = _mm512_set1_ps(10.0f);
+    const __m512 ax = _mm512_abs_ps(vx);
+    const __mmask16 big = _mm512_cmp_ps_mask(ax, vbig, _CMP_GT_OQ);
+    const __m512 z  = _mm512_mul_ps(_mm512_min_ps(ax, vbig), vrs2);
+    const __m512 t  = _mm512_div_ps(vone, _mm512_fmadd_ps(vhalf, z, vone));
+    __m512 p = _mm512_set1_ps(0.17087277f);
+    p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(-0.82215223f));
+    p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(1.48851587f));
+    p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(-1.13520398f));
+    p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(0.27886807f));
+    p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(-0.18628806f));
+    p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(0.09678418f));
+    p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(0.37409196f));
+    p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(1.00002368f));
+    p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(-1.26551223f));
+    p = _mm512_fnmadd_ps(z, z, p);                       // -z*z + poly
+    const __m512 h = _mm512_mul_ps(vhalf, _mm512_mul_ps(t, ggml_v_expf(p))); // Phi(-|x|)
+    const __m512 xh = _mm512_mul_ps(vx, h);
+    const __mmask16 pos = _mm512_cmp_ps_mask(vx, vzero, _CMP_GT_OQ);
+    __m512 r = _mm512_mask_blend_ps(pos, xh, _mm512_sub_ps(vx, xh));
+    r = _mm512_mask_blend_ps(big, r, _mm512_maskz_mov_ps(pos, vx));
+    // match scalar: -inf * (1 + erff(-inf)) = -inf * 0 = NaN
+    r = _mm512_mask_mov_ps(r, _mm512_cmp_ps_mask(vx, _mm512_set1_ps(-INFINITY), _CMP_EQ_OQ), _mm512_set1_ps(NAN));
+    return r;
+}
+#endif
+
 void ggml_vec_gelu_erf_f32_opt105(const int n, float * y, const float * x) {
     int i = 0;
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
-    const __m512 vrs2 = _mm512_set1_ps(0.70710678118654752f), vhalf = _mm512_set1_ps(0.5f);
-    const __m512 vone = _mm512_set1_ps(1.0f), vzero = _mm512_setzero_ps(), vbig = _mm512_set1_ps(10.0f);
     for (; i + 16 <= n; i += 16) {
-        const __m512 vx = _mm512_loadu_ps(x + i);
-        const __m512 ax = _mm512_abs_ps(vx);
-        const __mmask16 big = _mm512_cmp_ps_mask(ax, vbig, _CMP_GT_OQ);
-        const __m512 z  = _mm512_mul_ps(_mm512_min_ps(ax, vbig), vrs2);
-        const __m512 t  = _mm512_div_ps(vone, _mm512_fmadd_ps(vhalf, z, vone));
-        __m512 p = _mm512_set1_ps(0.17087277f);
-        p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(-0.82215223f));
-        p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(1.48851587f));
-        p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(-1.13520398f));
-        p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(0.27886807f));
-        p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(-0.18628806f));
-        p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(0.09678418f));
-        p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(0.37409196f));
-        p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(1.00002368f));
-        p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(-1.26551223f));
-        p = _mm512_fnmadd_ps(z, z, p);                       // -z*z + poly
-        const __m512 h = _mm512_mul_ps(vhalf, _mm512_mul_ps(t, ggml_v_expf(p))); // Phi(-|x|)
-        const __m512 xh = _mm512_mul_ps(vx, h);
-        const __mmask16 pos = _mm512_cmp_ps_mask(vx, vzero, _CMP_GT_OQ);
-        __m512 r = _mm512_mask_blend_ps(pos, xh, _mm512_sub_ps(vx, xh));
-        r = _mm512_mask_blend_ps(big, r, _mm512_maskz_mov_ps(pos, vx));
-        // match scalar: -inf * (1 + erff(-inf)) = -inf * 0 = NaN
-        r = _mm512_mask_mov_ps(r, _mm512_cmp_ps_mask(vx, _mm512_set1_ps(-INFINITY), _CMP_EQ_OQ), _mm512_set1_ps(NAN));
-        _mm512_storeu_ps(y + i, r);
+        _mm512_storeu_ps(y + i, ggml_v_gelu_erf_opt105(_mm512_loadu_ps(x + i)));
     }
 #endif
     for (; i < n; ++i) {
@@ -1003,4 +1008,37 @@ void ggml_compute_forward_neg(const ggml_compute_params * params, ggml_tensor * 
 
 void ggml_compute_forward_step(const ggml_compute_params * params, ggml_tensor * dst) {
     unary_op_opt166<OPT166_STEP, op_step>(params, dst);
+}
+
+// OPT-258: env-gated GGML_CPU_GLU_AVX512=1 (default OFF; shared with OPT-63 SWIGLU_OAI) AVX-512 F32 GEGLU_ERF:
+// y = gelu_erf(x)*g using the OPT-105 erfc approximation, masked 16-wide tail (no scalar remainder).
+bool ggml_cpu_glu_opt258_enabled(void) {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_GLU_AVX512");
+        v = (e && atoi(e) != 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    return v != 0;
+#else
+    return false;
+#endif
+}
+
+void ggml_vec_geglu_erf_f32_opt258(const int n, float * y, const float * x, const float * g) {
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    for (int i = 0; i < n; i += 16) {
+        const __mmask16 m = n - i >= 16 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << (n - i)) - 1u);
+        const __m512 vx = _mm512_maskz_loadu_ps(m, x + i);
+        const __m512 vg = _mm512_maskz_loadu_ps(m, g + i);
+        _mm512_mask_storeu_ps(y + i, m, _mm512_mul_ps(ggml_v_gelu_erf_opt105(vx), vg));
+    }
+#else
+    for (int i = 0; i < n; ++i) {
+        const float xi = x[i];
+        y[i] = 0.5f*xi*(1.0f + erff(xi*0.70710678118654752f))*g[i];
+    }
+#endif
 }

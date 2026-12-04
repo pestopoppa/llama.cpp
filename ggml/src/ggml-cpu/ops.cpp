@@ -5245,6 +5245,9 @@ static void ggml_compute_forward_geglu_erf_f32(
     const int ir0 = dr*ith;
     const int ir1 = MIN(ir0 + dr, nr);
 
+    // OPT-258: GGML_CPU_GLU_AVX512=1 (default OFF) AVX-512 GEGLU_ERF; elementwise so dst aliasing is safe.
+    const bool use_opt258 = !params->use_ref && ggml_cpu_glu_opt258_enabled();
+
     for (int i1 = ir0; i1 < ir1; i1++) {
         float * src0_p = (float *) (src0_d + i1*src0_o);
         float * src1_p = (float *) (src1_d + i1*src1_o);
@@ -5254,7 +5257,7 @@ static void ggml_compute_forward_geglu_erf_f32(
             src1_p += swapped ? 0 : nc;
         }
 
-        ggml_vec_geglu_erf_f32(nc, (float *) ((char *) dst->data + i1*(dst->nb[1])), src0_p, src1_p);
+        (use_opt258 ? ggml_vec_geglu_erf_f32_opt258 : ggml_vec_geglu_erf_f32)(nc, (float *) ((char *) dst->data + i1*(dst->nb[1])), src0_p, src1_p);
 
 #ifndef NDEBUG
         for (int k = 0; k < nc; k++) {
