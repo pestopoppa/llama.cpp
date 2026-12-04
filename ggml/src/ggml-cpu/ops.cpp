@@ -3480,7 +3480,7 @@ static void ggml_vec_gelu_f32_avx512(const int n, float * y, const float * x) {
     int i = 0;
     const __m512 lo = _mm512_set1_ps(-10.0f);
     const __m512 hi = _mm512_set1_ps( 10.0f);
-    for (; i + 16 <= n; i += 16) {
+    for (; i <= n - 16; i += 16) {
         const __m512 vx = _mm512_loadu_ps(x + i);
         __m512 r = ggml_gelu_table_lookup_avx512(ggml_table_gelu_f16, vx);
         r = _mm512_mask_mov_ps(r, _mm512_cmp_ps_mask(vx, hi, _CMP_GE_OQ), vx);
@@ -3494,7 +3494,7 @@ static void ggml_vec_gelu_f32_avx512(const int n, float * y, const float * x) {
 
 static void ggml_vec_gelu_quick_f32_avx512(const int n, float * y, const float * x) {
     int i = 0;
-    for (; i + 16 <= n; i += 16) {
+    for (; i <= n - 16; i += 16) {
         _mm512_storeu_ps(y + i, ggml_gelu_table_lookup_avx512(ggml_table_gelu_quick_f16, _mm512_loadu_ps(x + i)));
     }
     if (i < n) {
