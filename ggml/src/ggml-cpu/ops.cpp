@@ -596,6 +596,44 @@ static void ggml_compute_forward_dup_to_q(
         size_t rs = nb0 * (ne00 / ggml_blck_size(dst->type));
         char * dst_ptr = (char *) dst->data;
 
+        // OPT-232: when few rows (nr_all < nth), split rows at quant-block
+        // boundaries so all threads quantize disjoint block ranges. from_float
+        // for these legacy types is block-local -> byte-identical output.
+        {
+            static std::atomic<int> opt232{-1};
+            const int64_t qk     = ggml_blck_size(dst->type);
+            const int64_t nr_all = ne01*ne02*ne03;
+            const bool blk_local = dst->type == GGML_TYPE_Q8_0 || dst->type == GGML_TYPE_Q4_0 ||
+                                   dst->type == GGML_TYPE_Q4_1 || dst->type == GGML_TYPE_Q5_0 ||
+                                   dst->type == GGML_TYPE_Q5_1;
+            if (nth > 1 && nr_all < nth && blk_local && ne00 >= 256 && ne00 % qk == 0 &&
+                    !params->use_ref && ggml_disjoint(src0, dst) &&
+                    ggml_opt_enabled(opt232, "GGML_CPU_CPY_QUANT_SHARD")) {
+                const int64_t nbr  = ne00 / qk;            // blocks per row
+                const int64_t nb_t = nr_all * nbr;         // total blocks
+                const int64_t db   = (nb_t + nth - 1) / nth;
+                const int64_t b0   = MIN(db * ith, nb_t);
+                const int64_t b1   = MIN(b0 + db, nb_t);
+                const size_t  bsz  = nb0;                  // bytes per block (dst contiguous)
+                for (int64_t b = b0; b < b1; ) {
+                    const int64_t r   = b / nbr;
+                    const int64_t kb0 = b % nbr;
+                    const int64_t kb1 = MIN(nbr, kb0 + (b1 - b));
+                    const int64_t i01 = r % ne01;
+                    const int64_t i02 = (r / ne01) % ne02;
+                    const int64_t i03 = r / (ne01*ne02);
+                    const src_t * sp = (const src_t *) ((const char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03) + kb0*qk;
+                    const int64_t n = (kb1 - kb0)*qk;
+                    for (int64_t i = 0; i < n; i++) {
+                        src0_f32[i] = type_conversion_table<src_t>::to_f32(sp[i]);
+                    }
+                    quantize_row_q(src0_f32, dst_ptr + (size_t) b * bsz, n);
+                    b += kb1 - kb0;
+                }
+                return;
+            }
+        }
+
         for (int i03 = 0; i03 < ne03; i03++) {
             for (int i02 = 0; i02 < ne02; i02++) {
                 id += rs * ir0;
