@@ -18,6 +18,7 @@
 #include <random>
 #include <unordered_map>
 #include <vector>
+#include "dspark-argmax.h"
 
 // the ring buffer works similarly to std::deque, but with a fixed capacity
 // TODO: deduplicate with llama-impl.h
@@ -882,6 +883,41 @@ llama_token common_sampler_sample_device_greedy(struct common_sampler * gsmpl, s
         }
     }
     return common_sampler_sample(gsmpl, ctx, idx, false);
+}
+
+// OPT-55: see sampling.h. The chain built for {TOP_K (k > 0)} with no logit bias / mirostat is
+// [top_k, dist]; after top_k the array is sorted descending, so data[0] is the maximum logit. When
+// that maximum is unique and the row has no NaN, data[0] is fixed regardless of partial_sort's
+// tie order, and common_argmax_unique_f32 returns it from one scan of the raw logits.
+llama_token common_sampler_dspark_host_argmax(struct common_sampler * gsmpl, struct llama_context * ctx, int idx) {
+    static const int enabled = [] {
+        const char * e = getenv("LLAMA_DSPARK_HOST_ARGMAX");
+        return (e != nullptr && e[0] == '1') ? 1 : 0;
+    }();
+    if (!enabled || gsmpl == nullptr || gsmpl->grmr != nullptr || gsmpl->rbudget != nullptr) {
+        return LLAMA_TOKEN_NULL;
+    }
+    const auto & p = gsmpl->params;
+    if (p.mirostat != 0 || p.n_probs != 0 || p.has_logit_bias() || p.top_k <= 0 ||
+        p.samplers.size() != 1 || p.samplers[0] != COMMON_SAMPLER_TYPE_TOP_K) {
+        return LLAMA_TOKEN_NULL;
+    }
+
+    llama_synchronize(ctx);
+    if (llama_get_sampled_token_ith (ctx, idx) != LLAMA_TOKEN_NULL ||
+        llama_get_sampled_probs_ith (ctx, idx) != nullptr ||
+        llama_get_sampled_logits_ith(ctx, idx) != nullptr) {
+        return LLAMA_TOKEN_NULL;
+    }
+
+    const auto tm = gsmpl->tm();
+    const float * logits = llama_get_logits_ith(ctx, idx);
+    if (logits == nullptr) {
+        return LLAMA_TOKEN_NULL;
+    }
+    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+    const int32_t arg = common_argmax_unique_f32(logits, n_vocab);
+    return arg < 0 ? LLAMA_TOKEN_NULL : (llama_token) arg;
 }
 
 llama_token common_sampler_greedy_fast_select(const struct common_params_sampling & params, const float * logits, int32_t n_vocab) {

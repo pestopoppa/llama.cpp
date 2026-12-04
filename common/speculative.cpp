@@ -2582,6 +2582,17 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         break;
                     }
 
+                    // OPT-55 (LLAMA_DSPARK_HOST_ARGMAX=1): unique-max SIMD scan == chain's data[0];
+                    // NULL (off / ineligible / tie / NaN) falls through to the full chain below.
+                    {
+                        const llama_token fast_id = common_sampler_dspark_host_argmax(smpl, ctx_dft, idx);
+                        if (fast_id != LLAMA_TOKEN_NULL) {
+                            common_sampler_accept(smpl, fast_id, true);
+                            result.push_back(fast_id);
+                            continue;
+                        }
+                    }
+
                     common_sampler_sample(smpl, ctx_dft, idx, true);
 
                     const auto * cur_p = common_sampler_get_candidates(smpl, true);

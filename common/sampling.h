@@ -185,6 +185,13 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_greedy_fast(
 // no grammar and no reasoning-budget sampler.
 llama_token common_sampler_greedy_fast_select(const struct common_params_sampling & params, const float * logits, int32_t n_vocab);
 
+// OPT-55 (LLAMA_DSPARK_HOST_ARGMAX=1, default OFF): for a DSpark/draft proposal chain that is exactly
+// {TOP_K, k > 0} (no grammar, reasoning budget, logit bias, mirostat or n_probs) and a host logits row,
+// returns the token the chain leaves at candidates data[0] (its unique max) from one SIMD scan, or
+// LLAMA_TOKEN_NULL (disabled / ineligible / tied max / NaN / all -inf / backend-sampled row) -- then the
+// caller must run common_sampler_sample. Candidates are NOT populated and the dist RNG is not advanced.
+llama_token common_sampler_dspark_host_argmax(struct common_sampler * gsmpl, struct llama_context * ctx, int idx);
+
 uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
 
 // force the reasoning budget sampler (if any) to begin forcing its end sequence now.
