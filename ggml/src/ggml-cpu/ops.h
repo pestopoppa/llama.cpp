@@ -124,6 +124,9 @@ void ggml_compute_forward_gated_delta_net(const struct ggml_compute_params * par
 void ggml_compute_forward_lightning_indexer(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 int  ggml_cpu_lid_topk_fused_enabled(void);
 void ggml_compute_forward_lid_topk_fused(const struct ggml_compute_params * params, struct ggml_tensor * lid, struct ggml_tensor * topk, struct ggml_tensor * out);
+#define GGML_CSA2_SOFTPOOL_MAX_RATIO 512
+int  ggml_cpu_csa2_softpool_enabled(void);
+void ggml_compute_forward_csa2_softpool(const struct ggml_compute_params * params, const struct ggml_tensor * sv, const struct ggml_tensor * kvv, struct ggml_tensor * dst, int sum_nth, int stage);
 void ggml_compute_forward_dsv4_hc_comb(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_dsv4_hc_pre(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 int  ggml_cpu_hc_pre_norm_fuse_enabled(void);

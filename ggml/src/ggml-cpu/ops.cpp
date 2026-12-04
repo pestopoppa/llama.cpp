@@ -1933,6 +1933,191 @@ void ggml_compute_forward_sum_rows(
     }
 }
 
+// [OPT-24 CSA2-SOFTPOOL] GGML_CPU_CSA2_SOFTPOOL=1 (default OFF): DS41F CSA2 compressor softmax-pool
+//   CONT(perm(score)) -> SOFT_MAX -> MUL(values, .) -> SUM_ROWS -> PERMUTE -> CONT  in one pass that reads the
+//   native [C, ratio, nb] layout 16 channels at a time.  Bit-exact w.r.t. the unfused chain: same per-lane max,
+//   ggml_v_expf on the 16-aligned prefix of each row / scalar expf on the tail (ggml_vec_soft_max_f32), the same
+//   _mm512_reduce_add_ps tree + double accumulation, (float)(1.0/sum) scale, and SUM_ROWS's own reduction helpers
+//   chosen per row exactly as the MT/short-tree/legacy paths would for `sum_nth` threads.
+extern "C" int ggml_cpu_csa2_softpool_enabled(void) {
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_CSA2_SOFTPOOL");
+        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v;
+#else
+    return 0;
+#endif
+}
+
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+static inline __m512 ggml_csa2_load16(const char * p, size_t stride, __mmask16 m, __m512i vidx) {
+    if (stride == sizeof(float)) {
+        return _mm512_maskz_loadu_ps(m, p);
+    }
+    return _mm512_mask_i32gather_ps(_mm512_setzero_ps(), m, vidx, p, 1);
+}
+#endif
+
+void ggml_compute_forward_csa2_softpool(
+        const ggml_compute_params * params,
+        const ggml_tensor * sv,
+        const ggml_tensor * kvv,
+        ggml_tensor * dst,
+        int sum_nth,
+        int stage) {
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    const int64_t R  = sv->ne[0];
+    const int64_t C  = sv->ne[1];
+    const int64_t NB = sv->ne[2];
+    GGML_ASSERT(R >= 2 && R <= GGML_CSA2_SOFTPOOL_MAX_RATIO);
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t nch   = (C + 15) / 16;
+    const int64_t ntask = nch * NB;
+    const int64_t t0 = (ntask * ith) / nth;
+    const int64_t t1 = (ntask * (ith + 1)) / nth;
+
+    const bool    mt = ggml_cpu_sum_rows_mt_enabled();
+    const int64_t nr = C * NB;
+    const int64_t dr = (nr + sum_nth - 1) / sum_nth;
+    const int64_t rv = (R / 16) * 16;
+
+    const size_t s_nb0 = sv->nb[0],  s_nb1 = sv->nb[1],  s_nb2 = sv->nb[2];
+    const size_t k_nb0 = kvv->nb[0], k_nb1 = kvv->nb[1], k_nb2 = kvv->nb[2];
+    const __m512i lane = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    const __m512i s_idx = _mm512_mullo_epi32(lane, _mm512_set1_epi32((int) s_nb1));
+    const __m512i k_idx = _mm512_mullo_epi32(lane, _mm512_set1_epi32((int) k_nb1));
+
+    float * stage_buf = (float *) params->wdata;
+
+    alignas(64) float E[GGML_CSA2_SOFTPOOL_MAX_RATIO * 16];
+    alignas(64) float T[GGML_CSA2_SOFTPOOL_MAX_RATIO * 16];
+    alignas(64) float tmp[16];
+    alignas(64) float tree[16];
+
+    for (int64_t task = t0; task < t1; ++task) {
+        const int64_t b  = task / nch;
+        const int64_t c0 = (task % nch) * 16;
+        const int     nl = (int) MIN((int64_t) 16, C - c0);
+        const __mmask16 m = (__mmask16) ((1u << nl) - 1u);
+
+        const char * sb = (const char *) sv->data  + c0 * s_nb1 + b * s_nb2;
+        const char * kb = (const char *) kvv->data + c0 * k_nb1 + b * k_nb2;
+
+        // max over r (MAX(max, x) == _mm512_max_ps(max, x), incl. NaN/equal cases)
+        __m512 vmax = _mm512_set1_ps(-INFINITY);
+        for (int64_t r = 0; r < R; ++r) {
+            const __m512 s = ggml_csa2_load16(sb + r * s_nb0, s_nb1, m, s_idx);
+            _mm512_store_ps(E + r * 16, s);
+            vmax = _mm512_max_ps(vmax, s);
+        }
+
+        // exp: vector ggml_v_expf for the 16-aligned prefix, scalar expf for the tail (ggml_vec_soft_max_f32)
+        for (int64_t r = 0; r < rv; ++r) {
+            _mm512_store_ps(E + r * 16, ggml_v_expf(_mm512_sub_ps(_mm512_load_ps(E + r * 16), vmax)));
+        }
+        for (int64_t r = rv; r < R; ++r) {
+            _mm512_store_ps(tmp, _mm512_sub_ps(_mm512_load_ps(E + r * 16), vmax));
+            for (int l = 0; l < 16; ++l) {
+                tmp[l] = expf(tmp[l]);
+            }
+            _mm512_store_ps(E + r * 16, _mm512_load_ps(tmp));
+        }
+
+        // sum: per 16-block the _mm512_reduce_add_ps tree (hi+lo halves), accumulated in double
+        __m512d slo = _mm512_setzero_pd();
+        __m512d shi = _mm512_setzero_pd();
+        for (int64_t r = 0; r < rv; r += 16) {
+            const float * e = E + r * 16;
+            __m512 s1[8];
+            for (int i = 0; i < 8; ++i) {
+                s1[i] = _mm512_add_ps(_mm512_load_ps(e + (i + 8) * 16), _mm512_load_ps(e + i * 16));
+            }
+            __m512 s2[4];
+            for (int i = 0; i < 4; ++i) {
+                s2[i] = _mm512_add_ps(s1[i + 4], s1[i]);
+            }
+            const __m512 s30 = _mm512_add_ps(s2[0], s2[2]);
+            const __m512 s31 = _mm512_add_ps(s2[1], s2[3]);
+            const __m512 s4  = _mm512_add_ps(s30, s31);
+            slo = _mm512_add_pd(slo, _mm512_cvtps_pd(_mm512_castps512_ps256(s4)));
+            shi = _mm512_add_pd(shi, _mm512_cvtps_pd(_mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(s4), 1))));
+        }
+        for (int64_t r = rv; r < R; ++r) {
+            const __m512 e = _mm512_load_ps(E + r * 16);
+            slo = _mm512_add_pd(slo, _mm512_cvtps_pd(_mm512_castps512_ps256(e)));
+            shi = _mm512_add_pd(shi, _mm512_cvtps_pd(_mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(e), 1))));
+        }
+        const __m512d one = _mm512_set1_pd(1.0);
+        const __m256  ilo = _mm512_cvtpd_ps(_mm512_div_pd(one, slo));
+        const __m256  ihi = _mm512_cvtpd_ps(_mm512_div_pd(one, shi));
+        const __m512  vf  = _mm512_insertf32x8(_mm512_castps256_ps512(ilo), ihi, 1);
+
+        // weights * values, transposed to T[l][r] (SUM_ROWS row layout)
+        for (int64_t r = 0; r < R; ++r) {
+            const __m512 w = _mm512_mul_ps(_mm512_load_ps(E + r * 16), vf);
+            const __m512 v = ggml_csa2_load16(kb + r * k_nb0, k_nb1, m, k_idx);
+            _mm512_store_ps(tmp, _mm512_mul_ps(v, w));
+            for (int l = 0; l < 16; ++l) {
+                T[l * R + r] = tmp[l];
+            }
+        }
+
+        // SUM_ROWS emulation, per row exactly as ggml_compute_forward_sum_rows_f32 with sum_nth threads
+        bool tree_done = false;
+        for (int l = 0; l < nl; ++l) {
+            const float * row = T + l * R;
+            float res;
+            if (!mt) {
+                float rs = 0;
+                ggml_vec_sum_f32((int) R, &rs, row);
+                res = rs;
+            } else {
+                const int64_t ir   = (c0 + l) + C * b;
+                const int64_t ir0  = (ir / dr) * dr;
+                const int64_t nrt  = MIN(ir0 + dr, nr) - ir0;
+                const bool    is_t = R <= 16 && (ir - ir0) < (nrt / 16) * 16;
+                if (is_t) {
+                    if (!tree_done) {
+                        ggml_sum_rows_short_contig_avx512(R, 16, T, tree);
+                        tree_done = true;
+                    }
+                    res = tree[l];
+                } else {
+                    res = ggml_sum_row_f32_avx512(R, row);
+                }
+            }
+            if (stage) {
+                stage_buf[b * C + c0 + l] = res;
+            } else {
+                *(float *) ((char *) dst->data + (c0 + l) * dst->nb[0] + b * dst->nb[2]) = res;
+            }
+        }
+    }
+
+    if (stage) {
+        // dst overlaps an input of some other task: publish only after every task has read its inputs
+        ggml_barrier(params->threadpool);
+        const int64_t n  = C * NB;
+        const int64_t e0 = (n * ith) / nth;
+        const int64_t e1 = (n * (ith + 1)) / nth;
+        if (e1 > e0) {
+            memcpy((float *) dst->data + e0, stage_buf + e0, (size_t) (e1 - e0) * sizeof(float));
+        }
+    }
+#else
+    GGML_UNUSED(params); GGML_UNUSED(sv); GGML_UNUSED(kvv); GGML_UNUSED(dst); GGML_UNUSED(sum_nth); GGML_UNUSED(stage);
+    GGML_ABORT("csa2_softpool requires AVX512F+DQ");
+#endif
+}
+
 // ggml_compute_forward_mean
 
 static void ggml_compute_forward_mean_f32(

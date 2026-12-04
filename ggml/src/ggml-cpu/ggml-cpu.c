@@ -5511,6 +5511,9 @@ struct ggml_cplan ggml_graph_plan(
             }
         }
 
+        if (node->op == GGML_OP_SUM_ROWS && node->type == GGML_TYPE_F32 && ggml_cpu_csa2_softpool_enabled()) {
+            cur = MAX(cur, ggml_nbytes(node));   // OPT-24 CSA2-SOFTPOOL staging when the output aliases an input
+        }
         work_size = MAX(work_size, cur);
     }
 
@@ -6904,6 +6907,128 @@ static bool ggml_cpu_sigmoid_mul_fuse_enabled(void) {
     return v == 1;
 }
 
+// [OPT-24 CSA2-SOFTPOOL] GGML_CPU_CSA2_SOFTPOOL=1 (default OFF).  DS41F CSA2 compressor (deepseek41.cpp:679-685):
+//   values = CONT(PERMUTE(kv)) .. [GET_ROWS(score) RESHAPE PERMUTE] .. CONT(PERMUTE(score)) -> SOFT_MAX -> MUL(values, w)
+//   -> SUM_ROWS -> PERMUTE -> CONT.  `js` is the CONT(scores) index.  Returns 0 (no match), 1 (fuse at js reading the
+//   materialised `values`) or 2 (also skip CONT(values): the fused pass reads kv in its native layout).  Pure function of
+//   graph metadata + cached env, so every thread and both call sites (CONT(values), CONT(scores)) agree.
+static int ggml_cpu_csa2_softpool_match(
+        const struct ggml_cgraph * cgraph, const int js, const struct ggml_compute_params * params,
+        const struct ggml_cplan * cplan, int * iv_out, int * stage_out, int * sum_nth_out) {
+    const uint32_t hc = GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR;
+    if (js < 1 || js + 5 >= cgraph->n_nodes) {
+        return 0;
+    }
+    struct ggml_tensor * cs = cgraph->nodes[js + 0];
+    struct ggml_tensor * sm = cgraph->nodes[js + 1];
+    struct ggml_tensor * mu = cgraph->nodes[js + 2];
+    struct ggml_tensor * sr = cgraph->nodes[js + 3];
+    struct ggml_tensor * pm = cgraph->nodes[js + 4];
+    struct ggml_tensor * co = cgraph->nodes[js + 5];
+    if (cs->op != GGML_OP_CONT || sm->op != GGML_OP_SOFT_MAX || mu->op != GGML_OP_MUL ||
+        sr->op != GGML_OP_SUM_ROWS || pm->op != GGML_OP_PERMUTE || co->op != GGML_OP_CONT) {
+        return 0;
+    }
+    struct ggml_tensor * va = mu->src[0];
+    struct ggml_tensor * ps = cs->src[0];
+    if (va == NULL || va->op != GGML_OP_CONT || ps == NULL || ps->op != GGML_OP_PERMUTE ||
+        sm->src[0] != cs || sm->src[1] != NULL || sm->src[2] != NULL || mu->src[1] != sm ||
+        sr->src[0] != mu || pm->src[0] != sr || co->src[0] != pm) {
+        return 0;
+    }
+    struct ggml_tensor * pv = va->src[0];
+    if (pv == NULL || pv->op != GGML_OP_PERMUTE) {
+        return 0;
+    }
+    float scale = 1.0f, max_bias = 0.0f;
+    memcpy(&scale,    (const float *) sm->op_params + 0, sizeof(float));
+    memcpy(&max_bias, (const float *) sm->op_params + 1, sizeof(float));
+    if (scale != 1.0f || max_bias != 0.0f) {
+        return 0;
+    }
+    const int64_t R = ps->ne[0], C = ps->ne[1], NB = ps->ne[2];
+    const struct ggml_tensor * f32s[] = { cs, sm, mu, sr, pm, co, va, ps, pv };
+    for (size_t k = 0; k < sizeof(f32s)/sizeof(f32s[0]); ++k) {
+        if (f32s[k]->type != GGML_TYPE_F32 || f32s[k]->data == NULL || f32s[k]->ne[3] != 1) {
+            return 0;
+        }
+    }
+    if (R < 2 || R > GGML_CSA2_SOFTPOOL_MAX_RATIO || C < 1 || NB < 1 ||
+        !ggml_are_same_shape(pv, ps) || !ggml_are_same_shape(cs, ps) || !ggml_are_same_shape(va, ps) ||
+        ps->nb[1] != sizeof(float) || pv->nb[1] != sizeof(float) ||
+        !ggml_is_contiguous(cs) || !ggml_is_contiguous(va) || !ggml_is_contiguous(sm) || !ggml_is_contiguous(mu) ||
+        !ggml_are_same_shape(mu, ps) || !ggml_are_same_shape(sm, ps) ||
+        sr->ne[0] != 1 || sr->ne[1] != C || sr->ne[2] != NB ||
+        pm->ne[0] != C || pm->ne[1] != 1 || pm->ne[2] != NB || pm->nb[0] != sr->nb[1] ||
+        co->ne[0] != C || co->ne[1] != 1 || co->ne[2] != NB || !ggml_is_contiguous(co) ||
+        (int64_t) va->nb[1] * 15 > INT32_MAX) {
+        return 0;
+    }
+    // locate CONT(values): must precede js closely
+    int iv = -1;
+    for (int k = js - 1; k >= 0 && k >= js - 16; --k) {
+        if (cgraph->nodes[k] == va) {
+            iv = k;
+            break;
+        }
+    }
+    if (iv < 0) {
+        return 0;
+    }
+    if (ggml_node_get_use_count(cgraph, iv)     != 1 || ggml_node_get_use_count(cgraph, js + 0) != 1 ||
+        ggml_node_get_use_count(cgraph, js + 1) != 1 || ggml_node_get_use_count(cgraph, js + 2) != 1 ||
+        ggml_node_get_use_count(cgraph, js + 3) != 1 || ggml_node_get_use_count(cgraph, js + 4) != 1) {
+        return 0;
+    }
+    const struct ggml_tensor * inner[] = { va, cs, sm, mu, sr, pm };
+    for (size_t k = 0; k < sizeof(inner)/sizeof(inner[0]); ++k) {
+        if ((inner[k]->flags & (GGML_TENSOR_FLAG_OUTPUT | hc)) != 0 || (inner[k]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            return 0;
+        }
+    }
+    if ((co->flags & hc) != 0 || (co->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+        return 0;
+    }
+    // the fused head must actually reach ggml_cpu_try_fuse_ops (not be swallowed by a tiny_solo run)
+    const bool solo_on = ggml_cpu_tiny_solo && params->nth > 1;
+    if (solo_on && ggml_cpu_node_is_solo(cs)) {
+        return 0;
+    }
+    // SUM_ROWS reduction order depends on its thread split; mirror tiny_solo's nth=1 serialization
+    int sum_nth = params->nth;
+    if (solo_on && ggml_cpu_node_is_solo(sr)) {
+        const int nx = ggml_cpu_next_exec_node(cgraph, js + 4);
+        if (ggml_cpu_node_is_solo(mu) || (nx < cgraph->n_nodes && ggml_cpu_node_is_solo(cgraph->nodes[nx]))) {
+            sum_nth = 1;
+        }
+    }
+
+    // mode 2: kv is read in place, so nothing written between CONT(values) and the fused head may alias it
+    int mode = 2;
+    for (int k = iv + 1; k < js; ++k) {
+        const struct ggml_tensor * t = cgraph->nodes[k];
+        if (ggml_op_is_empty(t->op)) {
+            continue;
+        }
+        if (t->op != GGML_OP_GET_ROWS || ggml_cpu_mm_ranges_overlap(t, pv)) {
+            mode = 1;
+            break;
+        }
+    }
+    if (mode == 2 && solo_on && ggml_cpu_node_is_solo(va)) {
+        mode = 1;   // tiny_solo would compute CONT(values) anyway
+    }
+    const struct ggml_tensor * kvsrc = mode == 2 ? pv : va;
+    const int stage = ggml_cpu_mm_ranges_overlap(co, kvsrc) || ggml_cpu_mm_ranges_overlap(co, ps);
+    if (stage && (cplan->work_data == NULL || cplan->work_size < ggml_nbytes(co))) {
+        return 0;
+    }
+    *iv_out      = iv;
+    *stage_out   = stage;
+    *sum_nth_out = sum_nth;
+    return mode;
+}
+
 static int ggml_cpu_try_fuse_ops(
         const struct ggml_cgraph * cgraph,
         const int node_n,
@@ -6956,6 +7081,24 @@ static int ggml_cpu_try_fuse_ops(
         }
     }
 #endif
+
+    // [OPT-24 CSA2-SOFTPOOL] head = CONT(scores): fuse 6 nodes; CONT(values) (mode 2) is skipped: return -1
+    if (node->op == GGML_OP_CONT && ggml_cpu_csa2_softpool_enabled()) {
+        int iv = -1, stage = 0, sum_nth = 1;
+        const int mode = ggml_cpu_csa2_softpool_match(cgraph, node_n, params, cplan, &iv, &stage, &sum_nth);
+        if (mode > 0) {
+            struct ggml_tensor * va = cgraph->nodes[node_n + 2]->src[0];
+            ggml_compute_forward_csa2_softpool(params, cgraph->nodes[node_n]->src[0], mode == 2 ? va->src[0] : va,
+                                               cgraph->nodes[node_n + 5], sum_nth, stage);
+            return 5;
+        }
+        for (int js = node_n + 1; js < cgraph->n_nodes && js <= node_n + 16; ++js) {
+            if (cgraph->nodes[js]->op == GGML_OP_CONT &&
+                ggml_cpu_csa2_softpool_match(cgraph, js, params, cplan, &iv, &stage, &sum_nth) == 2 && iv == node_n) {
+                return -1;
+            }
+        }
+    }
 
     // Wave17B: Inkling-2-Mini pure-CPU clip() & LLM_FFN_SITU fusions (GGML_CPU_INK2_FUSE=1 default ON, =0 disables)
     {
@@ -8480,6 +8623,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         // Try fused ops, fall back to normal compute
         ggml_cpu_sib_next(NULL);   // OPT-4: fused group is never a cache producer/consumer
         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
+        if (n_fused < 0) {
+            continue;   // OPT-24: node consumed by a later fused group (nothing written, no barrier needed)
+        }
         if (n_fused > 0) {
             node_n += n_fused;
         } else {
