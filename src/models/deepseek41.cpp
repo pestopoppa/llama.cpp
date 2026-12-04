@@ -1315,8 +1315,9 @@ ggml_tensor * llama_model_deepseek41::graph::build_compressed_attention(
                     inp_comp.kq_mask->nb[0], inp_comp.kq_mask->nb[1], start*inp_comp.kq_mask->nb[1]);
             ggml_tensor * sel_mask = ggml_get_rows(ctx0, comp_mask, sel_chunk);
             sel_mask = ggml_cast(ctx0, ggml_reshape_2d(ctx0, sel_mask, k_sel, count), GGML_TYPE_F16);
-            ggml_tensor * raw_mask_chunk = ggml_view_4d(ctx0, raw_mask, raw_mask->ne[0], 1, 1, count,
-                    raw_mask->nb[1], raw_mask->nb[1], raw_mask->nb[1], start*raw_mask->nb[1]);
+            // Query rows belong on axis 1; axis 3 retains the single raw-K stream.
+            ggml_tensor * raw_mask_chunk = ggml_view_2d(ctx0, raw_mask, raw_mask->ne[0], count,
+                    raw_mask->nb[1], start*raw_mask->nb[1]);
             fa_seg1_k = ggml_reshape_4d(ctx0, comp_k, n_embd_head, k_sel, 1, count);
             fa_seg1_mask = sel_mask;
             ggml_tensor * chunk_out = build_attn_mha(q_chunk, raw_k, raw_k, nullptr, raw_mask_chunk,
@@ -1400,7 +1401,8 @@ ggml_tensor * llama_model_deepseek41::graph::build_compressed_attention(
                 sel_mask_2d = ggml_cast(ctx0, ggml_reshape_2d(ctx0, sm, k_sel, nt), GGML_TYPE_F16);
                 cb(sel_mask_2d, "v41_sel_mask_2d", il);
             }
-            ggml_tensor * seg0_mask = ggml_reshape_4d(ctx0, raw_mask, raw_mask->ne[0], 1, 1, nt);
+            // Preserve query and stream axes from the primary raw-K segment.
+            ggml_tensor * seg0_mask = raw_mask;
             ggml_tensor * seg1_k    = ggml_reshape_4d(ctx0, comp_k, n_embd_head, k_sel, 1, nt);
             fa_seg1_k    = seg1_k;
             fa_seg1_mask = sel_mask_2d;

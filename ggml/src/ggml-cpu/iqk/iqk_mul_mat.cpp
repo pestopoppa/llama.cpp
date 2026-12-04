@@ -131,12 +131,14 @@ static inline int iqk_rowexact_n() { return ggml_cpu_rowexact_n(); }
 // large Ny). Diagnostic/serving knob; default on (upstream behaviour) except for the types
 // excluded below.
 static inline bool iqk_dequant_enabled() {
-    static int f = -1;
-    if (f < 0) {
+    static std::atomic<int> f{-1};
+    int value = f.load(std::memory_order_relaxed);
+    if (value < 0) {
         const char * s = getenv("GGML_IQK_DEQUANT");
-        f = (s == nullptr || atoi(s) != 0) ? 1 : 0;
+        value = (s == nullptr || atoi(s) != 0) ? 1 : 0;
+        f.store(value, std::memory_order_relaxed);
     }
-    return f != 0;
+    return value != 0;
 }
 
 static inline bool iqk_iq23_repack_enabled() {
@@ -189,13 +191,15 @@ static inline bool iqk_kq_prefill_r16u_enabled() {
 // Loads only: the kernels and their per-row instruction sequence are unchanged, so numerics are
 // unchanged; the decode GEMV is just called in k_nta_rows-row chunks instead of one call.
 static inline long iqk_prefetch_nta_distance() {
-    static long d = -1;
-    if (d < 0) {
+    static std::atomic<long> d{-1};
+    long value = d.load(std::memory_order_relaxed);
+    if (value < 0) {
         const char * s = getenv("GGML_IQK_PREFETCH_NTA");
         long v = s ? atol(s) : 0;
-        d = v > 0 ? v : 0;
+        value = v > 0 ? v : 0;
+        d.store(value, std::memory_order_relaxed);
     }
-    return d;
+    return value;
 }
 static inline void iqk_prefetch_nta_range(const char * base, size_t total, size_t beg, size_t end) {
 #if defined(__x86_64__) || defined(_M_X64)
