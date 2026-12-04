@@ -7531,7 +7531,9 @@ static bool ggml_cpu_opt205_enabled(void) {
     int r = atomic_load_explicit(&v, memory_order_relaxed);
     if (r < 0) {
         const char * e = getenv("GGML_CPU_GDN_DT_SIGMOID_FUSE");
-        r = (e != NULL && atoi(e) != 0) ? 1 : 0;
+        const char * vec = getenv("GGML_VEC_SIGMOID");
+        r = (e != NULL && atoi(e) != 0 && (vec == NULL || atoi(vec) == 0) &&
+             !ggml_cpu_gelu_erf_sigmoid_avx512_enabled()) ? 1 : 0;
         atomic_store_explicit(&v, r, memory_order_relaxed);
     }
     return r != 0;
@@ -7582,6 +7584,8 @@ static int ggml_cpu_opt205_sig_match(const struct ggml_cgraph * cgraph, int node
         !ggml_cpu_opt205_bcast(sig, a)) return 0;
     const struct ggml_tensor * chain[2] = { sig, mul };
     if (ggml_cpu_opt205_in_chain(z, chain, 2) || ggml_cpu_opt205_in_chain(a, chain, 2)) return 0;
+    if (ggml_cpu_mm_ranges_overlap(sig, a) || ggml_cpu_mm_ranges_overlap(sig, mul) ||
+        ggml_cpu_mm_ranges_overlap(sig, z)) return 0;
     if (!ggml_cpu_opt205_alias_ok(mul, a)) return 0;
     // z is re-read across broadcast rows: dst must never overlap it then; same shape allows exact alias only
     if (ggml_are_same_shape(sig, mul) ? !ggml_cpu_opt205_alias_ok(mul, z) : ggml_cpu_mm_ranges_overlap(mul, z)) return 0;
