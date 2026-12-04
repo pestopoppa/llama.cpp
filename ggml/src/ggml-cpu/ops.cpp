@@ -13821,7 +13821,12 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
                         __m512 x = _mm512_maskz_loadu_ps(km, sb + j);
                         if (logit_softcap != 0.0f) {
                             const __mmask16 nan = _mm512_cmp_ps_mask(x, x, _CMP_UNORD_Q);
-                            x = _mm512_mask_blend_ps(nan, _mm512_mul_ps(vcap, ggml_v_tanh(x)), x);
+                            // small |x|: odd Taylor poly avoids (1-e)/(1+e) cancellation flushing to 0
+                            const __mmask16 sm = _mm512_cmp_ps_mask(_mm512_abs_ps(x), _mm512_set1_ps(0.0625f), _CMP_LT_OQ);
+                            const __m512 x2 = _mm512_mul_ps(x, x);
+                            const __m512 tp = _mm512_mul_ps(x, _mm512_fmadd_ps(x2, _mm512_fmadd_ps(x2, _mm512_set1_ps(2.0f/15.0f), _mm512_set1_ps(-1.0f/3.0f)), _mm512_set1_ps(1.0f)));
+                            const __m512 t  = _mm512_mask_blend_ps(sm, ggml_v_tanh(x), tp);
+                            x = _mm512_mask_blend_ps(nan, _mm512_mul_ps(vcap, t), x);
                         }
                         x = _mm512_add_ps(x, _mm512_maskz_loadu_ps(km, mb + j));
                         _mm512_mask_storeu_ps(sb + j, km, x);
