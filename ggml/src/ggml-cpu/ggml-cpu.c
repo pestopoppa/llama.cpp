@@ -659,6 +659,13 @@ struct ggml_threadpool {
     struct ggml_tensor * qsa_skip[256];
     // C25-CPU-HC-FUSE: opaque non-owning ggml_cpu_hc_entry* active for this graph evaluation
     void * hc_plan;
+    // DS41 OPT-2 HiNa-MoE (GGML_CPU_HINA_MOE=1): immutable ith -> (cpu, NUMA node) table,
+    // filled once at threadpool creation (single-threaded) so every worker derives the SAME
+    // row partition. hina_ok == false => stock partition.
+    bool    hina_ok;
+    int8_t  hina_tnode [GGML_MAX_N_THREADS];
+    int16_t hina_tcpu  [GGML_MAX_N_THREADS];
+    bool    hina_tpinned[GGML_MAX_N_THREADS];
 };
 
 // Per-thread state
@@ -2340,6 +2347,459 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     }
 }
 
+// ---------------------------------------------------------------------------------------
+// DS41 OPT-2 HiNa-MoE: zero-copy local-page-affinity dispatch for the batch-1 B3-k slab.
+//
+// GGML_CPU_HINA_MOE=1 (default OFF). No weight copy / repack: the page -> node placement
+// of each expert slab is QUERIED (move_pages(2) status mode, nodes == NULL — never moves a
+// page), run-length encoded per row, cached immutably per slab base address, and used to
+// hand each row to a thread on the node holding it. Pure re-partition: every output row is
+// still produced by the same single _one_chunk call path (per-row vec_dot, nrc == 1), so
+// values are bit-identical to the stock slab. Fail-closed => stock partition when: env off,
+// < 2 active nodes among threads, no topology, move_pages unavailable, any slab fragmented
+// (avg run < GGML_CPU_HINA_MOE_MIN_RUN rows, default 8), cache full, shape mismatch, or
+// Q8_0 with the AVX-512 multi-row gemv (its numerics depend on chunk bounds).
+// Every input to the "handled" decision is either constant or an immutable published cache
+// entry, so all threads of an op take the same branch (no barrier needed).
+// Knobs: GGML_CPU_HINA_MOE_PIN=1 pins each unpinned worker to its mapped CPU once;
+//        GGML_CPU_HINA_MOE_CHECK=1 makes thread 0 verify exact-once row coverage per op.
+// NOTE: GGML_IQK=1 intercepts MUL_MAT_ID earlier (ggml_iqk_try_mul_mat_id); not covered.
+// ---------------------------------------------------------------------------------------
+#define GGML_HINA_LBL_UNK   15
+#define GGML_HINA_NLBL      16
+#define GGML_HINA_MAX_IDS   64
+#define GGML_HINA_CACHE_LOG 17
+#define GGML_HINA_CACHE_CAP (1u << GGML_HINA_CACHE_LOG)
+
+static int ggml_hina_env_int(const char * name, int def) {
+    const char * s = getenv(name);
+    return s ? atoi(s) : def;
+}
+static int ggml_hina_moe_enabled(void) { static int f = -1; if (f < 0) f = ggml_hina_env_int("GGML_CPU_HINA_MOE", 0) != 0; return f; }
+static int ggml_hina_moe_pin(void)     { static int f = -1; if (f < 0) f = ggml_hina_env_int("GGML_CPU_HINA_MOE_PIN", 0) != 0; return f; }
+static int ggml_hina_moe_check(void)   { static int f = -1; if (f < 0) f = ggml_hina_env_int("GGML_CPU_HINA_MOE_CHECK", 0) != 0; return f; }
+static int ggml_hina_moe_min_run(void) {
+    static int f = -1;
+    if (f < 0) { int v = ggml_hina_env_int("GGML_CPU_HINA_MOE_MIN_RUN", 8); f = v < 1 ? 1 : v; }
+    return f;
+}
+
+struct ggml_hina_slab {
+    int       ok;
+    int64_t   ne01;
+    size_t    nb01;
+    int       n_runs;
+    int64_t   cnt[GGML_HINA_NLBL]; // rows per label
+    int32_t * run_end;             // exclusive row end of each run
+    int8_t  * run_lbl;             // node id or GGML_HINA_LBL_UNK
+};
+
+static struct ggml_hina_slab g_hina_failed; // ok == 0
+
+#if defined(__gnu_linux__) && defined(SYS_move_pages)
+#define GGML_HINA_SUPPORTED 1
+
+static atomic_int g_hina_topo_state;  // 0 = none, 1 = building, 2 = ready
+static int8_t     g_hina_cpu_node[GGML_NUMA_MAX_CPUS];
+static atomic_int g_hina_mp_broken;   // move_pages refused (seccomp/ENOSYS): build fails fast
+
+static struct {
+    _Atomic uintptr_t                       key;
+    _Atomic(struct ggml_hina_slab *)        val;
+} g_hina_cache[GGML_HINA_CACHE_CAP];
+
+static void ggml_hina_topo_init(void) {
+    int expected = 0;
+    if (atomic_compare_exchange_strong(&g_hina_topo_state, &expected, 1)) {
+        memset(g_hina_cpu_node, -1, sizeof(g_hina_cpu_node));
+        char path[96];
+        struct stat st;
+        for (unsigned n = 0; n < GGML_NUMA_MAX_NODES; ++n) {
+            snprintf(path, sizeof(path), "/sys/devices/system/node/node%u", n);
+            if (stat(path, &st) != 0) {
+                break;
+            }
+            for (unsigned c = 0; c < GGML_NUMA_MAX_CPUS; ++c) {
+                snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u", c);
+                if (stat(path, &st) != 0) {
+                    break;
+                }
+                snprintf(path, sizeof(path), "/sys/devices/system/node/node%u/cpu%u", n, c);
+                if (stat(path, &st) == 0) {
+                    g_hina_cpu_node[c] = (int8_t) n;
+                }
+            }
+        }
+        atomic_store(&g_hina_topo_state, 2);
+    } else {
+        while (atomic_load(&g_hina_topo_state) != 2) {
+            ggml_thread_cpu_relax();
+        }
+    }
+}
+
+// Called single-threaded from ggml_threadpool_new_impl after all worker cpumasks are set.
+// aff/n_aff: the creating thread's CPU list (used for workers without a 1-CPU mask).
+static void ggml_hina_threadpool_init(struct ggml_threadpool * tp, const int * aff, int n_aff) {
+    tp->hina_ok = false;
+    if (!ggml_hina_moe_enabled()) {
+        return;
+    }
+    ggml_hina_topo_init();
+    for (int j = 0; j < tp->n_threads; ++j) {
+        int first = -1, nbits = 0;
+        for (int c = 0; c < GGML_MAX_N_THREADS; ++c) {
+            if (tp->workers[j].cpumask[c]) {
+                if (nbits == 0) first = c;
+                ++nbits;
+            }
+        }
+        const int cpu = nbits == 1 ? first : (n_aff > 0 ? aff[j % n_aff] : -1);
+        const int node = (cpu >= 0 && cpu < GGML_NUMA_MAX_CPUS) ? g_hina_cpu_node[cpu] : -1;
+        if (node < 0 || node >= GGML_NUMA_MAX_NODES) {
+            return; // unknown topology => stock partition for the life of this pool
+        }
+        tp->hina_tcpu[j]    = (int16_t) cpu;
+        tp->hina_tnode[j]   = (int8_t) node;
+        tp->hina_tpinned[j] = nbits == 1;
+    }
+    tp->hina_ok = true;
+}
+
+// Builds the immutable row->node run table of one expert slab. Queries placement with
+// move_pages(pid=0, nodes=NULL) — status only, nothing is migrated. Not-yet-faulted pages
+// (mmap'd weights) are read-touched once and re-queried; still-unknown pages => UNK label.
+static struct ggml_hina_slab * ggml_hina_build(const char * base, int64_t ne01, size_t nb01) {
+    if (atomic_load_explicit(&g_hina_mp_broken, memory_order_relaxed)) {
+        return &g_hina_failed;
+    }
+    const long pgl = sysconf(_SC_PAGESIZE);
+    const uintptr_t pg = pgl > 0 ? (uintptr_t) pgl : 4096;
+    const uintptr_t b0 = (uintptr_t) base & ~(pg - 1);
+    const uintptr_t e  = (uintptr_t) base + (uintptr_t) ne01 * nb01;
+    const size_t npages = (size_t) ((e - b0 + pg - 1) / pg);
+
+    void  ** pages  = (void **) malloc(npages * sizeof(void *));
+    int    * status = (int *)   malloc(npages * sizeof(int));
+    int32_t * rend  = NULL;
+    int8_t  * rlbl  = NULL;
+    struct ggml_hina_slab * s = NULL;
+    if (!pages || !status) goto fail;
+
+    for (size_t i = 0; i < npages; ++i) {
+        pages[i]  = (void *) (b0 + i*pg);
+        status[i] = -1;
+    }
+    for (int pass = 0; pass < 2; ++pass) {
+        size_t nmiss = 0;
+        for (size_t off = 0; off < npages; off += 16384) {
+            const size_t cnt = MIN((size_t) 16384, npages - off);
+            const long rc = syscall(SYS_move_pages, 0, (unsigned long) cnt, pages + off, NULL, status + off, 0);
+            if (rc < 0) {
+                atomic_store(&g_hina_mp_broken, 1);
+                goto fail;
+            }
+        }
+        for (size_t i = 0; i < npages; ++i) {
+            if (status[i] < 0) {
+                ++nmiss;
+                if (pass == 0) {
+                    (void) *(volatile const char *) pages[i]; // fault in (read-only touch)
+                }
+            }
+        }
+        if (nmiss == 0) break;
+    }
+
+    // run-length encode rows by the node of the page holding the row's first byte
+    int cap = 64, n_runs = 0;
+    rend = (int32_t *) malloc(cap * sizeof(int32_t));
+    rlbl = (int8_t  *) malloc(cap * sizeof(int8_t));
+    if (!rend || !rlbl) goto fail;
+    int64_t cnt[GGML_HINA_NLBL] = {0};
+    for (int64_t r = 0; r < ne01; ++r) {
+        const size_t p = (size_t) (((uintptr_t) base + (uintptr_t) r*nb01 - b0) / pg);
+        const int st = status[p];
+        const int8_t lbl = (st >= 0 && st < GGML_NUMA_MAX_NODES) ? (int8_t) st : (int8_t) GGML_HINA_LBL_UNK;
+        cnt[lbl]++;
+        if (n_runs > 0 && rlbl[n_runs - 1] == lbl) {
+            rend[n_runs - 1] = (int32_t) (r + 1);
+            continue;
+        }
+        if (n_runs == cap) {
+            cap *= 2;
+            int32_t * ne_ = (int32_t *) realloc(rend, cap * sizeof(int32_t));
+            if (!ne_) goto fail;
+            rend = ne_;
+            int8_t * nl_ = (int8_t *) realloc(rlbl, cap * sizeof(int8_t));
+            if (!nl_) goto fail;
+            rlbl = nl_;
+        }
+        rend[n_runs] = (int32_t) (r + 1);
+        rlbl[n_runs] = lbl;
+        ++n_runs;
+    }
+    if ((int64_t) n_runs * ggml_hina_moe_min_run() > ne01) {
+        goto fail; // too fragmented (e.g. 4 KiB interleave): tiny chunks would cost more than locality gains
+    }
+
+    s = (struct ggml_hina_slab *) calloc(1, sizeof(*s));
+    if (!s) goto fail;
+    s->ok = 1; s->ne01 = ne01; s->nb01 = nb01; s->n_runs = n_runs;
+    memcpy(s->cnt, cnt, sizeof(cnt));
+    s->run_end = rend; s->run_lbl = rlbl;
+    free(pages); free(status);
+    return s;
+
+fail:
+    free(pages); free(status); free(rend); free(rlbl);
+    return &g_hina_failed;
+}
+
+// Lock-free insert-once cache. All threads of an op look up the same keys in the same order;
+// the CAS winner builds and publishes, others wait for the (immutable) pointer.
+static const struct ggml_hina_slab * ggml_hina_get(const char * base, int64_t ne01, size_t nb01) {
+    const uintptr_t key = (uintptr_t) base;
+    if (key == 0) return &g_hina_failed;
+    size_t idx = (size_t) (((uint64_t) (key >> 6) * 0x9E3779B97F4A7C15ull) >> (64 - GGML_HINA_CACHE_LOG));
+    for (int probe = 0; probe < 64; ++probe, idx = (idx + 1) & (GGML_HINA_CACHE_CAP - 1)) {
+        uintptr_t k = atomic_load_explicit(&g_hina_cache[idx].key, memory_order_acquire);
+        if (k == 0) {
+            uintptr_t expected = 0;
+            if (atomic_compare_exchange_strong(&g_hina_cache[idx].key, &expected, key)) {
+                struct ggml_hina_slab * s = ggml_hina_build(base, ne01, nb01);
+                atomic_store_explicit(&g_hina_cache[idx].val, s, memory_order_release);
+                return s;
+            }
+            k = expected;
+        }
+        if (k == key) {
+            struct ggml_hina_slab * s;
+            while ((s = atomic_load_explicit(&g_hina_cache[idx].val, memory_order_acquire)) == NULL) {
+                ggml_thread_cpu_relax();
+            }
+            return s;
+        }
+    }
+    return &g_hina_failed; // probe window full: consistent for every thread (slots only fill)
+}
+#else
+#define GGML_HINA_SUPPORTED 0
+static void ggml_hina_threadpool_init(struct ggml_threadpool * tp, const int * aff, int n_aff) {
+    tp->hina_ok = false; UNUSED(aff); UNUSED(n_aff);
+}
+static const struct ggml_hina_slab * ggml_hina_get(const char * base, int64_t ne01, size_t nb01) {
+    UNUSED(base); UNUSED(ne01); UNUSED(nb01);
+    return &g_hina_failed;
+}
+#endif
+
+struct ggml_hina_plan {
+    int     n_groups;
+    const struct ggml_hina_slab * S[GGML_HINA_MAX_IDS];
+    int     T[GGML_NUMA_MAX_NODES];
+    int64_t keep[GGML_NUMA_MAX_NODES];
+    int64_t need[GGML_NUMA_MAX_NODES];
+    int64_t sp  [GGML_NUMA_MAX_NODES];
+    int64_t Q   [GGML_NUMA_MAX_NODES];
+};
+
+// Walks the plan for thread t (node m, rank k on that node) and reports its owned row ranges
+// [r0, r1) of group g via emit(), merged and ascending. Ownership: node n's list is
+// (its first keep[n] own-label rows in scan order) ++ (spill[sp[n] .. sp[n]+need[n])), split
+// contiguously over the T[n] threads of n. Spill = every row not kept (other/unknown nodes,
+// node-less labels, own-label excess beyond keep) in scan order. Disjoint + exhaustive.
+typedef void (*ggml_hina_emit_t)(void * ud, int g, int64_t r0, int64_t r1);
+
+static void ggml_hina_walk(const struct ggml_hina_plan * P, int m, int k,
+                           ggml_hina_emit_t emit, void * ud) {
+    const int64_t a = P->Q[m] *  k      / P->T[m];
+    const int64_t b = P->Q[m] * (k + 1) / P->T[m];
+    const int64_t mo0 = MIN(a, P->keep[m]), mo1 = MIN(b, P->keep[m]);
+    const int64_t ms0 = P->sp[m] + MAX(a, P->keep[m]) - P->keep[m];
+    const int64_t ms1 = P->sp[m] + MAX(b, P->keep[m]) - P->keep[m];
+
+    int64_t seen[GGML_NUMA_MAX_NODES] = {0};
+    int64_t spill = 0;
+    int pg = -1; int64_t pr0 = 0, pr1 = 0;
+
+#define HINA_EMIT(g_, x0_, x1_) do {                                              \
+        if (pg == (g_) && pr1 == (x0_)) { pr1 = (x1_); }                          \
+        else { if (pg >= 0) emit(ud, pg, pr0, pr1); pg = (g_); pr0 = (x0_); pr1 = (x1_); } \
+    } while (0)
+
+    for (int g = 0; g < P->n_groups; ++g) {
+        if (seen[m] >= mo1 && spill >= ms1) break;
+        const struct ggml_hina_slab * s = P->S[g];
+        int64_t r = 0;
+        for (int i = 0; i < s->n_runs; ++i) {
+            const int64_t r1  = s->run_end[i];
+            const int64_t len = r1 - r;
+            const int     lbl = s->run_lbl[i];
+            int64_t own = 0;
+            if (lbl < GGML_NUMA_MAX_NODES && P->T[lbl] > 0) {
+                own = MIN(len, MAX((int64_t) 0, P->keep[lbl] - seen[lbl]));
+                if (lbl == m && own > 0) {
+                    const int64_t x0 = MAX(seen[m], mo0), x1 = MIN(seen[m] + own, mo1);
+                    if (x0 < x1) HINA_EMIT(g, r + (x0 - seen[m]), r + (x1 - seen[m]));
+                }
+                seen[lbl] += len;
+            }
+            const int64_t sl = len - own;
+            if (sl > 0) {
+                const int64_t x0 = MAX(spill, ms0), x1 = MIN(spill + sl, ms1);
+                if (x0 < x1) HINA_EMIT(g, r + own + (x0 - spill), r + own + (x1 - spill));
+                spill += sl;
+            }
+            r = r1;
+        }
+    }
+    if (pg >= 0) emit(ud, pg, pr0, pr1);
+#undef HINA_EMIT
+}
+
+struct ggml_hina_run_ctx {
+    struct ggml_tensor * dst;
+    const struct ggml_tensor * src0, * src1, * ids;
+    const int32_t * b1_expert; const int * grp_start; const struct mmid_row_mapping * b1_row;
+    size_t row_size; bool src1_cont; const void * wdata; int q8zmm;
+};
+
+static void ggml_hina_emit_compute(void * ud, int g, int64_t r0, int64_t r1) {
+    const struct ggml_hina_run_ctx * c = (const struct ggml_hina_run_ctx *) ud;
+    const char * src0_cur = (const char *) c->src0->data + (size_t) c->b1_expert[c->grp_start[g]] * c->src0->nb[2];
+    ggml_compute_forward_mul_mat_id_one_chunk(
+        c->dst, c->src0, c->src1, c->ids, /*cur_a =*/ 0, r0, r1, 0, 1,
+        src0_cur, c->b1_row + c->grp_start[g], c->row_size, c->src1_cont, c->wdata, c->q8zmm);
+}
+
+struct ggml_hina_check_ctx { uint8_t * hit; int64_t ne01; int64_t assigned; };
+
+static void ggml_hina_emit_check(void * ud, int g, int64_t r0, int64_t r1) {
+    struct ggml_hina_check_ctx * c = (struct ggml_hina_check_ctx *) ud;
+    for (int64_t r = r0; r < r1; ++r) {
+        c->hit[g*c->ne01 + r]++;
+    }
+    c->assigned += r1 - r0;
+}
+
+static bool ggml_hina_moe_b1_slab(
+        const struct ggml_compute_params * params, struct ggml_tensor * dst,
+        const struct ggml_tensor * src0, const struct ggml_tensor * src1, const struct ggml_tensor * ids,
+        int n_groups, const int32_t * b1_expert, const int * grp_start,
+        const struct mmid_row_mapping * b1_row, size_t row_size, bool src1_cont, const void * wdata) {
+    struct ggml_threadpool * tp = params->threadpool;
+    if (!GGML_HINA_SUPPORTED || !ggml_hina_moe_enabled() || tp == NULL || !tp->hina_ok) {
+        return false;
+    }
+    const int ith = params->ith;
+    const int nth = params->nth;
+    if (nth < 2 || nth > tp->n_threads || n_groups < 1 || n_groups > GGML_HINA_MAX_IDS) {
+        return false;
+    }
+    const int q8zmm = !params->use_ref ? ggml_cpu_q8_0_zmm_rows(nth) : 0;
+    if (src0->type == GGML_TYPE_Q8_0 && q8zmm > 0) {
+        return false; // multi-row AVX-512 gemv numerics depend on chunk bounds
+    }
+    const int64_t ne01 = src0->ne[1];
+    const size_t  nb01 = src0->nb[1];
+    if (ne01 <= 0 || ne01 > INT32_MAX) {
+        return false;
+    }
+
+    struct ggml_hina_plan P;
+    memset(&P, 0, sizeof(P));
+    P.n_groups = n_groups;
+    const int m = tp->hina_tnode[ith];
+    int k = 0;
+    for (int t = 0; t < nth; ++t) {
+        const int n = tp->hina_tnode[t];
+        if (t < ith && n == m) ++k;
+        P.T[n]++;
+    }
+    int n_active = 0;
+    for (int n = 0; n < GGML_NUMA_MAX_NODES; ++n) n_active += P.T[n] > 0;
+    if (n_active < 2) {
+        return false; // single node: nothing to gain
+    }
+
+    int64_t c[GGML_NUMA_MAX_NODES] = {0};
+    for (int g = 0; g < n_groups; ++g) {
+        const char * base = (const char *) src0->data + (size_t) b1_expert[grp_start[g]] * src0->nb[2];
+        const struct ggml_hina_slab * s = ggml_hina_get(base, ne01, nb01);
+        if (!s->ok || s->ne01 != ne01 || s->nb01 != nb01) {
+            return false;
+        }
+        P.S[g] = s;
+        for (int n = 0; n < GGML_NUMA_MAX_NODES; ++n) c[n] += s->cnt[n];
+    }
+
+    // node quotas (balanced to +-1 row per thread-share), kept own rows, spill offsets
+    const int64_t R = (int64_t) n_groups * ne01;
+    int cumT = 0; int64_t spc = 0;
+    for (int n = 0; n < GGML_NUMA_MAX_NODES; ++n) {
+        const int64_t lo = R * cumT / nth;
+        cumT += P.T[n];
+        const int64_t hi = R * cumT / nth;
+        P.Q[n]    = hi - lo;
+        P.keep[n] = P.T[n] > 0 ? MIN(c[n], P.Q[n]) : 0;
+        P.need[n] = P.Q[n] - P.keep[n];
+        P.sp[n]   = spc;
+        spc      += P.need[n];
+    }
+
+    if (ggml_hina_moe_check() && ith == 0) {
+        struct ggml_hina_check_ctx cc = { (uint8_t *) calloc((size_t) R, 1), ne01, 0 };
+        GGML_ASSERT(cc.hit != NULL);
+        int rank[GGML_NUMA_MAX_NODES] = {0};
+        for (int t = 0; t < nth; ++t) {
+            const int n = tp->hina_tnode[t];
+            ggml_hina_walk(&P, n, rank[n]++, ggml_hina_emit_check, &cc);
+        }
+        for (int64_t i = 0; i < R; ++i) {
+            if (cc.hit[i] != 1) {
+                GGML_ABORT("HiNa-MoE: row %lld covered %d times (R=%lld)", (long long) i, cc.hit[i], (long long) R);
+            }
+        }
+        free(cc.hit);
+    }
+
+    const int hina_pin = ggml_hina_moe_pin();
+#if !GGML_HINA_SUPPORTED
+    UNUSED(hina_pin);
+#else
+    if (hina_pin && !tp->hina_tpinned[ith]) {
+        static _Thread_local const void * pinned_tp = NULL;
+        if (pinned_tp != tp) {
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            CPU_SET(tp->hina_tcpu[ith], &set);
+            pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+            pinned_tp = tp;
+        }
+    }
+#endif
+
+    {
+        static atomic_int logged;
+        if (ith == 0 && atomic_exchange(&logged, 1) == 0) {
+            GGML_LOG_INFO("HiNa-MoE: active nth=%d nodes:", nth);
+            for (int n = 0; n < GGML_NUMA_MAX_NODES; ++n) {
+                if (P.T[n] > 0 || c[n] > 0) {
+                    GGML_LOG_CONT(" n%d(T=%d rows=%lld keep=%lld)", n, P.T[n], (long long) c[n], (long long) P.keep[n]);
+                }
+            }
+            GGML_LOG_CONT(" spill=%lld/%lld\n", (long long) spc, (long long) R);
+        }
+    }
+
+    struct ggml_hina_run_ctx rc = {
+        dst, src0, src1, ids, b1_expert, grp_start, b1_row, row_size, src1_cont, wdata, q8zmm,
+    };
+    ggml_hina_walk(&P, m, k, ggml_hina_emit_compute, &rc);
+    return true;
+}
+
 static void * incr_ptr_aligned(void ** p, size_t size, size_t align) {
 
     void * ptr = *p;
@@ -2510,6 +2970,14 @@ static void ggml_compute_forward_mul_mat_id(
                 }
                 grp_start[n_groups++] = i;
                 i = j;
+            }
+
+            // DS41 OPT-2 HiNa-MoE: same flat row space, but rows are handed to threads whose
+            // NUMA node holds the backing pages. Returns false (all threads agree) => stock.
+            if (slab_ok && ggml_hina_moe_b1_slab(params, dst, src0, src1, ids, n_groups,
+                                                 b1_expert, grp_start, b1_row, row_size,
+                                                 src1_cont, wdata_used)) {
+                return;
             }
 
             if (slab_ok) {
@@ -8091,6 +8559,22 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
 
     struct ggml_threadpool * threadpool =
         ggml_aligned_malloc(sizeof(struct ggml_threadpool));
+
+    // DS41 OPT-2 HiNa-MoE: creating thread's CPU list, captured before any worker affinity
+    // is applied (fallback ith -> cpu map for workers without a single-CPU mask).
+    int hina_aff[GGML_MAX_N_THREADS];
+    int hina_n_aff = 0;
+#if GGML_HINA_SUPPORTED
+    if (ggml_hina_moe_enabled()) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        if (pthread_getaffinity_np(pthread_self(), sizeof(set), &set) == 0) {
+            for (int c = 0; c < CPU_SETSIZE && hina_n_aff < GGML_MAX_N_THREADS; ++c) {
+                if (CPU_ISSET(c, &set)) hina_aff[hina_n_aff++] = c;
+            }
+        }
+    }
+#endif
     {
         threadpool->cgraph           = cgraph;
         threadpool->cplan            = cplan;
@@ -8122,6 +8606,7 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
     }
 
     threadpool->workers = workers;
+    threadpool->hina_ok = false;
 
 #ifdef GGML_USE_OPENMP
     int32_t cpumask_iter = 0;
@@ -8130,6 +8615,7 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
     for (int j = 0; j < tpp->n_threads; j++) {
         ggml_thread_cpumask_next(tpp->cpumask, workers[j].cpumask, tpp->strict_cpu, &cpumask_iter);
     }
+    ggml_hina_threadpool_init(threadpool, hina_aff, hina_n_aff);
 #else // GGML_USE_OPENMP
     ggml_mutex_init(&threadpool->mutex);
     ggml_cond_init(&threadpool->cond);
@@ -8147,6 +8633,10 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
     }
 
     ggml_thread_cpumask_next(tpp->cpumask, workers[0].cpumask, tpp->strict_cpu, &cpumask_iter);
+
+    // all worker cpumasks are final here; workers only read hina_* inside graph compute,
+    // which is published to them by the threadpool kick (mutex/cond + n_graph).
+    ggml_hina_threadpool_init(threadpool, hina_aff, hina_n_aff);
 
     if (!threadpool->pause) {
         // Update main thread prio and affinity at the start, otherwise we'll do it in resume
