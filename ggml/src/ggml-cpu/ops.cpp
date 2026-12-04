@@ -22121,12 +22121,385 @@ static bool ggml_compute_forward_gated_delta_net_colshard_avx512(
 }
 #endif
 
+#if defined(__AVX512F__)
+// OPT-229 (GGML_CPU_GDN_CHUNK_OPT=1, default OFF): chunked WY (gated delta rule) prefill for K==1, n_tokens>=64.
+// Per head (and per 16-col value slab when nth > H*n_seqs) the state is kept transposed St[i][j] (i=key, j=value)
+// and every chunk of CS tokens runs as register-blocked GEMMs instead of 3 serial O(S^2) passes per token:
+//   W = (e^G K) St, O0 = (scale e^G Q) St, D = (I + beta e^{G_t-G_s} K K^T)_strict^-1 beta (V - W)   (fwd subst)
+//   O = O0 + scale e^{G_t-G_s} (Q K^T)_lower D,  St = e^{G_last} St + (e^{G_last-G_s} K)^T D.
+// Not bit-exact with the serial path (summation order differs); max_abs ~1e-6 on Qwen3.8 shapes.
+template <int NR, int NV>
+static inline void gdn_chunk_mk(int64_t kdim, const float * A, int64_t ars, int64_t aks,
+                                const float * B, int64_t ldb, float * C, int64_t ldc, bool load_c, float cscale) {
+    __m512 acc[NR][NV];
+    if (load_c) {
+        const __m512 vs = _mm512_set1_ps(cscale);
+        for (int r = 0; r < NR; ++r) for (int v = 0; v < NV; ++v) acc[r][v] = _mm512_mul_ps(vs, _mm512_loadu_ps(C + r*ldc + 16*v));
+    } else {
+        for (int r = 0; r < NR; ++r) for (int v = 0; v < NV; ++v) acc[r][v] = _mm512_setzero_ps();
+    }
+    for (int64_t k = 0; k < kdim; ++k) {
+        __m512 b[NV];
+        for (int v = 0; v < NV; ++v) b[v] = _mm512_loadu_ps(B + k*ldb + 16*v);
+        for (int r = 0; r < NR; ++r) {
+            const __m512 a = _mm512_set1_ps(A[r*ars + k*aks]);
+            for (int v = 0; v < NV; ++v) acc[r][v] = _mm512_fmadd_ps(a, b[v], acc[r][v]);
+        }
+    }
+    for (int r = 0; r < NR; ++r) for (int v = 0; v < NV; ++v) _mm512_storeu_ps(C + r*ldc + 16*v, acc[r][v]);
+}
+
+template <int NR>
+static inline void gdn_chunk_mk_nv(int nv, int64_t kdim, const float * A, int64_t ars, int64_t aks,
+                                   const float * B, int64_t ldb, float * C, int64_t ldc, bool load_c, float cscale) {
+    switch (nv) {
+        case 1: gdn_chunk_mk<NR, 1>(kdim, A, ars, aks, B, ldb, C, ldc, load_c, cscale); break;
+        case 2: gdn_chunk_mk<NR, 2>(kdim, A, ars, aks, B, ldb, C, ldc, load_c, cscale); break;
+        case 3: gdn_chunk_mk<NR, 3>(kdim, A, ars, aks, B, ldb, C, ldc, load_c, cscale); break;
+        default: gdn_chunk_mk<NR, 4>(kdim, A, ars, aks, B, ldb, C, ldc, load_c, cscale); break;
+    }
+}
+
+// C[M x 16*nvec] = (load_c ? cscale*C : 0) + A[M x kdim] * B[kdim x 16*nvec]; A(r,k) = A[r*ars + k*aks]
+static void gdn_chunk_gemm(int64_t M, int64_t nvec, int64_t kdim, const float * A, int64_t ars, int64_t aks,
+                           const float * B, int64_t ldb, float * C, int64_t ldc, bool load_c, float cscale) {
+    for (int64_t r0 = 0; r0 < M; r0 += 6) {
+        const int nr = (int) MIN((int64_t) 6, M - r0);
+        for (int64_t v0 = 0; v0 < nvec; v0 += 4) {
+            const int nv = (int) MIN((int64_t) 4, nvec - v0);
+            const float * a = A + r0*ars;
+            const float * b = B + 16*v0;
+            float * c = C + r0*ldc + 16*v0;
+            switch (nr) {
+                case 1: gdn_chunk_mk_nv<1>(nv, kdim, a, ars, aks, b, ldb, c, ldc, load_c, cscale); break;
+                case 2: gdn_chunk_mk_nv<2>(nv, kdim, a, ars, aks, b, ldb, c, ldc, load_c, cscale); break;
+                case 3: gdn_chunk_mk_nv<3>(nv, kdim, a, ars, aks, b, ldb, c, ldc, load_c, cscale); break;
+                case 4: gdn_chunk_mk_nv<4>(nv, kdim, a, ars, aks, b, ldb, c, ldc, load_c, cscale); break;
+                case 5: gdn_chunk_mk_nv<5>(nv, kdim, a, ars, aks, b, ldb, c, ldc, load_c, cscale); break;
+                default: gdn_chunk_mk_nv<6>(nv, kdim, a, ars, aks, b, ldb, c, ldc, load_c, cscale); break;
+            }
+        }
+    }
+}
+
+// 16x16 f32 transpose: dst[c*ldd + r] = src[r*lds + c]
+static inline void gdn_chunk_tr16(const float * src, int64_t lds, float * dst, int64_t ldd) {
+    __m512 r[16], t[16];
+    for (int i = 0; i < 16; ++i) r[i] = _mm512_loadu_ps(src + i*lds);
+    for (int i = 0; i < 16; i += 2) {
+        t[i]   = _mm512_unpacklo_ps(r[i], r[i+1]);
+        t[i+1] = _mm512_unpackhi_ps(r[i], r[i+1]);
+    }
+    for (int i = 0; i < 16; i += 4) {
+        r[i]   = _mm512_castpd_ps(_mm512_unpacklo_pd(_mm512_castps_pd(t[i]),   _mm512_castps_pd(t[i+2])));
+        r[i+1] = _mm512_castpd_ps(_mm512_unpackhi_pd(_mm512_castps_pd(t[i]),   _mm512_castps_pd(t[i+2])));
+        r[i+2] = _mm512_castpd_ps(_mm512_unpacklo_pd(_mm512_castps_pd(t[i+1]), _mm512_castps_pd(t[i+3])));
+        r[i+3] = _mm512_castpd_ps(_mm512_unpackhi_pd(_mm512_castps_pd(t[i+1]), _mm512_castps_pd(t[i+3])));
+    }
+    // r[4b + m] holds rows 4b..4b+3, column m + 4*lane128
+    for (int i = 0; i < 4; ++i) {
+        t[i]      = _mm512_shuffle_f32x4(r[i],     r[4 + i],  0x88);
+        t[4 + i]  = _mm512_shuffle_f32x4(r[i],     r[4 + i],  0xdd);
+        t[8 + i]  = _mm512_shuffle_f32x4(r[8 + i], r[12 + i], 0x88);
+        t[12 + i] = _mm512_shuffle_f32x4(r[8 + i], r[12 + i], 0xdd);
+    }
+    for (int i = 0; i < 4; ++i) {
+        r[i]      = _mm512_shuffle_f32x4(t[i],     t[8 + i],  0x88);
+        r[8 + i]  = _mm512_shuffle_f32x4(t[i],     t[8 + i],  0xdd);
+        r[4 + i]  = _mm512_shuffle_f32x4(t[4 + i], t[12 + i], 0x88);
+        r[12 + i] = _mm512_shuffle_f32x4(t[4 + i], t[12 + i], 0xdd);
+    }
+    for (int i = 0; i < 16; ++i) _mm512_storeu_ps(dst + i*ldd, r[i]);
+}
+
+static bool ggml_compute_forward_gated_delta_net_chunk_avx512(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    static std::atomic<int> chunk_opt{-1};
+    static std::atomic<int> chunk_cs{-1};
+    int mode = chunk_opt.load(std::memory_order_relaxed);
+    if (mode < 0) {
+        const char * s = getenv("GGML_CPU_GDN_CHUNK_OPT");
+        mode = (s != nullptr && atoi(s) == 1) ? 1 : 0;
+        chunk_opt.store(mode, std::memory_order_relaxed);
+        const char * c = getenv("GGML_CPU_GDN_CHUNK_CS");
+        int cs = c != nullptr ? atoi(c) : 32;
+        if (cs != 16 && cs != 32 && cs != 48 && cs != 64) cs = 32;
+        chunk_cs.store(cs, std::memory_order_relaxed);
+    }
+    if (mode == 0 || params->use_ref) {
+        return false;
+    }
+
+    ggml_tensor * src_q     = dst->src[0];
+    ggml_tensor * src_k     = dst->src[1];
+    ggml_tensor * src_v     = dst->src[2];
+    ggml_tensor * src_g     = dst->src[3];
+    ggml_tensor * src_beta  = dst->src[4];
+    ggml_tensor * src_state = dst->src[5];
+
+    const int64_t S_v      = src_v->ne[0];
+    const int64_t H        = src_v->ne[1];
+    const int64_t n_tokens = src_v->ne[2];
+    const int64_t n_seqs   = src_v->ne[3];
+    const int64_t K        = ggml_get_op_params_i32(dst, 0);
+    const bool    replay_op = ggml_get_op_params_i32(dst, 1) > 0;
+    const bool    kda      = (src_g->ne[0] == S_v);
+
+    if (K != 1 || kda || replay_op || n_tokens < 64 || S_v <= 0 || S_v > 256 || (S_v % 16) != 0 ||
+        src_k->ne[0] != S_v || src_q->ne[0] != S_v || src_g->ne[0] != 1 ||
+        src_q->nb[0] != sizeof(float) || src_k->nb[0] != sizeof(float) || src_v->nb[0] != sizeof(float)) {
+        return false;
+    }
+    const ggml_tensor * src_parent = dst->src[6];
+    if (src_parent != nullptr) {
+        const int32_t * par_d = (const int32_t *) src_parent->data;
+        for (int64_t s = 0; s < n_seqs; ++s) {
+            for (int64_t t = 0; t < n_tokens; ++t) {
+                if (par_d[s * n_tokens + t] != t - 1) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    GGML_TENSOR_LOCALS(int64_t, neq, src_q, ne);
+    GGML_TENSOR_LOCALS(size_t,  nbq, src_q, nb);
+    GGML_TENSOR_LOCALS(int64_t, nek, src_k, ne);
+    GGML_TENSOR_LOCALS(size_t,  nbk, src_k, nb);
+    GGML_TENSOR_LOCALS(int64_t, nev, src_v, ne);
+    GGML_TENSOR_LOCALS(size_t,  nbv, src_v, nb);
+    GGML_TENSOR_LOCALS(size_t,  nbg, src_g, nb);
+    GGML_TENSOR_LOCALS(size_t,  nbb, src_beta, nb);
+
+    const int64_t state_seq_stride = src_state->nb[3] / sizeof(float);
+    const int64_t attn_score_elems = S_v * H * n_tokens * n_seqs;
+    float * attn_out_base  = (float *) dst->data;
+    float * state_out_base = (float *) dst->data + attn_score_elems;
+    const float * state_in_base = (const float *) src_state->data;
+
+    const int64_t rq3 = nev3 / neq3;
+    const int64_t rk3 = nev3 / nek3;
+    const float scale = 1.0f / sqrtf((float) S_v);
+
+    const ggml_tensor * fwd_R_in    = nullptr;
+    const ggml_tensor * fwd_dst_out = nullptr;
+    if ((dst->flags & GGML_CPU_TFLAG_GDN_FWD) != 0) {
+        ggml_cpu_gdn_fwd_lookup(params, dst, &fwd_R_in, &fwd_dst_out);
+    }
+
+    const int64_t CS = chunk_cs.load(std::memory_order_relaxed);
+    const int64_t nr = H * n_seqs;
+    const int64_t n_vec_head = S_v / 16;
+    const int nth = params->nth;
+    const int ith = params->ith;
+    int64_t n_splits = 1;
+    if (nth > nr && nr > 0) {
+        n_splits = MAX((int64_t) 1, MIN(n_vec_head, (int64_t) (nth / nr)));
+    }
+    const int64_t total_tasks = nr * n_splits;
+    const int64_t dt = (total_tasks + nth - 1) / nth;
+    const int64_t t0 = dt * ith;
+    const int64_t t1 = MIN(t0 + dt, total_tasks);
+    if (t0 >= t1) {
+        return true;
+    }
+
+    const int64_t S    = S_v;
+    const int64_t CP   = (CS + 15) & ~15;      // padded chunk width for the Gram rows
+    const int64_t maxJ = S;
+    // thread-local scratch (grown once)
+    const size_t need = (size_t) (S*maxJ          // St
+                                + 2*CS*S          // KQ raw  (K rows then Q rows)
+                                + 2*CS*S          // KQe scaled (e^G K, scale e^G Q)
+                                + S*CP            // Kt
+                                + CS*S            // Kd
+                                + 2*CS*CP         // Gram (KK^T then QK^T)
+                                + 2*CS*maxJ       // WO
+                                + CS*maxJ         // D
+                                + 4*CS)           // G, beta, eG, eGl
+                                + 64;
+    thread_local std::vector<float> scratch;
+    if (scratch.size() < need) {
+        scratch.resize(need);
+    }
+    float * base = (float *) (((uintptr_t) scratch.data() + 63) & ~(uintptr_t) 63);
+    float * St   = base;
+    float * KQ   = St   + S*maxJ;
+    float * KQe  = KQ   + 2*CS*S;
+    float * Kt   = KQe  + 2*CS*S;
+    float * Kd   = Kt   + S*CP;
+    float * Gm   = Kd   + CS*S;
+    float * WO   = Gm   + 2*CS*CP;
+    float * Dm   = WO   + 2*CS*maxJ;
+    float * Gc   = Dm   + CS*maxJ;
+    float * Bt   = Gc   + CS;
+
+    for (int64_t task = t0; task < t1; ++task) {
+        const int64_t ir = task / n_splits;
+        const int64_t sp = task % n_splits;
+        const int64_t iv1 = ir % H;
+        const int64_t iv3 = ir / H;
+        const int64_t iq1 = iv1 % neq1;
+        const int64_t ik1 = iv1 % nek1;
+        const int64_t iq3 = iv3 / rq3;
+        const int64_t ik3 = iv3 / rk3;
+        const int64_t jb = 16 * ((sp * n_vec_head) / n_splits);
+        const int64_t je = 16 * (((sp + 1) * n_vec_head) / n_splits);
+        const int64_t Jw = je - jb;
+        const int64_t nvec = Jw / 16;
+
+        const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * S * S;
+        if (fwd_R_in != nullptr) {
+            const int32_t row_idx = ((const int32_t *) fwd_R_in->src[1]->data)[iv3];
+            s_in = (const float *) ((const char *) fwd_R_in->src[0]->data + (size_t) row_idx * fwd_R_in->src[0]->nb[1]) + iv1 * S * S;
+        }
+        float * s_out = fwd_dst_out != nullptr
+            ? (float *) ((char *) fwd_dst_out->data + (size_t) iv3 * fwd_dst_out->nb[1]) + iv1 * S * S
+            : state_out_base + (iv3 * H + iv1) * S * S;
+        float * attn_head_base = attn_out_base + (iv3 * n_tokens * H + iv1) * S;
+
+        // St[i][j-jb] = S[j][i]
+        for (int64_t j = jb; j < je; j += 16) {
+            for (int64_t i = 0; i < S; i += 16) {
+                gdn_chunk_tr16(s_in + j * S + i, S, St + i * Jw + (j - jb), Jw);
+            }
+        }
+
+        for (int64_t c0 = 0; c0 < n_tokens; c0 += CS) {
+            const int64_t Cc = MIN(CS, n_tokens - c0);
+            const int64_t Cp = (Cc + 15) & ~15;
+
+            // gather k, q, g, beta
+            float gsum = 0.0f;
+            for (int64_t t = 0; t < Cc; ++t) {
+                const int64_t tt = c0 + t;
+                const float * k_d = (const float *)((const char *)src_k->data + ik3 * nbk3 + tt * nbk2 + ik1 * nbk1);
+                const float * q_d = (const float *)((const char *)src_q->data + iq3 * nbq3 + tt * nbq2 + iq1 * nbq1);
+                memcpy(KQ + t * S,        k_d, S * sizeof(float));
+                memcpy(KQ + (Cc + t) * S, q_d, S * sizeof(float));
+                gsum += *(const float *)((const char *)src_g->data + iv3 * nbg3 + tt * nbg2 + iv1 * nbg1);
+                Gc[t] = gsum;
+                Bt[t] = *(const float *)((const char *)src_beta->data + iv3 * nbb3 + tt * nbb2 + iv1 * nbb1);
+            }
+            const float Gl = Gc[Cc - 1];
+
+            // Kt[i][s] (zero-padded to Cp), scaled copies
+            for (int64_t s0 = 0; s0 + 16 <= Cc; s0 += 16) {
+                for (int64_t i = 0; i < S; i += 16) {
+                    gdn_chunk_tr16(KQ + s0 * S + i, S, Kt + i * Cp + s0, Cp);
+                }
+            }
+            for (int64_t i = 0; i < S; ++i) {
+                float * kt = Kt + i * Cp;
+                for (int64_t s = Cc & ~(int64_t) 15; s < Cc; ++s) kt[s] = KQ[s * S + i];
+                for (int64_t s = Cc; s < Cp; ++s) kt[s] = 0.0f;
+            }
+            for (int64_t t = 0; t < Cc; ++t) {
+                const __m512 ek = _mm512_set1_ps(expf(Gc[t]));
+                const __m512 eq = _mm512_set1_ps(scale * expf(Gc[t]));
+                const __m512 ed = _mm512_set1_ps(expf(Gl - Gc[t]));
+                for (int64_t i = 0; i < S; i += 16) {
+                    const __m512 kv = _mm512_loadu_ps(KQ + t * S + i);
+                    _mm512_storeu_ps(KQe + t * S + i,        _mm512_mul_ps(kv, ek));
+                    _mm512_storeu_ps(KQe + (Cc + t) * S + i, _mm512_mul_ps(_mm512_loadu_ps(KQ + (Cc + t) * S + i), eq));
+                    _mm512_storeu_ps(Kd + t * S + i,         _mm512_mul_ps(kv, ed));
+                }
+            }
+
+            // Gram rows: Gm[t][s] = k_t.k_s (t<Cc), Gm[Cc+t][s] = q_t.k_s; only lower-triangular 16-blocks
+            for (int64_t half = 0; half < 2; ++half) {
+                for (int64_t r0 = 0; r0 < Cc; r0 += 6) {
+                    const int64_t nrr = MIN((int64_t) 6, Cc - r0);
+                    const int64_t nvg = (r0 + nrr - 1) / 16 + 1;
+                    gdn_chunk_gemm(nrr, nvg, S, KQ + (half * Cc + r0) * S, S, 1, Kt, Cp,
+                                   Gm + (half * Cc + r0) * Cp, Cp, false, 0.0f);
+                }
+            }
+
+            // W / O0 = [e^G K ; scale e^G Q] St
+            gdn_chunk_gemm(2 * Cc, nvec, S, KQe, S, 1, St, Jw, WO, Jw, false, 0.0f);
+
+            // forward substitution + intra-chunk output
+            for (int64_t t = 0; t < Cc; ++t) {
+                const float * a_row = Gm + t * Cp;
+                const float * b_row = Gm + (Cc + t) * Cp;
+                const float bt = Bt[t];
+                const float gt = Gc[t];
+                float ca[64], cb[64];
+                for (int64_t s = 0; s < t; ++s) {
+                    const float e = expf(gt - Gc[s]);
+                    ca[s] = bt * e * a_row[s];
+                    cb[s] = scale * e * b_row[s];
+                }
+                const float cbt = scale * b_row[t];
+                const float * v_d = (const float *)((const char *)src_v->data + iv3 * nbv3 + (c0 + t) * nbv2 + iv1 * nbv1) + jb;
+                float * o_t = attn_head_base + (c0 + t) * (S * H) + jb;
+                const __m512 vbt = _mm512_set1_ps(bt);
+                for (int64_t v0 = 0; v0 < nvec; v0 += 4) {
+                    const int nv = (int) MIN((int64_t) 4, nvec - v0);
+                    __m512 ad[4], ao[4];
+                    for (int v = 0; v < 4; ++v) { ad[v] = _mm512_setzero_ps(); ao[v] = _mm512_setzero_ps(); }
+                    if (nv == 4) {
+                        for (int64_t s = 0; s < t; ++s) {
+                            const float * dsr = Dm + s * Jw + 16 * v0;
+                            const __m512 va = _mm512_set1_ps(ca[s]);
+                            const __m512 vb = _mm512_set1_ps(cb[s]);
+                            for (int v = 0; v < 4; ++v) {
+                                const __m512 dv = _mm512_loadu_ps(dsr + 16 * v);
+                                ad[v] = _mm512_fmadd_ps(va, dv, ad[v]);
+                                ao[v] = _mm512_fmadd_ps(vb, dv, ao[v]);
+                            }
+                        }
+                    } else {
+                        for (int64_t s = 0; s < t; ++s) {
+                            const float * dsr = Dm + s * Jw + 16 * v0;
+                            const __m512 va = _mm512_set1_ps(ca[s]);
+                            const __m512 vb = _mm512_set1_ps(cb[s]);
+                            for (int v = 0; v < nv; ++v) {
+                                const __m512 dv = _mm512_loadu_ps(dsr + 16 * v);
+                                ad[v] = _mm512_fmadd_ps(va, dv, ad[v]);
+                                ao[v] = _mm512_fmadd_ps(vb, dv, ao[v]);
+                            }
+                        }
+                    }
+                    const __m512 vcbt = _mm512_set1_ps(cbt);
+                    for (int v = 0; v < nv; ++v) {
+                        const int64_t off = 16 * (v0 + v);
+                        // d_t = beta_t (v_t - W_t) - sum_s ca_s d_s
+                        const __m512 w  = _mm512_loadu_ps(WO + t * Jw + off);
+                        const __m512 dv = _mm512_sub_ps(_mm512_mul_ps(vbt, _mm512_sub_ps(_mm512_loadu_ps(v_d + off), w)), ad[v]);
+                        _mm512_storeu_ps(Dm + t * Jw + off, dv);
+                        const __m512 o0 = _mm512_add_ps(_mm512_loadu_ps(WO + (Cc + t) * Jw + off), ao[v]);
+                        _mm512_storeu_ps(o_t + off, _mm512_fmadd_ps(vcbt, dv, o0));
+                    }
+                }
+            }
+
+            // St = e^{Gl} St + Kd^T D
+            gdn_chunk_gemm(S, nvec, Cc, Kd, 1, S, Dm, Jw, St, Jw, true, expf(Gl));
+        }
+
+        // write back S[j][i] = St[i][j-jb]
+        for (int64_t i = 0; i < S; i += 16) {
+            for (int64_t j = jb; j < je; j += 16) {
+                gdn_chunk_tr16(St + i * Jw + (j - jb), Jw, s_out + j * S + i, S);
+            }
+        }
+    }
+    return true;
+}
+#endif
+
 static void ggml_compute_forward_gated_delta_net_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
 
 #if defined(__AVX512F__)
     if (ggml_compute_forward_gated_delta_net_colshard_avx512(params, dst)) {
+        return;
+    }
+    if (ggml_compute_forward_gated_delta_net_chunk_avx512(params, dst)) {
         return;
     }
     if (ggml_compute_forward_gated_delta_net_rowtile_avx512(params, dst)) {
