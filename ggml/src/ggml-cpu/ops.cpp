@@ -12800,11 +12800,22 @@ static inline bool ggml_opt272_enabled(void) {
     return ggml_opt_enabled(opt272_cached, "GGML_CPU_CONV2D_DW_POOL2D_AVX512");
 }
 
-// lane i <- p[i*S] for lanes set in m (others 0, never accessed). S == 1 / 2: contiguous / even-element
+// lane i <- row[ix + i*S] for lanes set in m (others 0, never accessed). S == 1 / 2: contiguous / even-element
 // deinterleave. (s >= 3 via gather measured 0.8-1.0x vs scalar on Zen5 -> not vectorized.)
 template <int S>
-static inline __m512 ggml_opt272_load(const float * p, __mmask16 m) {
+static inline __m512 ggml_opt272_load(const float * row, int64_t ix, int64_t width, __mmask16 m) {
     static_assert(S == 1 || S == 2, "S must be 1 or 2");
+    // Keep both load bases inside the row, including the stride-2 high half.
+    if (ix < 0 || ix >= width || (S == 2 && ix + 16 > width)) {
+        alignas(64) float edge[16] = {};
+        for (int i = 0; i < 16; ++i) {
+            if (m & (1u << i)) {
+                edge[i] = row[ix + i * S];
+            }
+        }
+        return _mm512_load_ps(edge);
+    }
+    const float * p = row + ix;
     if constexpr (S == 1) {
         return _mm512_maskz_loadu_ps(m, p);
     } else {
@@ -12820,8 +12831,12 @@ static inline __m512 ggml_opt272_load(const float * p, __mmask16 m) {
 }
 
 // lanes (within mo) whose input column xs[i] + off lies in [0, W)
-static inline __mmask16 ggml_opt272_tap_mask(__m512i xs, __mmask16 mo, int off, int W) {
-    const __m512i pos = _mm512_add_epi32(xs, _mm512_set1_epi32(off));
+static inline __mmask16 ggml_opt272_tap_mask(__m512i xs, __mmask16 mo, int64_t off, int W) {
+    // Dispatch bounds all column bases below 2^25; distant taps cannot intersect the row.
+    if (off <= -(int64_t(1) << 25) || off >= W) {
+        return 0;
+    }
+    const __m512i pos = _mm512_add_epi32(xs, _mm512_set1_epi32((int) off));
     const __mmask16 ge = _mm512_mask_cmpge_epi32_mask(mo, pos, _mm512_setzero_si512());
     return _mm512_mask_cmplt_epi32_mask(ge, pos, _mm512_set1_epi32(W));
 }
@@ -12953,21 +12968,20 @@ static void ggml_conv_2d_dw_whcn_opt272(const float * src_data, float * dst_data
         const __mmask16 mo = ggml_opt272_tail_mask(p.dst_w - x0);
         const __m512i xs = ggml_opt272_cols(x0, S);
         for (int64_t kx = 0; kx < p.knl_w; ++kx) {
-            tm[kx] = ggml_opt272_tap_mask(xs, mo, (int) (kx * p.dilation_x - p.pad_x), (int) p.src_w);
+            tm[kx] = ggml_opt272_tap_mask(xs, mo, kx * p.dilation_x - p.pad_x, (int) p.src_w);
         }
         for (int64_t dst_y = 0; dst_y < p.dst_h; ++dst_y) {
             __m512 acc = _mm512_setzero_ps();
             for (int64_t knl_y = 0; knl_y < p.knl_h; ++knl_y) {
                 const int64_t src_y = dst_y * p.stride_y + knl_y * p.dilation_y - p.pad_y;
                 if (src_y < 0 || src_y >= p.src_h) continue;
-                // may point before the row for padded edge blocks; such lanes are masked off and never accessed
-                const float * sr = src_data + src_y * p.src_w + x0 * S - p.pad_x;
+                const float * sr = src_data + src_y * p.src_w;
                 const float * kr = kv + knl_y * p.knl_w;
                 for (int64_t kx = 0; kx < p.knl_w; ++kx) {
                     const __mmask16 m = tm[kx];
                     if (!m) continue;
                     acc = _mm512_mask3_fmadd_ps(_mm512_set1_ps(kr[kx]),
-                            ggml_opt272_load<S>(sr + kx * p.dilation_x, m), acc, m);
+                            ggml_opt272_load<S>(sr, x0 * S - p.pad_x + kx * p.dilation_x, p.src_w, m), acc, m);
                 }
             }
             _mm512_mask_storeu_ps(dst_data + dst_y * p.dst_w + x0, mo, acc);
@@ -13244,7 +13258,7 @@ static void ggml_pool_2d_opt272(const ggml_tensor * src, ggml_tensor * dst, int 
             const __mmask16 mo = ggml_opt272_tail_mask(px - x0);
             const __m512i xs = ggml_opt272_cols(x0, s0);
             for (int kx = 0; kx < k0; ++kx) {
-                tm[kx] = ggml_opt272_tap_mask(xs, mo, kx - p0, (int) src->ne[0]);
+                tm[kx] = ggml_opt272_tap_mask(xs, mo, (int64_t) kx - p0, (int) src->ne[0]);
             }
             for (int64_t oy = 0; oy < py; ++oy) {
                 const int64_t iy = oy * s1 - p1;
@@ -13252,12 +13266,11 @@ static void ggml_pool_2d_opt272(const ggml_tensor * src, ggml_tensor * dst, int 
                 const int64_t ky1 = std::min<int64_t>(k1, ih - iy);
                 __m512 res = init;
                 for (int64_t ky = ky0; ky < ky1; ++ky) {
-                    // may point before the row for padded edge blocks; such lanes are masked off
-                    const float * row = (const float *) (cdata + src->nb[1] * (iy + ky)) + x0 * s0 - p0;
+                    const float * row = (const float *) (cdata + src->nb[1] * (iy + ky));
                     for (int kx = 0; kx < k0; ++kx) {
                         const __mmask16 m = tm[kx];
                         if (!m) continue;
-                        const __m512 v = ggml_opt272_load<S>(row + kx, m);
+                        const __m512 v = ggml_opt272_load<S>(row, x0 * s0 - p0 + kx, src->ne[0], m);
                         res = avg ? _mm512_mask_add_ps(res, m, res, v) : _mm512_mask_max_ps(res, m, res, v);
                     }
                 }
