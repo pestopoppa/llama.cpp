@@ -2156,6 +2156,27 @@ void * iqk_repack_k(int int_type_k, int nek0, int nek1, int nek2, int nek3, long
 #include "iqk_flash_impl.h"
 #include "fa/iqk_fa_templates.h"
 
+// OPT-236 (see iqk_flash_impl.h).
+thread_local iqk_fa_preq_t iqk_fa_preq;
+
+int iqk_fa_preq_row_size(int Dk) {
+#ifdef __AVX2__
+    static_assert(std::is_same_v<HelperQ80::block_q8, block_q8_2>);
+    if (Dk <= 0 || Dk%QK8_2 != 0) return 0;
+    return int(Dk/QK8_2*sizeof(block_q8_2));
+#else
+    (void)Dk;
+    return 0;
+#endif
+}
+
+void iqk_fa_preq_convert(int Dk, int i0, int i1, int stride_q, const float * q, char * dst) {
+    const int row_size = iqk_fa_preq_row_size(Dk);
+    for (int i = i0; i < i1; ++i) {
+        quantize_row_q8_2_x4(q + int64_t(i)*stride_q, dst + int64_t(i)*row_size, Dk); // == HelperQ80::convert, one row
+    }
+}
+
 bool iqk_flash_attn_impl(int int_type_k,         // type of k
                          int int_type_v,         // type of v
                          int Dk,                 // K head size

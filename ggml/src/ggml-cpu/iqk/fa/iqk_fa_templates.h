@@ -28,6 +28,7 @@
 #include "iqk/iqk_gemm_kquants.h"
 #include "iqk/iqk_gemm_legacy_quants.h"
 #include "iqk/iqk_utils.h"
+#include "iqk/iqk_flash_impl.h"
 
 #define GGML_COMMON_IMPL_C
 #include "ggml-common.h"
@@ -1538,8 +1539,10 @@ void compute_helper_q(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, 
         FlashMS<q_step, k_step>& fms,
         FlashQKV<Dv, q_step, k_step>& fqkv,
         const float * q, const char * mask, float * qkv,
-        const float * sinkf, float * M, float * S, char * qptr) {
+        const float * sinkf, float * M, float * S, char * qptr, bool preq = false) {
+    // OPT-236: preq => qptr holds all nq1 rows already quantized (shared, read-only): index, never convert.
     auto q8 = (typename KHelper::block_q8 *)qptr;
+    constexpr int kQ8PerRow = Dk/KHelper::block_size_q;
     // This optimization fails under certain conditions (see https://github.com/ikawrakow/ik_llama.cpp/issues/1205)
     // => disabling until I figure out what goes wrong
     if constexpr (q_step >= 4 && std::is_same_v<KHelper, HelperQ80>) {
@@ -1550,7 +1553,8 @@ void compute_helper_q(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, 
             block_q8_0_r8 q8r8[Dk/QK8_0 * k_step/8];
             HelperQ80R8<Dk> khr8((const char *)q8r8, Dk/QK8_0*sizeof(block_q8_0));
             auto q8r = (typename HelperQ80R8<Dk>::block_q8 *)qptr;
-            HelperQ80::convert<Dk>(q_step, stride_q, q, q8r);
+            static_assert(std::is_same_v<typename HelperQ80R8<Dk>::block_q8, typename KHelper::block_q8>);
+            if (!preq) HelperQ80::convert<Dk>(q_step, stride_q, q, q8r);
             auto mr = mask;
             const int ik = fa_kv_extent<q_step, k_step>(mr, stride_m, nk1);
             for (int k1 = 0; k1 < ik/k_step; ++k1) {
@@ -1575,7 +1579,8 @@ void compute_helper_q(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, 
         fms.init_qstep();
         kh.reset_block();
         vh.reset_block();
-        HelperQ80::convert<Dk>(q_step, stride_q, q, q8);
+        if (preq) q8 = (typename KHelper::block_q8 *)qptr + i1*q_step*kQ8PerRow;
+        else HelperQ80::convert<Dk>(q_step, stride_q, q, q8);
 #if FA_TIMING
         perf.accum_nolock(0, t1);
 #endif
@@ -1615,7 +1620,8 @@ void compute_helper_q(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, 
         fms.init_qstep();
         kh.reset_block();
         vh.reset_block();
-        HelperQ80::convert<Dk>(n_left, stride_q, q, q8);
+        if (preq) q8 = (typename KHelper::block_q8 *)qptr + (nq1 - n_left)*kQ8PerRow;
+        else HelperQ80::convert<Dk>(n_left, stride_q, q, q8);
         auto mr = mask;
         const int ik = fa_kv_extent_n<k_step>(n_left, mr, stride_m, nk1);
         for (int k1 = 0; k1 < ik/k_step; ++k1) {
@@ -1668,6 +1674,23 @@ struct FlashAttn {
                       std::is_same_v<KHelper, HelperQ80> ||
                       std::is_same_v<KHelper, HelperQ8KV<Dk>> ||
                       std::is_same_v<KHelper, HelperQ8KVR8<Dk>>) {
+#ifdef __AVX2__
+            // OPT-236: rows pre-quantized once for all threads (iqk_flash_attn.cpp MLA split-KV, Q8_0 K).
+            if constexpr (std::is_same_v<KHelper, HelperQ80>) {
+                static_assert(std::is_same_v<typename KHelper::block_q8, block_q8_2>);
+                const auto & pq = iqk_fa_preq;
+                if (pq.q8 && stride_q == pq.stride_q && q >= pq.q &&
+                    pq.row_size == int(Dk/QK8_2*sizeof(block_q8_2))) {
+                    const ptrdiff_t off = q - pq.q;
+                    if (off % stride_q == 0 && off/stride_q + nq1 <= pq.nrows) {
+                        compute_helper_q<Dk, Dv, q_step, k_step, KHelper, VHelper, FlashQKfp32<Dk, q_step, k_step>>(
+                                kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, fms, fqkv, q, mask, qkv, sinkf, M, S,
+                                (char *)(pq.q8 + (off/stride_q)*pq.row_size), true);
+                        return;
+                    }
+                }
+            }
+#endif
             constexpr size_t kMaxOnStackSize = 576;
             //auto q_size = q_step*(Dk/KHelper::block_size_q)*sizeof(typename KHelper::block_q8);
             auto q_size = q_step*(Dk/QK8_2*sizeof(block_q8_2));

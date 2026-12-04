@@ -212,6 +212,25 @@ inline void mla_merge_tiles(const char * rb, size_t size_thread, int Dv, int rk2
 }
 }
 
+// OPT-236: env-gated GGML_IQK_FA_SHARED_Q_QUANT=1 (default OFF). MLA split-KV decode (P1, nek2 == 1,
+// Q8_0 K): the rk2 Q rows are quantized once, ith-strided, into the work buffer after the nth partial
+// slots, then a barrier, and every KV shard reads them (iqk_fa_preq) instead of re-converting all rk2 rows.
+static bool iqk_fa_shared_q_quant_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_IQK_FA_SHARED_Q_QUANT");
+        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+}
+// Shared-Q region: 64-aligned, after nth P1 slots; the sizer reserves its bytes + 64 alignment slack.
+static inline size_t iqk_fa_shared_q_bytes(int Dk, int rk2) {
+    int row_size = iqk_fa_preq_row_size(Dk);
+    return row_size > 0 ? size_t(row_size)*rk2 + 64 : 0;
+}
+
 // AKX-ALL-LB4.6: ik_llama #2442 (GQA, nek2 > 1) + #2710 (MLA/MQA, nek2 == 1) verbatim, i.e. ik master
 // c12b5ac L50-L90 without the ik-only indexer pre-block. The old formula sized the split-KV partials
 // from the untrimmed K->ne[1], while the kernel re-partitions on the nek1 the -inf range trim leaves
@@ -247,6 +266,10 @@ size_t iqk_fa_work_buffer_size(const struct ggml_tensor * dst, int nth) {
         size_t result_size = (V->ne[0] + 16)*rk2*sizeof(float);
         if (iqk_fa_mla_merge_avx512_enabled()) result_size += kMlaMergeSlotPad; // OPT-235 consumer pad
         size += nstep_k*result_size;
+        // OPT-236: nstep_k >= nth slots, so the shared Q rows placed after nth slots stay inside.
+        if (K->type == GGML_TYPE_Q8_0 && iqk_fa_shared_q_quant_enabled()) {
+            size += iqk_fa_shared_q_bytes(int(K->ne[0]), rk2);
+        }
         return size;
     }
     return size;
@@ -425,11 +448,26 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
             if (mla_merge) size_thread += kMlaMergeSlotPad;
             auto result_buffer = work;
             auto work_this_thread = (float *)(result_buffer + ith*size_thread);
-            if (!iqk_flash_attn_impl(int_type_k, int_type_v,
+            // OPT-236: nbq2 is the Q row stride here (the rows are the rk2 heads); every thread takes the
+            // same decision (it depends only on shapes, types and the cached env), so the barrier is uniform.
+            const bool shared_q = int_type_k == int(GGML_TYPE_Q8_0) && iqk_fa_shared_q_quant_enabled() &&
+                                  iqk_fa_shared_q_bytes(Dk, rk2) > 0 && nbq2 % sizeof(float) == 0;
+            if (shared_q) {
+                auto q8 = (char *)(((uintptr_t)(result_buffer + nth*size_thread) + 63) & ~uintptr_t(63));
+                const int stride_qf = int(nbq2/sizeof(float));
+                const int per = (rk2 + nth - 1)/nth;
+                const int i0  = std::min(rk2, ith*per), i1 = std::min(rk2, i0 + per);
+                iqk_fa_preq_convert(Dk, i0, i1, stride_qf, (const float *)qth, q8);
+                barrier(barrier_data);
+                iqk_fa_preq = { (const float *)qth, q8, rk2, stride_qf, iqk_fa_preq_row_size(Dk) };
+            }
+            const bool ok = iqk_flash_attn_impl(int_type_k, int_type_v,
                      Dk, Dv, rk2, nstep_k_this_thread, nbq2, stride_k, stride_v, 0, Dv, //Dk*sizeof(uint16_t), Dv,
                      (const float *)qth, (const void *)kth, (const void *)vth, (const void *)mth, nullptr, 0,
                      scale, softcap,
-                     work_this_thread, work_this_thread + (Dv+0)*rk2, work_this_thread + (Dv+1)*rk2)) return false;
+                     work_this_thread, work_this_thread + (Dv+0)*rk2, work_this_thread + (Dv+1)*rk2);
+            iqk_fa_preq = {};
+            if (!ok) return false;
 
             barrier(barrier_data);
 
