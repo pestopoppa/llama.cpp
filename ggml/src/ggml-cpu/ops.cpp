@@ -5516,6 +5516,7 @@ enum ggml_rms_norm_fuse_op {
     GGML_RMS_NORM_FUSE_OP_NONE,
     GGML_RMS_NORM_FUSE_OP_MUL,
     GGML_RMS_NORM_FUSE_OP_MUL_SIGMOID_MUL,
+    GGML_RMS_NORM_FUSE_OP_MUL_SILU_MUL,   // OPT-204
 };
 
 template <ggml_rms_norm_fuse_op FUSE_OP>
@@ -5533,7 +5534,7 @@ static void ggml_compute_forward_rms_norm_f32(
     if constexpr (FUSE_OP == GGML_RMS_NORM_FUSE_OP_MUL) {
         src1 = (dst_fused->src[0] == dst_rms_norm) ? dst_fused->src[1] : dst_fused->src[0];
         dst  = dst_fused;
-    } else if constexpr (FUSE_OP == GGML_RMS_NORM_FUSE_OP_MUL_SIGMOID_MUL) {
+    } else if constexpr (FUSE_OP == GGML_RMS_NORM_FUSE_OP_MUL_SIGMOID_MUL || FUSE_OP == GGML_RMS_NORM_FUSE_OP_MUL_SILU_MUL) {
         src1 = (dst_fused->src[0] == dst_rms_norm) ? dst_fused->src[1] : dst_fused->src[0];
         dst  = dst_gated;
     }
@@ -5558,7 +5559,7 @@ static void ggml_compute_forward_rms_norm_f32(
 
 #if defined(__AVX512F__)
     // DS41F #35h: K-split wide RMS_NORM (e.g. hc_mixes 20480x4) across all nth cores with AVX-512 FP64 reduction.
-    if constexpr (FUSE_OP != GGML_RMS_NORM_FUSE_OP_MUL_SIGMOID_MUL)
+    if constexpr (FUSE_OP != GGML_RMS_NORM_FUSE_OP_MUL_SIGMOID_MUL && FUSE_OP != GGML_RMS_NORM_FUSE_OP_MUL_SILU_MUL)
     if (!params->use_ref && ne00 >= 4096 && nr > 0 && nr <= 16 && nth >= 2 * nr &&
             params->wdata != nullptr && params->wsize >= (size_t) nth * sizeof(double)) {
         const int64_t k_splits = nth / nr;
@@ -5765,6 +5766,26 @@ static void ggml_compute_forward_rms_norm_f32(
                 const float sig_z  = 1.0f / (1.0f + expf(-z[i00]));
                 y[i00] = norm_w * sig_z;
             }
+        } else if constexpr (FUSE_OP == GGML_RMS_NORM_FUSE_OP_MUL_SILU_MUL) {
+            // OPT-204: y = (x*scale*w) * silu(z), single pass, z read once.
+            const int64_t i11 = i01 % ne11;
+            const int64_t i12 = i02 % ne12;
+            const int64_t i13 = i03 % ne13;
+            const float * w = (float *) ((char *) src1->data + i11*nb11 + i12*nb12 + i13*nb13);
+            const float * z = (const float *) ((const char *) gate_z->data + i01*gate_z->nb[1] + i02*gate_z->nb[2] + i03*gate_z->nb[3]);
+            int64_t i00 = 0;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+            {
+                const __m512 vscale = _mm512_set1_ps(scale);
+                for (; i00 + 16 <= ne00; i00 += 16) {
+                    const __m512 nw = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(x + i00), vscale), _mm512_loadu_ps(w + i00));
+                    _mm512_storeu_ps(y + i00, _mm512_mul_ps(nw, ggml_v_silu(_mm512_loadu_ps(z + i00))));
+                }
+            }
+#endif
+            for (; i00 < ne00; i00++) {
+                y[i00] = (x[i00] * scale * w[i00]) * ggml_silu_f32(z[i00]);
+            }
         } else {
             for (int64_t i00 = 0; i00 < ne00; i00++) {
                 y[i00] = x[i00] * scale;
@@ -5838,6 +5859,20 @@ void ggml_compute_forward_rms_norm_mul_sigmoid_mul_fused(
                 GGML_ABORT("fatal error");
             }
     }
+}
+
+// OPT-204: Fused RMS_NORM + MUL(w) + SILU(z) + MUL (Qwen3.5/3.8 GDN build_norm_gated).
+void ggml_compute_forward_rms_norm_mul_silu_mul_fused(
+        const ggml_compute_params * params,
+        ggml_tensor * dst_rms_norm,
+        ggml_tensor * dst_mul_w,
+        const ggml_tensor * gate_z,
+        ggml_tensor * dst_mul_g) {
+    GGML_ASSERT(dst_mul_w != nullptr && gate_z != nullptr && dst_mul_g != nullptr);
+    GGML_ASSERT(dst_mul_w->src[0] == dst_rms_norm || dst_mul_w->src[1] == dst_rms_norm);
+    GGML_ASSERT(dst_rms_norm->src[0]->type == GGML_TYPE_F32);
+    ggml_compute_forward_rms_norm_f32<GGML_RMS_NORM_FUSE_OP_MUL_SILU_MUL>(
+        params, dst_rms_norm, dst_mul_w, gate_z, dst_mul_g);
 }
 
 // OPT-29: fused multi-output residual ADD(a, b) -> RMS_NORM(add) -> [MUL(gamma)].

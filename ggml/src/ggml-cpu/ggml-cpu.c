@@ -7020,6 +7020,77 @@ static bool ggml_cpu_mm_ranges_overlap(const struct ggml_tensor * a, const struc
     return a0 < b1 && b0 < a1;
 }
 
+// OPT-204: GGML_CPU_GDN_GATED_RMSNORM_FUSE=1 (default OFF) fused RMS_NORM+MUL(w)+SILU(z)+MUL.
+static _Atomic int ggml_cpu_gdn_gated_rmsnorm_fuse_cached = -1;
+static inline bool ggml_cpu_gdn_gated_rmsnorm_fuse_enabled(void) {
+    int v = atomic_load_explicit(&ggml_cpu_gdn_gated_rmsnorm_fuse_cached, memory_order_relaxed);
+    if (v < 0) {
+        const char * env = getenv("GGML_CPU_GDN_GATED_RMSNORM_FUSE");
+        v = (env && atoi(env) != 0) ? 1 : 0;
+        atomic_store_explicit(&ggml_cpu_gdn_gated_rmsnorm_fuse_cached, v, memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+// Returns the number of extra nodes consumed (3 or 4 with one empty view) or 0. Pure graph metadata.
+static int ggml_cpu_match_gdn_gated_rmsnorm(const struct ggml_cgraph * cgraph, int node_n) {
+    const struct ggml_tensor * rms = cgraph->nodes[node_n];
+    if (rms->op != GGML_OP_RMS_NORM || node_n + 3 >= cgraph->n_nodes) {
+        return 0;
+    }
+    const int skip = (node_n + 4 < cgraph->n_nodes && ggml_op_is_empty(cgraph->nodes[node_n + 2]->op)) ? 1 : 0;
+    const struct ggml_tensor * mw   = cgraph->nodes[node_n + 1];
+    const struct ggml_tensor * silu = cgraph->nodes[node_n + 2 + skip];
+    const struct ggml_tensor * mg   = cgraph->nodes[node_n + 3 + skip];
+    if (mw->op != GGML_OP_MUL || (mw->src[0] != rms && mw->src[1] != rms) ||
+        silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU ||
+        mg->op != GGML_OP_MUL ||
+        !((mg->src[0] == mw && mg->src[1] == silu) || (mg->src[0] == silu && mg->src[1] == mw))) {
+        return 0;
+    }
+    const struct ggml_tensor * x = rms->src[0];
+    const struct ggml_tensor * w = (mw->src[0] == rms) ? mw->src[1] : mw->src[0];
+    const struct ggml_tensor * z = silu->src[0];
+    if (!x || !w || !z || w == rms || w == mw || z == mw || z == rms) {
+        return 0;
+    }
+    // every consumed node must be computed and must have no consumer outside the fused chain
+    const int cf = GGML_TENSOR_FLAG_COMPUTE;
+    const int skipf = GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR;
+    if ((rms->flags & cf) == 0 || (mw->flags & cf) == 0 || (silu->flags & cf) == 0 || (mg->flags & cf) == 0 ||
+        ((rms->flags | mw->flags | silu->flags | mg->flags) & skipf) != 0 ||
+        ggml_cpu_node_conv_skipped(rms) || ggml_cpu_node_conv_skipped(mw) ||
+        ggml_cpu_node_conv_skipped(silu) || ggml_cpu_node_conv_skipped(mg) ||
+        ((rms->flags | mw->flags | silu->flags) & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+        ggml_node_get_use_count(cgraph, node_n)            != 1 ||
+        ggml_node_get_use_count(cgraph, node_n + 1)        != 1 ||
+        ggml_node_get_use_count(cgraph, node_n + 2 + skip) != 1) {
+        return 0;
+    }
+    // types / layout / shapes
+    if (x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || z->type != GGML_TYPE_F32 ||
+        rms->type != GGML_TYPE_F32 || mw->type != GGML_TYPE_F32 || silu->type != GGML_TYPE_F32 ||
+        mg->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(x, rms) || !ggml_are_same_shape(x, mw) || !ggml_are_same_shape(x, silu) ||
+        !ggml_are_same_shape(x, z)   || !ggml_are_same_shape(x, mg) ||
+        !ggml_can_repeat(w, x) || w->ne[0] != x->ne[0] ||
+        x->nb[0] != sizeof(float) || w->nb[0] != sizeof(float) || z->nb[0] != sizeof(float) ||
+        mg->nb[0] != sizeof(float)) {
+        return 0;
+    }
+    // intermediates must be fresh buffers; dst may only alias x / z exactly (row-wise read-before-write)
+    if (rms->view_src != NULL || mw->view_src != NULL || silu->view_src != NULL ||
+        ggml_cpu_mm_ranges_overlap(rms, x) || ggml_cpu_mm_ranges_overlap(rms, z) ||
+        ggml_cpu_mm_ranges_overlap(silu, x) || ggml_cpu_mm_ranges_overlap(silu, z) ||
+        ggml_cpu_mm_ranges_overlap(mw, x) || ggml_cpu_mm_ranges_overlap(mw, z) ||
+        ggml_cpu_mm_ranges_overlap(mg, w) ||
+        (ggml_cpu_mm_ranges_overlap(mg, x) && !(mg->data == x->data && ggml_are_same_stride(mg, x))) ||
+        (ggml_cpu_mm_ranges_overlap(mg, z) && !(mg->data == z->data && ggml_are_same_stride(mg, z)))) {
+        return 0;
+    }
+    return 3 + skip;
+}
+
 // OPT-29: GGML_CPU_ADD_RMS_NORM_FUSE=1 (default OFF) residual ADD(a, b) -> RMS_NORM(add) -> [MUL(gamma)] fusion.
 // add stays materialized (any use_count, may be OUTPUT); rms (3-node form) must be use_count==1 and not OUTPUT.
 static bool ggml_cpu_add_rms_norm_fuse_enabled(void) {
@@ -9205,6 +9276,20 @@ static int ggml_cpu_try_fuse_ops(
                 !ggml_cpu_mm_ranges_overlap(cat, rms1->src[0])) {
                 ggml_compute_forward_rms_norm_concat2_fused(params, node, rms1, cat);
                 return 2;
+            }
+        }
+
+        // OPT-204 (GGML_CPU_GDN_GATED_RMSNORM_FUSE=1, default OFF): Qwen3.5/3.8 GDN build_norm_gated
+        //   RMS_NORM(x) -> MUL(rms, w) -> [0..1 empty RESHAPE/VIEW] -> UNARY(SILU, z) -> MUL(norm_w, silu_z)
+        // in one row pass (3 barriers + 3 intermediate writes saved per GDN layer). Falls through when unmatched.
+        if (ggml_cpu_gdn_gated_rmsnorm_fuse_enabled() && !cplan->use_ref && node_n + 3 < cgraph->n_nodes) {
+            const int n_fused = ggml_cpu_match_gdn_gated_rmsnorm(cgraph, node_n);
+            if (n_fused > 0) {
+                struct ggml_tensor * mul_w_node = cgraph->nodes[node_n + 1];
+                struct ggml_tensor * silu_node  = cgraph->nodes[node_n + n_fused - 1];
+                struct ggml_tensor * mul_g_node = cgraph->nodes[node_n + n_fused];
+                ggml_compute_forward_rms_norm_mul_silu_mul_fused(params, node, mul_w_node, silu_node->src[0], mul_g_node);
+                return n_fused;
             }
         }
 

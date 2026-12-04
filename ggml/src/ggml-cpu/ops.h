@@ -55,6 +55,7 @@ bool ggml_cpu_hc_mixes_norm_fuse_enabled(void);
 void ggml_compute_forward_hc_mixes_norm_fused(const struct ggml_compute_params * params, const struct ggml_tensor * norm, struct ggml_tensor * dst);
 void ggml_compute_forward_rms_norm(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_rms_norm_mul_fused(const struct ggml_compute_params * params, struct ggml_tensor * dst_rms_norm, struct ggml_tensor * dst_mul);
+void ggml_compute_forward_rms_norm_mul_silu_mul_fused(const struct ggml_compute_params * params, struct ggml_tensor * dst_rms_norm, struct ggml_tensor * dst_mul_w, const struct ggml_tensor * gate_z, struct ggml_tensor * dst_mul_g);
 void ggml_compute_forward_rms_norm_mul_sigmoid_mul_fused(const struct ggml_compute_params * params, struct ggml_tensor * dst_rms_norm, struct ggml_tensor * dst_mul_w, const struct ggml_tensor * gate_z, struct ggml_tensor * dst_mul_g);
 void ggml_compute_forward_add_rms_norm_mul_fused(const struct ggml_compute_params * params, struct ggml_tensor * dst_add, struct ggml_tensor * dst_rms_norm, struct ggml_tensor * dst_mul);
 void ggml_compute_forward_ink2_clip_fused(const struct ggml_compute_params * params, const struct ggml_tensor * src_x, const struct ggml_tensor * src_scale, struct ggml_tensor * dst, float scale_s, float scale_b, float thr, float cmin, float cmax);
