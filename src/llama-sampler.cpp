@@ -2853,7 +2853,86 @@ struct llama_sampler_penalties {
 
     // a frequency map to count token occurrences
     std::unordered_map<llama_token, int> token_count;
+
+    // OPT-301 scratch: dense per-token tables, populated from token_count at the
+    // start of each apply and cleared at the end (all-zero between calls).
+    // Pure scratch -> not copied by clone, nothing to reset.
+    std::vector<int32_t> dense_count = {};
+    std::vector<uint8_t> dense_has   = {};
 };
+
+// OPT-301: LLAMA_W64_DENSE_PENALTY_COUNTS=1 (default OFF)
+static bool llama_opt301_dense_penalty_enabled() {
+    static std::atomic<int> opt301_en{-1};
+    int en = opt301_en.load(std::memory_order_relaxed);
+    if (en < 0) {
+        const char * e = getenv("LLAMA_W64_DENSE_PENALTY_COUNTS");
+        en = (e && atoi(e) == 1) ? 1 : 0;
+        opt301_en.store(en, std::memory_order_relaxed);
+    }
+    return en != 0;
+}
+
+// Replaces the per-candidate hash lookup with a direct-indexed table built from
+// token_count (O(|token_count|) build + O(n) branch-light scan). Mirrors the map
+// semantics exactly (including entries with count <= 0) and applies the same
+// per-element float ops, so results are bit-identical. Returns false (caller
+// falls back to the map path) if any key is negative or implausibly large.
+static bool llama_opt301_penalties_apply_dense(llama_sampler_penalties * ctx, llama_token_data_array * cur_p) {
+    constexpr llama_token max_dense_id = 1 << 24;
+
+    llama_token max_id = -1;
+    for (const auto & kv : ctx->token_count) {
+        if (kv.first < 0 || kv.first >= max_dense_id) {
+            return false;
+        }
+        max_id = std::max(max_id, kv.first);
+    }
+
+    const size_t n_dense = (size_t) max_id + 1;
+    if (ctx->dense_has.size() < n_dense) {
+        ctx->dense_has.resize(n_dense, 0);
+        ctx->dense_count.resize(n_dense, 0);
+    }
+    for (const auto & kv : ctx->token_count) {
+        ctx->dense_has  [kv.first] = 1;
+        ctx->dense_count[kv.first] = kv.second;
+    }
+
+    const uint8_t * has = ctx->dense_has.data();
+    const int32_t * cnt = ctx->dense_count.data();
+    const float penalty_repeat  = ctx->penalty_repeat;
+    const float penalty_freq    = ctx->penalty_freq;
+    const float penalty_present = ctx->penalty_present;
+
+    llama_token_data * data = cur_p->data;
+    const size_t n = cur_p->size;
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t id = (uint32_t) data[i].id; // negative ids -> huge -> out of range
+        if (id >= n_dense || !has[id]) {
+            continue;
+        }
+
+        const int count = cnt[id];
+
+        float logit = data[i].logit;
+        if (logit <= 0) {
+            logit *= penalty_repeat;
+        } else {
+            logit /= penalty_repeat;
+        }
+        logit -= float(count) * penalty_freq + float(count > 0) * penalty_present;
+        data[i].logit = logit;
+    }
+
+    for (const auto & kv : ctx->token_count) {
+        ctx->dense_has  [kv.first] = 0;
+        ctx->dense_count[kv.first] = 0;
+    }
+
+    cur_p->sorted = false;
+    return true;
+}
 
 static const char * llama_sampler_penalties_name(const struct llama_sampler * /*smpl*/) {
     return "penalties";
@@ -2895,6 +2974,10 @@ static void llama_sampler_penalties_apply(struct llama_sampler * smpl, llama_tok
 
     if ((ctx->penalty_last_n == 0) ||
         (ctx->penalty_repeat == 1.0f && ctx->penalty_freq == 0.0f && ctx->penalty_present == 0.0f)) {
+        return;
+    }
+
+    if (llama_opt301_dense_penalty_enabled() && llama_opt301_penalties_apply_dense(ctx, cur_p)) {
         return;
     }
 
