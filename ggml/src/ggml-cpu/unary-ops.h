@@ -30,6 +30,11 @@ void ggml_compute_forward_round(const struct ggml_compute_params * params, struc
 void ggml_compute_forward_trunc(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_xielu(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 
+// OPT-105
+bool ggml_cpu_gelu_erf_sigmoid_avx512_enabled(void);
+void ggml_vec_gelu_erf_f32_opt105(const int n, float * y, const float * x);
+void ggml_vec_sigmoid_f32_opt105(const int n, float * y, const float * x);
+
 #ifdef __cplusplus
 }
 #endif

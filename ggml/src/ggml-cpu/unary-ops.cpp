@@ -313,8 +313,85 @@ static void apply_unary_op_rowfn(const ggml_compute_params * params, ggml_tensor
     }
 }
 
+// OPT-105: env-gated GGML_CPU_GELU_ERF_SIGMOID_AVX512=1 (default OFF) AVX-512 GELU_ERF and SIGMOID (F32).
+// GELU_ERF: x*Phi(x) with Phi via erfc rational/exp approximation (rel err ~1.2e-7), |x|>10 clamped
+// (x>0 -> x, x<0 -> 0) so +-inf are exact; NaN propagates. SIGMOID: 1/(1+exp(-x)) with ggml_v_expf.
+// Elementwise (load-then-store per lane) so in-place dst==src0 is safe.
+bool ggml_cpu_gelu_erf_sigmoid_avx512_enabled(void) {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_GELU_ERF_SIGMOID_AVX512");
+        v = (e && atoi(e) != 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    return v != 0;
+#else
+    return false;
+#endif
+}
+
+void ggml_vec_gelu_erf_f32_opt105(const int n, float * y, const float * x) {
+    int i = 0;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    const __m512 vrs2 = _mm512_set1_ps(0.70710678118654752f), vhalf = _mm512_set1_ps(0.5f);
+    const __m512 vone = _mm512_set1_ps(1.0f), vzero = _mm512_setzero_ps(), vbig = _mm512_set1_ps(10.0f);
+    for (; i + 16 <= n; i += 16) {
+        const __m512 vx = _mm512_loadu_ps(x + i);
+        const __m512 ax = _mm512_abs_ps(vx);
+        const __mmask16 big = _mm512_cmp_ps_mask(ax, vbig, _CMP_GT_OQ);
+        const __m512 z  = _mm512_mul_ps(_mm512_min_ps(ax, vbig), vrs2);
+        const __m512 t  = _mm512_div_ps(vone, _mm512_fmadd_ps(vhalf, z, vone));
+        __m512 p = _mm512_set1_ps(0.17087277f);
+        p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(-0.82215223f));
+        p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(1.48851587f));
+        p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(-1.13520398f));
+        p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(0.27886807f));
+        p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(-0.18628806f));
+        p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(0.09678418f));
+        p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(0.37409196f));
+        p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(1.00002368f));
+        p = _mm512_fmadd_ps(p, t, _mm512_set1_ps(-1.26551223f));
+        p = _mm512_fnmadd_ps(z, z, p);                       // -z*z + poly
+        const __m512 h = _mm512_mul_ps(vhalf, _mm512_mul_ps(t, ggml_v_expf(p))); // Phi(-|x|)
+        const __m512 xh = _mm512_mul_ps(vx, h);
+        const __mmask16 pos = _mm512_cmp_ps_mask(vx, vzero, _CMP_GT_OQ);
+        __m512 r = _mm512_mask_blend_ps(pos, xh, _mm512_sub_ps(vx, xh));
+        r = _mm512_mask_blend_ps(big, r, _mm512_maskz_mov_ps(pos, vx));
+        _mm512_storeu_ps(y + i, r);
+    }
+#endif
+    for (; i < n; ++i) {
+        const float xi = x[i];
+        y[i] = 0.5f*xi*(1.0f + erff(xi*0.70710678118654752f));
+    }
+}
+
+void ggml_vec_sigmoid_f32_opt105(const int n, float * y, const float * x) {
+    int i = 0;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    const __m512 vone = _mm512_set1_ps(1.0f), vzero = _mm512_setzero_ps();
+    for (; i + 16 <= n; i += 16) {
+        const __m512 vx = _mm512_loadu_ps(x + i);
+        const __m512 e = ggml_v_expf(_mm512_sub_ps(vzero, vx));
+        _mm512_storeu_ps(y + i, _mm512_div_ps(vone, _mm512_add_ps(vone, e)));
+    }
+#endif
+    for (; i < n; ++i) {
+        y[i] = 1.f / (1.f + expf(-x[i]));
+    }
+}
+
 void ggml_compute_forward_sigmoid(const ggml_compute_params * params, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
+
+    if (!params->use_ref && ggml_cpu_gelu_erf_sigmoid_avx512_enabled() && src0->type == GGML_TYPE_F32 &&
+            dst->type == GGML_TYPE_F32 && ggml_is_contiguous_rows(src0) && ggml_is_contiguous_rows(dst) &&
+            ggml_are_same_shape(src0, dst)) {
+        apply_unary_op_rowfn<ggml_vec_sigmoid_f32_opt105>(params, dst);
+        return;
+    }
 
     if (ggml_vec_sigmoid_enabled() && src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
         apply_unary_op_rowfn<ggml_vec_sigmoid_f32>(params, dst);

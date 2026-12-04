@@ -3720,12 +3720,15 @@ static void ggml_compute_forward_gelu_erf_f32(
     const int ir0 = dr*ith;
     const int ir1 = MIN(ir0 + dr, nr);
 
+    // OPT-105: GGML_CPU_GELU_ERF_SIGMOID_AVX512=1 (default OFF)
+    const bool use_opt105 = !params->use_ref && ggml_cpu_gelu_erf_sigmoid_avx512_enabled();
+
     for (int ir = ir0; ir < ir1; ++ir) {
         const int i3 = ir/(ne02*ne01);
         const int i2 = (ir - i3*ne02*ne01)/ne01;
         const int i1 = (ir - i3*ne02*ne01 - i2*ne01);
 
-        ggml_vec_gelu_erf_f32(nc,
+        (use_opt105 ? ggml_vec_gelu_erf_f32_opt105 : ggml_vec_gelu_erf_f32)(nc,
                 (float *) ((char *) dst->data  + i3*nb3  + i2*nb2  + i1*nb1),
                 (float *) ((char *) src0->data + i3*nb03 + i2*nb02 + i1*nb01));
 
