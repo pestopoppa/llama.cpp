@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 #include <cstdio>
 #include <stdexcept>
@@ -1277,6 +1278,11 @@ ggml_tensor * llama_model_deepseek41::graph::build_compressed_attention(
             q->type == GGML_TYPE_F32 && q->ne[3] == 1 && raw_k->ne[3] == 1 &&
             raw_mask->ne[1] == nt && raw_mask->ne[2] == 1 && raw_mask->ne[3] == 1 &&
             inp_comp.kq_mask->ne[1] == nt && inp_comp.kq_mask->ne[2] == 1 && inp_comp.kq_mask->ne[3] == 1;
+    const char * decode_gather_env = std::getenv("LLAMA_DSV41_DECODE_GATHER");
+    const bool decode_gather = decode_gather_env && std::strcmp(decode_gather_env, "1") == 0 &&
+            nt >= 1 && nt <= 3 && n_stream == 1 && raw_k->ne[3] == 1 &&
+            ubatch.n_seqs_unq == 1 && raw_mask->ne[1] == nt &&
+            raw_mask->ne[2] == 1 && raw_mask->ne[3] == 1;
     const bool gather = sparse && cparams.flash_attn &&
             !(dump_fa_mask && dump_fa_mask[0]) &&
             raw_mask->type == GGML_TYPE_F16 && inp_comp.kq_mask->type == GGML_TYPE_F16 &&
@@ -1401,8 +1407,9 @@ ggml_tensor * llama_model_deepseek41::graph::build_compressed_attention(
                 sel_mask_2d = ggml_cast(ctx0, ggml_reshape_2d(ctx0, sm, k_sel, nt), GGML_TYPE_F16);
                 cb(sel_mask_2d, "v41_sel_mask_2d", il);
             }
-            // Preserve query and stream axes from the primary raw-K segment.
-            ggml_tensor * seg0_mask = raw_mask;
+            ggml_tensor * seg0_mask = decode_gather
+                    ? ggml_reshape_4d(ctx0, raw_mask, raw_mask->ne[0], nt, 1, 1)
+                    : raw_mask;
             ggml_tensor * seg1_k    = ggml_reshape_4d(ctx0, comp_k, n_embd_head, k_sel, 1, nt);
             fa_seg1_k    = seg1_k;
             fa_seg1_mask = sel_mask_2d;

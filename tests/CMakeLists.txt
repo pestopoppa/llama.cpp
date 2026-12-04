@@ -249,6 +249,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-server-chunk-store PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     llama_build_and_test(test-dsv41-engram-hash.cpp)
     llama_build_and_test(test-dsa-sparse-attn-oracle.cpp)
+    llama_build_and_test(test-ds41-gather-decode-attn.cpp) # DS41-C123.1 gather-form decode attention parity
     llama_build_and_test(test-dsv41-engram-gate.cpp)
     llama_build_and_test(test-spec-rng-poskey.cpp)
     llama_build_and_test(test-spec-dists-trunc.cpp) # SPEC-DISTS-TRUNC capped draft keeps rejection verify (no model)
