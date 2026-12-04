@@ -103,6 +103,9 @@ if (CUDAToolkit_FOUND)
     list(APPEND GGML_HEADERS_CUDA "../../include/ggml-cuda.h")
 
     file(GLOB   GGML_SOURCES_CUDA "*.cu")
+    # CAFE-7 (P4): opt-in direct-packed MXFP4 exact-parity TU (cafe7-mxfp4.cu, picked up by the glob above):
+    # no FMA contraction on device (matches the CPU MXFP4 scale/accumulation order).
+    set_source_files_properties(cafe7-mxfp4.cu APPEND PROPERTY COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-fmad=false>")
     file(GLOB   SRCS "template-instances/fattn-tile*.cu")
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
     file(GLOB   SRCS "template-instances/fattn-mma*.cu")

@@ -4,6 +4,7 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-seqmoe-pool.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
 
@@ -2944,10 +2945,20 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // note: here we explicitly use hparams.n_expert_used instead of n_expert_used
     //       to avoid potentially a large number of add nodes during warmup
     //       ref: https://github.com/ggml-org/llama.cpp/pull/14753
-    ggml_tensor * moe_out = cur_experts[0];
+    // CAFE-7/SeqMoE (P4): the merge is pinned to route-index order ((e0 + e1) + e2) + ... regardless of which
+    // device (CPU cold path / GPU hot slot) produced each route column. fixed_merge_order is the identity, so the
+    // graph is unchanged by default; LLAMA_SEQMOE_SLOT_POOL=1 only adds a one-time witness.
+    if (llama_seqmoe::slot_pool_enabled()) {
+        static std::atomic<bool> seqmoe_logged{false};
+        if (!seqmoe_logged.exchange(true)) {
+            LLAMA_LOG_INFO("%s: [SEQMOE] fixed top-%u route-index merge order active (LLAMA_SEQMOE_SLOT_POOL=1)\n",
+                    __func__, n_expert_used_il);
+        }
+    }
+    ggml_tensor * moe_out = cur_experts[llama_seqmoe::fixed_merge_order(0)];
 
     for (uint32_t i = 1; i < n_expert_used_il; ++i) {
-        moe_out = ggml_add(ctx0, moe_out, cur_experts[i]);
+        moe_out = ggml_add(ctx0, moe_out, cur_experts[llama_seqmoe::fixed_merge_order((int) i)]);
 
         ggml_build_forward_expand(gf, moe_out);
     }

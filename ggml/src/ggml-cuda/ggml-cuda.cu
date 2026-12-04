@@ -88,6 +88,7 @@
 #include "ggml-cuda/cumsum.cuh"
 #include "ggml-cuda/fill.cuh"
 #include "ggml-cuda/lightning-indexer.cuh"
+#include "ggml-cuda/cafe7-mxfp4.cuh"
 #include "ggml.h"
 
 #include <algorithm>
@@ -1975,6 +1976,11 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
                                           const ggml_tensor * ffn_gate_bias = nullptr,
                                           const ggml_tensor * ffn_up_scale = nullptr,
                                           const ggml_tensor * ffn_gate_scale = nullptr) {
+    // CAFE-7 (opt-in): keep exact MXFP4 matmuls on the unfused direct-packed parity kernel
+    if (ggml_cuda_cafe7_mxfp4_exact_applies(ffn_up->src[0], ffn_up->src[1],
+            ffn_up->op == GGML_OP_MUL_MAT_ID ? ffn_up->src[2] : nullptr, ffn_up)) {
+        return false;
+    }
     const bool has_bias = ffn_up_bias != nullptr || ffn_gate_bias != nullptr;
     const bool has_scale = ffn_up_scale != nullptr || ffn_gate_scale != nullptr;
 
@@ -2159,6 +2165,10 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
 
 static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, const ggml_cuda_mm_fusion_args_host * fusion = nullptr) {
     ggml_tensor *       src0 = tensor->src[0];
+    // CAFE-7 (opt-in): keep exact MXFP4 matmuls on the unfused direct-packed parity kernel
+    if (ggml_cuda_cafe7_mxfp4_exact_applies(src0, tensor->src[1], tensor->op == GGML_OP_MUL_MAT_ID ? tensor->src[2] : nullptr, tensor)) {
+        return false;
+    }
     if (ggml_cuda_q8ip_is_packed(src0)) {
         return false;
     }
@@ -2268,6 +2278,13 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+
+    // CAFE-7 (P4): opt-in (GGML_CUDA_CAFE7_MXFP4_EXACT=1) direct-packed MXFP4 exact-parity path; off by default.
+    if (!bad_padding_clear && ggml_cuda_cafe7_mxfp4_exact_applies(src0, src1, nullptr, dst)) {
+        ggml_cuda_log_mul_mat_route("CAFE7_MXFP4_EXACT", src0, src1, dst, cc, ne11);
+        ggml_cuda_cafe7_mxfp4_exact_mul_mat(ctx, src0, src1, nullptr, dst);
+        return;
+    }
 
     // DTREE-0-Q8MF-REPACK-INPLACE: an in-place packed weight is read directly by V3 at n <= 16 (any n >= 1);
     // other shapes reach here only with a substituted natural copy (ggml_cuda_compute_forward).
@@ -2423,6 +2440,13 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     GGML_TENSOR_BINARY_OP_LOCALS
 
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+
+    // CAFE-7 (P4): opt-in (GGML_CUDA_CAFE7_MXFP4_EXACT=1) route-pinned exact MXFP4 expert matmul; off by default.
+    // Reads the routed expert rows straight from packed MXFP4 via ids on device (no host sync, graph-safe).
+    if (ggml_cuda_cafe7_mxfp4_exact_applies(src0, src1, ids, dst)) {
+        ggml_cuda_cafe7_mxfp4_exact_mul_mat(ctx, src0, src1, ids, dst);
+        return;
+    }
 
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
     if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
@@ -3320,7 +3344,9 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
             const bool compact_wpr_ok = false;
 #endif
             const bool mmq_ok = ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/ src0->ne[2]);
-            if (!compact_wpr_ok && !ggml_cuda_mmid_graph_detail::mmid_is_graph_compatible(
+            // CAFE-7: the opt-in exact MXFP4 MUL_MAT_ID path never synchronizes the stream, so it stays graph-capturable.
+            const bool cafe7_ok = ggml_cuda_cafe7_mxfp4_exact_applies(src0, src1, node->src[2], node);
+            if (!cafe7_ok && !compact_wpr_ok && !ggml_cuda_mmid_graph_detail::mmid_is_graph_compatible(
                     src0->type, src1->type, node->type, node->ne[2], mmvq_mmid_max, mmq_ok, hip_graph_max)) {
                 // CUBLAS_MMID or unsupported type/batch would synchronize the stream, so disable CUDA/HIP graphs.
                 use_cuda_graph = false;
