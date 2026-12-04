@@ -1798,12 +1798,12 @@ static void gdn_run(ggml_backend_cuda_context & ctx, const ggml_tensor * src_q, 
 }
 
 // [port 62df1815b + 47fe13331] upstream GDN chunked MMA kernel (gated-delta-net-mma.cu).
-// GGML_CUDA_DISABLE_GDN_MMA=1 forces the pre-existing route (default 0 = enabled where upstream enables it,
-// i.e. CDNA w/ MFMA incl. gfx90a, RDNA3.5, SM86/89/100/121).
+// Opt-in: GGML_CUDA_ENABLE_GDN_MMA=1 enables it where upstream does (CDNA w/ MFMA incl. gfx90a, RDNA3.5,
+// SM86/89/100/121). Default OFF: V12-GDN-MMA-MI210 ABBA showed -1.6%..-6.25% vs v11 custom HIP GDN kernel.
 static bool gdn_mma_disabled() {
     static const bool disabled = [] {
-        const char * s = getenv("GGML_CUDA_DISABLE_GDN_MMA");
-        return s != nullptr && atoi(s) != 0;
+        const char * s = getenv("GGML_CUDA_ENABLE_GDN_MMA");
+        return !(s != nullptr && atoi(s) != 0);
     }();
     return disabled;
 }
