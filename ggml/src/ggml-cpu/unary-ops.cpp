@@ -255,21 +255,6 @@ static void unary_op_functor(const ggml_compute_params * params, ggml_tensor * d
     }
 }
 
-void ggml_compute_forward_abs(const ggml_compute_params * params, ggml_tensor * dst) {
-    unary_op<op_abs>(params, dst);
-}
-
-void ggml_compute_forward_sgn(const ggml_compute_params * params, ggml_tensor * dst) {
-    unary_op<op_sgn>(params, dst);
-}
-
-void ggml_compute_forward_neg(const ggml_compute_params * params, ggml_tensor * dst) {
-    unary_op<op_neg>(params, dst);
-}
-
-void ggml_compute_forward_step(const ggml_compute_params * params, ggml_tensor * dst) {
-    unary_op<op_step>(params, dst);
-}
 
 void ggml_compute_forward_relu(const ggml_compute_params * params, ggml_tensor * dst) {
     unary_op<op_relu>(params, dst);
@@ -860,20 +845,92 @@ void ggml_compute_forward_softplus(const ggml_compute_params * params, ggml_tens
     unary_op<op_softplus>(params, dst);
 }
 
+// OPT-166: env-gated GGML_CPU_UNARY_ROUND_AVX512=1 (default OFF) AVX-512 F32 FLOOR/CEIL/TRUNC/ROUND/ABS/NEG/SGN/STEP.
+// Bit-exact vs scalar: ROUND = trunc(x) + copysign(1,x) when |x - trunc(x)| >= 0.5 (half away from zero, like roundf);
+// SGN/STEP use ordered compares so NaN -> 0 like the scalar ternaries. Masked tail; elementwise so in-place is safe.
+static bool ggml_cpu_unary_round_avx512_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_UNARY_ROUND_AVX512");
+        v = (e && atoi(e) != 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+#if defined(__AVX512F__)
+    return v != 0;
+#else
+    return false;
+#endif
+}
+
+enum opt166_kind { OPT166_FLOOR, OPT166_CEIL, OPT166_TRUNC, OPT166_ROUND, OPT166_ABS, OPT166_NEG, OPT166_SGN, OPT166_STEP };
+
+#if defined(__AVX512F__)
+
+template <int K>
+static inline __m512 opt166_apply(__m512 v) {
+    const __m512i sign = _mm512_set1_epi32(INT32_MIN);
+    if (K == OPT166_FLOOR) return _mm512_roundscale_ps(v, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
+    if (K == OPT166_CEIL)  return _mm512_roundscale_ps(v, _MM_FROUND_TO_POS_INF | _MM_FROUND_NO_EXC);
+    if (K == OPT166_TRUNC) return _mm512_roundscale_ps(v, _MM_FROUND_TO_ZERO    | _MM_FROUND_NO_EXC);
+    if (K == OPT166_ROUND) {
+        const __m512 t = _mm512_roundscale_ps(v, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+        const __m512 d = _mm512_sub_ps(v, t); // exact; NaN for +-Inf/NaN -> compare false
+        const __m512 ad = _mm512_castsi512_ps(_mm512_andnot_si512(sign, _mm512_castps_si512(d)));
+        const __mmask16 m = _mm512_cmp_ps_mask(ad, _mm512_set1_ps(0.5f), _CMP_GE_OQ);
+        const __m512 one = _mm512_castsi512_ps(_mm512_or_si512(_mm512_and_si512(sign, _mm512_castps_si512(v)),
+                                                                _mm512_castps_si512(_mm512_set1_ps(1.0f))));
+        return _mm512_mask_add_ps(t, m, t, one);
+    }
+    if (K == OPT166_ABS) return _mm512_castsi512_ps(_mm512_andnot_si512(sign, _mm512_castps_si512(v)));
+    if (K == OPT166_NEG) return _mm512_castsi512_ps(_mm512_xor_si512(sign, _mm512_castps_si512(v)));
+    const __m512 z = _mm512_setzero_ps();
+    const __mmask16 gt = _mm512_cmp_ps_mask(v, z, _CMP_GT_OQ);
+    __m512 r = _mm512_mask_mov_ps(z, gt, _mm512_set1_ps(1.0f));
+    if (K == OPT166_SGN) r = _mm512_mask_mov_ps(r, _mm512_cmp_ps_mask(v, z, _CMP_LT_OQ), _mm512_set1_ps(-1.0f));
+    return r;
+}
+
+template <int K>
+static void ggml_vec_unary_f32_opt166(const int n, float * y, const float * x) {
+    const int64_t nn = n;
+    int64_t i = 0;
+    for (; i + 16 <= nn; i += 16) {
+        _mm512_storeu_ps(y + i, opt166_apply<K>(_mm512_loadu_ps(x + i)));
+    }
+    if (i < nn) {
+        const __mmask16 m = (__mmask16) ((1u << (nn - i)) - 1u);
+        _mm512_mask_storeu_ps(y + i, m, opt166_apply<K>(_mm512_maskz_loadu_ps(m, x + i)));
+    }
+}
+#endif
+
+template <int K, float (*op)(float)>
+static void unary_op_opt166(const ggml_compute_params * params, ggml_tensor * dst) {
+#if defined(__AVX512F__)
+    const ggml_tensor * src0 = dst->src[0];
+    if (!params->use_ref && ggml_cpu_unary_round_avx512_enabled() && src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+        apply_unary_op_rowfn<ggml_vec_unary_f32_opt166<K>>(params, dst);
+        return;
+    }
+#endif
+    unary_op<op>(params, dst);
+}
+
 void ggml_compute_forward_floor(const ggml_compute_params * params, ggml_tensor * dst) {
-    unary_op<op_floor>(params, dst);
+    unary_op_opt166<OPT166_FLOOR, op_floor>(params, dst);
 }
 
 void ggml_compute_forward_ceil(const ggml_compute_params * params, ggml_tensor * dst) {
-    unary_op<op_ceil>(params, dst);
+    unary_op_opt166<OPT166_CEIL, op_ceil>(params, dst);
 }
 
 void ggml_compute_forward_round(const ggml_compute_params * params, ggml_tensor * dst) {
-    unary_op<op_round>(params, dst);
+    unary_op_opt166<OPT166_ROUND, op_round>(params, dst);
 }
 
 void ggml_compute_forward_trunc(const ggml_compute_params * params, ggml_tensor * dst) {
-    unary_op<op_trunc>(params, dst);
+    unary_op_opt166<OPT166_TRUNC, op_trunc>(params, dst);
 }
 
 void ggml_compute_forward_xielu(const ggml_compute_params * params, ggml_tensor * dst) {
@@ -889,3 +946,18 @@ void ggml_compute_forward_xielu(const ggml_compute_params * params, ggml_tensor 
     unary_op_functor(params, dst, xielu_op_params);
 }
 
+void ggml_compute_forward_abs(const ggml_compute_params * params, ggml_tensor * dst) {
+    unary_op_opt166<OPT166_ABS, op_abs>(params, dst);
+}
+
+void ggml_compute_forward_sgn(const ggml_compute_params * params, ggml_tensor * dst) {
+    unary_op_opt166<OPT166_SGN, op_sgn>(params, dst);
+}
+
+void ggml_compute_forward_neg(const ggml_compute_params * params, ggml_tensor * dst) {
+    unary_op_opt166<OPT166_NEG, op_neg>(params, dst);
+}
+
+void ggml_compute_forward_step(const ggml_compute_params * params, ggml_tensor * dst) {
+    unary_op_opt166<OPT166_STEP, op_step>(params, dst);
+}
