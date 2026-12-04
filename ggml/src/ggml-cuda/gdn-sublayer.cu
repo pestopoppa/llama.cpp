@@ -262,7 +262,11 @@ static __device__ __forceinline__ void gdn_sl_preq_emit(const gdn_sublayer_param
 //   block = (256, 1, 1)
 // -----------------------------------------------------------------------------
 
-template <int S_v, bool keep_rs_t, typename state_t, int C, bool NT, bool SINGLE = false>
+// WAVE 15C (HOIST, GGML_HIP_GDN_HOIST_W15C, default 1; only with SINGLE / T == 1): the recurrent-state register
+// loads (Phase 1, C * NCH 16-B loads/thread, 4.19 MB/layer) are issued at kernel entry, before Phase 0, so the HBM
+// latency of S overlaps the conv / L2-norm / atomicInc / k.q chain. Pure load re-ordering: S is only read by this WG
+// (its own CPB columns) and is not touched by Phase 0, so every arithmetic op and FP32 reduction order is unchanged.
+template <int S_v, bool keep_rs_t, typename state_t, int C, bool NT, bool SINGLE = false, bool HOIST = false>
 __global__ void __launch_bounds__(GDN_SL_THREADS, 2)
 gdn_sublayer_cuda(const gdn_sublayer_params<state_t> p) {
     constexpr int TPB  = GDN_SL_THREADS; // 256
@@ -307,6 +311,33 @@ gdn_sublayer_cuda(const gdn_sublayer_params<state_t> p) {
     const float * qkv_seq = p.qkv + (int64_t) sequence * p.qkv_s2;
     const int64_t conv_row = p.conv_idx ? (int64_t) p.conv_idx[sequence] : (int64_t) sequence;
     const float * st_seq  = p.conv_st + conv_row * p.st_s2;
+
+    constexpr bool EARLY_S = SINGLE && HOIST;
+    const state_t * curr_state;
+    state_t       * state_out;
+    float s[C * RPL];
+    // Phase 1 state-pointer setup + S register load (at kernel entry when EARLY_S, else at Phase 1). A macro, not a
+    // lambda: a by-reference capture of p makes the compiler emit flat_load (also counted by lgkmcnt) instead of
+    // global_load for S.
+#define GDN_SL_LOAD_STATE()                                                                                         \
+    {                                                                                                               \
+        const int64_t state_row  = p.state_idx ? (int64_t) p.state_idx[sequence] : (int64_t) sequence;            \
+        const int64_t state_in_head  = state_row * p.state_in_s3 + (int64_t) h_idx * S_v * S_v;                    \
+        /* Indexed reads do not change the contiguous sequence-indexed destination. */                             \
+        const int64_t state_dst_head = ((int64_t) sequence * p.H_v + h_idx) * S_v * S_v;                           \
+        curr_state = p.state_in  + state_in_head  + (int64_t) col * S_v;                                           \
+        state_out  = p.state_dst + state_dst_head + (int64_t) col * S_v;                                           \
+        _Pragma("unroll")                                                                                           \
+        for (int cc = 0; cc < C; ++cc) {                                                                            \
+            _Pragma("unroll")                                                                                       \
+            for (int c = 0; c < NCH; ++c) {                                                                         \
+                gdn_sl_ld4(curr_state + cc * S_v + c * 4 * LPC + 4 * lane, s + cc * RPL + 4 * c);                  \
+            }                                                                                                       \
+        }                                                                                                           \
+    }
+    if constexpr (EARLY_S) {
+        GDN_SL_LOAD_STATE();
+    }
 
     // -------------------------------------------------------------------------
     // Phase 0.0: Per-token gate (exp(softplus(alpha + dt) * a)) & beta (sigmoid)
@@ -486,21 +517,10 @@ gdn_sublayer_cuda(const gdn_sublayer_params<state_t> p) {
     // -------------------------------------------------------------------------
     // Phase 1: Load recurrent state S into registers & run chunked recurrence
     // -------------------------------------------------------------------------
-    const int64_t state_row  = p.state_idx ? (int64_t) p.state_idx[sequence] : (int64_t) sequence;
-    const int64_t state_in_head  = state_row * p.state_in_s3 + (int64_t) h_idx * S_v * S_v;
-    // Indexed reads do not change the contiguous sequence-indexed destination.
-    const int64_t state_dst_head = ((int64_t) sequence * p.H_v + h_idx) * S_v * S_v;
-    const state_t * curr_state = p.state_in  + state_in_head  + (int64_t) col * S_v;
-    state_t       * state_out  = p.state_dst + state_dst_head + (int64_t) col * S_v;
-
-    float s[C * RPL];
-#pragma unroll
-    for (int cc = 0; cc < C; ++cc) {
-#pragma unroll
-        for (int c = 0; c < NCH; ++c) {
-            gdn_sl_ld4(curr_state + cc * S_v + c * 4 * LPC + 4 * lane, s + cc * RPL + 4 * c);
-        }
+    if constexpr (!EARLY_S) {
+        GDN_SL_LOAD_STATE();
     }
+#undef GDN_SL_LOAD_STATE
 
     for (int t0 = 0; t0 < n_tokens; t0 += CH) {
         const int nc = (n_tokens - t0) < CH ? (n_tokens - t0) : CH;
@@ -974,18 +994,31 @@ static void gdn_sublayer_launch_typed(ggml_backend_cuda_context & ctx, const ggm
         return e == nullptr || atoi(e) != 0;
     }();
     const bool single = wave11b && an.T == 1;
+    // WAVE 15C: hoist the S register loads to kernel entry in the T == 1 kernel (bit-identical; load order only).
+    static const bool hoist = [] {
+        const char * e = getenv("GGML_HIP_GDN_HOIST_W15C");
+        return e == nullptr || atoi(e) != 0;
+    }();
 
     if (an.S_v == 128) {
         if (ctas == 2) {
             if (keep_rs) {
                 if (single) {
-                    gdn_sublayer_cuda<128, true,  state_t, 2, true , true><<<grid, block, 0, stream>>>(p);
+                    if (hoist) {
+                        gdn_sublayer_cuda<128, true,  state_t, 2, true , true, true><<<grid, block, 0, stream>>>(p);
+                    } else {
+                        gdn_sublayer_cuda<128, true,  state_t, 2, true , true><<<grid, block, 0, stream>>>(p);
+                    }
                 } else {
                     gdn_sublayer_cuda<128, true,  state_t, 2, true ><<<grid, block, 0, stream>>>(p);
                 }
             } else {
                 if (single) {
-                    gdn_sublayer_cuda<128, false, state_t, 2, false, true><<<grid, block, 0, stream>>>(p);
+                    if (hoist) {
+                        gdn_sublayer_cuda<128, false, state_t, 2, false, true, true><<<grid, block, 0, stream>>>(p);
+                    } else {
+                        gdn_sublayer_cuda<128, false, state_t, 2, false, true><<<grid, block, 0, stream>>>(p);
+                    }
                 } else {
                     gdn_sublayer_cuda<128, false, state_t, 2, false><<<grid, block, 0, stream>>>(p);
                 }
@@ -993,13 +1026,21 @@ static void gdn_sublayer_launch_typed(ggml_backend_cuda_context & ctx, const ggm
         } else {
             if (keep_rs) {
                 if (single) {
-                    gdn_sublayer_cuda<128, true,  state_t, 4, true , true><<<grid, block, 0, stream>>>(p);
+                    if (hoist) {
+                        gdn_sublayer_cuda<128, true,  state_t, 4, true , true, true><<<grid, block, 0, stream>>>(p);
+                    } else {
+                        gdn_sublayer_cuda<128, true,  state_t, 4, true , true><<<grid, block, 0, stream>>>(p);
+                    }
                 } else {
                     gdn_sublayer_cuda<128, true,  state_t, 4, true ><<<grid, block, 0, stream>>>(p);
                 }
             } else {
                 if (single) {
-                    gdn_sublayer_cuda<128, false, state_t, 4, false, true><<<grid, block, 0, stream>>>(p);
+                    if (hoist) {
+                        gdn_sublayer_cuda<128, false, state_t, 4, false, true, true><<<grid, block, 0, stream>>>(p);
+                    } else {
+                        gdn_sublayer_cuda<128, false, state_t, 4, false, true><<<grid, block, 0, stream>>>(p);
+                    }
                 } else {
                     gdn_sublayer_cuda<128, false, state_t, 4, false><<<grid, block, 0, stream>>>(p);
                 }
@@ -1009,13 +1050,21 @@ static void gdn_sublayer_launch_typed(ggml_backend_cuda_context & ctx, const ggm
         // S_v == 64: CTAS == 1 (C == 2, all 64 cols in one WG)
         if (keep_rs) {
             if (single) {
-                gdn_sublayer_cuda<64, true,  state_t, 2, true , true><<<grid, block, 0, stream>>>(p);
+                if (hoist) {
+                    gdn_sublayer_cuda<64, true,  state_t, 2, true , true, true><<<grid, block, 0, stream>>>(p);
+                } else {
+                    gdn_sublayer_cuda<64, true,  state_t, 2, true , true><<<grid, block, 0, stream>>>(p);
+                }
             } else {
                 gdn_sublayer_cuda<64, true,  state_t, 2, true ><<<grid, block, 0, stream>>>(p);
             }
         } else {
             if (single) {
-                gdn_sublayer_cuda<64, false, state_t, 2, false, true><<<grid, block, 0, stream>>>(p);
+                if (hoist) {
+                    gdn_sublayer_cuda<64, false, state_t, 2, false, true, true><<<grid, block, 0, stream>>>(p);
+                } else {
+                    gdn_sublayer_cuda<64, false, state_t, 2, false, true><<<grid, block, 0, stream>>>(p);
+                }
             } else {
                 gdn_sublayer_cuda<64, false, state_t, 2, false><<<grid, block, 0, stream>>>(p);
             }
