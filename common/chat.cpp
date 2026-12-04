@@ -3163,6 +3163,11 @@ struct opt320_peg_session {
 };
 
 constexpr size_t OPT320_MAX_SESSIONS = 8;
+// Per-session hard caps: inputs above this size bypass the cache (plain full parse), and a session
+// whose memo/AST grows past these bounds is dropped, so pathological streams never retain unbounded RAM.
+constexpr size_t OPT320_MAX_INPUT_BYTES  = 256 * 1024;
+constexpr size_t OPT320_MAX_MEMO_ENTRIES = 32768;
+constexpr size_t OPT320_MAX_AST_NODES    = 262144;
 
 struct opt320_peg_sessions {
     std::vector<opt320_peg_session> sessions;
@@ -3221,11 +3226,22 @@ struct opt320_peg_sessions {
         return ctx;
     }
 
+    // Must be called once the caller no longer needs ctx (it may be destroyed here).
     void after_parse(common_peg_parse_context & ctx) {
-        for (auto & s : sessions) {
-            if (s.ctx.get() == &ctx && s.base_nodes == 0) {
+        for (size_t i = 0; i < sessions.size(); i++) {
+            auto & s = sessions[i];
+            if (s.ctx.get() != &ctx) {
+                continue;
+            }
+            if (s.state->memo.size() > OPT320_MAX_MEMO_ENTRIES || ctx.ast.size() > OPT320_MAX_AST_NODES ||
+                ctx.input.size() > OPT320_MAX_INPUT_BYTES) {
+                sessions.erase(sessions.begin() + i);
+                return;
+            }
+            if (s.base_nodes == 0) {
                 s.base_nodes = ctx.ast.size();
             }
+            return;
         }
     }
 };
@@ -3265,7 +3281,8 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
 
     std::optional<common_peg_parse_context> local_ctx;
     common_peg_parse_context * ctx_ptr = nullptr;
-    if (incremental && is_partial) {
+    const bool use_session = incremental && is_partial && effective_input.size() <= OPT320_MAX_INPUT_BYTES;
+    if (use_session) {
         ctx_ptr = &opt320_sessions.acquire(parser.uid(), flags, effective_input);
     } else {
         if (incremental) {
@@ -3276,10 +3293,12 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
         ctx_ptr = &*local_ctx;
     }
     common_peg_parse_context & ctx = *ctx_ptr;
+    // run after the last use of ctx on every return path (may drop an over-cap session)
+    struct opt320_after_parse_guard {
+        common_peg_parse_context * c;
+        ~opt320_after_parse_guard() { if (c) { opt320_sessions.after_parse(*c); } }
+    } opt320_guard{ use_session ? &ctx : nullptr };
     auto result = parser.parse(ctx);
-    if (incremental && is_partial) {
-        opt320_sessions.after_parse(ctx);
-    }
 
     if (result.fail()) {
         // During partial parsing, return partial results if any AST nodes were captured

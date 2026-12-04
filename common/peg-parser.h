@@ -356,7 +356,9 @@ class common_peg_arena {
 
   public:
     const common_peg_parser_variant & get(common_peg_parser_id id) const { return parsers_.at(id); }
-    common_peg_parser_variant & get(common_peg_parser_id id) { uid_ = next_uid(); return parsers_.at(id); }
+    // OPT-320: no mutable accessor -- a non-const reference escaping after uid() was observed would
+    // let the incremental session cache serve results for a changed arena. All mutation goes through
+    // arena methods (add/set_root/resolve_refs) that renew uid_.
 
     uint64_t uid() const { return uid_; }
 
