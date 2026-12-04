@@ -10,6 +10,7 @@
 #include "moe-trace-core.h"
 
 #include <cstdlib>
+#include <climits>
 #include <map>
 #include <string>
 
@@ -17,6 +18,7 @@ namespace moe_trace {
 
 struct tap_state {
     bool srp = false;
+    int model_n_layer = 0;               // trunk bound; zero leaves filtering disabled
     std::map<int, layer_tap> cur;        // il -> taps of the forward in flight
     std::string fatal;                   // first fatal condition seen in the callback
     int  fatal_rc = RC_INCOMPLETE;
@@ -32,7 +34,10 @@ inline bool parse_name(const char * name, const char * prefix, int & il) {
     const char * d = name + pl;
     if (!*d) return false;
     for (const char * c = d; *c; c++) if (*c < '0' || *c > '9') return false;
-    il = std::atoi(d);
+    char * end = nullptr;
+    const long value = std::strtol(d, &end, 10);
+    if (*end || value > INT_MAX) return false;
+    il = (int) value;
     return true;
 }
 
@@ -42,6 +47,7 @@ inline bool moe_trace_cb(struct ggml_tensor * t, bool ask, void * user_data) {
     auto * st = (tap_state *) user_data;
     const bool is_topk = parse_name(t->name, "ffn_moe_topk-", il);
     const bool is_order = !is_topk && st->srp && parse_name(t->name, "ffn_moe_argsort-", il);
+    if (st->model_n_layer > 0 && il >= st->model_n_layer) return !ask;
     if (ask) return is_topk || is_order;
     if (!is_topk && !is_order) return true;
     if (!st->fatal.empty()) return true;   // already failing: let the forward finish, the driver stops after llama_decode

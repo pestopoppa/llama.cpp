@@ -370,6 +370,10 @@ json completion_token_output::probs_vector_to_json(const std::vector<completion_
             out.back()["pit_less"] = p.pit_less;
             out.back()["pit_tie"]  = p.pit_tie;
         }
+        if (p.has_pit) {
+            out.back()["pit_prob"]          = p.pit_prob;
+            out.back()["sum_smaller_probs"] = p.sum_smaller_probs;
+        }
     }
     return out;
 }

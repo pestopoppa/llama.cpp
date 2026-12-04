@@ -7,7 +7,15 @@
 #include <map>
 #include <set>
 #include <unordered_map>
+#include <cstddef>
+#include <cstdint>
 #include <vector>
+
+// KPF-DASC: opt-in host-only compression of recurrent S-state checkpoints (LLAMA_RS_CKPT_COMP=bf16|int8)
+enum llama_rs_ckpt_comp_mode { LLAMA_RS_CKPT_COMP_OFF = 0, LLAMA_RS_CKPT_COMP_BF16 = 1, LLAMA_RS_CKPT_COMP_INT8 = 2 };
+llama_rs_ckpt_comp_mode llama_rs_ckpt_comp_from_env();
+bool llama_rs_ckpt_compress_f32(const float * src, size_t n_rows, size_t row_len, llama_rs_ckpt_comp_mode mode, std::vector<uint8_t> & out);
+bool llama_rs_ckpt_decompress_f32(const uint8_t * data, size_t len, size_t expected_floats, std::vector<float> & out);
 
 //
 // llama_memory_recurrent
@@ -48,6 +56,8 @@ public:
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     bool tree_accept(llama_seq_id seq_id, const int32_t * cols, int32_t n_cols) override; // [AK-DTREE-2]
     uint64_t rs_refused_rollbacks() const override { return n_rs_refused; } // [KPF-RS-1-REFUSED-CTR]
+    bool seq_snap_begin(llama_seq_id seq_id, uint32_t n_back) override; // [KPF-64-SNAPSLOT-COPY]
+    void seq_snap_end  (llama_seq_id seq_id)                  override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
     void seq_clear_rollback(llama_seq_id seq_id)                                                override;
@@ -96,6 +106,10 @@ public:
 
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
 
+    // [KPF-64-SNAPSLOT-COPY] live (pos, rs_idx) saved by seq_snap_begin, keyed by seq
+    struct snap_saved { int32_t cell_id; llama_pos pos; };
+    std::unordered_map<llama_seq_id, snap_saved> snap_active;
+
     // computed before each graph build
     uint32_t n = 0;
 
@@ -116,6 +130,11 @@ public:
         // rs_replay: valid tokens in the pending rows, and the pending tokens the current ubatch replays
         uint32_t rs_pend = 0;
         uint32_t rs_rep  = 0;
+        // [KPF-64-SNAPSLOT-COPY] highest snapshot slot the last ubatch wrote: min(n_seq_tokens, n_rs_seq + 1) - 1.
+        // Unlike rs_max this is also valid for long ubatches (the op always writes the last min(n, K) states);
+        // it is a READ bound for checkpoints, not a rollback bound (a long ubatch's attention rows are not
+        // rolled back by it). Reset with rs_max.
+        uint32_t snap_valid = 0;
 
         std::set<llama_seq_id> seq_id;
 
@@ -163,10 +182,10 @@ private:
     size_t size_p_bytes() const;
 
     void state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id = -1) const;
-    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const;
+    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_state_seq_flags flags = 0) const;
 
     bool state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id = -1);
-    bool state_read_data(llama_io_read_i & io, uint32_t cell_count);
+    bool state_read_data(llama_io_read_i & io, uint32_t cell_count, llama_state_seq_flags flags = 0);
 };
 
 class llama_memory_recurrent_context : public llama_memory_context_i {

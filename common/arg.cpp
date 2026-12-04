@@ -1679,6 +1679,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_UNIFIED").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BATCHED, LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_PARALLEL}));
     add_opt(common_arg(
+        {"--kv-affine-chunk"}, "N",
+        "KPF-32: give each sequence its own N-cell KV chunk in a unified KV cache with > 1 sequences, "
+        "falling back to first-fit when fragmented (default: 0 = off)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("kv-affine-chunk must be non-negative");
+            }
+            params.kv_affine_chunk = (uint32_t) value;
+        }
+    ).set_env("LLAMA_ARG_KV_AFFINE_CHUNK").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BATCHED, LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_PARALLEL}));
+    add_opt(common_arg(
         {"--cpu-fused-moe-upgate"}, "[on|off]",
         "CPU backend: enable additional Q8_0 MoE up+gate+SwiGLU fusion (needs GGML_IQK=1 and GGML_IQK_Q8_0=1; default: off; existing Q4_K/Q5_K fusion unchanged)",
         [](common_params & params, const std::string & value) {

@@ -617,6 +617,14 @@ if (NOT GGML_BACKEND_DL)
         llama_test(test-iqk-fa-worksize)
     endif()
 
+    # [IQK-FA-MULTI-STREAM] split-KV (mask->ne[3] == n_stream) and unified-KV (neq1 = n_parallel) decode:
+    # GGML_IQK_FA_MULTI_STREAM=1 vs =0 parity (F16/Q8_0, GQA 32:4, 16:2, 8:8, softcap, nth 1/8/24) + speedup
+    if (GGML_IQK_FLASH_ATTENTION AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+        llama_build(test-iqk-fa-multistream.cpp)
+        target_include_directories(test-iqk-fa-multistream PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cpu)
+        llama_test(test-iqk-fa-multistream)
+    endif()
+
     # parallel tensor repack: 1 vs N threads byte-identical for every parallelized repack
     llama_build_and_test(test-repack-parallel.cpp)
     target_include_directories(test-repack-parallel PRIVATE
@@ -722,6 +730,39 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     # CUDA-CPY-STRIDED-TRANSPOSE-AND-GETROWS-SMALLROW: strided transpose + small-row get_rows packing planner & parity
     llama_build_and_test(test-wave9-cpy-getrows-plan.cpp)
     target_include_directories(test-wave9-cpy-getrows-plan PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+    # INF50-SPEC-REPLAY-LIVELOCK-AUDIT-1: temp-0 checkpoint replay re-accept & observe-only rollback-streak watchdog
+    llama_build_and_test(test-spec-replay-livelock.cpp)
+    target_include_directories(test-spec-replay-livelock PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    # CPU-KV-WRR-NPS4-AB-1: default-off MAP_NORESERVE lazy CPU KV commit, MADV_DONTNEED page release & NPS4 locality
+    llama_build_and_test(test-cpu-kv-wrr.cpp)
+    # CAFE-5: opt-in CPU GDN raw-gates fusion P1 unit equivalence (one_chunk + rowtile_avx512)
+    llama_build_and_test(test-cafe5-gdn-rows.cpp)
+    # RT-10: DS41 hash-layer I32 ffn_moe_topk & trunk-layer MTP filter tap test
+    llama_build_and_test(test-rt10-ds41-tap.cpp)
+    # DS41-INDEXER-MASK-MEM-1: PR #33495 indexer candidate mask memory reduction & bit-exact parity
+    llama_build_and_test(test-ds41-indexer-mask-mem.cpp)
+    # KPF-DASC-INT8-CKPT-SMOKE: opt-in BF16/INT8 + DASC sparse GDN recurrent checkpoint compression
+    llama_build_and_test(test-kpf-dasc-int8-ckpt.cpp)
+    target_include_directories(test-kpf-dasc-int8-ckpt PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    # K27: x86 AVX-512 VNNI Q8_0_4x8 repack GEMV/GEMM correctness & microbench
+    llama_build_and_test(test-k27-x86-q8-repack.cpp)
+    target_include_directories(test-k27-x86-q8-repack PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cpu)
+    # K27 Part 2 + DS41-W-25: x86 AVX-512 VNNI Q5_0_4x8 repack GEMV/GEMM + CPU_REPACK mbind interleave
+    llama_build_and_test(test-k27-q5-0-repack.cpp)
+    target_include_directories(test-k27-q5-0-repack PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cpu)
+    # NEW-6(a)+(b): iqk 16-wide IQ4_XS/IQ3_S func16 prefill + IQ2/IQ3 Q8_K_R16 opt-in repack verification
+    llama_build_and_test(test-new6-iqk-prefill.cpp)
+    target_include_directories(test-new6-iqk-prefill PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cpu ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cpu/iqk)
+    # NEW-6(e): IQ3_XXS n_rows>=32 NMSE gate verification (direct, IQ23_REPACK, VBMI_IQ23)
+    llama_build_and_test(test-new6e-iq3xxs-nmse.cpp)
+    target_include_directories(test-new6e-iq3xxs-nmse PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cpu ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cpu/iqk)
+    # KPF-64-SNAPSLOT-COPY: opt-in LLAMA_SNAPSLOT_CKPT=1 n-4 rollback snapshot checkpoint copy
+    llama_build_and_test(test-snapslot-ckpt.cpp)
+    # SPEC-PIT.1: opt-in LLAMA_SPEC_PIT_DIAG=1 sum_smaller_probs PIT/KS distribution gate
+    llama_build_and_test(test-spec-pit-diag.cpp)
+    # KPF-32: opt-in --kv-affine-chunk N per-sequence affine KV chunk allocator
+    llama_build_and_test(test-kpf32-affine-chunk.cpp)
+    target_include_directories(test-kpf32-affine-chunk PRIVATE ${PROJECT_SOURCE_DIR}/src)
 endif()
 
 llama_build(test-export-graph-ops.cpp)

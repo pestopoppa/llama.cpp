@@ -730,14 +730,16 @@ ggml_tensor * llama_model_deepseek4::graph::build_top_k_mask(
             top_k->nb[1], top_k->nb[2], top_k->ne[3]*top_k->nb[3], 0);
 
     ggml_tensor * zeros = ggml_new_tensor_4d(ctx0, cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32, 1, top_k_3d->ne[0], top_k_3d->ne[1], top_k_3d->ne[2]);
-    zeros = ggml_fill(ctx0, zeros, 0.0f);
+    zeros = ggml_fill_inplace(ctx0, zeros, 0.0f);
 
     ggml_tensor * kq_mask_top_k = ggml_set_rows(ctx0, kq_mask_all, zeros, top_k_3d);
     kq_mask_top_k = ggml_view_4d(ctx0, kq_mask_top_k,
             kq_mask_top_k->ne[1], kq_mask_top_k->ne[2], 1, kq_mask_top_k->ne[3],
             kq_mask_top_k->nb[2], kq_mask_top_k->nb[3], kq_mask_top_k->nb[3], 0);
 
-    kq_mask_top_k = ggml_add(ctx0, kq_mask_top_k, kq_mask);
+    // PR #33495 port: add in place onto the computed fill/set_rows node -- avoids a second
+    // [n_kv, n_tokens] buffer live alongside the filled plane (bit-identical result).
+    kq_mask_top_k = ggml_add_inplace(ctx0, kq_mask_top_k, kq_mask);
     cb(kq_mask_top_k, name, il);
 
     return kq_mask_top_k;
@@ -1346,6 +1348,9 @@ llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_p
         ggml_tensor * exp_probs_b = layer.ffn_exp_probs_b;
         if ((uint32_t) il < hparams.dsv4_hash_layer_count) {
             selected_experts = ggml_get_rows(ctx0, layer.ffn_gate_tid2eid, res->t_inp_tokens);
+            if (selected_experts->type != GGML_TYPE_I32) {
+                selected_experts = ggml_cast(ctx0, selected_experts, GGML_TYPE_I32);
+            }
             exp_probs_b = nullptr;
         }
 

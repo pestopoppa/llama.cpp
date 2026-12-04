@@ -11,6 +11,7 @@
 #include "server-chunk-store.h"
 #include "speculative-tree.h"
 #include "server-chunk-recompute.h"
+#include "server-spec-replay.h"
 
 #include "build-info.h"
 #include "common.h"
@@ -196,6 +197,19 @@ static spec_exact_mode spec_exact_mode_from_env() {
     LOG_WRN("unknown LLAMA_SPEC_EXACT=%s (expected off|drop|redecode|serial|row|batched-greedy-inexact), "
             "ignoring -- falling back to 'off', which keeps the EXACT (serial) greedy path\n", v);
     return SPEC_EXACT_OFF;
+}
+
+// upstream a14280f (#33373, #23268): a checkpoint restore dropped tokens the target had accepted - re-accept them
+// rather than verify again (at temp 0 a re-verification of a differently shaped batch can flip a near-tie argmax)
+static llama_tokens server_accept_replay(
+        common_sampler * smpl,
+        llama_context * ctx,
+        const std::vector<int32_t> & idxs,
+        const llama_tokens & draft) {
+    GGML_ASSERT(idxs.size() == draft.size() + 1);
+    return spec_replay_accept<llama_token>(idxs, draft,
+            [&](int32_t idx) { return common_sampler_sample(smpl, ctx, idx); },
+            [&](llama_token id) { common_sampler_accept(smpl, id, true); });
 }
 
 static bool rowexact_threshold_configured() {
@@ -589,6 +603,15 @@ struct server_slot {
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
 
+    // INF50 / upstream #33373: the draft holds tokens the target already accepted before a checkpoint restore -
+    // the next verification re-accepts them instead of verifying them again
+    bool spec_is_replay = false;
+    // INF50: observe-only rollback-streak watchdog (consecutive no-progress restores at the same position)
+    spec_replay_watchdog spec_replay_wd { spec_replay_watchdog_max_from_env() };
+    // [KPF-64-SNAPSLOT-COPY] the n-4 prompt checkpoint is owed after the decode of the final prompt chunk:
+    // >= 0 holds the slot.prompt.n_tokens() the checkpoint must describe (N - 4); -1 = none owed
+    int64_t snap_ckpt_n_tokens = -1;
+
     // AK-DTREE-1 (--draft-tree-nodes, path-row tree verify after Infernix): alternative draft paths of this
     // round, each verified as its own target sequence spec_tree_seq0 + k in the same decode
     std::vector<llama_tokens> spec_tree_alts;
@@ -823,6 +846,8 @@ struct server_slot {
             spec_i_batch.clear();
             spec_ckpt.clear();
             spec_tree_alts.clear();
+            spec_is_replay = false;
+            spec_replay_wd.reset();
             spec_tree_i_batch.clear();
             spec_tree_arm = -1;
         }
@@ -1317,6 +1342,8 @@ struct server_slot {
             {"is_processing", is_processing()},
             // [KPF-RS-1-REFUSED-CTR] context-wide count of rollbacks refused by the recurrent-state guards
             {"n_rs_refused_rollbacks", llama_memory_rs_refused_rollbacks(llama_get_memory(ctx_tgt))},
+            // INF50: times this slot's speculative replay watchdog tripped (no-progress checkpoint restore streak)
+            {"n_spec_replay_watchdog_trips", spec_replay_wd.n_trips},
         };
 
         const auto & ptask = task ? task : task_prev;
@@ -1578,6 +1605,15 @@ private:
     common_speculative_init_result_ptr spec_init;
 
     common_context_seq_rm_type ctx_tgt_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+
+    // [KPF-64-SNAPSLOT-COPY] LLAMA_SNAPSLOT_CKPT=1 (default off): take the n-4 prompt checkpoint from the GDN/conv
+    // rollback snapshot slot 4 of the final prompt ubatch instead of cutting the batch at n-4
+    bool snapslot_ckpt = false;
+    struct {
+        int64_t n_copied   = 0; // n-4 checkpoints taken from snapshot slot 4
+        int64_t n_refused  = 0; // owed but refused after the decode (guard failed) -> no n-4 checkpoint
+        int64_t n_cut_kept = 0; // final chunk too short for the copy -> classic n-4 cut kept
+    } snapslot_stats;
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
 
     // INF-70 E2a
@@ -2012,6 +2048,33 @@ private:
 
         if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
             SRV_TRC("%s", "speculative decoding will use checkpoints\n");
+        }
+
+        // [KPF-64-SNAPSLOT-COPY] eligibility: recurrent rollback memory with >= 4 snapshot slots, no SWA, and a
+        // drafter whose checkpointed state can be taken after the final chunk: none, or MTP (its draft KV is a
+        // plain attention cache written with a pos cap of N-5, and it stashes no speculative state). Other
+        // drafters (EAGLE3/DFlash/DSpark boundary stash, draft model) keep the classic n-4 cut.
+        {
+            const char * env = getenv("LLAMA_SNAPSLOT_CKPT");
+            const bool want = env != nullptr && atoi(env) != 0;
+            // a -md file is allowed only as an MTP sidecar head (every type MTP or none): its ctx is the same MTP context type
+            bool spec_ok = true;
+            for (const auto t : params_base.speculative.types) {
+                // DFlash/DFlash2: the drafter keeps no speculative stash (no get_state); its draft context is a plain
+                // attention KV of injected target features, so the N-5 pos cap reproduces the cut path's draft blob
+                spec_ok = spec_ok && (t == COMMON_SPECULATIVE_TYPE_NONE || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP ||
+                                      t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
+            }
+            // GPU-ZOS-2 overlap-process writes ctx_dft on a worker after the decode: the copy cannot read it there
+            spec_ok = spec_ok && !zos2.overlap_process;
+            spec_ok = spec_ok && (ctx_dft == nullptr || llama_memory_set_state_write_pos_cap(llama_get_memory(ctx_dft), -1));
+            snapslot_ckpt = want && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
+                            llama_n_rs_seq(ctx_tgt) >= 4 && n_swa == 0 && spec_ok && params_base.n_ctx_checkpoints > 0;
+            if (want) {
+                SRV_INF("KPF-64-SNAPSLOT-COPY: LLAMA_SNAPSLOT_CKPT=1 -> %s (seq_rm_type=%d n_rs_seq=%u n_swa=%d spec_ok=%d)\n",
+                        snapslot_ckpt ? "ENABLED (n-4 cut replaced by snapshot-slot copy)" : "REFUSED (classic n-4 cut)",
+                        (int) ctx_tgt_seq_rm_type, llama_n_rs_seq(ctx_tgt), n_swa, (int) spec_ok);
+            }
         }
 
         // GPU-ZOS-2: the gate reads this line (design section 8)
@@ -4017,6 +4080,52 @@ private:
         }
 
         create_checkpoint(slot, 0, pos_min, pos_max, true);
+    }
+
+    // [KPF-64-SNAPSLOT-COPY] the n-4 prompt checkpoint read from rollback snapshot slot 4 of the final prompt ubatch
+    // (called right after the decode of that ubatch, before any sampling decode). A refusal leaves no n-4
+    // checkpoint (the earlier ones stay valid); it never changes the live state.
+    void create_snapslot_checkpoint(server_slot & slot) {
+        const int64_t n_tokens_ck = slot.snap_ckpt_n_tokens;
+        slot.snap_ckpt_n_tokens = -1;
+
+        llama_memory_t mem_tgt = llama_get_memory(ctx_tgt);
+        const auto pos_min = llama_memory_seq_pos_min(mem_tgt, slot.id);
+        const auto pos_max = llama_memory_seq_pos_max(mem_tgt, slot.id);
+
+        // the memory must hold exactly the prompt (N tokens, positions 0..N-1 for a text prompt)
+        const bool shape_ok = pos_min >= 0 && n_tokens_ck + 4 == (int64_t) slot.prompt.n_tokens() && pos_max >= 4;
+        if (!shape_ok || !llama_memory_seq_snap_begin(mem_tgt, slot.id, 4)) {
+            snapslot_stats.n_refused++;
+            SLT_WRN(slot, "KPF-64-SNAPSLOT-COPY: refused (pos_min = %d, pos_max = %d, n_tokens = %d, want = %" PRId64 ") -> no n-4 checkpoint\n",
+                    pos_min, pos_max, slot.prompt.n_tokens(), n_tokens_ck);
+            return;
+        }
+        // the draft (MTP) KV is a plain attention cache: keep only what the cut path's checkpoint held (pos <= N-5)
+        llama_memory_t mem_dft = ctx_dft ? llama_get_memory(ctx_dft) : nullptr;
+        if (mem_dft) {
+            llama_memory_set_state_write_pos_cap(mem_dft, pos_max - 4);
+        }
+        try {
+            // create_checkpoint() describes the state before the n_tokens_cur last tokens of slot.prompt
+            // the cut path reads the memory before the last 4 tokens are decoded: pos_min = pos_max = N-5 for the recurrent
+            // cell. The live pos_min after the decode is N-1 and would make the restore search (pos_min < pos_min_thold)
+            // reject this checkpoint forever.
+            create_checkpoint(slot, 4, std::min(pos_min, pos_max - 4), pos_max - 4);
+        } catch (...) {
+            if (mem_dft) {
+                llama_memory_set_state_write_pos_cap(mem_dft, -1);
+            }
+            llama_memory_seq_snap_end(mem_tgt, slot.id);
+            throw;
+        }
+        if (mem_dft) {
+            llama_memory_set_state_write_pos_cap(mem_dft, -1);
+        }
+        llama_memory_seq_snap_end(mem_tgt, slot.id);
+        snapslot_stats.n_copied++;
+        SLT_INF(slot, "KPF-64-SNAPSLOT-COPY: n-4 checkpoint copied from snapshot slot 4 (n_tokens = %" PRId64 ", pos_max = %d; copied=%" PRId64 " refused=%" PRId64 " cut_kept=%" PRId64 ")\n",
+                n_tokens_ck, pos_max - 4, snapslot_stats.n_copied, snapslot_stats.n_refused, snapslot_stats.n_cut_kept);
     }
 
     // PFXC-A1: checkpoint the state at the end of a generation so the next request of a tool loop reuses the generated
@@ -6100,6 +6209,15 @@ private:
 
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {
+                                // [KPF-64-SNAPSLOT-COPY] no n-4 cut when the copy can take it: the final chunk then
+                                // holds >= 4 + 1 tokens of this slot (it would hold more than 4 anyway) -- a chunk
+                                // that would be shorter than K = n_rs_seq + 1 keeps the cut (snapshot slot 4 unwritten)
+                                if (offset == 4 && snapslot_ckpt) {
+                                    const int64_t n_final = slot.task->n_tokens() - (slot.prompt.n_tokens() - (int64_t) (batch.size() - n_tokens_prev));
+                                    if (n_final >= (int64_t) llama_n_rs_seq(ctx_tgt) + 1 && (int64_t) batch.size() + 4 <= (int64_t) n_prompt_limit) {
+                                        continue;
+                                    }
+                                }
                                 const int n_last = std::min(n_batch, offset);
                                 if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
                                     should_break = true;
@@ -6155,6 +6273,16 @@ private:
                         slot.i_batch   = batch.size() - 1;
 
                         slot.init_sampler();
+
+                        // [KPF-64-SNAPSLOT-COPY] the n-4 cut was skipped: owe the n-4 checkpoint after this decode
+                        slot.snap_ckpt_n_tokens = -1;
+                        if (snapslot_ckpt && do_checkpoint && !has_mtmd) {
+                            if ((int64_t) n_tokens_cur >= (int64_t) llama_n_rs_seq(ctx_tgt) + 1) {
+                                slot.snap_ckpt_n_tokens = (int64_t) slot.prompt.n_tokens() - 4;
+                            } else {
+                                snapslot_stats.n_cut_kept++;
+                            }
+                        }
                     } else {
                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
                         // message or we are near the end of the prompt
@@ -6232,7 +6360,7 @@ private:
             return e == nullptr || e[0] != '0';   // C17: default ON (=0 disables)
         }();
         return (zos2.greedy_fast || dev_accept) && slot.task->params.sampling.temp <= 0.0f &&
-               slot.task->params.sampling.n_probs == 0;
+               slot.task->params.sampling.n_probs == 0 && !common_spec_pit_diag_enabled();
     }
 
     // GPU-ZOS-2 C3: verification sampling of one slot for phase 1 of an overlapped step. n_probs == 0 is part of
@@ -6277,7 +6405,8 @@ private:
     // the worker's start and its join in post_decode touches ctx_dft or the speculative state: post_decode's first
     // loop has no prompt slot to begin(), and every accept/seq_rm(ctx_dft)/restore runs after the join.
     bool zos2_overlap_eligible(int32_t off, const llama_batch & batch_view) const {
-        if (!spec || off != 0 || batch_view.n_tokens != batch.size() || spec_exact != SPEC_EXACT_OFF) {
+        if (!spec || off != 0 || batch_view.n_tokens != batch.size() || spec_exact != SPEC_EXACT_OFF ||
+            common_spec_pit_diag_enabled()) {
             return false;
         }
         if (batch_view.token == nullptr || batch_view.embd != nullptr) {
@@ -6434,7 +6563,8 @@ private:
                         }
                     }
                     int32_t k = 0;
-                    const bool want_rrs_dists = slot.task->params.sampling.n_probs > 0 && slot.task->params.post_sampling_probs;
+                    const bool want_rrs_dists = (slot.task->params.sampling.n_probs > 0 && slot.task->params.post_sampling_probs) ||
+                                                common_spec_pit_diag_enabled();
                     slot.spec_tree_rrs_tokens = common_sampler_tree_accept(probe.get(), ctx_tgt, prow, ptok,
                                                                            use_q ? &slot.spec_dists : nullptr, &k, &slot.n_tree_rrs_alt,
                                                                            want_rrs_dists ? &slot.spec_tree_rrs_dists : nullptr);
@@ -6732,6 +6862,16 @@ private:
         }
         }
 
+        // [KPF-64-SNAPSLOT-COPY] owed n-4 checkpoints, once the final prompt chunk of the slot is decoded (target
+        // and drafter). A slot whose final token is not in this view waits for its view.
+        if (snapslot_ckpt) {
+            for (auto & slot : slots) {
+                if (slot.snap_ckpt_n_tokens >= 0 && slot.i_batch >= off && slot.i_batch < off + batch_view.n_tokens) {
+                    create_snapslot_checkpoint(slot);
+                }
+            }
+        }
+
         // handle `n_cmpl > 1` tasks - when the main prompt is processed, activate all child tasks too
         for (auto & slot : slots) {
             if (slot.state == SLOT_STATE_DONE_PROMPT && slot.task->is_parent()) {
@@ -6784,10 +6924,13 @@ private:
     };
 
     llama_token serial_sample_row(server_slot & slot, int32_t tok_idx, std::vector<completion_token_output> * out_probs) {
+        // SPEC-PIT.1 diag: the device-greedy path leaves the candidates unpopulated, so take the chain
+        const bool pit_diag = common_spec_pit_diag_enabled();
         llama_token id;
         {
             scoped_timer timer(t_sampl, n_sampl);
-            id = common_sampler_sample_device_greedy(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+            id = pit_diag ? common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx)
+                          : common_sampler_sample_device_greedy(slot.smpl.get(), slot.ctx_tgt, tok_idx);
         }
 
         common_sampler_accept(slot.smpl.get(), id, true);
@@ -6798,7 +6941,13 @@ private:
             completion_token_output cap;
             cap.tok  = id;
             cap.prob = 1.0f;
-            populate_token_probs(slot, cap, slot.task->params.post_sampling_probs, params_base.special, tok_idx);
+            if (pit_diag) {
+                cap.has_pit = common_sampler_compute_pit(common_sampler_get_candidates(slot.smpl.get(), false), id,
+                                                         &cap.pit_prob, &cap.sum_smaller_probs);
+            }
+            if (slot.task->params.sampling.n_probs > 0) {
+                populate_token_probs(slot, cap, slot.task->params.post_sampling_probs, params_base.special, tok_idx);
+            }
             out_probs->push_back(std::move(cap));
         }
 
@@ -7038,10 +7187,13 @@ private:
             // shifted according to the current sub-batch
             const int tok_idx = slot.i_batch - off;
 
+            // SPEC-PIT.1 diag: the device-greedy path leaves the candidates unpopulated, so take the chain
+            const bool pit_diag = common_spec_pit_diag_enabled();
             llama_token id;
             {
                 scoped_timer timer(t_sampl, n_sampl);
-                id = common_sampler_sample_device_greedy(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+                id = pit_diag ? common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx)
+                              : common_sampler_sample_device_greedy(slot.smpl.get(), slot.ctx_tgt, tok_idx);
             }
 
             slot.i_batch = -1;
@@ -7067,6 +7219,11 @@ private:
             result.tok          = id;
             result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
             result.prob         = 1.0f; // TODO: set it here instead of doing inside populate_token_probs
+
+            if (pit_diag) {
+                result.has_pit = common_sampler_compute_pit(common_sampler_get_candidates(slot.smpl.get(), false), id,
+                                                            &result.pit_prob, &result.sum_smaller_probs);
+            }
 
             if (slot.task->params.sampling.n_probs > 0) {
                 populate_token_probs(slot, result, slot.task->params.post_sampling_probs, params_base.special, tok_idx);
@@ -7106,6 +7263,9 @@ private:
             iterate(slots, [&](server_slot & slot) {
                 if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() || slot.spec_draft.empty()) {
                     return;
+                }
+                if (slot.spec_is_replay) {
+                    return; // INF50: a replay round re-accepts in phase 2, never re-verifies
                 }
 
                 GGML_ASSERT(slot.spec_i_batch.size() == slot.spec_draft.size() + 1);
@@ -7158,7 +7318,7 @@ private:
 
             auto & first = serial_first.at(slot.id);
             first.id    = serial_sample_row(slot, slot.spec_i_batch.front() - off,
-                                            slot.task->params.sampling.n_probs > 0 ? &first.probs : nullptr);
+                                            slot.task->params.sampling.n_probs > 0 || common_spec_pit_diag_enabled() ? &first.probs : nullptr);
             first.valid = true;
         });
 
@@ -7177,6 +7337,9 @@ private:
             // TARGET model's distribution at the verified position, never the draft's.
             const bool want_probs             = slot.task->params.sampling.n_probs > 0;
             const bool want_post_sampling_dist = want_probs && slot.task->params.post_sampling_probs;
+            // SPEC-PIT.1 diag (LLAMA_SPEC_PIT_DIAG=1): capture the target post-chain dists regardless of n_probs
+            const bool pit_diag  = common_spec_pit_diag_enabled();
+            const bool want_dist = want_post_sampling_dist || pit_diag;
 
             // ctx_tgt logits row used to accept each token (raw-logits probabilities); valid
             // until the next llama_decode(), which is why it's captured before spec_i_batch
@@ -7206,7 +7369,7 @@ private:
                     // TD-1d.2 / DS41-T4.1.2: the serial verify path re-decodes ctx_tgt one token
                     // at a time, overwriting its own logits every step, so it captures n_probs
                     // inside its own loop (pre- or post-sampling, as the request asks).
-                    accepted = sample_and_accept_dspark_serial(slot, serial_first.at(slot.id), want_probs ? &serial_probs : nullptr);
+                    accepted = sample_and_accept_dspark_serial(slot, serial_first.at(slot.id), want_probs || pit_diag ? &serial_probs : nullptr);
                     GGML_ASSERT(!want_probs || serial_probs.size() == accepted.size());
                 } else if (zos2_phase1 && zos2_pre.at(slot.id).valid) {
                     // GPU-ZOS-2 C3 phase 2: phase 1 cloned (unless lazy-save) and sampled exactly as the branch below
@@ -7235,10 +7398,14 @@ private:
                     const bool can_rollback =
                         ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART ||
                         (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft <= llama_n_rs_seq(ctx_tgt));
-                    std::vector<std::vector<llama_token_data>> * out_dists = want_post_sampling_dist ? &verify_dists : nullptr;
+                    std::vector<std::vector<llama_token_data>> * out_dists = want_dist ? &verify_dists : nullptr;
                     {
                         scoped_timer t_verify(t_zos2_verify, n_zos2_verify);
-                    if (zos2_greedy_fast_engaged(slot)) {
+                    if (slot.spec_is_replay) {
+                        // upstream a14280f (#33373): every temperature, incl. temp 0 - the replayed tokens were
+                        // accepted before the checkpoint restore; only the bonus row is sampled
+                        accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft);
+                    } else if (zos2_greedy_fast_engaged(slot)) {
                         // GPU-ZOS-2 C2a: temp <= 0 and n_probs == 0, so the champion statement below takes its second
                         // branch with out_dists == nullptr; this returns exactly what that returns
                         accepted = common_sampler_sample_and_accept_n_greedy_fast(
@@ -7248,7 +7415,7 @@ private:
                         // SPEC-DTREE-SAMPLED-V2: the tree resolve's RRS walk already decided and accepted this round
                         accepted = std::move(slot.spec_tree_rrs_tokens);
                         slot.spec_tree_rrs_tokens.clear();
-                        if (want_post_sampling_dist) {
+                        if (want_dist) {
                             verify_dists = std::move(slot.spec_tree_rrs_dists);
                         }
                         slot.spec_tree_rrs_dists.clear();
@@ -7312,6 +7479,7 @@ private:
                         }
 
                         // partial acceptance is not supported by the context -> truncate the draft and restore the state
+                        slot.spec_is_replay = true;
                         slot.spec_draft = std::move(accepted);
                         slot.spec_dists.clear();
 
@@ -7338,6 +7506,19 @@ private:
                         }
                         slot.smpl = std::move(smpl_save);
 
+                        // INF50: observe-only rollback-streak watchdog. The restore above is complete and
+                        // consistent; the replay draft is NOT dropped or edited here. A trip fails the request
+                        // loudly instead of letting a no-progress restore loop spin.
+                        if (slot.spec_replay_wd.on_restore(ckpt.n_tokens)) {
+                            const std::string why = string_format(
+                                "speculative replay livelock: %d consecutive checkpoint restores at n_tokens = %d "
+                                "with no progress (LLAMA_SPEC_REPLAY_WATCHDOG_MAX = %d)",
+                                slot.spec_replay_wd.streak, (int) ckpt.n_tokens, slot.spec_replay_wd.max_streak);
+                            SLT_ERR(slot, "%s\n", why.c_str());
+                            send_error(slot, why, ERROR_TYPE_SERVER);
+                            slot.release();
+                        }
+
                         return;
                     }
                 }
@@ -7359,7 +7540,15 @@ private:
             slot.t_token_generation = std::max<int64_t>(1, t_now - slot.t_start_generation) / 1e3;
 
             // update how many tokens out of those tested were accepted
-            slot.n_draft_accepted += ids.size() - 1;
+            // (a replay round's last replayed token is the target's own correction, not an accepted draft)
+            size_t n_accepted = ids.size() - 1;
+            if (slot.spec_is_replay && n_accepted > 0) {
+                n_accepted--;
+            }
+            slot.spec_is_replay = false;
+            slot.spec_replay_wd.on_commit(ids.size());
+
+            slot.n_draft_accepted += n_accepted;
             slot.n_draft_verif_steps += 1;
 
             // AK-DTREE-1 auto: time of the whole round (draft + verify + accept) and the tokens it emitted
@@ -7382,7 +7571,7 @@ private:
             if (slot.n_accepted_per_pos.empty()) {
                 slot.n_accepted_per_pos.resize(common_speculative_n_max(&params_base.speculative), 0);
             }
-            for (size_t i = 0; i < ids.size() - 1 && i < slot.n_accepted_per_pos.size(); ++i) {
+            for (size_t i = 0; i < n_accepted && i < slot.n_accepted_per_pos.size(); ++i) {
                 slot.n_accepted_per_pos[i]++;
             }
 
@@ -7425,6 +7614,18 @@ private:
                 result.tok          = ids[i];
                 result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
                 result.prob         = 1.0f; // overwritten below when n_probs > 0 and a capture is available
+
+                // SPEC-PIT.1 diag: PIT masses from the target post-chain dist that verified this token
+                if (pit_diag) {
+                    if (i < serial_probs.size()) {
+                        result.has_pit           = serial_probs[i].has_pit;
+                        result.pit_prob          = serial_probs[i].pit_prob;
+                        result.sum_smaller_probs = serial_probs[i].sum_smaller_probs;
+                    } else if (i < verify_dists.size()) {
+                        llama_token_data_array arr = { verify_dists[i].data(), verify_dists[i].size(), -1, false };
+                        result.has_pit = common_sampler_compute_pit(&arr, result.tok, &result.pit_prob, &result.sum_smaller_probs);
+                    }
+                }
 
                 // TD-1d.2: mirror populate_token_probs(), but from the TARGET-model
                 // distribution captured at the moment this token was verified/accepted,
@@ -8041,6 +8242,10 @@ void server_routes::init_routes() {
                     {"name",  "n_tokens_max"},
                     {"help",  "Largest observed n_tokens."},
                     {"value",  res_task->n_tokens_max}
+            }, {
+                    {"name",  "spec_replay_watchdog_trips_total"},
+                    {"help",  "Speculative checkpoint-replay no-progress streaks that exceeded LLAMA_SPEC_REPLAY_WATCHDOG_MAX."},
+                    {"value",  (uint64_t) spec_replay_watchdog_trips_total().load(std::memory_order_relaxed)}
             }}},
             {"gauge", {{
                     {"name",  "prompt_tokens_seconds"},

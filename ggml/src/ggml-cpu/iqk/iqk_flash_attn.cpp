@@ -17,7 +17,36 @@ extern "C" unsigned long long lb49_route_count(int z) { return g_lb49_routes[z].
 #include "iqk_config.h"
 #include "iqk_mul_mat.h"
 #include "iqk_flash_impl.h"
+#include "iqk_flash_attn.h"
 #include "ggml.h"
+
+#include <atomic>
+#include <cstdlib>
+
+// IQK-FA-MULTI-STREAM: process-wide switch, default ON; GGML_IQK_FA_MULTI_STREAM=0 disables both the
+// ops.cpp mask->ne[3] == q->ne[3] lift and the per-slice decode path below (exact A/B and rollback).
+static std::atomic<int> g_iqk_fa_ms_override{-1};
+static std::atomic<unsigned long long> g_iqk_fa_ms_n_calls{0};
+
+extern "C" void iqk_fa_set_multi_stream(int on) {
+    g_iqk_fa_ms_override.store(on < 0 ? -1 : (on ? 1 : 0), std::memory_order_relaxed);
+}
+
+extern "C" bool iqk_fa_multi_stream_enabled(void) {
+    const int ov = g_iqk_fa_ms_override.load(std::memory_order_relaxed);
+    if (ov >= 0) {
+        return ov != 0;
+    }
+    static const bool env_default = []() {
+        const char * e = getenv("GGML_IQK_FA_MULTI_STREAM");
+        return e == nullptr || *e == '\0' || atoi(e) != 0;
+    }();
+    return env_default;
+}
+
+extern "C" unsigned long long iqk_fa_multi_stream_n_calls(void) {
+    return g_iqk_fa_ms_n_calls.load(std::memory_order_relaxed);
+}
 
 #if defined IQK_IMPLEMENT && defined GGML_IQK_FLASH_ATTENTION
 
@@ -71,7 +100,11 @@ size_t iqk_fa_work_buffer_size(const struct ggml_tensor * dst, int nth) {
     if (Q->ne[1] >= 8 && K->type == GGML_TYPE_Q8_0) {
         size = ggml_row_size(GGML_TYPE_Q8_0, K->ne[0]) * K->ne[1]*K->ne[2]*K->ne[3];
     }
-    if (Q->ne[1] == 1 && Q->ne[3] == 1 && Q->ne[2]/K->ne[2] > 1 && nth >= 1 && K->ne[1]/32 > 1) {
+    // IQK-FA-MULTI-STREAM: a small multi-row / multi-stream GQA batch runs as one neq1 = neq3 = 1 decode
+    // per (iq1, iq3) slice on the same work_buffer (barrier between slices): reserve the single-row size.
+    // Shape-only (not the runtime switch), so the plan never under-reserves if the switch flips.
+    const bool decode_slices = Q->ne[1] <= 16 && Q->ne[1]*Q->ne[3] <= 32 && Q->ne[3] % K->ne[3] == 0;
+    if (decode_slices && Q->ne[2]/K->ne[2] > 1 && nth >= 1 && K->ne[1]/32 > 1) {
         if (K->ne[2] > 1) {
             // Cover any nek1 that iqk_flash_attn_noalibi narrows to at run time.
             int nstep_k = K->ne[2]*((K->ne[1] + 31)/32);
@@ -129,7 +162,7 @@ static inline bool are_kv_types_supported(ggml_type type_k, ggml_type type_v) {
 
 // TODO: get the ggml_type enum here without polution
 //
-extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float max_bias,
+extern "C" IQK_API bool iqk_flash_attn_noalibi_ms(int type_q, int type_mask, float max_bias,
                             int neq3, int neq2, long nbq3, long nbq2,
                             int nek3, int nek2, long nbk3, long nbk2,
                             int nev3, int nev2, long nbv3, long nbv2,
@@ -153,7 +186,8 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
                             float         softcap,  // if > 0, a "soft-cap" operation is applied before softmax
                             float       * qkv,      // v*softmax(scale*(k*q))
                             [[maybe_unused]] void * work_buffer_in, [[maybe_unused]] barrier_t barrier, [[maybe_unused]] void * barrier_data,
-                            int ith, int nth, int n_swa) {
+                            int ith, int nth, int n_swa,
+                            long mask_nb3) {        // IQK-FA-MULTI-STREAM: bytes between mask streams, 0 = broadcast
 
     if (type_q != 0 || type_mask != 1 || max_bias > 0) return false;
 
@@ -182,6 +216,40 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
     int rv2 = neq2/nev2;
     int rk3 = neq3/nek3;
     int rv3 = neq3/nev3;
+
+    // IQK-FA-MULTI-STREAM: a small multi-row (unified KV, neq1 = n_parallel) or multi-stream (split KV,
+    // neq3 = n_stream) GQA decode batch fell through to the generic per-head path below: no -inf range
+    // trim, no split-KV threading, no K/V reuse across the rk2 heads of a KV head. Run it instead as one
+    // neq1 = neq3 = 1 decode per (iq1, iq3) slice, each with its own q row, K/V stream, mask row and dst
+    // rows, so every slice gets the trim (on its own mask row), the GQA merge paths and all nth threads.
+    // The slice paths write their split-KV partials to work_buffer from offset 0 and read them back after
+    // their internal barrier, so slice s+1 must not start writing before every thread has finished the
+    // merge of slice s: barrier between slices. Workspace = the single-row size (iqk_fa_work_buffer_size).
+    // Every condition is shape-only (or the process-wide switch), so all threads take the same branch.
+    // Large prefill (neq1 > 16) keeps the existing path.
+    if (mask && (neq1 > 1 || neq3 > 1) && neq1 <= 16 && neq1*neq3 <= 32 && rk2 > 1 &&
+        (nek2 == 1 || rk2 == rv2) && neq3 % nek3 == 0 && neq3 % nev3 == 0 && iqk_fa_multi_stream_enabled()) {
+        if (ith == 0) g_iqk_fa_ms_n_calls.fetch_add(1, std::memory_order_relaxed);
+        int islice = 0;
+        for (int iq3 = 0; iq3 < neq3; ++iq3) {
+            for (int iq1 = 0; iq1 < neq1; ++iq1) {
+                if (islice++ > 0) barrier(barrier_data);
+                auto q_s = (const char *)q    + int64_t(iq3)*nbq3 + int64_t(iq1)*stride_q;
+                auto k_s = (const char *)k    + int64_t(iq3/rk3)*nbk3;
+                auto v_s = (const char *)v    + int64_t(iq3/rv3)*nbv3;
+                auto m_s = (const char *)mask + int64_t(iq3)*mask_nb3 + int64_t(iq1)*stride_m;
+                // dst is [Dv, ne1 = heads, ne2 = rows, ne3]: row (iq1, iq2, iq3) at (iq3*ne2*ne1 + iq1*ne1 + iq2)*nb1
+                auto d_s = (float *)((char *)qkv + (int64_t(iq3)*ne2*ne1 + int64_t(iq1)*ne1)*nb1);
+                if (!iqk_flash_attn_noalibi_ms(type_q, type_mask, max_bias,
+                            1, neq2, nbq3, nbq2, 1, nek2, nbk3, nbk2, 1, nev2, nbv3, nbv2,
+                            ne2, ne1, nb1, int_type_k_in, int_type_v, Dk, Dv,
+                            1, nek1, stride_q, stride_k, stride_v, stride_m,
+                            q_s, k_s, v_s, m_s, sinks, scale, softcap, d_s,
+                            work_buffer_in, barrier, barrier_data, ith, nth, /*n_swa =*/ 0, /*mask_nb3 =*/ 0)) return false;
+            }
+        }
+        return true;
+    }
 
     int first_k = 0, last_k = nek1;
     if (neq3 == 1 && rk2 > 1 && neq1 == 1 && nek1 > 256 && mask) {
@@ -504,7 +572,7 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
                         (const float *)((const char *)q + iq2*nbq2 + iq3*nbq3 + iq1*stride_q),
                         (const void  *)((const char *)k + iq2/rk2*nbk2 + iq3/rk3*nbk3),
                         (const void  *)((const char *)v + iq2/rv2*nbv2 + iq3/rv3*nbv3),
-                        mask ? (const void  *)((const char *)mask + iq1*stride_m) : nullptr, sinksf, 1,
+                        mask ? (const void  *)((const char *)mask + iq3*mask_nb3 + int64_t(iq1)*stride_m) : nullptr, sinksf, 1,
                         scale, softcap,
                         (float *)((char *)qkv + (iq3*ne2*ne1 + iq2 + iq1*ne1)*nb1), nullptr, nullptr)) return false;
                 }
@@ -515,7 +583,42 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
     return true;
 }
 
+// Source-compatible entry point: one mask shared by every q->ne[3] stream.
+extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float max_bias,
+                            int neq3, int neq2, long nbq3, long nbq2,
+                            int nek3, int nek2, long nbk3, long nbk2,
+                            int nev3, int nev2, long nbv3, long nbv2,
+                            int ne2,  int ne1,  long nb1,
+                            int type_k, int type_v, int Dk, int Dv, int neq1, int nek1,
+                            int stride_q, int stride_k, int stride_v, int stride_m,
+                            const void * q, const void * k, const void * v, const void * mask, const void * sinks,
+                            float scale, float softcap, float * qkv,
+                            void * work_buffer, barrier_t barrier, void * barrier_data,
+                            int ith, int nth, int n_swa) {
+    return iqk_flash_attn_noalibi_ms(type_q, type_mask, max_bias, neq3, neq2, nbq3, nbq2, nek3, nek2, nbk3, nbk2,
+            nev3, nev2, nbv3, nbv2, ne2, ne1, nb1, type_k, type_v, Dk, Dv, neq1, nek1,
+            stride_q, stride_k, stride_v, stride_m, q, k, v, mask, sinks, scale, softcap, qkv,
+            work_buffer, barrier, barrier_data, ith, nth, n_swa, /*mask_nb3 =*/ 0);
+}
+
 #else
+
+bool iqk_flash_attn_noalibi_ms([[maybe_unused]] int type_q, [[maybe_unused]] int type_mask, [[maybe_unused]] float max_bias,
+                            [[maybe_unused]] int neq3, [[maybe_unused]] int neq2, [[maybe_unused]] long nbq3, [[maybe_unused]] long nbq2,
+                            [[maybe_unused]] int nek3, [[maybe_unused]] int nek2, [[maybe_unused]] long nbk3, [[maybe_unused]] long nbk2,
+                            [[maybe_unused]] int nev3, [[maybe_unused]] int nev2, [[maybe_unused]] long nbv3, [[maybe_unused]] long nbv2,
+                            [[maybe_unused]] int ne2,  [[maybe_unused]] int ne1,  [[maybe_unused]] long nb1,
+                            [[maybe_unused]] int type_k, [[maybe_unused]] int type_v, [[maybe_unused]] int Dk, [[maybe_unused]] int Dv,
+                            [[maybe_unused]] int nq, [[maybe_unused]] int nk,
+                            [[maybe_unused]] int stride_q, [[maybe_unused]] int stride_k, [[maybe_unused]] int stride_v, [[maybe_unused]] int stride_m,
+                            [[maybe_unused]] const void * q, [[maybe_unused]] const void * k, [[maybe_unused]] const void * v,
+                            [[maybe_unused]] const void * mask, [[maybe_unused]] const void * sinks,
+                            [[maybe_unused]] float scale, [[maybe_unused]] float softcap, [[maybe_unused]] float * qkv,
+                            [[maybe_unused]] void * work_buffer, [[maybe_unused]] barrier_t barrier, [[maybe_unused]] void * barrier_data,
+                            [[maybe_unused]] int ith, [[maybe_unused]] int nth, [[maybe_unused]] int n_swa,
+                            [[maybe_unused]] long mask_nb3) {
+    return false;
+}
 
 bool iqk_flash_attn_noalibi([[maybe_unused]] int type_q, [[maybe_unused]] int type_mask, [[maybe_unused]] float max_bias,
                             [[maybe_unused]] int neq3, [[maybe_unused]] int neq2, [[maybe_unused]] long nbq3, [[maybe_unused]] long nbq2,

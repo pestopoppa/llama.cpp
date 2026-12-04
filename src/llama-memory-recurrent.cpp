@@ -8,10 +8,141 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
 #include <stdexcept>
+
+//
+// KPF-DASC recurrent checkpoint compression (host-only, opt-in)
+//
+
+static constexpr uint32_t LLAMA_RS_CKPT_MAGIC = 0x434B5054u; // "CKPT"
+static constexpr size_t   LLAMA_RS_CKPT_HDR   = 20;
+
+llama_rs_ckpt_comp_mode llama_rs_ckpt_comp_from_env() {
+    const char * v = std::getenv("LLAMA_RS_CKPT_COMP");
+    if (v == nullptr) return LLAMA_RS_CKPT_COMP_OFF;
+    if (std::strcmp(v, "bf16") == 0) return LLAMA_RS_CKPT_COMP_BF16;
+    if (std::strcmp(v, "int8") == 0) return LLAMA_RS_CKPT_COMP_INT8;
+    return LLAMA_RS_CKPT_COMP_OFF;
+}
+
+static inline uint16_t llama_rs_f32_to_bf16(float f) {
+    uint32_t u; std::memcpy(&u, &f, 4);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t) ((u >> 16) | 64); // quiet NaN
+    u += 0x7fffu + ((u >> 16) & 1u); // round-to-nearest-even
+    return (uint16_t) (u >> 16);
+}
+
+static inline float llama_rs_bf16_to_f32(uint16_t h) {
+    const uint32_t u = (uint32_t) h << 16; float f; std::memcpy(&f, &u, 4); return f;
+}
+
+bool llama_rs_ckpt_compress_f32(const float * src, size_t n_rows, size_t row_len, llama_rs_ckpt_comp_mode mode, std::vector<uint8_t> & out) {
+    out.clear();
+    if (src == nullptr || row_len == 0 || n_rows == 0) return false;
+    if (mode != LLAMA_RS_CKPT_COMP_BF16 && mode != LLAMA_RS_CKPT_COMP_INT8) return false;
+    if (n_rows > UINT32_MAX || row_len > UINT32_MAX) return false;
+
+    const size_t mask_bytes = (n_rows + 7) / 8;
+    const size_t row_bytes  = mode == LLAMA_RS_CKPT_COMP_BF16 ? row_len * sizeof(uint16_t) : sizeof(float) + row_len;
+    out.assign(LLAMA_RS_CKPT_HDR + mask_bytes, 0);
+    out.reserve(LLAMA_RS_CKPT_HDR + mask_bytes + n_rows * row_bytes);
+
+    uint32_t n_nz = 0;
+    for (size_t r = 0; r < n_rows; ++r) {
+        const float * x = src + r * row_len;
+        float amax = 0.0f;
+        bool nz = false;
+        for (size_t i = 0; i < row_len; ++i) {
+            if (x[i] != 0.0f) nz = true; // note: -0.0f compares equal to 0 and is treated as zero
+            const float a = std::fabs(x[i]);
+            if (a > amax) amax = a;
+        }
+        if (!nz) continue;
+        out[LLAMA_RS_CKPT_HDR + r / 8] |= (uint8_t) (1u << (r % 8));
+        ++n_nz;
+        const size_t off = out.size();
+        out.resize(off + row_bytes);
+        uint8_t * p = out.data() + off;
+        if (mode == LLAMA_RS_CKPT_COMP_BF16) {
+            for (size_t i = 0; i < row_len; ++i) {
+                const uint16_t b = llama_rs_f32_to_bf16(x[i]);
+                std::memcpy(p + 2 * i, &b, 2);
+            }
+        } else {
+            if (!std::isfinite(amax)) { out.clear(); return false; }
+            const float scale = amax / 127.0f;
+            const float inv   = scale > 0.0f ? 1.0f / scale : 0.0f;
+            std::memcpy(p, &scale, sizeof(float));
+            int8_t * q = (int8_t *) (p + sizeof(float));
+            for (size_t i = 0; i < row_len; ++i) {
+                float v = std::nearbyint(x[i] * inv);
+                v = v > 127.0f ? 127.0f : (v < -127.0f ? -127.0f : v);
+                q[i] = (int8_t) v;
+            }
+        }
+    }
+
+    const uint32_t hdr[5] = { LLAMA_RS_CKPT_MAGIC, (uint32_t) mode, (uint32_t) n_rows, (uint32_t) row_len, n_nz };
+    std::memcpy(out.data(), hdr, sizeof(hdr));
+    return true;
+}
+
+bool llama_rs_ckpt_decompress_f32(const uint8_t * data, size_t len, size_t expected_floats, std::vector<float> & out) {
+    out.clear();
+    if (data == nullptr || len < LLAMA_RS_CKPT_HDR) return false;
+    uint32_t hdr[5];
+    std::memcpy(hdr, data, sizeof(hdr));
+    const uint32_t magic = hdr[0], mode = hdr[1], n_rows = hdr[2], row_len = hdr[3], n_nz = hdr[4];
+    if (magic != LLAMA_RS_CKPT_MAGIC) return false;
+    if (mode != LLAMA_RS_CKPT_COMP_BF16 && mode != LLAMA_RS_CKPT_COMP_INT8) return false;
+    if (n_rows == 0 || row_len == 0 || n_nz > n_rows) return false;
+    if ((uint64_t) n_rows * row_len != (uint64_t) expected_floats) return false;
+
+    const size_t mask_bytes = ((size_t) n_rows + 7) / 8;
+    const size_t row_bytes  = mode == LLAMA_RS_CKPT_COMP_BF16 ? (size_t) row_len * sizeof(uint16_t) : sizeof(float) + row_len;
+    if (len != LLAMA_RS_CKPT_HDR + mask_bytes + (size_t) n_nz * row_bytes) return false;
+
+    const uint8_t * mask = data + LLAMA_RS_CKPT_HDR;
+    size_t cnt = 0;
+    for (size_t r = 0; r < n_rows; ++r) cnt += (mask[r / 8] >> (r % 8)) & 1u;
+    if (cnt != n_nz) return false;
+    if ((n_rows % 8) && (mask[mask_bytes - 1] >> (n_rows % 8))) return false; // stray padding bits
+
+    out.assign(expected_floats, 0.0f);
+    const uint8_t * p = mask + mask_bytes;
+    for (size_t r = 0; r < n_rows; ++r) {
+        if (!((mask[r / 8] >> (r % 8)) & 1u)) continue;
+        float * y = out.data() + r * row_len;
+        if (mode == LLAMA_RS_CKPT_COMP_BF16) {
+            for (size_t i = 0; i < row_len; ++i) {
+                uint16_t b; std::memcpy(&b, p + 2 * i, 2);
+                y[i] = llama_rs_bf16_to_f32(b);
+            }
+        } else {
+            float scale; std::memcpy(&scale, p, sizeof(float));
+            if (!std::isfinite(scale)) { out.clear(); return false; }
+            const int8_t * q = (const int8_t *) (p + sizeof(float));
+            for (size_t i = 0; i < row_len; ++i) y[i] = (float) q[i] * scale;
+        }
+        p += row_bytes;
+    }
+    return true;
+}
+
+// row split used for S-state compression: 128-wide heads when possible, else one row per cell
+static size_t llama_rs_ckpt_row_len(size_t n_floats) {
+    return (n_floats % 128 == 0) ? 128 : n_floats;
+}
+
+static bool llama_rs_ckpt_applies(const ggml_tensor * t, llama_state_seq_flags flags) {
+    return t != nullptr && t->buffer != nullptr && ggml_backend_buffer_is_host(t->buffer) &&
+           t->type == GGML_TYPE_F32 && t->data != nullptr && !(flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
+}
 
 //
 // llama_memory_recurrent
@@ -181,7 +312,9 @@ void llama_memory_recurrent::clear(bool data) {
         cells[i].rs_max = 0;
         cells[i].rs_pend = 0;
         cells[i].rs_rep = 0;
+        cells[i].snap_valid = 0;
     }
+    snap_active.clear();
 
     head = 0;
     used = 0;
@@ -496,6 +629,37 @@ bool llama_memory_recurrent::tree_accept(llama_seq_id seq_id, const int32_t * co
     return true;
 }
 
+bool llama_memory_recurrent::seq_snap_begin(llama_seq_id seq_id, uint32_t n_back) {
+    // rs_replay keeps no per-token snapshot slots (one row per cell): nothing to expose
+    if (rs_replay || n_rs_seq == 0 || n_back == 0 || n_back > n_rs_seq || seq_id < 0 || (uint32_t) seq_id >= size ||
+        (uint32_t) seq_id >= n_seq_max || snap_active.count(seq_id)) {
+        return false;
+    }
+    const int32_t tail_id = cells[seq_id].tail;
+    if (tail_id < 0) {
+        return false;
+    }
+    auto & cell = cells[tail_id];
+    if (cell.seq_id.size() != 1 || rs_idx[seq_id] != 0 || n_back > cell.snap_valid ||
+        cell.pos < (llama_pos) n_back || cell.src != tail_id) {
+        return false;
+    }
+    snap_active[seq_id] = { tail_id, cell.pos };
+    set_rs_idx(seq_id, n_back);
+    cell.pos -= (llama_pos) n_back;
+    return true;
+}
+
+void llama_memory_recurrent::seq_snap_end(llama_seq_id seq_id) {
+    auto it = snap_active.find(seq_id);
+    if (it == snap_active.end()) {
+        return;
+    }
+    cells[it->second.cell_id].pos = it->second.pos;
+    set_rs_idx(seq_id, 0);
+    snap_active.erase(it);
+}
+
 void llama_memory_recurrent::set_rs_idx(llama_seq_id seq_id, uint32_t idx) {
     if (seq_id < 0) {
         std::fill(rs_idx.begin(), rs_idx.end(), 0);
@@ -802,6 +966,8 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             // below. Without this the bound stays with the row and describes some other sequence.
             dst_cell.rs_max = 0;
             src_cell.rs_max = 0;
+            dst_cell.snap_valid = 0;
+            src_cell.snap_valid = 0;
 
             // swap tails
             for (uint32_t j = 0; j < size; ++j) {
@@ -841,6 +1007,8 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             cell.rs_rep  = cell.src >= 0 ? cell.rs_pend : 0;
             cell.rs_pend = cell.rs_max > 0 ? n_seq_tokens : 0;
         }
+        // tree ubatches write one slot per column, not the last min(n, K) states of one path
+        cell.snap_valid = ubatch.parent ? 0 : std::min<uint32_t>(n_seq_tokens, n_rs_seq + 1) - 1;
         cell.seq_id.clear();
         for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
             const llama_seq_id seq_id = ubatch.seq_id[i][j];
@@ -1036,12 +1204,10 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
     io.write(&cell_count, sizeof(cell_count));
 
     state_write_meta(io, cell_ranges, seq_id);
-    state_write_data(io, cell_ranges_data);
+    state_write_data(io, cell_ranges_data, flags);
 }
 
 void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    GGML_UNUSED(flags);
-
     bool res = true;
 
     try {
@@ -1049,7 +1215,7 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
         io.read(&cell_count, sizeof(cell_count));
 
         res = res && state_read_meta(io, cell_count, seq_id);
-        res = res && state_read_data(io, cell_count);
+        res = res && state_read_data(io, cell_count, flags);
     } catch (...) {
         res = false;
     }
@@ -1091,7 +1257,7 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
     }
 }
 
-void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const {
+void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_state_seq_flags flags) const {
     const uint32_t s_trans = 0;
     const uint32_t n_layer = hparams.n_layer();
 
@@ -1147,10 +1313,28 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
 
             // Write each logical cell row range. With pending recurrent rollback,
             // the logical current state may live in a rollback snapshot plane.
-            for (const auto & range : cell_ranges) {
-                const size_t range_size = range.second - range.first;
-                const size_t buf_size = range_size * s_size_row;
-                io.write_tensor(s_l[il], range.first * s_size_row, buf_size);
+            const llama_rs_ckpt_comp_mode comp = llama_rs_ckpt_comp_from_env();
+            if (comp != LLAMA_RS_CKPT_COMP_OFF && llama_rs_ckpt_applies(s_l[il], flags)) {
+                const size_t n_floats = hparams.n_embd_s();
+                const size_t row_len  = llama_rs_ckpt_row_len(n_floats);
+                std::vector<uint8_t> blob;
+                for (const auto & range : cell_ranges) {
+                    for (uint32_t cell = range.first; cell < range.second; ++cell) {
+                        const float * src = (const float *) ((const uint8_t *) s_l[il]->data + (size_t) cell * s_size_row);
+                        GGML_ASSERT(llama_rs_ckpt_compress_f32(src, n_floats / row_len, row_len, comp, blob));
+                        const uint32_t magic      = LLAMA_RS_CKPT_MAGIC;
+                        const uint32_t blob_bytes = (uint32_t) blob.size();
+                        io.write(&magic,      sizeof(magic));
+                        io.write(&blob_bytes, sizeof(blob_bytes));
+                        io.write(blob.data(), blob.size());
+                    }
+                }
+            } else {
+                for (const auto & range : cell_ranges) {
+                    const size_t range_size = range.second - range.first;
+                    const size_t buf_size = range_size * s_size_row;
+                    io.write_tensor(s_l[il], range.first * s_size_row, buf_size);
+                }
             }
         }
     } else {
@@ -1259,6 +1443,7 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
         for (uint32_t i = 0; i < cell_count; ++i) {
             cells[head + i].rs_pend = rs_pend[i];
             cells[head + i].rs_max  = 0;
+            cells[head + i].snap_valid = 0; // [KPF-64-SNAPSLOT-COPY]
         }
     } else {
         // whole KV cache restore
@@ -1318,7 +1503,7 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
     return true;
 }
 
-bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell_count) {
+bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell_count, llama_state_seq_flags flags) {
     uint32_t s_trans;
     uint32_t n_layer;
     io.read(&s_trans, sizeof(s_trans));
@@ -1404,7 +1589,31 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
                 return false;
             }
 
-            if (cell_count) {
+            const llama_rs_ckpt_comp_mode comp = llama_rs_ckpt_comp_from_env();
+            if (comp != LLAMA_RS_CKPT_COMP_OFF && llama_rs_ckpt_applies(s_l[il], flags)) {
+                const size_t n_floats  = hparams.n_embd_s();
+                const size_t row_len   = llama_rs_ckpt_row_len(n_floats);
+                const size_t max_bytes = LLAMA_RS_CKPT_HDR + (n_floats / row_len + 7) / 8 + (n_floats / row_len) * (sizeof(float) + row_len * sizeof(uint16_t));
+                std::vector<uint8_t> blob;
+                std::vector<float>   restored;
+                for (uint32_t cell = 0; cell < cell_count; ++cell) {
+                    uint32_t magic = 0, blob_bytes = 0;
+                    io.read(&magic,      sizeof(magic));
+                    io.read(&blob_bytes, sizeof(blob_bytes));
+                    if (magic != LLAMA_RS_CKPT_MAGIC || blob_bytes < LLAMA_RS_CKPT_HDR || blob_bytes > max_bytes) {
+                        LLAMA_LOG_ERROR("%s: bad compressed s checkpoint (magic %08x, %u bytes, layer %d)\n", __func__, magic, blob_bytes, il);
+                        return false;
+                    }
+                    blob.resize(blob_bytes);
+                    io.read(blob.data(), blob_bytes);
+                    if (!llama_rs_ckpt_decompress_f32(blob.data(), blob.size(), n_floats, restored) ||
+                        restored.size() * sizeof(float) != s_size_row) {
+                        LLAMA_LOG_ERROR("%s: failed to decompress s checkpoint (cell %u, layer %d)\n", __func__, cell, il);
+                        return false;
+                    }
+                    ggml_backend_tensor_set(s_l[il], restored.data(), (size_t) (head + cell) * s_size_row, s_size_row);
+                }
+            } else if (cell_count) {
                 // Read and set the values for the whole cell range
                 io.read_tensor(s_l[il], head * s_size_row, cell_count * s_size_row);
             }

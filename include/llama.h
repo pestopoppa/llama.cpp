@@ -381,6 +381,7 @@ extern "C" {
         uint32_t n_seq_max;         // max number of sequences (i.e. distinct states for recurrent models)
         uint32_t n_rs_seq;          // number of recurrent-state snapshots per seq for rollback (0 = no rollback) [EXPERIMENTAL]
         uint32_t n_outputs_max;     // max outputs in a ubatch (0 = n_batch)
+        uint32_t kv_affine_chunk;   // KPF-32: per-sequence affine KV cell chunk (cells) for unified KV with n_seq_max > 1 (0 = off) [EXPERIMENTAL]
         int32_t  n_threads;         // number of threads to use for generation
         int32_t  n_threads_batch;   // number of threads to use for batch processing
 
@@ -796,6 +797,26 @@ extern "C" {
     // [KPF-RS-1-REFUSED-CTR] number of partial llama_memory_seq_rm rollbacks refused by the recurrent-state
     // guards (shared cell, rollback bound, pending rollback). 0 for memories without recurrent state
     LLAMA_API uint64_t llama_memory_rs_refused_rollbacks(llama_memory_t mem);
+    // [KPF-64-SNAPSLOT-COPY] expose the recurrent state n_back tokens before the end of seq_id, read from the
+    // per-token rollback snapshot slots of the last ubatch, so that a following PARTIAL_ONLY state write emits
+    // the state after (pos_max + 1 - n_back) tokens. Non-destructive: llama_memory_seq_snap_end() restores the
+    // live state. Refuses (returns false, no change) when the last ubatch of seq_id did not write slot n_back
+    // (fewer than n_back + 1 tokens of that seq in it), the cell is shared, a rollback is pending, or the
+    // memory has no rollback snapshots. Between begin and end, no decode may run.
+    LLAMA_API bool llama_memory_seq_snap_begin(
+            llama_memory_t mem,
+              llama_seq_id seq_id,
+                   int32_t n_back);
+
+    LLAMA_API void llama_memory_seq_snap_end(
+            llama_memory_t mem,
+              llama_seq_id seq_id);
+
+    // [KPF-64-SNAPSLOT-COPY] attention KV caches only: the next state writes keep only cells with pos <= cap
+    // (cap < 0: all cells). Returns false (no change) when the memory does not support a cap.
+    LLAMA_API bool llama_memory_set_state_write_pos_cap(
+            llama_memory_t mem,
+                 llama_pos cap);
 
     // Copy all tokens that belong to the specified sequence to another sequence
     // p0 < 0 : [0,  p1]

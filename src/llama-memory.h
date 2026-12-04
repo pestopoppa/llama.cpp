@@ -136,6 +136,10 @@ struct llama_memory_i {
 
     // [KPF-RS-1-REFUSED-CTR] number of partial seq_rm rollbacks refused by the recurrent-state guards
     virtual uint64_t rs_refused_rollbacks() const { return 0; }
+    // [KPF-64-SNAPSLOT-COPY] see llama_memory_seq_snap_begin / _end / llama_memory_set_state_write_pos_cap
+    virtual bool seq_snap_begin(llama_seq_id seq_id, uint32_t n_back) { (void) seq_id; (void) n_back; return false; }
+    virtual void seq_snap_end  (llama_seq_id seq_id) { (void) seq_id; }
+    virtual bool set_state_write_pos_cap(llama_pos cap) { (void) cap; return false; }
 
     virtual llama_pos seq_pos_min(llama_seq_id seq_id) const = 0;
     virtual llama_pos seq_pos_max(llama_seq_id seq_id) const = 0;

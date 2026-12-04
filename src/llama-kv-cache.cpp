@@ -19,6 +19,14 @@
 #include <map>
 #include <stdexcept>
 #include <unordered_map>
+#ifdef __linux__
+#include <unistd.h>
+#endif
+
+static int kv_env(const char * name) {
+    const char * value = getenv(name);
+    return value ? atoi(value) : 0;
+}
 
 static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
@@ -423,7 +431,9 @@ llama_kv_cache::llama_kv_cache(
                 t->buffer = buf; // set dummy buffer for KV cache so that the backend scheduler won't try to allocate it
             }
         } else {
-            buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft); // real buffer
+            buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(),
+                kv_env("LLAMA_KV_LAZY") >= 1 && buft == ggml_backend_cpu_buffer_type() ?
+                ggml_backend_cpu_lazy_buffer_type() : buft); // real buffer
         }
         if (!buf) {
             throw std::runtime_error("failed to allocate buffer for kv cache");
@@ -431,8 +441,15 @@ llama_kv_cache::llama_kv_cache(
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
 
-        ggml_backend_buffer_clear(buf, 0);
+        if (ggml_backend_buffer_get_type(buf) != ggml_backend_cpu_lazy_buffer_type()) {
+            ggml_backend_buffer_clear(buf, 0);
+        }
         ctxs_bufs.emplace_back(std::move(ctx), buf);
+    }
+
+    if (kv_env("LLAMA_KV_LAZY") > 0) {
+        const auto usage = get_kv_accounting();
+        LLAMA_LOG_INFO("%s: KV reserved = %zu bytes, live cells = %zu bytes\n", __func__, usage.reserved_bytes, usage.live_cell_bytes);
     }
 
     // Allocate persistent k_mean buffers separately from ctxs_bufs so llama_kv_cache::clear(true)
@@ -575,10 +592,34 @@ llama_kv_cache::llama_kv_cache(
     debug = LLAMA_KV_CACHE_DEBUG ? atoi(LLAMA_KV_CACHE_DEBUG) : 0;
 }
 
+llama_kv_cache::kv_accounting llama_kv_cache::get_kv_accounting() const {
+    kv_accounting result{};
+    for (const auto & entry : ctxs_bufs) result.reserved_bytes += ggml_backend_buffer_get_size(entry.second.get());
+    for (const auto & layer : layers) {
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            for (auto * tensor : { layer.k_stream[s], layer.v_stream[s] }) {
+                if (tensor && v_cells[s].size()) {
+                    result.live_cell_bytes += ggml_nbytes(tensor) / v_cells[s].size() * v_cells[s].get_used();
+                }
+            }
+        }
+    }
+    return result;
+}
+
+void llama_kv_cache::set_affine_chunk(uint32_t n) {
+    // unified (single stream) and shared by more than one sequence only; otherwise legacy first-fit
+    affine.init(n > 0 && n_stream == 1 && n_seq_max > 1 ? n : 0);
+}
+
 void llama_kv_cache::clear(bool data) {
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
+    }
+
+    if (affine.enabled()) {
+        affine.reset_all();
     }
 
     for (auto & [_, st] : lsa_states) {
@@ -587,7 +628,22 @@ void llama_kv_cache::clear(bool data) {
 
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
-            ggml_backend_buffer_clear(buf.get(), 0);
+            bool cleared = false;
+#ifdef __linux__
+            if ((kv_env("LLAMA_KV_LAZY") >= 2 || kv_env("LLAMA_KV_RELEASE") >= 1) &&
+                ggml_backend_buffer_get_type(buf.get()) == ggml_backend_cpu_lazy_buffer_type()) {
+                const size_t size = ggml_backend_buffer_get_size(buf.get());
+                const long page = sysconf(_SC_PAGESIZE);
+                if (page > 0) {
+                    const size_t interior = size / (size_t) page * (size_t) page;
+                    if (interior && ggml_backend_cpu_buffer_madvise_dontneed(buf.get(), 0, size) == interior) {
+                        memset((char *) ggml_backend_buffer_get_base(buf.get()) + interior, 0, size - interior);
+                        cleared = true;
+                    }
+                }
+            }
+#endif
+            if (!cleared) ggml_backend_buffer_clear(buf.get(), 0);
         }
         if (observer) {
             observer->on_invalidate_all();
@@ -609,6 +665,15 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 
     if (p1 < 0) {
         p1 = std::numeric_limits<llama_pos>::max();
+    }
+
+    if (affine.enabled()) {
+        const bool all = p0 == 0 && p1 == std::numeric_limits<llama_pos>::max();
+        if (seq_id >= 0) {
+            all ? affine.reset(seq_id) : affine.rewind(seq_id);
+        } else {
+            all ? affine.reset_all() : affine.rewind_all();
+        }
     }
 
     if (seq_id >= 0) {
@@ -660,6 +725,33 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         }
     }
 
+    if (kv_env("LLAMA_KV_RELEASE") >= 1) {
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            if (seq_id >= 0 && s != seq_to_stream[seq_id]) continue;
+            const auto & cells = v_cells[s];
+            const bool empty = cells.get_used() == 0;
+            if (!empty && (v_trans || head_major)) continue;
+            for (const auto & layer : layers) {
+                for (auto * tensor : { layer.k_stream[s], layer.v_stream[s] }) {
+                    if (!tensor || !tensor->data || !tensor->buffer) continue;
+                    auto * buf = tensor->buffer;
+                    if (ggml_backend_buffer_get_type(buf) != ggml_backend_cpu_lazy_buffer_type()) continue;
+                    const size_t offset = (char *) tensor->data - (char *) ggml_backend_buffer_get_base(buf);
+                    if (empty) {
+                        ggml_backend_cpu_buffer_madvise_dontneed(buf, offset, ggml_nbytes(tensor));
+                    } else {
+                        uint32_t i = 0;
+                        while (i < cells.size()) {
+                            if (!cells.is_empty(i)) { ++i; continue; }
+                            const uint32_t begin = i;
+                            while (i < cells.size() && cells.is_empty(i)) ++i;
+                            ggml_backend_cpu_buffer_madvise_dontneed(buf, offset + begin*tensor->nb[1], (i - begin)*tensor->nb[1]);
+                        }
+                    }
+                }
+            }
+        }
+    }
     return true;
 }
 
@@ -1324,6 +1416,22 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
         if (n_tokens > cells.size()) {
             LLAMA_LOG_ERROR("%s: n_tokens = %d > size = %u\n", __func__, n_tokens, cells.size());
             return { };
+        }
+
+        // KPF-32: sequence-affine chunk placement (unified KV, n_seq_max > 1, single-sequence ubatch);
+        // on failure (fragmented / near capacity) fall through to the unchanged first-fit search below
+        if (affine.enabled() && n_stream == 1 && ubatch.n_seqs_unq == 1) {
+            bool single = true;
+            for (uint32_t i = 0; i < n_tokens; ++i) {
+                if (ubatch.n_seq_id[i] != 1 || ubatch.seq_id[i][0] != seq_id) {
+                    single = false;
+                    break;
+                }
+            }
+            if (single && affine.find(cells, seq_id, n_tokens, cont, res.idxs[s])) {
+                continue;
+            }
+            res.idxs[s].clear();
         }
 
         uint32_t n_tested = 0;

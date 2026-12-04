@@ -316,8 +316,14 @@ struct MulMat {
             case GGML_TYPE_IQ2_XXS:
             case GGML_TYPE_IQ2_XS:
             case GGML_TYPE_IQ2_S:
-            case GGML_TYPE_IQ3_XXS:
-                return type;
+            case GGML_TYPE_IQ3_XXS: {
+                // NEW-6(b): opt-in (default OFF) Q8_K_R16 repack for IQ2/IQ3_XXS families.
+                static const bool iq23_repack_on = []() {
+                    const char * s = std::getenv("GGML_IQK_IQ23_REPACK");
+                    return (s != nullptr && s[0] != '\0' && std::atoi(s) != 0);
+                }();
+                return (iq23_repack_on && nrc_y >= 32) ? q8_k_type : type;
+            }
             case GGML_TYPE_IQ1_S  : return nrc_y >= 32 ? q8_k_type : type;
             case GGML_TYPE_IQ1_M  : return nrc_y >= 32 ? q8_k_type : type;
             case GGML_TYPE_Q2_K   : return nrc_y >= 32 ? q8_k_type : type;

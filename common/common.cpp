@@ -1704,6 +1704,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.op_offload        = !params.no_op_offload;
     cparams.swa_full          = params.swa_full;
     cparams.kv_unified        = params.kv_unified;
+    cparams.kv_affine_chunk   = params.kv_affine_chunk;
     if (params.speculative.tree_seqs_per_slot() > 1) {
         // AK-DTREE-1: alternative tree paths are extra sequences of the target context; fork/promote use the
         // shared-cell seq_cp of a unified KV cache (a per-stream seq_cp would copy the whole stream every round)

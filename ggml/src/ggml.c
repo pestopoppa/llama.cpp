@@ -6692,6 +6692,18 @@ struct ggml_tensor * ggml_gated_delta_net(
     return ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, NULL, NULL, NULL, NULL, K, false);
 }
 
+void ggml_gated_delta_net_set_raw_gates(struct ggml_tensor * dst, struct ggml_tensor * ssm_a, struct ggml_tensor * ssm_dt) {
+    GGML_ASSERT(dst->op == GGML_OP_GATED_DELTA_NET);
+    GGML_ASSERT(dst->src[6] == NULL && dst->src[8] == NULL && dst->src[9] == NULL);
+    GGML_ASSERT(dst->src[3]->ne[0] == 1);
+    GGML_ASSERT(ssm_a->type == GGML_TYPE_F32 && ssm_dt->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(ssm_a) && ggml_is_contiguous(ssm_dt));
+    GGML_ASSERT(ggml_nelements(ssm_a) == dst->src[2]->ne[1] && ggml_nelements(ssm_dt) == dst->src[2]->ne[1]);
+    ggml_set_op_params_i32(dst, 4, 1);
+    dst->src[8] = ssm_a;
+    dst->src[9] = ssm_dt;
+}
+
 void ggml_gated_delta_net_set_snap_dst(
         struct ggml_tensor  * gdn,
         struct ggml_tensor  * snap_dst) {

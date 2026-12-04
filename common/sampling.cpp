@@ -14,6 +14,7 @@
 #include <cctype>
 #include <climits>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <unordered_map>
@@ -1228,6 +1229,92 @@ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl) {
 }
 
 // helpers
+
+bool common_spec_pit_diag_enabled() {
+    static const bool enabled = [] {
+        const char * e = getenv("LLAMA_SPEC_PIT_DIAG");
+        return e != nullptr && e[0] != '\0' && !(e[0] == '0' && e[1] == '\0');
+    }();
+    return enabled;
+}
+
+bool common_sampler_compute_pit(const llama_token_data_array * cur_p, llama_token sampled_id, float * out_prob, float * out_sum_smaller) {
+    if (cur_p == nullptr || cur_p->data == nullptr || cur_p->size == 0) {
+        return false;
+    }
+    const size_t n = cur_p->size;
+
+    // are the .p fields already a probability distribution?
+    bool   use_p = true;
+    double p_sum = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const float p = cur_p->data[i].p;
+        if (!std::isfinite(p) || p < 0.0f) {
+            use_p = false;
+            break;
+        }
+        p_sum += p;
+    }
+    if (use_p && !(std::fabs(p_sum - 1.0) < 1e-3)) {
+        use_p = false;
+    }
+
+    // probabilities in double (renormalized p, or exact softmax of the logits)
+    std::vector<double> prob(n);
+    if (use_p) {
+        for (size_t i = 0; i < n; ++i) {
+            prob[i] = (double) cur_p->data[i].p / p_sum;
+        }
+    } else {
+        double l_max = -INFINITY;
+        for (size_t i = 0; i < n; ++i) {
+            l_max = std::max(l_max, (double) cur_p->data[i].logit);
+        }
+        if (!std::isfinite(l_max)) {
+            return false;
+        }
+        double z = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            const double l = cur_p->data[i].logit;
+            prob[i] = std::isfinite(l) ? std::exp(l - l_max) : 0.0;
+            z += prob[i];
+        }
+        for (size_t i = 0; i < n; ++i) {
+            prob[i] /= z;
+        }
+    }
+
+    size_t k = n;
+    for (size_t i = 0; i < n; ++i) {
+        if (cur_p->data[i].id == sampled_id) {
+            k = i;
+            break;
+        }
+    }
+    if (k == n) {
+        return false;
+    }
+
+    const double p_tok = prob[k];
+    double smaller = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        if (i == k) {
+            continue;
+        }
+        // strict total order: by probability, then by token id
+        if (prob[i] < p_tok || (prob[i] == p_tok && cur_p->data[i].id < sampled_id)) {
+            smaller += prob[i];
+        }
+    }
+
+    if (out_prob) {
+        *out_prob = (float) p_tok;
+    }
+    if (out_sum_smaller) {
+        *out_sum_smaller = (float) std::min(smaller, 1.0);
+    }
+    return true;
+}
 
 llama_token_data_array * common_sampler_get_candidates(struct common_sampler * gsmpl, bool do_sort) {
     const auto tm = gsmpl->tm();

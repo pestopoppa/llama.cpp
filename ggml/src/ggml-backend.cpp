@@ -24,6 +24,11 @@
 #include <unordered_set>
 #include <vector>
 
+#ifdef __linux__
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 #ifdef __APPLE__
 #include <sys/types.h>
 #include <sys/sysctl.h>
@@ -2498,6 +2503,89 @@ ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type(void) {
     };
 
     return &ggml_backend_cpu_buffer_type;
+}
+
+struct ggml_backend_cpu_lazy_context {
+    void * base;
+    size_t mmap_size;
+    size_t req_size;
+    bool is_mmap;
+};
+
+static void * ggml_backend_cpu_lazy_get_base(ggml_backend_buffer_t buffer) {
+    return static_cast<ggml_backend_cpu_lazy_context *>(buffer->context)->base;
+}
+
+static void ggml_backend_cpu_lazy_free(ggml_backend_buffer_t buffer) {
+    auto * ctx = static_cast<ggml_backend_cpu_lazy_context *>(buffer->context);
+#ifdef __linux__
+    if (ctx->is_mmap) {
+        munmap(ctx->base, ctx->mmap_size);
+    } else
+#endif
+    {
+        ggml_aligned_free(ctx->base, ctx->req_size);
+    }
+    delete ctx;
+}
+
+static void ggml_backend_cpu_lazy_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+    memset(ggml_backend_cpu_lazy_get_base(buffer), value, buffer->size);
+}
+
+static ggml_backend_buffer_t ggml_backend_cpu_lazy_alloc(ggml_backend_buffer_type_t buft, size_t size) {
+    auto * ctx = new ggml_backend_cpu_lazy_context{nullptr, 0, size, false};
+#ifdef __linux__
+    const long page = sysconf(_SC_PAGESIZE);
+    if (page > 0 && size <= SIZE_MAX - (size_t) page + 1) {
+        ctx->mmap_size = ((size + page - 1) / page) * page;
+        void * ptr = mmap(nullptr, ctx->mmap_size, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (ptr != MAP_FAILED) {
+            ctx->base = ptr;
+            ctx->is_mmap = true;
+        }
+    }
+#endif
+    if (!ctx->base) {
+        ctx->base = ggml_aligned_malloc(size);
+        if (!ctx->base) { delete ctx; return nullptr; }
+        memset(ctx->base, 0, size);
+    }
+    auto iface = ggml_backend_cpu_buffer_i;
+    iface.free_buffer = ggml_backend_cpu_lazy_free;
+    iface.get_base = ggml_backend_cpu_lazy_get_base;
+    iface.clear = ggml_backend_cpu_lazy_clear;
+    return ggml_backend_buffer_init(buft, iface, ctx, size);
+}
+
+static const char * ggml_backend_cpu_lazy_name(ggml_backend_buffer_type_t) { return "CPU_Lazy"; }
+
+ggml_backend_buffer_type_t ggml_backend_cpu_lazy_buffer_type(void) {
+    static struct ggml_backend_buffer_type type = {
+        { ggml_backend_cpu_lazy_name, ggml_backend_cpu_lazy_alloc,
+          ggml_backend_cpu_buffer_type_get_alignment, nullptr, nullptr, ggml_backend_cpu_buffer_type_is_host },
+        nullptr, nullptr,
+    };
+    return &type;
+}
+
+size_t ggml_backend_cpu_buffer_madvise_dontneed(ggml_backend_buffer_t buffer, size_t offset, size_t size) {
+#ifdef __linux__
+    if (!buffer || buffer->buft != ggml_backend_cpu_lazy_buffer_type() || !buffer->context ||
+        offset > buffer->size || size > buffer->size - offset) return 0;
+    auto * ctx = static_cast<ggml_backend_cpu_lazy_context *>(buffer->context);
+    if (!ctx->is_mmap) return 0;
+    const long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) return 0;
+    const size_t start = (offset + (size_t) page - 1) / (size_t) page * (size_t) page;
+    const size_t end = (offset + size) / (size_t) page * (size_t) page;
+    if (end <= start) return 0;
+    return madvise((char *) ctx->base + start, end - start, MADV_DONTNEED) == 0 ? end - start : 0;
+#else
+    GGML_UNUSED(buffer); GGML_UNUSED(offset); GGML_UNUSED(size);
+    return 0;
+#endif
 }
 
 static const char * ggml_backend_cpu_buffer_from_ptr_type_get_name(ggml_backend_buffer_type_t buft) {
