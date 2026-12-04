@@ -1479,6 +1479,24 @@ bool ggml_cuda_q8_moe_pair_fusion_eligible(
 // + 1-wave64 zero-LDS zero-barrier Q8_0 MoE kernels (q8_moe_m1_w64_preq / q8_moe_m1_hw16_w64_preq).
 // ====================================================================================================
 static constexpr size_t Q8_M1_PREQ_BYTES = 128u * 1024u;
+static constexpr size_t Q8_MOE_PREQ_COUNTER_BYTES = 8u * 16u * sizeof(unsigned);
+
+bool ggml_cuda_q8_moe_preq_emit_enabled() {
+#if defined(GGML_USE_HIP)
+    static const bool enabled = q8m1_env_int("GGML_HIP_Q8_MOE_PREQ_EMIT", 1) != 0;
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+static size_t q8_moe_preq_offset(int nblk, int nvec) {
+    return ggml_cuda_q8_moe_preq_emit_enabled() && nblk == 16 && nvec == 8 ? Q8_M1_PREQ_BYTES : 0;
+}
+
+static size_t q8_moe_preq_alloc_bytes() {
+    return ggml_cuda_q8_moe_preq_emit_enabled() ? 2 * Q8_M1_PREQ_BYTES + Q8_MOE_PREQ_COUNTER_BYTES : Q8_M1_PREQ_BYTES;
+}
 
 bool ggml_cuda_q8_m1_preq_enabled() {
 #if defined(GGML_USE_HIP)
@@ -1506,13 +1524,50 @@ void ggml_cuda_q8_m1_preq_prepare(ggml_backend_cuda_context & ctx, const ggml_cg
             cap != hipStreamCaptureStatusNone) {
         return;
     }
-    CUDA_CHECK(cudaMalloc(&ctx.q8_m1_preq_buf, Q8_M1_PREQ_BYTES));
+    CUDA_CHECK(cudaMalloc(&ctx.q8_m1_preq_buf, q8_moe_preq_alloc_bytes()));
+    if (ggml_cuda_q8_moe_preq_emit_enabled()) {
+        CUDA_CHECK(cudaMemsetAsync((char *) ctx.q8_m1_preq_buf + 2 * Q8_M1_PREQ_BYTES, 0,
+            Q8_MOE_PREQ_COUNTER_BYTES, ctx.stream()));
+    }
 #else
     GGML_UNUSED_VARS(ctx, cgraph);
 #endif
 }
 
 #if defined(GGML_USE_HIP)
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+static __device__ __forceinline__ void q8_moe_preq_quantize(
+        const float4 v, const size_t blk_out, const int i4, const bool write,
+        int32_t * aq, float * ad) {
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    asm volatile(
+        "s_nop 2\n\t"
+        "v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+        "s_nop 2\n\t"
+        "v_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
+        "s_nop 2\n\t"
+        "v_max_f32_dpp %0, %0, %0 row_half_mirror row_mask:0xf bank_mask:0xf bound_ctrl:0"
+        : "+v"(amax));
+    const float d     = amax * (1.0f / 127.0f);
+    const float d_inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    const bool  ok_d  = (d > 0.0f) && isfinite(d) && isfinite(d_inv);
+    int32_t q4 = 0;
+    if (ok_d) {
+        const uint32_t b0 = (uint32_t) (int8_t) (int) rintf(v.x * d_inv) & 0xffu;
+        const uint32_t b1 = (uint32_t) (int8_t) (int) rintf(v.y * d_inv) & 0xffu;
+        const uint32_t b2 = (uint32_t) (int8_t) (int) rintf(v.z * d_inv) & 0xffu;
+        const uint32_t b3 = (uint32_t) (int8_t) (int) rintf(v.w * d_inv) & 0xffu;
+        q4 = (int32_t) (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+    }
+    if (write) {
+        aq[blk_out * 8 + i4] = q4;
+        if (i4 == 0) {
+            ad[blk_out] = ok_d ? d : 0.0f;
+        }
+    }
+}
+#endif
+
 // Quantize n_vecs F32 vectors (nblk * 32 floats each, byte stride vec_stride_bytes) into L2-hot
 // {int32_t aq[n_vecs * nblk_pad * 8], float ad[n_vecs * nblk_pad]} with zero-padded tail blocks
 // [nblk .. nblk_pad-1]. Exact bit-for-bit match to q8m1_quantize_page_lds and q8mf6_direct_m1_nosk.
@@ -1538,30 +1593,7 @@ q8_prequant_vecs_f32(const char * __restrict__ src, const uint32_t vec_stride_by
     }
     const float * y = (const float *) (src + (size_t) vec * (size_t) vec_stride_bytes);
     const float4 v = *(const float4 *) (y + (int64_t) bl * 32 + i4 * 4);
-    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-    asm volatile(
-        "s_nop 2\n\t"
-        "v_max_f32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
-        "s_nop 2\n\t"
-        "v_max_f32_dpp %0, %0, %0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:0\n\t"
-        "s_nop 2\n\t"
-        "v_max_f32_dpp %0, %0, %0 row_half_mirror row_mask:0xf bank_mask:0xf bound_ctrl:0"
-        : "+v"(amax));
-    const float d     = amax * (1.0f / 127.0f);
-    const float d_inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-    const bool  ok_d  = (d > 0.0f) && isfinite(d) && isfinite(d_inv);
-    int32_t q4 = 0;
-    if (ok_d) {
-        const uint32_t b0 = (uint32_t) (int8_t) (int) rintf(v.x * d_inv) & 0xffu;
-        const uint32_t b1 = (uint32_t) (int8_t) (int) rintf(v.y * d_inv) & 0xffu;
-        const uint32_t b2 = (uint32_t) (int8_t) (int) rintf(v.z * d_inv) & 0xffu;
-        const uint32_t b3 = (uint32_t) (int8_t) (int) rintf(v.w * d_inv) & 0xffu;
-        q4 = (int32_t) (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
-    }
-    aq[blk_out * 8 + i4] = q4;
-    if (i4 == 0) {
-        ad[blk_out] = ok_d ? d : 0.0f;
-    }
+    q8_moe_preq_quantize(v, blk_out, i4, true, aq, ad);
 #else
     GGML_UNUSED_VARS(src, vec_stride_bytes, nblk, nblk_pad, aq, ad);
     NO_DEVICE_CODE;
@@ -1576,7 +1608,8 @@ q8_moe_m1_w64_preq(const char * __restrict__ W, const char * __restrict__ W_gate
                    const int nblk, const int nblk_pad, const int N, const uint32_t wbytes, const int n_experts,
                    const int32_t * __restrict__ aq, const float * __restrict__ ad, const int src1_bcast,
                    const int32_t * __restrict__ ids, const int n_used, const uint32_t ids_nb1,
-                   char * dst, const uint32_t dst_nb1, const uint32_t dst_nb2) {
+                   char * dst, const uint32_t dst_nb1, const uint32_t dst_nb2,
+                   int32_t * emit_aq, float * emit_ad, unsigned * emit_count) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
     static_assert((YT == 1 && FUSED_SWIGLU) || (YT == 2 && !FUSED_SWIGLU),
         "q8_moe_m1_w64_preq uses YT=1 for fused SwiGLU (2 rows/wave, 0 spills) and YT=2 for unfused");
@@ -1705,9 +1738,44 @@ q8_moe_m1_w64_preq(const char * __restrict__ W, const char * __restrict__ W_gate
             }
         }
     }
+    if constexpr (FUSED_SWIGLU) {
+        if (emit_aq != nullptr) {
+            const int qb = row0 >> 5;
+            const int cb = slot * 16 + qb;
+            unsigned last = 0;
+            if (lane == 63) {
+                __threadfence();
+                const unsigned ticket = __hip_atomic_fetch_add(emit_count + cb, 1u,
+                    __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+                last = ticket == 31u;
+            }
+            last = __shfl(last, 63);
+            if (last) {
+                const float * o = (const float *) (dst + (size_t) slot * dst_nb1);
+                const int i4 = lane & 7;
+                const int off = qb * 32 + i4 * 4;
+                const float4 v = make_float4(
+                    __hip_atomic_load(o + off + 0, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT),
+                    __hip_atomic_load(o + off + 1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT),
+                    __hip_atomic_load(o + off + 2, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT),
+                    __hip_atomic_load(o + off + 3, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT));
+                const int bl = slot * 32 + qb;
+                q8_moe_preq_quantize(v, bl, i4, lane < 8, emit_aq, emit_ad);
+                if (lane < 8) {
+                    emit_aq[(bl + 16) * 8 + i4] = 0;
+                    if (i4 == 0) {
+                        emit_ad[bl + 16] = 0.0f;
+                    }
+                }
+                if (lane == 63) {
+                    __hip_atomic_store(emit_count + cb, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                }
+            }
+        }
+    }
 #else
     GGML_UNUSED_VARS(W, W_gate, nblk, nblk_pad, N, wbytes, n_experts, aq, ad, src1_bcast,
-        ids, n_used, ids_nb1, dst, dst_nb1, dst_nb2);
+        ids, n_used, ids_nb1, dst, dst_nb1, dst_nb2, emit_aq, emit_ad, emit_count);
     NO_DEVICE_CODE;
 #endif
 }
@@ -1846,10 +1914,14 @@ bool ggml_cuda_q8_m1_preq_claim(
         hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
         if (hipStreamGetCaptureInfo_v2(ctx.stream(), &cap, nullptr, nullptr, nullptr, nullptr) == hipSuccess &&
                 cap == hipStreamCaptureStatusNone) {
-            if (cudaMalloc(&ctx.q8_m1_preq_buf, Q8_M1_PREQ_BYTES) != cudaSuccess) {
+            if (cudaMalloc(&ctx.q8_m1_preq_buf, q8_moe_preq_alloc_bytes()) != cudaSuccess) {
                 (void) cudaGetLastError();
                 ctx.q8_m1_preq_buf = nullptr;
                 return false;
+            }
+            if (ggml_cuda_q8_moe_preq_emit_enabled()) {
+                CUDA_CHECK(cudaMemsetAsync((char *) ctx.q8_m1_preq_buf + 2 * Q8_M1_PREQ_BYTES, 0,
+                    Q8_MOE_PREQ_COUNTER_BYTES, ctx.stream()));
             }
         } else {
             return false;
@@ -1897,6 +1969,7 @@ bool ggml_cuda_q8_m1_preq_ensure(
     if (aq_bytes + ad_bytes > Q8_M1_PREQ_BYTES) {
         return false;
     }
+    const size_t offset = q8_moe_preq_offset(nblk, n_vecs);
     cudaStream_t stream = ctx.stream();
     const bool cache_hit =
         ctx.q8_m1_preq_buf      != nullptr &&
@@ -1916,17 +1989,21 @@ bool ggml_cuda_q8_m1_preq_ensure(
             hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
             if (hipStreamGetCaptureInfo_v2(stream, &cap, nullptr, nullptr, nullptr, nullptr) == hipSuccess &&
                     cap == hipStreamCaptureStatusNone) {
-                if (cudaMalloc(&ctx.q8_m1_preq_buf, Q8_M1_PREQ_BYTES) != cudaSuccess) {
+                if (cudaMalloc(&ctx.q8_m1_preq_buf, q8_moe_preq_alloc_bytes()) != cudaSuccess) {
                     (void) cudaGetLastError();
                     ctx.q8_m1_preq_buf = nullptr;
                     return false;
+                }
+                if (ggml_cuda_q8_moe_preq_emit_enabled()) {
+                    CUDA_CHECK(cudaMemsetAsync((char *) ctx.q8_m1_preq_buf + 2 * Q8_M1_PREQ_BYTES, 0,
+                        Q8_MOE_PREQ_COUNTER_BYTES, stream));
                 }
             } else {
                 return false;
             }
         }
-        int32_t * aq = (int32_t *) ctx.q8_m1_preq_buf;
-        float   * ad = (float *) ((char *) ctx.q8_m1_preq_buf + aq_bytes);
+        int32_t * aq = (int32_t *) ((char *) ctx.q8_m1_preq_buf + offset);
+        float   * ad = (float *) ((char *) ctx.q8_m1_preq_buf + offset + aq_bytes);
         const dim3 grid((unsigned) (nblk_pad >> 5), (unsigned) n_vecs, 1);
         q8_prequant_vecs_f32<<<grid, 256, 0, stream>>>(
             (const char *) src_data, eff_stride, nblk, nblk_pad, aq, ad);
@@ -1945,8 +2022,8 @@ bool ggml_cuda_q8_m1_preq_ensure(
         ctx.q8_m1_preq_stream    = stream;
         ctx.q8_m1_preq_epoch     = ctx.graph_compute_epoch;
     }
-    *out_aq = (const int32_t *) ctx.q8_m1_preq_buf;
-    *out_ad = (const float *) ((const char *) ctx.q8_m1_preq_buf + aq_bytes);
+    *out_aq = (const int32_t *) ((const char *) ctx.q8_m1_preq_buf + offset);
+    *out_ad = (const float *) ((const char *) ctx.q8_m1_preq_buf + offset + aq_bytes);
     if (out_nblk_pad != nullptr) {
         *out_nblk_pad = nblk_pad;
     }
@@ -2059,14 +2136,36 @@ bool ggml_cuda_q8_moe_pair_try(
                     CUDA_CHECK(cudaGetLastError());
                     return true;
                 }
+                int32_t * emit_aq = nullptr;
+                float * emit_ad = nullptr;
+                unsigned * emit_count = nullptr;
+                const bool emit = ggml_cuda_q8_moe_preq_emit_enabled() && sh.fused &&
+                    sh.n_tokens == 1 && sh.n_used == 8 && sh.K == 2048 && N == 512 &&
+                    (((uintptr_t) dst->data & 15u) == 0) && dst->nb[1] >= 512 * sizeof(float) &&
+                    (dst->nb[1] & 15u) == 0;
+                if (emit) {
+                    emit_aq = (int32_t *) ((char *) ctx.q8_m1_preq_buf + Q8_M1_PREQ_BYTES);
+                    emit_ad = (float *) (emit_aq + 8 * 32 * 8);
+                    emit_count = (unsigned *) ((char *) ctx.q8_m1_preq_buf + 2 * Q8_M1_PREQ_BYTES);
+                }
 #define Q8MOE_W64_LAUNCH(Y_, F_, A_) \
                 q8_moe_m1_w64_preq<Y_, F_, A_><<<grid_w64, 64, 0, stream>>>(W, Wg, sh.nblk, nblk_pad, N, wbytes, n_experts, \
                     aq, ad, bcast_i, (const int32_t *) ids->data, (int) sh.n_used, (uint32_t) ids->nb[1], \
-                    (char *) dst->data, (uint32_t) dst->nb[1], (uint32_t) dst->nb[2])
+                    (char *) dst->data, (uint32_t) dst->nb[1], (uint32_t) dst->nb[2], emit_aq, emit_ad, emit_count)
                 if (sh.fused) { if (slc) { Q8MOE_W64_LAUNCH(1, true, 2); } else { Q8MOE_W64_LAUNCH(1, true, 0); } }
                 else          { if (slc) { Q8MOE_W64_LAUNCH(YT, false, 2); } else { Q8MOE_W64_LAUNCH(YT, false, 0); } }
 #undef Q8MOE_W64_LAUNCH
                 CUDA_CHECK(cudaGetLastError());
+                if (emit) {
+                    ctx.q8_m1_preq_src_data = dst->data;
+                    ctx.q8_m1_preq_src_bytes = 7 * dst->nb[1] + 512 * sizeof(float);
+                    ctx.q8_m1_preq_nblk = 16;
+                    ctx.q8_m1_preq_nblk_pad = 32;
+                    ctx.q8_m1_preq_nvec = 8;
+                    ctx.q8_m1_preq_vstride = (uint32_t) dst->nb[1];
+                    ctx.q8_m1_preq_stream = stream;
+                    ctx.q8_m1_preq_epoch = ctx.graph_compute_epoch;
+                }
                 return true;
             }
         }

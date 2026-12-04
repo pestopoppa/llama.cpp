@@ -141,13 +141,49 @@ static void unary_cuda(const T * x, T * dst, const int k, cudaStream_t stream) {
 }
 
 template <float (*op)(float)>
+static __global__ void unary_op_strided_kernel(const char * x, float * dst, const int64_t k,
+        const int64_t ne0, const int64_t ne1, const int64_t ne2,
+        const size_t nb1, const size_t nb2, const size_t nb3) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
+
+    if (i >= k) {
+        return;
+    }
+
+    const int64_t row = i / ne0;
+    const size_t offset = (i % ne0)*sizeof(float) + (row % ne1)*nb1 +
+        ((row / ne1) % ne2)*nb2 + (row / (ne1*ne2))*nb3;
+
+    ggml_cuda_pdl_sync();
+    dst[i] = op(*(const float *)(x + offset));
+}
+
+template <float (*op)(float)>
 void ggml_cuda_op_unary(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const void * src0_d = src0->data;
     void * dst_d = dst->data;
     cudaStream_t stream = ctx.stream();
 
-    GGML_ASSERT(ggml_is_contiguous(src0));
+    if (!ggml_is_contiguous(src0)) {
+        GGML_ASSERT(src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+        GGML_ASSERT(ggml_is_contiguous_rows(src0));
+        GGML_ASSERT(ggml_is_contiguous(dst));
+        GGML_ASSERT(ggml_are_same_shape(src0, dst));
+
+        const int64_t k = ggml_nelements(src0);
+        if (k == 0) {
+            return;
+        }
+        const int64_t num_blocks = (k + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE;
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(
+            (dim3)num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream);
+        ggml_cuda_kernel_launch(unary_op_strided_kernel<op>, launch_params,
+            (const char *)src0_d, (float *)dst_d, k, src0->ne[0], src0->ne[1], src0->ne[2],
+            src0->nb[1], src0->nb[2], src0->nb[3]);
+        return;
+    }
 
     GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16);
     GGML_ASSERT( dst->type == GGML_TYPE_F32 ||  dst->type == GGML_TYPE_F16);

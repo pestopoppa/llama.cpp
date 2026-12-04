@@ -7602,13 +7602,23 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 case GGML_UNARY_OP_EXPM1:
                 case GGML_UNARY_OP_SOFTPLUS:
                 case GGML_UNARY_OP_ELU:
-                case GGML_UNARY_OP_XIELU:
                 case GGML_UNARY_OP_FLOOR:
                 case GGML_UNARY_OP_CEIL:
                 case GGML_UNARY_OP_ROUND:
                 case GGML_UNARY_OP_TRUNC:
-                    // TODO: should become:
-                    //return ggml_is_contiguous_rows(op->src[0]);
+                    {
+                        if (ggml_is_contiguous(op->src[0])) {
+                            return true;
+                        }
+                        static const bool unary_strided = []() {
+                            const char * e = std::getenv("GGML_HIP_UNARY_STRIDED");
+                            return e == nullptr || std::atoi(e) != 0;
+                        }();
+                        return unary_strided && op->src[0]->type == GGML_TYPE_F32 &&
+                            op->type == GGML_TYPE_F32 && ggml_is_contiguous_rows(op->src[0]) &&
+                            ggml_is_contiguous(op);
+                    }
+                case GGML_UNARY_OP_XIELU:
                     return ggml_is_contiguous(op->src[0]);
                 default:
                     return false;
