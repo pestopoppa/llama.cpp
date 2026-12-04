@@ -7187,6 +7187,152 @@ static bool ggml_cpu_sigmoid_mul_avx512_enabled(void) {
     return c == 1;
 }
 
+// OPT-87: GGML_CPU_INKLING_FUSE=1 (default OFF) Inkling-2-Mini convolve() dynamic-conv tap chain:
+//   CONT(transpose(win_l)) -> MUL(reshape(cont), tap_l) -> ADD(out, reshape(mul))  x n_lags
+//   -> ADD(cur, out) -> SCALE(s)  ==> one dispatch (3*K+1 barriers -> 1; K=4: -13/call).
+static bool ggml_cpu_inkling_fuse_enabled(void) {
+    static atomic_int v = -1;
+    int c = atomic_load_explicit(&v, memory_order_relaxed);
+    if (c < 0) {
+        const char * e = getenv("GGML_CPU_INKLING_FUSE");
+        c = (e && atoi(e) == 1) ? 1 : 0;
+        atomic_store_explicit(&v, c, memory_order_relaxed);
+    }
+    return c == 1;
+}
+
+static int ggml_cpu_ink_next_ne(const struct ggml_cgraph * cgraph, int i) {
+    for (++i; i < cgraph->n_nodes; ++i) {
+        if (!ggml_op_is_empty(cgraph->nodes[i]->op)) {
+            return i;
+        }
+    }
+    return cgraph->n_nodes;
+}
+
+static bool ggml_cpu_ink_inner_ok(const struct ggml_cgraph * cgraph, int i) {
+    const struct ggml_tensor * t = cgraph->nodes[i];
+    return ggml_node_get_use_count(cgraph, i) == 1 && (t->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+           (t->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && t->type == GGML_TYPE_F32;
+}
+
+#define GGML_CPU_INK_MAX_LAGS 8
+
+static int ggml_cpu_try_fuse_inkling_dynconv(
+        const struct ggml_cgraph * cgraph, const int node_n,
+        const struct ggml_compute_params * params) {
+    const struct ggml_tensor * head = cgraph->nodes[node_n];
+    if (head->op != GGML_OP_CONT || (ggml_cpu_tiny_solo && params->nth > 1 && ggml_cpu_node_is_solo(head))) {
+        return 0;
+    }
+    const struct ggml_tensor * wins[GGML_CPU_INK_MAX_LAGS];
+    const struct ggml_tensor * taps[GGML_CPU_INK_MAX_LAGS];
+    const struct ggml_tensor * inner[3*GGML_CPU_INK_MAX_LAGS + 1];
+    int n_inner = 0;
+    const struct ggml_tensor * out0 = NULL;
+    const struct ggml_tensor * prev = NULL;
+    int n_lags = 0;
+    int j = node_n;
+    int64_t C = 0, N = 0;
+    while (true) {
+        const struct ggml_tensor * cont = cgraph->nodes[j];
+        if (n_lags >= GGML_CPU_INK_MAX_LAGS || cont->op != GGML_OP_CONT || !ggml_cpu_ink_inner_ok(cgraph, j) ||
+            !cont->src[0] || cont->src[0]->type != GGML_TYPE_F32 || !ggml_is_contiguous(cont) ||
+            !ggml_are_same_shape(cont, cont->src[0]) || cont->ne[3] != 1) {
+            return 0;
+        }
+        const int jm = ggml_cpu_ink_next_ne(cgraph, j);
+        if (jm >= cgraph->n_nodes) return 0;
+        const struct ggml_tensor * mul = cgraph->nodes[jm];
+        const struct ggml_tensor * tap = mul->src[1];
+        if (mul->op != GGML_OP_MUL || !ggml_cpu_ink_inner_ok(cgraph, jm) ||
+            !mul->src[0] || mul->src[0]->op != GGML_OP_RESHAPE || mul->src[0]->src[0] != cont ||
+            !tap || tap->type != GGML_TYPE_F32 || tap->ne[0] != 1 || tap->ne[1] != mul->ne[1] ||
+            tap->ne[2] != mul->ne[2] || tap->ne[3] != 1 || mul->ne[3] != 1 ||
+            mul->ne[0] * mul->ne[1] != cont->ne[0] || mul->ne[2] != cont->ne[1] * cont->ne[2]) {
+            return 0;
+        }
+        const int ja = ggml_cpu_ink_next_ne(cgraph, jm);
+        if (ja >= cgraph->n_nodes) return 0;
+        const struct ggml_tensor * add = cgraph->nodes[ja];
+        if (add->op != GGML_OP_ADD || !ggml_cpu_ink_inner_ok(cgraph, ja) ||
+            !add->src[1] || add->src[1]->op != GGML_OP_RESHAPE || add->src[1]->src[0] != mul ||
+            !add->src[0] || add->ne[0] != cont->ne[0] || add->ne[1] != mul->ne[2] || add->ne[2] != 1 || add->ne[3] != 1) {
+            return 0;
+        }
+        if (n_lags == 0) {
+            out0 = add->src[0];
+            C = add->ne[0];
+            N = add->ne[1];
+            if (out0->type != GGML_TYPE_F32 || !ggml_is_contiguous(out0) || !ggml_are_same_shape(out0, add) ||
+                C % mul->ne[1] != 0) {
+                return 0;
+            }
+        } else if (add->src[0] != prev || cont->ne[1] != wins[0]->ne[1] || tap->ne[1] != taps[0]->ne[1]) {
+            return 0;
+        }
+        wins[n_lags] = cont->src[0];
+        taps[n_lags] = tap;
+        inner[n_inner++] = cont;
+        inner[n_inner++] = mul;
+        inner[n_inner++] = add;
+        prev = add;
+        n_lags++;
+        j = ggml_cpu_ink_next_ne(cgraph, ja);
+        if (j >= cgraph->n_nodes) return 0;
+        if (cgraph->nodes[j]->op != GGML_OP_CONT) {
+            break;
+        }
+    }
+    const struct ggml_tensor * fa = cgraph->nodes[j];
+    if (n_lags < 2 || fa->op != GGML_OP_ADD || !ggml_cpu_ink_inner_ok(cgraph, j) ||
+        !(fa->src[0] == prev || fa->src[1] == prev) || fa->src[0] == fa->src[1]) {
+        return 0;
+    }
+    const struct ggml_tensor * cur = fa->src[0] == prev ? fa->src[1] : fa->src[0];
+    const int js = ggml_cpu_ink_next_ne(cgraph, j);
+    if (js >= cgraph->n_nodes) return 0;
+    struct ggml_tensor * sc = cgraph->nodes[js];
+    float s = 1.0f, bias = 0.0f;
+    if (sc->op != GGML_OP_SCALE || sc->src[0] != fa || sc->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(sc) || !ggml_are_same_shape(sc, fa) ||
+        !cur || cur->type != GGML_TYPE_F32 || !ggml_is_contiguous(cur) || !ggml_are_same_shape(cur, fa) ||
+        (sc->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+        return 0;
+    }
+    memcpy(&s,    (const float *) sc->op_params + 0, sizeof(float));
+    memcpy(&bias, (const float *) sc->op_params + 1, sizeof(float));
+    if (bias != 0.0f) {
+        return 0;
+    }
+    inner[n_inner++] = fa;
+    // empty views of fused intermediates must have no consumer outside the chain
+    for (int k = node_n; k < js; ++k) {
+        const struct ggml_tensor * t = cgraph->nodes[k];
+        if (!ggml_op_is_empty(t->op)) continue;
+        for (int q = 0; q < n_inner; ++q) {
+            if (t->src[0] == inner[q] || t->view_src == inner[q]) {
+                if (ggml_node_get_use_count(cgraph, k) != 1 || (t->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+                    return 0;
+                }
+            }
+        }
+    }
+    // aliasing: windows/taps are read across rows -> strictly disjoint from dst; out0/cur elementwise
+    for (int l = 0; l < n_lags; ++l) {
+        if (ggml_cpu_mm_ranges_overlap(sc, wins[l]) || ggml_cpu_mm_ranges_overlap(sc, taps[l])) {
+            return 0;
+        }
+    }
+    if ((sc->data != out0->data && ggml_cpu_mm_ranges_overlap(sc, out0)) ||
+        (sc->data != cur->data  && ggml_cpu_mm_ranges_overlap(sc, cur))) {
+        return 0;
+    }
+    GGML_UNUSED(C); GGML_UNUSED(N);
+    ggml_compute_forward_ink2_dynconv_fused(params, out0, cur, wins, taps, n_lags, sc, s);
+    return js - node_n;
+}
+
 static int ggml_cpu_try_fuse_ops(
         const struct ggml_cgraph * cgraph,
         const int node_n,
@@ -7316,6 +7462,14 @@ static int ggml_cpu_try_fuse_ops(
                 !ggml_cpu_mm_ranges_overlap(node, out->src[3])) {
             ggml_compute_forward_dsv4_hc_post_add(params, out);
             return 1;
+        }
+    }
+
+    // OPT-87: Inkling-2-Mini dynamic-conv tap chain (GGML_CPU_INKLING_FUSE=1, default OFF)
+    if (node->op == GGML_OP_CONT && ggml_cpu_inkling_fuse_enabled()) {
+        const int n = ggml_cpu_try_fuse_inkling_dynconv(cgraph, node_n, params);
+        if (n > 0) {
+            return n;
         }
     }
 

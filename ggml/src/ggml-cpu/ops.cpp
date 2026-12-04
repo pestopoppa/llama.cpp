@@ -21510,3 +21510,89 @@ void ggml_compute_forward_hc_mixes_norm_fused(
         }
     }
 }
+
+// OPT-87 (GGML_CPU_INKLING_FUSE=1, default OFF): Inkling-2-Mini convolve() dynamic tap chain
+//   out = out0; for l: out = ADD(out, MUL(CONT(transpose(window_l)), tap_l)); dst = SCALE(ADD(cur, out), s)
+// as one dispatch. Same per-element op order as the unfused graph (no FMA contraction) -> bit-exact.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
+void ggml_compute_forward_ink2_dynconv_fused(
+        const ggml_compute_params * params,
+        const ggml_tensor * out0,
+        const ggml_tensor * cur,
+        const ggml_tensor * const * wins,
+        const ggml_tensor * const * taps,
+        int n_lags,
+        ggml_tensor * dst,
+        float s) {
+
+    const int64_t C   = dst->ne[0];
+    const int64_t N   = dst->ne[1];
+    const int64_t nt  = wins[0]->ne[1];
+    const int64_t H   = taps[0]->ne[1];
+    const int64_t hd  = C / H;
+    const int64_t ncb = (C + 15) / 16;
+
+    const int64_t total = N * ncb;
+    const int64_t per   = (total + params->nth - 1) / params->nth;
+    const int64_t w0    = MIN(total, per * params->ith);
+    const int64_t w1    = MIN(total, w0 + per);
+
+    const float * o0p = (const float *) out0->data;
+    const float * cp  = (const float *) cur->data;
+    float       * yp  = (float *)       dst->data;
+
+#if defined(__AVX512F__)
+    const __m512 vs = _mm512_set1_ps(s);
+    bool vec_ok = (hd % 16) == 0;
+    for (int l = 0; l < n_lags; ++l) {
+        vec_ok = vec_ok && (wins[l]->nb[0] % sizeof(float)) == 0 && (int64_t) (wins[l]->nb[0] / sizeof(float)) * 15 < INT32_MAX;
+    }
+#endif
+
+    for (int64_t w = w0; w < w1; ++w) {
+        const int64_t n  = w / ncb;
+        const int64_t c0 = (w % ncb) * 16;
+        const int64_t c1 = MIN(C, c0 + 16);
+        const int64_t t  = n % nt;
+        const int64_t sq = n / nt;
+        const float * o0r = o0p + n * C;
+        const float * cr  = cp  + n * C;
+        float       * yr  = yp  + n * C;
+#if defined(__AVX512F__)
+        if (vec_ok && c1 - c0 == 16) {
+            __m512 acc = _mm512_loadu_ps(o0r + c0);
+            const int64_t h = c0 / hd;
+            for (int l = 0; l < n_lags; ++l) {
+                const ggml_tensor * wl = wins[l];
+                const char  * wb  = (const char *) wl->data + c0 * wl->nb[0] + t * wl->nb[1] + sq * wl->nb[2];
+                const int     stf = (int) (wl->nb[0] / sizeof(float));
+                const __m512i idx = _mm512_mullo_epi32(_mm512_setr_epi32(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15), _mm512_set1_epi32(stf));
+                const __m512  wv  = _mm512_i32gather_ps(idx, (const float *) wb, 4);
+                const float   tv  = *(const float *) ((const char *) taps[l]->data + h * taps[l]->nb[1] + n * taps[l]->nb[2]);
+                acc = _mm512_add_ps(acc, _mm512_mul_ps(wv, _mm512_set1_ps(tv)));
+            }
+            _mm512_storeu_ps(yr + c0, _mm512_mul_ps(_mm512_add_ps(_mm512_loadu_ps(cr + c0), acc), vs));
+            continue;
+        }
+#endif
+        for (int64_t c = c0; c < c1; ++c) {
+            float acc = o0r[c];
+            const int64_t h = c / hd;
+            for (int l = 0; l < n_lags; ++l) {
+                const ggml_tensor * wl = wins[l];
+                const float wv = *(const float *) ((const char *) wl->data + c * wl->nb[0] + t * wl->nb[1] + sq * wl->nb[2]);
+                const float tv = *(const float *) ((const char *) taps[l]->data + h * taps[l]->nb[1] + n * taps[l]->nb[2]);
+                const float pr = wv * tv;
+                acc = acc + pr;
+            }
+            const float sm = cr[c] + acc;
+            yr[c] = sm * s;
+        }
+    }
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif
