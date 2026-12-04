@@ -610,8 +610,9 @@ static bool ggml_cpu_unary_exp_avx512_enabled() {
 
 #define OPT161_ROWFN(name, VEXPR)                                           \
 static void name(const int n, float * y, const float * x) {                 \
-    int i = 0;                                                              \
-    for (; i + 16 <= n; i += 16) {                                          \
+    if (n <= 0) { return; }                                                 \
+    int64_t i = 0;                                                          \
+    for (; i <= (int64_t) n - 16; i += 16) {                                \
         const __m512 v = _mm512_loadu_ps(x + i);                            \
         _mm512_storeu_ps(y + i, VEXPR);                                     \
     }                                                                       \
