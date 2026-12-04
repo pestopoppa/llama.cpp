@@ -178,6 +178,28 @@ common_chat_msg task_result_state::update_chat_msg(
         bool is_partial,
         std::vector<common_chat_msg_diff> & diffs,
         bool filter_tool_calls) {
+    // OPT-245: O(delta) fast path for the pure-content parser (no PEG parser definition => content(rest), no generation
+    // prompt): the parse result is exactly {role=assistant, content=generated_text}, so appending the delta and emitting
+    // it as the content diff is identical to the full re-parse + compute_diffs. Final (non-partial) parse always runs.
+    if (is_partial && !text_added.empty() && server_fast_stream_scan_enabled() &&
+            chat_parser_params.parser.empty() && chat_parser_params.generation_prompt.empty() &&
+            chat_msg.tool_calls.empty() && chat_msg.reasoning_content.empty() &&
+            chat_msg_visible.tool_calls.empty() && chat_msg_visible.reasoning_content.empty() &&
+            chat_msg.content.size() == generated_text.size() && chat_msg_visible.content.size() == generated_text.size() &&
+            (generated_text.empty() || chat_msg.role == "assistant")) {
+        generated_text += text_added;
+        chat_msg.role = "assistant";
+        chat_msg.content += text_added;
+        chat_msg_visible.role = "assistant";
+        chat_msg_visible.content += text_added;
+        if (!filter_tool_calls) {
+            diffs.clear();  // mirror `diffs = std::move(all_diffs)` of the slow path
+        }
+        common_chat_msg_diff d;
+        d.content_delta = text_added;
+        diffs.push_back(std::move(d));
+        return chat_msg;
+    }
     generated_text += text_added;
     auto msg_prv_copy = chat_msg_visible;
     //SRV_DBG("Parsing chat message: %s\n", generated_text.c_str());

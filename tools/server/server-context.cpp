@@ -1054,7 +1054,7 @@ struct server_slot {
         return timings;
     }
 
-    size_t find_stopping_strings(const std::string & text, const size_t last_token_size, bool is_full_stop) {
+    size_t find_stopping_strings(std::string_view text, const size_t last_token_size, bool is_full_stop) {
         GGML_ASSERT(task);
 
         size_t stop_pos = std::string::npos;
@@ -2924,7 +2924,17 @@ private:
         if (!incomplete) {
             size_t pos = std::min(slot.n_sent_text, slot.generated_text.size());
 
-            const std::string str_test = slot.generated_text.substr(pos);
+            // OPT-245: with LLAMA_SERVER_FAST_STREAM_SCAN=1 scan a zero-copy view of the unsent tail. find_stopping_strings
+            // only inspects the last (word + last_token) bytes (full stop) / last word bytes (partial stop), so the
+            // result is identical to scanning the copied substring, but without the O(unsent) heap copy per token.
+            std::string str_test_copy;
+            std::string_view str_test;
+            if (server_fast_stream_scan_enabled()) {
+                str_test = std::string_view(slot.generated_text).substr(pos);
+            } else {
+                str_test_copy = slot.generated_text.substr(pos);
+                str_test      = str_test_copy;
+            }
             bool send_text = true;
 
             size_t stop_pos = slot.find_stopping_strings(str_test, token_str.size(), true);

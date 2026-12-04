@@ -1,3 +1,5 @@
+#include <atomic>
+#include <cstdlib>
 #include "common.h"
 #include "download.h"
 #include "log.h"
@@ -743,6 +745,17 @@ llama_tokens tokenize_mixed(const llama_vocab * vocab, const json & json_prompt,
     }
 
     return prompt_tokens;
+}
+
+bool server_fast_stream_scan_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("LLAMA_SERVER_FAST_STREAM_SCAN");
+        v = (e && atoi(e) == 1) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
 }
 
 size_t validate_utf8(const std::string& text) {
