@@ -25,6 +25,20 @@ static bool kv_seq_rm_fast_enabled() {
     int value = enabled.load(std::memory_order_relaxed);
     if (value < 0) {
         const char * env = std::getenv("LLAMA_KV_SEQ_RM_FAST");
+        const char * env2 = std::getenv("LLAMA_KV_FAST_ROLLBACK"); // OPT-215 implies recent-cell tracking
+        value = (env && std::strcmp(env, "1") == 0) || (env2 && std::strcmp(env2, "1") == 0) ? 1 : 0;
+        enabled.store(value, std::memory_order_relaxed);
+    }
+    return value == 1;
+}
+
+// OPT-215: keep recent-cell tracking alive across ring overwrites / seq_rm(-1) and serve
+// partial (mid-range) rollbacks from it; falls back to the exact full scan otherwise
+static bool kv_fast_rollback_enabled() {
+    static std::atomic<int> enabled {-1};
+    int value = enabled.load(std::memory_order_relaxed);
+    if (value < 0) {
+        const char * env = std::getenv("LLAMA_KV_FAST_ROLLBACK");
         value = env && std::strcmp(env, "1") == 0 ? 1 : 0;
         enabled.store(value, std::memory_order_relaxed);
     }
@@ -663,6 +677,36 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
                 }
                 return true;
             }
+            // OPT-215: partial rollback (p1 <= pos_max): every cell of seq_id with pos >= front.pos is tracked
+            if (kv_fast_rollback_enabled() && recent != recent_cells.end() && !recent->second.empty() &&
+                    p0 >= recent->second.front().pos) {
+                auto & entries = recent->second;
+                bool valid = true;
+                for (const auto & e : entries) {
+                    if (!cells.seq_has(e.idx, seq_id) || cells.pos_get(e.idx) != e.pos) {
+                        valid = false;
+                        break;
+                    }
+                }
+                if (valid) {
+                    size_t w = 0;
+                    for (size_t r = 0; r < entries.size(); ++r) {
+                        const auto e = entries[r];
+                        if (e.pos >= p0 && e.pos < p1) {
+                            if (cells.seq_rm(e.idx, seq_id)) {
+                                new_head = std::min(new_head, e.idx);
+                            }
+                        } else {
+                            entries[w++] = e;
+                        }
+                    }
+                    entries.resize(w);
+                    if (new_head < head) {
+                        head = new_head;
+                    }
+                    return true;
+                }
+            }
             recent_cells.clear();
         }
 
@@ -683,7 +727,18 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
             head = new_head;
         }
     } else {
-        if (kv_seq_rm_fast_enabled()) {
+        if (kv_fast_rollback_enabled()) {
+            // OPT-215: removed cells simply disappear; surviving tracked entries stay exact
+            for (auto & [_, entries] : recent_cells) {
+                size_t w = 0;
+                for (size_t r = 0; r < entries.size(); ++r) {
+                    if (!(entries[r].pos >= p0 && entries[r].pos < p1)) {
+                        entries[w++] = entries[r];
+                    }
+                }
+                entries.resize(w);
+            }
+        } else if (kv_seq_rm_fast_enabled()) {
             recent_cells.clear();
         }
         // match any sequence
@@ -1429,14 +1484,27 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
             const auto idx = sinfo.idxs[s][ii];
 
             if (!cells.is_empty(idx)) {
-                if (kv_seq_rm_fast_enabled()) {
-                    overwritten = true;
-                    recent_cells.clear();
-                }
                 assert(cells.seq_count(idx) == 1);
 
                 const llama_seq_id seq_id = cells.seq_get(idx);
                 const llama_pos    pos    = cells.pos_get(idx);
+
+                if (kv_fast_rollback_enabled()) {
+                    // OPT-215: drop only the overwritten cell's entry instead of all tracking
+                    auto it = recent_cells.find(seq_id);
+                    if (it != recent_cells.end()) {
+                        auto & entries = it->second;
+                        for (size_t r = 0; r < entries.size(); ++r) {
+                            if (entries[r].idx == idx) {
+                                entries.erase(entries.begin() + r);
+                                break;
+                            }
+                        }
+                    }
+                } else if (kv_seq_rm_fast_enabled()) {
+                    overwritten = true;
+                    recent_cells.clear();
+                }
 
                 seq_pos_max_rm[seq_id] = std::max(seq_pos_max_rm[seq_id], pos);
 
