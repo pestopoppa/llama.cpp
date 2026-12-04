@@ -9214,7 +9214,9 @@ static void ggml_compute_forward_diag_mask_f32(
         src0->ne[1] >= 32 &&
         dst->nb[0] == sizeof(float) && src0->nb[0] == sizeof(float) &&
         (inplace || (2*(int64_t) n_past < src0->ne[0] && ggml_is_contiguous(dst) && ggml_is_contiguous(src0) &&
-                     ggml_nelements(dst) == ggml_nelements(src0)))) {
+                     ggml_nelements(dst) == ggml_nelements(src0) &&
+                     ((const char *) dst->data + ggml_nbytes(dst) <= (const char *) src0->data ||
+                      (const char *) src0->data + ggml_nbytes(src0) <= (const char *) dst->data)))) {
         // OPT-156: per-row (thread-owned, no barrier) copy of the unmasked prefix, then
         // fill [max(n_past, n_past+j+1), nc) with value using 16-wide stores + masked tail.
         const int64_t nc_ = src0->ne[0];
@@ -12625,6 +12627,8 @@ static void ggml_compute_forward_pad_f32(
         // OPT-156: circular pad as contiguous wrapped-run memcpy per dst row (bit-exact copy).
         static std::atomic<int> opt156_pad_cached{-1};
         if (!params->use_ref && nb00 == sizeof(float) &&
+            ((const char *) dst->data + ggml_nbytes(dst) <= (const char *) src0->data ||
+             (const char *) src0->data + ggml_nbytes(src0) <= (const char *) dst->data) &&
             ggml_opt_enabled(opt156_pad_cached, "GGML_CPU_DIAG_MASK_PAD_AVX512")) {
             const int64_t si0 = ggml_wrap_around(0 - lp0, ne00);
             for (int64_t i3 = 0; i3 < ne3; ++i3) {
