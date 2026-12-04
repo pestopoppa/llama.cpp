@@ -16590,7 +16590,60 @@ static void ggml_compute_forward_ssm_conv_f32(
                 if (contiguous) {
                     ggml_ssm_conv_rows_f32(s + widx[0], ncs, c, nc, x, ir);
                 } else {
-                    for (int i1 = 0; i1 < ir; ++i1) {
+                    int i1 = 0;
+#if defined(__AVX512F__)
+                    // [OPT-93] GGML_CPU_SSM_CONV_TREE_AVX512=1: same mul + fmadd chain as ggml_ssm_conv_rows_f32 (bit-exact)
+                    static std::atomic<int> opt93_env{-1};
+                    int opt93 = opt93_env.load(std::memory_order_relaxed);
+                    if (opt93 < 0) {
+                        const char * e = getenv("GGML_CPU_SSM_CONV_TREE_AVX512");
+                        opt93 = (e && atoi(e) == 1) ? 1 : 0;
+                        opt93_env.store(opt93, std::memory_order_relaxed);
+                    }
+                    if (opt93 == 1 && !params->use_ref && nc == 4 && ncs <= 16 && ir >= 16) {
+                        // per row: masked row load + permute pulls the 4 window taps into the low lane;
+                        // 4x4 transposes then give tap-major vectors for s and c
+                        const __m512i ix  = _mm512_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28, 1, 5, 9, 13, 17, 21, 25, 29);
+                        const __m512i ix2 = _mm512_add_epi32(ix, _mm512_set1_epi32(2));
+                        const __m512i wv  = _mm512_setr_epi32(widx[0], widx[1], widx[2], widx[3], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+                        const __mmask16 lm = (__mmask16) ((1u << ncs) - 1);
+                        auto tr = [&](__m512 r0, __m512 r1, __m512 r2, __m512 r3,
+                                      __m512 & t0, __m512 & t1, __m512 & t2, __m512 & t3) {
+                            const __m512 l01 = _mm512_permutex2var_ps(r0, ix,  r1);
+                            const __m512 h01 = _mm512_permutex2var_ps(r2, ix,  r3);
+                            const __m512 l23 = _mm512_permutex2var_ps(r0, ix2, r1);
+                            const __m512 h23 = _mm512_permutex2var_ps(r2, ix2, r3);
+                            t0 = _mm512_shuffle_f32x4(l01, h01, 0x44);
+                            t1 = _mm512_shuffle_f32x4(l01, h01, 0xEE);
+                            t2 = _mm512_shuffle_f32x4(l23, h23, 0x44);
+                            t3 = _mm512_shuffle_f32x4(l23, h23, 0xEE);
+                        };
+                        for (; i1 + 15 < ir; i1 += 16) {
+                            const float * sb = s + (size_t) i1*ncs;
+                            const float * cb = c + (size_t) i1*4;
+                            __m512 r[4];
+                            for (int q = 0; q < 4; ++q) {
+                                __m512 z = _mm512_castps128_ps512(_mm512_castps512_ps128(
+                                    _mm512_permutexvar_ps(wv, _mm512_maskz_loadu_ps(lm, sb + (size_t) (4*q + 0)*ncs))));
+                                for (int u = 1; u < 4; ++u) {
+                                    const __m128 w = _mm512_castps512_ps128(
+                                        _mm512_permutexvar_ps(wv, _mm512_maskz_loadu_ps(lm, sb + (size_t) (4*q + u)*ncs)));
+                                    z = u == 1 ? _mm512_insertf32x4(z, w, 1) : u == 2 ? _mm512_insertf32x4(z, w, 2) : _mm512_insertf32x4(z, w, 3);
+                                }
+                                r[q] = z;
+                            }
+                            __m512 c0, c1, c2, c3, s0, s1, s2, s3;
+                            tr(_mm512_loadu_ps(cb), _mm512_loadu_ps(cb + 16), _mm512_loadu_ps(cb + 32), _mm512_loadu_ps(cb + 48), c0, c1, c2, c3);
+                            tr(r[0], r[1], r[2], r[3], s0, s1, s2, s3);
+                            __m512 acc = _mm512_mul_ps(s0, c0);
+                            acc = _mm512_fmadd_ps(s1, c1, acc);
+                            acc = _mm512_fmadd_ps(s2, c2, acc);
+                            acc = _mm512_fmadd_ps(s3, c3, acc);
+                            _mm512_storeu_ps(x + i1, acc);
+                        }
+                    }
+#endif
+                    for (; i1 < ir; ++i1) {
                         const float * si = s + i1*ncs;
                         const float * ci = c + i1*nc;
                         float sum = 0.0f;
