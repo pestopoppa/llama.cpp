@@ -7010,11 +7010,75 @@ static int ggml_cpu_moe_wsum_match(const struct ggml_cgraph * cgraph, int node_n
     return j - 1;
 }
 
+// OPT-165 (GGML_CPU_MOE_WSUM_RESIDUAL_FUSE=1, default OFF): fold up to 2 trailing F32 ADD(prev, extra)
+// nodes (shared-expert / residual) into the MOE_WSUM_FOLD epilogue: ((moe_sum + e1) + e2), same order as
+// stock -> bit-identical. Intermediate must have exactly one consumer, not OUTPUT, not a view; extra must
+// match shape, be contiguous, not be a fused node, and not overlap the final dst. Saves 1-2 barriers.
+static atomic_llong ggml_cpu_moe_wsum_resid_hits = 0; // fused executions with >= 1 trailing ADD
+static atomic_llong ggml_cpu_moe_wsum_resid_adds = 0; // trailing ADD nodes folded (== barriers saved)
+
+long long ggml_cpu_moe_wsum_resid_count(void) {
+    return atomic_load_explicit(&ggml_cpu_moe_wsum_resid_hits, memory_order_relaxed);
+}
+long long ggml_cpu_moe_wsum_resid_adds_count(void) {
+    return atomic_load_explicit(&ggml_cpu_moe_wsum_resid_adds, memory_order_relaxed);
+}
+
+static bool ggml_cpu_moe_wsum_resid_enabled(void) {
+    static atomic_int v = -1;
+    int r = atomic_load_explicit(&v, memory_order_relaxed);
+    if (r < 0) {
+        const char * e = getenv("GGML_CPU_MOE_WSUM_RESIDUAL_FUSE");
+        r = (e != NULL && atoi(e) != 0) ? 1 : 0;
+        atomic_store_explicit(&v, r, memory_order_relaxed);
+    }
+    return r != 0;
+}
+
+// returns number of trailing ADDs (0..2) foldable after the fold ending at nodes[last]; fills e[]
+static int ggml_cpu_moe_wsum_resid_match(const struct ggml_cgraph * cgraph, int node_n, int last,
+                                         const struct ggml_tensor * e[2]) {
+    const struct ggml_tensor * M = cgraph->nodes[node_n];
+    const struct ggml_tensor * X = M->src[0];
+    const struct ggml_tensor * w = M->src[1];
+    const struct ggml_tensor * prev = cgraph->nodes[last];
+    int n = 0;
+    for (int j = last + 1; j < cgraph->n_nodes && n < 2; j++) {
+        const struct ggml_tensor * a = cgraph->nodes[j];
+        if ((prev->flags & GGML_TENSOR_FLAG_OUTPUT) || !ggml_node_has_n_uses(cgraph, j - 1, 1)) {
+            break;
+        }
+        if (a->op != GGML_OP_ADD || a->type != GGML_TYPE_F32 || (a->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+            !ggml_are_same_shape(a, prev) || !ggml_is_contiguous(a) || a->data == NULL || a->view_src != NULL) {
+            break;
+        }
+        const struct ggml_tensor * x = a->src[0] == prev ? a->src[1] : (a->src[1] == prev ? a->src[0] : NULL);
+        if (x == NULL || x == prev || x->type != GGML_TYPE_F32 || x->data == NULL || !ggml_are_same_shape(x, a) ||
+            !ggml_is_contiguous(x)) {
+            break;
+        }
+        bool bad = false;
+        for (int q = node_n; q <= j && !bad; q++) {
+            const struct ggml_tensor * f = cgraph->nodes[q];
+            bad = (x == f) || (x->view_src != NULL && x->view_src == f);
+        }
+        // dst must not overlap any input read during the fused pass (X, w, all extras)
+        if (bad || ggml_cpu_mm_ranges_overlap(a, x) || ggml_cpu_mm_ranges_overlap(a, X) ||
+            ggml_cpu_mm_ranges_overlap(a, w) || (n == 1 && ggml_cpu_mm_ranges_overlap(a, e[0]))) {
+            break;
+        }
+        e[n++] = x;
+        prev = a;
+    }
+    return n;
+}
+
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("fp-contract=off")))
 #endif
 static void ggml_cpu_moe_wsum_compute(const struct ggml_compute_params * params, const struct ggml_tensor * M,
-                                      struct ggml_tensor * out) {
+                                      struct ggml_tensor * out, const struct ggml_tensor * e1,
+                                      const struct ggml_tensor * e2) {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
@@ -7037,6 +7101,8 @@ static void ggml_cpu_moe_wsum_compute(const struct ggml_compute_params * params,
         float * o = (float *) ((char *) out->data + t * out->nb[1]);
         const float * x0 = (const float *) ((const char *) X->data + t * X->nb[2]);
         const float w0 = *wt;
+        const float * r1 = e1 ? (const float *) ((const char *) e1->data + t * e1->nb[1]) : NULL;
+        const float * r2 = e2 ? (const float *) ((const char *) e2->data + t * e2->nb[1]) : NULL;
         int64_t i = i0;
 #if defined(__AVX512F__)
         {
@@ -7048,6 +7114,8 @@ static void ggml_cpu_moe_wsum_compute(const struct ggml_compute_params * params,
                     const float wk = *(const float *) ((const char *) wt + k * w->nb[1]);
                     acc = _mm512_add_ps(acc, _mm512_mul_ps(_mm512_loadu_ps(xk + i), _mm512_set1_ps(wk)));
                 }
+                if (r1) { acc = _mm512_add_ps(acc, _mm512_loadu_ps(r1 + i)); }
+                if (r2) { acc = _mm512_add_ps(acc, _mm512_loadu_ps(r2 + i)); }
                 _mm512_storeu_ps(o + i, acc);
             }
         }
@@ -7060,12 +7128,18 @@ static void ggml_cpu_moe_wsum_compute(const struct ggml_compute_params * params,
                 const float p = xk[i] * wk;
                 acc = acc + p;
             }
+            if (r1) { acc = acc + r1[i]; }
+            if (r2) { acc = acc + r2[i]; }
             o[i] = acc;
         }
     }
     if (params->ith == 0) {
         const long long n = atomic_fetch_add_explicit(&ggml_cpu_moe_wsum_fold_hits, 1, memory_order_relaxed) + 1;
         ggml_cpu_lever_witness("moe-wsum-fold", "GGML_MOE_WSUM_FOLD_QUIET", n);
+        if (e1) {
+            atomic_fetch_add_explicit(&ggml_cpu_moe_wsum_resid_hits, 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&ggml_cpu_moe_wsum_resid_adds, e2 ? 2 : 1, memory_order_relaxed);
+        }
     }
 }
 
@@ -8128,8 +8202,11 @@ static int ggml_cpu_try_fuse_ops(
     if (ggml_cpu_moe_wsum_fold && node->op == GGML_OP_MUL) {
         const int last = ggml_cpu_moe_wsum_match(cgraph, node_n);
         if (last > node_n) {
-            ggml_cpu_moe_wsum_compute(params, node, cgraph->nodes[last]);
-            return last - node_n;
+            const struct ggml_tensor * e[2] = { NULL, NULL };
+            const int nr = (!params->use_ref && ggml_cpu_moe_wsum_resid_enabled())
+                               ? ggml_cpu_moe_wsum_resid_match(cgraph, node_n, last, e) : 0;
+            ggml_cpu_moe_wsum_compute(params, node, cgraph->nodes[last + nr], e[0], e[1]);
+            return last + nr - node_n;
         }
     }
 
