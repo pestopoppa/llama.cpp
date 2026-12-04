@@ -2735,7 +2735,7 @@ void ggml_compute_forward_count_equal(
 
 // ggml_compute_forward_repeat
 
-// OPT-101: GGML_CPU_REPEAT_CONCAT_MT=1 (default OFF) multi-threads repeat_f16 / repeat_f32 fallback
+// OPT-101: GGML_CPU_REPEAT_CONCAT_MT=1 (default OFF) multi-threads repeat_f16
 // and concat_any. Pure byte copies into disjoint destinations -> bit-identical to the legacy paths.
 static bool ggml_repeat_concat_mt_enabled(const ggml_compute_params * params) {
     static std::atomic<int> cached{-1};
@@ -2821,11 +2821,6 @@ static void ggml_compute_forward_repeat_f32(
                     (float *) ((char *) src0->data + (          k3)*nb03 + (          k2)*nb02 + (          k1)*nb01) + c0);
         }
 
-        return;
-    }
-
-    if (ggml_repeat_concat_mt_enabled(params)) {
-        ggml_repeat_rows_mt(params, src0, dst, sizeof(float));
         return;
     }
 
