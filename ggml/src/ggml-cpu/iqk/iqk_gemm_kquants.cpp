@@ -1,4 +1,6 @@
 #include "iqk_gemm_kquants.h"
+#include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <atomic>
 #include <cstring>
@@ -1136,6 +1138,192 @@ static void mul_mat_qX_K_q8_2_X4_T(int n, const void * vx, size_t bx, const Data
     }
     if (!meta_tls) delete[] metadata;
 }
+
+#ifdef HAVE_FANCY_SIMD
+// -------------------------------------------------------------------------------------------------
+// OPT-41: GGML_IQK_Q4_K_ZMM_DENSE=1 (default OFF) -- 512-bit AVX-512 VNNI dense Q4_K / Q5_K x Q8_2_X4
+// GEMV/GEMM for ny = 1..8 (ny > 8 is tiled by MulMat::mul_mat_NxM).
+//
+// Lane layout: ZMM m (m = 0..3) holds, in qword k (k = 0..7), elements 8m..8m+7 of sub-block k. With
+// both weights and activations in this layout, every 32-bit lane of all 4 ZMMs belongs to a single
+// sub-block, so the 4 vpdpbusd per (row, block, iy) chain into ONE accumulator and need zero integer
+// horizontal reduction: sub-block k lands in lanes 2k, 2k+1. Weight side: 1 vpermt2q + srlv + and per
+// ZMM (qword k of ZMM m = qs qword 4*(k/2)+m, nibble k%2; Q5_K adds 1 test + 1 masked add for qh).
+// L1d tiling: K is processed in chunks whose reordered activations (<= 24 KiB, on the stack, zero heap)
+// stay L1-resident while being reused across a tile of up to 64 rows; per-(row, iy) partial sums are
+// carried in a 2 KiB stack array. Weights are software-prefetched kPfDist blocks ahead (crossing into
+// the next row of the tile at the chunk end).
+// -------------------------------------------------------------------------------------------------
+static inline bool iqk_q4_k_zmm_dense_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * s = std::getenv("GGML_IQK_Q4_K_ZMM_DENSE");
+        v = (s != nullptr && s[0] != '\0' && std::atoi(s) != 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+struct alignas(64) Q4KZmmDenseAct {
+    __m512i q[4];      // q[m], qword k = sub-block k, elements 8m..8m+7
+    float   dy16[16];  // lane l: dy of sub-block l/2
+    float   my16[16];  // lane 2k: dy*s of sub-block k, odd lanes 0
+};
+
+template <int nrc_y>
+static inline void iqk_q4_k_zmm_dense_prep_act(const Q8<nrc_y, block_q8_2_x4> & q8, int i0, int i1, Q4KZmmDenseAct * act) {
+    const __m512i k_dup = _mm512_set_epi32(7, 7, 6, 6, 5, 5, 4, 4, 3, 3, 2, 2, 1, 1, 0, 0);
+    // Y0 = sub0|sub1, Y1 = sub2|sub3 (4 qwords per sub-block): qword k of ZMM m <- sub-block k qword m
+    const __m512i a_idx = _mm512_set_epi64(12, 8, 4, 0, 12, 8, 4, 0);
+    for (int i = i0; i < i1; ++i) {
+        for (int iy = 0; iy < nrc_y; ++iy) {
+            const block_q8_2_x4 & y0 = q8.y[iy][2 * i + 0];
+            const block_q8_2_x4 & y1 = q8.y[iy][2 * i + 1];
+            const __m512i Y0 = _mm512_loadu_si512((const __m512i *) (y0.qs +  0));
+            const __m512i Y1 = _mm512_loadu_si512((const __m512i *) (y0.qs + 64));
+            const __m512i Y2 = _mm512_loadu_si512((const __m512i *) (y1.qs +  0));
+            const __m512i Y3 = _mm512_loadu_si512((const __m512i *) (y1.qs + 64));
+            Q4KZmmDenseAct & a = act[(size_t) (i - i0) * nrc_y + iy];
+            for (int m = 0; m < 4; ++m) {
+                const __m512i idx = _mm512_add_epi64(a_idx, _mm512_set1_epi64(m));
+                const __m512i lo  = _mm512_permutex2var_epi64(Y0, idx, Y1);
+                const __m512i hi  = _mm512_permutex2var_epi64(Y2, idx, Y3);
+                _mm512_store_si512(a.q + m, _mm512_inserti64x4(lo, _mm512_castsi512_si256(hi), 1));
+            }
+            const __m128i d4_1 = _mm_cvtepu16_epi32(_mm_loadl_epi64((const __m128i *)(y0.d)));
+            const __m128i d4_2 = _mm_cvtepu16_epi32(_mm_loadl_epi64((const __m128i *)(y1.d)));
+            const __m256  dy   = _mm256_castsi256_ps(_mm256_slli_epi32(MM256_SET_M128I(d4_2, d4_1), 16));
+            const __m128i m4_1 = _mm_cvtepi16_epi32(_mm_loadl_epi64((const __m128i *)(y0.d + 4)));
+            const __m128i m4_2 = _mm_cvtepi16_epi32(_mm_loadl_epi64((const __m128i *)(y1.d + 4)));
+            const __m256  my   = _mm256_mul_ps(dy, _mm256_cvtepi32_ps(MM256_SET_M128I(m4_2, m4_1)));
+            _mm512_store_ps(a.dy16, _mm512_permutexvar_ps(k_dup, _mm512_castps256_ps512(dy)));
+            _mm512_store_ps(a.my16, _mm512_maskz_permutexvar_ps(0x5555, k_dup, _mm512_castps256_ps512(my)));
+        }
+    }
+}
+
+template <typename Block, int nrc_y>
+static void mul_mat_q45_K_q8_2_X4_zmm_dense(int n, const void * vx, size_t bx, const DataInfo & info, int nrc_x) {
+    static_assert(nrc_y >= 1 && nrc_y <= 8);
+    constexpr bool is_q5 = std::is_same_v<Block, block_q5_K>;
+    static_assert(is_q5 || std::is_same_v<Block, block_q4_K>);
+    assert(n % QK_K == 0);
+    if (nrc_x <= 0) return;
+    const int nb = n / QK_K;
+
+    Q8<nrc_y, block_q8_2_x4> q8(info);
+
+    constexpr int kActEntries = 64;                                   // 64 * 384 B = 24 KiB (half of Zen5 L1d)
+    constexpr int kChunk      = kActEntries / nrc_y > 0 ? kActEntries / nrc_y : 1;
+    constexpr int kRowTile    = 64;
+    constexpr int kPfDist     = 8;                            // 8 x 144 B ahead: beat 2 on DRAM-bound K=17408 ny=2 (A/B on Zen5)
+    constexpr bool kSplitMin  = nrc_y <= 4;                           // separate min accumulators while registers are plentiful
+    Q4KZmmDenseAct act[kChunk * nrc_y];
+    float part[kRowTile * nrc_y];
+
+    const __m512i z_zero  = _mm512_setzero_si512();
+    const __m512i z_m0f   = _mm512_set1_epi8(0x0f);
+    const __m512i w_shift = _mm512_set_epi64(4, 0, 4, 0, 4, 0, 4, 0);
+    const __m512i w_idx0  = _mm512_set_epi64(12, 12, 8, 8, 4, 4, 0, 0);
+    const __m512i w_one   = _mm512_set1_epi64(1);
+    const __m128i k_sc    = _mm_setr_epi8(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
+    const __m128i k_mn    = _mm_setr_epi8(8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15);
+    [[maybe_unused]] const __m512i z_m10  = _mm512_set1_epi8(0x10);
+    // Q5_K: high bit of sub-block k element p is bit k of qh[p] -> qword k tests bit k of every byte
+    [[maybe_unused]] const __m512i z_hsel = _mm512_set_epi64(
+            (int64_t) 0x8080808080808080ULL, 0x4040404040404040LL, 0x2020202020202020LL, 0x1010101010101010LL,
+            0x0808080808080808LL, 0x0404040404040404LL, 0x0202020202020202LL, 0x0101010101010101LL);
+
+    for (int ix0 = 0; ix0 < nrc_x; ix0 += kRowTile) {
+        const int nx = std::min(kRowTile, nrc_x - ix0);
+        for (int i0 = 0; i0 < nb; i0 += kChunk) {
+            const int i1 = std::min(nb, i0 + kChunk);
+            iqk_q4_k_zmm_dense_prep_act<nrc_y>(q8, i0, i1, act);
+            for (int r = 0; r < nx; ++r) {
+                const Block * x = (const Block *) ((const char *) vx + (size_t) (ix0 + r) * bx);
+                __m512 acc[nrc_y];
+                __m512 accm[kSplitMin ? nrc_y : 1];
+                for (int iy = 0; iy < nrc_y; ++iy) acc[iy] = _mm512_setzero_ps();
+                if constexpr (kSplitMin) for (int iy = 0; iy < nrc_y; ++iy) accm[iy] = _mm512_setzero_ps();
+
+                for (int i = i0; i < i1; ++i) {
+                    {
+                        // next blocks of this row's chunk, then the same chunk of the next row in the tile
+                        const char * pf = nullptr;
+                        if (i + kPfDist < i1) {
+                            pf = (const char *) (x + i + kPfDist);
+                        } else if (r + 1 < nx && i0 + i + kPfDist - i1 < i1) {
+                            pf = (const char *) vx + (size_t) (ix0 + r + 1) * bx + (size_t) (i0 + i + kPfDist - i1) * sizeof(Block);
+                        }
+                        if (pf) {
+                            _mm_prefetch(pf +   0, _MM_HINT_T0);
+                            _mm_prefetch(pf +  64, _MM_HINT_T0);
+                            _mm_prefetch(pf + 128, _MM_HINT_T0);
+                            _mm_prefetch(pf + sizeof(Block) - 1, _MM_HINT_T0);
+                        }
+                    }
+                    const Block & blk = x[i];
+
+                    const __m128i ms  = unpack_q4_scales(blk.scales);
+                    const __m512  wsc = _mm512_mul_ps(_mm512_set1_ps(GGML_FP16_TO_FP32(blk.d)),
+                            _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_shuffle_epi8(ms, k_sc))));
+                    const __m512  wmn = _mm512_mul_ps(_mm512_set1_ps(-GGML_FP16_TO_FP32(blk.dmin)),
+                            _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_shuffle_epi8(ms, k_mn))));
+
+                    __m512i v[4];
+                    {
+                        const __m512i Q0 = _mm512_loadu_si512((const __m512i *) (blk.qs +  0));
+                        const __m512i Q1 = _mm512_loadu_si512((const __m512i *) (blk.qs + 64));
+                        __m512i idx = w_idx0;
+                        for (int m = 0; m < 4; ++m) {
+                            v[m] = _mm512_and_si512(_mm512_srlv_epi64(_mm512_permutex2var_epi64(Q0, idx, Q1), w_shift), z_m0f);
+                            if constexpr (is_q5) {
+                                uint64_t h;
+                                std::memcpy(&h, blk.qh + 8 * m, sizeof(h));
+                                const __mmask64 hm = _mm512_test_epi8_mask(_mm512_set1_epi64((int64_t) h), z_hsel);
+                                v[m] = _mm512_mask_add_epi8(v[m], hm, v[m], z_m10);
+                            }
+                            idx = _mm512_add_epi64(idx, w_one);
+                        }
+                    }
+
+                    const Q4KZmmDenseAct * a = act + (size_t) (i - i0) * nrc_y;
+                    for (int iy = 0; iy < nrc_y; ++iy) {
+                        __m512i s = _mm512_dpbusd_epi32(z_zero, v[0], _mm512_load_si512(a[iy].q + 0));
+                        s = _mm512_dpbusd_epi32(s, v[1], _mm512_load_si512(a[iy].q + 1));
+                        s = _mm512_dpbusd_epi32(s, v[2], _mm512_load_si512(a[iy].q + 2));
+                        s = _mm512_dpbusd_epi32(s, v[3], _mm512_load_si512(a[iy].q + 3));
+                        acc[iy] = _mm512_fmadd_ps(_mm512_mul_ps(wsc, _mm512_load_ps(a[iy].dy16)), _mm512_cvtepi32_ps(s), acc[iy]);
+                        if constexpr (kSplitMin) {
+                            accm[iy] = _mm512_fmadd_ps(wmn, _mm512_load_ps(a[iy].my16), accm[iy]);
+                        } else {
+                            acc[iy]  = _mm512_fmadd_ps(wmn, _mm512_load_ps(a[iy].my16), acc[iy]);
+                        }
+                    }
+                }
+                for (int iy = 0; iy < nrc_y; ++iy) {
+                    if constexpr (kSplitMin) acc[iy] = _mm512_add_ps(acc[iy], accm[iy]);
+                    const float sum = _mm512_reduce_add_ps(acc[iy]);
+                    part[r * nrc_y + iy] = i0 == 0 ? sum : part[r * nrc_y + iy] + sum;
+                }
+            }
+        }
+        for (int r = 0; r < nx; ++r) {
+            for (int iy = 0; iy < nrc_y; ++iy) info.store(ix0 + r, iy, part[r * nrc_y + iy]);
+        }
+    }
+}
+
+template <int nrc_y>
+static void mul_mat_q4_K_q8_2_X4_zmm_dense(int n, const void * vx, size_t bx, const DataInfo & info, int nrc_x) {
+    mul_mat_q45_K_q8_2_X4_zmm_dense<block_q4_K, nrc_y>(n, vx, bx, info, nrc_x);
+}
+template <int nrc_y>
+static void mul_mat_q5_K_q8_2_X4_zmm_dense(int n, const void * vx, size_t bx, const DataInfo & info, int nrc_x) {
+    mul_mat_q45_K_q8_2_X4_zmm_dense<block_q5_K, nrc_y>(n, vx, bx, info, nrc_x);
+}
+#endif // HAVE_FANCY_SIMD
 
 struct DequantizerQ6K_AVX2 final : public BaseDequantizer<block_q6_K> {
     DequantizerQ6K_AVX2(const void * vx, size_t bx) : BaseDequantizer(vx, bx) {}
@@ -3859,10 +4047,22 @@ bool iqk_set_kernels_kquants(int ne00, int typeA, int typeB, std::array<mul_mat_
             //IQK_SET_MUL_MAT_FUNCTIONS_T(mul_mat_qY_K_q8_2_X4_T, DequantizerQ3K_AVX2, kernels);
             break;
         case GGML_TYPE_Q4_K:
+#ifdef HAVE_FANCY_SIMD
+            if (iqk_q4_k_zmm_dense_enabled()) {
+                IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_q4_K_q8_2_X4_zmm_dense, kernels);
+                break;
+            }
+#endif
             IQK_SET_MUL_MAT_FUNCTIONS_T(mul_mat_qX_K_q8_2_X4_T, DequantizerQ4K_AVX2, kernels);
             //set_functions<DequantizerQ4K>(kernels);
             break;
         case GGML_TYPE_Q5_K:
+#ifdef HAVE_FANCY_SIMD
+            if (iqk_q4_k_zmm_dense_enabled()) {
+                IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_q5_K_q8_2_X4_zmm_dense, kernels);
+                break;
+            }
+#endif
             IQK_SET_MUL_MAT_FUNCTIONS_T(mul_mat_qX_K_q8_2_X4_T, DequantizerQ5K_AVX2, kernels);
             //set_functions<DequantizerQ5K>(kernels);
             break;
