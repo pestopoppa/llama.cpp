@@ -140,16 +140,10 @@ void common_ngram_simple_index::reset() {
 }
 
 // table key of a hash (never 0). Distinct n-grams may share a key; chains are verified token by token.
-static inline uint32_t common_ngram_simple_key(uint64_t h) {
-    const uint32_t k = (uint32_t) (h >> 32);
-    return k == 0 ? 1 : k;
-}
-
 static size_t common_ngram_simple_slot(const common_ngram_simple_index & idx, uint64_t h) {
     const size_t   mask = idx.tab.size() - 1;
-    const uint32_t key  = common_ngram_simple_key(h);
     size_t i = (size_t) h & mask;
-    while (idx.tab[i].key != 0 && idx.tab[i].key != key) {
+    while (idx.tab[i].key != 0 && idx.tab[i].key != h) {
         i = (i + 1) & mask;
     }
     return i;
@@ -218,19 +212,9 @@ static void common_ngram_simple_index_sync(common_ngram_simple_index & idx, size
     }
     const size_t cur_len = tokens.size();
 
-    // length of the prefix shared with the indexed history. Contract (same as ngram-map): between begin()
-    // calls the history is append-only apart from shrinks. Shrinks are exact; replacements are detected by
-    // re-checking a window at the start and at the end of the shared prefix (covers rollback + regrow and
-    // context shifts); any mismatch falls back to an exact prefix compare.
     size_t keep = std::min(idx.hist.size(), cur_len);
     if (keep > 0) {
-        constexpr size_t W = 64;
-        const size_t head_n = std::min(keep, W);
-        const size_t tail_a = keep > W ? keep - W : 0;
-        if (memcmp(idx.hist.data(), tokens.data(), head_n * sizeof(llama_token)) != 0 ||
-            memcmp(idx.hist.data() + tail_a, tokens.data() + tail_a, (keep - tail_a) * sizeof(llama_token)) != 0) {
-            keep = common_ngram_simple_mismatch(idx.hist.data(), tokens.data(), keep);
-        }
+        keep = common_ngram_simple_mismatch(idx.hist.data(), tokens.data(), keep);
     }
 
     // positions whose n-gram extends past `keep` are invalid.
@@ -260,7 +244,7 @@ static void common_ngram_simple_index_sync(common_ngram_simple_index & idx, size
         idx.hashes[j] = h;
         auto & sl = idx.tab[common_ngram_simple_slot(idx, h)];
         if (sl.key == 0) {
-            sl.key = common_ngram_simple_key(h);
+            sl.key = h;
             idx.tab_used++;
         }
         idx.prev[j] = sl.head;

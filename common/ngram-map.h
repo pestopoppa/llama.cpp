@@ -47,7 +47,7 @@ struct common_ngram_simple_index {
     std::vector<uint64_t> hashes; // hashes[j] = hash of hist[j .. j + size_ngram)
     std::vector<int32_t>  prev;   // prev[j]   = older position with same hash (0 = none)
     struct slot {
-        uint32_t key;  // upper 32 bits of the n-gram hash, 0 = empty slot
+        uint64_t key;  // n-gram hash, 0 = empty slot
         int32_t  head; // newest indexed position with this key (0 = none)
     };
     std::vector<slot>     tab;      // open-addressing table (linear probing, power-of-two size)
