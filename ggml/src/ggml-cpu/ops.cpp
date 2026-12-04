@@ -17639,6 +17639,12 @@ static void ggml_compute_forward_ssm_scan_f32(
 
     const int32_t * ids = (const int32_t *) src6->data;
 
+#if defined(__AVX512F__) && defined(__AVX512DQ__) && !defined(__ARM_FEATURE_SVE)
+    // OPT-112: env-gated AVX-512 Mamba-1 SSM_SCAN (vector expf + state FMA + dot)
+    static std::atomic<int> ssm_scan_cached{-1};
+    const bool ssm_avx512 = !params->use_ref && ggml_opt_enabled(ssm_scan_cached, "GGML_CPU_SSM_SCAN_EXPF_AVX512");
+#endif
+
     for (int i3 = 0; i3 < ns; ++i3) {
         const float * s0 = (const float *) ((const char *) src0->data + ids[i3]*(src0->nb[3])); // {d_state, dim, nh, ns}
               float * s  = (      float *) ((      char *) dst->data  + i3*(src0->nb[3]) + s_off); // {d_state, dim, nh, ns}
@@ -17785,6 +17791,25 @@ static void ggml_compute_forward_ssm_scan_f32(
                         }
                         y[ii] = GGML_F32xt_REDUCE_ONE(r1_vector);
 #else
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+                        if (ssm_avx512) {
+                            const __m512 vdt  = _mm512_set1_ps(dt_soft_plus);
+                            const __m512 vxdt = _mm512_set1_ps(x_dt);
+                            __m512 acc = _mm512_setzero_ps();
+                            for (int64_t i0 = 0; i0 < nc; i0 += 16) {
+                                const __mmask16 m = nc - i0 >= 16 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << (nc - i0)) - 1);
+                                const __m512 vA = _mm512_maskz_loadu_ps(m, A  + i0 + h*nc);
+                                const __m512 vB = _mm512_maskz_loadu_ps(m, B  + i0 + g*nc);
+                                const __m512 vC = _mm512_maskz_loadu_ps(m, C  + i0 + g*nc);
+                                const __m512 vs = _mm512_maskz_loadu_ps(m, s0 + i0 + ii*nc);
+                                const __m512 st = _mm512_fmadd_ps(vs, ggml_v_expf(_mm512_mul_ps(vdt, vA)), _mm512_mul_ps(vB, vxdt));
+                                acc = _mm512_fmadd_ps(st, vC, acc);
+                                _mm512_mask_storeu_ps(s + i0 + ii*nc, m, st);
+                            }
+                            y[ii] = _mm512_reduce_add_ps(acc);
+                            continue;
+                        }
+#endif
                         float sumf = 0.0f;
                         // NOTE: can't really use GGML_SIMD here because d_state is usually 16
                         //       and also because expf is used within the loop.
