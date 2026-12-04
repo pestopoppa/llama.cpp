@@ -8369,6 +8369,110 @@ static bool ggml_cpu_sigmoid_mul_avx512_enabled(void) {
     return c == 1;
 }
 
+// Optional [CONT] -> SIGMOID -> RESHAPE* -> MUL fusion, reading the gate rows directly.
+static _Atomic int ggml_cpu_sigmoid_mul_strided_cached = -1;
+static inline bool ggml_cpu_sigmoid_mul_strided_enabled(void) {
+    int v = atomic_load_explicit(&ggml_cpu_sigmoid_mul_strided_cached, memory_order_relaxed);
+    if (v < 0) {
+        const char * env = getenv("GGML_CPU_SIGMOID_MUL_STRIDED_AVX512");
+        v = env && env[0] == '1' && env[1] == '\0';
+        atomic_store_explicit(&ggml_cpu_sigmoid_mul_strided_cached, v, memory_order_relaxed);
+    }
+    return v == 1;
+}
+
+static int ggml_cpu_sigmoid_mul_strided_match(const struct ggml_cgraph * g, const int node_n,
+                                              const struct ggml_tensor ** z_out, const struct ggml_tensor ** a_out) {
+    const struct ggml_tensor * head = g->nodes[node_n];
+    const struct ggml_tensor * sig  = head;
+    const struct ggml_tensor * z    = NULL;
+    int is = node_n;
+    if (head->op == GGML_OP_CONT) {
+        if (head->type != GGML_TYPE_F32 || head->view_src != NULL || head->src[0] == NULL || head->src[0]->type != GGML_TYPE_F32 ||
+                ggml_node_get_use_count(g, node_n) != 1 || (head->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+            return 0;
+        }
+        is = node_n + 1;
+        while (is < g->n_nodes && (ggml_op_is_empty(g->nodes[is]->op) ||
+                (g->nodes[is]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0)) {
+            if (ggml_cpu_node_consumes(g->nodes[is], head)) {
+                return 0;
+            }
+            is++;
+        }
+        if (is >= g->n_nodes) {
+            return 0;
+        }
+        sig = g->nodes[is];
+        if (sig->src[0] != head) {
+            return 0;
+        }
+        z = head->src[0];
+    } else {
+        z = head->src[0];
+    }
+    if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || z == NULL ||
+            sig->type != GGML_TYPE_F32 || sig->view_src != NULL || !ggml_is_contiguous(sig) || z->type != GGML_TYPE_F32 || z->data == NULL ||
+            z->nb[0] != sizeof(float) || ggml_node_get_use_count(g, is) != 1 ||
+            (sig->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+        return 0;
+    }
+    // follow single-use RESHAPE views of the (contiguous) sigmoid output; skip non-executing unrelated nodes
+    const struct ggml_tensor * cur = sig;
+    int j = is + 1;
+    for (; j < g->n_nodes; j++) {
+        const struct ggml_tensor * t = g->nodes[j];
+        if (t->op == GGML_OP_RESHAPE && t->src[0] == cur) {
+            if (ggml_node_get_use_count(g, j) != 1 || (t->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+                return 0;
+            }
+            cur = t;
+            continue;
+        }
+        if (ggml_op_is_empty(t->op) || (t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            if (ggml_cpu_node_consumes(t, cur)) {
+                return 0;
+            }
+            continue;
+        }
+        break;
+    }
+    if (j >= g->n_nodes) {
+        return 0;
+    }
+    const struct ggml_tensor * mul = g->nodes[j];
+    if (mul->op != GGML_OP_MUL || mul->type != GGML_TYPE_F32 || mul->data == NULL || mul->src[0] == mul->src[1]) {
+        return 0;
+    }
+    const struct ggml_tensor * a = mul->src[0] == cur ? mul->src[1] : (mul->src[1] == cur ? mul->src[0] : NULL);
+    if (a == NULL || a->type != GGML_TYPE_F32 || a->data == NULL ||
+            !ggml_are_same_shape(cur, mul) || !ggml_are_same_shape(a, mul) ||
+            !ggml_is_contiguous(a) || !ggml_is_contiguous(mul) || ggml_nelements(z) != ggml_nelements(mul)) {
+        return 0;
+    }
+    // mul may alias sig/cont/reshape freely (no other reader); it may alias a only exactly (elementwise in place),
+    // and z only exactly when z is contiguous (same flat index); never partially.
+    const char * mp = (const char *) mul->data;
+    if (ggml_cpu_mm_ranges_overlap(mul, a) && mp != (const char *) a->data) {
+        return 0;
+    }
+    if (ggml_cpu_mm_ranges_overlap(mul, z) && !(mp == (const char *) z->data && ggml_is_contiguous(z))) {
+        return 0;
+    }
+    if (ggml_nelements(mul) == 0) {
+        return 0;
+    }
+    const uint32_t skip = GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR | GGML_CPU_TFLAG_CONV_SKIP;
+    for (int k = node_n; k <= j; k++) {
+        if ((g->nodes[k]->flags & skip) != 0) {
+            return 0;
+        }
+    }
+    *z_out = z;
+    *a_out = a;
+    return j;
+}
+
 // OPT-87: GGML_CPU_INKLING_FUSE=1 (default OFF) Inkling-2-Mini convolve() dynamic-conv tap chain:
 //   CONT(transpose(win_l)) -> MUL(reshape(cont), tap_l) -> ADD(out, reshape(mul))  x n_lags
 //   -> ADD(cur, out) -> SCALE(s)  ==> one dispatch (3*K+1 barriers -> 1; K=4: -13/call).
@@ -9628,6 +9732,19 @@ static int ggml_cpu_try_fuse_ops(
         if (node->op == GGML_OP_UNARY && ggml_cpu_opt205_sig_match(cgraph, node_n) == 1) {
             ggml_cpu_opt205_sig_compute(params, node, cgraph->nodes[node_n + 1]);
             return 1;
+        }
+    }
+
+    // OPT-304: GGML_CPU_SIGMOID_MUL_STRIDED_AVX512=1 (default OFF) [CONT] -> SIGMOID -> RESHAPE* -> MUL, one pass.
+    if (!params->use_ref && (node->op == GGML_OP_CONT ||
+            (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID)) &&
+            ggml_cpu_sigmoid_mul_strided_enabled()) {
+        const struct ggml_tensor * z = NULL;
+        const struct ggml_tensor * a = NULL;
+        const int jm = ggml_cpu_sigmoid_mul_strided_match(cgraph, node_n, &z, &a);
+        if (jm > node_n) {
+            ggml_compute_forward_sigmoid_mul_strided_f32(params, z, a, cgraph->nodes[jm]);
+            return jm - node_n;
         }
     }
 

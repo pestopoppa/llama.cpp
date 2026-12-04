@@ -26438,3 +26438,81 @@ void ggml_compute_forward_post_silu_clamp_glu_fused(
 #endif
     }
 }
+
+// z has contiguous rows; a and dst follow its flattened logical order.
+#if defined(__AVX512F__)
+static inline __m512 ggml_opt304_v_expf(__m512 x) {
+    const __m512 r = _mm512_set1_ps(0x1.8p23f);
+    const __m512 z = _mm512_fmadd_ps(x, _mm512_set1_ps(0x1.715476p+0f), r);
+    const __m512 n = _mm512_sub_ps(z, r);
+    const __m512 b = _mm512_fnmadd_ps(n, _mm512_set1_ps(0x1.7f7d1cp-20f),
+                                      _mm512_fnmadd_ps(n, _mm512_set1_ps(0x1.62e4p-1f), x));
+    const __mmask16 d = _mm512_cmp_ps_mask(_mm512_abs_ps(n), _mm512_set1_ps(192), _CMP_GT_OQ);
+    const __m512 u = _mm512_mul_ps(b, b);
+    const __m512 j = _mm512_fmadd_ps(
+        _mm512_fmadd_ps(_mm512_fmadd_ps(_mm512_set1_ps(0x1.0e4020p-7f), b, _mm512_set1_ps(0x1.573e2ep-5f)), u,
+                        _mm512_fmadd_ps(_mm512_set1_ps(0x1.555e66p-3f), b, _mm512_set1_ps(0x1.fffdb6p-2f))),
+        u, _mm512_fmadd_ps(_mm512_set1_ps(0x1.ffffecp-1f), b, _mm512_set1_ps(1.0f)));
+    const __m512 res = _mm512_scalef_ps(j, n);
+    if (_mm512_kortestz(d, d)) {
+        return res;
+    }
+    const __m512 alt = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(n, _mm512_setzero_ps(), _CMP_LE_OQ),
+                                            _mm512_set1_ps(INFINITY), _mm512_setzero_ps());
+    return _mm512_mask_blend_ps(d, res, alt);
+}
+
+static inline __m512 ggml_opt304_v_sigmoid_mul(__m512 z, __m512 a) {
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512 e   = ggml_opt304_v_expf(_mm512_sub_ps(_mm512_setzero_ps(), z));
+    return _mm512_mul_ps(a, _mm512_div_ps(one, _mm512_add_ps(one, e)));
+}
+#endif
+
+void ggml_compute_forward_sigmoid_mul_strided_f32(const ggml_compute_params * params, const ggml_tensor * z,
+                                                  const ggml_tensor * a, ggml_tensor * dst) {
+    const int64_t ne0 = z->ne[0];
+    const int64_t ne1 = z->ne[1];
+    const int64_t ne2 = z->ne[2];
+    const int64_t N   = ggml_nelements(dst);
+    GGML_ASSERT(z->nb[0] == sizeof(float) && ggml_nelements(z) == N && ggml_nelements(a) == N && ne0 > 0);
+
+    // 16-element chunks over the flat output, contiguous per thread (same partition as the legacy fusion)
+    const int64_t nchk = (N + 15) / 16;
+    const int64_t per  = (nchk + params->nth - 1) / params->nth;
+    const int64_t i0   = std::min<int64_t>(N, per * params->ith * 16);
+    const int64_t i1   = std::min<int64_t>(N, (per * params->ith + per) * 16);
+
+    const float * ap = (const float *) a->data;
+    float       * dp = (float *) dst->data;
+
+    int64_t i = i0;
+    while (i < i1) {
+        const int64_t r   = i / ne0;            // flat row index of z
+        const int64_t c0  = i - r * ne0;
+        const int64_t c1  = std::min<int64_t>(ne0, c0 + (i1 - i));
+        const int64_t r1  = r % ne1;
+        const int64_t r2  = (r / ne1) % ne2;
+        const int64_t r3  = r / (ne1 * ne2);
+        const float * zr  = (const float *) ((const char *) z->data + r1 * z->nb[1] + r2 * z->nb[2] + r3 * z->nb[3]);
+        const float * ar  = ap + r * ne0;
+        float       * dr  = dp + r * ne0;
+        int64_t c = c0;
+#if defined(__AVX512F__)
+        for (; c + 16 <= c1; c += 16) {
+            _mm512_storeu_ps(dr + c, ggml_opt304_v_sigmoid_mul(_mm512_loadu_ps(zr + c), _mm512_loadu_ps(ar + c)));
+        }
+        if (c < c1) {
+            const __mmask16 m = (__mmask16) ((1u << (c1 - c)) - 1u);
+            _mm512_mask_storeu_ps(dr + c, m,
+                ggml_opt304_v_sigmoid_mul(_mm512_maskz_loadu_ps(m, zr + c), _mm512_maskz_loadu_ps(m, ar + c)));
+            c = c1;
+        }
+#endif
+        for (; c < c1; c++) {
+            const float s = 1.f / (1.f + expf(-zr[c]));
+            dr[c] = ar[c] * s;
+        }
+        i += c1 - c0;
+    }
+}

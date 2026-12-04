@@ -61,6 +61,8 @@ void ggml_compute_forward_rms_norm(const struct ggml_compute_params * params, st
 void ggml_compute_forward_rms_norm_mul_fused(const struct ggml_compute_params * params, struct ggml_tensor * dst_rms_norm, struct ggml_tensor * dst_mul);
 void ggml_compute_forward_rms_norm_mul_silu_mul_fused(const struct ggml_compute_params * params, struct ggml_tensor * dst_rms_norm, struct ggml_tensor * dst_mul_w, const struct ggml_tensor * gate_z, struct ggml_tensor * dst_mul_g);
 void ggml_compute_forward_post_silu_clamp_glu_fused(const struct ggml_compute_params * params, const struct ggml_tensor * up, const struct ggml_tensor * gate, float umin, float umax, float gmin, float gmax, struct ggml_tensor * dst); // OPT-297
+// OPT-304: dst = a * sigmoid(z); z row-strided (nb0 == sizeof(float)), a/dst contiguous, same nelements (logical order)
+void ggml_compute_forward_sigmoid_mul_strided_f32(const struct ggml_compute_params * params, const struct ggml_tensor * z, const struct ggml_tensor * a, struct ggml_tensor * dst);
 void ggml_compute_forward_rms_norm_mul_sigmoid_mul_fused(const struct ggml_compute_params * params, struct ggml_tensor * dst_rms_norm, struct ggml_tensor * dst_mul_w, const struct ggml_tensor * gate_z, struct ggml_tensor * dst_mul_g);
 void ggml_compute_forward_add_rms_norm_mul_fused(const struct ggml_compute_params * params, struct ggml_tensor * dst_add, struct ggml_tensor * dst_rms_norm, struct ggml_tensor * dst_mul);
 void ggml_compute_forward_ink2_clip_fused(const struct ggml_compute_params * params, const struct ggml_tensor * src_x, const struct ggml_tensor * src_scale, struct ggml_tensor * dst, float scale_s, float scale_b, float thr, float cmin, float cmax);
