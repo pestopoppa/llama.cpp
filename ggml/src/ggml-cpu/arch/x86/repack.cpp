@@ -849,7 +849,8 @@ static void opt294_gemm_q4_b32_zmm_tile(int nb, float * GGML_RESTRICT s, size_t 
                 sb = _mm512_add_epi32(sb, _mm512_shuffle_i32x4(sb, sb, 0x4E));
                 sb = _mm512_add_epi32(sb, _mm512_shuffle_epi32(sb, (_MM_PERM_ENUM)0xB1)); // dword 2r = row r
                 sb = _mm512_sub_epi32(_mm512_setzero_si512(), sb);
-                const __m128 row_d = _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *)(a->d)));
+                const __m128 row_d = _mm512_castps512_ps128(
+                        GGML_F32Cx16_REPEAT_LOAD(_mm_loadl_epi64((const __m128i *)(a->d))));
                 for (int r = 0; r < 4; r++) {
                     __m512i idot = _mm512_permutexvar_epi32(_mm512_set1_epi32(2 * r), sb);
                     for (int g = 0; g < 8; g++) {
