@@ -73,6 +73,43 @@ static bool kv_single_ubatch_plan_enabled() {
     return value == 1;
 }
 
+// OPT-287: write gathered idx/mask/rel_pos directly into host tensors in one fused pass
+static bool kv_pos_gather_host_direct_enabled() {
+    static std::atomic<int> enabled {-1};
+    int value = enabled.load(std::memory_order_relaxed);
+    if (value < 0) {
+        const char * env = std::getenv("LLAMA_KV_POS_GATHER_HOST_DIRECT");
+        value = env && std::strcmp(env, "1") == 0 ? 1 : 0;
+        enabled.store(value, std::memory_order_relaxed);
+    }
+    return value == 1;
+}
+
+static bool kv_pos_gather_host_writable(const ggml_tensor * tensor, ggml_type type, int64_t rows, int64_t columns) {
+    if (tensor->type != type || tensor->ne[0] != rows || tensor->ne[1] != columns ||
+        tensor->ne[2] != 1 || tensor->ne[3] != 1 || !ggml_is_contiguous(tensor) ||
+        !tensor->data || !tensor->buffer ||
+        (tensor->view_src && tensor->view_src->buffer != tensor->buffer) ||
+        !ggml_backend_buffer_is_host(tensor->buffer)) {
+        return false;
+    }
+
+    const auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tensor->buffer));
+    // Host-backed meta buffers still use synthetic tensor addresses.
+    if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_META) {
+        return false;
+    }
+
+    const size_t size = ggml_backend_buffer_get_size(tensor->buffer);
+    if (size == 0) {
+        return false;
+    }
+    const uintptr_t base = (uintptr_t) ggml_backend_buffer_get_base(tensor->buffer);
+    const uintptr_t data = (uintptr_t) tensor->data;
+    return base != 0 && data >= base && data % ggml_type_size(type) == 0 &&
+        data - base <= size && ggml_nbytes(tensor) <= size - (data - base);
+}
+
 static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
 }
@@ -3069,6 +3106,14 @@ void llama_kv_cache::set_input_pos_gather(
         uint32_t extent) const {
     GGML_ASSERT(idx->type == GGML_TYPE_I32 && mask->type == GGML_TYPE_F16);
 
+    if (ubatch->n_tokens >= 4 && kv_pos_gather_host_direct_enabled() &&
+        kv_pos_gather_host_writable(idx, GGML_TYPE_I32, idx->ne[0], 1) &&
+        kv_pos_gather_host_writable(mask, GGML_TYPE_F16, idx->ne[0], ubatch->n_tokens) &&
+        (rel_pos == nullptr || kv_pos_gather_host_writable(rel_pos, GGML_TYPE_I32, idx->ne[0], ubatch->n_tokens))) {
+        set_input_pos_gather_host_direct(idx, mask, ubatch, rel_pos, extent);
+        return;
+    }
+
     std::vector<int32_t> rows;
     const bool ok = get_pos_gather_cells(*ubatch, rows);
     GGML_ASSERT(ok && "the gathered layout changed between graph build and input");
@@ -3123,6 +3168,87 @@ void llama_kv_cache::set_input_pos_gather(
             }
         }
         ggml_backend_tensor_set(rel_pos, dr.data(), 0, ggml_nbytes(rel_pos));
+    }
+}
+
+void llama_kv_cache::set_input_pos_gather_host_direct(
+        ggml_tensor * idx,
+        ggml_tensor * mask,
+        const llama_ubatch * ubatch,
+        ggml_tensor * rel_pos,
+        uint32_t extent) const {
+    static thread_local std::vector<int32_t> rows;
+    const bool ok = get_pos_gather_cells(*ubatch, rows);
+    GGML_ASSERT(ok && "the gathered layout changed between graph build and input");
+
+    const int64_t n_tokens = ubatch->n_tokens;
+    const int64_t n_kv     = idx->ne[0];
+    const int64_t n_rows   = (int64_t) rows.size();
+    const int64_t n_lead   = n_kv - n_rows;
+
+    GGML_ASSERT(n_lead >= 0);
+    GGML_ASSERT(mask->ne[0] == n_kv && mask->ne[1] == n_tokens);
+
+    int32_t * di = (int32_t *) idx->data;
+    std::fill(di, di + n_lead, rows[0]);
+    std::memcpy(di + n_lead, rows.data(), n_rows*sizeof(int32_t));
+
+    const llama_pos p_lo = ubatch->pos[n_tokens - 1] - (llama_pos) (n_rows - 1);
+
+    const ggml_fp16_t keep = ggml_fp32_to_fp16(0.0f);
+    const ggml_fp16_t drop = ggml_fp32_to_fp16(-INFINITY);
+
+    // the mask keeps an interval of p0 for every supported swa type: [lo, p1]
+    const bool interval = swa_type == LLAMA_SWA_TYPE_NONE ||
+        (n_swa > 0 && n_swa <= INT32_MAX && (swa_type == LLAMA_SWA_TYPE_STANDARD || swa_type == LLAMA_SWA_TYPE_CHUNKED ||
+                       swa_type == LLAMA_SWA_TYPE_SYMMETRIC));
+
+    ggml_fp16_t * dm = (ggml_fp16_t *) mask->data;
+    int32_t     * dr = nullptr;
+    if (rel_pos != nullptr) {
+        GGML_ASSERT(rel_pos->ne[0] == n_kv && rel_pos->ne[1] == n_tokens);
+        dr = (int32_t *) rel_pos->data;
+    }
+
+    // j index of position p0: j = p0 - p_lo + n_lead
+    auto clampj = [&](int64_t j) { return std::min<int64_t>(std::max<int64_t>(j, n_lead), n_kv); };
+
+    for (int64_t i = 0; i < n_tokens; ++i) {
+        const llama_pos p1 = ubatch->pos[i];
+        ggml_fp16_t * mrow = dm + i*n_kv;
+        const int64_t j_hi = clampj(int64_t(p1) - p_lo + n_lead + 1); // exclusive, p0 <= p1
+
+        if (interval) {
+            int64_t p0_min = INT64_MIN / 2;
+            switch (swa_type) {
+                case LLAMA_SWA_TYPE_STANDARD:  p0_min = int64_t(p1) - (int64_t) n_swa + 1;             break;
+                case LLAMA_SWA_TYPE_CHUNKED:   p0_min = int64_t((p1 / (llama_pos) n_swa) * (llama_pos) n_swa); break;
+                case LLAMA_SWA_TYPE_SYMMETRIC: p0_min = int64_t(p1) - (int64_t) ((int32_t) n_swa / 2); break;
+                default: break;
+            }
+            const int64_t j_lo = std::min(clampj(p0_min - p_lo + n_lead), j_hi);
+            std::fill(mrow,        mrow + j_lo, drop);
+            std::fill(mrow + j_lo, mrow + j_hi, keep);
+            std::fill(mrow + j_hi, mrow + n_kv, drop);
+        } else {
+            for (int64_t j = 0; j < n_kv; ++j) {
+                const llama_pos p0 = p_lo + (llama_pos) (j - n_lead);
+                const bool masked = j < n_lead || p0 > p1 || llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1);
+                mrow[j] = masked ? drop : keep;
+            }
+        }
+
+        if (dr != nullptr) {
+            int32_t * rrow = dr + i*n_kv;
+            // d = p1 - p0 in [0, extent) <=> p0 in (p1 - extent, p1]
+            const int64_t j_lo = std::min(clampj(int64_t(p1) - (int64_t) extent + 1 - p_lo + n_lead), j_hi);
+            std::fill(rrow, rrow + j_lo, (int32_t) extent);
+            int32_t d = (int32_t) (int64_t(p1) - (p_lo + (j_lo - n_lead)));
+            for (int64_t j = j_lo; j < j_hi; ++j) {
+                rrow[j] = d--;
+            }
+            std::fill(rrow + j_hi, rrow + n_kv, (int32_t) extent);
+        }
     }
 }
 

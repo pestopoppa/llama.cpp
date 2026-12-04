@@ -368,6 +368,13 @@ public:
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
 
 private:
+    void set_input_pos_gather_host_direct(
+            ggml_tensor * idx,
+            ggml_tensor * mask,
+            const llama_ubatch * ubatch,
+            ggml_tensor * rel_pos,
+            uint32_t extent) const;
+
     mutable int32_t fa_rows_key = 0; // UP-FAROWS-HIP C13: see get_fa_rows_key
     // [AK-DTREE-2] cells (stream, idx) of the last tree ubatch per seq, in tree column order
     std::unordered_map<llama_seq_id, std::vector<std::pair<uint32_t, uint32_t>>> tree_cells;
