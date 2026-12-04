@@ -21907,6 +21907,61 @@ static void ggml_compute_forward_rwkv_wkv7_f32(
     GGML_ASSERT(C % HEADS == 0); // C must be divisible by HEADS
     int64_t h_stride_2d = head_size * head_size;
 
+#if defined(__AVX512F__)
+    // OPT-182: shard by (seq, head, 4-row tile) and keep the 4 state rows (16 ZMM)
+    // resident across all tokens of the sequence; state rows are independent.
+    {
+        static std::atomic<int> opt182_cached{-1};
+        if (head_size == 64 && !params->use_ref && T % n_seqs == 0 &&
+            ggml_opt_enabled(opt182_cached, "GGML_CPU_RWKV7_REG_TILE_AVX512")) {
+            const int64_t T_seq = T / n_seqs;
+            const int64_t n_items = n_seqs * HEADS * 16;
+            const int64_t it0 = (n_items * ith) / nth;
+            const int64_t it1 = (n_items * (ith + 1)) / nth;
+            const float * s_in = (const float *) dst->src[6]->data;
+            for (int64_t it = it0; it < it1; it++) {
+                const int64_t seq  = it / (HEADS * 16);
+                const int64_t h    = (it / 16) % HEADS;
+                const int64_t i0   = (it % 16) * 4;
+                const int64_t soff = head_size * C * seq + h * h_stride_2d + i0 * head_size;
+                __m512 S[4][4];
+                for (int rr = 0; rr < 4; rr++) for (int c = 0; c < 4; c++)
+                    S[rr][c] = _mm512_loadu_ps(s_in + soff + rr * 64 + c * 16);
+                for (int64_t tt = 0; tt < T_seq; tt++) {
+                    const int64_t o = (seq * T_seq + tt) * t_stride + h * h_stride;
+                    __m512 A[4], B[4], W[4], K[4], R[4];
+                    for (int c = 0; c < 4; c++) {
+                        A[c] = _mm512_loadu_ps(a + o + c * 16);
+                        B[c] = _mm512_loadu_ps(b + o + c * 16);
+                        W[c] = _mm512_loadu_ps(w + o + c * 16);
+                        K[c] = _mm512_loadu_ps(k + o + c * 16);
+                        R[c] = _mm512_loadu_ps(r + o + c * 16);
+                    }
+                    for (int rr = 0; rr < 4; rr++) {
+                        __m512 d0 = _mm512_mul_ps(A[0], S[rr][0]);
+                        __m512 d1 = _mm512_mul_ps(A[1], S[rr][1]);
+                        d0 = _mm512_fmadd_ps(A[2], S[rr][2], d0);
+                        d1 = _mm512_fmadd_ps(A[3], S[rr][3], d1);
+                        const __m512 sa = _mm512_set1_ps(_mm512_reduce_add_ps(_mm512_add_ps(d0, d1)));
+                        const __m512 vv = _mm512_set1_ps(v[o + i0 + rr]);
+                        __m512 acc = _mm512_setzero_ps();
+                        for (int c = 0; c < 4; c++) {
+                            __m512 st = _mm512_fmadd_ps(S[rr][c], W[c], _mm512_mul_ps(vv, K[c]));
+                            st = _mm512_fmadd_ps(sa, B[c], st);
+                            S[rr][c] = st;
+                            acc = _mm512_fmadd_ps(st, R[c], acc);
+                        }
+                        dst_data[o + i0 + rr] = _mm512_reduce_add_ps(acc);
+                    }
+                }
+                for (int rr = 0; rr < 4; rr++) for (int c = 0; c < 4; c++)
+                    _mm512_storeu_ps(state + soff + rr * 64 + c * 16, S[rr][c]);
+            }
+            return;
+        }
+    }
+#endif
+
     #if defined(GGML_SIMD)
         #if defined(__ARM_FEATURE_SVE) || defined(__riscv_v_intrinsic)
             // scalar Route to scalar implementation       //TODO: Write SVE code and RVV code
