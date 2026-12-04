@@ -11741,6 +11741,122 @@ void ggml_compute_forward_pool_2d_back(
 
 // ggml_compute_forward_upscale
 
+// OPT107-BEGIN
+#if defined(__AVX512F__)
+// AVX-512 bilinear (non-antialias) / bicubic upscale for one (i2,i3) plane.
+// Requires contiguous rows in src (nb00 == 4) and dst (nb0 == 4). x-indices/weights precomputed once per call.
+static void ggml_upscale_plane_avx512(const char * src, int64_t nb01, int64_t ne00, int64_t ne01,
+                                      float * dst, int64_t nb1, int64_t ne0, int64_t ne1,
+                                      float sf0, float sf1, float pixel_offset, bool bicubic,
+                                      const int32_t * xi, const float * xw) {
+    if (!bicubic) {
+        // xi: [x0[ne0], x1[ne0]], xw: [dx[ne0]]
+        for (int64_t i1 = 0; i1 < ne1; i1++) {
+            const float y = ((float)i1 + pixel_offset) / sf1 - pixel_offset;
+            int64_t y0 = (int64_t)floorf(y);
+            int64_t y1 = y0 + 1;
+            y0 = std::max(int64_t(0), std::min(y0, ne01 - 1));
+            y1 = std::max(int64_t(0), std::min(y1, ne01 - 1));
+            float dy = y - (float)y0;
+            dy = std::max(0.0f, std::min(dy, 1.0f));
+            const float * r0 = (const float *)(src + y0*nb01);
+            const float * r1 = (const float *)(src + y1*nb01);
+            float * out = (float *)((char *)dst + i1*nb1);
+            const __m512 vdy  = _mm512_set1_ps(dy);
+            const __m512 vdy1 = _mm512_set1_ps(1.0f - dy);
+            const __m512 one  = _mm512_set1_ps(1.0f);
+            int64_t i0 = 0;
+            for (; i0 < ne0; i0 += 16) {
+                const __mmask16 m = ne0 - i0 >= 16 ? (__mmask16)0xFFFF : (__mmask16)((1u << (ne0 - i0)) - 1);
+                const __m512i ix0 = _mm512_maskz_loadu_epi32(m, xi + i0);
+                const __m512i ix1 = _mm512_maskz_loadu_epi32(m, xi + ne0 + i0);
+                const __m512  dx  = _mm512_maskz_loadu_ps(m, xw + i0);
+                const __m512  dx1 = _mm512_sub_ps(one, dx);
+                const __m512 a = _mm512_mask_i32gather_ps(_mm512_setzero_ps(), m, ix0, r0, 4);
+                const __m512 b = _mm512_mask_i32gather_ps(_mm512_setzero_ps(), m, ix1, r0, 4);
+                const __m512 c = _mm512_mask_i32gather_ps(_mm512_setzero_ps(), m, ix0, r1, 4);
+                const __m512 d = _mm512_mask_i32gather_ps(_mm512_setzero_ps(), m, ix1, r1, 4);
+                __m512 v = _mm512_mul_ps(_mm512_mul_ps(a, dx1), vdy1);
+                v = _mm512_add_ps(v, _mm512_mul_ps(_mm512_mul_ps(b, dx), vdy1));
+                v = _mm512_add_ps(v, _mm512_mul_ps(_mm512_mul_ps(c, dx1), vdy));
+                v = _mm512_add_ps(v, _mm512_mul_ps(_mm512_mul_ps(d, dx), vdy));
+                _mm512_mask_storeu_ps(out + i0, m, v);
+            }
+        }
+    } else {
+        // xi: 4 planes of clamped indices [k*ne0 + i0], xw: 4 planes of weights
+        const float a = -0.75f;
+        auto weight1 = [a](float x) { return ((a + 2) * x - (a + 3)) * x * x + 1; };
+        auto weight2 = [a](float x) { return ((a * x - 5 * a) * x + 8 * a) * x - 4 * a; };
+        for (int64_t i1 = 0; i1 < ne1; i1++) {
+            const float y = ((float)i1 + pixel_offset) / sf1 - pixel_offset;
+            const int64_t y0 = (int64_t)floorf(y);
+            const float dy = y - (float)y0;
+            const float wy[4] = { weight2(dy + 1), weight1(dy), weight1(1 - dy), weight2(2 - dy) };
+            const float * r[4];
+            for (int k = 0; k < 4; k++) {
+                const int64_t yy = std::max(int64_t(0), std::min(y0 - 1 + k, ne01 - 1));
+                r[k] = (const float *)(src + yy*nb01);
+            }
+            float * out = (float *)((char *)dst + i1*nb1);
+            for (int64_t i0 = 0; i0 < ne0; i0 += 16) {
+                const __mmask16 m = ne0 - i0 >= 16 ? (__mmask16)0xFFFF : (__mmask16)((1u << (ne0 - i0)) - 1);
+                __m512i ix[4]; __m512 w[4];
+                for (int k = 0; k < 4; k++) {
+                    ix[k] = _mm512_maskz_loadu_epi32(m, xi + k*ne0 + i0);
+                    w[k]  = _mm512_maskz_loadu_ps(m, xw + k*ne0 + i0);
+                }
+                __m512 acc = _mm512_setzero_ps();
+                for (int j = 0; j < 4; j++) {
+                    __m512 h = _mm512_mul_ps(_mm512_mask_i32gather_ps(_mm512_setzero_ps(), m, ix[0], r[j], 4), w[0]);
+                    for (int k = 1; k < 4; k++) {
+                        h = _mm512_add_ps(h, _mm512_mul_ps(_mm512_mask_i32gather_ps(_mm512_setzero_ps(), m, ix[k], r[j], 4), w[k]));
+                    }
+                    acc = j == 0 ? _mm512_mul_ps(h, _mm512_set1_ps(wy[0])) : _mm512_add_ps(acc, _mm512_mul_ps(h, _mm512_set1_ps(wy[j])));
+                }
+                _mm512_mask_storeu_ps(out + i0, m, acc);
+            }
+        }
+    }
+}
+
+// Fill x tables. Returns false if indices won't fit int32.
+static bool ggml_upscale_xtables(int64_t ne0, int64_t ne00, float sf0, float pixel_offset, bool bicubic,
+                                 std::vector<int32_t> & xi, std::vector<float> & xw) {
+    if (ne00 > INT32_MAX / 4) return false;
+    const float a = -0.75f;
+    auto weight1 = [a](float x) { return ((a + 2) * x - (a + 3)) * x * x + 1; };
+    auto weight2 = [a](float x) { return ((a * x - 5 * a) * x + 8 * a) * x - 4 * a; };
+    if (!bicubic) {
+        xi.resize(2*ne0); xw.resize(ne0);
+        for (int64_t i0 = 0; i0 < ne0; i0++) {
+            const float x = ((float)i0 + pixel_offset) / sf0 - pixel_offset;
+            int64_t x0 = (int64_t)floorf(x);
+            int64_t x1 = x0 + 1;
+            x0 = std::max(int64_t(0), std::min(x0, ne00 - 1));
+            x1 = std::max(int64_t(0), std::min(x1, ne00 - 1));
+            float dx = x - (float)x0;
+            dx = std::max(0.0f, std::min(dx, 1.0f));
+            xi[i0] = (int32_t)x0; xi[ne0 + i0] = (int32_t)x1; xw[i0] = dx;
+        }
+    } else {
+        xi.resize(4*ne0); xw.resize(4*ne0);
+        for (int64_t i0 = 0; i0 < ne0; i0++) {
+            const float x = ((float)i0 + pixel_offset) / sf0 - pixel_offset;
+            const int64_t x0 = (int64_t)floorf(x);
+            const float dx = x - (float)x0;
+            const float w[4] = { weight2(dx + 1), weight1(dx), weight1(1 - dx), weight2(2 - dx) };
+            for (int k = 0; k < 4; k++) {
+                xi[k*ne0 + i0] = (int32_t)std::max(int64_t(0), std::min(x0 - 1 + k, ne00 - 1));
+                xw[k*ne0 + i0] = w[k];
+            }
+        }
+    }
+    return true;
+}
+#endif
+// OPT107-END
+
 static void ggml_compute_forward_upscale_f32(
     const ggml_compute_params * params,
     ggml_tensor * dst) {
@@ -11768,6 +11884,29 @@ static void ggml_compute_forward_upscale_f32(
         sf0 = ne0 > 1 && ne00 > 1 ? (float)(ne0 - 1) / (ne00 - 1) : sf0;
         sf1 = ne1 > 1 && ne01 > 1 ? (float)(ne1 - 1) / (ne01 - 1) : sf1;
     }
+
+#if defined(__AVX512F__)
+    {
+        static std::atomic<int> cached{-1};
+        const bool bic = mode == GGML_SCALE_MODE_BICUBIC;
+        const bool bil = mode == GGML_SCALE_MODE_BILINEAR && !(mode_flags & GGML_SCALE_FLAG_ANTIALIAS);
+        std::vector<int32_t> xi; std::vector<float> xw;
+        if ((bic || bil) && !params->use_ref && nb00 == sizeof(float) && nb0 == sizeof(float) &&
+            ggml_opt_enabled(cached, "GGML_CPU_UPSCALE_AVX512") &&
+            ggml_upscale_xtables(ne0, ne00, sf0, pixel_offset, bic, xi, xw)) {
+            for (int64_t i3 = 0; i3 < ne3; i3++) {
+                const int64_t i03 = i3 / sf3;
+                for (int64_t i2 = ith; i2 < ne2; i2 += nth) {
+                    const int64_t i02 = i2 / sf2;
+                    ggml_upscale_plane_avx512((const char *)src0->data + i02*nb02 + i03*nb03, nb01, ne00, ne01,
+                                              (float *)((char *)dst->data + i2*nb2 + i3*nb3), nb1, ne0, ne1,
+                                              sf0, sf1, pixel_offset, bic, xi.data(), xw.data());
+                }
+            }
+            return;
+        }
+    }
+#endif
 
     if (mode == GGML_SCALE_MODE_NEAREST) {
         for (int64_t i3 = 0; i3 < ne3; i3++) {
