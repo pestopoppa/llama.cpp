@@ -4,10 +4,12 @@
 #include "llama-impl.h"
 #include "llama-vocab.h"
 #include "llama-grammar.h"
+#include "llama-sampler-avx512-softmax.h"
 
 #include "ggml-cpp.h"
 
 #include <array>
+#include <atomic>
 #include <algorithm>
 #include <cassert>
 #include <cfloat>
@@ -294,6 +296,22 @@ static void llama_sampler_softmax_impl(llama_token_data_array * cur_p, bool do_s
     if (do_sort && !cur_p->sorted) {
         llama_token_data_array_partial_sort_inplace(cur_p, cur_p->size);
     }
+
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    {
+        // OPT-83: LLAMA_SAMPLER_AVX512_SOFTMAX=1 (default OFF)
+        static std::atomic<int> opt83_en{-1};
+        int en = opt83_en.load(std::memory_order_relaxed);
+        if (en < 0) {
+            const char * e = getenv("LLAMA_SAMPLER_AVX512_SOFTMAX");
+            en = (e && atoi(e) == 1) ? 1 : 0;
+            opt83_en.store(en, std::memory_order_relaxed);
+        }
+        if (en && llama_opt83_softmax_avx512(cur_p->data, cur_p->size, cur_p->sorted)) {
+            return;
+        }
+    }
+#endif
 
     float max_l = cur_p->data[0].logit;
     if (!cur_p->sorted) {
