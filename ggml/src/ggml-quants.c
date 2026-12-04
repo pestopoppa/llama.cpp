@@ -109,8 +109,133 @@ void quantize_row_q2_0_ref(const float * GGML_RESTRICT x, block_q2_0 * GGML_REST
     }
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define GGML_QUANT_REF_AVX512 1
+// OPT-141: env-gated (GGML_CPU_QUANT_REF_AVX512=1) AVX-512 quantize_row_{q4_0,q4_1,q5_0}_ref, bit-exact
+// vs scalar (first-occurrence max/min selection, separate mul+add, trunc->int8->MIN semantics).
+static int ggml_quant_ref_avx512_enabled(void) {
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_QUANT_REF_AVX512");
+        __builtin_cpu_init();
+        v = (e && atoi(e) == 1 && __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")) ? 1 : 0;
+        __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+
+// first element (in index order) whose value under mask equals target; returns 0 if none
+__attribute__((target("avx512f,avx512bw")))
+static inline int ggml_qref_first(__mmask16 m0, __mmask16 m1) {
+    const uint32_t m = (uint32_t) m0 | ((uint32_t) m1 << 16);
+    return m ? __builtin_ctz(m) : -1;
+}
+
+// signed absmax with scalar first-occurrence semantics (NaN ignored)
+__attribute__((target("avx512f,avx512bw")))
+static inline float ggml_qref_absmax(const float * x) {
+    const __m512 a = _mm512_loadu_ps(x), b = _mm512_loadu_ps(x + 16);
+    const __m512i sm = _mm512_set1_epi32(0x7FFFFFFF);
+    __m512 aa = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(a), sm));
+    __m512 ab = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(b), sm));
+    aa = _mm512_maskz_mov_ps(_mm512_cmp_ps_mask(a, a, _CMP_ORD_Q), aa);
+    ab = _mm512_maskz_mov_ps(_mm512_cmp_ps_mask(b, b, _CMP_ORD_Q), ab);
+    const float amax = _mm512_reduce_max_ps(_mm512_max_ps(aa, ab));
+    if (!(amax > 0.0f)) return 0.0f;
+    const __m512 va = _mm512_set1_ps(amax);
+    const int idx = ggml_qref_first(_mm512_cmp_ps_mask(aa, va, _CMP_EQ_OQ), _mm512_cmp_ps_mask(ab, va, _CMP_EQ_OQ));
+    return x[idx];
+}
+
+// (uint8_t) MIN(lim, (int8_t) trunc(v)) in 32-bit lanes
+__attribute__((target("avx512f,avx512bw")))
+static inline __m512i ggml_qref_q(__m512 v, int lim) {
+    __m512i t = _mm512_cvttps_epi32(v);
+    t = _mm512_srai_epi32(_mm512_slli_epi32(t, 24), 24);
+    t = _mm512_min_epi32(t, _mm512_set1_epi32(lim));
+    return _mm512_and_si512(t, _mm512_set1_epi32(0xFF));
+}
+
+__attribute__((target("avx512f,avx512bw")))
+static void quantize_row_q4_0_avx512(const float * GGML_RESTRICT x, block_q4_0 * GGML_RESTRICT y, int nb) {
+    for (int i = 0; i < nb; i++) {
+        const float * xb = x + i*QK4_0;
+        const float max = ggml_qref_absmax(xb);
+        const float d  = max / -8;
+        const float id = d ? 1.0f/d : 0.0f;
+        y[i].d = GGML_FP32_TO_FP16(d);
+        const __m512 vid = _mm512_set1_ps(id), off = _mm512_set1_ps(8.5f);
+        const __m512i q0 = ggml_qref_q(_mm512_add_ps(_mm512_mul_ps(_mm512_loadu_ps(xb),      vid), off), 15);
+        const __m512i q1 = ggml_qref_q(_mm512_add_ps(_mm512_mul_ps(_mm512_loadu_ps(xb + 16), vid), off), 15);
+        _mm_storeu_si128((__m128i *) y[i].qs, _mm512_cvtepi32_epi8(_mm512_or_si512(q0, _mm512_slli_epi32(q1, 4))));
+    }
+}
+
+__attribute__((target("avx512f,avx512bw")))
+static void quantize_row_q5_0_avx512(const float * GGML_RESTRICT x, block_q5_0 * GGML_RESTRICT y, int nb) {
+    const __m512i m4 = _mm512_set1_epi32(0x0F), b4 = _mm512_set1_epi32(0x10);
+    for (int i = 0; i < nb; i++) {
+        const float * xb = x + i*QK5_0;
+        const float max = ggml_qref_absmax(xb);
+        const float d  = max / -16;
+        const float id = d ? 1.0f/d : 0.0f;
+        y[i].d = GGML_FP32_TO_FP16(d);
+        const __m512 vid = _mm512_set1_ps(id), off = _mm512_set1_ps(16.5f);
+        const __m512i q0 = ggml_qref_q(_mm512_add_ps(_mm512_mul_ps(_mm512_loadu_ps(xb),      vid), off), 31);
+        const __m512i q1 = ggml_qref_q(_mm512_add_ps(_mm512_mul_ps(_mm512_loadu_ps(xb + 16), vid), off), 31);
+        const __m512i qs = _mm512_or_si512(_mm512_and_si512(q0, m4), _mm512_slli_epi32(_mm512_and_si512(q1, m4), 4));
+        _mm_storeu_si128((__m128i *) y[i].qs, _mm512_cvtepi32_epi8(qs));
+        const uint32_t qh = (uint32_t) _mm512_test_epi32_mask(q0, b4) | ((uint32_t) _mm512_test_epi32_mask(q1, b4) << 16);
+        memcpy(&y[i].qh, &qh, sizeof(qh));
+    }
+}
+
+__attribute__((target("avx512f,avx512bw")))
+static void quantize_row_q4_1_avx512(const float * GGML_RESTRICT x, block_q4_1 * GGML_RESTRICT y, int nb) {
+    for (int i = 0; i < nb; i++) {
+        const float * xb = x + i*QK4_1;
+        const __m512 a = _mm512_loadu_ps(xb), b = _mm512_loadu_ps(xb + 16);
+        const __mmask16 oa = _mm512_cmp_ps_mask(a, a, _CMP_ORD_Q), ob = _mm512_cmp_ps_mask(b, b, _CMP_ORD_Q);
+        float min = FLT_MAX, max = -FLT_MAX;
+        if (oa | ob) {
+            const float mn = _mm512_reduce_min_ps(_mm512_min_ps(_mm512_mask_mov_ps(_mm512_set1_ps(FLT_MAX), oa, a),
+                                                                _mm512_mask_mov_ps(_mm512_set1_ps(FLT_MAX), ob, b)));
+            const float mx = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_mask_mov_ps(_mm512_set1_ps(-FLT_MAX), oa, a),
+                                                                _mm512_mask_mov_ps(_mm512_set1_ps(-FLT_MAX), ob, b)));
+            // equal non-zero values are bit-identical; only +-0 needs scalar first-occurrence selection
+            min = mn; max = mx;
+            if (mn == 0.0f) {
+                const __m512 z = _mm512_setzero_ps();
+                min = xb[ggml_qref_first(_mm512_cmp_ps_mask(a, z, _CMP_EQ_OQ), _mm512_cmp_ps_mask(b, z, _CMP_EQ_OQ))];
+            }
+            if (mx == 0.0f) {
+                const __m512 z = _mm512_setzero_ps();
+                max = xb[ggml_qref_first(_mm512_cmp_ps_mask(a, z, _CMP_EQ_OQ), _mm512_cmp_ps_mask(b, z, _CMP_EQ_OQ))];
+            }
+        }
+        const float d  = (max - min) / ((1 << 4) - 1);
+        const float id = d ? 1.0f/d : 0.0f;
+        y[i].d = GGML_FP32_TO_FP16(d);
+        y[i].m = GGML_FP32_TO_FP16(min);
+        const __m512 vid = _mm512_set1_ps(id), vmin = _mm512_set1_ps(min), off = _mm512_set1_ps(0.5f);
+        const __m512i q0 = ggml_qref_q(_mm512_add_ps(_mm512_mul_ps(_mm512_sub_ps(a, vmin), vid), off), 15);
+        const __m512i q1 = ggml_qref_q(_mm512_add_ps(_mm512_mul_ps(_mm512_sub_ps(b, vmin), vid), off), 15);
+        _mm_storeu_si128((__m128i *) y[i].qs, _mm512_cvtepi32_epi8(_mm512_or_si512(q0, _mm512_slli_epi32(q1, 4))));
+    }
+}
+#pragma GCC pop_options
+#endif
+
 // reference implementation for deterministic creation of model files
 void quantize_row_q4_0_ref(const float * GGML_RESTRICT x, block_q4_0 * GGML_RESTRICT y, int64_t k) {
+#ifdef GGML_QUANT_REF_AVX512
+    if (ggml_quant_ref_avx512_enabled()) { quantize_row_q4_0_avx512(x, y, (int)(k / 32)); return; }
+#endif
     static const int qk = QK4_0;
 
     assert(k % qk == 0);
@@ -148,6 +273,9 @@ void quantize_row_q4_0_ref(const float * GGML_RESTRICT x, block_q4_0 * GGML_REST
 }
 
 void quantize_row_q4_1_ref(const float * GGML_RESTRICT x, block_q4_1 * GGML_RESTRICT y, int64_t k) {
+#ifdef GGML_QUANT_REF_AVX512
+    if (ggml_quant_ref_avx512_enabled()) { quantize_row_q4_1_avx512(x, y, (int)(k / 32)); return; }
+#endif
     const int qk = QK4_1;
 
     assert(k % qk == 0);
@@ -185,6 +313,9 @@ void quantize_row_q4_1_ref(const float * GGML_RESTRICT x, block_q4_1 * GGML_REST
 }
 
 void quantize_row_q5_0_ref(const float * GGML_RESTRICT x, block_q5_0 * GGML_RESTRICT y, int64_t k) {
+#ifdef GGML_QUANT_REF_AVX512
+    if (ggml_quant_ref_avx512_enabled()) { quantize_row_q5_0_avx512(x, y, (int)(k / 32)); return; }
+#endif
     static const int qk = QK5_0;
 
     assert(k % qk == 0);
