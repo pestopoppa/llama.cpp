@@ -1512,6 +1512,19 @@ static inline bool iqk_mxfp4_fused_hybrid_two_pass(long Ny) {
     return v != 0 && (Ny == 1 || Ny == 3 || Ny == 4 || Ny == 5);
 }
 
+// OPT-228: GGML_IQK_IQ4NL_FUSED_UPGATE_NY1=1 (default OFF) enables the lockstep 1-pass IQ4_NL
+// m=1 up+gate kernel in iqk_moe_fused_up_gate_rows.
+[[maybe_unused]] static inline bool iqk_iq4nl_fused_upgate_ny1_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * s = getenv("GGML_IQK_IQ4NL_FUSED_UPGATE_NY1");
+        v = (s != nullptr && atoi(s) != 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
 // DS41F-C26 #35g + CPU-35G-FUSED-UPGATE-SWIGLU-QUANTS: flat-slab row-range fused MoE/dense
 // up+gate+clamp+SwiGLU for contiguous rows [first_x, first_x + nrc_x), no internal thread split.
 // Uses lockstep AVX-512 ZMM kernels for MXFP4 / Q8_0 / IQ4_XS / Q4_K when available (vrow_mapping
@@ -1558,6 +1571,44 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate_rows(
             }
         }
     }
+
+#if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
+    // OPT-228: GGML_IQK_IQ4NL_FUSED_UPGATE_NY1=1 (default OFF; needs GGML_IQK_IQ4NL_ZMM=1) routes IQ4_NL
+    // m=1 up+gate through a lockstep 1-pass ZMM kernel (gate+up rows streamed together, activations
+    // read once) with the same clamp/activation epilogue as mul_mat_up_gate_NxM -> bit-identical.
+    if (Ny == 1 && typeA == GGML_TYPE_IQ4_NL && typeB == GGML_TYPE_Q8_2_X4_H && ne00 % QK4_NL == 0 &&
+            iqk_iq4nl_fused_upgate_ny1_enabled() && first_x >= 0 && nrc_x >= 0 && first_x + nrc_x <= Nx) {
+        DataInfo info{C + first_x, (const char *)B, nb1/sizeof(float),
+            (size_t)strideB, 0, ne11, row_mapping, nb2/sizeof(float)};
+        const auto op = ggml_unary_op(unary_op);
+        const void * y = info.src1_row(0);
+        float * dst = info.dst_row(0);
+        constexpr int k_x_step = 64;
+        float up[k_x_step], gate[k_x_step];
+        for (long ix = 0; ix < nrc_x; ix += k_x_step) {
+            const int nx = (int) std::min<long>(k_x_step, nrc_x - ix);
+            if (!iqk_iq4_nl_zmm_up_gate_ny1_dots((int) ne00,
+                    (const char *)Aup   + strideA*(first_x + ix),
+                    (const char *)Agate + strideA*(first_x + ix), strideA, y, up, gate, nx)) {
+                GGML_ASSERT(ix == 0);
+                goto iq4nl_two_pass;
+            }
+            if (limit > 1e-6f) {
+                for (int j = 0; j < nx; ++j) gate[j] = std::min(gate[j], limit);
+            }
+            float * out = dst + ix;
+            MulMat::activate(op, nx, gate, out);
+            if (op == GGML_UNARY_OP_SWIGLU_OAI) {
+                MulMat::clamp_oai(nx, up);
+            } else if (limit > 1e-6f) {
+                for (int j = 0; j < nx; ++j) up[j] = std::max(-limit, std::min(limit, up[j]));
+            }
+            for (int j = 0; j < nx; ++j) out[j] *= up[j];
+        }
+        return true;
+    }
+iq4nl_two_pass:
+#endif
 
     auto etypeA = ggml_type(typeA);
     if (MulMat::is_dequant_better(etypeA, Ny, typeB) != etypeA) {

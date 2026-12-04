@@ -5359,6 +5359,69 @@ template <typename Dequantizer> void set_functions(std::array<mul_mat_t, IQK_MAX
 
 } // namespace
 
+#if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
+// OPT-228: lockstep 1-pass IQ4_NL up+gate dots for ny=1. Per row, the gate and up weight rows are
+// streamed together through one pass over the Q8_2_X4_H activation blocks (activation scales/seeds
+// loaded once and shared). Per-row arithmetic is identical to mul_mat_iq4_nl_q8_2H_zmm_ny1; only
+// engages when that kernel is the active ny=1 kernel (GGML_IQK_IQ4NL_ZMM=1) so output is bit-identical.
+bool iqk_iq4_nl_zmm_up_gate_ny1_dots(int n, const void * vx_up, const void * vx_gate, size_t bx,
+        const void * vy, float * up, float * gate, int nrc_x) {
+    static_assert(QK4_NL == QK8_0, "QK4_NL must match QK8_0");
+    if (!iqk_iq4_nl_zmm_enabled()) return false;
+    if (nrc_x <= 0) return true;
+    const int nb  = n / QK4_NL;
+    const int nb4 = nb / 4;
+    const block_q8_2_x4 * y4 = (const block_q8_2_x4 *) vy;
+    const block_q8_2    * qy = (const block_q8_2    *) y4;
+    const __m512i z_m0f      = _mm512_set1_epi8(0x0f);
+    const __m512i z_iq4_lut  = load_iq4nl_values_512();
+    const __m256i m0f_256    = _mm512_castsi512_si256(z_m0f);
+    const __m256i lut_256    = _mm512_castsi512_si256(z_iq4_lut);
+
+    for (int ix = 0; ix < nrc_x; ++ix) {
+        const block_iq4_nl * xu = (const block_iq4_nl *) ((const char *) vx_up   + (size_t) ix * bx);
+        const block_iq4_nl * xg = (const block_iq4_nl *) ((const char *) vx_gate + (size_t) ix * bx);
+        __m512 au0 = _mm512_setzero_ps(), au1 = _mm512_setzero_ps();
+        __m512 ag0 = _mm512_setzero_ps(), ag1 = _mm512_setzero_ps();
+        for (int i4 = 0; i4 < nb4; ++i4) {
+            const int b0 = 4 * i4;
+            if (b0 + 12 < nb) {
+                _mm_prefetch((const char *) (xu + b0 + 12), _MM_HINT_T0);
+                _mm_prefetch((const char *) (xg + b0 + 12), _MM_HINT_T0);
+            }
+            const __m128  da128  = _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *) y4[i4].d));
+            const __m512  vda01  = iqk_mxfp4_vda01(da128);
+            const __m512  vda23  = iqk_mxfp4_vda23(da128);
+            const __m512i seed01 = iqk_iq4nl_seed_pair(-16 * (int32_t)(int16_t) y4[i4].d[4], -16 * (int32_t)(int16_t) y4[i4].d[5]);
+            const __m512i seed23 = iqk_iq4nl_seed_pair(-16 * (int32_t)(int16_t) y4[i4].d[6], -16 * (int32_t)(int16_t) y4[i4].d[7]);
+            const __m512i ay01   = _mm512_loadu_si512((const __m512i *) (y4[i4].qs +  0));
+            const __m512i ay23   = _mm512_loadu_si512((const __m512i *) (y4[i4].qs + 64));
+
+            const __m512i dg01 = _mm512_dpbusd_epi32(seed01, iqk_iq4nl_unpack2_u8(xg + b0 + 0, z_m0f, z_iq4_lut), ay01);
+            const __m512i du01 = _mm512_dpbusd_epi32(seed01, iqk_iq4nl_unpack2_u8(xu + b0 + 0, z_m0f, z_iq4_lut), ay01);
+            ag0 = _mm512_fmadd_ps(_mm512_mul_ps(iqk_iq4nl_wscale2(xg[b0 + 0].d, xg[b0 + 1].d), vda01), _mm512_cvtepi32_ps(dg01), ag0);
+            au0 = _mm512_fmadd_ps(_mm512_mul_ps(iqk_iq4nl_wscale2(xu[b0 + 0].d, xu[b0 + 1].d), vda01), _mm512_cvtepi32_ps(du01), au0);
+
+            const __m512i dg23 = _mm512_dpbusd_epi32(seed23, iqk_iq4nl_unpack2_u8(xg + b0 + 2, z_m0f, z_iq4_lut), ay23);
+            const __m512i du23 = _mm512_dpbusd_epi32(seed23, iqk_iq4nl_unpack2_u8(xu + b0 + 2, z_m0f, z_iq4_lut), ay23);
+            ag1 = _mm512_fmadd_ps(_mm512_mul_ps(iqk_iq4nl_wscale2(xg[b0 + 2].d, xg[b0 + 3].d), vda23), _mm512_cvtepi32_ps(dg23), ag1);
+            au1 = _mm512_fmadd_ps(_mm512_mul_ps(iqk_iq4nl_wscale2(xu[b0 + 2].d, xu[b0 + 3].d), vda23), _mm512_cvtepi32_ps(du23), au1);
+        }
+        float tg = 0.0f, tu = 0.0f;
+        for (int ib = 4 * nb4; ib < nb; ++ib) {
+            const float   da   = GGML_FP16_TO_FP32(qy[ib].d);
+            const __m256i seed = _mm256_set1_epi32(-16 * (int32_t)(int16_t) qy[ib].s);
+            const __m256i ay   = _mm256_loadu_si256((const __m256i *) qy[ib].qs);
+            tg += GGML_FP16_TO_FP32(xg[ib].d) * da * (float) hsum_i32_8(_mm256_dpbusd_epi32(seed, iqk_iq4nl_unpack1_u8(xg + ib, m0f_256, lut_256), ay));
+            tu += GGML_FP16_TO_FP32(xu[ib].d) * da * (float) hsum_i32_8(_mm256_dpbusd_epi32(seed, iqk_iq4nl_unpack1_u8(xu + ib, m0f_256, lut_256), ay));
+        }
+        gate[ix] = _mm512_reduce_add_ps(_mm512_add_ps(ag0, ag1)) + tg;
+        up[ix]   = _mm512_reduce_add_ps(_mm512_add_ps(au0, au1)) + tu;
+    }
+    return true;
+}
+#endif
+
 void iqk_convert_q80_q80_r16u(int n, const void * vx, size_t bx, void * vy, int nrc_x) {
     GGML_ASSERT(n % QK8_0 == 0);
     GGML_ASSERT(nrc_x % 16 == 0);
