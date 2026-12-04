@@ -596,6 +596,14 @@ if (NOT GGML_BACKEND_DL)
         llama_test(test-iqk-fa-worksize)
     endif()
 
+    # [IQK-FA-MULTI-STREAM] split-KV (mask->ne[3] == n_stream) and unified-KV (neq1 = n_parallel) decode:
+    # GGML_IQK_FA_MULTI_STREAM=1 vs =0 parity (F16/Q8_0, GQA 32:4, 16:2, 8:8, softcap, nth 1/8/24) + speedup
+    if (GGML_IQK_FLASH_ATTENTION AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+        llama_build(test-iqk-fa-multistream.cpp)
+        target_include_directories(test-iqk-fa-multistream PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cpu)
+        llama_test(test-iqk-fa-multistream)
+    endif()
+
     # parallel tensor repack: 1 vs N threads byte-identical for every parallelized repack
     llama_build_and_test(test-repack-parallel.cpp)
     target_include_directories(test-repack-parallel PRIVATE

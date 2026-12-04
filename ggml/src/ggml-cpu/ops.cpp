@@ -11,6 +11,7 @@
 #include "vec.h"
 #ifdef GGML_IQK_FLASH_ATTENTION
 #include "iqk/iqk_mul_mat.h" // AKX-ALL-LB4: iqk_flash_attn_noalibi
+#include "iqk/iqk_flash_attn.h" // IQK-FA-MULTI-STREAM: iqk_flash_attn_noalibi_ms
 #include <functional>
 #include <climits>
 #endif
@@ -12588,10 +12589,17 @@ static bool ggml_iqk_try_flash_attn_ext(const ggml_compute_params * params, ggml
     if (q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
         return false;
     }
-    // iqk needs a mask (it also trims KV by scanning it) shared by all heads and sequences
-    if (mask == nullptr || mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->ne[3] != 1) {
+    // iqk needs a mask (it also trims KV by scanning it) shared by all heads. IQK-FA-MULTI-STREAM: with
+    // GGML_IQK_FA_MULTI_STREAM on (default) a per-stream mask (split KV, mask->ne[3] == q->ne[3]) is taken
+    // too, its stream stride passed as mask_nb3; off restores the old mask->ne[3] == 1 requirement.
+    if (mask == nullptr || mask->type != GGML_TYPE_F16 || mask->ne[2] != 1) {
         return false;
     }
+    const bool multi_stream = iqk_fa_multi_stream_enabled();
+    if (mask->ne[3] != 1 && !(multi_stream && mask->ne[3] == q->ne[3])) {
+        return false;
+    }
+    const long mask_nb3 = mask->ne[3] == 1 ? 0 : (long) mask->nb[3];
     // AKX-ALL-LB4.9: the iqk merges fold per-head sinks, but sinks still decline to the ggml kernel
     // unless GGML_IQK_FA_SINKS=1, until the op-case gate has passed on this build.
     static const bool sinks_on = []() { const char * e = getenv("GGML_IQK_FA_SINKS"); return e != nullptr && atoi(e) != 0; }();
@@ -12629,7 +12637,7 @@ static bool ggml_iqk_try_flash_attn_ext(const ggml_compute_params * params, ggml
 
     // [FOLD-GUARD-H12] op_params[5] in this tree is the kv-unified n_seq hint (op_params[4] is clear for upstream
     // n_kv_max), neither is ik_llama's n_swa: pass n_swa = 0
-    const bool done = iqk_flash_attn_noalibi(q->type, mask->type, max_bias,
+    const bool done = iqk_flash_attn_noalibi_ms(q->type, mask->type, max_bias,
             (int) q->ne[3], (int) q->ne[2], (long) q->nb[3], (long) q->nb[2],
             (int) k->ne[3], (int) k->ne[2], (long) k->nb[3], (long) k->nb[2],
             (int) v->ne[3], (int) v->ne[2], (long) v->nb[3], (long) v->nb[2],
@@ -12639,7 +12647,7 @@ static bool ggml_iqk_try_flash_attn_ext(const ggml_compute_params * params, ggml
             q->data, k->data, v->data, mask->data, sinks != nullptr ? sinks->data : nullptr,
             scale, softcap, (float *) dst->data,
             params->wdata, ggml_iqk_fa_barrier, params->threadpool,
-            params->ith, params->nth, /*n_swa =*/ 0);
+            params->ith, params->nth, /*n_swa =*/ 0, mask_nb3);
     if (done && params->ith == 0) {
         g_iqk_fa_n_calls.fetch_add(1, std::memory_order_relaxed);
     }
