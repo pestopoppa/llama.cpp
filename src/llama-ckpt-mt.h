@@ -13,7 +13,7 @@
 //   LLAMA_RECURRENT_CKPT_MT=N (N>1)   -> min(N, hardware_concurrency, 64) threads
 //
 // Falls back to the serial path (returns false) when any tensor is not in a host buffer,
-// a slice is out of bounds, total bytes < 1 MiB, or (read) destination ranges overlap.
+// a slice is out of bounds, total bytes < 1 MiB, or copy ranges overlap.
 
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <thread>
 #include <vector>
 
@@ -60,35 +61,47 @@ static inline bool llama_ckpt_mt_copy(const std::vector<llama_ckpt_mt_job> & job
         return false;
     }
 
+    using interval = std::pair<uintptr_t, uintptr_t>;
+    std::vector<interval> src, dst;
+    src.reserve(jobs.size());
+    dst.reserve(jobs.size());
     size_t total = 0;
+    const auto max_addr = std::numeric_limits<uintptr_t>::max();
     for (const auto & j : jobs) {
         if (j.tensor == nullptr || j.tensor->buffer == nullptr || j.tensor->data == nullptr ||
             !ggml_backend_buffer_is_host(j.tensor->buffer) ||
-            j.offset + j.size > ggml_nbytes(j.tensor) || (j.size > 0 && j.host == nullptr)) {
+            j.offset > ggml_nbytes(j.tensor) || j.size > ggml_nbytes(j.tensor) - j.offset ||
+            j.size > std::numeric_limits<size_t>::max() - total || (j.size > 0 && j.host == nullptr)) {
             return false;
         }
         total += j.size;
+        if (j.size == 0) continue;
+        const uintptr_t tensor = reinterpret_cast<uintptr_t>(j.tensor->data);
+        const uintptr_t host = reinterpret_cast<uintptr_t>(j.host);
+        if (j.offset > max_addr - tensor || j.size > max_addr - (tensor + j.offset) ||
+            j.size > max_addr - host) {
+            return false;
+        }
+        const interval ti{tensor + j.offset, tensor + j.offset + j.size};
+        const interval hi{host, host + j.size};
+        src.push_back(to_host ? ti : hi);
+        dst.push_back(to_host ? hi : ti);
     }
     constexpr size_t min_total = 1u << 20;
     if (total < min_total) {
         return false;
     }
 
-    if (!to_host) {
-        // restore: destinations are tensor slices; refuse to reorder overlapping writes
-        std::vector<std::pair<uintptr_t, uintptr_t>> iv;
-        iv.reserve(jobs.size());
-        for (const auto & j : jobs) {
-            if (j.size == 0) continue;
-            const uintptr_t b = (uintptr_t) j.tensor->data + j.offset;
-            iv.emplace_back(b, b + j.size);
-        }
-        std::sort(iv.begin(), iv.end());
-        for (size_t i = 1; i < iv.size(); ++i) {
-            if (iv[i].first < iv[i - 1].second) {
-                return false;
-            }
-        }
+    std::sort(src.begin(), src.end());
+    std::sort(dst.begin(), dst.end());
+    for (size_t i = 1; i < dst.size(); ++i) {
+        if (dst[i].first < dst[i - 1].second) return false;
+    }
+    size_t i = 0, k = 0;
+    while (i < src.size() && k < dst.size()) {
+        if (src[i].first < dst[k].second && dst[k].first < src[i].second) return false;
+        if (src[i].second <= dst[k].first) ++i;
+        else ++k;
     }
 
     // at least 256 KiB per thread so small states do not pay thread spawn cost
@@ -99,8 +112,10 @@ static inline bool llama_ckpt_mt_copy(const std::vector<llama_ckpt_mt_job> & job
 
     // split the concatenated byte stream [0, total) into n_thr equal segments
     auto worker = [&](int ith) {
-        const size_t seg_beg = total * (size_t) ith / (size_t) n_thr;
-        const size_t seg_end = total * (size_t) (ith + 1) / (size_t) n_thr;
+        const size_t chunk = total / (size_t) n_thr;
+        const size_t rem = total % (size_t) n_thr;
+        const size_t seg_beg = chunk * (size_t) ith + std::min((size_t) ith, rem);
+        const size_t seg_end = seg_beg + chunk + ((size_t) ith < rem);
         size_t pos = 0;
         for (const auto & j : jobs) {
             const size_t jb = pos;
