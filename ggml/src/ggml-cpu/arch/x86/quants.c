@@ -1203,7 +1203,7 @@ static inline __m512i ggml_q4lut_q8_0_x2_lanes(const uint8_t * GGML_RESTRICT q0,
     return _mm512_dpbusd_epi32(_mm512_setzero_si512(), _mm512_abs_epi8(w), ys);
 }
 #define GGML_Q4LUT_ZMM_LOOP(LUT, SCALE)                                                              \
-    if (ggml_vec_dot_mxfp4_zmm_enabled()) {                                                         \
+    if (nb >= 4 && ggml_vec_dot_mxfp4_zmm_enabled()) {                                              \
         const __m512i zlut = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *) (LUT)));     \
         __m512 zacc = _mm512_setzero_ps();                                                          \
         for (; ib + 1 < nb; ib += 2) {                                                              \
