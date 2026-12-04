@@ -11104,6 +11104,77 @@ static inline __m512i ggml_topk_f32_to_ord_512(__m512 vf) {
 }
 #endif
 
+static bool ggml_topk_prefill_radix_row(const float * src, int64_t n, int64_t k,
+                                        ggml_topk_pair * heap, int32_t * dst) {
+    alignas(64) int32_t hist[2048] = {};
+    int64_t j = 0;
+#if defined(__AVX512F__)
+    alignas(64) uint32_t bins[16];
+    for (; j + 16 <= n; j += 16) {
+        const __m512 v = _mm512_loadu_ps(src + j);
+        if (_mm512_cmp_ps_mask(v, v, _CMP_UNORD_Q)) return false;
+        _mm512_store_si512((__m512i *) bins, _mm512_srli_epi32(ggml_topk_f32_to_ord_512(v), 21));
+        for (int u = 0; u < 16; ++u) ++hist[bins[u]];
+    }
+#endif
+    for (; j < n; ++j) {
+        if (std::isnan(src[j])) return false;
+        ++hist[ggml_topk_f32_to_ord(src[j]) >> 21];
+    }
+    int64_t count = 0;
+    int bucket = 2047;
+    for (; bucket > 0 && count + hist[bucket] < k; --bucket) count += hist[bucket];
+    if (hist[bucket] > 4 * k) return false;
+
+    for (j = 0; j < k; ++j) heap[j] = { src[j], (int32_t) j };
+    for (int64_t parent = (k - 2) / 2; ; --parent) {
+        ggml_topk_adjust_heap(heap, parent, k, heap[parent]);
+        if (parent == 0) break;
+    }
+    float top = heap[0].v;
+    for (j = k; j < n && (ggml_topk_f32_to_ord(top) >> 21) < (uint32_t) bucket; ++j) {
+        if (src[j] > top) {
+            ggml_topk_adjust_heap(heap, 0, k, { src[j], (int32_t) j });
+            top = heap[0].v;
+        }
+    }
+#if defined(__AVX512F__)
+    const __m512i vb = _mm512_set1_epi32(bucket);
+    const __m512i step = _mm512_set1_epi32(16);
+    __m512i idx = _mm512_add_epi32(_mm512_set1_epi32((int32_t) j),
+            _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15));
+    alignas(64) int32_t candidates[16];
+    for (; j + 16 <= n; j += 16) {
+        const __m512i hi = _mm512_srli_epi32(ggml_topk_f32_to_ord_512(_mm512_loadu_ps(src + j)), 21);
+        const __mmask16 mask = _mm512_cmp_epu32_mask(hi, vb, _MM_CMPINT_NLT);
+        _mm512_mask_compressstoreu_epi32(candidates, mask, idx);
+        const int nc = __builtin_popcount((unsigned) mask);
+        for (int c = 0; c < nc; ++c) {
+            const int32_t i = candidates[c];
+            if (src[i] > top) {
+                ggml_topk_adjust_heap(heap, 0, k, { src[i], i });
+                top = heap[0].v;
+            }
+        }
+        idx = _mm512_add_epi32(idx, step);
+    }
+#endif
+    for (; j < n; ++j) {
+        if (src[j] > top) {
+            ggml_topk_adjust_heap(heap, 0, k, { src[j], (int32_t) j });
+            top = heap[0].v;
+        }
+    }
+    for (int64_t last = k; last > 1; ) {
+        --last;
+        const ggml_topk_pair value = heap[last];
+        heap[last] = heap[0];
+        ggml_topk_adjust_heap(heap, 0, last, value);
+    }
+    for (int64_t i = 0; i < k; ++i) dst[i] = heap[i].i;
+    return true;
+}
+
 static inline float ggml_topk_ord_to_f32(uint32_t o) {
     const uint32_t u = (o & 0x80000000u) ? (o & 0x7fffffffu) : ~o;
     float f;
@@ -11127,6 +11198,25 @@ static void ggml_compute_forward_top_k_f32(
     const int64_t nr = ggml_nrows(src0);
 
     const int top_k = ne0;
+
+    static const bool prefill_radix = [] {
+        const char * e = getenv("GGML_CPU_TOPK_PREFILL_RADIX");
+        return e != nullptr && strcmp(e, "1") == 0;
+    }();
+    if (prefill_radix && nr >= nth && ne00 >= 4096 && ne00 <= INT32_MAX &&
+        top_k >= 64 && top_k <= 2048 && top_k < ne00 &&
+        (size_t) nth * (size_t) top_k * sizeof(ggml_topk_pair) <= params->wsize) {
+        ggml_topk_pair * heap = (ggml_topk_pair *) params->wdata + (int64_t) top_k * ith;
+        for (int64_t i = ith; i < nr; i += nth) {
+            const float * src_data = (const float *) ((const char *) src0->data + i*nb01);
+            int32_t * dst_data = (int32_t *) ((char *) dst->data + i*nb1);
+            if (!ggml_topk_prefill_radix_row(src_data, ne00, top_k, heap, dst_data)) {
+                ggml_topk_exact_row(src_data, ne00, top_k, heap, dst_data);
+            }
+            std::swap(dst_data[0], dst_data[1]);
+        }
+        return;
+    }
 
     // [Wave8 TOPK_EXACT=2] Parallel 2-pass 11-bit radix histogram + AVX-512 compressstore.
     // Eliminates single-threaded O(N) heap scan at nr=1 (~15-20 us vs ~300-750 us @ d64k, k=2048).
