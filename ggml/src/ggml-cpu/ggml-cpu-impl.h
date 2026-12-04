@@ -610,6 +610,10 @@ size_t iqk_fa_work_buffer_size(const struct ggml_tensor * dst, int nthread);
 
 // W13-A: BF16 router shadow for the multi-column AVX512 tile (NULL unless GGML_ROUTER_BF16=1 and W is exact BF16)
 const ggml_bf16_t * ggml_cpu_router_bf16_lookup(const struct ggml_tensor * src0);
+bool ggml_cpu_router_cacheline_own_enabled(void);
+// Reference backends must select their task counts before scratch allocation.
+struct ggml_cplan ggml_graph_plan_impl(const struct ggml_cgraph * cgraph, int n_threads,
+                                     struct ggml_threadpool * threadpool, bool use_ref);
 void                ggml_cpu_router_bf16_record_hit(void);
 
 void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value);

@@ -1867,6 +1867,18 @@ static void ggml_cpu_router_bf16_setup(const struct ggml_cgraph * g) {
     }
 }
 
+// Default-off work partitioning for router, SCALE and GET_ROWS kernels.
+static _Atomic int ggml_cpu_router_cacheline_own_state = -1;
+bool ggml_cpu_router_cacheline_own_enabled(void) {
+    int v = atomic_load_explicit(&ggml_cpu_router_cacheline_own_state, memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_ROUTER_CACHELINE_OWN");
+        v = (e != NULL && e[0] == '1' && e[1] == '\0') ? 1 : 0;
+        atomic_store_explicit(&ggml_cpu_router_cacheline_own_state, v, memory_order_relaxed);
+    }
+    return v != 0;
+}
+
 // returns true when the decode GEMV was served from the BF16 shadow
 static bool ggml_cpu_router_bf16_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
     if (!ggml_cpu_router_bf16 || params->use_ref || !ggml_cpu_router_bf16_eligible(dst)) {
@@ -1882,9 +1894,21 @@ static bool ggml_cpu_router_bf16_mul_mat(const struct ggml_compute_params * para
     const int64_t ne00 = src0->ne[0];
     const int64_t ne01 = src0->ne[1];
     const int64_t ne11 = src1->ne[1];
-    const int64_t dr   = (ne01 + params->nth - 1) / params->nth;
-    const int64_t ir0  = dr * params->ith;
-    const int64_t ir1  = MIN(ir0 + dr, ne01);
+    const int64_t dr = (ne01 + params->nth - 1) / params->nth;
+    int64_t ir0 = dr * params->ith;
+    int64_t ir1 = MIN(ir0 + dr, ne01);
+    if (ne01 <= 512 && ggml_cpu_router_cacheline_own_enabled()) {
+        if (((uintptr_t) dst->data % 64) == 0 && ne01 % 16 == 0) {
+            // Each worker owns complete output cache lines in every column.
+            const int64_t groups = ne01 / 16;
+            ir0 = (groups * params->ith / params->nth) * 16;
+            ir1 = (groups * (params->ith + 1) / params->nth) * 16;
+        } else {
+            // Unaligned columns can share their first and last cache lines.
+            ir0 = params->ith == 0 ? 0 : ne01;
+            ir1 = ne01;
+        }
+    }
     const float * y    = (const float *) src1->data;
     float * d          = (float *) dst->data;
     // Reuse each BF16 shadow row in L1 across all ne11 columns (covers single-token decode and MTP verify)
@@ -5013,7 +5037,7 @@ static inline bool ggml_cpu_need_barrier_after(const struct ggml_cgraph * cgraph
     return ggml_cpu_next_exec_node(cgraph, i + 1) < cgraph->n_nodes;
 }
 
-static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads, bool use_ref) {
     int n_tasks = 0;
 
     if (ggml_is_empty(node)) {
@@ -5183,6 +5207,11 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                 // INF-70 D8: 175 GET_ROWS/token cost 9.34 ms on one thread, 8.9 ms of it in 72
                 // nodes that gather a single 3 MB / 120 KB f32 row.
                 n_tasks = ggml_nbytes(node) >= ggml_get_rows_min_bytes() ? n_threads : 1;
+                if (n_tasks > 1 && !use_ref && ggml_cpu_router_cacheline_own_enabled()) {
+                    // At most one task per 32 KiB of gathered output.
+                    const int64_t useful = (int64_t) (ggml_nbytes(node) / (32*1024));
+                    n_tasks = (int) MAX(1, MIN((int64_t) n_tasks, useful));
+                }
             } break;
         case GGML_OP_SET_ROWS:
             {
@@ -5193,6 +5222,11 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
             {
                 // Wave10: ggml_compute_forward_scale_f32 partitions rows across nth threads
                 n_tasks = (ggml_nrows(node->src[0]) > 1 && ggml_nelements(node) >= 16384) ? n_threads : 1;
+                if (!use_ref && ggml_cpu_router_cacheline_own_enabled() && ggml_cpu_scale_split_eligible(node)) {
+                    // The flat split kernel can share a single row, with at least 16 KiB per task.
+                    const int64_t useful = (int64_t) (ggml_nbytes(node) / (16*1024));
+                    n_tasks = (int) MAX(1, MIN((int64_t) n_threads, useful));
+                }
             } break;
         case GGML_OP_SET:
         case GGML_OP_RESHAPE:
@@ -5653,10 +5687,11 @@ static bool ggml_cpu_rms_pad_partials_enabled(void) {
     return v != 0;
 }
 
-struct ggml_cplan ggml_graph_plan(
+struct ggml_cplan ggml_graph_plan_impl(
           const struct ggml_cgraph * cgraph,
                                int   n_threads,
-            struct ggml_threadpool * threadpool) {
+            struct ggml_threadpool * threadpool,
+                              bool   use_ref) {
 
     if (threadpool == NULL) {
         //GGML_PRINT_DEBUG("Threadpool is not specified. Will create a disposable threadpool : n_threads %d\n", n_threads);
@@ -5681,7 +5716,7 @@ struct ggml_cplan ggml_graph_plan(
     for (int i = 0; i < cgraph->n_nodes; i++) {
         struct ggml_tensor * node = cgraph->nodes[i];
 
-        const int n_tasks = ggml_get_n_tasks(node, n_threads);
+        const int n_tasks = ggml_get_n_tasks(node, n_threads, use_ref);
 
         max_tasks = MAX(max_tasks, n_tasks);
 
@@ -6071,12 +6106,20 @@ struct ggml_cplan ggml_graph_plan(
     cplan.n_threads       = MIN(max_tasks, n_threads);
     cplan.work_size       = work_size;
     cplan.work_data       = NULL;
+    cplan.use_ref         = use_ref;
     cplan.disable_rowexact = false;
     cplan.fused_moe_upgate_q8 = false;
 
     return cplan;
 }
 
+
+struct ggml_cplan ggml_graph_plan(
+          const struct ggml_cgraph * cgraph,
+                               int   n_threads,
+            struct ggml_threadpool * threadpool) {
+    return ggml_graph_plan_impl(cgraph, n_threads, threadpool, false);
+}
 
 // Try to fuse the current node with subsequent nodes for better performance.
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
@@ -6425,7 +6468,7 @@ static int ggml_cpu_prof_node_path(const struct ggml_tensor * node) {
     return -1;
 }
 
-static void ggml_cpu_prof_write_nodes(const struct ggml_cgraph * cgraph, int n_threads) {
+static void ggml_cpu_prof_write_nodes(const struct ggml_cgraph * cgraph, int n_threads, bool use_ref) {
     if (getenv("GGML_CPU_PROF_NODES") == NULL || ggml_cpu_prof_nodes_written) {
         return;
     }
@@ -6456,7 +6499,7 @@ static void ggml_cpu_prof_write_nodes(const struct ggml_cgraph * cgraph, int n_t
             "%s\t%s\t%lld,%lld,%lld,%lld\t%d\t%d\t"
             "%lld\t%lld\t%llu\t%s\n",
             i, ggml_op_name(n->op), empty, compute,
-            ggml_get_n_tasks((struct ggml_tensor *) n, n_threads),
+            ggml_get_n_tasks((struct ggml_tensor *) n, n_threads, use_ref),
             ggml_type_name(n->type),
             (long long) n->ne[0], (long long) n->ne[1], (long long) n->ne[2], (long long) n->ne[3],
             s0 ? ggml_op_name(s0->op) : "-", s0 ? ggml_type_name(s0->type) : "-",
@@ -10708,7 +10751,7 @@ static bool ggml_cpu_dbe_eligible(struct ggml_tensor * n, const struct ggml_cpla
     if (!ggml_cpu_dbe_range(n, &lo, &hi) || n->extra != NULL ||
         !ggml_is_contiguous(n) ||
         (n->flags & ~(GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_OUTPUT | GGML_TENSOR_FLAG_COMPUTE | GGML_TENSOR_FLAG_PARAM)) != 0 ||
-        (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_get_n_tasks(n, nth) != nth) {
+        (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_get_n_tasks(n, nth, cplan->use_ref) != nth) {
         return false;
     }
     for (int i = 0; i < GGML_MAX_SRC; i++) {
@@ -10882,7 +10925,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
                     }
                 }
                 ggml_cpu_prof_snapshot_meta(cgraph);
-                ggml_cpu_prof_write_nodes(cgraph, params.nth);
+                ggml_cpu_prof_write_nodes(cgraph, params.nth, params.use_ref);
                 if (!ggml_cpu_prof_atexit_done) {
                     ggml_cpu_prof_atexit_done = 1;
                     atexit(ggml_cpu_prof_atexit);
@@ -11206,7 +11249,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
                 ggml_cpu_prof_ns[node->op]      += dt;
                 ggml_cpu_prof_wall_ns[node->op] += wall;
                 ggml_cpu_prof_cnt[node->op]++;
-                if (ggml_get_n_tasks(node, params.nth) == 1) {
+                if (ggml_get_n_tasks(node, params.nth, params.use_ref) == 1) {
                     ggml_cpu_prof_t1_cnt[node->op]++;
                 }
                 const int path = ggml_cpu_prof_node_path(node);

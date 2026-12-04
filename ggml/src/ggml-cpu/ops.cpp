@@ -7952,6 +7952,31 @@ void ggml_compute_forward_out_prod(
 
 // ggml_compute_forward_scale
 
+#if defined(__AVX512F__) && !defined(GGML_USE_ACCELERATE)
+static bool ggml_scale_split_env() {
+    static std::atomic<int> scale_split{-1};
+    return ggml_opt_enabled(scale_split, "GGML_CPU_SCALE_SPLIT");
+}
+#endif
+
+// Shared eligibility for the planner and the existing flat split kernel.
+extern "C" bool ggml_cpu_scale_split_eligible(const struct ggml_tensor * dst) {
+#if defined(__AVX512F__) && !defined(GGML_USE_ACCELERATE)
+    const ggml_tensor * src0 = dst->src[0];
+    if (src0 == nullptr || src0->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || dst->data == nullptr ||
+        src0->data == nullptr || !ggml_is_contiguous(src0) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    float b;
+    memcpy(&b, (const float *) dst->op_params + 1, sizeof(float));
+    return b == 0.0f && ggml_nelements(src0) >= 4096 && ((uintptr_t) dst->data % 64) == 0 &&
+           ggml_disjoint(src0, dst) && ggml_scale_split_env();
+#else
+    GGML_UNUSED(dst);
+    return false;
+#endif
+}
+
 static void ggml_compute_forward_scale_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -7969,13 +7994,18 @@ static void ggml_compute_forward_scale_f32(
     memcpy(&b, (float *) dst->op_params + 1, sizeof(float));
 
     const int ith = params->ith;
-    const int nth = params->nth;
+    int nth = params->nth;
 
 #if defined(__AVX512F__) && !defined(GGML_USE_ACCELERATE)
-    static std::atomic<int> scale_split{-1};
+    if (!params->use_ref && ggml_cpu_router_cacheline_own_enabled() && ggml_cpu_scale_split_eligible(dst)) {
+        nth = (int) MAX(1, MIN((int64_t) nth, (int64_t) (ggml_nbytes(dst) / (16*1024))));
+        if (ith >= nth) {
+            return;
+        }
+    }
     const int64_t count = ggml_nelements(src0);
     if (b == 0.0f && count >= 4096 && ((uintptr_t) dst->data % 64) == 0 &&
-        ggml_disjoint(src0, dst) && ggml_opt_enabled(scale_split, "GGML_CPU_SCALE_SPLIT")) {
+        ggml_disjoint(src0, dst) && ggml_scale_split_env()) {
         const int64_t blocks = (count + 15)/16;
         int64_t start = MIN(count, blocks*ith/nth*16);
         const int64_t end = MIN(count, blocks*(ith + 1)/nth*16);
@@ -8341,7 +8371,25 @@ struct ggml_get_rows_split {
 };
 
 static struct ggml_get_rows_split ggml_get_rows_split_init(
-        int64_t nr, int64_t nc, int ith, int nth, int64_t align) {
+        int64_t nr, int64_t nc, int ith, int nth, int64_t align,
+        const ggml_compute_params * params, const ggml_tensor * dst) {
+
+    const bool budget = dst->op == GGML_OP_GET_ROWS && !params->use_ref && ggml_cpu_router_cacheline_own_enabled();
+    if (budget) {
+        // Also cap mixed graphs whose team is sized for a larger node.
+        nth = (int) MAX(1, MIN((int64_t) nth, (int64_t) (ggml_nbytes(dst) / (32*1024))));
+        if (((uintptr_t) dst->data % 64) != 0 || dst->nb[0] != sizeof(float)) {
+            nth = 1;
+        }
+        for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+            if (dst->ne[d] > 1 && dst->nb[d] % 64 != 0) {
+                nth = 1;
+            }
+        }
+        if (ith >= nth) {
+            return {1, nc, 0, 0};
+        }
+    }
 
     // minimum useful chunk, in elements
     const int64_t min_chunk = 64;
@@ -8352,6 +8400,18 @@ static struct ggml_get_rows_split ggml_get_rows_split_init(
     if (nth > 1 && nr < nth && nc > min_chunk && align > 0) {
         ncc = (nth + nr - 1)/nr;                              // enough chunks to occupy every thread
         cstep = (nc + ncc - 1)/ncc;
+        if (budget) {
+            // Preserve source blocks and 64-byte boundaries in the F32 output.
+            int64_t a = align, g = 16;
+            while (g != 0) {
+                const int64_t t = a % g;
+                a = g;
+                g = t;
+            }
+            const int64_t q = (align / a) * 16;
+            cstep = MAX(cstep, (int64_t) 1024);
+            cstep = ((cstep + q - 1)/q)*q;
+        }
         cstep = ((cstep + align - 1)/align)*align;            // keep chunks block-aligned
         if (cstep < align) {
             cstep = align;
@@ -8520,7 +8580,7 @@ static void ggml_compute_forward_get_rows_q(
 
     const int64_t blck = ggml_blck_size(type);
 
-    const struct ggml_get_rows_split split = ggml_get_rows_split_init(nr, nc, ith, nth, blck);
+    const struct ggml_get_rows_split split = ggml_get_rows_split_init(nr, nc, ith, nth, blck, params, dst);
 
     const bool opt21 = ggml_get_rows_q8_avx512_enabled();
     const int64_t tsz = (int64_t) ggml_type_size(type);
@@ -8629,7 +8689,7 @@ static void ggml_compute_forward_get_rows_f16(
     const int ith = params->ith;
     const int nth = params->nth;
 
-    const struct ggml_get_rows_split split = ggml_get_rows_split_init(nr, nc, ith, nth, 16);
+    const struct ggml_get_rows_split split = ggml_get_rows_split_init(nr, nc, ith, nth, 16, params, dst);
 
     const bool opt21 = ggml_get_rows_q8_avx512_enabled();
 
@@ -8678,7 +8738,7 @@ static void ggml_compute_forward_get_rows_bf16(
     const int ith = params->ith;
     const int nth = params->nth;
 
-    const struct ggml_get_rows_split split = ggml_get_rows_split_init(nr, nc, ith, nth, 16);
+    const struct ggml_get_rows_split split = ggml_get_rows_split_init(nr, nc, ith, nth, 16, params, dst);
 
     for (int64_t t = split.t0; t < split.t1; ++t) {
         const int64_t i  = t/split.ncc;
@@ -8722,7 +8782,7 @@ static void ggml_compute_forward_get_rows_f32(
     const int ith = params->ith;
     const int nth = params->nth;
 
-    const struct ggml_get_rows_split split = ggml_get_rows_split_init(nr, nc, ith, nth, 16);
+    const struct ggml_get_rows_split split = ggml_get_rows_split_init(nr, nc, ith, nth, 16, params, dst);
 
     const bool opt21 = ggml_get_rows_q8_avx512_enabled();
 
@@ -9183,7 +9243,7 @@ void ggml_compute_forward_gather_rows_e4m3_e8m0(
 
     // chunk granularity 32: a chunk covers whole scale groups, so [ic0, ic1) is
     // always a range of complete groups
-    const struct ggml_get_rows_split split = ggml_get_rows_split_init(nr, nc, ith, nth, 32);
+    const struct ggml_get_rows_split split = ggml_get_rows_split_init(nr, nc, ith, nth, 32, params, dst);
 
     for (int64_t t = split.t0; t < split.t1; ++t) {
         const int64_t i   = t/split.ncc;
@@ -25804,8 +25864,19 @@ extern "C" bool ggml_cpu_try_mul_mat_float_avx512(const struct ggml_compute_para
 
     // Case 1: F32 x F32 multi-column shared weight streaming (Q38FN QSA indexer ne11=4/20, DS41F routers).
     if (src0->type == GGML_TYPE_F32 && ne11 >= 2) {
-        const int64_t r0 = (ne01 * ith) / nth;
-        const int64_t r1 = (ne01 * (ith + 1)) / nth;
+        int64_t r0 = (ne01 * ith) / nth;
+        int64_t r1 = (ne01 * (ith + 1)) / nth;
+        if (!params->use_ref && ne01 <= 512 && ggml_cpu_router_cacheline_own_enabled()) {
+            if (((uintptr_t) dst->data % 64) == 0 && dst_stride % 16 == 0) {
+                // Each worker owns complete output cache lines in every column.
+                const int64_t ng = (ne01 + 15) / 16;
+                r0 = MIN(ne01, ((ng * ith) / nth) * 16);
+                r1 = MIN(ne01, ((ng * (ith + 1)) / nth) * 16);
+            } else {
+                r0 = ith == 0 ? 0 : ne01;
+                r1 = ne01;
+            }
+        }
         const float * w_base = (const float *) src0->data;
         const float * x_base = (const float *) src1->data;
         float       * y_base = (float *)       dst->data;
