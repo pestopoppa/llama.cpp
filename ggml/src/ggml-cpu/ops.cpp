@@ -4443,7 +4443,7 @@ static bool ggml_cpu_glu_avx512_enabled() {
     return v != 0;
 }
 
-#if defined(__AVX512F__)
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
 // NaN semantics match scalar std::min(x, limit) / std::clamp(y, -limit, limit) (NaN propagates).
 static inline void ggml_swiglu_oai_row_avx512(int nc, float * dst, const float * a, const float * b,
                                               float alpha, float limit) {
@@ -4499,8 +4499,8 @@ static void ggml_compute_forward_swiglu_oai_f32(
 
     // OPT-63: vector path only when dst does not overlap any input (conservative in-place hazard guard).
     bool use_avx512 = false;
-#if defined(__AVX512F__)
-    if (!params->use_ref && ggml_cpu_glu_avx512_enabled()) {
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    if (!params->use_ref && std::isfinite(alpha) && std::isfinite(limit) && ggml_cpu_glu_avx512_enabled()) {
         const char * d0 = (const char *) dst->data;
         const char * d1 = d0 + ggml_nbytes(dst);
         auto ok = [&](const ggml_tensor * t) {
