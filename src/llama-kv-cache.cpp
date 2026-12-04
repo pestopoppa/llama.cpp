@@ -18,6 +18,7 @@
 #include <limits>
 #include <map>
 #include <stdexcept>
+#include <type_traits>
 #include <unordered_map>
 
 static bool kv_seq_rm_fast_enabled() {
@@ -808,7 +809,7 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
                 continue;
             }
 
-            if (cells.seq_has(i, seq_id_src)) {
+            if (cells.seq_has(i, seq_id_src) && !cells.seq_has(i, seq_id_dst)) {
                 cells.seq_add(i, seq_id_dst);
             }
         }
@@ -2372,14 +2373,14 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
 // all reduce to one [lo, hi] range), written by an AVX-512 compare+blend; later rows of the same sequence copy the
 // previous row and patch only the near-batch cells, exactly like the stock path. Nothing is cached across calls, so
 // seq_rm / kshift / defrag / rollback cannot leave stale state. Alibi, M-RoPE 2D, >8 sequences, unknown SWA types
-// and n_swa == 0 with SWA fall back to the stock loop.
+// and unsupported SWA window sizes fall back to the stock loop.
 static std::atomic<int> g_kv_fast_mask_build{-1};
 
 static bool kv_fast_mask_build_enabled() {
     int v = g_kv_fast_mask_build.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("LLAMA_KV_FAST_MASK_BUILD");
-        v = (e && atoi(e) != 0) ? 1 : 0;
+        v = (e && std::strcmp(e, "1") == 0) ? 1 : 0;
         g_kv_fast_mask_build.store(v, std::memory_order_relaxed);
     }
     return v != 0;
@@ -2389,9 +2390,10 @@ static constexpr int KV_FAST_MASK_MAX_SEQ = 8;
 
 static void kv_fast_mask_row_scalar(const int32_t * sp, int64_t j0, int64_t n, int32_t lo, int32_t hi, uint32_t keep, uint32_t drop, size_t ts, void * out) {
     if (ts == 4) {
-        uint32_t * o = (uint32_t *) out;
+        auto * o = static_cast<unsigned char *>(out);
         for (int64_t j = j0; j < n; ++j) {
-            o[j] = (sp[j] >= lo && sp[j] <= hi) ? keep : drop;
+            const uint32_t bits = (sp[j] >= lo && sp[j] <= hi) ? keep : drop;
+            std::memcpy(o + j*sizeof(bits), &bits, sizeof(bits));
         }
     } else {
         uint16_t * o = (uint16_t *) out;
@@ -2525,7 +2527,7 @@ static bool set_input_kq_mask_fast(const args_set_input_kq_mask & args, T * data
         case LLAMA_SWA_TYPE_STANDARD:
         case LLAMA_SWA_TYPE_CHUNKED:
         case LLAMA_SWA_TYPE_SYMMETRIC:
-            if (n_swa == 0) {
+            if (n_swa == 0 || n_swa > INT32_MAX - 32) {
                 return false;
             }
             break;
@@ -2634,8 +2636,9 @@ static bool set_input_kq_mask_fast(const args_set_input_kq_mask & args, T * data
 
     const T mask_keep = llama_cast<T>(0.0f);
     const T mask_drop = llama_cast<T>(-INFINITY);
-    uint32_t keep = 0;
-    uint32_t drop = 0;
+    using mask_bits_t = std::conditional_t<sizeof(T) == 2, uint16_t, uint32_t>;
+    mask_bits_t keep;
+    mask_bits_t drop;
     std::memcpy(&keep, &mask_keep, sizeof(T));
     std::memcpy(&drop, &mask_drop, sizeof(T));
 
@@ -2681,10 +2684,8 @@ static bool set_input_kq_mask_fast(const args_set_input_kq_mask & args, T * data
             if ((int64_t) nn*8 < n_kv) {
                 // cells outside the near-batch list give the same result for every row of this sequence
                 std::memcpy(row, prev, n_kv*sizeof(T));
-                const uint32_t * ix = nidx.data() + noff[u];
-                const int32_t  * px = npos.data() + noff[u];
-                for (size_t k = 0; k < nn; ++k) {
-                    row[ix[k]] = (px[k] >= lo32 && px[k] <= hi32) ? mask_keep : mask_drop;
+                for (size_t k = noff[u]; k < noff[u + 1]; ++k) {
+                    row[nidx[k]] = (npos[k] >= lo32 && npos[k] <= hi32) ? mask_keep : mask_drop;
                 }
                 last_row[u] = i;
                 last_p1[u]  = p1;
