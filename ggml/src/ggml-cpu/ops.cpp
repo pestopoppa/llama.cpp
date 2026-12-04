@@ -6732,6 +6732,86 @@ static struct ggml_get_rows_split ggml_get_rows_split_init(
     return split;
 }
 
+// OPT-21: env-gated GGML_CPU_GET_ROWS_Q8_AVX512=1 (default OFF) -- AVX-512 Q8_0 dequant +
+// software prefetch of rows t+1/t+2 for Q8_0/F16/F32 GET_ROWS. Bit-exact (int8->f32 exact, single mul).
+static bool ggml_get_rows_q8_avx512_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_GET_ROWS_Q8_AVX512");
+        v = (e && atoi(e) != 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+// Returns source byte pointer of slice t (column offset in bytes = ic0*esz/blck), or nullptr if empty.
+static inline const char * ggml_get_rows_src_ptr(const ggml_tensor * src0, const ggml_tensor * src1,
+        const struct ggml_get_rows_split & split, int64_t t, int64_t nc, int64_t col_bytes_num, int64_t col_bytes_den,
+        int64_t * nbytes) {
+    const int64_t i   = t/split.ncc;
+    const int64_t ic0 = (t - i*split.ncc)*split.cstep;
+    const int64_t ic1 = MIN(ic0 + split.cstep, nc);
+    if (ic0 >= ic1) {
+        return nullptr;
+    }
+    const int64_t ne10 = src1->ne[0], ne11 = src1->ne[1];
+    const int64_t i12 = i/(ne11*ne10);
+    const int64_t i11 = (i - i12*ne11*ne10)/ne10;
+    const int64_t i10 = (i - i12*ne11*ne10 - i11*ne10);
+    const int64_t i01 = *(const int32_t *) ((const char *) src1->data + i10*src1->nb[0] + i11*src1->nb[1] + i12*src1->nb[2]);
+    if (i01 < 0 || i01 >= src0->ne[1]) {
+        return nullptr;
+    }
+    *nbytes = ((ic1 - ic0)*col_bytes_num)/col_bytes_den;
+    return (const char *) src0->data + i01*src0->nb[1] + i11*src0->nb[2] + i12*src0->nb[3] + (ic0*col_bytes_num)/col_bytes_den;
+}
+
+static inline void ggml_get_rows_prefetch_next(const ggml_tensor * src0, const ggml_tensor * src1,
+        const struct ggml_get_rows_split & split, int64_t t, int64_t nc, int64_t cbn, int64_t cbd) {
+#if defined(__SSE__) || defined(__AVX512F__)
+    int64_t nb = 0;
+    if (t + 1 < split.t1) {
+        const char * p = ggml_get_rows_src_ptr(src0, src1, split, t + 1, nc, cbn, cbd, &nb);
+        if (p) {
+            const int64_t lim = MIN(nb, (int64_t) 4096);
+            for (int64_t o = 0; o < lim; o += 64) {
+                _mm_prefetch(p + o, _MM_HINT_T0);
+            }
+        }
+    }
+    if (t + 2 < split.t1) {
+        const char * p = ggml_get_rows_src_ptr(src0, src1, split, t + 2, nc, cbn, cbd, &nb);
+        if (p) {
+            const int64_t lim = MIN(nb, (int64_t) 512);
+            for (int64_t o = 0; o < lim; o += 64) {
+                _mm_prefetch(p + o, _MM_HINT_T1);
+            }
+        }
+    }
+#else
+    GGML_UNUSED(src0); GGML_UNUSED(src1); GGML_UNUSED(split); GGML_UNUSED(t);
+    GGML_UNUSED(nc); GGML_UNUSED(cbn); GGML_UNUSED(cbd);
+#endif
+}
+
+#if defined(__AVX512F__)
+// Q8_0 block layout: ggml_fp16_t d; int8_t qs[32]  (34 bytes, matches block_q8_0)
+static inline void ggml_get_rows_dequant_q8_0_avx512(const char * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    const int64_t nb = k / 32;
+    for (int64_t b = 0; b < nb; ++b) {
+        const char * blk = x + b*34;
+        ggml_fp16_t dh;
+        memcpy(&dh, blk, sizeof(dh));
+        const __m512 d  = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(dh));
+        const __m128i q0 = _mm_loadu_si128((const __m128i *) (blk + 2));
+        const __m128i q1 = _mm_loadu_si128((const __m128i *) (blk + 18));
+        _mm512_storeu_ps(y + b*32,      _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q0)), d));
+        _mm512_storeu_ps(y + b*32 + 16, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q1)), d));
+    }
+}
+#endif
+
 static void ggml_compute_forward_get_rows_q(
         const ggml_compute_params * params,
               ggml_tensor * dst) {
@@ -6759,7 +6839,16 @@ static void ggml_compute_forward_get_rows_q(
 
     const struct ggml_get_rows_split split = ggml_get_rows_split_init(nr, nc, ith, nth, blck);
 
+    const bool opt21 = ggml_get_rows_q8_avx512_enabled();
+    const int64_t tsz = (int64_t) ggml_type_size(type);
+#if defined(__AVX512F__)
+    const bool opt21_q8 = opt21 && type == GGML_TYPE_Q8_0 && ggml_type_size(type) == 34 && blck == 32;
+#endif
+
     for (int64_t t = split.t0; t < split.t1; ++t) {
+        if (opt21) {
+            ggml_get_rows_prefetch_next(src0, src1, split, t, nc, tsz, blck);
+        }
         const int64_t i  = t/split.ncc;
         const int64_t ic0 = (t - i*split.ncc)*split.cstep;
         const int64_t ic1 = MIN(ic0 + split.cstep, nc);
@@ -6775,6 +6864,14 @@ static void ggml_compute_forward_get_rows_q(
 
         GGML_ASSERT(i01 >= 0 && i01 < ne01);
 
+#if defined(__AVX512F__)
+        if (opt21_q8) {
+            ggml_get_rows_dequant_q8_0_avx512(
+                (const char *) ((char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03 + (ic0/blck)*nb00),
+                           (float *) ((char *)  dst->data + i10*nb1  + i11*nb2  + i12*nb3) + ic0, ic1 - ic0);
+            continue;
+        }
+#endif
         dequantize_row_q(
                 (const void *) ((char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03 + (ic0/blck)*nb00),
                      (float *) ((char *)  dst->data + i10*nb1  + i11*nb2  + i12*nb3) + ic0, ic1 - ic0);
@@ -6803,7 +6900,12 @@ static void ggml_compute_forward_get_rows_f16(
 
     const struct ggml_get_rows_split split = ggml_get_rows_split_init(nr, nc, ith, nth, 16);
 
+    const bool opt21 = ggml_get_rows_q8_avx512_enabled();
+
     for (int64_t t = split.t0; t < split.t1; ++t) {
+        if (opt21) {
+            ggml_get_rows_prefetch_next(src0, src1, split, t, nc, (int64_t) sizeof(ggml_fp16_t), 1);
+        }
         const int64_t i  = t/split.ncc;
         const int64_t ic0 = (t - i*split.ncc)*split.cstep;
         const int64_t ic1 = MIN(ic0 + split.cstep, nc);
@@ -6891,7 +6993,12 @@ static void ggml_compute_forward_get_rows_f32(
 
     const struct ggml_get_rows_split split = ggml_get_rows_split_init(nr, nc, ith, nth, 16);
 
+    const bool opt21 = ggml_get_rows_q8_avx512_enabled();
+
     for (int64_t t = split.t0; t < split.t1; ++t) {
+        if (opt21) {
+            ggml_get_rows_prefetch_next(src0, src1, split, t, nc, (int64_t) sizeof(float), 1);
+        }
         const int64_t i  = t/split.ncc;
         const int64_t ic0 = (t - i*split.ncc)*split.cstep;
         const int64_t ic1 = MIN(ic0 + split.cstep, nc);
