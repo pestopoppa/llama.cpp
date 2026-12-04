@@ -7551,6 +7551,141 @@ static bool ggml_cpu_rms_rope_fuse_enabled(void) {
     return v != 0;
 }
 
+// OPT-163: GGML_CPU_ROPE_SET_ROWS_FUSE=1 (default OFF) ROPE(K) -> [<=2 pure-metadata views] -> SET_ROWS(K cache).
+// Fires only if K_roped and its views have exactly one consumer (the chain), none is OUTPUT, the cache does
+// not overlap any input, every index is in range, and nth > 1.  Returns the number of extra nodes consumed.
+static bool ggml_cpu_rope_set_rows_fuse_enabled(void) {
+    static atomic_int v = -1;
+    int c = (int) atomic_load(&v);
+    if (c < 0) {
+        const char * env = getenv("GGML_CPU_ROPE_SET_ROWS_FUSE");
+        c = (env != NULL && atoi(env) != 0) ? 1 : 0;
+        atomic_store(&v, c);
+    }
+    return c == 1;
+}
+
+static int ggml_cpu_try_fuse_rope_set_rows(const struct ggml_cgraph * cgraph, int node_n,
+                                           const struct ggml_compute_params * params) {
+    struct ggml_tensor * rope = cgraph->nodes[node_n];
+    const struct ggml_tensor * x   = rope->src[0];
+    const struct ggml_tensor * pos = rope->src[1];
+    const struct ggml_tensor * ff  = rope->src[2];
+    if ((rope->flags & GGML_TENSOR_FLAG_OUTPUT) || rope->view_src != NULL || rope->type != GGML_TYPE_F32 ||
+        !x || !pos || x->type != GGML_TYPE_F32 || pos->type != GGML_TYPE_I32 || x->nb[0] != sizeof(float) ||
+        (ff && (ff->type != GGML_TYPE_F32 || !ggml_is_contiguous(ff))) || !ggml_is_contiguous(rope) ||
+        !ggml_is_contiguous(pos) || rope->ne[0] > 1024 || rope->data == NULL ||
+        ggml_node_get_use_count(cgraph, node_n) != 1) {
+        return 0;
+    }
+    const int n_dims = ((const int32_t *) rope->op_params)[1];
+    const int mode   = ((const int32_t *) rope->op_params)[2];
+    if ((mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX &&
+         mode != GGML_ROPE_TYPE_MROPE && mode != GGML_ROPE_TYPE_IMROPE) ||
+        n_dims <= 0 || n_dims > rope->ne[0] || (n_dims & 1) || (ff && ff->ne[0] < n_dims/2)) {
+        return 0;
+    }
+    if (mode & GGML_ROPE_TYPE_MROPE) {
+        int sec[4];
+        memcpy(sec, (const int32_t *) rope->op_params + 11, sizeof(sec));
+        if ((sec[0] <= 0 && sec[1] <= 0 && sec[2] <= 0) || sec[0] + sec[1] + sec[2] + sec[3] > n_dims ||
+            ggml_nelements(pos) < 4*rope->ne[2]) {
+            return 0;
+        }
+    } else if (ggml_nelements(pos) < rope->ne[2]) {
+        return 0;
+    }
+
+    int j = node_n + 1;
+    for (; j < cgraph->n_nodes && j <= node_n + 4; j++) {
+        if (cgraph->nodes[j]->op == GGML_OP_SET_ROWS) {
+            break;
+        }
+        if (!ggml_op_is_empty(cgraph->nodes[j]->op)) {
+            return 0;
+        }
+    }
+    if (j >= cgraph->n_nodes || j > node_n + 4) {
+        return 0;
+    }
+    struct ggml_tensor * sr = cgraph->nodes[j];
+    const struct ggml_tensor * s0 = sr->src[0];
+    const struct ggml_tensor * ix = sr->src[1];
+
+    // the SET_ROWS source must be rope itself or a <=2-deep VIEW/RESHAPE/PERMUTE/TRANSPOSE chain of it
+    const struct ggml_tensor * c = s0;
+    for (int depth = 0; c != rope; depth++) {
+        if (depth >= 2 || c == NULL || c->src[0] == NULL || (c->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+            (c->op != GGML_OP_VIEW && c->op != GGML_OP_RESHAPE && c->op != GGML_OP_PERMUTE && c->op != GGML_OP_TRANSPOSE)) {
+            return 0;
+        }
+        int ci = -1;
+        for (int k = node_n + 1; k < j; k++) {
+            if (cgraph->nodes[k] == c) {
+                ci = k;
+            }
+        }
+        if (ci < 0 || ggml_node_get_use_count(cgraph, ci) != 1) {
+            return 0;
+        }
+        c = c->src[0];
+    }
+
+    const enum ggml_type dt = sr->type;
+    if ((dt != GGML_TYPE_F32 && dt != GGML_TYPE_F16 && dt != GGML_TYPE_BF16 && dt != GGML_TYPE_Q8_0) ||
+        s0->type != GGML_TYPE_F32 || s0->nb[0] != sizeof(float) || sr->data == NULL || ix == NULL ||
+        (ix->type != GGML_TYPE_I64 && ix->type != GGML_TYPE_I32) || ix->nb[0] != ggml_type_size(ix->type) ||
+        sr->nb[0] != ggml_type_size(dt)) {
+        return 0;
+    }
+    const int64_t d = rope->ne[0];
+    if (s0->ne[0] % d != 0 || d % ggml_blck_size(dt) != 0 || sr->ne[0] != s0->ne[0] ||
+        sr->ne[2] != s0->ne[2] || sr->ne[3] != s0->ne[3] || ix->ne[0] != s0->ne[1] ||
+        s0->ne[2] % ix->ne[1] != 0 || s0->ne[3] % ix->ne[2] != 0 || ix->ne[3] != 1) {
+        return 0;
+    }
+    // every SET_ROWS source row must be whole, in-bounds rope rows
+    const size_t rnb1 = rope->nb[1];
+    if ((const char *) s0->data < (const char *) rope->data) {
+        return 0;
+    }
+    const size_t base = (size_t) ((const char *) s0->data - (const char *) rope->data);
+    if (base % rnb1 || s0->nb[1] % rnb1 || s0->nb[2] % rnb1 || s0->nb[3] % rnb1) {
+        return 0;
+    }
+    const size_t max_off = base + (size_t) (s0->ne[1] - 1)*s0->nb[1] + (size_t) (s0->ne[2] - 1)*s0->nb[2] +
+                           (size_t) (s0->ne[3] - 1)*s0->nb[3] + (size_t) s0->ne[0]*sizeof(float);
+    if (max_off > ggml_nbytes(rope)) {
+        return 0;
+    }
+    if (ggml_cpu_mm_ranges_overlap(sr, x) || ggml_cpu_mm_ranges_overlap(sr, pos) ||
+        (ff && ggml_cpu_mm_ranges_overlap(sr, ff)) || ggml_cpu_mm_ranges_overlap(sr, ix) ||
+        ggml_cpu_mm_ranges_overlap(sr, rope)) {
+        return 0;
+    }
+    // indices: all in range (else leave the asserting unfused path); strictly increasing per row -> uniq
+    int uniq = 1;
+    for (int64_t i12 = 0; i12 < ix->ne[2]; i12++) {
+        for (int64_t i11 = 0; i11 < ix->ne[1]; i11++) {
+            int64_t prev = -1;
+            for (int64_t i10 = 0; i10 < ix->ne[0]; i10++) {
+                const char * p = (const char *) ix->data + i10*ix->nb[0] + i11*ix->nb[1] + i12*ix->nb[2];
+                const int64_t v = ix->type == GGML_TYPE_I64 ? *(const int64_t *) p : (int64_t) *(const int32_t *) p;
+                if (v < 0 || v >= sr->ne[1]) {
+                    return 0;
+                }
+                if (v <= prev) {
+                    uniq = 0;
+                }
+                prev = v;
+            }
+        }
+    }
+
+    ggml_compute_forward_rope_set_rows_fused(params, rope, sr, uniq);
+    return j - node_n;
+}
+
 static int ggml_cpu_try_fuse_ops(
         const struct ggml_cgraph * cgraph,
         const int node_n,
@@ -8857,6 +8992,14 @@ static int ggml_cpu_try_fuse_ops(
                     return 2;
                 }
             }
+        }
+    }
+
+    // nth == 1: no barrier to save and the per-head from_float split is slower -> keep the unfused pair
+    if (node->op == GGML_OP_ROPE && !cplan->use_ref && params->nth > 1 && ggml_cpu_rope_set_rows_fuse_enabled()) {
+        const int n = ggml_cpu_try_fuse_rope_set_rows(cgraph, node_n, params);
+        if (n > 0) {
+            return n;
         }
     }
 

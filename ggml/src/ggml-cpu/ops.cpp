@@ -10465,6 +10465,157 @@ void ggml_compute_forward_rope_concat_fused(
     }
 }
 
+// OPT-163 (GGML_CPU_ROPE_SET_ROWS_FUSE=1, default OFF): fused ROPE(K, F32) -> [views] -> SET_ROWS(K cache).
+// Each rope row is rotated into an L1 scratch row and stored straight into its cache row via from_float:
+// no K_roped round-trip, no barrier between the two ops.  Bit-exact: identical cache values, identical
+// rotate kernel selection (GGML_CPU_ROPE_AVX512), identical per-block from_float (slots are block-aligned).
+// uniq != 0 (indices strictly increasing per idx row) -> token-major split like ROPE; otherwise every
+// thread owns a set of columns and visits all tokens in order (duplicate-index last-writer semantics kept).
+void ggml_compute_forward_rope_set_rows_fused(
+        const ggml_compute_params * params,
+        const ggml_tensor * rope,
+        ggml_tensor * sr,
+        int uniq) {
+
+    const ggml_tensor * x   = rope->src[0];
+    const ggml_tensor * pt  = rope->src[1];
+    const ggml_tensor * fft = rope->src[2];
+    const ggml_tensor * s0  = sr->src[0];
+    const ggml_tensor * ix  = sr->src[1];
+
+    float freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow;
+    int sections[4];
+    const int n_dims     = ((const int32_t *) rope->op_params)[1];
+    const int mode       = ((const int32_t *) rope->op_params)[2];
+    const int n_ctx_orig = ((const int32_t *) rope->op_params)[4];
+    memcpy(&freq_base,   (const int32_t *) rope->op_params +  5, sizeof(float));
+    memcpy(&freq_scale,  (const int32_t *) rope->op_params +  6, sizeof(float));
+    memcpy(&ext_factor,  (const int32_t *) rope->op_params +  7, sizeof(float));
+    memcpy(&attn_factor, (const int32_t *) rope->op_params +  8, sizeof(float));
+    memcpy(&beta_fast,   (const int32_t *) rope->op_params +  9, sizeof(float));
+    memcpy(&beta_slow,   (const int32_t *) rope->op_params + 10, sizeof(float));
+    memcpy(&sections,    (const int32_t *) rope->op_params + 11, sizeof(int)*4);
+
+    const float theta_scale = powf(freq_base, -2.0f/n_dims);
+    float corr_dims[2];
+    ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, corr_dims);
+
+    const bool is_imrope  = mode == GGML_ROPE_TYPE_IMROPE;
+    const bool mrope_used = mode & GGML_ROPE_TYPE_MROPE;
+    const bool rope_avx512 = ggml_rope_avx512_enabled();
+    GGML_UNUSED(rope_avx512);
+    const float * freq_factors = fft ? (const float *) fft->data : nullptr;
+    const int32_t * pos = (const int32_t *) pt->data;
+
+    const int64_t d    = rope->ne[0];
+    const int64_t rne1 = rope->ne[1];
+    const int64_t rne2 = rope->ne[2];
+    const size_t  rnb1 = rope->nb[1];
+    const int64_t S    = s0->ne[0]/d;
+    const int64_t T    = s0->ne[1];
+    const int64_t P2   = s0->ne[2];
+    const int64_t P    = s0->ne[2]*s0->ne[3];
+    const size_t  base = (size_t) ((const char *) s0->data - (const char *) rope->data);
+    const size_t  slot_bytes = ggml_row_size(sr->type, d);
+    const bool    idx64 = ix->type == GGML_TYPE_I64;
+    ggml_from_float_t const from_float = ggml_get_type_traits_cpu(sr->type)->from_float;
+    const int64_t cache_ne0 = MIN(d, (int64_t) n_dims);
+
+    alignas(64) float cache[1024];
+    alignas(64) float row[1024];
+    int64_t last_i2 = -1;
+
+    // span(i, p, k0, k1): slots k0..k1-1 of SET_ROWS source row (i, p); the rope rows behind consecutive slots
+    // are consecutive, so (i1, i2, i3) are decoded once per span and then carry-incremented.
+    auto span = [&](int64_t i, int64_t p, int64_t k0, int64_t k1) {
+        const int64_t i02 = p % P2;
+        const int64_t i03 = p / P2;
+        const size_t off = base + i*s0->nb[1] + i02*s0->nb[2] + i03*s0->nb[3];
+        const int64_t r  = (int64_t) (off/rnb1) + k0;
+        int64_t i1 = r % rne1;
+        int64_t i2 = (r / rne1) % rne2;
+        int64_t i3 = r / (rne1*rne2);
+        const char * ip = (const char *) ix->data + i*ix->nb[0] + (i02 % ix->ne[1])*ix->nb[1] + (i03 % ix->ne[2])*ix->nb[2];
+        const int64_t i1d = idx64 ? *(const int64_t *) ip : (int64_t) *(const int32_t *) ip;
+        char * dst = (char *) sr->data + i1d*sr->nb[1] + i02*sr->nb[2] + i03*sr->nb[3] + k0*slot_bytes;
+        for (int64_t k = k0; k < k1; ++k, dst += slot_bytes) {
+            if (i2 != last_i2) {
+                if (!mrope_used) {
+                    ggml_rope_cache_init(pos[i2], freq_scale, freq_factors, corr_dims, cache_ne0, ext_factor, attn_factor,
+                                         cache, 1.0f, theta_scale);
+                } else {
+                    ggml_mrope_cache_init(pos[i2], pos[i2 + rne2], pos[i2 + rne2*2], pos[i2 + rne2*3], sections, is_imrope, false,
+                                          freq_scale, freq_factors, corr_dims, n_dims, ext_factor, attn_factor, cache, 1.0f, theta_scale);
+                }
+                last_i2 = i2;
+            }
+            const float * src = (const float *) ((const char *) x->data + i1*x->nb[1] + i2*x->nb[2] + i3*x->nb[3]);
+#if defined(__AVX512F__)
+            if (rope_avx512) {
+                if (mode == GGML_ROPE_TYPE_NORMAL) {
+                    rotate_pairs_f32_avx512(n_dims, 1, cache, src, row, 1);
+                } else {
+                    rotate_pairs_f32_avx512(n_dims, n_dims/2, cache, src, row, 2);
+                }
+            } else
+#endif
+            if (mode == GGML_ROPE_TYPE_NORMAL) {
+                rotate_pairs<float>(n_dims, 1, cache, src, row, 1);
+            } else {
+                rotate_pairs<float>(n_dims, n_dims/2, cache, src, row);
+            }
+            if (d > n_dims) {
+                memcpy(row + n_dims, src + n_dims, (size_t) (d - n_dims)*sizeof(float));
+            }
+            from_float(row, dst, d);
+            if (++i1 == rne1) {
+                i1 = 0;
+                if (++i2 == rne2) {
+                    i2 = 0;
+                    ++i3;
+                }
+            }
+        }
+    };
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+    if (uniq) {
+        // token-major split over U = T*P*S slots, walked span by span
+        const int64_t PS = P*S;
+        const int64_t U  = T*PS;
+        const int64_t du = (U + nth - 1)/nth;
+        const int64_t u0 = MIN(U, du*ith);
+        const int64_t u1 = MIN(U, u0 + du);
+        int64_t u = u0;
+        while (u < u1) {
+            const int64_t i   = u / PS;
+            const int64_t rem = u % PS;
+            const int64_t p   = rem / S;
+            const int64_t k0  = rem % S;
+            const int64_t k1  = MIN(S, k0 + (u1 - u));
+            span(i, p, k0, k1);
+            u += k1 - k0;
+        }
+    } else {
+        // column split (column = (p, k)); every thread visits all tokens in order -> last-writer semantics kept
+        const int64_t C  = P*S;
+        const int64_t dc = (C + nth - 1)/nth;
+        const int64_t c0 = MIN(C, dc*ith);
+        const int64_t c1 = MIN(C, c0 + dc);
+        for (int64_t i = 0; i < T && c0 < c1; ++i) {
+            int64_t c = c0;
+            while (c < c1) {
+                const int64_t p  = c / S;
+                const int64_t k0 = c % S;
+                const int64_t k1 = MIN(S, k0 + (c1 - c));
+                span(i, p, k0, k1);
+                c += k1 - k0;
+            }
+        }
+    }
+}
+
 // ggml_compute_forward_conv_transpose_1d
 
 #if defined(__AVX512F__)
