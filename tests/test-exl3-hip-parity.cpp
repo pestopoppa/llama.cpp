@@ -72,7 +72,11 @@ static bool run(ggml_backend_t be, ggml_type type, bool moe, int M, const Inputs
     return ok;
 }
 
+extern "C" void ggml_cpu_exl3_set_gemv_max_rows(int rows);
+
 int main() {
+    // Compare ROCm0 against CPU's exact F32 EXL3 reference (not CPU's small-M Q8 GEMV approximation).
+    ggml_cpu_exl3_set_gemv_max_rows(0);
     ggml_backend_t cpu = ggml_backend_cpu_init();
     ggml_backend_t gpu = nullptr;
     if (ggml_backend_dev_t dev = ggml_backend_dev_by_name("ROCm0")) gpu = ggml_backend_dev_init(dev, nullptr);
