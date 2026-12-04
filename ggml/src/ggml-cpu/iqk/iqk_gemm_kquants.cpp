@@ -40,6 +40,13 @@ static bool iqk_kq_prefetch_enabled() {
     return iqk_env_enabled(cached, "GGML_IQK_KQ_PREFETCH");
 }
 
+// OPT-65: GGML_IQK_IQ3S_ZMM_PREFILL=1 selects mul_mat_q8_k_r16_q8_k_bcast for Q8_K_R16
+// (IQ3_S / IQ4_XS / ... prefill repack target at ny >= 32). Default OFF.
+static bool iqk_iq3s_zmm_prefill_enabled() {
+    static std::atomic<int> cached{-1};
+    return iqk_env_enabled(cached, "GGML_IQK_IQ3S_ZMM_PREFILL");
+}
+
 // Handles q4_K and q5_K scales/mins
 struct Scales8K {
     template <typename Q8>
@@ -2771,6 +2778,52 @@ static void mul_mat_q8_k_r16_q8_k(int n, const void * vx, size_t bx, const DataI
         }
     }
 }
+// OPT-65: same arithmetic (and op order) as mul_mat_q8_k_r16_q8_k -> bit-identical output, but the
+// four per-row y operands are vpbroadcastd-from-memory instead of xmm load + 2 inserts + 4 vpshufd.
+// Removes 6 shuffle-port uops per 4 vpdpbusd; 1.15-1.24x standalone (Zen5, ny 16..512, K 2048..10240).
+template <int nrc_y>
+static void mul_mat_q8_k_r16_q8_k_bcast(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
+    GGML_ASSERT(nrc_x%16 == 0);
+    Q8<nrc_y, block_q8_K> q8(info);
+    int nbl = n / QK_K;
+    __m512  acc[nrc_y] = {};
+    __m512i isum[nrc_y] = {};
+    __m512i qx[4];
+    for (int ix = 0; ix < nrc_x; ix += 16) {
+        const block_q8_k_r16 * iq16 = (const block_q8_k_r16 *)((const char *)vx + ix*bx);
+        for (int ibl = 0; ibl < nbl; ++ibl) { // Block of 256
+            auto d4 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)iq16[ibl].d));
+            for (int ib = 0; ib < QK_K/16; ++ib) {
+                qx[0] = _mm512_loadu_si512((const __m512i *)iq16[ibl].qs+4*ib+0);
+                qx[1] = _mm512_loadu_si512((const __m512i *)iq16[ibl].qs+4*ib+1);
+                qx[2] = _mm512_loadu_si512((const __m512i *)iq16[ibl].qs+4*ib+2);
+                qx[3] = _mm512_loadu_si512((const __m512i *)iq16[ibl].qs+4*ib+3);
+                for (int iy = 0; iy < nrc_y; ++iy) {
+                    const int8_t * yq = q8.y[iy][ibl].qs + 16*ib;
+                    int32_t y0, y1, y2, y3;
+                    std::memcpy(&y0, yq +  0, 4);
+                    std::memcpy(&y1, yq +  4, 4);
+                    std::memcpy(&y2, yq +  8, 4);
+                    std::memcpy(&y3, yq + 12, 4);
+                    isum[iy] = _mm512_dpbusd_epi32(isum[iy], qx[0], _mm512_set1_epi32(y0));
+                    isum[iy] = _mm512_dpbusd_epi32(isum[iy], qx[1], _mm512_set1_epi32(y1));
+                    isum[iy] = _mm512_dpbusd_epi32(isum[iy], qx[2], _mm512_set1_epi32(y2));
+                    isum[iy] = _mm512_dpbusd_epi32(isum[iy], qx[3], _mm512_set1_epi32(y3));
+                }
+            }
+            for (int iy = 0; iy < nrc_y; ++iy) {
+                const auto d4y  = _mm512_mul_ps(d4, _mm512_set1_ps(q8.scale(iy, ibl)));
+                const auto corr = _mm512_set1_epi32(-128 * iqk_block_q8_K_isum(q8.y[iy][ibl]));
+                acc[iy] = _mm512_fmadd_ps(d4y, _mm512_cvtepi32_ps(_mm512_add_epi32(isum[iy], corr)), acc[iy]);
+                isum[iy] = _mm512_setzero_si512();
+            }
+        }
+        for (int iy = 0; iy < nrc_y; ++iy) {
+            info.store(ix, iy, acc[iy]);
+            acc[iy] = _mm512_setzero_ps();
+        }
+    }
+}
 #endif
 
 template <int nrc_y>
@@ -4105,7 +4158,11 @@ bool iqk_set_kernels_kquants(int ne00, int typeA, int typeB, std::array<mul_mat_
             break;
 #ifdef HAVE_FANCY_SIMD
         case GGML_TYPE_Q8_K_R16:
-            IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_q8_k_r16_q8_k, kernels)
+            if (iqk_iq3s_zmm_prefill_enabled()) {
+                IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_q8_k_r16_q8_k_bcast, kernels)
+            } else {
+                IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_q8_k_r16_q8_k, kernels)
+            }
             break;
 #endif
         case GGML_TYPE_Q8_KV:
