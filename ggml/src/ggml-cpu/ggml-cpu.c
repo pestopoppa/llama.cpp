@@ -7112,6 +7112,32 @@ static int ggml_cpu_try_fuse_ops(
         }
     }
 
+    if (node->op == GGML_OP_RMS_NORM && node_n + 1 < cgraph->n_nodes &&
+            ggml_cpu_hc_mixes_norm_fuse_enabled()) {
+        struct ggml_tensor * mm = cgraph->nodes[node_n + 1];
+        const struct ggml_tensor * x = node->src[0];
+        const struct ggml_tensor * w = mm->src[0];
+        const int skip = GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR;
+        if (mm->op == GGML_OP_MUL_MAT && mm->src[1] == node && w && x &&
+                (mm->flags & skip) == 0 && (mm->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+                (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && ggml_node_get_use_count(cgraph, node_n) == 1 &&
+                x->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 && mm->type == GGML_TYPE_F32 &&
+                (w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16 ||
+                 w->type == GGML_TYPE_BF16 || w->type == GGML_TYPE_Q8_0) &&
+                ggml_is_contiguous(x) && ggml_is_contiguous(node) && ggml_is_contiguous(w) && ggml_is_contiguous(mm) &&
+                ggml_are_same_shape(x, node) && x->ne[0] == w->ne[0] &&
+                x->ne[0] > 0 && x->ne[1] > 0 && x->ne[1] <= 32 &&
+                x->ne[2] == 1 && x->ne[3] == 1 && w->ne[2] == 1 && w->ne[3] == 1 &&
+                w->ne[1] > 0 && w->ne[1] <= 64 &&
+                ggml_get_op_params_i32(mm, 0) == GGML_PREC_DEFAULT && ggml_get_op_params_i32(mm, 1) == 0 &&
+                !ggml_cpu_mm_ranges_overlap(node, x) && !ggml_cpu_mm_ranges_overlap(node, w) &&
+                !ggml_cpu_mm_ranges_overlap(mm, x) && !ggml_cpu_mm_ranges_overlap(mm, w) &&
+                !ggml_cpu_mm_ranges_overlap(mm, node)) {
+            ggml_compute_forward_hc_mixes_norm_fused(params, node, mm);
+            return 1;
+        }
+    }
+
     // Wave17B: Inkling-2-Mini pure-CPU clip() & LLM_FFN_SITU fusions (GGML_CPU_INK2_FUSE=1 default ON, =0 disables)
     {
         static int ink2_fuse_cached = -1;

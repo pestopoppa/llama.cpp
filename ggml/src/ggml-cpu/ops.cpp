@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
+#include <vector>
 
 // INF-70 WRAP-8: GGML_STATIC_CHUNKS=1 gives the FA_EXT prefill and GATED_DELTA_NET chunkers one static chunk per
 // thread (the chunker subset of ggml_is_numa(), without the affinity/loader family that disqualifies --numa).
@@ -19919,10 +19920,10 @@ void ggml_compute_forward_lid_topk_fused(
 // Wave11: Compile-time NC tile with BR=16-row L1D staging + 4-way SIMD horizontal reduce +
 // full 64B cache-line flush. Eliminates 3x pooled re-read at ne11=20 (Q38FN MTP D5 indexer)
 // AND avoids 64 KiB 20-way L1D set-aliasing conflicts on dst_stride=16384*4.
-template <int NC, bool W_IS_BF16>
+template <int NC, bool W_IS_BF16, bool NORMALIZE = false>
 static inline void mul_mat_f32_avx512_tile(
         const void * w_base_v, const float * x_col0, float * y_col0,
-        int64_t ne00, size_t dst_stride, int64_t r0, int64_t r1) {
+        int64_t ne00, size_t dst_stride, int64_t r0, int64_t r1, const float * scales = nullptr) {
     static_assert(NC >= 4 && NC <= 20 && ((NC % 4) == 0 || NC == 5));
     constexpr int NC4 = NC & ~3; // columns handled by the 4-way loop (NC == 5 -> 4, plus one tail column)
     alignas(64) float tmp[NC][16];
@@ -19946,14 +19947,24 @@ static inline void mul_mat_f32_avx512_tile(
                 }
                 const float * xk = x_col0 + k;
                 for (int c = 0; c < NC4; c += 4) {
-                    acc[c + 0] = _mm512_fmadd_ps(vw, _mm512_loadu_ps(xk + 0 * x_stride), acc[c + 0]);
-                    acc[c + 1] = _mm512_fmadd_ps(vw, _mm512_loadu_ps(xk + 1 * x_stride), acc[c + 1]);
-                    acc[c + 2] = _mm512_fmadd_ps(vw, _mm512_loadu_ps(xk + 2 * x_stride), acc[c + 2]);
-                    acc[c + 3] = _mm512_fmadd_ps(vw, _mm512_loadu_ps(xk + 3 * x_stride), acc[c + 3]);
+                    __m512 x0 = _mm512_loadu_ps(xk + 0 * x_stride);
+                    if constexpr (NORMALIZE) x0 = _mm512_mul_ps(x0, _mm512_set1_ps(scales[c + 0]));
+                    acc[c + 0] = _mm512_fmadd_ps(vw, x0, acc[c + 0]);
+                    __m512 x1 = _mm512_loadu_ps(xk + 1 * x_stride);
+                    if constexpr (NORMALIZE) x1 = _mm512_mul_ps(x1, _mm512_set1_ps(scales[c + 1]));
+                    acc[c + 1] = _mm512_fmadd_ps(vw, x1, acc[c + 1]);
+                    __m512 x2 = _mm512_loadu_ps(xk + 2 * x_stride);
+                    if constexpr (NORMALIZE) x2 = _mm512_mul_ps(x2, _mm512_set1_ps(scales[c + 2]));
+                    acc[c + 2] = _mm512_fmadd_ps(vw, x2, acc[c + 2]);
+                    __m512 x3 = _mm512_loadu_ps(xk + 3 * x_stride);
+                    if constexpr (NORMALIZE) x3 = _mm512_mul_ps(x3, _mm512_set1_ps(scales[c + 3]));
+                    acc[c + 3] = _mm512_fmadd_ps(vw, x3, acc[c + 3]);
                     xk += 4 * x_stride;
                 }
                 if constexpr (NC == 5) {
-                    acc[4] = _mm512_fmadd_ps(vw, _mm512_loadu_ps(xk), acc[4]);
+                    __m512 x4 = _mm512_loadu_ps(xk);
+                    if constexpr (NORMALIZE) x4 = _mm512_mul_ps(x4, _mm512_set1_ps(scales[4]));
+                    acc[4] = _mm512_fmadd_ps(vw, x4, acc[4]);
                 }
             }
             for (int c = 0; c < NC4; c += 4) {
@@ -20157,4 +20168,142 @@ extern "C" bool ggml_cpu_try_mul_mat_float_avx512(const struct ggml_compute_para
     GGML_UNUSED(dst);
     return false;
 #endif
+}
+
+bool ggml_cpu_hc_mixes_norm_fuse_enabled(void) {
+    static std::atomic<int> cached{-1};
+    int value = cached.load(std::memory_order_relaxed);
+    if (value < 0) {
+        const char * env = getenv("GGML_CPU_HC_MIXES_NORM_FUSE");
+        value = env && strcmp(env, "1") == 0;
+        cached.store(value, std::memory_order_relaxed);
+    }
+    return value == 1;
+}
+
+void ggml_compute_forward_hc_mixes_norm_fused(
+        const ggml_compute_params * params, const ggml_tensor * norm, ggml_tensor * dst) {
+    const ggml_tensor * src = norm->src[0];
+    const ggml_tensor * weights = dst->src[0];
+    const int64_t k = src->ne[0];
+    const int64_t nt = src->ne[1];
+    const int64_t m = weights->ne[1];
+    const int64_t r0 = m * params->ith / params->nth;
+    const int64_t r1 = m * (params->ith + 1) / params->nth;
+#if defined(__AVX512F__)
+    const bool direct_f32 = weights->type == GGML_TYPE_F32 && k % 16 == 0;
+#else
+    const bool direct_f32 = false;
+#endif
+    if (direct_f32 && r0 == r1) {
+        return;
+    }
+    float eps;
+    memcpy(&eps, norm->op_params, sizeof(eps));
+    GGML_ASSERT(eps >= 0.0f);
+    float scales[32];
+    const float * x = (const float *) src->data;
+    for (int64_t t = 0; t < nt; ++t) {
+        const float * row = x + t * k;
+        // Match RMS_NORM's FP32 products, except its wide-row FP64 split path.
+        const bool wide = k >= 4096 && nt <= 16 && params->nth >= 2 * nt &&
+            params->wdata != nullptr && params->wsize >= (size_t) params->nth * sizeof(double);
+        double sum = 0.0;
+        int64_t i = 0;
+#if defined(__AVX512F__)
+        __m512d sum0 = _mm512_setzero_pd();
+        __m512d sum1 = _mm512_setzero_pd();
+        for (; i + 15 < k; i += 16) {
+            const __m256 lo = _mm256_loadu_ps(row + i);
+            const __m256 hi = _mm256_loadu_ps(row + i + 8);
+            if (wide) {
+                const __m512d d0 = _mm512_cvtps_pd(lo);
+                const __m512d d1 = _mm512_cvtps_pd(hi);
+                sum0 = _mm512_fmadd_pd(d0, d0, sum0);
+                sum1 = _mm512_fmadd_pd(d1, d1, sum1);
+            } else {
+                sum0 = _mm512_add_pd(sum0, _mm512_cvtps_pd(_mm256_mul_ps(lo, lo)));
+                sum1 = _mm512_add_pd(sum1, _mm512_cvtps_pd(_mm256_mul_ps(hi, hi)));
+            }
+        }
+        sum = _mm512_reduce_add_pd(_mm512_add_pd(sum0, sum1));
+#else
+        GGML_UNUSED(wide);
+#endif
+        for (; i < k; ++i) {
+#if defined(__AVX512F__)
+            sum += wide ? (double) row[i] * row[i] : (double) (row[i] * row[i]);
+#else
+            sum += (double) (row[i] * row[i]);
+#endif
+        }
+        const float mean = sum / k;
+        scales[t] = 1.0f / sqrtf(mean + eps);
+    }
+#if defined(__AVX512F__)
+    const bool rowexact = !params->disable_rowexact && nt > 1 && nt <= ggml_cpu_rowexact_n();
+    if (weights->type == GGML_TYPE_F32 && nt >= 2 && !rowexact && k % 16 == 0) {
+        // Retain the existing multi-column accumulation and reduction order.
+        int64_t t = 0;
+        for (; t + 4 <= nt; t += 4) {
+            mul_mat_f32_avx512_tile<4, false, true>(weights->data, x + t*k,
+                    (float *) dst->data + t*m, k, m, r0, r1, scales + t);
+        }
+        for (; t < nt; ++t) {
+            for (int64_t r = r0; r < r1; ++r) {
+                __m512 acc = _mm512_setzero_ps();
+                const float * w = (const float *) weights->data + r*k;
+                const __m512 scale = _mm512_set1_ps(scales[t]);
+                for (int64_t i = 0; i < k; i += 16) {
+                    const __m512 a = _mm512_mul_ps(_mm512_loadu_ps(x + t*k + i), scale);
+                    acc = _mm512_fmadd_ps(_mm512_loadu_ps(w + i), a, acc);
+                }
+                ((float *) dst->data)[t*m + r] = _mm512_reduce_add_ps(acc);
+            }
+        }
+        return;
+    }
+#endif
+    if (!direct_f32) {
+        // Keep backend-specific conversion, tiling and reduction order intact.
+        thread_local std::vector<float> normalized;
+        normalized.resize(k * nt);
+        for (int64_t t = 0; t < nt; ++t) {
+            for (int64_t i = 0; i < k; ++i) normalized[t*k + i] = x[t*k + i] * scales[t];
+        }
+        ggml_tensor input = *norm;
+        input.data = normalized.data();
+        ggml_tensor mm = *dst;
+        mm.src[1] = &input;
+        ggml_compute_forward_mul_mat(params, &mm);
+        return;
+    }
+    for (int64_t t = 0; t < nt; ++t) {
+        const float * row = x + t*k;
+        for (int64_t r = r0; r < r1; ++r) {
+            const char * w = (const char *) weights->data + r * weights->nb[1];
+            float value;
+#if defined(GGML_SIMD) && !defined(__ARM_FEATURE_SVE) && !defined(__riscv_v_intrinsic)
+            GGML_F32_VEC acc[GGML_F32_ARR] = { GGML_F32_VEC_ZERO };
+            const auto scale = GGML_F32_VEC_SET1(scales[t]);
+            const int64_t end = k & ~(GGML_F32_STEP - 1);
+            for (int64_t i = 0; i < end; i += GGML_F32_STEP) {
+                for (int j = 0; j < GGML_F32_ARR; ++j) {
+                    const int64_t off = i + j * GGML_F32_EPR;
+                    const auto a = GGML_F32_VEC_MUL(GGML_F32_VEC_LOAD(row + off), scale);
+                    acc[j] = GGML_F32_VEC_FMA(acc[j], GGML_F32_VEC_LOAD((const float *) w + off), a);
+                }
+            }
+            value = 0.0f;
+            GGML_F32_VEC_REDUCE(value, acc);
+            for (int64_t i = end; i < k; ++i) value += ((const float *) w)[i] * (row[i] * scales[t]);
+#else
+            thread_local std::vector<float> normalized;
+            normalized.resize(k);
+            for (int64_t i = 0; i < k; ++i) normalized[i] = row[i] * scales[t];
+            ggml_vec_dot_f32(k, &value, 0, (const float *) w, 0, normalized.data(), 0, 1);
+#endif
+            ((float *) dst->data)[t*m + r] = value;
+        }
+    }
 }

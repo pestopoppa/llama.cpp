@@ -45,6 +45,8 @@ void ggml_compute_forward_repeat_back(const struct ggml_compute_params * params,
 void ggml_compute_forward_concat(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_silu_back(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_norm(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+bool ggml_cpu_hc_mixes_norm_fuse_enabled(void);
+void ggml_compute_forward_hc_mixes_norm_fused(const struct ggml_compute_params * params, const struct ggml_tensor * norm, struct ggml_tensor * dst);
 void ggml_compute_forward_rms_norm(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_rms_norm_mul_fused(const struct ggml_compute_params * params, struct ggml_tensor * dst_rms_norm, struct ggml_tensor * dst_mul);
 void ggml_compute_forward_rms_norm_mul_sigmoid_mul_fused(const struct ggml_compute_params * params, struct ggml_tensor * dst_rms_norm, struct ggml_tensor * dst_mul_w, const struct ggml_tensor * gate_z, struct ggml_tensor * dst_mul_g);
