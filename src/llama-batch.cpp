@@ -9,6 +9,20 @@
 #include <algorithm>
 #include <sstream>
 #include <unordered_map>
+#include <atomic>
+#include <cstdlib>
+
+// [OPT-278] env-gated LLAMA_BATCH_LAZY_CLEAR=1 (default OFF), cached
+static bool llama_batch_lazy_clear_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("LLAMA_BATCH_LAZY_CLEAR");
+        v = (e && atoi(e) != 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
 
 llama_batch_allocr::llama_batch_allocr(uint32_t n_pos_per_embd) : n_pos_per_embd(n_pos_per_embd) {
     const char * LLAMA_BATCH_DEBUG = getenv("LLAMA_BATCH_DEBUG");
@@ -167,6 +181,11 @@ bool llama_batch_allocr::init(
 
         for (int32_t s = 0; s < batch.n_seq_id[i]; ++s) {
             const llama_seq_id s1 = batch.seq_id[i][s];
+
+            if (!lazy_touched[s1]) {
+                lazy_touched[s1] = true;
+                lazy_touched_ids.push_back(s1);
+            }
 
             seq_pos[s1].insert(batch.pos[i]);
 
@@ -756,19 +775,31 @@ void llama_batch_allocr::clear() {
     seq_id_unq.clear();
     output    .clear();
 
-    for (auto & cur : seq_pos) {
-        cur.clear();
-    }
+    if (llama_batch_lazy_clear_enabled() && !lazy_all_dirty) {
+        // only seq ids recorded in the previous init() can hold state (seq_pos/seq_cpl rows/seq_idx)
+        for (const llama_seq_id s : lazy_touched_ids) {
+            seq_pos[s].clear();
+            std::fill(seq_cpl[s].begin(), seq_cpl[s].end(), false);
+            seq_idx[s] = -1;
+        }
+    } else {
+        for (auto & cur : seq_pos) {
+            cur.clear();
+        }
 
-    for (auto & cur : seq_cpl) {
-        std::fill(cur.begin(), cur.end(), false);
+        for (auto & cur : seq_cpl) {
+            std::fill(cur.begin(), cur.end(), false);
+        }
+
+        std::fill(seq_idx.begin(), seq_idx.end(), -1);
     }
+    lazy_touched.reset();
+    lazy_touched_ids.clear();
+    lazy_all_dirty = false;
 
     seq_set.clear();
 
     seq_set_map.clear();
-
-    std::fill(seq_idx.begin(), seq_idx.end(), -1);
 }
 
 llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, uint32_t n_seqs, bool equal_seqs) {

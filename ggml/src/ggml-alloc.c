@@ -4,6 +4,7 @@
 #include "ggml-impl.h"
 
 #include <assert.h>
+#include <stdatomic.h>
 #include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -495,6 +496,12 @@ struct ggml_gallocr {
     struct ggml_hash_set hash_set;
     struct hash_node * hash_values; // [hash_set.size]
 
+    // [OPT-278] GGML_GALLOC_SPARSE_RESET=1: indices inserted since last reset
+    size_t * touched;      // [touched_cap]
+    size_t   n_touched;
+    size_t   touched_cap;  // hash_set.size/4
+    bool     touched_valid; // false => next reset must be a full memset
+
     struct node_alloc * node_allocs; // [n_nodes]
     int n_nodes;
 
@@ -578,6 +585,7 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
 
     ggml_hash_set_free(&galloc->hash_set);
     free(galloc->hash_values);
+    free(galloc->touched);
     free(galloc->bufts);
     free(galloc->buffers);
     free(galloc->buf_tallocs);
@@ -588,9 +596,56 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
 
 typedef struct ggml_gallocr * ggml_gallocr_t;
 
+// [OPT-278] env-gated GGML_GALLOC_SPARSE_RESET=1 (default OFF), cached
+static bool ggml_gallocr_sparse_reset_enabled(void) {
+    static atomic_int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_GALLOC_SPARSE_RESET");
+        v = (e && atoi(e) != 0) ? 1 : 0;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
+    }
+    return v != 0;
+}
+
 static struct hash_node * ggml_gallocr_hash_get(ggml_gallocr_t galloc, struct ggml_tensor * t) {
+    if (galloc->touched_valid) {
+        struct ggml_hash_set * hs = &galloc->hash_set;
+        size_t i = ggml_hash_find(hs, t);
+        GGML_ASSERT(i != GGML_HASHSET_FULL);
+        if (!ggml_bitset_get(hs->used, i)) {
+            ggml_bitset_set(hs->used, i);
+            hs->keys[i] = t;
+            if (galloc->n_touched < galloc->touched_cap) {
+                galloc->touched[galloc->n_touched] = i;
+            }
+            galloc->n_touched++; // overflow => full reset next time
+        }
+        return &galloc->hash_values[i];
+    }
     size_t i = ggml_hash_find_or_insert(&galloc->hash_set, t);
     return &galloc->hash_values[i];
+}
+
+static void ggml_gallocr_hash_reset(ggml_gallocr_t galloc) {
+    struct ggml_hash_set * hs = &galloc->hash_set;
+    if (ggml_gallocr_sparse_reset_enabled()) {
+        if (galloc->touched_valid && galloc->n_touched <= galloc->touched_cap) {
+            for (size_t k = 0; k < galloc->n_touched; k++) {
+                const size_t i = galloc->touched[k];
+                ggml_bitset_clear(hs->used, i);
+                memset(&galloc->hash_values[i], 0, sizeof(struct hash_node));
+            }
+        } else {
+            ggml_hash_set_reset(hs);
+            memset(galloc->hash_values, 0, sizeof(struct hash_node) * hs->size);
+        }
+        galloc->n_touched = 0;
+        galloc->touched_valid = galloc->touched != NULL;
+        return;
+    }
+    ggml_hash_set_reset(hs);
+    memset(galloc->hash_values, 0, sizeof(struct hash_node) * hs->size);
 }
 
 static bool ggml_gallocr_is_own(ggml_gallocr_t galloc, struct ggml_tensor * t) {
@@ -733,8 +788,7 @@ static int get_node_buffer_id(const int * node_buffer_ids, int i) {
 
 static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids) {
     // clear hash tables
-    ggml_hash_set_reset(&galloc->hash_set);
-    memset(galloc->hash_values, 0, sizeof(struct hash_node) * galloc->hash_set.size);
+    ggml_gallocr_hash_reset(galloc);
 
     // allocate leafs
     // these may be tensors that the application is not using in the graph, but may still want to allocate for other purposes
@@ -853,6 +907,18 @@ static bool ggml_gallocr_reserve_n_impl(
         free(galloc->hash_values);
         galloc->hash_values = malloc(sizeof(struct hash_node) * galloc->hash_set.size);
         GGML_ASSERT(galloc->hash_values != NULL);
+
+        // [OPT-278] table resized: force a full reset, re-size touched list
+        free(galloc->touched);
+        galloc->touched = NULL;
+        galloc->touched_cap = 0;
+        galloc->n_touched = 0;
+        galloc->touched_valid = false;
+        if (ggml_gallocr_sparse_reset_enabled()) {
+            galloc->touched_cap = galloc->hash_set.size / 4;
+            galloc->touched = malloc(sizeof(size_t) * (galloc->touched_cap ? galloc->touched_cap : 1));
+            GGML_ASSERT(galloc->touched != NULL);
+        }
     }
 
     // reset allocators
