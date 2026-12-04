@@ -25367,6 +25367,79 @@ static inline void mul_mat_f32_avx512_dispatch(
         }
     }
 }
+
+// OPT-269 (GGML_CPU_ROUTER_SMALLN_AVX512=1, default OFF): small-N F32 (or exact-BF16 shadow) MoE router
+// GEMM for 2 <= ne11 <= 8 (spec-verify batches). 4 weight rows x C<=5 columns live in 20 ZMM accumulators,
+// so every x load feeds 4 FMAs and every weight load feeds C FMAs (the 1-row tile above is load-bound).
+// Per-(row, col) accumulation order is identical to the 1-row tile: one 16-lane FMA chain over k.
+static bool ggml_cpu_router_smalln_avx512_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_ROUTER_SMALLN_AVX512");
+        v = (e != nullptr && strcmp(e, "1") == 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+}
+
+template <int C, bool W_IS_BF16>
+static inline void router_smalln_4xc(
+        const void * w_base_v, const float * xc, float * yc, int64_t ne00, size_t dst_stride, int64_t r) {
+    __m512 acc[4][C];
+    for (int i = 0; i < 4; ++i) {
+        for (int c = 0; c < C; ++c) {
+            acc[i][c] = _mm512_setzero_ps();
+        }
+    }
+    const size_t K = (size_t) ne00;
+    for (size_t k = 0; k < K; k += 16) {
+        __m512 vw[4];
+        for (int i = 0; i < 4; ++i) {
+            const size_t off = (size_t) (r + i) * K + k;
+            if constexpr (W_IS_BF16) {
+                vw[i] = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(
+                        _mm256_loadu_si256((const __m256i *) ((const ggml_bf16_t *) w_base_v + off))), 16));
+            } else {
+                vw[i] = _mm512_loadu_ps((const float *) w_base_v + off);
+            }
+        }
+        for (int c = 0; c < C; ++c) {
+            const __m512 vx = _mm512_loadu_ps(xc + (size_t) c * K + k);
+            for (int i = 0; i < 4; ++i) {
+                acc[i][c] = _mm512_fmadd_ps(vw[i], vx, acc[i][c]);
+            }
+        }
+    }
+    for (int c = 0; c < C; ++c) {
+        for (int i = 0; i < 4; ++i) {
+            yc[(size_t) c * dst_stride + r + i] = _mm512_reduce_add_ps(acc[i][c]);
+        }
+    }
+}
+
+// rows [r0, r1) must be 4-aligned; columns are grouped 5/4/3/2/1 (8 -> 4+4 to keep 16 accumulators).
+template <bool W_IS_BF16>
+static void router_smalln_dispatch(
+        const void * w_base, const float * x_base, float * y_base, int64_t ne11,
+        int64_t ne00, size_t dst_stride, int64_t r0, int64_t r1) {
+    for (int64_t ic = 0; ic < ne11;) {
+        const int64_t rem = ne11 - ic;
+        const int     C   = (rem >= 5 && rem != 8) ? 5 : (int) (rem >= 4 ? 4 : rem);
+        const float * xc  = x_base + (size_t) ic * (size_t) ne00;
+        float       * yc  = y_base + (size_t) ic * dst_stride;
+        for (int64_t r = r0; r < r1; r += 4) {
+            switch (C) {
+                case 5:  router_smalln_4xc<5, W_IS_BF16>(w_base, xc, yc, ne00, dst_stride, r); break;
+                case 4:  router_smalln_4xc<4, W_IS_BF16>(w_base, xc, yc, ne00, dst_stride, r); break;
+                case 3:  router_smalln_4xc<3, W_IS_BF16>(w_base, xc, yc, ne00, dst_stride, r); break;
+                case 2:  router_smalln_4xc<2, W_IS_BF16>(w_base, xc, yc, ne00, dst_stride, r); break;
+                default: router_smalln_4xc<1, W_IS_BF16>(w_base, xc, yc, ne00, dst_stride, r); break;
+            }
+        }
+        ic += C;
+    }
+}
 #endif
 
 extern "C" bool ggml_cpu_try_mul_mat_float_avx512(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
@@ -25403,6 +25476,23 @@ extern "C" bool ggml_cpu_try_mul_mat_float_avx512(const struct ggml_compute_para
         float       * y_base = (float *)       dst->data;
 
         const ggml_bf16_t * w_bf16 = ggml_cpu_router_bf16_lookup(src0);
+
+        // OPT-269: 4-row x C-col register blocking for router-sized batches (4-aligned row split).
+        if (ne11 <= 8 && (ne01 & 3) == 0 && ggml_cpu_router_smalln_avx512_enabled()) {
+            const int64_t nb4 = ne01 / 4;
+            const int64_t q0  = 4 * ((nb4 * ith) / nth);
+            const int64_t q1  = 4 * ((nb4 * (ith + 1)) / nth);
+            if (w_bf16 != nullptr) {
+                if (ith == 0) {
+                    ggml_cpu_router_bf16_record_hit();
+                }
+                router_smalln_dispatch<true>(w_bf16, x_base, y_base, ne11, ne00, dst_stride, q0, q1);
+            } else {
+                router_smalln_dispatch<false>(w_base, x_base, y_base, ne11, ne00, dst_stride, q0, q1);
+            }
+            return true;
+        }
+
         if (w_bf16 != nullptr) {
             if (ith == 0) {
                 ggml_cpu_router_bf16_record_hit();
