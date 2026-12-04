@@ -21879,7 +21879,7 @@ static double ggml_opt179_xent_row(int64_t n, const float * x, const float * y) 
     }
     double sum = _mm512_reduce_add_pd(_mm512_add_pd(a0, a1));
     for (; i < n; ++i) sum += (double) expf(x[i] - mx);
-    const float lse = (float) log(sum);
+    const float lse = logf((float) sum); // match ggml_vec_log_soft_max_f32 + add1 (float) rounding
     const __m512 vl = _mm512_set1_ps(lse);
     a0 = _mm512_setzero_pd(); a1 = _mm512_setzero_pd();
     for (i = 0; i <= n - 16; i += 16) {
@@ -21941,8 +21941,12 @@ static void ggml_compute_forward_cross_entropy_loss_f32(
 
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
         if (opt179) {
-            sum_thread += (float) ggml_opt179_xent_row(nc, s0, s1);
-            continue;
+            const double r = ggml_opt179_xent_row(nc, s0, s1);
+            if (std::isfinite(r)) {
+                sum_thread += (float) r;
+                continue;
+            }
+            // non-finite (NaN / all -Inf / Inf inputs): fall through to scalar path for identical behavior + asserts
         }
 #endif
         GGML_UNUSED(opt179);
