@@ -13623,6 +13623,23 @@ static fa_vacc_f16_block_t fa_vacc_f16_select(const int64_t DV) {
 }
 #endif
 
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+// OPT-123: fused Q8_0 dequant + scaled FMA into an FP32 accumulator (no V32 round-trip). n % QK8_0 == 0.
+static inline void ggml_fa_vec_mad_f32_q8_0_avx512(const int64_t n, float * GGML_RESTRICT y, const block_q8_0 * GGML_RESTRICT x, const float v) {
+    // (q*d) then fma(., v, y): same rounding as dequantize_row_q8_0 + ggml_vec_mad_f32 -> bit-identical.
+    const int64_t nb = n / QK8_0;
+    const __m512  sc = _mm512_set1_ps(v);
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const __m512 sd = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(x[ib].d));
+        const __m512 q0 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *) (x[ib].qs +  0)))), sd);
+        const __m512 q1 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *) (x[ib].qs + 16)))), sd);
+        float * yb = y + ib*QK8_0;
+        _mm512_storeu_ps(yb,      _mm512_fmadd_ps(q0, sc, _mm512_loadu_ps(yb)));
+        _mm512_storeu_ps(yb + 16, _mm512_fmadd_ps(q1, sc, _mm512_loadu_ps(yb + 16)));
+    }
+}
+#endif
+
 static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const ggml_compute_params * params,
         ggml_tensor * dst,
@@ -13748,6 +13765,11 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     // say: an FP16-accumulating oracle disagrees with any FP32-accurate path beyond ~24k cells (V11-086).
     const bool vkq_f16_first = v->type == GGML_TYPE_F16 && fa_vkq_mode != FA_VKQ_F32 && !params->use_ref;
     const bool vkq_check     = v->type == GGML_TYPE_F16 && fa_vkq_mode != FA_VKQ_F16 && fa_vkq_mode != FA_VKQ_F32 && !params->use_ref;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    static std::atomic<int> v_q80_cached{-1};
+    const bool v_q80_fused = v->type == GGML_TYPE_Q8_0 && DV % QK8_0 == 0 && !params->use_ref &&
+        ggml_opt_enabled(v_q80_cached, "GGML_CPU_FA_V_Q80_FUSED_AVX512");
+#endif
 
     int ith = params->ith;
 
@@ -13859,6 +13881,10 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
                     // V += v*expf(s - M)
                     if (v->type == GGML_TYPE_F16) {
                         ggml_vec_mad_f32_f16(DV, VKQ32, (const ggml_fp16_t *) v_data, vs);
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+                    } else if (v_q80_fused) {
+                        ggml_fa_vec_mad_f32_q8_0_avx512(DV, VKQ32, (const block_q8_0 *) v_data, vs);
+#endif
                     } else if (v_to_float) {
                         v_to_float(v_data, V32, DV);
                         ggml_vec_mad_f32(DV, VKQ32, V32, vs);
