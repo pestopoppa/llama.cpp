@@ -79,8 +79,8 @@ static inline void ggml_get_rows_dequant_iq2_xxs_avx512(const void * vx, float *
                 const __m128i g = _mm_set_epi64x((long long) iq2xxs_grid[aux8[l+1]], (long long) iq2xxs_grid[aux8[l]]);
                 const __mmask16 sm = (__mmask16) (ksigns_iq2xs[(aux32[1] >> 7*l) & 127] |
                                                  (ksigns_iq2xs[(aux32[1] >> 7*(l+1)) & 127] << 8));
-                __m512 v = _mm512_mul_ps(db, _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(g)));
-                v = _mm512_mask_xor_ps(v, sm, v, sbit);
+                __m512 v = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(g));
+                v = _mm512_mul_ps(db, _mm512_mask_xor_ps(v, sm, v, sbit));
                 _mm512_storeu_ps(y, v);
                 y += 16;
             }
@@ -108,8 +108,8 @@ static inline void ggml_get_rows_dequant_iq3_s_avx512(const void * vx, float * y
                         (int) iq3s_grid[qs[2*l+1] | ((h << (7-2*l)) & 256)],
                         (int) iq3s_grid[qs[2*l+0] | ((h << (8-2*l)) & 256)]);
                 const __mmask16 sm = (__mmask16) (signs[l] | (signs[l+1] << 8));
-                __m512 v = _mm512_mul_ps(db, _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(g)));
-                v = _mm512_mask_xor_ps(v, sm, v, sbit);
+                __m512 v = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(g));
+                v = _mm512_mul_ps(db, _mm512_mask_xor_ps(v, sm, v, sbit));
                 _mm512_storeu_ps(y, v);
                 y += 16;
             }
