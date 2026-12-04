@@ -22377,6 +22377,51 @@ void ggml_compute_forward_cross_entropy_loss_back(
     }
 }
 
+// OPT-186: env-gated GGML_CPU_OPT_BACK_AVX512=1 (default OFF) AVX-512 opt_step_adamw F32.
+// Bit-exact vs scalar (same mul/add order, no FMA, IEEE sqrt/div). Masked tail.
+// cross_entropy_loss_back / soft_max_ext_back already use SIMD ggml_vec_* helpers (not changed).
+#if defined(__AVX512F__)
+static bool ggml_cpu_opt_back_avx512_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_OPT_BACK_AVX512");
+        v = (e && atoi(e) != 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+static void ggml_opt186_adamw_row_avx512(int64_t n, float * w, const float * g, float * m, float * v,
+        float alpha, float beta1, float beta2, float eps, float beta1h, float beta2h, float keep) {
+    const __m512 B1 = _mm512_set1_ps(beta1), B2 = _mm512_set1_ps(beta2);
+    const __m512 OB1 = _mm512_set1_ps(1.0f - beta1), OB2 = _mm512_set1_ps(1.0f - beta2);
+    const __m512 B1H = _mm512_set1_ps(beta1h), B2H = _mm512_set1_ps(beta2h);
+    const __m512 E = _mm512_set1_ps(eps), A = _mm512_set1_ps(alpha), K = _mm512_set1_ps(keep);
+    int64_t i = 0;
+    auto body = [&](__mmask16 k) {
+        const __m512 gg = _mm512_maskz_loadu_ps(k, g + i);
+        __m512 mm = _mm512_maskz_loadu_ps(k, m + i);
+        __m512 vv = _mm512_maskz_loadu_ps(k, v + i);
+        __m512 ww = _mm512_maskz_loadu_ps(k, w + i);
+        mm = _mm512_add_ps(_mm512_mul_ps(mm, B1), _mm512_mul_ps(gg, OB1));
+        vv = _mm512_add_ps(_mm512_mul_ps(vv, B2), _mm512_mul_ps(_mm512_mul_ps(gg, gg), OB2));
+        const __m512 mh = _mm512_mul_ps(mm, B1H);
+        const __m512 vh = _mm512_add_ps(_mm512_sqrt_ps(_mm512_mul_ps(vv, B2H)), E);
+        ww = _mm512_sub_ps(_mm512_mul_ps(ww, K), _mm512_div_ps(_mm512_mul_ps(A, mh), vh));
+        _mm512_mask_storeu_ps(m + i, k, mm);
+        _mm512_mask_storeu_ps(v + i, k, vv);
+        _mm512_mask_storeu_ps(w + i, k, ww);
+    };
+    for (; i <= n - 16; i += 16) {
+        body((__mmask16) 0xFFFF);
+    }
+    if (i < n) {
+        body((__mmask16) ((1u << (n - i)) - 1u));
+    }
+}
+#endif
+
 static void ggml_compute_forward_opt_step_adamw_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -22429,6 +22474,12 @@ static void ggml_compute_forward_opt_step_adamw_f32(
         float       * m = (float       *) ((char       *) src0_grad_m->data + offset);
         float       * v = (float       *) ((char       *) src0_grad_v->data + offset);
 
+#if defined(__AVX512F__)
+        if (!params->use_ref && ggml_cpu_opt_back_avx512_enabled()) {
+            ggml_opt186_adamw_row_avx512(ne00, w, g, m, v, alpha, beta1, beta2, eps, beta1h, beta2h, keep);
+            continue;
+        }
+#endif
         for (int i00 = 0; i00 < ne00; ++i00) {
             m[i00] = m[i00]*beta1 +        g[i00]*(1.0f - beta1);
             v[i00] = v[i00]*beta2 + g[i00]*g[i00]*(1.0f - beta2);
