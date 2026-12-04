@@ -716,12 +716,12 @@ static inline __m128i get_scale_shuffle(int i) {
 // (Q4_K variant measured 1.04-1.17x, below the 1.20x bar, so not kept).
 // Lane m of each ZMM folds onto AVX2 lane m%8, so the int32 sumi is identical -> bit-exact.
 static int ggml_opt100_kq_zmm_enabled(void) {
-    static volatile int cached = -1;
-    int v = cached;
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_VEC_DOT_KQ_ZMM");
-        v = (e && atoi(e) == 1) ? 1 : 0;
-        cached = v;
+        v = (e && e[0] == '1' && e[1] == '\0') ? 1 : 0;
+        __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
     }
     return v;
 }
@@ -3430,7 +3430,7 @@ void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
     __m256 acc = _mm256_setzero_ps();
 #ifdef GGML_OPT100_KQ_ZMM
-    const int use_zmm = ggml_opt100_kq_zmm_enabled();
+    const int use_zmm = nb >= 2 && ggml_opt100_kq_zmm_enabled();
 #endif
 
     for (int i = 0; i < nb; ++i) {
