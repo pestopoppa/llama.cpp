@@ -40,6 +40,89 @@
 #include <mutex>
 #include <thread>
 
+// SPEC-ID-NOISE-2 Arm C: opt-in cb_eval node-hash dump. LLAMA_CB_EVAL_NODE_HASH=<jsonl path>.
+// Unset/empty -> no callback is attached (zero overhead). Set -> every evaluated node of the
+// target ("tgt") and draft ("dft") contexts is hashed (FNV-1a 64 over raw bytes) and appended as
+// one JSONL line. `step` is a per-context graph counter: a new graph is detected when the first
+// node name of the previous graph re-appears (graph order is deterministic per build).
+#include "ggml-backend.h"
+#include <cstdio>
+namespace {
+struct node_hash_state {
+    std::string tag;
+    std::string first_name;
+    int64_t step    = -1;
+    int64_t seq_idx = 0;
+    std::vector<uint8_t> buf;
+};
+static std::mutex g_node_hash_mtx;
+static FILE *     g_node_hash_fp = nullptr;
+
+static const char * node_hash_path() {
+    const char * p = getenv("LLAMA_CB_EVAL_NODE_HASH");
+    return (p && *p) ? p : nullptr;
+}
+
+static bool node_hash_cb(struct ggml_tensor * t, bool ask, void * ud) {
+    if (ask) {
+        return true;
+    }
+    auto * st = static_cast<node_hash_state *>(ud);
+    const size_t nb = ggml_nbytes(t);
+    const uint8_t * p = nullptr;
+    std::lock_guard<std::mutex> lk(g_node_hash_mtx);
+    if (!g_node_hash_fp) {
+        return true;
+    }
+    if (st->step < 0 || st->first_name == t->name) {
+        st->step++;
+        st->seq_idx    = 0;
+        st->first_name = t->name;
+    }
+    if (t->buffer && !ggml_backend_buffer_is_host(t->buffer)) {
+        st->buf.resize(nb);
+        ggml_backend_tensor_get(t, st->buf.data(), 0, nb);
+        p = st->buf.data();
+    } else {
+        p = static_cast<const uint8_t *>(t->data);
+    }
+    uint64_t h = 1469598103934665603ULL;
+    if (p) {
+        for (size_t i = 0; i < nb; ++i) { h ^= p[i]; h *= 1099511628211ULL; }
+    }
+    fprintf(g_node_hash_fp,
+            "{\"ctx\":\"%s\",\"step\":%" PRId64 ",\"seq_idx\":%" PRId64 ",\"name\":\"%s\",\"op\":\"%s\","
+            "\"ne\":[%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 "],\"bytes\":%zu,\"hash_hex\":\"%016" PRIx64 "\"}\n",
+            st->tag.c_str(), st->step, st->seq_idx++, t->name, ggml_op_desc(t),
+            t->ne[0], t->ne[1], t->ne[2], t->ne[3], nb, p ? h : 0);
+    fflush(g_node_hash_fp);
+    return true;
+}
+
+// Attaches the hook to `params` if LLAMA_CB_EVAL_NODE_HASH is set; no-op otherwise.
+static void node_hash_attach(common_params & params, const char * tag) {
+    const char * path = node_hash_path();
+    if (!path) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_node_hash_mtx);
+        if (!g_node_hash_fp) {
+            g_node_hash_fp = fopen(path, "a");
+        }
+        if (!g_node_hash_fp) {
+            LOG_ERR("LLAMA_CB_EVAL_NODE_HASH: cannot open '%s'\n", path);
+            return;
+        }
+    }
+    auto * st = new node_hash_state(); // lives for the process lifetime
+    st->tag = tag;
+    params.cb_eval           = node_hash_cb;
+    params.cb_eval_user_data = st;
+    LOG_INF("LLAMA_CB_EVAL_NODE_HASH: hashing %s nodes -> %s\n", tag, path);
+}
+} // namespace
+
 // INF-70 E2a: exactness modes for greedy speculative verification, read once from LLAMA_SPEC_EXACT.
 // On a target whose multi-token forward is not row-exact against its single-token forward (qwen4exp:
 // the 36 GDN layers run the chunked kernel for n_seq_tokens > 1 and the autoregressive kernel for
@@ -1747,7 +1830,9 @@ private:
             params_base.load_progress_callback_user_data = &load_progress_text;
         }
 
+        node_hash_attach(params_base, "tgt");
         llama_init = common_init_from_params(params_base);
+        params_base.cb_eval = nullptr; params_base.cb_eval_user_data = nullptr; // keep draft/other ctxs separate
 
         model_tgt = llama_init->model();
         ctx_tgt   = llama_init->context();
@@ -1783,6 +1868,7 @@ private:
                 params_dft.load_progress_callback           = load_progress_callback;
                 params_dft.load_progress_callback_user_data = &load_progress_spec;
 
+                node_hash_attach(params_dft, "dft");
                 spec_init = common_speculative_init_from_params(params_dft, model_tgt, ctx_tgt);
                 model_dft = spec_init->model();
                 ctx_dft   = spec_init->context();
