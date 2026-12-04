@@ -7118,7 +7118,7 @@ static int ggml_cpu_try_fuse_ops(
         const struct ggml_tensor * x = node->src[0];
         const struct ggml_tensor * w = mm->src[0];
         const int skip = GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR;
-        if (mm->op == GGML_OP_MUL_MAT && mm->src[1] == node && w && x &&
+        if (mm->op == GGML_OP_MUL_MAT && mm->src[1] == node && w && x && w->extra == NULL &&
                 (mm->flags & skip) == 0 && (mm->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
                 (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && ggml_node_get_use_count(cgraph, node_n) == 1 &&
                 x->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 && mm->type == GGML_TYPE_F32 &&
@@ -7150,6 +7150,7 @@ static int ggml_cpu_try_fuse_ops(
         const struct ggml_tensor * a = node->src[0];
         const struct ggml_tensor * b = node->src[1];
         if (fuse && out->op == GGML_OP_DSV4_HC_POST && out->src[0] == node &&
+                (out->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && !ggml_cpu_node_conv_skipped(out) && !ggml_is_empty(out) &&
                 !(out->flags & (GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR)) &&
                 !(node->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_get_use_count(cgraph, node_n) == 1 &&
                 node->type == GGML_TYPE_F32 && a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 &&
