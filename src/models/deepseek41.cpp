@@ -1,3 +1,4 @@
+#include <atomic>
 #include "models.h"
 #include "deepseek4-fa-mask-capture.h"
 
@@ -1255,6 +1256,11 @@ ggml_tensor * llama_model_deepseek41::graph::build_compressed_attention(
         const int64_t chunk_sz = chunk_env ? std::max(1, std::min(32, std::atoi(chunk_env))) : 32;
         ggml_tensor * src_rows = ggml_view_3d(ctx0, comp_k_full, n_embd_head, n_comp, 1,
                 comp_k_full->nb[2], comp_k_full->nb[3], 0);
+        static const std::atomic<int> prealloc_env{[]() {
+            const char * e = std::getenv("LLAMA_DSV41_SPARSE_CHUNK_PREALLOC");
+            return (e && std::atoi(e) == 1) ? 1 : 0;
+        }()};
+        const bool use_prealloc = prealloc_env.load(std::memory_order_relaxed) == 1 && nt > chunk_sz;
         for (int64_t start = 0; start < nt; start += chunk_sz) {
             const int64_t count = std::min(chunk_sz, nt - start);
             ggml_tensor * q_chunk = ggml_view_4d(ctx0, q, q->ne[0], q->ne[1], count, 1,
@@ -1276,7 +1282,20 @@ ggml_tensor * llama_model_deepseek41::graph::build_compressed_attention(
                     layer.attn_sinks, nullptr, kq_scale, il);
             fa_seg1_k = nullptr;
             fa_seg1_mask = nullptr;
-            out = out ? ggml_concat(ctx0, out, chunk_out, 1) : chunk_out;
+            if (use_prealloc) {
+                // OPT-50: write chunk into its disjoint dim-1 slice of one preallocated tensor (O(C) copies vs O(C^2) concat)
+                if (!out) {
+                    out = ggml_new_tensor_4d(ctx0, chunk_out->type, chunk_out->ne[0], nt, chunk_out->ne[2], chunk_out->ne[3]);
+                }
+                GGML_ASSERT(chunk_out->ne[1] == count && chunk_out->ne[0] == out->ne[0] &&
+                        chunk_out->ne[2] == out->ne[2] && chunk_out->ne[3] == out->ne[3]);
+                ggml_tensor * dst = ggml_view_4d(ctx0, out, chunk_out->ne[0], count, chunk_out->ne[2], chunk_out->ne[3],
+                        out->nb[1], out->nb[2], out->nb[3], start*out->nb[1]);
+                // expand each cpy now so it is ordered before any downstream reader of `out`
+                ggml_build_forward_expand(gf, ggml_cpy(ctx0, chunk_out, dst));
+            } else {
+                out = out ? ggml_concat(ctx0, out, chunk_out, 1) : chunk_out;
+            }
         }
     } else if (gather) {
         // DS41F #35c: sort top-k row ids once per index-selection owner (shared_topk_il: 2,8,14,20,24,28,32,36)
