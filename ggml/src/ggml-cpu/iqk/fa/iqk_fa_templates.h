@@ -13,6 +13,8 @@
 
 #if defined IQK_IMPLEMENT && defined GGML_IQK_FLASH_ATTENTION
 
+#include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <atomic>
 #include <cstdlib>
@@ -1139,6 +1141,41 @@ struct FlashQKV {
                 }
             }
         }
+#ifdef __AVX512F__
+        // OPT-73: same 4-wide V-reuse kernel as the full-tile path, rows bounded by nq1 (only rows < nq1 of
+        // qkv_cache / fms.cache are touched). Per output lane the FMA order (l, then k = 0..3) is unchanged.
+        if constexpr ((D/F16::block_size)%4 == 0) {
+            F16::Data vv[16];
+            F16::Data vs[4];
+            for (int i = 0; i < D/F16::block_size; i += 4) {
+                for (int l = 0; l < k_step; l += 4) {
+                    for (int k = 0; k < 4; ++k) {
+                        vh.load(l+k, i+0, vv[4*k+0], vv[4*k+1]);
+                        vh.load(l+k, i+2, vv[4*k+2], vv[4*k+3]);
+                    }
+                    for (int j = 0; j < nq1; ++j) {
+                        auto R = qkv_cache + D*j;
+                        auto s1 = F16::load(R + F16::block_size*(i+0));
+                        auto s2 = F16::load(R + F16::block_size*(i+1));
+                        auto s3 = F16::load(R + F16::block_size*(i+2));
+                        auto s4 = F16::load(R + F16::block_size*(i+3));
+                        F16::set4(fms.cache + k_step*j + l, vs);
+                        for (int k = 0; k < 4; ++k) {
+                            s1 = F16::fmadd(s1, vv[4*k+0], vs[k]);
+                            s2 = F16::fmadd(s2, vv[4*k+1], vs[k]);
+                            s3 = F16::fmadd(s3, vv[4*k+2], vs[k]);
+                            s4 = F16::fmadd(s4, vv[4*k+3], vs[k]);
+                        }
+                        F16::store(R + F16::block_size*(i+0), s1);
+                        F16::store(R + F16::block_size*(i+1), s2);
+                        F16::store(R + F16::block_size*(i+2), s3);
+                        F16::store(R + F16::block_size*(i+3), s4);
+                    }
+                }
+            }
+            return;
+        }
+#endif
         for (int i = 0; i < D/F16::block_size; i += 2) {
             for (int l = 0; l < k_step; l += 4) {
                 vh.load(l+0, i, v[0], v[4]);
@@ -1393,6 +1430,35 @@ static inline int fa_kv_extent(const char * mask, int stride_m, int nk1) {
     return ik;
 }
 
+// OPT-73: fa_kv_extent for a partial tile of nq < q_step rows (only rows 0..nq-1 of the mask are read).
+template <int k_step>
+static inline int fa_kv_extent_n(int nq, const char * mask, int stride_m, int nk1) {
+    constexpr uint16_t kMaskNegInf = 0xfc00;
+    int ik = nk1;
+    for (; ik >= k_step; ik -= k_step) {
+        for (int j = 0; j < nq; ++j) {
+            auto m = (const uint16_t *)(mask + j*stride_m) + (ik - k_step);
+            for (int l = 0; l < k_step; ++l) {
+                if (m[l] != kMaskNegInf) return ik;
+            }
+        }
+    }
+    return ik;
+}
+
+// OPT-73: GGML_IQK_FA_SINGLE_PASS_VERIFY=1 (default OFF). Speculative-verify batches (nq1 = 3, 5, 6, 7)
+// run as ONE partial q-tile (4 or 8 rows) instead of 2+1 / 4+1 / 4+2 / 4+2+1 passes over the whole K/V.
+static inline bool iqk_fa_single_pass_verify_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_IQK_FA_SINGLE_PASS_VERIFY");
+        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+}
+
 template <int Dk, int Dv, int q_step, int k_step, typename KHelper, typename VHelper, typename KQHelper>
 void compute_helper(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, int stride_m, int stride_qkv,
         FlashMS<q_step, k_step>& fms,
@@ -1439,7 +1505,8 @@ void compute_helper(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, in
         KQHelper::convert(n_left, stride_q, q, q_f16);
 #endif
         auto mr = mask;
-        for (int k1 = 0; k1 < nk1/k_step; ++k1) {
+        const int ik = fa_kv_extent_n<k_step>(n_left, mr, stride_m, nk1);
+        for (int k1 = 0; k1 < ik/k_step; ++k1) {
 #ifdef __aarch64__
             KQHelper::multiply_mask_kq(n_left, kh, Dk, stride_m, q_f16, mr, fms);
 #else
@@ -1538,7 +1605,8 @@ void compute_helper_q(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, 
         vh.reset_block();
         HelperQ80::convert<Dk>(n_left, stride_q, q, q8);
         auto mr = mask;
-        for (int k1 = 0; k1 < nk1/k_step; ++k1) {
+        const int ik = fa_kv_extent_n<k_step>(n_left, mr, stride_m, nk1);
+        for (int k1 = 0; k1 < ik/k_step; ++k1) {
             KQHelper::mul_mask_kq(n_left, kh, stride_m, q8, mr, fms);
             fqkv.accumulate_qkv(n_left, vh, fms);
             kh.next_block(k_step);
@@ -2115,6 +2183,19 @@ inline void iqk_flash_helper(KHelper& kh, VHelper& vh, int nq1, int nk1, int str
             FlashAttn<Dk, Dv, 16, k_step> fa(scale, softcap, sinkf);
             fa.compute(kh, vh, 16*n_step, nk1, stride_q, stride_m, stride_qkv, q, (const char *)mask, qkv, M, S);
             if (update(16*n_step)) return;
+        }
+    }
+    if (iqk_fa_single_pass_verify_enabled()) {
+        // OPT-73: stream K/V once for the speculative-verify row counts (partial 4- or 8-row tile).
+        if (nq1 == 3) {
+            FlashAttn<Dk, Dv, 4, k_step> fa(scale, softcap, sinkf);
+            fa.compute(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, (const char *)mask, qkv, M, S);
+            return;
+        }
+        if (nq1 >= 5 && nq1 <= 7) {
+            FlashAttn<Dk, Dv, 8, k_step> fa(scale, softcap, sinkf);
+            fa.compute(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, (const char *)mask, qkv, M, S);
+            return;
         }
     }
     if (nq1 == 12) {
