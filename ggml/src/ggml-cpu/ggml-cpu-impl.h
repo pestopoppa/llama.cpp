@@ -571,6 +571,9 @@ bool ggml_cpu_try_mul_mat_float_avx512(const struct ggml_compute_params * params
 // iqk port: dense quantized-GEMM fast path (ik_llama kernels); returns true if it
 // handled the mul_mat (env GGML_IQK=1 + supported type/dims), false to fall through.
 bool ggml_iqk_try_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+// OPT-219 (GGML_CPU_QKV_SHARED_QUANT_FUSE=1): shared-activation sibling MUL_MATs on the iqk route
+int  ggml_iqk_mul_mat_sibling_act(const struct ggml_compute_params * params, const struct ggml_tensor * dst, const struct ggml_tensor * x);
+void ggml_iqk_mul_mat_siblings(const struct ggml_compute_params * params, struct ggml_tensor * const * sib, int k, int activation_type);
 // iqk port (Stage 2): MoE expert GEMM fast path for GGML_OP_MUL_MAT_ID.
 bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 // CH-19 Q8_0 single-token up+gate fusion; false preserves the unfused path.

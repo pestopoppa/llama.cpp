@@ -1080,6 +1080,57 @@ extern "C" IQK_API bool iqk_mul_mat(long Nx, long Ny, long ne00,
             C, stride_C, true, ith, nth);
 }
 
+// OPT-219 (GGML_CPU_QKV_SHARED_QUANT_FUSE): the direct-kernel body of iqk_mul_mat_impl over an
+// explicit row range, no thread split (the caller partitions the concatenated rows of several
+// sibling projections). iqk_mul_mat_rows_granularity() returns the row multiple the range must
+// respect, or 0 when the stock iqk_mul_mat_impl(Nx, Ny, ...) could take any other branch for
+// this (typeA, typeB, ne00, Ny) at ANY thread count (dequant/repack, R16U skinny, Q8_K skinny,
+// Ny >= 16 y-split): then the caller keeps the stock node. For Ny <= 8 the branches it admits
+// (direct split, skinny 16-row tiles, skinny balance) all call the same mm.mul_mat_NxM with the
+// same DataInfo per row, and rows accumulate independently -> bit-identical.
+extern "C" IQK_API int iqk_mul_mat_rows_granularity(long Ny, long ne00, int typeA, int typeB, bool allow_rowexact) {
+    if (Ny < 1 || Ny > 8) {
+        return 0;
+    }
+    const bool rowexact = allow_rowexact && Ny > 1 && Ny <= iqk_rowexact_n();
+    const auto etypeA = ggml_type(typeA);
+    if (!rowexact) {
+        if (MulMat::is_dequant_better(etypeA, (int) Ny, typeB) != etypeA) {
+            return 0;
+        }
+        if (typeA == GGML_TYPE_Q8_0 && iqk_q8_0_zmm_enabled() && Ny >= iqk_q8_0_zmm_repack_min_ny()) {
+            return 0;
+        }
+        if (typeA == GGML_TYPE_IQ4_XS || typeA == GGML_TYPE_IQ3_S) {
+            return 0;   // skinny Q8_K_R16 repack threshold is env-tunable down to Ny = 1
+        }
+    }
+    MulMat mm;
+    if (!MulMat::prepare(typeA, typeB, (int) ne00, mm, (int) Ny)) {
+        return 0;
+    }
+    const int num_rows = MulMat::num_rows(etypeA);
+    return num_rows > 0 ? num_rows : 0;
+}
+
+extern "C" IQK_API bool iqk_mul_mat_rows(long Ny, long ne00,
+        int typeA, const void * A, long strideA,
+        int typeB, const void * B, long strideB,
+        float * C, long stride_C, bool allow_rowexact, long first_x, long nrc_x) {
+    if (nrc_x <= 0) {
+        return true;
+    }
+    MulMat mm;
+    if (!MulMat::prepare(typeA, typeB, (int) ne00, mm, (int) Ny)) {
+        return false;
+    }
+    const bool rowexact = allow_rowexact && Ny > 1 && Ny <= iqk_rowexact_n();
+    DataInfo info{C + first_x, (const char *)B, (size_t)stride_C, (size_t)strideB, 0, 1, nullptr, 0};
+    info.allow_rowexact = rowexact;
+    mm.mul_mat_NxM((int) ne00, (const char *)A + (size_t)strideA*first_x, (size_t)strideA, info, (int) nrc_x, (int) Ny);
+    return true;
+}
+
 namespace {
 inline uint32_t simple_gcd(uint32_t a, uint32_t b) {
     while (a != b) {
@@ -2465,6 +2516,14 @@ extern "C" IQK_API int iqk_mul_mat_moe_granularity_ny(int, long, bool) {
 extern "C" IQK_API bool iqk_mul_mat_moe_range(long, long, long, int, int, const void *, long, int, const void *, long, float *, long, long,
         const void *, bool, long, long) {
     GGML_ABORT("Unsupported CPU. You may need to manually set compilation flags\n");
+    return false;
+}
+
+extern "C" IQK_API int iqk_mul_mat_rows_granularity(long, long, int, int, bool) {
+    return 0;
+}
+
+extern "C" IQK_API bool iqk_mul_mat_rows(long, long, int, const void *, long, int, const void *, long, float *, long, bool, long, long) {
     return false;
 }
 

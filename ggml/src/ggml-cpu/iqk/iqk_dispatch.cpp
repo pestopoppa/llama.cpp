@@ -772,6 +772,114 @@ extern "C" bool ggml_iqk_try_mul_mat(const struct ggml_compute_params * params, 
 }
 
 // ---------------------------------------------------------------------------
+// OPT-219 (GGML_CPU_QKV_SHARED_QUANT_FUSE=1, default OFF): sibling dense projections that read
+// the SAME F32 activation (Q/K/V, MLA wq_a/wkv_a, GDN qkv/z/beta/alpha) on the iqk route.
+// ggml_iqk_mul_mat_sibling_act() mirrors every gate of ggml_iqk_try_mul_mat for one node and
+// returns the activation type it would quantize to (-1: stock path). ggml_iqk_mul_mat_siblings()
+// quantizes x ONCE (m == 1: private per-thread copy, no barrier -- the stock D1 path; m > 1: the
+// stock shared row split + one barrier) and runs all siblings' rows as one concatenated,
+// byte-balanced row space with no further barrier. Same activation bytes, same direct kernel per
+// row (iqk_mul_mat_rows), rows independent -> bit-identical to the per-node iqk path.
+// ---------------------------------------------------------------------------
+extern "C" int ggml_iqk_mul_mat_sibling_act(const struct ggml_compute_params * params,
+        const struct ggml_tensor * dst, const struct ggml_tensor * x) {
+    if (!iqk_enabled() || params->use_ref) return -1;
+    const struct ggml_tensor * src0 = dst->src[0];
+    if (src0 == nullptr || dst->src[1] != x || src0->data == nullptr || dst->data == nullptr) return -1;
+    if (dst->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32) return -1;
+    if (!iqk_typeA_supported_rt((int) src0->type)) return -1;
+    if (!iqk_shape_supported((int) src0->type, src0->ne[1])) return -1;
+    const int64_t ne00 = src0->ne[0], ne01 = src0->ne[1], ne11 = x->ne[1];
+    if (ne00 != x->ne[0] || src0->ne[2] != 1 || src0->ne[3] != 1) return -1;
+    if (x->ne[2] != 1 || x->ne[3] != 1 || ne11 < 1 || ne11 > 8) return -1;
+    if (src0->nb[0] != (size_t) ggml_type_size(src0->type)) return -1;
+    if (dst->ne[0] != ne01 || dst->ne[1] != ne11 || dst->ne[2] != 1 || dst->ne[3] != 1) return -1;
+    if (dst->nb[0] != sizeof(float) || dst->nb[1] < dst->nb[0] * (size_t) ne01) return -1;
+    if (src0->type == GGML_TYPE_Q8_0 && !iqk_q8_0_route(ne11)) return -1;
+    if (src0->type == GGML_TYPE_Q8_0 && !params->disable_rowexact &&
+        ne11 > 1 && ne11 <= ggml_cpu_rowexact_n() &&
+        !(k_q8_0_prefill_min_rows > 0 && ne11 >= k_q8_0_prefill_min_rows)) {
+        return -1;
+    }
+    const int activation_type = iqk_activation_type((int) src0->type);
+    if (activation_type == GGML_TYPE_Q8_K ? ne00 % QK_K != 0 :
+            (src0->type == GGML_TYPE_NVFP4 ? ne00 % QK_NVFP4 != 0 : ne00 % 32 != 0)) return -1;
+    const size_t row_size = iqk_activation_row_size(activation_type, ne00);
+    if (params->wsize < (size_t) ne11 * row_size) return -1;
+    const int gran = iqk_mul_mat_rows_granularity(ne11, ne00, (int) src0->type, activation_type,
+                                                  !params->disable_rowexact);
+    if (gran <= 0 || ne01 % gran != 0) return -1;
+    return activation_type;
+}
+
+extern "C" void ggml_iqk_mul_mat_siblings(const struct ggml_compute_params * params,
+        struct ggml_tensor * const * sib, int k, int activation_type) {
+    const struct ggml_tensor * x = sib[0]->src[1];
+    const int64_t ne10 = x->ne[0], ne11 = x->ne[1];
+    const size_t  nb11 = x->nb[1];
+    const int ith = params->ith, nth = params->nth;
+    const bool allow_rowexact = !params->disable_rowexact;
+    const size_t row_size = iqk_activation_row_size(activation_type, ne10);
+    const size_t nbw = (size_t) ne11 * row_size;
+
+    char * wdata = (char *) params->wdata;
+    if (ne11 == 1 && params->wsize >= (size_t) nth * nbw) {
+        wdata += (size_t) ith * nbw;
+        iqk_quantize_activation(activation_type, (const float *) x->data, wdata, ne10);
+    } else {
+        for (int64_t i11 = ith; i11 < ne11; i11 += nth) {
+            iqk_quantize_activation(activation_type, (const float *) ((const char *) x->data + i11 * nb11),
+                                    wdata + i11 * row_size, ne10);
+        }
+        ggml_barrier(params->threadpool);
+    }
+
+    // byte-balanced split of the concatenated (sibling, row-unit) space
+    int     gran[8];
+    int64_t unit_bytes[8];
+    int64_t total = 0;
+    for (int s = 0; s < k; s++) {
+        const struct ggml_tensor * w = sib[s]->src[0];
+        gran[s] = iqk_mul_mat_rows_granularity(ne11, ne10, (int) w->type, activation_type, allow_rowexact);
+        unit_bytes[s] = (int64_t) gran[s] * (int64_t) w->nb[1];
+        total += unit_bytes[s] * (w->ne[1] / gran[s]);
+    }
+    const int64_t b0 = (total * ith) / nth;
+    const int64_t b1 = (total * (ith + 1)) / nth;
+    int64_t off = 0;
+    for (int s = 0; s < k; s++) {
+        struct ggml_tensor * t = sib[s];
+        const struct ggml_tensor * w = t->src[0];
+        const int64_t nu = w->ne[1] / gran[s];
+        int64_t u0 = b0 - off <= 0 ? 0 : (b0 - off + unit_bytes[s] - 1) / unit_bytes[s];
+        int64_t u1 = b1 - off <= 0 ? 0 : (b1 - off + unit_bytes[s] - 1) / unit_bytes[s];
+        off += unit_bytes[s] * nu;
+        if (u0 > nu) u0 = nu;
+        if (u1 > nu) u1 = nu;
+        if (u0 < u1) {
+            if (!iqk_mul_mat_rows(ne11, ne10, (int) w->type, w->data, (long) w->nb[1],
+                    activation_type, wdata, (long) row_size,
+                    (float *) t->data, (long) (t->nb[1] / sizeof(float)), allow_rowexact,
+                    u0 * gran[s], (u1 - u0) * gran[s])) {
+                GGML_ABORT("OPT-219: iqk_mul_mat_rows refused a pre-validated sibling");
+            }
+        }
+        if (ith == 0) {
+            iqk_q8_0_count(ith, (int) w->type, ne11);
+        }
+    }
+    if (ith == 0) {
+        static std::atomic<int> max_k_logged{0};
+        if (k > max_k_logged.load(std::memory_order_relaxed)) {
+            max_k_logged.store(k, std::memory_order_relaxed);
+            fprintf(stderr, "[qkv-shared-quant] ACTIVE: GGML_CPU_QKV_SHARED_QUANT_FUSE fused %d sibling MUL_MATs "
+                    "(max so far; activation=%d ne00=%lld ne11=%lld nth=%d)\n",
+                    k, activation_type, (long long) ne10, (long long) ne11, nth);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // iqk port (Stage 2): MoE expert GEMM hook for GGML_OP_MUL_MAT_ID.
 // Mirrors the dense hook but: (a) OWNS the Q8_2_X4 src1 quantization (v6's stock
 // vec_dot_type for Q4_K is Q8_K — wrong for iqk), (b) builds the per-expert row
@@ -2131,6 +2239,17 @@ extern "C" int64_t ggml_cpu_iqk_q8_0_zmm_min_rows(void) {
 extern "C" bool ggml_iqk_try_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
     (void) params; (void) dst;
     return false;
+}
+
+extern "C" int ggml_iqk_mul_mat_sibling_act(const struct ggml_compute_params * params,
+        const struct ggml_tensor * dst, const struct ggml_tensor * x) {
+    (void) params; (void) dst; (void) x;
+    return -1;
+}
+
+extern "C" void ggml_iqk_mul_mat_siblings(const struct ggml_compute_params * params,
+        struct ggml_tensor * const * sib, int k, int activation_type) {
+    (void) params; (void) sib; (void) k; (void) activation_type;
 }
 
 extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * params, struct ggml_tensor * dst) {

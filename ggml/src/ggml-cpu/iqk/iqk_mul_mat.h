@@ -25,6 +25,14 @@ IQK_API bool iqk_mul_mat_4d(long Nx, long Ny, long ne00,
         int typeB, const void * B, long strideB,
         float * C, long stride_C, bool allow_rowexact, int ith, int nth);
 
+// OPT-219: direct-kernel row range [first_x, first_x + nrc_x) of a dense GEMM, no thread split.
+// Granularity 0 = not eligible (stock path could pick a repack/dequant branch).
+IQK_API int  iqk_mul_mat_rows_granularity(long Ny, long ne00, int typeA, int typeB, bool allow_rowexact);
+IQK_API bool iqk_mul_mat_rows(long Ny, long ne00,
+        int typeA, const void * A, long strideA,
+        int typeB, const void * B, long strideB,
+        float * C, long stride_C, bool allow_rowexact, long first_x, long nrc_x);
+
 IQK_API bool iqk_mul_mat_moe(long Nx, long Ny, long ne00, int ne11,
         int typeA, const void * A, long strideA,
         int typeB, const void * B, long strideB,

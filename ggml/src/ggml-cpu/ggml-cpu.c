@@ -7092,6 +7092,77 @@ static int ggml_cpu_match_gdn_gated_rmsnorm(const struct ggml_cgraph * cgraph, i
     return 3 + skip;
 }
 
+#if defined(GGML_USE_IQK_MULMAT)
+// OPT-219 (GGML_CPU_QKV_SHARED_QUANT_FUSE=1, default OFF): adjacent MUL_MATs reading the SAME F32
+// activation that the stock path sends to ggml_iqk_try_mul_mat (Q4_K Q/K/V, MXFP4/Q8_0 MLA wq_a /
+// wkv_a, ...) with the same activation type: quantize x once, one barrier (none at m == 1), all
+// siblings' rows as one byte-balanced row space. Bit-identical (same quantized bytes, same direct
+// kernel per row, rows independent); ggml_iqk_mul_mat_sibling_act() refuses anything else.
+static bool ggml_cpu_qkv_shared_quant_enabled(void) {
+    static atomic_int v = -1;
+    int r = atomic_load_explicit(&v, memory_order_relaxed);
+    if (r < 0) {
+        const char * e = getenv("GGML_CPU_QKV_SHARED_QUANT_FUSE");
+        r = (e != NULL && atoi(e) != 0) ? 1 : 0;
+        atomic_store_explicit(&v, r, memory_order_relaxed);
+    }
+    return r != 0;
+}
+
+static bool ggml_cpu_qkv_sib_node_ok(const struct ggml_tensor * t, const struct ggml_tensor * x) {
+    if (t->op != GGML_OP_MUL_MAT || (t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+        (t->flags & (GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR)) != 0 || t->src[1] != x) {
+        return false;
+    }
+    const struct ggml_tensor * w = t->src[0];
+    if (w == NULL || w->extra != NULL || ggml_type_is_exl3(w->type) || ggml_get_op_params_i32(t, 1) != 0 ||
+        w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16) {
+        return false;
+    }
+    return true;
+}
+
+// returns k >= 2 siblings starting at node_n (fills sib[], *act), 0 otherwise. Graph metadata +
+// params only -> every thread agrees.
+static int ggml_cpu_qkv_sib_group(const struct ggml_cgraph * cgraph, int node_n,
+        const struct ggml_compute_params * params, struct ggml_tensor ** sib, int * act) {
+    struct ggml_tensor * first = cgraph->nodes[node_n];
+    const struct ggml_tensor * x = first->src[1];
+    if (x == NULL || x->data == NULL || !ggml_is_contiguous(x) || !ggml_cpu_qkv_sib_node_ok(first, x)) {
+        return 0;
+    }
+    const int a0 = ggml_iqk_mul_mat_sibling_act(params, first, x);
+    if (a0 < 0) {
+        return 0;
+    }
+    int k = 0;
+    sib[k++] = first;
+    while (k < GGML_CPU_MM_SIBLING_MAX && node_n + k < cgraph->n_nodes) {
+        struct ggml_tensor * t = cgraph->nodes[node_n + k];
+        if (!ggml_cpu_qkv_sib_node_ok(t, x) || ggml_iqk_mul_mat_sibling_act(params, t, x) != a0) {
+            break;
+        }
+        sib[k++] = t;
+    }
+    if (k < 2) {
+        return 0;
+    }
+    for (int i = 0; i < k; i++) {
+        if (ggml_cpu_mm_ranges_overlap(sib[i], x)) {
+            return 0;
+        }
+        for (int j = 0; j < k; j++) {
+            if (j != i && (sib[j]->src[0] == sib[i] || ggml_cpu_mm_ranges_overlap(sib[i], sib[j]) ||
+                           ggml_cpu_mm_ranges_overlap(sib[i], sib[j]->src[0]))) {
+                return 0;
+            }
+        }
+    }
+    *act = a0;
+    return k;
+}
+#endif
+
 // OPT-29: GGML_CPU_ADD_RMS_NORM_FUSE=1 (default OFF) residual ADD(a, b) -> RMS_NORM(add) -> [MUL(gamma)] fusion.
 // add stays materialized (any use_count, may be OUTPUT); rms (3-node form) must be use_count==1 and not OUTPUT.
 static bool ggml_cpu_add_rms_norm_fuse_enabled(void) {
@@ -9418,6 +9489,19 @@ static int ggml_cpu_try_fuse_ops(
             return n;
         }
     }
+
+#if defined(GGML_USE_IQK_MULMAT)
+    // OPT-219: adjacent iqk-route MUL_MATs sharing src1 -> one activation quantization, <= 1 barrier
+    if (node->op == GGML_OP_MUL_MAT && node_n + 1 < cgraph->n_nodes && ggml_cpu_qkv_shared_quant_enabled()) {
+        struct ggml_tensor * sib[GGML_CPU_MM_SIBLING_MAX];
+        int act = -1;
+        const int k = ggml_cpu_qkv_sib_group(cgraph, node_n, params, sib, &act);
+        if (k >= 2) {
+            ggml_iqk_mul_mat_siblings(params, sib, k, act);
+            return k - 1;
+        }
+    }
+#endif
 
     // AK-Q38FN-CPU-GDNPROJ-FUSE: adjacent single-row MUL_MATs sharing src1 -> one pass, one barrier
     if (node->op == GGML_OP_MUL_MAT && ggml_cpu_mm_sibling_fuse && node_n + 1 < cgraph->n_nodes) {
