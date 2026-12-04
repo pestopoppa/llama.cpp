@@ -838,6 +838,17 @@ static bool iqk_skinny_balance_enabled() {
     return e;
 }
 
+static bool iqk_skinny_repack_reuse_enabled() {
+    static std::atomic<int> enabled{-1};
+    int value = enabled.load(std::memory_order_relaxed);
+    if (value < 0) {
+        const char * s = std::getenv("GGML_IQK_SKINNY_REPACK_REUSE");
+        value = s != nullptr && std::atoi(s) == 1;
+        enabled.store(value, std::memory_order_relaxed);
+    }
+    return value != 0;
+}
+
 static bool iqk_mul_mat_impl(long Nx, long Ny, long ne00,
         int typeA, const void * A, long strideA,
         int typeB, const void * B, long strideB,
@@ -920,37 +931,54 @@ static bool iqk_mul_mat_impl(long Nx, long Ny, long ne00,
             MulMat::prepare(q8k_skinny_type, typeB, ne00, mm_q8k_skinny, Ny);
         const size_t q8k_skinny_row_sz = use_q8k_skinny ? iqk_row_size(q8k_skinny_type, ne00) : 0;
 
-        for (int itile = ith; itile < ntile; itile += nth) {
-            int iy = (itile / ntile_x) * min_step;
+        int y_group = 1;
+        if (use_r16u_skinny && r16u_min_ny <= min_step && iqk_skinny_repack_reuse_enabled()) {
+            // Keep every worker busy; retain two tasks each on larger grids.
+            const int min_tasks = std::min<int64_t>(ntile, ntile >= 4LL * nth ? 2LL * nth : nth);
+            for (int g = 2; g <= std::min(8, ntile_y); ++g) {
+                if (ntile_x * ((ntile_y + g - 1) / g) >= min_tasks) y_group = g;
+            }
+        }
+        const int ngroup_y = (ntile_y + y_group - 1) / y_group;
+        const int ntask = ntile_x * ngroup_y;
+        for (int itile = ith; itile < ntask; itile += nth) {
+            const int first_y = (itile / ntile_x) * y_group;
+            bool repacked = false;
             int ix = (itile % ntile_x) * min_step;
             int nrc_x = std::min<int>(min_step, Nx - ix);
-            int nrc_y = std::min<int>(min_step, Ny - iy);
-            DataInfo info{C + ix, (const char *)B, (size_t)stride_C, row_size_qy, iy, 1, nullptr, 0};
-            info.allow_rowexact = rowexact;
-            if (use_r16u_skinny && (nrc_x & 15) == 0 && nrc_y >= r16u_min_ny) {
-                auto & f = thread_local_work_buffer();
-                if (f.size() < r16u_row_sz * (size_t) nrc_x) f.resize(r16u_row_sz * (size_t) nrc_x);
+            for (int iy_tile = first_y; iy_tile < std::min(first_y + y_group, ntile_y); ++iy_tile) {
+                int iy = iy_tile * min_step;
+                int nrc_y = std::min<int>(min_step, Ny - iy);
+                DataInfo info{C + ix, (const char *)B, (size_t)stride_C, row_size_qy, iy, 1, nullptr, 0};
+                info.allow_rowexact = rowexact;
+                if (use_r16u_skinny && (nrc_x & 15) == 0 && nrc_y >= r16u_min_ny) {
+                    auto & f = thread_local_work_buffer();
+                    if (!repacked) {
+                        if (f.size() < r16u_row_sz * (size_t) nrc_x) f.resize(r16u_row_sz * (size_t) nrc_x);
 #if defined(__AVX512F__) && defined(HAVE_FANCY_SIMD)
-                if (r16u_iq4_nl_ok) {
-                    iqk_convert_iq4_nl_q80_r16u(ne00, (const char *)A + ix*row_size_qx, row_size_qx, f.data(), nrc_x);
-                } else
+                        if (r16u_iq4_nl_ok) {
+                            iqk_convert_iq4_nl_q80_r16u(ne00, (const char *)A + ix*row_size_qx, row_size_qx, f.data(), nrc_x);
+                        } else
 #endif
-                if (r16u_mxfp4_ok) {
-                    iqk_convert_mxfp4_q80_r16u(ne00, (const char *)A + ix*row_size_qx, row_size_qx, f.data(), nrc_x);
-                } else {
-                    iqk_convert_q80_q80_r16u(ne00, (const char *)A + ix*row_size_qx, row_size_qx, f.data(), nrc_x);
-                }
-                mm_r16u.mul_mat_NxM(ne00, f.data(), r16u_row_sz, info, nrc_x, iy + nrc_y);
-            } else if (use_q8k_skinny && (nrc_x % q8k_skinny_nr) == 0 && nrc_y >= q8k_skinny_min_ny) {
-                auto & f = thread_local_work_buffer();
-                if (f.size() < q8k_skinny_row_sz * (size_t) nrc_x) f.resize(q8k_skinny_row_sz * (size_t) nrc_x);
-                if (iqk_convert_repack(typeA, q8k_skinny_type, ne00, (const char *)A + ix*row_size_qx, row_size_qx, f.data(), ne00, nrc_x)) {
-                    mm_q8k_skinny.mul_mat_NxM(ne00, f.data(), q8k_skinny_row_sz, info, nrc_x, iy + nrc_y);
+                        if (r16u_mxfp4_ok) {
+                            iqk_convert_mxfp4_q80_r16u(ne00, (const char *)A + ix*row_size_qx, row_size_qx, f.data(), nrc_x);
+                        } else {
+                            iqk_convert_q80_q80_r16u(ne00, (const char *)A + ix*row_size_qx, row_size_qx, f.data(), nrc_x);
+                        }
+                        repacked = true;
+                    }
+                    mm_r16u.mul_mat_NxM(ne00, f.data(), r16u_row_sz, info, nrc_x, iy + nrc_y);
+                } else if (use_q8k_skinny && (nrc_x % q8k_skinny_nr) == 0 && nrc_y >= q8k_skinny_min_ny) {
+                    auto & f = thread_local_work_buffer();
+                    if (f.size() < q8k_skinny_row_sz * (size_t) nrc_x) f.resize(q8k_skinny_row_sz * (size_t) nrc_x);
+                    if (iqk_convert_repack(typeA, q8k_skinny_type, ne00, (const char *)A + ix*row_size_qx, row_size_qx, f.data(), ne00, nrc_x)) {
+                        mm_q8k_skinny.mul_mat_NxM(ne00, f.data(), q8k_skinny_row_sz, info, nrc_x, iy + nrc_y);
+                    } else {
+                        mm.mul_mat_NxM(ne00, (const char *)A + ix*row_size_qx, row_size_qx, info, nrc_x, iy + nrc_y);
+                    }
                 } else {
                     mm.mul_mat_NxM(ne00, (const char *)A + ix*row_size_qx, row_size_qx, info, nrc_x, iy + nrc_y);
                 }
-            } else {
-                mm.mul_mat_NxM(ne00, (const char *)A + ix*row_size_qx, row_size_qx, info, nrc_x, iy + nrc_y);
             }
         }
         return true;
