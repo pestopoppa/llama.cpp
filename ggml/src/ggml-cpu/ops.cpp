@@ -5323,6 +5323,64 @@ static void ggml_compute_forward_geglu_quick(
 
 // ggml_compute_forward_norm
 
+#if defined(__AVX512F__)
+// OPT-126: 4-way ZMM LayerNorm row: mean pass, centered variance pass, single write pass.
+// Reads x fully before writing y, so dst==src0 (in-place) is safe. Masked tails.
+static void ggml_layer_norm_row_avx512(const int64_t n, float * y, const float * x, const float eps) {
+    __m512 a0 = _mm512_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
+    int64_t i = 0;
+    for (; i + 63 < n; i += 64) {
+        a0 = _mm512_add_ps(a0, _mm512_loadu_ps(x + i));
+        a1 = _mm512_add_ps(a1, _mm512_loadu_ps(x + i + 16));
+        a2 = _mm512_add_ps(a2, _mm512_loadu_ps(x + i + 32));
+        a3 = _mm512_add_ps(a3, _mm512_loadu_ps(x + i + 48));
+    }
+    for (; i + 15 < n; i += 16) {
+        a0 = _mm512_add_ps(a0, _mm512_loadu_ps(x + i));
+    }
+    if (i < n) {
+        const __mmask16 m = (__mmask16) ((1u << (n - i)) - 1);
+        a1 = _mm512_add_ps(a1, _mm512_maskz_loadu_ps(m, x + i));
+    }
+    const float mean = (float) (((double) _mm512_reduce_add_ps(_mm512_add_ps(a0, a1)) +
+                                 (double) _mm512_reduce_add_ps(_mm512_add_ps(a2, a3))) / (double) n);
+    const __m512 vm = _mm512_set1_ps(mean);
+    a0 = _mm512_setzero_ps(); a1 = a0; a2 = a0; a3 = a0;
+    i = 0;
+    for (; i + 63 < n; i += 64) {
+        const __m512 d0 = _mm512_sub_ps(_mm512_loadu_ps(x + i),      vm);
+        const __m512 d1 = _mm512_sub_ps(_mm512_loadu_ps(x + i + 16), vm);
+        const __m512 d2 = _mm512_sub_ps(_mm512_loadu_ps(x + i + 32), vm);
+        const __m512 d3 = _mm512_sub_ps(_mm512_loadu_ps(x + i + 48), vm);
+        a0 = _mm512_fmadd_ps(d0, d0, a0);
+        a1 = _mm512_fmadd_ps(d1, d1, a1);
+        a2 = _mm512_fmadd_ps(d2, d2, a2);
+        a3 = _mm512_fmadd_ps(d3, d3, a3);
+    }
+    for (; i + 15 < n; i += 16) {
+        const __m512 d = _mm512_sub_ps(_mm512_loadu_ps(x + i), vm);
+        a0 = _mm512_fmadd_ps(d, d, a0);
+    }
+    if (i < n) {
+        const __mmask16 m = (__mmask16) ((1u << (n - i)) - 1);
+        const __m512 d = _mm512_maskz_sub_ps(m, _mm512_maskz_loadu_ps(m, x + i), vm);
+        a1 = _mm512_fmadd_ps(d, d, a1);
+    }
+    const double var = ((double) _mm512_reduce_add_ps(_mm512_add_ps(a0, a1)) +
+                        (double) _mm512_reduce_add_ps(_mm512_add_ps(a2, a3))) / (double) n;
+    const float scale = 1.0f/sqrtf((float) var + eps);
+    const __m512 vs = _mm512_set1_ps(scale);
+    i = 0;
+    for (; i + 15 < n; i += 16) {
+        _mm512_storeu_ps(y + i, _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(x + i), vm), vs));
+    }
+    if (i < n) {
+        const __mmask16 m = (__mmask16) ((1u << (n - i)) - 1);
+        _mm512_mask_storeu_ps(y + i, m, _mm512_mul_ps(_mm512_sub_ps(_mm512_maskz_loadu_ps(m, x + i), vm), vs));
+    }
+}
+#endif
+
 static void ggml_compute_forward_norm_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -5341,12 +5399,24 @@ static void ggml_compute_forward_norm_f32(
 
     GGML_ASSERT(eps >= 0.0f);
 
+#if defined(__AVX512F__)
+    static std::atomic<int> opt126_cached{-1};
+    const bool use_ln_zmm = !params->use_ref && ne00 >= 64 &&
+        ggml_opt_enabled(opt126_cached, "GGML_CPU_LAYER_NORM_AVX512");
+#endif
+
     for (int64_t i03 = 0; i03 < ne03; i03++) {
         for (int64_t i02 = 0; i02 < ne02; i02++) {
             for (int64_t i01 = ith; i01 < ne01; i01 += nth) {
                 const char * x = (const char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03;
                 char * y = (char *) dst->data + i01*nb1 + i02*nb2 + i03*nb3;
 
+#if defined(__AVX512F__)
+                if (use_ln_zmm && nb00 == sizeof(float) && nb0 == sizeof(float)) {
+                    ggml_layer_norm_row_avx512(ne00, (float *) y, (const float *) x, eps);
+                    continue;
+                }
+#endif
                 if (nb00 == sizeof(float) && nb0 == sizeof(float)) {
                     const float * xf = (const float *) x;
 
