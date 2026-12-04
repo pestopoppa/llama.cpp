@@ -766,10 +766,50 @@ ggml_float ggml_vec_cvar_f32(const int n, float * y, const float * x, const floa
     return sum/n;
 }
 
+// [OPT-306] GGML_CPU_W66_VEC_FA_PACK=1 (default OFF): W66-02 fused BF16 V accumulation, W66-05 F32 K 16x16
+// transpose pack in tiled FA, W66-06 4-way batched softmax sum with bounded (<=256 elem) FP32 blocks flushed to FP64.
+static std::atomic<int> g_w66_vec_fa_pack{-1};
+
+bool ggml_cpu_w66_vec_fa_pack_enabled(void) {
+    int v = g_w66_vec_fa_pack.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_W66_VEC_FA_PACK");
+        v = (e != nullptr && atoi(e) != 0) ? 1 : 0;
+        g_w66_vec_fa_pack.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
 ggml_float ggml_vec_soft_max_f32(const int n, float * y, const float * x, float max) {
     int i = 0;
     ggml_float sum = 0;
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
+    if (n >= 64 && ggml_cpu_w66_vec_fa_pack_enabled()) {
+        const __m512 vmax = _mm512_set1_ps(max);
+        __m512d acc = _mm512_setzero_pd();
+        while (i + 63 < n) {
+            const int end = (i + 256 <= n) ? i + 256 : (n & ~63);
+            __m512 a0 = _mm512_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
+            for (; i < end; i += 64) {
+                const __m512 v0 = ggml_v_expf(_mm512_sub_ps(_mm512_loadu_ps(x + i +  0), vmax));
+                const __m512 v1 = ggml_v_expf(_mm512_sub_ps(_mm512_loadu_ps(x + i + 16), vmax));
+                const __m512 v2 = ggml_v_expf(_mm512_sub_ps(_mm512_loadu_ps(x + i + 32), vmax));
+                const __m512 v3 = ggml_v_expf(_mm512_sub_ps(_mm512_loadu_ps(x + i + 48), vmax));
+                _mm512_storeu_ps(y + i +  0, v0);
+                _mm512_storeu_ps(y + i + 16, v1);
+                _mm512_storeu_ps(y + i + 32, v2);
+                _mm512_storeu_ps(y + i + 48, v3);
+                a0 = _mm512_add_ps(a0, v0);
+                a1 = _mm512_add_ps(a1, v1);
+                a2 = _mm512_add_ps(a2, v2);
+                a3 = _mm512_add_ps(a3, v3);
+            }
+            const __m512 s = _mm512_add_ps(_mm512_add_ps(a0, a1), _mm512_add_ps(a2, a3));
+            acc = _mm512_add_pd(acc, _mm512_cvtps_pd(_mm512_castps512_ps256(s)));
+            acc = _mm512_add_pd(acc, _mm512_cvtps_pd(_mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(s), 1))));
+        }
+        sum = _mm512_reduce_add_pd(acc);
+    }
     for (; i + 15 < n; i += 16) {
         __m512 val = ggml_v_expf(_mm512_sub_ps(_mm512_loadu_ps(x + i),
                                                _mm512_set1_ps(max)));

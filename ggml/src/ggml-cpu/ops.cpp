@@ -16025,6 +16025,8 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     const bool vkq_check     = v->type == GGML_TYPE_F16 && fa_vkq_mode != FA_VKQ_F16 && fa_vkq_mode != FA_VKQ_F32 && !params->use_ref;
 #if defined(__AVX512F__) && defined(__AVX512BW__)
     static std::atomic<int> v_q80_cached{-1};
+    const bool v_bf16_fused = v->type == GGML_TYPE_BF16 && !params->use_ref && ggml_cpu_w66_vec_fa_pack_enabled();
+    GGML_UNUSED(v_bf16_fused);
     const bool v_q80_fused = v->type == GGML_TYPE_Q8_0 && DV % QK8_0 == 0 && !params->use_ref &&
         ggml_opt_enabled(v_q80_cached, "GGML_CPU_FA_V_Q80_FUSED_AVX512");
     static std::atomic<int> v_q40_cached{-1};
@@ -16172,6 +16174,21 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
                             ggml_fa_vec_mad_f32_q5_0_avx512(DV, VKQ32, (const block_q5_0 *) v_data, vs);
                         } else {
                             ggml_fa_vec_mad_f32_q5_1_avx512(DV, VKQ32, (const block_q5_1 *) v_data, vs);
+                        }
+#endif
+#if defined(__AVX512F__)
+                    } else if (v_bf16_fused) {
+                        // [OPT-306/W66-02] widen BF16 in-register and FMA into VKQ32 (bit-identical to V32 + mad)
+                        const ggml_bf16_t * vb = (const ggml_bf16_t *) v_data;
+                        const __m512 vv = _mm512_set1_ps(vs);
+                        int64_t i = 0;
+                        for (; i + 16 <= DV; i += 16) {
+                            const __m512 f = _mm512_castsi512_ps(_mm512_slli_epi32(
+                                    _mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *) (vb + i))), 16));
+                            _mm512_storeu_ps(VKQ32 + i, _mm512_fmadd_ps(f, vv, _mm512_loadu_ps(VKQ32 + i)));
+                        }
+                        for (; i < DV; ++i) {
+                            VKQ32[i] += GGML_BF16_TO_FP32(vb[i])*vs;
                         }
 #endif
                     } else if (v_to_float) {
@@ -16759,7 +16776,25 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                     }
                 }
             } else {
-                for (int tk = 0; tk < kv_tile; tk++) {
+                int tk = 0;
+#if defined(__AVX512F__)
+                // [OPT-306/W66-05] 16x16 register transpose pack for F32 K (exact copy)
+                if (!params->use_ref && ggml_cpu_w66_vec_fa_pack_enabled()) {
+                    for (; tk + 16 <= kv_tile; tk += 16) {
+                        const char * k_base = (const char *) k->data + (ic + tk)*nbk1 + ik2*nbk2 + ik3*nbk3;
+                        int64_t dk = 0;
+                        for (; dk + 16 <= DK; dk += 16) {
+                            ggml_dup_transpose_16x16(k_base + dk*nbk0, nbk1, K_f32 + dk*KV_TILE_SZ + tk, KV_TILE_SZ);
+                        }
+                        for (; dk < DK; dk++) {
+                            for (int i = 0; i < 16; i++) {
+                                K_f32[dk * KV_TILE_SZ + tk + i] = ((const float *) (k_base + i*nbk1))[dk];
+                            }
+                        }
+                    }
+                }
+#endif
+                for (; tk < kv_tile; tk++) {
                     const char * k_data = (const char *) k->data + (ic + tk)*nbk1 + ik2*nbk2 + ik3*nbk3;
                     const float * k_f32_src = (const float *)k_data;
                     for (int64_t dk = 0; dk < DK; dk++) {
