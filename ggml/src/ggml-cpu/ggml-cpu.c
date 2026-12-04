@@ -4519,9 +4519,29 @@ static bool ggml_cpu_ssm_fwd_hits(const struct ggml_tensor * D, int64_t ns, int6
     return false;
 }
 
+// true if t's contents may be produced/overwritten by graph nodes [0, upto): setup-time reads of t->data
+// (ids / GET_ROWS indices) would then see stale values -> caller must be conservative
+static bool ggml_cpu_ssm_fwd_dynamic(const struct ggml_cgraph * g, int upto, const struct ggml_tensor * t) {
+    const struct ggml_tensor * b = t->view_src ? t->view_src : t;
+    if (t->op != GGML_OP_NONE || b->op != GGML_OP_NONE) {
+        return true;
+    }
+    for (int k = 0; k < upto && k < g->n_nodes; k++) {
+        const struct ggml_tensor * m = g->nodes[k];
+        if (m == t || m == b || (m->view_src != NULL && m->view_src == b)) {
+            return true;
+        }
+        if (m->data != NULL && !ggml_op_is_empty(m->op) &&
+            ggml_cpu_ssm_fwd_ovl((const char *) m->data, ggml_nbytes(m), (const char *) t->data, ggml_nbytes(t))) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // true if tensor t (as read by a compute node) may touch a destination row
-static bool ggml_cpu_ssm_fwd_reads(const struct ggml_tensor * m, int si, const struct ggml_tensor * D,
-                                   int64_t ns, int64_t nw, size_t row_bytes) {
+static bool ggml_cpu_ssm_fwd_reads(const struct ggml_cgraph * g, int pos, const struct ggml_tensor * m, int si,
+                                   const struct ggml_tensor * D, int64_t ns, int64_t nw, size_t row_bytes) {
     const struct ggml_tensor * t = m->src[si];
     if (t == NULL || t->data == NULL || ggml_nelements(t) == 0) {
         return false;
@@ -4529,7 +4549,8 @@ static bool ggml_cpu_ssm_fwd_reads(const struct ggml_tensor * m, int si, const s
     // GET_ROWS reads only the indexed rows of src0: check them precisely
     if (m->op == GGML_OP_GET_ROWS && si == 0 && m->src[1] != NULL && m->src[1]->type == GGML_TYPE_I32 &&
         m->src[1]->data != NULL && ggml_is_contiguous(m->src[1]) && m->src[1]->ne[1] == 1 &&
-        m->src[1]->ne[2] == 1 && m->src[1]->ne[3] == 1 && t->ne[2] == 1 && t->ne[3] == 1) {
+        m->src[1]->ne[2] == 1 && m->src[1]->ne[3] == 1 && t->ne[2] == 1 && t->ne[3] == 1 &&
+        !ggml_cpu_ssm_fwd_dynamic(g, pos, m->src[1])) {
         const int32_t * idx = (const int32_t *) m->src[1]->data;
         const size_t rb = (size_t) t->ne[0] * t->nb[0];
         for (int64_t r = 0; r < m->src[1]->ne[0]; r++) {
@@ -4592,8 +4613,8 @@ static void ggml_cpu_ssm_fwd_setup(struct ggml_threadpool * tp, struct ggml_cgra
         for (int64_t s = 0; s < ns && ids_ok; s++) {
             ids_ok = id[s] >= 0 && id[s] < s0->ne[3];
         }
-        if (!ids_ok) {
-            continue;
+        if (!ids_ok || ggml_cpu_ssm_fwd_dynamic(g, i, ids)) {
+            continue; // ids produced/overwritten in-graph: setup-time values may be stale
         }
 
         const int j_end = (i + 64 < g->n_nodes) ? (i + 64) : g->n_nodes;
@@ -4680,7 +4701,21 @@ static void ggml_cpu_ssm_fwd_setup(struct ggml_threadpool * tp, struct ggml_cgra
                     ok = false;
                 }
                 for (int si = 0; si < GGML_MAX_SRC && ok; si++) {
-                    ok = !ggml_cpu_ssm_fwd_reads(m, si, D, ns, nw, row_bytes);
+                    ok = !ggml_cpu_ssm_fwd_reads(g, k, m, si, D, ns, nw, row_bytes);
+                }
+                // a conv_fwd CONCAT reads its src0 rows straight from the cache via the skipped GET_ROWS R
+                if (ok && (m->flags & GGML_CPU_TFLAG_CONV_FWD) != 0) {
+                    ok = false;
+                    for (int q = 0; q < tp->n_conv_fwd; q++) {
+                        if (tp->conv_fwd[q].concat == m) {
+                            const struct ggml_tensor * R = tp->conv_fwd[q].R;
+                            const int rpos = ggml_cpu_graph_find_back(g, k, R, g->n_nodes);
+                            ok = R != NULL && R->src[0] != NULL &&
+                                 !ggml_cpu_ssm_fwd_reads(g, rpos < 0 ? k : rpos, R, 0, D, ns, nw, row_bytes) &&
+                                 !ggml_cpu_ssm_fwd_reads(g, rpos < 0 ? k : rpos, R, 1, D, ns, nw, row_bytes);
+                            break;
+                        }
+                    }
                 }
             }
             if (ok) {

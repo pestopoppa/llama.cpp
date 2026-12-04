@@ -555,6 +555,8 @@ bool ggml_cpu_gdn_fwd_lookup(const struct ggml_compute_params * params, const st
                              const struct ggml_tensor ** R_in, const struct ggml_tensor ** dst_out);
 // OPT-131 (GGML_CPU_MAMBA2_STATE_FWD=1): returns the cache destination SSM_SCAN writes its state slots to, or NULL
 const struct ggml_tensor * ggml_cpu_ssm_fwd_lookup(const struct ggml_compute_params * params, const struct ggml_tensor * scan);
+// OPT-131 test hook: SSM_SCAN nodes whose state CPY was forwarded, process lifetime (benches extern it)
+long long ggml_cpu_ssm_state_fwd_count(void);
 // [C25-CPU-HC-FUSE] hyper-connection seam fusion hooks (implemented in hc-fuse-cpu.cpp)
 void ggml_cpu_hc_fuse_setup(void ** plan_slot, struct ggml_cgraph * g);
 void ggml_cpu_hc_fuse_teardown(void * plan_ptr);
