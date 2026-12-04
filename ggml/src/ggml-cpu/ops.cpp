@@ -7096,6 +7096,96 @@ void ggml_compute_forward_ds41_moe_route_fused(
     }
 }
 
+// OPT-270: env-gated GGML_CPU_NORM_SOFTMAX_BACK_AVX512=1 (default OFF) AVX-512 RMS_NORM_BACK /
+// SOFT_MAX_EXT_BACK F32 row kernels: 4x16 ZMM dot/sum-of-squares + fused output pass, masked tail.
+#if defined(__AVX512F__)
+static bool ggml_cpu_norm_softmax_back_avx512_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_NORM_SOFTMAX_BACK_AVX512");
+        v = (e && atoi(e) != 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+// returns sum(a*b) and (optionally) sum(a*a), accumulated in 4x16 f32 lanes
+static inline void ggml_opt270_dot2_avx512(int64_t n, const float * a, const float * b,
+                                           float * s_ab, float * s_aa) {
+    __m512 ab0 = _mm512_setzero_ps(), ab1 = ab0, ab2 = ab0, ab3 = ab0;
+    __m512 aa0 = ab0, aa1 = ab0, aa2 = ab0, aa3 = ab0;
+    int64_t i = 0;
+    for (; i + 64 <= n; i += 64) {
+        const __m512 a0 = _mm512_loadu_ps(a + i),      a1 = _mm512_loadu_ps(a + i + 16);
+        const __m512 a2 = _mm512_loadu_ps(a + i + 32), a3 = _mm512_loadu_ps(a + i + 48);
+        ab0 = _mm512_fmadd_ps(a0, _mm512_loadu_ps(b + i),      ab0);
+        ab1 = _mm512_fmadd_ps(a1, _mm512_loadu_ps(b + i + 16), ab1);
+        ab2 = _mm512_fmadd_ps(a2, _mm512_loadu_ps(b + i + 32), ab2);
+        ab3 = _mm512_fmadd_ps(a3, _mm512_loadu_ps(b + i + 48), ab3);
+        if (s_aa) {
+            aa0 = _mm512_fmadd_ps(a0, a0, aa0); aa1 = _mm512_fmadd_ps(a1, a1, aa1);
+            aa2 = _mm512_fmadd_ps(a2, a2, aa2); aa3 = _mm512_fmadd_ps(a3, a3, aa3);
+        }
+    }
+    for (; i + 16 <= n; i += 16) {
+        const __m512 a0 = _mm512_loadu_ps(a + i);
+        ab0 = _mm512_fmadd_ps(a0, _mm512_loadu_ps(b + i), ab0);
+        if (s_aa) { aa0 = _mm512_fmadd_ps(a0, a0, aa0); }
+    }
+    if (i < n) {
+        const __mmask16 m = (__mmask16) ((1u << (n - i)) - 1u);
+        const __m512 a0 = _mm512_maskz_loadu_ps(m, a + i);
+        ab1 = _mm512_fmadd_ps(a0, _mm512_maskz_loadu_ps(m, b + i), ab1);
+        if (s_aa) { aa1 = _mm512_fmadd_ps(a0, a0, aa1); }
+    }
+    *s_ab = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(ab0, ab1), _mm512_add_ps(ab2, ab3)));
+    if (s_aa) {
+        *s_aa = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(aa0, aa1), _mm512_add_ps(aa2, aa3)));
+    }
+}
+
+// dx = (dz + x*scale_x) * rrms ; exact eps/scale formulas as scalar path
+static void ggml_opt270_rms_norm_back_row_avx512(int64_t n, float eps, const float * dz, const float * x, float * dx) {
+    float sxdz, sxx;
+    ggml_opt270_dot2_avx512(n, x, dz, &sxdz, &sxx);
+    const ggml_float sum_xx  = (ggml_float) sxx;
+    const ggml_float sum_xdz = (ggml_float) sxdz;
+    const float mean_eps = (float)(sum_xx)/n + eps;
+    const float sum_eps  = (float)(sum_xx) + eps*n;
+    const float rrms     = 1.0f / sqrtf(mean_eps);
+    const float scale_x  = (float) (-sum_xdz) / sum_eps;
+    const __m512 vs = _mm512_set1_ps(scale_x), vr = _mm512_set1_ps(rrms);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m512 r = _mm512_fmadd_ps(_mm512_loadu_ps(x + i), vs, _mm512_loadu_ps(dz + i));
+        _mm512_storeu_ps(dx + i, _mm512_mul_ps(r, vr));
+    }
+    if (i < n) {
+        const __mmask16 m = (__mmask16) ((1u << (n - i)) - 1u);
+        const __m512 r = _mm512_fmadd_ps(_mm512_maskz_loadu_ps(m, x + i), vs, _mm512_maskz_loadu_ps(m, dz + i));
+        _mm512_mask_storeu_ps(dx + i, m, _mm512_mul_ps(r, vr));
+    }
+}
+
+// dx = scale * y * (dy - dot(y, dy))
+static void ggml_opt270_soft_max_back_row_avx512(int64_t n, float scale, const float * dy, const float * y, float * dx) {
+    float dot;
+    ggml_opt270_dot2_avx512(n, y, dy, &dot, nullptr);
+    const __m512 vd = _mm512_set1_ps(dot), vsc = _mm512_set1_ps(scale);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m512 t = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(dy + i), vd), _mm512_loadu_ps(y + i));
+        _mm512_storeu_ps(dx + i, _mm512_mul_ps(t, vsc));
+    }
+    if (i < n) {
+        const __mmask16 m = (__mmask16) ((1u << (n - i)) - 1u);
+        const __m512 t = _mm512_mul_ps(_mm512_sub_ps(_mm512_maskz_loadu_ps(m, dy + i), vd), _mm512_maskz_loadu_ps(m, y + i));
+        _mm512_mask_storeu_ps(dx + i, m, _mm512_mul_ps(t, vsc));
+    }
+}
+#endif // __AVX512F__
+
 static void ggml_compute_forward_rms_norm_back_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -7115,6 +7205,22 @@ static void ggml_compute_forward_rms_norm_back_f32(
 
     float eps;
     memcpy(&eps, dst->op_params, sizeof(float));
+
+#if defined(__AVX512F__)
+    if (!params->use_ref && ggml_cpu_norm_softmax_back_avx512_enabled()) {
+        for (int64_t i03 = 0; i03 < ne03; i03++) {
+            for (int64_t i02 = 0; i02 < ne02; i02++) {
+                for (int64_t i01 = ith; i01 < ne01; i01 += nth) {
+                    const float * dz = (const float *) ((const char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
+                    const float * x  = (const float *) ((const char *) src1->data + i01*nb11 + i02*nb12 + i03*nb13);
+                    float       * dx = (float *) ((char *) dst->data + i01*nb1 + i02*nb2 + i03*nb3);
+                    ggml_opt270_rms_norm_back_row_avx512(ne00, eps, dz, x, dx);
+                }
+            }
+        }
+        return;
+    }
+#endif
 
     // TODO: optimize
     for (int64_t i03 = 0; i03 < ne03; i03++) {
@@ -9865,6 +9971,12 @@ static void ggml_compute_forward_soft_max_ext_back_f32(
         // dx := dx - dot_y_dy
         // dx := dx * y
 
+#if defined(__AVX512F__)
+        if (!params->use_ref && ggml_cpu_norm_softmax_back_avx512_enabled()) {
+            ggml_opt270_soft_max_back_row_avx512(nc, scale, dy, y, dx);
+            continue;
+        }
+#endif
         // linear runtime, no additional memory
         float dot_y_dy = 0;
         ggml_vec_dot_f32  (nc, &dot_y_dy, 0, y, 0, dy, 0, 1);
