@@ -7357,6 +7357,19 @@ static inline bool ggml_cpu_logit_softcap_fuse_enabled(void) {
     return v != 0;
 }
 
+// OPT-297: GGML_CPU_POST_SILU_CLAMP_GLU_FUSE=1 (default OFF) non-DeepSeek limited parallel-SiLU FFN:
+//   {CLAMP(up), SILU(gate), CLAMP(silu)} (any topological order, consecutive) -> MUL(clamp_g, clamp_up)
+static _Atomic int ggml_cpu_post_silu_clamp_glu_fuse_cached = -1;
+static inline bool ggml_cpu_post_silu_clamp_glu_fuse_enabled(void) {
+    int v = atomic_load_explicit(&ggml_cpu_post_silu_clamp_glu_fuse_cached, memory_order_relaxed);
+    if (v < 0) {
+        const char * env = getenv("GGML_CPU_POST_SILU_CLAMP_GLU_FUSE");
+        v = (env && atoi(env) != 0) ? 1 : 0;
+        atomic_store_explicit(&ggml_cpu_post_silu_clamp_glu_fuse_cached, v, memory_order_relaxed);
+    }
+    return v != 0;
+}
+
 static bool ggml_cpu_softcap_f32c(const struct ggml_tensor * t) {
     return t != NULL && t->type == GGML_TYPE_F32 && t->data != NULL && ggml_is_contiguous(t);
 }
@@ -7411,6 +7424,89 @@ static int ggml_cpu_match_logit_softcap(const struct ggml_cgraph * cgraph, int n
     return 2;
 }
 
+
+// Returns 3 (extra nodes consumed) on match, else 0. Outputs up / gate sources and the 3 intermediates.
+static int ggml_cpu_match_post_silu_clamp_glu(const struct ggml_cgraph * cgraph, int node_n,
+        struct ggml_tensor ** up_c_out, struct ggml_tensor ** silu_out, struct ggml_tensor ** gate_c_out,
+        int * up_writeback) {
+    if (node_n + 3 >= cgraph->n_nodes) {
+        return 0;
+    }
+    struct ggml_tensor * mul = cgraph->nodes[node_n + 3];
+    if (mul->op != GGML_OP_MUL) {
+        return 0;
+    }
+    struct ggml_tensor * a = mul->src[0];
+    struct ggml_tensor * b = mul->src[1];
+    if (!a || !b || a == b || a->op != GGML_OP_CLAMP || b->op != GGML_OP_CLAMP) {
+        return 0;
+    }
+    // identify which clamp follows the SILU
+    struct ggml_tensor * gate_c = NULL, * up_c = NULL;
+    if (a->src[0] && a->src[0]->op == GGML_OP_UNARY && ggml_get_unary_op(a->src[0]) == GGML_UNARY_OP_SILU) {
+        gate_c = a; up_c = b;
+    } else if (b->src[0] && b->src[0]->op == GGML_OP_UNARY && ggml_get_unary_op(b->src[0]) == GGML_UNARY_OP_SILU) {
+        gate_c = b; up_c = a;
+    } else {
+        return 0;
+    }
+    struct ggml_tensor * silu = gate_c->src[0];
+    const struct ggml_tensor * up   = up_c->src[0];
+    const struct ggml_tensor * gate = silu->src[0];
+    if (!up || !gate || up == gate || up == silu || gate == up_c) {
+        return 0;
+    }
+    // nodes n..n+2 must be exactly {up_c, silu, gate_c} with silu before gate_c
+    int pos_up = -1, pos_s = -1, pos_g = -1;
+    for (int k = 0; k < 3; ++k) {
+        const struct ggml_tensor * t = cgraph->nodes[node_n + k];
+        if      (t == up_c)   pos_up = k;
+        else if (t == silu)   pos_s  = k;
+        else if (t == gate_c) pos_g  = k;
+    }
+    if (pos_up < 0 || pos_s < 0 || pos_g < 0 || pos_s > pos_g) {
+        return 0;
+    }
+    const int cf    = GGML_TENSOR_FLAG_COMPUTE;
+    const int skipf = GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR;
+    if ((up_c->flags & cf) == 0 || (silu->flags & cf) == 0 || (gate_c->flags & cf) == 0 || (mul->flags & cf) == 0 ||
+        ((up_c->flags | silu->flags | gate_c->flags | mul->flags) & skipf) != 0 ||
+        ((up_c->flags | silu->flags | gate_c->flags) & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+        ggml_cpu_node_conv_skipped(up_c) || ggml_cpu_node_conv_skipped(silu) ||
+        ggml_cpu_node_conv_skipped(gate_c) || ggml_cpu_node_conv_skipped(mul) ||
+        ggml_node_get_use_count(cgraph, node_n + pos_up) != 1 ||
+        ggml_node_get_use_count(cgraph, node_n + pos_s)  != 1 ||
+        ggml_node_get_use_count(cgraph, node_n + pos_g)  != 1) {
+        return 0;
+    }
+    const struct ggml_tensor * all[6] = { up, gate, up_c, silu, gate_c, mul };
+    for (int k = 0; k < 6; ++k) {
+        if (all[k]->type != GGML_TYPE_F32 || !ggml_are_same_shape(all[k], mul) || !ggml_is_contiguous_rows(all[k])) {
+            return 0;
+        }
+    }
+    // ggml_clamp is an in-place view of its source: up_c aliases up, gate_c aliases silu (silu owns a fresh buffer).
+    if (!ggml_is_contiguous(mul) || silu->view_src != NULL ||
+        up_c->view_src != up     || up_c->data != up->data     || !ggml_are_same_stride(up_c, up) ||
+        gate_c->view_src != silu || gate_c->data != silu->data || !ggml_are_same_stride(gate_c, silu) ||
+        (gate->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+        // dst may alias up / gate only exactly (element-wise read-before-write at the same index)
+        (ggml_cpu_mm_ranges_overlap(mul, up)   && !(mul->data == up->data   && ggml_are_same_stride(mul, up))) ||
+        (ggml_cpu_mm_ranges_overlap(mul, gate) && !(mul->data == gate->data && ggml_are_same_stride(mul, gate)))) {
+        return 0;
+    }
+    // The unfused CLAMP(up) overwrites up in place. That write is dead (skipped) only when up is a graph node whose
+    // sole consumer is up_c and that is not an output; otherwise the fused kernel writes the clamped value back.
+    *up_writeback = 1;
+    if (up->op != GGML_OP_NONE && (up->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+        const size_t hp = ggml_hash_find(&cgraph->visited_hash_set, up);
+        if (ggml_bitset_get(cgraph->visited_hash_set.used, hp) && cgraph->use_counts[hp] == 1) {
+            *up_writeback = 0;
+        }
+    }
+    *up_c_out = up_c; *silu_out = silu; *gate_c_out = gate_c;
+    return 3;
+}
 // OPT-29: GGML_CPU_ADD_RMS_NORM_FUSE=1 (default OFF) residual ADD(a, b) -> RMS_NORM(add) -> [MUL(gamma)] fusion.
 // add stays materialized (any use_count, may be OUTPUT); rms (3-node form) must be use_count==1 and not OUTPUT.
 static bool ggml_cpu_add_rms_norm_fuse_enabled(void) {
@@ -9125,6 +9221,21 @@ static int ggml_cpu_try_fuse_ops(
 
     if ((node->flags & (GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR)) != 0) {
         return 0;
+    }
+
+    // OPT-297 (GGML_CPU_POST_SILU_CLAMP_GLU_FUSE=1, default OFF): CLAMP(up)+SILU(gate)+CLAMP(silu)+MUL in one pass.
+    if ((node->op == GGML_OP_CLAMP || node->op == GGML_OP_UNARY) &&
+            ggml_cpu_post_silu_clamp_glu_fuse_enabled() && !cplan->use_ref && node_n + 3 < cgraph->n_nodes) {
+        struct ggml_tensor * up_c = NULL, * silu = NULL, * gate_c = NULL;
+        int up_wb = 1;
+        const int n_fused = ggml_cpu_match_post_silu_clamp_glu(cgraph, node_n, &up_c, &silu, &gate_c, &up_wb);
+        if (n_fused > 0) {
+            ggml_compute_forward_post_silu_clamp_glu_fused(params, up_c->src[0], silu->src[0],
+                ggml_get_op_params_f32(up_c, 0),   ggml_get_op_params_f32(up_c, 1),
+                ggml_get_op_params_f32(gate_c, 0), ggml_get_op_params_f32(gate_c, 1),
+                up_wb, cgraph->nodes[node_n + 3]);
+            return n_fused;
+        }
     }
 
     // OPT-128: Inkling-2-Mini FA relative-position bias + mask (GGML_CPU_INKLING_RELBIAS_FA=1, default OFF)

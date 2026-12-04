@@ -26371,3 +26371,75 @@ void ggml_compute_forward_ink2_relbias_mask_fused(
         ggml_cpu_fp32_to_fp16(buf, out + k0, k1 - k0);
     }
 }
+
+// OPT-297: GGML_CPU_POST_SILU_CLAMP_GLU_FUSE=1 (default OFF) fused non-DeepSeek limited parallel-SiLU FFN:
+//   dst = CLAMP(SILU(gate), gmin, gmax) * CLAMP(up, umin, umax)
+// in one row pass. Bit-exact to the 4-op chain: SILU uses the same vector/scalar split as ggml_vec_silu_f32
+// (vector lanes for absolute column i+15 < nc, scalar tail), clamp uses MAX(MIN(x, max), min) (NaN -> max) in
+// both the AVX-512 and scalar forms. Work is split into (row, 256-col block) units; block starts are multiples
+// of 256 so every vector width of ggml_vec_silu_f32 sees the same lane/tail partition as a full-row call.
+void ggml_compute_forward_post_silu_clamp_glu_fused(
+        const ggml_compute_params * params,
+        const ggml_tensor * up, const ggml_tensor * gate,
+        float umin, float umax, float gmin, float gmax, int up_writeback,
+        ggml_tensor * dst) {
+    const int64_t nc = dst->ne[0];
+    const int64_t nr = ggml_nrows(dst);
+    const int64_t BLK = 256;
+    const int64_t nblk = (nc + BLK - 1) / BLK;
+    const int64_t nunits = nr * nblk;
+    const int64_t per = (nunits + params->nth - 1) / params->nth;
+    const int64_t u0 = per * params->ith;
+    const int64_t u1 = MIN(u0 + per, nunits);
+
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    const __m512 vumin = _mm512_set1_ps(umin);
+    const __m512 vumax = _mm512_set1_ps(umax);
+    const __m512 vgmin = _mm512_set1_ps(gmin);
+    const __m512 vgmax = _mm512_set1_ps(gmax);
+#else
+    float sbuf[256];
+#endif
+    for (int64_t u = u0; u < u1; ++u) {
+        const int64_t r  = u / nblk;
+        const int64_t c0 = (u % nblk) * BLK;
+        const int64_t c1 = MIN(c0 + BLK, nc);
+        const int64_t i1 = r % dst->ne[1];
+        const int64_t i2 = (r / dst->ne[1]) % dst->ne[2];
+        const int64_t i3 = r / (dst->ne[1] * dst->ne[2]);
+        float * up_p = (float *) ((char *) up->data   + i1*up->nb[1]   + i2*up->nb[2]   + i3*up->nb[3]);
+        const float * g_p  = (const float *) ((const char *) gate->data + i1*gate->nb[1] + i2*gate->nb[2] + i3*gate->nb[3]);
+        float       * d_p  = (float *)       ((char *)       dst->data  + i1*dst->nb[1]  + i2*dst->nb[2]  + i3*dst->nb[3]);
+        int64_t i = c0;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+        for (; i < c1 && i + 15 < nc; i += 16) {
+            const __m512 s  = ggml_v_silu(_mm512_loadu_ps(g_p + i));
+            const __m512 ga = _mm512_max_ps(_mm512_min_ps(s, vgmax), vgmin);
+            const __m512 uc = _mm512_max_ps(_mm512_min_ps(_mm512_loadu_ps(up_p + i), vumax), vumin);
+            if (up_writeback) {
+                _mm512_storeu_ps(up_p + i, uc);
+            }
+            _mm512_storeu_ps(d_p + i, _mm512_mul_ps(ga, uc));
+        }
+        for (; i < c1; ++i) {
+            const float s  = ggml_silu_f32(g_p[i]);
+            const float ga = MAX(MIN(s, gmax), gmin);
+            const float uc = MAX(MIN(up_p[i], umax), umin);
+            if (up_writeback) {
+                up_p[i] = uc;
+            }
+            d_p[i] = ga * uc;
+        }
+#else
+        ggml_vec_silu_f32((int) (c1 - c0), sbuf, g_p + c0);
+        for (; i < c1; ++i) {
+            const float ga = MAX(MIN(sbuf[i - c0], gmax), gmin);
+            const float uc = MAX(MIN(up_p[i], umax), umin);
+            if (up_writeback) {
+                up_p[i] = uc;
+            }
+            d_p[i] = ga * uc;
+        }
+#endif
+    }
+}
