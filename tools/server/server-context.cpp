@@ -4864,7 +4864,18 @@ private:
                 const size_t n_keep = server_spec_clamp_draft_rs_len(true,
                         ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS, llama_n_rs_seq(ctx_tgt), draft.size());
                 if (n_keep < draft.size()) {
+                    if (slot.spec_dists.size() == draft.size()) {
+                        slot.spec_dists.resize(n_keep);
+                    }
                     draft.resize(n_keep);
+                }
+                const uint32_t n_rs_seq = llama_n_rs_seq(ctx_tgt);
+                if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_rs_seq > 0) {
+                    for (auto & alt : slot.spec_tree_alts) {
+                        if (alt.size() > n_keep) {
+                            alt.resize(n_keep);
+                        }
+                    }
                 }
             }
 
