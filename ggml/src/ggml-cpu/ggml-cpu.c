@@ -1397,6 +1397,73 @@ static inline int ggml_cpu_q8_0_zmm_rows(int nth) {
 #endif
 }
 
+// D6 small dense GEMV (ds41-verify d6_small_gemv_audit OPT-1/2/4), opt-in GGML_CPU_D6_SMALL_GEMV=1:
+//   a) byte-capped active threads for batch-1 dense MUL_MAT:
+//      nth_eff = clamp(ceil(weight_bytes / GGML_CPU_D6_BYTES_PER_THREAD [1 MiB]), GGML_CPU_D6_MIN_THREADS [4], nth)
+//   b) Q8_0 ZMM kernel chosen by rows-per-thread (<=256 -> 4-row, else 2-row) instead of 1-row at nth>32
+//   c) chunk rows rounded up to a multiple of 16 (64B dst line); a <16-row tail chunk is merged into the
+//      previous one so every chunk is >=16 rows and 4-aligned -> each row sees the same Q8_0 kernel path
+//      (4-row group vs tail) for any nth_eff, i.e. output is invariant to the byte cap / thread count.
+static int ggml_cpu_d6_small_gemv_enabled(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char * e = getenv("GGML_CPU_D6_SMALL_GEMV");
+        mode = (e != NULL && atoi(e) > 0) ? 1 : 0;
+    }
+    return mode;
+}
+
+static int64_t ggml_cpu_d6_env_i64(const char * name, int64_t def, int64_t lo) {
+    const char * e = getenv(name);
+    if (e == NULL || e[0] == '\0') {
+        return def;
+    }
+    const long long v = atoll(e);
+    return v < lo ? lo : (int64_t) v;
+}
+
+// Returns true (and fills the plan) when the D6 plan applies to this batch-1 dense MUL_MAT.
+static bool ggml_cpu_d6_small_gemv_plan(const struct ggml_tensor * src0, int64_t nr0, int64_t nr1, int nth,
+        int64_t * nchunk0, int64_t * dr0_out, int * zmm_rows) {
+    if (!ggml_cpu_d6_small_gemv_enabled() || nr1 != 1 || nr0 < 64 || nth < 1 ||
+        src0->ne[2] != 1 || src0->ne[3] != 1) {
+        return false;
+    }
+    static int64_t bytes_per_thread = -1;
+    static int64_t min_threads      = -1;
+    if (bytes_per_thread < 0) {
+        bytes_per_thread = ggml_cpu_d6_env_i64("GGML_CPU_D6_BYTES_PER_THREAD", (int64_t) 1 << 20, 4096);
+        min_threads      = ggml_cpu_d6_env_i64("GGML_CPU_D6_MIN_THREADS", 4, 1);
+    }
+    const int64_t wbytes = (int64_t) ggml_nbytes(src0);
+    int64_t nth_eff = (wbytes + bytes_per_thread - 1) / bytes_per_thread;
+    nth_eff = MAX(nth_eff, min_threads);
+    nth_eff = MIN(nth_eff, (int64_t) nth);
+    nth_eff = MIN(nth_eff, nr0 / 16);   // >=16 rows per chunk
+    nth_eff = MAX(nth_eff, (int64_t) 1);
+
+    int64_t dr0 = (nr0 + nth_eff - 1) / nth_eff;
+    dr0 = (dr0 + 15) & ~(int64_t) 15;
+    int64_t nc0 = (nr0 + dr0 - 1) / dr0;
+    if (nc0 > 1 && nr0 - (nc0 - 1) * dr0 < 16) {
+        nc0 -= 1;   // last chunk absorbs the short tail (ir0_end = nr0)
+    }
+    *nchunk0 = nc0;
+    *dr0_out = dr0;
+
+    int zr = 0;
+    if (src0->type == GGML_TYPE_Q8_0) {
+        const char * e = getenv("GGML_CPU_Q8_0_4ROW_ZMM");
+        if (e != NULL && e[0] != '\0' && atoi(e) != 1) {
+            zr = -1;   // explicit A/B override wins: keep ggml_cpu_q8_0_zmm_rows(nth)
+        } else {
+            zr = ggml_cpu_q8_0_zmm_rows(nth) > 0 ? (dr0 <= 256 ? 4 : 2) : 0;
+        }
+    }
+    *zmm_rows = zr;
+    return true;
+}
+
 static void ggml_compute_forward_mul_mat_one_chunk(
     const struct ggml_compute_params * params,
     struct ggml_tensor * dst,
@@ -1406,7 +1473,8 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     const int64_t ir0_end,
     const int64_t ir1_start,
     const int64_t ir1_end,
-    const void * src1_wdata) {
+    const void * src1_wdata,
+    const int d6_zmm_rows) {
 
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
@@ -1453,7 +1521,7 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     // small batch goes through the identical kernel (bit-equal to n=1 decode).
     const int q8_zmm_rows = (type == GGML_TYPE_Q8_0 && num_rows_per_vec_dot == 1 && !params->use_ref &&
         (ir1_end - ir1_start == 1 || ggml_cpu_rowexact_batch(params, ne11)))
-        ? ggml_cpu_q8_0_zmm_rows(params->nth) : 0;
+        ? (d6_zmm_rows >= 0 ? d6_zmm_rows : ggml_cpu_q8_0_zmm_rows(params->nth)) : 0;
     if (q8_zmm_rows > 0) {
         for (int64_t ir1 = ir1_start; ir1 < ir1_end; ++ir1) {
             const int64_t i13 = (ir1 / (ne12 * ne1));
@@ -1870,6 +1938,15 @@ UseGgmlGemm1:;
     int64_t nchunk0 = 0, nchunk1 = 0;
     ggml_mul_mat_chunk_plan(ne0, ne1*ne2*ne3, nth, &nchunk0, &nchunk1);
 
+    // D6 small dense GEMV (opt-in): byte-capped, 16-row aligned one-chunk-per-thread plan.
+    int64_t d6_dr0 = 0;
+    int     d6_zmm_rows = -1;
+    const bool d6 = src1_nrows_total == 1 &&
+        ggml_cpu_d6_small_gemv_plan(src0, ne0, ne1*ne2*ne3, nth, &nchunk0, &d6_dr0, &d6_zmm_rows);
+    if (d6) {
+        nchunk1 = 1;
+    }
+
     const bool mm_batch1 =
         src1_nrows_total == 1 &&
         nth >= nchunk0*nchunk1 &&
@@ -1889,7 +1966,9 @@ UseGgmlGemm1:;
         assert(params->wsize >= ne13*nbw3);
         GGML_ASSERT(src1->type == GGML_TYPE_F32);
 
-        if (mm_batch1) {
+        if (mm_batch1 && ith >= nchunk0*nchunk1) {
+            // idle thread (D6 byte cap): owns no chunk, never reads src1_wdata.
+        } else if (mm_batch1) {
             // ne11 == ne12 == ne13 == 1, so the whole of src1 is one row at offset 0.
             char * wdata_priv = wdata + (size_t) ith * nbw1;
             from_float((const float *) src1->data, (void *) wdata_priv, ne10);
@@ -1973,7 +2052,7 @@ UseGgmlGemm2:;
     GGML_ASSERT(nchunk0 > 0 && nchunk1 > 0);
 
     // The number of elements in each chunk
-    const int64_t dr0 = (nr0 + nchunk0 - 1) / nchunk0;
+    const int64_t dr0 = d6 ? d6_dr0 : (nr0 + nchunk0 - 1) / nchunk0;
     const int64_t dr1 = (nr1 + nchunk1 - 1) / nchunk1;
 
     // The first chunk comes from our thread_id, the rest will get auto-assigned.
@@ -1984,7 +2063,7 @@ UseGgmlGemm2:;
         const int64_t ith1 = current_chunk / nchunk0;
 
         const int64_t ir0_start = dr0 * ith0;
-        const int64_t ir0_end = MIN(ir0_start + dr0, nr0);
+        const int64_t ir0_end = (d6 && ith0 == nchunk0 - 1) ? nr0 : MIN(ir0_start + dr0, nr0);
 
         const int64_t ir1_start = dr1 * ith1;
         const int64_t ir1_end = MIN(ir1_start + dr1, nr1);
@@ -1997,7 +2076,7 @@ UseGgmlGemm2:;
         if ((nr0 % 2 != 0) || (ne11 % 2 != 0) || ((ir0_end - ir0_start) % 2 != 0) || ((ir1_end - ir1_start) % 2 != 0)) {
             num_rows_per_vec_dot = 1;
         }
-        ggml_compute_forward_mul_mat_one_chunk(params, dst, src0->type, num_rows_per_vec_dot, ir0_start, ir0_end, ir1_start, ir1_end, src1_wdata);
+        ggml_compute_forward_mul_mat_one_chunk(params, dst, src0->type, num_rows_per_vec_dot, ir0_start, ir0_end, ir1_start, ir1_end, src1_wdata, d6 ? d6_zmm_rows : -1);
 
         if (nth >= nchunk0 * nchunk1) {
             break;
