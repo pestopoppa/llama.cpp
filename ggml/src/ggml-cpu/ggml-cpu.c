@@ -8232,6 +8232,12 @@ static bool ggml_cpu_moe_sig_route_match(const struct ggml_cgraph * g, int node_
             last++;
         }
     }
+    // Sol audit P2: never fuse unselected conditional branches (ggml_build_forward_select).
+    for (int i = node_n; i <= last; ++i) {
+        if ((g->nodes[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            return false;
+        }
+    }
     if (out->type != GGML_TYPE_F32 || !ggml_is_contiguous(out) || ggml_nelements(out) != K * T ||
         ggml_cpu_mm_ranges_overlap(ids, lg) || ggml_cpu_mm_ranges_overlap(out, lg) ||
         ggml_cpu_mm_ranges_overlap(ids, out) ||
