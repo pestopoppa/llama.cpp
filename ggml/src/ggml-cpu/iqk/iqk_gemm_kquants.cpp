@@ -1220,7 +1220,7 @@ static void mul_mat_q45_K_q8_2_X4_zmm_dense(int n, const void * vx, size_t bx, c
     constexpr int kPfDist     = 8;                            // 8 x 144 B ahead: beat 2 on DRAM-bound K=17408 ny=2 (A/B on Zen5)
     constexpr bool kSplitMin  = nrc_y <= 4;                           // separate min accumulators while registers are plentiful
     Q4KZmmDenseAct act[kChunk * nrc_y];
-    float part[kRowTile * nrc_y];
+    float part[kRowTile * nrc_y] = {};
 
     const __m512i z_zero  = _mm512_setzero_si512();
     const __m512i z_m0f   = _mm512_set1_epi8(0x0f);
