@@ -9960,9 +9960,138 @@ static void rope_yarn(
     *sin_theta = sinf(theta) * mscale;
 }
 
-static void ggml_rope_cache_init(
+// OPT-226: env-gated GGML_CPU_ROPE_SINCOS_AVX512=1 (default OFF) 16-wide AVX-512 rope cache init.
+// theta chain stays scalar (same sequential float products as reference); YaRN mix + mscale hoisted;
+// sin/cos via double-precision pi/2 reduction (accurate for |theta| up to ~1e7) + Cephes polys.
+// Non-finite / huge lanes fall back to the scalar rope_yarn.
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+static bool ggml_rope_sincos_avx512_enabled(const ggml_compute_params * params) {
+    static std::atomic<int> cached{-1};
+    return !params->use_ref && ggml_opt_enabled(cached, "GGML_CPU_ROPE_SINCOS_AVX512");
+}
+
+static inline __m512 ggml_opt226_reduce(__m512 x, __m512i & q) {
+    const __m512d two_over_pi = _mm512_set1_pd(0.63661977236758134308);
+    const __m512d pio2_hi = _mm512_set1_pd(1.57079632679489655800e+00);
+    const __m512d pio2_lo = _mm512_set1_pd(6.12323399573676603587e-17);
+    const __m512d xlo = _mm512_cvtps_pd(_mm512_castps512_ps256(x));
+    const __m512d xhi = _mm512_cvtps_pd(_mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(x), 1)));
+    const __m512d jlo = _mm512_roundscale_pd(_mm512_mul_pd(xlo, two_over_pi), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m512d jhi = _mm512_roundscale_pd(_mm512_mul_pd(xhi, two_over_pi), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m512d rlo = _mm512_fnmadd_pd(jlo, pio2_lo, _mm512_fnmadd_pd(jlo, pio2_hi, xlo));
+    const __m512d rhi = _mm512_fnmadd_pd(jhi, pio2_lo, _mm512_fnmadd_pd(jhi, pio2_hi, xhi));
+    const __m256i qlo = _mm512_cvtpd_epi32(jlo);
+    const __m256i qhi = _mm512_cvtpd_epi32(jhi);
+    q = _mm512_inserti64x4(_mm512_castsi256_si512(qlo), qhi, 1);
+    return _mm512_insertf32x8(_mm512_castps256_ps512(_mm512_cvtpd_ps(rlo)), _mm512_cvtpd_ps(rhi), 1);
+}
+
+static void ggml_rope_cache_init_avx512(
      float theta_base, float freq_scale, const float * freq_factors, float corr_dims[2], int64_t ne0, float ext_factor, float mscale,
      float * cache, float sin_sign, float theta_scale) {
+    const int64_t n = ne0 / 2; // number of (cos,sin) pairs; odd ne0 tail handled by scalar loop below
+    const bool ext = ext_factor != 0.0f;
+    const float ms = ext ? mscale * (1.0f + 0.1f * logf(1.0f / freq_scale)) : mscale;
+    const __m512 vms   = _mm512_set1_ps(ms);
+    const __m512 vmss  = _mm512_set1_ps(ms * sin_sign);
+    const __m512 vfs   = _mm512_set1_ps(freq_scale);
+    const __m512 vext  = _mm512_set1_ps(ext_factor);
+    const __m512 vlow  = _mm512_set1_ps(corr_dims[0]);
+    const __m512 vden  = _mm512_set1_ps(MAX(0.001f, corr_dims[1] - corr_dims[0]));
+    const __m512 one   = _mm512_set1_ps(1.0f);
+    const __m512 lim   = _mm512_set1_ps(1.0e7f);
+    const __m512 absmask = _mm512_castsi512_ps(_mm512_set1_epi32(0x7fffffff));
+    const __m512i idx_lo = _mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+    const __m512i idx_hi = _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
+    alignas(64) float te[16];
+    float theta = theta_base;
+    int64_t k = 0;
+    for (; k < n; k += 16) {
+        const int cnt = (int) (n - k < 16 ? n - k : 16);
+        for (int l = 0; l < cnt; ++l) {
+            const float ff = freq_factors ? freq_factors[k + l] : 1.0f;
+            te[l] = theta/ff;
+            theta *= theta_scale;
+        }
+        for (int l = cnt; l < 16; ++l) te[l] = 0.0f;
+        const __m512 vte = _mm512_load_ps(te);
+        __m512 th = _mm512_mul_ps(vfs, vte);
+        if (ext) {
+            const __m512 i0h = _mm512_cvtepi32_ps(_mm512_add_epi32(_mm512_set1_epi32((int) k),
+                    _mm512_setr_epi32(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15)));
+            const __m512 y = _mm512_div_ps(_mm512_sub_ps(i0h, vlow), vden);
+            const __m512 ramp = _mm512_sub_ps(one, _mm512_min_ps(one, _mm512_max_ps(_mm512_setzero_ps(), y)));
+            const __m512 mix = _mm512_mul_ps(ramp, vext);
+            // matches GCC default -ffp-contract=fast contraction of the scalar YaRN mix
+            th = _mm512_fmadd_ps(th, _mm512_sub_ps(one, mix), _mm512_mul_ps(vte, mix));
+        }
+        const __mmask16 bad = _mm512_cmp_ps_mask(_mm512_and_ps(th, absmask), lim, _CMP_NLE_UQ);
+        __m512i q;
+        const __m512 r = ggml_opt226_reduce(_mm512_mask_mov_ps(th, bad, _mm512_setzero_ps()), q);
+        const __m512 z = _mm512_mul_ps(r, r);
+        __m512 ps = _mm512_fmadd_ps(_mm512_set1_ps(-1.9515295891e-4f), z, _mm512_set1_ps(8.3321608736e-3f));
+        ps = _mm512_fmadd_ps(ps, z, _mm512_set1_ps(-1.6666654611e-1f));
+        const __m512 s = _mm512_fmadd_ps(_mm512_mul_ps(r, z), ps, r);
+        __m512 pc = _mm512_fmadd_ps(_mm512_set1_ps(2.443315711809948e-5f), z, _mm512_set1_ps(-1.388731625493765e-3f));
+        pc = _mm512_fmadd_ps(pc, z, _mm512_set1_ps(4.166664568298827e-2f));
+        const __m512 c = _mm512_fmadd_ps(_mm512_mul_ps(z, z), pc, _mm512_fnmadd_ps(_mm512_set1_ps(0.5f), z, one));
+        const __mmask16 odd  = _mm512_test_epi32_mask(q, _mm512_set1_epi32(1));
+        const __m512 negz = _mm512_set1_ps(-0.0f);
+        // sin: q&1 -> c, q&2 -> negate ; cos: q&1 -> -s, (q+1)&2 -> negate
+        __m512 vs = _mm512_mask_mov_ps(s, odd, c);
+        vs = _mm512_mask_xor_ps(vs, _mm512_test_epi32_mask(q, _mm512_set1_epi32(2)), vs, negz);
+        const __m512i q1 = _mm512_add_epi32(q, _mm512_set1_epi32(1));
+        __m512 vc = _mm512_mask_mov_ps(c, odd, s);
+        vc = _mm512_mask_xor_ps(vc, _mm512_test_epi32_mask(q1, _mm512_set1_epi32(2)), vc, negz);
+        vc = _mm512_mul_ps(vc, vms);
+        vs = _mm512_mul_ps(vs, vmss);
+        const __m512 o0 = _mm512_permutex2var_ps(vc, idx_lo, vs);
+        const __m512 o1 = _mm512_permutex2var_ps(vc, idx_hi, vs);
+        float * dst = cache + 2*k;
+        const int c2 = 2*cnt;
+        _mm512_mask_storeu_ps(dst,      (__mmask16) (c2 >= 16 ? 0xffffu : ((1u << c2) - 1u)), o0);
+        if (c2 > 16) {
+            _mm512_mask_storeu_ps(dst + 16, (__mmask16) (c2 >= 32 ? 0xffffu : ((1u << (c2 - 16)) - 1u)), o1);
+        }
+        if (bad) {
+            for (int l = 0; l < cnt; ++l) {
+                if (bad & (1u << l)) {
+                    const int64_t i0 = 2*(k + l);
+                    rope_yarn(te[l], freq_scale, corr_dims, i0, ext_factor, mscale, &cache[i0 + 0], &cache[i0 + 1]);
+                    cache[i0 + 1] *= sin_sign;
+                }
+            }
+        }
+    }
+    if (ne0 & 1) { // odd ne0: reference writes one more pair at i0 = ne0-1
+        const int64_t i0 = ne0 - 1;
+        const float ff = freq_factors ? freq_factors[i0/2] : 1.0f;
+        rope_yarn(theta/ff, freq_scale, corr_dims, i0, ext_factor, mscale, &cache[i0 + 0], &cache[i0 + 1]);
+        cache[i0 + 1] *= sin_sign;
+    }
+}
+#endif
+
+static bool ggml_opt226_fast(const ggml_compute_params * params) {
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    return ggml_rope_sincos_avx512_enabled(params);
+#else
+    GGML_UNUSED(params);
+    return false;
+#endif
+}
+
+static void ggml_rope_cache_init(
+     float theta_base, float freq_scale, const float * freq_factors, float corr_dims[2], int64_t ne0, float ext_factor, float mscale,
+     float * cache, float sin_sign, float theta_scale, bool fast = false) {
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    if (fast) {
+        ggml_rope_cache_init_avx512(theta_base, freq_scale, freq_factors, corr_dims, ne0, ext_factor, mscale, cache, sin_sign, theta_scale);
+        return;
+    }
+#else
+    GGML_UNUSED(fast);
+#endif
     // ref: https://github.com/jquesnelle/yarn/blob/master/scaled_rope/LlamaYaRNScaledRotaryEmbedding.py
     float theta = theta_base;
     for (int64_t i0 = 0; i0 < ne0; i0 += 2) {
@@ -10216,6 +10345,7 @@ static void ggml_compute_forward_rope_flt(
     const bool mrope_used = mode & GGML_ROPE_TYPE_MROPE;  // ggml_rope_multi, note: also true for vision (24 & 8 == true) and for imrope
     const bool is_vision = mode == GGML_ROPE_TYPE_VISION;
     const bool rope_avx512 = ggml_rope_avx512_enabled();
+    const bool rope_sincos_fast = ggml_opt226_fast(params);
 #if defined(__AVX512F__)
     const bool rope_f16_avx512 = src0->type == GGML_TYPE_F16 && !params->use_ref && ggml_rope_f16_avx512_enabled();
     static std::atomic<int> vision_cached{-1};
@@ -10257,7 +10387,7 @@ static void ggml_compute_forward_rope_flt(
                 if (last_i2 != i2) {
                     if (!mrope_used) {
                         const int64_t p = pos[i2];
-                        ggml_rope_cache_init(p, freq_scale, freq_factors, corr_dims, rope_avx512 ? MIN(ne0, n_dims) : ne0, ext_factor, attn_factor, cache, sin_sign, theta_scale);
+                        ggml_rope_cache_init(p, freq_scale, freq_factors, corr_dims, rope_avx512 ? MIN(ne0, n_dims) : ne0, ext_factor, attn_factor, cache, sin_sign, theta_scale, rope_sincos_fast);
                     }
                     else {
                         const int64_t p_t = pos[i2];
@@ -10478,7 +10608,7 @@ void ggml_compute_forward_rms_norm_mul_rope_fused(
         // ---- ROPE (bit-identical to ggml_compute_forward_rope_flt<float>, forward) ----
         if (last_i2 != i2) {
             ggml_rope_cache_init(pos[i2], freq_scale, freq_factors, corr_dims, rope_avx512 ? MIN(ne0, n_dims) : ne0,
-                                 ext_factor, attn_factor, cache, 1.0f, theta_scale);
+                                 ext_factor, attn_factor, cache, 1.0f, theta_scale, ggml_opt226_fast(params));
             last_i2 = i2;
         }
 #if defined(__AVX512F__)
@@ -10572,10 +10702,10 @@ static void ggml_rope_concat_setup_init(ggml_rope_concat_setup & st, const ggml_
     st.cache_ne0    = st.avx512 ? MIN(st.pe_ne0, (int64_t) st.n_dims) : st.pe_ne0;
 }
 
-static inline void ggml_rope_concat_cache(const ggml_rope_concat_setup & st, int64_t i2, float * cache) {
+static inline void ggml_rope_concat_cache(const ggml_rope_concat_setup & st, int64_t i2, float * cache, bool fast = false) {
     float corr_dims[2] = { st.corr_dims[0], st.corr_dims[1] };
     ggml_rope_cache_init(st.pos[i2], st.freq_scale, st.freq_factors, corr_dims, st.cache_ne0,
-            st.ext_factor, st.attn_factor, cache, st.sin_sign, st.theta_scale);
+            st.ext_factor, st.attn_factor, cache, st.sin_sign, st.theta_scale, fast);
 }
 
 // One output row: [nope_row | rope(pe_row)] -> dst_row (nope_ne0 + pe_ne0 floats).
@@ -10638,7 +10768,7 @@ void ggml_compute_forward_rope_concat_fused(
         const int64_t i1  = rem - i2 * ne1;
 
         if (last_i2 != i2) {
-            ggml_rope_concat_cache(st, i2, cache);
+            ggml_rope_concat_cache(st, i2, cache, ggml_opt226_fast(params));
             last_i2 = i2;
         }
 
@@ -10790,7 +10920,7 @@ void ggml_compute_forward_rope_set_rows_fused(
             if (i2 != last_i2) {
                 if (!mrope_used) {
                     ggml_rope_cache_init(pos[i2], freq_scale, freq_factors, corr_dims, cache_ne0, ext_factor, attn_factor,
-                                         cache, 1.0f, theta_scale);
+                                         cache, 1.0f, theta_scale, ggml_opt226_fast(params));
                 } else {
                     ggml_mrope_cache_init(pos[i2], pos[i2 + rne2], pos[i2 + rne2*2], pos[i2 + rne2*3], sections, is_imrope, false,
                                           freq_scale, freq_factors, corr_dims, n_dims, ext_factor, attn_factor, cache, 1.0f, theta_scale);
