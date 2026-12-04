@@ -1,5 +1,6 @@
 #include "iqk_gemm_kquants.h"
 #include <cstdlib>
+#include <atomic>
 #include <cstring>
 #include <vector>
 
@@ -16,6 +17,26 @@
 #ifdef __x86_64__
 
 namespace {
+
+static bool iqk_env_enabled(std::atomic<int> & cached, const char * name) {
+    int value = cached.load(std::memory_order_relaxed);
+    if (value < 0) {
+        const char * env = std::getenv(name);
+        value = env && std::strcmp(env, "1") == 0;
+        cached.store(value, std::memory_order_relaxed);
+    }
+    return value != 0;
+}
+
+static bool iqk_kq_meta_tls_enabled() {
+    static std::atomic<int> cached{-1};
+    return iqk_env_enabled(cached, "GGML_IQK_KQ_META_TLS");
+}
+
+static bool iqk_kq_prefetch_enabled() {
+    static std::atomic<int> cached{-1};
+    return iqk_env_enabled(cached, "GGML_IQK_KQ_PREFETCH");
+}
 
 // Handles q4_K and q5_K scales/mins
 struct Scales8K {
@@ -432,6 +453,7 @@ static void mul_mat_iqX_k_q8_K_AVX512(int n, const void * vx, size_t bx, const D
     Q8<nrc_y> q8(info);
 
     Dequantizer deq(vx, bx);
+    const bool prefetch = iqk_kq_prefetch_enabled();
 
     __m256  accm[nrc_y];
     __m512  accd[nrc_y];
@@ -445,6 +467,9 @@ static void mul_mat_iqX_k_q8_K_AVX512(int n, const void * vx, size_t bx, const D
         deq.new_row(ix);
 
         for (int i = 0; i < nb; ++i) {
+#if defined(__AVX2__) && defined(__SSE__)
+            if (prefetch && i + 2 < nb) _mm_prefetch((const char *)(deq.x + i + 2), _MM_HINT_T0);
+#endif
 
             deq.new_block(i, q8, accm, scales);
 
@@ -650,6 +675,7 @@ static void mul_mat_qX_K_q8_K_T(int n, const void * vx, size_t bx, const DataInf
     Q8<nrc_y> q8(info);
 
     Dequantizer deq(vx, bx);
+    const bool prefetch = iqk_kq_prefetch_enabled();
 
     __m256  accd[nrc_y];
     __m256i scales[4];
@@ -661,6 +687,11 @@ static void mul_mat_qX_K_q8_K_T(int n, const void * vx, size_t bx, const DataInf
         deq.new_row(ix);
 
         for (int i = 0; i < nb; ++i) {
+#if defined(__AVX2__) && defined(__SSE__)
+            if constexpr (std::is_same_v<Dequantizer, DequantizerIQ4XS>) {
+                if (prefetch && i + 2 < nb) _mm_prefetch((const char *)(deq.x + i + 2), _MM_HINT_T0);
+            }
+#endif
 
             auto all_scales = deq.new_block(i, q8, accd);
 
@@ -836,6 +867,7 @@ static void mul_mat_qX_K_q8_2_X4_T(int n, const void * vx, size_t bx, const Data
     const int nb = n / QK_K;
 
     Q8<nrc_y, block_q8_2_x4> q8(info);
+    const bool prefetch = iqk_kq_prefetch_enabled();
 
     Dequantizer deq(vx, bx);
 
@@ -848,8 +880,19 @@ static void mul_mat_qX_K_q8_2_X4_T(int n, const void * vx, size_t bx, const Data
         float dy[8];
         float my[8];
     };
-    auto metadata = new ActivationMetadata[size_t(nb)*nrc_y];
-    for (int i = 0; i < nb; ++i) {
+    const bool meta_tls = iqk_kq_meta_tls_enabled();
+    thread_local std::vector<ActivationMetadata> metadata_buffer;
+    ActivationMetadata * metadata = nullptr;
+    if (!meta_tls || nrc_y != 1) {
+        const size_t count = size_t(nb)*nrc_y;
+        if (meta_tls) {
+            if (metadata_buffer.size() < count) metadata_buffer.resize(count);
+            metadata = metadata_buffer.data();
+        } else {
+            metadata = new ActivationMetadata[count];
+        }
+    }
+    if (metadata) for (int i = 0; i < nb; ++i) {
         for (int iy = 0; iy < nrc_y; ++iy) {
             auto& meta = metadata[size_t(i)*nrc_y + iy];
             auto d4_1 = _mm_cvtepu16_epi32(_mm_loadl_epi64((const __m128i *)(q8.y[iy][2*i+0].d)));
@@ -909,6 +952,9 @@ static void mul_mat_qX_K_q8_2_X4_T(int n, const void * vx, size_t bx, const Data
             };
 
             auto compute_sums = [&](int i, __m256i * sums) {
+#if defined(__AVX2__) && defined(__SSE__)
+                if (prefetch && i + 2 < nb) _mm_prefetch((const char *)(deq.x + i + 2), _MM_HINT_T0);
+#endif
 #ifdef HAVE_FANCY_SIMD
                 if constexpr (std::is_same_v<Dequantizer, DequantizerQ5K_AVX2>) {
                     const __m256i q4_0 = _mm256_loadu_si256((const __m256i *)deq.x[i].qs + 0);
@@ -1008,7 +1054,9 @@ static void mul_mat_qX_K_q8_2_X4_T(int n, const void * vx, size_t bx, const Data
             }
         } else {
         for (int i = 0; i < nb; ++i) {
-
+#if defined(__AVX2__) && defined(__SSE__)
+            if (prefetch && i + 2 < nb) _mm_prefetch((const char *)(deq.x + i + 2), _MM_HINT_T0);
+#endif
             {
                 const char * pf;
                 if (i + 8 < nb) {
@@ -1086,7 +1134,7 @@ static void mul_mat_qX_K_q8_2_X4_T(int n, const void * vx, size_t bx, const Data
         }
 
     }
-    delete[] metadata;
+    if (!meta_tls) delete[] metadata;
 }
 
 struct DequantizerQ6K_AVX2 final : public BaseDequantizer<block_q6_K> {
@@ -2346,10 +2394,14 @@ static inline void iq4_xs_eval_row_prepared(
         const block_iq4_xs * x, int nb, const IQ4XSPreparedBlk * prep,
         const __m512i & lut, const __m512i & m0f, const __m512i & perm_8,
         ScaleIQ4XS & siq4, float * out_vals) {
+    const bool prefetch = iqk_kq_prefetch_enabled();
     __m256 acc[nrc_y];
     for (int iy = 0; iy < nrc_y; ++iy) acc[iy] = _mm256_setzero_ps();
 
     for (int i = 0; i < nb; ++i) {
+#if defined(__AVX2__) && defined(__SSE__)
+        if (prefetch && i + 2 < nb) _mm_prefetch((const char *)(x + i + 2), _MM_HINT_T0);
+#endif
         const float dx = GGML_FP16_TO_FP32(x[i].d);
         uint32_t scales_l32;
         std::memcpy(&scales_l32, x[i].scales_l, sizeof(scales_l32));
