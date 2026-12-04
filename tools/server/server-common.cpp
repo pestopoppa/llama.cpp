@@ -10,6 +10,12 @@
 #include "server-common.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
+#if defined(__AVX512F__)
+#include <immintrin.h>
+#endif
 #include <array>
 #include <memory>
 #include <mutex>
@@ -494,10 +500,63 @@ std::string server_tokens::detokenize(const llama_context * ctx, bool special) c
     return common_detokenize(ctx, text_tokens, special);
 }
 
+// OPT-234: env-gated LLAMA_SERVER_LCP_FAST=1 vectorized token LCP scan (default OFF)
+static bool server_lcp_fast_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("LLAMA_SERVER_LCP_FAST");
+        v = (e && atoi(e) == 1) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+}
+
+static size_t server_tokens_lcp_fast(const llama_token * a, const llama_token * b, size_t n) {
+    size_t i = 0;
+#if defined(__AVX512F__)
+    for (; i + 64 <= n; i += 64) {
+        const __mmask16 m0 = _mm512_cmpeq_epi32_mask(_mm512_loadu_si512((const void *)(a + i)),      _mm512_loadu_si512((const void *)(b + i)));
+        const __mmask16 m1 = _mm512_cmpeq_epi32_mask(_mm512_loadu_si512((const void *)(a + i + 16)), _mm512_loadu_si512((const void *)(b + i + 16)));
+        const __mmask16 m2 = _mm512_cmpeq_epi32_mask(_mm512_loadu_si512((const void *)(a + i + 32)), _mm512_loadu_si512((const void *)(b + i + 32)));
+        const __mmask16 m3 = _mm512_cmpeq_epi32_mask(_mm512_loadu_si512((const void *)(a + i + 48)), _mm512_loadu_si512((const void *)(b + i + 48)));
+        if ((m0 & m1 & m2 & m3) != 0xFFFF) {
+            break; // locate exact mismatch in the 16-wide loop below
+        }
+    }
+    for (; i + 16 <= n; i += 16) {
+        const __m512i va = _mm512_loadu_si512((const void *)(a + i));
+        const __m512i vb = _mm512_loadu_si512((const void *)(b + i));
+        const __mmask16 m = _mm512_cmpeq_epi32_mask(va, vb);
+        if (m != 0xFFFF) {
+            return i + (size_t) __builtin_ctz(~(unsigned) m);
+        }
+    }
+#else
+    for (; i + 2 <= n; i += 2) {
+        uint64_t x, y;
+        memcpy(&x, a + i, 8);
+        memcpy(&y, b + i, 8);
+        if (x != y) {
+            break;
+        }
+    }
+#endif
+    for (; i < n; ++i) {
+        if (a[i] != b[i]) {
+            return i;
+        }
+    }
+    return n;
+}
+
 size_t server_tokens::get_common_prefix(const server_tokens & b) const {
     const size_t max_idx = std::min(tokens.size(), b.tokens.size());
 
     if (!has_mtmd) {
+        if (server_lcp_fast_enabled()) {
+            return server_tokens_lcp_fast(tokens.data(), b.tokens.data(), max_idx);
+        }
         for (size_t i = 0; i < max_idx; ++i) {
             if (tokens[i] == b.tokens[i]) {
                 continue;
