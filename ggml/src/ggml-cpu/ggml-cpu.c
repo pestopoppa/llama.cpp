@@ -3783,10 +3783,42 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
 
 // Android's libc implementation "bionic" does not support setting affinity
 #if defined(__gnu_linux__)
+// OPT-246: GGML_CPU_NUMA_PIN_ONCE=1 caches the last applied NUMA pin per thread
+// (key: thread_n, strategy, n_nodes, current_node) and skips the idempotent
+// pthread_setaffinity_np on subsequent graph computes.  The cache is invalidated
+// whenever the thread's affinity is changed elsewhere (clear/apply_affinity).
+static int ggml_cpu_numa_pin_once_enabled(void) {
+    static _Atomic int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_NUMA_PIN_ONCE");
+        v = (e != NULL && atoi(e) == 1) ? 1 : 0;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
+    }
+    return v;
+}
+static _Thread_local uint64_t ggml_numa_pin_key = 0; // 0 = not pinned / invalid
+static _Atomic uint64_t ggml_numa_pin_syscalls = 0;  // OPT-246 bench counter
+uint64_t ggml_cpu_numa_pin_syscall_count(void);
+uint64_t ggml_cpu_numa_pin_syscall_count(void) { return atomic_load(&ggml_numa_pin_syscalls); }
+
 static void set_numa_thread_affinity(int thread_n) {
     if (!ggml_is_numa()) {
         return;
     }
+
+    if (ggml_cpu_numa_pin_once_enabled()) {
+        const uint64_t key = 1ull
+            | ((uint64_t)(uint32_t)thread_n & 0xffffu) << 1
+            | ((uint64_t)g_state.numa.numa_strategy & 0xffu) << 17
+            | ((uint64_t)g_state.numa.n_nodes & 0xffffu) << 25
+            | ((uint64_t)g_state.numa.current_node & 0xffffu) << 41;
+        if (ggml_numa_pin_key == key) {
+            return;
+        }
+        ggml_numa_pin_key = key;
+    }
+    atomic_fetch_add_explicit(&ggml_numa_pin_syscalls, 1, memory_order_relaxed);
 
     int node_num;
     int rv;
@@ -3832,6 +3864,7 @@ static void clear_numa_thread_affinity(void) {
     if (!ggml_is_numa()) {
         return;
     }
+    ggml_numa_pin_key = 0; // OPT-246: invalidate cached pin
 
     size_t setsize = CPU_ALLOC_SIZE(g_state.numa.total_cpus);
 
@@ -5437,6 +5470,8 @@ static bool ggml_thread_apply_priority(int32_t prio) {
 static bool ggml_thread_apply_affinity(const bool * mask) {
     cpu_set_t cpuset;
     int err;
+
+    ggml_numa_pin_key = 0; // OPT-246: affinity changed, invalidate cached NUMA pin
 
     CPU_ZERO(&cpuset);
 
