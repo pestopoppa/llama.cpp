@@ -1906,8 +1906,7 @@ static void mul_mat_iq4_xs_r8_q8_k_zmm(int n, const void * vx, size_t bx, const 
                 // h64[ib] holds the 8 row scales twice -> 16 x int32 [s0..s7, s0..s7]
                 auto iscales512 = _mm512_cvtepi8_epi32(h64[ib]);
                 const __m256i * qs = (const __m256i *)iq4[ibl].qs + 4*ib;
-                {   // SW prefetch 8 super-blocks (~8.5 KiB) ahead; R8 row groups are contiguous, so this
-                    // runs into the next row group; prefetch is non-faulting past the end. 8 x 160 B covers 1088 B.
+                if (ibl + 8 < nbl) {
                     const char * pf = (const char *)(iq4 + ibl + 8) + 160*ib;
                     _mm_prefetch(pf, _MM_HINT_T0); _mm_prefetch(pf + 64, _MM_HINT_T0);
                 }
