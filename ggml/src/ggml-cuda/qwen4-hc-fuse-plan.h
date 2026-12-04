@@ -70,6 +70,9 @@ struct ggml_cuda_q4hc_anchor {
     const ggml_tensor * shexp = nullptr;
     bool                has_s1 = false;
     float               s1 = 1.0f, b1 = 0.0f, s2 = 1.0f, b2 = 0.0f;
+    // ---- Wave9D combine -> mix fold (GGML_HIP_Q4_COMBINE_MIX_FUSE)
+    const ggml_tensor * fold   = nullptr;  // MIX: the COMBINE anchor whose dst is this mix's x, deferred to this anchor
+    bool                folded = false;    // COMBINE: runs inside the mix anchor that consumes it (no own launch)
 };
 
 struct ggml_cuda_q4hc_plan {
@@ -79,6 +82,7 @@ struct ggml_cuda_q4hc_plan {
     std::unordered_map<const ggml_tensor *, std::vector<const ggml_tensor *>> scratch;   // anchor -> elided nodes whose memory it writes
     int n_unsafe = 0;
     int n_mix = 0, n_combine = 0;
+    int n_fold = 0;
 };
 
 struct ggml_cuda_q4hc_opts {
@@ -88,6 +92,7 @@ struct ggml_cuda_q4hc_opts {
     bool    combine  = true;
     bool    allow_q8 = true;
     int64_t max_t    = 8;
+    bool    fold     = false;  // Wave9D
 };
 
 namespace ggml_q4hc_detail {
@@ -458,6 +463,56 @@ inline bool combine_safe(const q4_ctx & c, const ggml_cuda_q4hc_plan & plan, con
     return true;
 }
 
+// ------------------------------------------------------------------------------------------------- Wave9D fold
+// A plain (non-MoE) T == 1 COMBINE anchor C whose dst is exactly the x of a later MIX anchor M (R == 256: the
+// k_q4hc_mix8 shape) is deferred into M: k_q4hc_cmix8 builds x in registers from res / bo / inj and stores it to
+// C's dst itself. Sound iff
+//   F1 every node strictly between C and M is elided by this plan or a no-op view: nothing runs in that window, so
+//      nothing reads C's dst before M writes it, and nothing writes res / bo / inj before M reads them
+//      (C's own inputs were already proven intact up to C by combine_safe);
+//   F2 (addresses) res / bo / inj do not overlap any memory M writes while other blocks may still read them: the mix
+//      dst, lo (merged: the whole down_inject SCALE), xn. (x == C dst vs lo / xn / dst is bind_mix's rx check;
+//      C dst vs bo / inj and the exact-alias res rule are combine_safe's.)
+// Consumers of C's dst after M (next combine's residual, layer_inp, h_nextn) see the value M stored.
+// check_addresses=false (graph_optimize): F1 only, so ggml_cuda_q4hc_add_alloc_deps keeps res / bo / inj alive to M.
+inline void fold_combines(const q4_ctx & c, ggml_cuda_q4hc_plan & plan, bool check_addresses) {
+    plan.n_fold = 0;
+    if (!c.opts.fold) return;
+    for (auto & kv : plan.anchors) {
+        const ggml_tensor *     m  = kv.first;
+        ggml_cuda_q4hc_anchor & an = kv.second;
+        if (an.kind != Q4HC_MIX || an.T != 1 || an.R != 256) continue;
+        auto ic = plan.anchors.find(an.x);
+        if (ic == plan.anchors.end() || ic->second.kind != Q4HC_COMBINE || ic->second.folded) continue;
+        const ggml_cuda_q4hc_anchor & cn = ic->second;
+        const ggml_tensor * cd = ic->first;
+        if (cn.experts || cn.T != 1 || cn.E != an.E || cn.H != an.H || !ggml_is_contiguous(cd)) continue;
+        if (cn.inj->nb[0] != sizeof(float)) continue;
+        const int cpos = c.pos.at(cd), mpos = c.pos.at(m);
+        if (cpos >= mpos) continue;
+        bool ok = true;  // F1
+        for (int i = cpos + 1; i < mpos && ok; ++i) {
+            const ggml_tensor * n = c.graph->nodes[i];
+            ok = plan.skip.count(n) || is_noop(n);
+        }
+        if (!ok) continue;
+        if (check_addresses) {  // F2
+            if (!an.lo || !an.xn || !m->data) continue;
+            const size_t lo_n = (size_t) (an.lo_ld * (an.T - 1) + (an.merged ? an.lo_ld : an.Rout)) * sizeof(float);
+            const region w[3] = { reg(m), { (const char *) an.lo, lo_n },
+                                  { (const char *) an.xn, (size_t) (an.E * an.H * an.T) * sizeof(float) } };
+            for (const ggml_tensor * x : { cn.res, cn.bo, cn.inj }) {
+                if (!x->data) { ok = false; break; }
+                for (const region & r : w) ok = ok && !ovl(reg(x), r);
+            }
+            if (!ok) continue;
+        }
+        an.fold          = cd;
+        ic->second.folded = true;
+        plan.n_fold++;
+    }
+}
+
 } // namespace ggml_q4hc_detail
 
 // Build the plan for one graph evaluation. `cgraph` may be a scheduler split view of a larger graph.
@@ -466,7 +521,7 @@ inline void ggml_cuda_q4hc_plan_build(const ggml_cgraph * cgraph, const ggml_cud
                                       bool check_addresses = true) {
     using namespace ggml_q4hc_detail;
     plan.skip.clear(); plan.anchors.clear(); plan.chains.clear(); plan.scratch.clear();
-    plan.n_unsafe = 0; plan.n_mix = 0; plan.n_combine = 0;
+    plan.n_unsafe = 0; plan.n_mix = 0; plan.n_combine = 0; plan.n_fold = 0;
     bool any = false;  // cheap pre-check: only qwen4exp-style graphs carry MEAN_D1
     for (int i = 0; i < cgraph->n_nodes && !any; ++i) any = cgraph->nodes[i]->op == GGML_OP_MEAN_D1;
     if (!any) return;
@@ -500,7 +555,10 @@ inline void ggml_cuda_q4hc_plan_build(const ggml_cgraph * cgraph, const ggml_cud
             return;
         }
     }
-    if (!check_addresses) return;
+    if (!check_addresses) {
+        fold_combines(c, plan, false);
+        return;
+    }
     // rules 3-5 to a fixed point
     for (bool changed = true; changed;) {
         changed = false;
@@ -521,4 +579,5 @@ inline void ggml_cuda_q4hc_plan_build(const ggml_cgraph * cgraph, const ggml_cud
             changed = true;
         }
     }
+    fold_combines(c, plan, true);
 }
