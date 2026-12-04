@@ -1,14 +1,17 @@
 #include "mtmd-audio.h"
 
 #define _USE_MATH_DEFINES // for M_PI
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
 #include <vector>
 #include <fstream>
 #include <algorithm>
 #include <functional>
+#include <memory>
 
 // some of the code here is copied from whisper.cpp
 
@@ -270,6 +273,258 @@ static void ifft(const mtmd_audio_cache & cache, float * in, int N, float * out)
     fft_impl<true, false>(cache, in, N, out);
 }
 
+// OPT-310: env-gated MTMD_CPU_AUDIO_FFT_MEL_FAST=1 (default OFF).
+//   - mixed-radix (4/2/3/5/generic) real FFT via N/2-point complex FFT, replacing the
+//     radix-2 recursion with O(N^2) odd-length DFT leaves (e.g. N=400 -> 16x 25-point DFT)
+//   - sparse mel projection: per mel row, skip whole 4-bin groups that are exactly zero
+//     (same group order/expression as the dense loop -> bit-identical mel sums; dense
+//     fallback when the spectrum contains non-finite values)
+static std::atomic<int> g_mtmd_audio_fft_mel_fast{-1};
+
+static bool mtmd_audio_fft_mel_fast_enabled() {
+    int v = g_mtmd_audio_fft_mel_fast.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = std::getenv("MTMD_CPU_AUDIO_FFT_MEL_FAST");
+        v = (e != nullptr && std::strcmp(e, "1") == 0) ? 1 : 0;
+        g_mtmd_audio_fft_mel_fast.store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+}
+
+namespace {
+
+// FFT arithmetic is carried in double: the float output then differs from the reference DFT
+// only by the final rounding, keeping the log-mel result within ~1e-6 of the dense path
+struct mtmd_cpx {
+    double r;
+    double i;
+};
+
+static inline mtmd_cpx mtmd_cmul(mtmd_cpx a, mtmd_cpx b) {
+    return { a.r * b.r - a.i * b.i, a.r * b.i + a.i * b.r };
+}
+
+// forward real FFT of even length N computed through an N/2-point mixed-radix complex FFT
+struct mtmd_rfft_plan {
+    int                   N  = 0;
+    int                   N2 = 0;
+    int                   max_p = 0;
+    std::vector<int>      factors;  // (p, m) pairs
+    std::vector<mtmd_cpx> tw;       // exp(-2*pi*i*k/N2), k < N2
+    std::vector<mtmd_cpx> rtw;      // exp(-2*pi*i*k/N),  k <= N2
+
+    bool init(int n) {
+        if (n < 4 || (n & 1)) {
+            return false;
+        }
+        N  = n;
+        N2 = n / 2;
+        factors.clear();
+        int rem = N2;
+        int p   = 4;
+        while (rem > 1) {
+            while (rem % p != 0) {
+                switch (p) {
+                    case 4:  p = 2; break;
+                    case 2:  p = 3; break;
+                    case 3:  p = 5; break;
+                    default: p += 2; break;
+                }
+                if (p * p > rem) {
+                    p = rem;
+                }
+            }
+            rem /= p;
+            factors.push_back(p);
+            factors.push_back(rem);
+            max_p = std::max(max_p, p);
+        }
+        if (factors.empty()) {  // N2 == 1 cannot happen for n >= 4
+            return false;
+        }
+        tw.resize(N2);
+        for (int k = 0; k < N2; ++k) {
+            const double t = -2.0 * M_PI * double(k) / double(N2);
+            tw[k] = { std::cos(t), std::sin(t) };
+        }
+        rtw.resize(N2 + 1);
+        for (int k = 0; k <= N2; ++k) {
+            const double t = -2.0 * M_PI * double(k) / double(N);
+            rtw[k] = { std::cos(t), std::sin(t) };
+        }
+        return true;
+    }
+
+    void bfly2(mtmd_cpx * F, int fstride, int m) const {
+        for (int k = 0; k < m; ++k) {
+            const mtmd_cpx t = mtmd_cmul(F[k + m], tw[k * fstride]);
+            F[k + m] = { F[k].r - t.r, F[k].i - t.i };
+            F[k]     = { F[k].r + t.r, F[k].i + t.i };
+        }
+    }
+
+    void bfly3(mtmd_cpx * F, int fstride, int m) const {
+        const double hs = -0.86602540378443864676;  // -sin(2*pi/3)
+        for (int k = 0; k < m; ++k) {
+            const mtmd_cpx s0 = F[k];
+            const mtmd_cpx s1 = mtmd_cmul(F[k + m],     tw[k * fstride]);
+            const mtmd_cpx s2 = mtmd_cmul(F[k + 2 * m], tw[2 * k * fstride]);
+            const mtmd_cpx t  = { s1.r + s2.r, s1.i + s2.i };
+            const mtmd_cpx d  = { (s1.r - s2.r) * hs, (s1.i - s2.i) * hs };  // * (-i*sin) applied below
+            const mtmd_cpx c  = { s0.r - 0.5 * t.r, s0.i - 0.5 * t.i };
+            F[k]         = { s0.r + t.r, s0.i + t.i };
+            // i*d = (-d.i, d.r)
+            F[k + m]     = { c.r - d.i, c.i + d.r };
+            F[k + 2 * m] = { c.r + d.i, c.i - d.r };
+        }
+    }
+
+    void bfly4(mtmd_cpx * F, int fstride, int m) const {
+        for (int k = 0; k < m; ++k) {
+            const mtmd_cpx s0 = F[k];
+            const mtmd_cpx s1 = mtmd_cmul(F[k + m],     tw[k * fstride]);
+            const mtmd_cpx s2 = mtmd_cmul(F[k + 2 * m], tw[2 * k * fstride]);
+            const mtmd_cpx s3 = mtmd_cmul(F[k + 3 * m], tw[3 * k * fstride]);
+            const mtmd_cpx a0 = { s0.r + s2.r, s0.i + s2.i };
+            const mtmd_cpx a1 = { s0.r - s2.r, s0.i - s2.i };
+            const mtmd_cpx a2 = { s1.r + s3.r, s1.i + s3.i };
+            const mtmd_cpx a3 = { s1.r - s3.r, s1.i - s3.i };
+            F[k]         = { a0.r + a2.r, a0.i + a2.i };
+            F[k + 2 * m] = { a0.r - a2.r, a0.i - a2.i };
+            // -i*a3 = (a3.i, -a3.r)
+            F[k + m]     = { a1.r + a3.i, a1.i - a3.r };
+            F[k + 3 * m] = { a1.r - a3.i, a1.i + a3.r };
+        }
+    }
+
+    void bfly5(mtmd_cpx * F, int fstride, int m) const {
+        const double ya = 0.30901699437494742410;   //  cos(2*pi/5)
+        const double yb = -0.80901699437494742410;  //  cos(4*pi/5)
+        const double sa = 0.95105651629515357212;   //  sin(2*pi/5)
+        const double sb = 0.58778525229247312917;   //  sin(4*pi/5)
+        for (int k = 0; k < m; ++k) {
+            const mtmd_cpx s0 = F[k];
+            const mtmd_cpx s1 = mtmd_cmul(F[k + m],     tw[k * fstride]);
+            const mtmd_cpx s2 = mtmd_cmul(F[k + 2 * m], tw[2 * k * fstride]);
+            const mtmd_cpx s3 = mtmd_cmul(F[k + 3 * m], tw[3 * k * fstride]);
+            const mtmd_cpx s4 = mtmd_cmul(F[k + 4 * m], tw[4 * k * fstride]);
+            const mtmd_cpx t7  = { s1.r + s4.r, s1.i + s4.i };
+            const mtmd_cpx t10 = { s1.r - s4.r, s1.i - s4.i };
+            const mtmd_cpx t8  = { s2.r + s3.r, s2.i + s3.i };
+            const mtmd_cpx t9  = { s2.r - s3.r, s2.i - s3.i };
+            const mtmd_cpx c1 = { s0.r + ya * t7.r + yb * t8.r, s0.i + ya * t7.i + yb * t8.i };
+            const mtmd_cpx c2 = { s0.r + yb * t7.r + ya * t8.r, s0.i + yb * t7.i + ya * t8.i };
+            const mtmd_cpx d1 = { sa * t10.r + sb * t9.r, sa * t10.i + sb * t9.i };
+            const mtmd_cpx d2 = { sb * t10.r - sa * t9.r, sb * t10.i - sa * t9.i };
+            F[k]         = { s0.r + t7.r + t8.r, s0.i + t7.i + t8.i };
+            // c - i*d = (c.r + d.i, c.i - d.r); c + i*d = (c.r - d.i, c.i + d.r)
+            F[k + m]     = { c1.r + d1.i, c1.i - d1.r };
+            F[k + 4 * m] = { c1.r - d1.i, c1.i + d1.r };
+            F[k + 2 * m] = { c2.r + d2.i, c2.i - d2.r };
+            F[k + 3 * m] = { c2.r - d2.i, c2.i + d2.r };
+        }
+    }
+
+    void bfly_generic(mtmd_cpx * F, int fstride, int m, int p, mtmd_cpx * scratch) const {
+        for (int u = 0; u < m; ++u) {
+            for (int q1 = 0; q1 < p; ++q1) {
+                scratch[q1] = F[u + q1 * m];
+            }
+            for (int q1 = 0; q1 < p; ++q1) {
+                const int k     = u + q1 * m;
+                int       twidx = 0;
+                mtmd_cpx  acc   = scratch[0];
+                for (int q = 1; q < p; ++q) {
+                    twidx += fstride * k;
+                    twidx %= N2;
+                    const mtmd_cpx t = mtmd_cmul(scratch[q], tw[twidx]);
+                    acc.r += t.r;
+                    acc.i += t.i;
+                }
+                F[k] = acc;
+            }
+        }
+    }
+
+    // in: interleaved complex (re, im) floats, element stride fstride
+    void work(mtmd_cpx * F, const float * in, int fstride, const int * fac, mtmd_cpx * scratch) const {
+        const int p = fac[0];
+        const int m = fac[1];
+        if (m == 1) {
+            for (int j = 0; j < p; ++j) {
+                F[j] = { in[2 * (j * fstride) + 0], in[2 * (j * fstride) + 1] };
+            }
+        } else {
+            for (int j = 0; j < p; ++j) {
+                work(F + j * m, in + 2 * (j * fstride), fstride * p, fac + 2, scratch);
+            }
+        }
+        switch (p) {
+            case 2:  bfly2(F, fstride, m); break;
+            case 3:  bfly3(F, fstride, m); break;
+            case 4:  bfly4(F, fstride, m); break;
+            case 5:  bfly5(F, fstride, m); break;
+            default: bfly_generic(F, fstride, m, p, scratch); break;
+        }
+    }
+
+    // in: N real samples; Z: N2 complex scratch; scratch: max_p complex
+    // out: bins 0..N2 as interleaved (re, im)
+    void forward(const float * in, mtmd_cpx * Z, mtmd_cpx * scratch, float * out) const {
+        // view real input pairs (x[2n], x[2n+1]) as complex z[n]
+        work(Z, in, 1, factors.data(), scratch);
+        for (int k = 0; k <= N2; ++k) {
+            const mtmd_cpx a  = Z[k == N2 ? 0 : k];
+            const mtmd_cpx zb = Z[k == 0 ? 0 : N2 - k];
+            const mtmd_cpx b  = { zb.r, -zb.i };  // conj
+            const mtmd_cpx e  = { 0.5 * (a.r + b.r), 0.5 * (a.i + b.i) };
+            // (a - b) / (2i) = 0.5 * (d.i, -d.r)
+            const mtmd_cpx o  = { 0.5 * (a.i - b.i), -0.5 * (a.r - b.r) };
+            const mtmd_cpx wo = mtmd_cmul(rtw[k], o);
+            out[2 * k + 0] = float(e.r + wo.r);
+            out[2 * k + 1] = float(e.i + wo.i);
+        }
+    }
+};
+
+// per-mel-row [g_begin, g_end) span of 4-bin groups (k = 4*g) containing nonzero filter weights
+struct mtmd_mel_spans {
+    std::vector<int> g_begin;
+    std::vector<int> g_end;
+
+    void init(const mtmd_audio_mel_filters & filters, int64_t n_mel, int64_t n_fft_bins) {
+        g_begin.assign(n_mel, 0);
+        g_end.assign(n_mel, 0);
+        const int64_t n_groups = n_fft_bins >= 4 ? (n_fft_bins - 4) / 4 + 1 : 0;  // groups with k < n_fft_bins - 3
+        for (int64_t j = 0; j < n_mel; ++j) {
+            const float * row = filters.data.data() + size_t(j) * size_t(n_fft_bins);
+            int64_t gb = -1;
+            int64_t ge = -1;
+            for (int64_t g = 0; g < n_groups; ++g) {
+                const float * w = row + 4 * g;
+                if (w[0] != 0.0f || w[1] != 0.0f || w[2] != 0.0f || w[3] != 0.0f) {
+                    if (gb < 0) {
+                        gb = g;
+                    }
+                    ge = g + 1;
+                }
+            }
+            if (gb >= 0) {
+                g_begin[j] = (int) gb;
+                g_end[j]   = (int) ge;
+            }
+        }
+    }
+};
+
+struct mtmd_audio_fast_ctx {
+    bool            has_fft = false;
+    mtmd_rfft_plan  fft;
+    mtmd_mel_spans  spans;
+};
+
+}  // namespace
+
 struct filter_params {
     int64_t n_mel;
     int64_t n_fft_bins;
@@ -294,9 +549,17 @@ static void log_mel_spectrogram_worker_thread(int                        ith,
                                               int                        n_threads,
                                               const filter_params &      params,
                                               const mtmd_audio_cache &   cache,
-                                              mtmd_audio_mel &           out) {
+                                              mtmd_audio_mel &           out,
+                                              const mtmd_audio_fast_ctx * fast) {
     std::vector<float> fft_in(frame_size * 2, 0.0);
     std::vector<float> fft_out(frame_size * 2 * 2 * 2);
+    std::vector<mtmd_cpx> fast_z;
+    std::vector<mtmd_cpx> fast_scratch;
+    const bool use_fast_fft = fast != nullptr && fast->has_fft && fast->fft.N == frame_size;
+    if (use_fast_fft) {
+        fast_z.resize(fast->fft.N2);
+        fast_scratch.resize(std::max(1, fast->fft.max_p));
+    }
 
     int64_t n_fft_bins = params.n_fft_bins;
     int64_t i = ith;
@@ -306,6 +569,8 @@ static void log_mel_spectrogram_worker_thread(int                        ith,
     // make sure n_fft == 1 + (WHISPER_N_FFT / 2), bin_0 to bin_nyquist
     GGML_ASSERT(n_fft_bins == 1 + (frame_size / 2));
     GGML_ASSERT(cache.sin_vals.size() == cache.cos_vals.size());
+    // first k past the last full 4-bin group (k < n_fft_bins - 3), i.e. start of the scalar remainder
+    const int k_dense_end = n_fft_bins >= 4 ? int(((n_fft_bins - 4) / 4 + 1) * 4) : 0;
     // calculate FFT only when fft_in are not all zero
     for (; i < std::min((int64_t)(n_samples / frame_step + 1), out.n_len); i += n_threads) {
         const int64_t offset = i * frame_step;
@@ -322,7 +587,11 @@ static void log_mel_spectrogram_worker_thread(int                        ith,
         }
 
         // FFT
-        fft(cache, fft_in.data(), frame_size, fft_out.data());
+        if (use_fast_fft) {
+            fast->fft.forward(fft_in.data(), fast_z.data(), fast_scratch.data(), fft_out.data());
+        } else {
+            fft(cache, fft_in.data(), frame_size, fft_out.data());
+        }
 
         // Calculate modulus^2 (power) or modulus (magnitude)
         for (int j = 0; j < n_fft_bins; j++) {
@@ -330,12 +599,27 @@ static void log_mel_spectrogram_worker_thread(int                        ith,
             fft_out[j] = params.use_magnitude ? sqrtf(power) : power;
         }
 
+        // sparse mel path: zero 4-bin groups contribute exactly 0 to sum only for finite spectra
+        bool use_spans = false;
+        if (fast != nullptr) {
+            use_spans = true;
+            for (int j = 0; j < n_fft_bins; j++) {
+                if (!std::isfinite(fft_out[j])) {
+                    use_spans = false;
+                    break;
+                }
+            }
+        }
+
         // mel spectrogram
         for (int64_t j = 0; j < out.n_mel; j++) {
             double sum = 0.0;
             // unroll loop (suggested by GH user @lunixbochs)
+            // dense: all groups with k < n_fft_bins - 3; sparse: only the row's nonzero group span
+            const int k_beg = use_spans ? 4 * fast->spans.g_begin[j] : 0;
+            const int k_end = use_spans ? 4 * fast->spans.g_end[j] : k_dense_end;
             int k = 0;
-            for (k = 0; k < n_fft_bins - 3; k += 4) {
+            for (k = k_beg; k < k_end; k += 4) {
                 size_t idx = size_t(j) * size_t(n_fft_bins) + size_t(k);
                 sum +=
                         fft_out[k + 0] * filters.data[idx + 0] +
@@ -343,6 +627,7 @@ static void log_mel_spectrogram_worker_thread(int                        ith,
                         fft_out[k + 2] * filters.data[idx + 2] +
                         fft_out[k + 3] * filters.data[idx + 3];
             }
+            k = k_dense_end;
             // handle n_fft remainder
             for (; k < n_fft_bins; k++) {
                 sum += fft_out[k] * filters.data[(size_t)j * n_fft_bins + k];
@@ -459,17 +744,27 @@ static bool log_mel_spectrogram(
     }
     out.data.resize(total_size);
 
+    std::unique_ptr<mtmd_audio_fast_ctx> fast;
+    if (mtmd_audio_fft_mel_fast_enabled() &&
+        cache.filters.n_mel == params.n_mel &&
+        cache.filters.data.size() == size_t(params.n_mel) * size_t(params.n_fft_bins)) {
+        fast = std::make_unique<mtmd_audio_fast_ctx>();
+        fast->has_fft = fast->fft.init(frame_size);
+        fast->spans.init(cache.filters, params.n_mel, params.n_fft_bins);
+    }
+
     {
         std::vector<std::thread> workers(n_threads - 1);
         for (int iw = 0; iw < n_threads - 1; ++iw) {
             workers[iw] =
                 std::thread(log_mel_spectrogram_worker_thread, iw + 1, hann, std::cref(samples_padded), n_samples,
-                            frame_size, frame_step, n_threads, std::cref(params), std::cref(cache), std::ref(out));
+                            frame_size, frame_step, n_threads, std::cref(params), std::cref(cache), std::ref(out),
+                            (const mtmd_audio_fast_ctx *) fast.get());
         }
 
         // main thread
         log_mel_spectrogram_worker_thread(0, hann, samples_padded, n_samples, frame_size, frame_step, n_threads, params,
-                                          cache, out);
+                                          cache, out, fast.get());
         for (int iw = 0; iw < n_threads - 1; ++iw) {
             workers[iw].join();
         }
