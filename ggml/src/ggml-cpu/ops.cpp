@@ -7011,6 +7011,23 @@ static inline float ggml_cpu_e4m3_to_fp32(uint8_t x) {
     return result;
 }
 
+
+#if defined(__AVX512F__)
+static bool ggml_cpu_engram_avx512_enabled() {
+    static const bool enabled = [] { const char * s = getenv("GGML_CPU_ENGRAM_AVX512"); return s && strcmp(s, "1") == 0; }();
+    return enabled;
+}
+
+struct ggml_cpu_e4m3_lut {
+    float values[256];
+    ggml_cpu_e4m3_lut() {
+        for (int i = 0; i < 256; ++i) {
+            values[i] = (i & 0x7f) == 0x7f ? 0.0f : ggml_cpu_e4m3_to_fp32((uint8_t) i);
+        }
+    }
+};
+#endif
+
 #ifdef GGML_CPU_PROF
 //
 // gather_rows_e4m3_e8m0 profiling. Contract and levels: ggml-cpu.h.
@@ -7370,10 +7387,19 @@ void ggml_compute_forward_gather_rows_e4m3_e8m0(
 
             const uint8_t * c = codes + ib*32;
 
-            // AVX2/AVX-512 would replace this inner loop with a table lookup of the
-            // 256 E4M3 codes (a 1 KiB f32 LUT, gathered 8/16 lanes at a time) and a
-            // broadcast multiply by d. Left scalar here: the vectorized form is a
-            // champion lever to be measured, not asserted.
+#if defined(__AVX512F__)
+            if (ggml_cpu_engram_avx512_enabled()) {
+                static const ggml_cpu_e4m3_lut lut;
+                const __m512 scale = _mm512_set1_ps(d);
+                for (int j = 0; j < 32; j += 16) {
+                    const __m512i idx = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *) (c + j)));
+                    const __m512 values = _mm512_i32gather_ps(idx, lut.values, 4);
+                    const __mmask16 valid = _mm512_cmpneq_epi32_mask(_mm512_and_si512(idx, _mm512_set1_epi32(0x7f)), _mm512_set1_epi32(0x7f));
+                    _mm512_storeu_ps(o + j, _mm512_maskz_mov_ps(valid, _mm512_mul_ps(values, scale)));
+                }
+                continue;
+            }
+#endif
             for (int j = 0; j < 32; ++j) {
                 // NaN guard: E4M3 codes 0x7F and 0xFF are the only NaN patterns
                 o[j] = (c[j] & 0x7F) == 0x7F ? 0.0f : ggml_cpu_e4m3_to_fp32(c[j])*d;
@@ -18322,6 +18348,23 @@ static void ggml_compute_forward_fwht_f32(const ggml_compute_params * params, gg
 #endif
 #else
         const int step = n;
+#endif
+#if defined(__AVX512F__) && defined(GGML_SIMD)
+        static const bool fwht_avx512 = [] { const char * s = getenv("GGML_CPU_FWHT_AVX512"); return s && strcmp(s, "1") == 0; }();
+        if (fwht_avx512 && step == 16 && n >= 16) {
+            const __m512i lane = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+            for (int64_t i = 0; i < n; i += 16) {
+                __m512 x = _mm512_loadu_ps(dst_row + i);
+                for (int bit = 1; bit <= 8; bit <<= 1) {
+                    const __m512i mask = _mm512_set1_epi32(bit);
+                    const __m512 u = _mm512_permutexvar_ps(_mm512_andnot_si512(mask, lane), x);
+                    const __m512 v = _mm512_permutexvar_ps(_mm512_or_si512(lane, mask), x);
+                    const __mmask16 upper = _mm512_test_epi32_mask(lane, mask);
+                    x = _mm512_mask_sub_ps(_mm512_add_ps(u, v), upper, u, v);
+                }
+                _mm512_storeu_ps(dst_row + i, x);
+            }
+        } else
 #endif
         for (int64_t len = 1; len < step && len < n; len <<= 1) {
             for (int64_t i = 0; i < n; i += 2 * len) {
