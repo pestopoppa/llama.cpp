@@ -8631,11 +8631,18 @@ static int ggml_cpu_gemma4_post_match(const struct ggml_cgraph * cgraph, int nod
         ((g->flags | m->flags) & (GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR)) != 0 ||
         ggml_cpu_node_conv_skipped(g) || ggml_cpu_node_conv_skipped(m) ||
         x->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 || g->type != GGML_TYPE_F32 || m->type != GGML_TYPE_F32 ||
-        x->data == NULL || b->data == NULL || m->data == NULL ||
+        x->data == NULL || b->data == NULL || g->data == NULL || m->data == NULL ||
+        g->view_src != NULL ||
         !ggml_are_same_shape(x, m) || !ggml_are_same_shape(g, m) || !ggml_can_repeat(b, m) || b->ne[0] != m->ne[0] ||
         x->nb[0] != sizeof(float) || b->nb[0] != sizeof(float) || m->nb[0] != sizeof(float) ||
-        !ggml_is_contiguous_rows(x) || !ggml_is_contiguous_rows(m) ||
-        ggml_cpu_mm_ranges_overlap(m, x) || ggml_cpu_mm_ranges_overlap(m, b)) {
+        !ggml_is_contiguous_rows(x) || !ggml_is_contiguous_rows(g) || !ggml_is_contiguous_rows(m) ||
+        !ggml_cpu_add_rms_alias_ok(g, x) || ggml_cpu_mm_ranges_overlap(g, b) ||
+        !ggml_cpu_add_rms_alias_ok(g, m) || !ggml_cpu_add_rms_alias_ok(m, x) || ggml_cpu_mm_ranges_overlap(m, b)) {
+        return 0;
+    }
+    if ((g->data == x->data && memcmp(g->nb, x->nb, sizeof(g->nb)) != 0) ||
+        (g->data == m->data && memcmp(g->nb, m->nb, sizeof(g->nb)) != 0) ||
+        (m->data == x->data && memcmp(m->nb, x->nb, sizeof(m->nb)) != 0)) {
         return 0;
     }
     return k - node_n;

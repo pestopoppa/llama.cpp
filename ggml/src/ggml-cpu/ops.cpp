@@ -3660,10 +3660,14 @@ void ggml_compute_forward_gelu_mul_fused(const ggml_compute_params * params, ggm
         const float * br = (const float *) ((const char *) b->data + (i1 % b->ne[1]) * b->nb[1] +
                                             (i2 % b->ne[2]) * b->nb[2] + (i3 % b->ne[3]) * b->nb[3]);
         float * yr = (float *) ((char *) mul->data + i1 * mul->nb[1] + i2 * mul->nb[2] + i3 * mul->nb[3]);
+        float * gr = (float *) ((char *) gelu->data + i1 * gelu->nb[1] + i2 * gelu->nb[2] + i3 * gelu->nb[3]);
         for (int64_t c0 = 0; c0 < nc; c0 += 256) {
             const int n = (int) MIN((int64_t) 256, nc - c0);
 #if defined(__AVX512F__) && defined(__AVX512DQ__) && defined(GGML_GELU_FP16) && defined(GGML_GELU_QUICK_FP16)
             ggml_vec_gelu_f32_avx512(n, tmp, xr + c0);
+            if (gelu->data != mul->data) {
+                memcpy(gr + c0, tmp, n * sizeof(float));
+            }
             int i = 0;
             for (; i + 16 <= n; i += 16) {
                 _mm512_storeu_ps(yr + c0 + i, _mm512_mul_ps(_mm512_loadu_ps(tmp + i), _mm512_loadu_ps(br + c0 + i)));
@@ -3673,6 +3677,9 @@ void ggml_compute_forward_gelu_mul_fused(const ggml_compute_params * params, ggm
             }
 #else
             ggml_vec_gelu_f32(n, tmp, xr + c0);
+            if (gelu->data != mul->data) {
+                memcpy(gr + c0, tmp, n * sizeof(float));
+            }
             for (int i = 0; i < n; ++i) {
                 yr[c0 + i] = tmp[i] * br[c0 + i];
             }
