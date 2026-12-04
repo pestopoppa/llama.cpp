@@ -709,6 +709,54 @@ static inline __m128i get_scale_shuffle(int i) {
 }
 #endif
 
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+#define GGML_OPT100_KQ_ZMM 1
+#include <stdlib.h>
+// OPT-100: env-gated GGML_CPU_VEC_DOT_KQ_ZMM=1 AVX-512 VNNI path for Q6_K x Q8_K
+// (Q4_K variant measured 1.04-1.17x, below the 1.20x bar, so not kept).
+// Lane m of each ZMM folds onto AVX2 lane m%8, so the int32 sumi is identical -> bit-exact.
+static int ggml_opt100_kq_zmm_enabled(void) {
+    static volatile int cached = -1;
+    int v = cached;
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_VEC_DOT_KQ_ZMM");
+        v = (e && atoi(e) == 1) ? 1 : 0;
+        cached = v;
+    }
+    return v;
+}
+
+static inline __m256i ggml_opt100_fold(__m512i v) {
+    return _mm256_add_epi32(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64(v, 1));
+}
+
+static inline __m256i ggml_opt100_q6k_sumi(const uint8_t * GGML_RESTRICT ql, const uint8_t * GGML_RESTRICT qh, const int8_t * GGML_RESTRICT q8, const int8_t * scales) {
+    const __m512i m15 = _mm512_set1_epi8(15);
+    const __m512i m3  = _mm512_set1_epi8(3);
+    const __m512i m48 = _mm512_set1_epi8(48);
+    const __m512i sc = _mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)scales));
+    const __m512i ix0 = _mm512_set_epi32(3,3,3,3, 2,2,2,2, 1,1,1,1, 0,0,0,0);
+    const __m512i four = _mm512_set1_epi32(4);
+    __m512i sumi = _mm512_setzero_si512();
+    for (int j = 0; j < 2; ++j) {
+        const __m512i bits = _mm512_loadu_si512((const void *)(ql + 64*j));
+        const __m256i h = _mm256_loadu_si256((const __m256i *)(qh + 32*j));
+        const __m512i H = _mm512_inserti64x4(_mm512_castsi256_si512(h), _mm256_srli_epi16(h, 2), 1);
+        const __m512i X = _mm512_or_si512(_mm512_and_si512(bits, m15), _mm512_slli_epi16(_mm512_and_si512(H, m3), 4));
+        const __m512i Y = _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(bits, 4), m15), _mm512_and_si512(H, m48));
+        const __m512i q8x = _mm512_loadu_si512((const void *)(q8 + 128*j));
+        const __m512i q8y = _mm512_loadu_si512((const void *)(q8 + 128*j + 64));
+        const __m512i dx = _mm512_dpbusd_epi32(_mm512_setzero_si512(), X, q8x);
+        const __m512i dy = _mm512_dpbusd_epi32(_mm512_setzero_si512(), Y, q8y);
+        const __m512i ixx = _mm512_add_epi32(ix0, _mm512_set1_epi32(8*j));
+        const __m512i sx = _mm512_permutexvar_epi32(ixx, sc);
+        const __m512i sy = _mm512_permutexvar_epi32(_mm512_add_epi32(ixx, four), sc);
+        sumi = _mm512_add_epi32(sumi, _mm512_add_epi32(_mm512_mullo_epi32(dx, sx), _mm512_mullo_epi32(dy, sy)));
+    }
+    return ggml_opt100_fold(sumi);
+}
+#endif
+
 void ggml_vec_dot_q1_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     const int qk = QK1_0;
     const int nb = n / qk;
@@ -3381,6 +3429,9 @@ void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
     const __m256i m15 = _mm256_set1_epi8(15);
 
     __m256 acc = _mm256_setzero_ps();
+#ifdef GGML_OPT100_KQ_ZMM
+    const int use_zmm = ggml_opt100_kq_zmm_enabled();
+#endif
 
     for (int i = 0; i < nb; ++i) {
 
@@ -3399,6 +3450,11 @@ void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
         int is = 0;
 
+#ifdef GGML_OPT100_KQ_ZMM
+        if (use_zmm) {
+            sumi = ggml_opt100_q6k_sumi(q4, qh, q8, x[i].scales);
+        } else
+#endif
         for (int j = 0; j < QK_K/128; ++j) {
             const __m256i q4bits1 = _mm256_loadu_si256((const __m256i*)q4); q4 += 32;
             const __m256i q4bits2 = _mm256_loadu_si256((const __m256i*)q4); q4 += 32;
