@@ -4700,6 +4700,15 @@ static void ggml_cuda_mul_mat_q8_mf6(ggml_backend_cuda_context & ctx, const ggml
         const int32_t * aq = nullptr;
         const float   * ad = nullptr;
         if (nosk_preq_en && ggml_cuda_q8_m1_preq_ensure(ctx, src1->data, nblk, 1, 0u, &aq, &ad, nullptr, allow_launch)) {
+            if (!allow_launch) {
+                // WAVE 7C-R3 witness: a below-PREQ_MIN_MB GEMV (e.g. 2048x4096 out-proj) consumed a producer-emitted
+                // {aq, ad} (GDN sub-layer / attention gate / norm epilogue) instead of inline re-quantization.
+                static std::atomic<bool> logged{false};
+                if (!logged.exchange(true, std::memory_order_relaxed)) {
+                    GGML_LOG_INFO("ggml_cuda_q8_mf: nosk M=1 GEMV consumed producer-emitted Q8_1 (N=%d, K=%d, %s)\n",
+                        N, nblk * 32, (N <= 2048 && S >= 8 && preq_kw_2048 == 2) ? "ksplit_preq<2>" : "nosk_preq");
+                }
+            }
             if (q8mf6_nosk_r8_on() && ((N >= q8mf6_nosk_r8_min_n() && S >= q8mf6_nosk_r8_min_s()) || N >= 65536)) {
                 const dim3 grid(N / 8, 1, 1);
                 if (cfg.slc) {

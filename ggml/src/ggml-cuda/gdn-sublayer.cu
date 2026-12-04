@@ -15,6 +15,8 @@
 // Optional CTAS override: GGML_HIP_GDN_SUBLAYER_CTAS=1|2 (default auto: CTAS=2 when S_v==128 && H_v*B<=64 else 1).
 
 #include "gdn-sublayer.cuh"
+#include "mmq-q8-m1.cuh"
+#include "q8-preq-emit.cuh"
 
 #include <algorithm>
 #include <atomic>
@@ -37,6 +39,21 @@ bool ggml_cuda_gdn_sublayer_enabled() {
     // WAVE 20A: default ON on HIP (GGML_HIP_GDN_SUBLAYER=0 disables; read dynamically for parity tests).
     const char * s = getenv("GGML_HIP_GDN_SUBLAYER");
     return s == nullptr || atoi(s) != 0;
+#else
+    return false;
+#endif
+}
+
+// WAVE 7C-R3 (GGML_HIP_OUTPROJ_PREQ, default 1): at T == 1 && B == 1, the gated-RMSNorm epilogue also writes the
+// Q8_1 {aq, ad} of its output into the claimed L2-hot preq cache (ggml_cuda_q8_m1_preq_claim), so the following
+// ssm_out GEMV (q8mf6_direct_m1_nosk_ksplit_preq<2>) skips per-K-step inline re-quantization. 0 = previous behavior.
+static bool gdn_sl_outproj_preq_on() {
+#if defined(GGML_USE_HIP)
+    static const bool on = [] {
+        const char * e = getenv("GGML_HIP_OUTPROJ_PREQ");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
 #else
     return false;
 #endif
@@ -221,7 +238,23 @@ struct gdn_sublayer_params {
     int32_t         conv_sidx[GDN_SUBLAYER_MAX_CONV_SLOTS];
     float *         conv_dst[GDN_SUBLAYER_MAX_CONV_SLOTS];
     int64_t         conv_dst_s1[GDN_SUBLAYER_MAX_CONV_SLOTS];
+
+    int32_t *       preq_aq;     // WAVE 7C-R3: Q8_1 emit target (nullptr = off; host sets it only for T == 1 && B == 1)
+    float *         preq_ad;
 };
+
+// WAVE 7C-R3: one wave stores 64 contiguous outputs (two 32-float Q8 blocks, lane L <-> element L). elem is the
+// flat dst index (row * S_v + cidx), so elem & 31 == lane & 31. Bit-identical to q8_prequant_vecs_f32: same
+// exact max, d = amax / 127, rintf(v * 127 / amax), ok_d guard. All 64 lanes of the wave must be active.
+template <typename state_t>
+static __device__ __forceinline__ void gdn_sl_preq_emit(const gdn_sublayer_params<state_t> & p, const float y,
+                                                        const int64_t elem) {
+#if defined(GGML_USE_HIP) && defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+    q8_preq_emit_32lane(y, (int) (elem >> 5), (int) (elem & 31), p.preq_aq, p.preq_ad);
+#else
+    GGML_UNUSED(p); GGML_UNUSED(y); GGML_UNUSED(elem);
+#endif
+}
 
 // -----------------------------------------------------------------------------
 // Fused 10-op GDN decode/verify sub-layer kernel (gfx90a wave64, 0 spills)
@@ -642,7 +675,11 @@ gdn_sublayer_cuda(const gdn_sublayer_params<state_t> p) {
                     const float zc    = p.z_in[(int64_t) sequence * p.z_s3 + (int64_t) (t0 + tt) * p.z_s2 +
                                                   (int64_t) h_idx * p.z_s1 + cidx];
                     const float nv    = __fmul_rn(__fmul_rn(rsc, ov), w_c);
-                    p.dst[row * S_v + cidx] = __fmul_rn(p.z_sigmoid ? gdn_sl_sigmoid(zc) : gdn_sl_silu(zc), nv);
+                    const float yv    = __fmul_rn(p.z_sigmoid ? gdn_sl_sigmoid(zc) : gdn_sl_silu(zc), nv);
+                    p.dst[row * S_v + cidx] = yv;
+                    if (p.preq_aq != nullptr) {
+                        gdn_sl_preq_emit(p, yv, row * S_v + cidx);
+                    }
                 }
             } else {
                 const int wlocal = wv % WPG;
@@ -667,7 +704,11 @@ gdn_sublayer_cuda(const gdn_sublayer_params<state_t> p) {
                     const float zc    = p.z_in[(int64_t) sequence * p.z_s3 + (int64_t) (t0 + tt) * p.z_s2 +
                                                   (int64_t) h_idx * p.z_s1 + cidx];
                     const float nv    = __fmul_rn(__fmul_rn(rsc, ov), w_c);
-                    p.dst[row * S_v + cidx] = __fmul_rn(p.z_sigmoid ? gdn_sl_sigmoid(zc) : gdn_sl_silu(zc), nv);
+                    const float yv    = __fmul_rn(p.z_sigmoid ? gdn_sl_sigmoid(zc) : gdn_sl_silu(zc), nv);
+                    p.dst[row * S_v + cidx] = yv;
+                    if (p.preq_aq != nullptr) {
+                        gdn_sl_preq_emit(p, yv, row * S_v + cidx);
+                    }
                 }
             }
         } else {
@@ -746,7 +787,11 @@ gdn_sublayer_cuda(const gdn_sublayer_params<state_t> p) {
                 const float zc    = p.z_in[(int64_t) sequence * p.z_s3 + (int64_t) t * p.z_s2 +
                                               (int64_t) h_idx * p.z_s1 + cidx];
                 const float nv    = __fmul_rn(__fmul_rn(rsc, ov), w_c);
-                p.dst[row * S_v + cidx] = __fmul_rn(p.z_sigmoid ? gdn_sl_sigmoid(zc) : gdn_sl_silu(zc), nv);
+                const float yv    = __fmul_rn(p.z_sigmoid ? gdn_sl_sigmoid(zc) : gdn_sl_silu(zc), nv);
+                p.dst[row * S_v + cidx] = yv;
+                if (p.preq_aq != nullptr) {
+                    gdn_sl_preq_emit(p, yv, row * S_v + cidx);
+                }
             }
         }
     }
@@ -903,6 +948,19 @@ static void gdn_sublayer_launch_typed(ggml_backend_cuda_context & ctx, const ggm
         p.conv_sidx[k]   = an.conv_sidx[k];
         p.conv_dst[k]    = (float *) an.conv_dst[k]->data;
         p.conv_dst_s1[k] = an.conv_dst_s1[k];
+    }
+
+    // WAVE 7C-R3: the dispatcher invalidated the preq cache before this anchor; a successful claim publishes dst
+    // (S_v * H_v floats, T == B == 1) as the cache source for the following out-proj (ensure() cache hit).
+    p.preq_aq = nullptr;
+    p.preq_ad = nullptr;
+    if (gdn_sl_outproj_preq_on() && an.T == 1 && an.B == 1 && ((an.S_v * an.H_v) & 1023) == 0) {
+        int32_t * aq = nullptr;
+        float *   ad = nullptr;
+        if (ggml_cuda_q8_m1_preq_claim(ctx, an.dst->data, (int) ((an.S_v * an.H_v) / 32), &aq, &ad)) {
+            p.preq_aq = aq;
+            p.preq_ad = ad;
+        }
     }
 
     const dim3 grid((unsigned) an.H_v, (unsigned) an.B, (unsigned) ctas);

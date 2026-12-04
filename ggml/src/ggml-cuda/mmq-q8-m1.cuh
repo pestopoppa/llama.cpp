@@ -74,3 +74,7 @@ bool ggml_cuda_q8_m1_preq_ensure(
     const float ** out_ad,
     int * out_nblk_pad,
     bool allow_launch = true);
+
+bool ggml_cuda_q8_moe_shexp9_enabled();
+bool ggml_cuda_q8_moe_shexp9_try(ggml_backend_cuda_context & ctx,
+    ggml_tensor * routed, ggml_tensor * shared, bool up);

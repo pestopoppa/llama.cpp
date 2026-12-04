@@ -21,6 +21,7 @@
 //   GGML_HIP_Q8_M1_YT=0|2|4                 -> 0 (auto: 2 for N<=8192, 4 for N>8192), 2 or 4 explicit.
 
 #include "mmq-q8-m1.cuh"
+#include "mmq-q8-mf.cuh"
 #include "mmid.cuh"
 #include "q8m1-gemv-plan.h"
 #include "qwen4-wave3b-plan.h"
@@ -1479,7 +1480,7 @@ bool ggml_cuda_q8_moe_pair_fusion_eligible(
 // + 1-wave64 zero-LDS zero-barrier Q8_0 MoE kernels (q8_moe_m1_w64_preq / q8_moe_m1_hw16_w64_preq).
 // ====================================================================================================
 static constexpr size_t Q8_M1_PREQ_BYTES = 128u * 1024u;
-static constexpr size_t Q8_MOE_PREQ_COUNTER_BYTES = 8u * 16u * sizeof(unsigned);
+static constexpr size_t Q8_MOE_PREQ_COUNTER_BYTES = 9u * 16u * sizeof(unsigned);
 
 bool ggml_cuda_q8_moe_preq_emit_enabled() {
 #if defined(GGML_USE_HIP)
@@ -1491,7 +1492,7 @@ bool ggml_cuda_q8_moe_preq_emit_enabled() {
 }
 
 static size_t q8_moe_preq_offset(int nblk, int nvec) {
-    return ggml_cuda_q8_moe_preq_emit_enabled() && nblk == 16 && nvec == 8 ? Q8_M1_PREQ_BYTES : 0;
+    return ggml_cuda_q8_moe_preq_emit_enabled() && nblk == 16 && (nvec == 8 || nvec == 9) ? Q8_M1_PREQ_BYTES : 0;
 }
 
 static size_t q8_moe_preq_alloc_bytes() {
@@ -1609,7 +1610,8 @@ q8_moe_m1_w64_preq(const char * __restrict__ W, const char * __restrict__ W_gate
                    const int32_t * __restrict__ aq, const float * __restrict__ ad, const int src1_bcast,
                    const int32_t * __restrict__ ids, const int n_used, const uint32_t ids_nb1,
                    char * dst, const uint32_t dst_nb1, const uint32_t dst_nb2,
-                   int32_t * emit_aq, float * emit_ad, unsigned * emit_count) {
+                   int32_t * emit_aq, float * emit_ad, unsigned * emit_count,
+                   const char * W_shared = nullptr, const char * W_shared_gate = nullptr, char * shared_dst = nullptr) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
     static_assert((YT == 1 && FUSED_SWIGLU) || (YT == 2 && !FUSED_SWIGLU),
         "q8_moe_m1_w64_preq uses YT=1 for fused SwiGLU (2 rows/wave, 0 spills) and YT=2 for unfused");
@@ -1620,7 +1622,8 @@ q8_moe_m1_w64_preq(const char * __restrict__ W, const char * __restrict__ W_gate
     const int slot = (int) blockIdx.y;
     const int tok  = (int) blockIdx.z;
 
-    const int e = *(const int32_t *) ((const char *) ids + (uint64_t) (uint32_t) tok * ids_nb1 +
+    const bool shared = W_shared != nullptr && slot == n_used;
+    const int e = shared ? 0 : *(const int32_t *) ((const char *) ids + (uint64_t) (uint32_t) tok * ids_nb1 +
                                       (uint64_t) (uint32_t) slot * sizeof(int32_t));
     if ((uint32_t) e >= (uint32_t) n_experts) {
         return;
@@ -1634,8 +1637,8 @@ q8_moe_m1_w64_preq(const char * __restrict__ W, const char * __restrict__ W_gate
     const uint32_t sh = (q & 2) ? 0u : 2u;
 
     const size_t eoff = (size_t) ((uint64_t) (uint32_t) e * (uint64_t) wbytes);
-    const q8m1_int4 rsrc_up   = q8m1_make_rsrc(W + eoff, wbytes);
-    const q8m1_int4 rsrc_gate = q8m1_make_rsrc(FUSED_SWIGLU ? (W_gate + eoff) : (W + eoff), wbytes);
+    const q8m1_int4 rsrc_up   = q8m1_make_rsrc(shared ? W_shared : W + eoff, wbytes);
+    const q8m1_int4 rsrc_gate = q8m1_make_rsrc(shared ? W_shared_gate : (FUSED_SWIGLU ? W_gate + eoff : W + eoff), wbytes);
 
     const int vec = src1_bcast ? tok : (tok * n_used + slot);
     const int32_t * aq_v = aq + (size_t) vec * (size_t) nblk_pad * 8;
@@ -1724,7 +1727,7 @@ q8_moe_m1_w64_preq(const char * __restrict__ W, const char * __restrict__ W_gate
     }
 
     if (lane == 63) {
-        float * o = (float *) (dst + (size_t) ((uint64_t) (uint32_t) tok * dst_nb2 +
+        float * o = (float *) (shared ? shared_dst : dst + (size_t) ((uint64_t) (uint32_t) tok * dst_nb2 +
                                                (uint64_t) (uint32_t) slot * dst_nb1));
 #pragma unroll
         for (int yi = 0; yi < YT; ++yi) {
@@ -1751,7 +1754,7 @@ q8_moe_m1_w64_preq(const char * __restrict__ W, const char * __restrict__ W_gate
             }
             last = __shfl(last, 63);
             if (last) {
-                const float * o = (const float *) (dst + (size_t) slot * dst_nb1);
+                const float * o = (const float *) (shared ? shared_dst : dst + (size_t) slot * dst_nb1);
                 const int i4 = lane & 7;
                 const int off = qb * 32 + i4 * 4;
                 const float4 v = make_float4(
@@ -1775,7 +1778,7 @@ q8_moe_m1_w64_preq(const char * __restrict__ W, const char * __restrict__ W_gate
     }
 #else
     GGML_UNUSED_VARS(W, W_gate, nblk, nblk_pad, N, wbytes, n_experts, aq, ad, src1_bcast,
-        ids, n_used, ids_nb1, dst, dst_nb1, dst_nb2, emit_aq, emit_ad, emit_count);
+        ids, n_used, ids_nb1, dst, dst_nb1, dst_nb2, emit_aq, emit_ad, emit_count, W_shared, W_shared_gate, shared_dst);
     NO_DEVICE_CODE;
 #endif
 }
@@ -1788,7 +1791,8 @@ q8_moe_m1_hw16_w64_preq(const char * __restrict__ W, const int nblk_pad, const i
                         const uint32_t wbytes, const int n_experts,
                         const int32_t * __restrict__ aq, const float * __restrict__ ad, const int src1_bcast,
                         const int32_t * __restrict__ ids, const int n_used, const uint32_t ids_nb1,
-                        char * dst, const uint32_t dst_nb1, const uint32_t dst_nb2) {
+                        char * dst, const uint32_t dst_nb1, const uint32_t dst_nb2,
+                        const char * W_shared = nullptr, char * shared_dst = nullptr) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
     constexpr int NROW = 4;
 
@@ -1798,7 +1802,8 @@ q8_moe_m1_hw16_w64_preq(const char * __restrict__ W, const int nblk_pad, const i
     const int slot  = (int) blockIdx.y;
     const int tok   = (int) blockIdx.z;
 
-    const int e = *(const int32_t *) ((const char *) ids + (uint64_t) (uint32_t) tok * ids_nb1 +
+    const bool shared = W_shared != nullptr && slot == n_used;
+    const int e = shared ? 0 : *(const int32_t *) ((const char *) ids + (uint64_t) (uint32_t) tok * ids_nb1 +
                                       (uint64_t) (uint32_t) slot * sizeof(int32_t));
     if ((uint32_t) e >= (uint32_t) n_experts) {
         return;
@@ -1811,7 +1816,7 @@ q8_moe_m1_hw16_w64_preq(const char * __restrict__ W, const int nblk_pad, const i
     const uint32_t sh = (q & 2) ? 0u : 2u;
 
     const size_t eoff = (size_t) ((uint64_t) (uint32_t) e * (uint64_t) wbytes);
-    const q8m1_int4 rsrc = q8m1_make_rsrc(W + eoff, wbytes);
+    const q8m1_int4 rsrc = q8m1_make_rsrc(shared ? W_shared : W + eoff, wbytes);
     const int row_base = (int) blockIdx.x * 8 + half * 4;
 
     int hl = hlane;
@@ -1866,7 +1871,7 @@ q8_moe_m1_hw16_w64_preq(const char * __restrict__ W, const int nblk_pad, const i
     q8m1_dpp_reduce2_half32(acc[2], acc[3]);
 
     if (hlane == 31) {
-        float * o = (float *) (dst + (size_t) ((uint64_t) (uint32_t) tok * dst_nb2 +
+        float * o = (float *) (shared ? shared_dst : dst + (size_t) ((uint64_t) (uint32_t) tok * dst_nb2 +
                                                (uint64_t) (uint32_t) slot * dst_nb1));
 #pragma unroll
         for (int yi = 0; yi < NROW; ++yi) {
@@ -1878,7 +1883,7 @@ q8_moe_m1_hw16_w64_preq(const char * __restrict__ W, const int nblk_pad, const i
     }
 #else
     GGML_UNUSED_VARS(W, nblk_pad, N, wbytes, n_experts, aq, ad, src1_bcast,
-        ids, n_used, ids_nb1, dst, dst_nb1, dst_nb2);
+        ids, n_used, ids_nb1, dst, dst_nb1, dst_nb2, W_shared, shared_dst);
     NO_DEVICE_CODE;
 #endif
 }
@@ -2229,6 +2234,102 @@ bool ggml_cuda_q8_moe_pair_try(
     return true;
 #else
     GGML_UNUSED_VARS(ctx, src0, src1, ids, dst, fusion);
+    return false;
+#endif
+}
+
+bool ggml_cuda_q8_moe_shexp9_enabled() {
+#if defined(GGML_USE_HIP)
+    static const bool enabled = q8m1_env_int("GGML_HIP_MOE_SHEXP9", 1) != 0;
+    return enabled && ggml_cuda_q8_m1_preq_enabled() && ggml_cuda_q8_moe_preq_emit_enabled();
+#else
+    return false;
+#endif
+}
+
+bool ggml_cuda_q8_moe_shexp9_try(ggml_backend_cuda_context & ctx,
+        ggml_tensor * routed, ggml_tensor * shared, bool up) {
+#if defined(GGML_USE_HIP)
+    if (!ggml_cuda_q8_moe_shexp9_enabled() || ctx.curr_stream_no != 0 || !ctx.q8_m1_preq_buf) {
+        return false;
+    }
+    const ggml_tensor * rm = up ? routed->src[1] : routed;
+    const ggml_tensor * sm = up ? shared->src[1] : shared;
+    ggml_cuda_mm_fusion_args_host fusion{};
+    if (up) {
+        fusion.gate = routed->src[0]->src[0];
+        fusion.glu_op = GGML_GLU_OP_SWIGLU;
+    }
+    q8moe_shape sh;
+    if (!q8moe_check(rm->src[0], rm->src[1], rm->src[2], up ? &fusion : nullptr, sh) ||
+            sh.n_tokens != 1 || sh.n_used != 8 || sh.K != (up ? 2048 : 512) ||
+            sh.N != (up ? 512 : 2048) || (up && !sh.src1_bcast)) {
+        return false;
+    }
+    auto dense_ok = [](const ggml_tensor * w, int k, int n) {
+        return w && w->type == GGML_TYPE_Q8_0 && w->ne[0] == k && w->ne[1] == n &&
+            w->ne[2] == 1 && w->ne[3] == 1 && ggml_is_contiguous(w) &&
+            !ggml_cuda_q8ip_is_packed(w) && ((uintptr_t) w->data & 3u) == 0;
+    };
+    if (ggml_cuda_q8ip_is_packed(rm->src[0]) ||
+            (up && ggml_cuda_q8ip_is_packed(fusion.gate)) ||
+            !dense_ok(sm->src[0], sh.K, sh.N) ||
+            (up && (!dense_ok(shared->src[0]->src[0], sh.K, sh.N) ||
+                    sm->src[1]->data != rm->src[1]->data)) ||
+            routed->type != GGML_TYPE_F32 || shared->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(routed) || !ggml_is_contiguous(shared) ||
+            ggml_nelements(routed) != sh.N * 8 || ggml_nelements(shared) != sh.N ||
+            ((uintptr_t) routed->data & 15u) || ((uintptr_t) shared->data & 15u)) {
+        return false;
+    }
+    const int32_t * aq = nullptr;
+    const float * ad = nullptr;
+    int pad = 0;
+    // Down must consume all nine vectors emitted by the immediately preceding fused up.
+    if (!ggml_cuda_q8_m1_preq_ensure(ctx, rm->src[1]->data, sh.nblk, up ? 1 : 9,
+            up ? 0 : (uint32_t) rm->src[1]->nb[1], &aq, &ad, &pad, up)) {
+        return false;
+    }
+    const char * W = (const char *) rm->src[0]->data;
+    const char * S = (const char *) sm->src[0]->data;
+    const uint32_t bytes = (uint32_t) (sh.N * rm->src[0]->nb[1]);
+    const int32_t * ids = (const int32_t *) rm->src[2]->data;
+    const uint32_t ids_stride = (uint32_t) rm->src[2]->nb[1];
+    const int aux = q8m1_get_cfg().slc ? 2 : 0;
+    if (up) {
+        int32_t * eq = (int32_t *) ((char *) ctx.q8_m1_preq_buf + Q8_M1_PREQ_BYTES);
+        float * ed = (float *) (eq + 9 * 32 * 8);
+        unsigned * ec = (unsigned *) ((char *) ctx.q8_m1_preq_buf + 2 * Q8_M1_PREQ_BYTES);
+        const dim3 grid(512, 9, 1);
+#define SHEXP9_UP(A) \
+        q8_moe_m1_w64_preq<1, true, A><<<grid, 64, 0, ctx.stream()>>>(W, \
+            (const char *) fusion.gate->data, 64, pad, 512, bytes, sh.n_experts, aq, ad, 1, \
+            ids, 8, ids_stride, (char *) routed->data, routed->nb[1], routed->nb[2], eq, ed, ec, \
+            S, (const char *) shared->src[0]->src[0]->data, (char *) shared->data)
+        if (aux) { SHEXP9_UP(2); } else { SHEXP9_UP(0); }
+#undef SHEXP9_UP
+        ctx.q8_m1_preq_src_data = routed->data;
+        ctx.q8_m1_preq_src_bytes = ggml_nbytes(routed);
+        ctx.q8_m1_preq_nblk = 16;
+        ctx.q8_m1_preq_nblk_pad = 32;
+        ctx.q8_m1_preq_nvec = 9;
+        ctx.q8_m1_preq_vstride = routed->nb[1];
+        ctx.q8_m1_preq_stream = ctx.stream();
+        ctx.q8_m1_preq_epoch = ctx.graph_compute_epoch;
+    } else {
+        const dim3 grid(256, 9, 1);
+#define SHEXP9_DOWN(A) \
+        q8_moe_m1_hw16_w64_preq<A><<<grid, 64, 0, ctx.stream()>>>(W, pad, 2048, bytes, \
+            sh.n_experts, aq, ad, 0, ids, 8, ids_stride, (char *) routed->data, \
+            routed->nb[1], routed->nb[2], S, (char *) shared->data)
+        if (aux) { SHEXP9_DOWN(2); } else { SHEXP9_DOWN(0); }
+#undef SHEXP9_DOWN
+        ctx.q8_m1_preq_invalidate();
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+#else
+    GGML_UNUSED_VARS(ctx, routed, shared, up);
     return false;
 #endif
 }
