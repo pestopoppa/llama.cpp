@@ -1,5 +1,6 @@
 #include "unary-ops.h"
 #include "vec.h"
+#include "opt168-avx512.h"
 
 #include <atomic>
 #include <cstdlib>
@@ -943,6 +944,31 @@ void ggml_compute_forward_xielu(const ggml_compute_params * params, ggml_tensor 
         return op_xielu(f, alpha_n, alpha_p, beta, eps);
     };
 
+#if defined(GGML_OPT168_XIELU)
+    {
+        const ggml_tensor * src0 = dst->src[0];
+        if (!params->use_ref && src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && opt168_enabled() &&
+            ggml_is_contiguous_rows(src0) && ggml_is_contiguous_rows(dst) && ggml_are_same_shape(src0, dst)) {
+            GGML_TENSOR_UNARY_OP_LOCALS
+            const int64_t nrows = ggml_nrows(src0);
+            const ggml_rowcol_split split = get_rowcol_split(params, nrows, ne0, sizeof(float));
+            for (int64_t t = split.t0; t < split.t1; ++t) {
+                int64_t ir, c0, c1;
+                split.unpack(t, ne0, ir, c0, c1);
+                if (c0 >= c1) {
+                    continue;
+                }
+                const int64_t i03 = ir/(ne02*ne01);
+                const int64_t i02 = (ir - i03*ne02*ne01)/ne01;
+                const int64_t i01 = (ir - i03*ne02*ne01 - i02*ne01);
+                float       * y = (float *)       ((char *)       dst->data  + i03*nb3  + i02*nb2  + i01*nb1 );
+                const float * x = (const float *) ((const char *) src0->data + i03*nb03 + i02*nb02 + i01*nb01);
+                opt168_xielu_f32(c1 - c0, y + c0, x + c0, alpha_n, alpha_p, beta, eps);
+            }
+            return;
+        }
+    }
+#endif
     unary_op_functor(params, dst, xielu_op_params);
 }
 

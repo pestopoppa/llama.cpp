@@ -11,6 +11,7 @@
 #include "vec.h"
 #include "get-rows-iq-avx512.h" // OPT-92
 #include "argsort-avx512.h" // OPT-155
+#include "opt168-avx512.h"
 #ifdef GGML_IQK_FLASH_ATTENTION
 #include "iqk/iqk_mul_mat.h" // AKX-ALL-LB4: iqk_flash_attn_noalibi
 #include <functional>
@@ -9706,6 +9707,16 @@ static void ggml_compute_forward_clamp_f16(
 
     GGML_ASSERT( nb0 == sizeof(ggml_fp16_t));
     GGML_ASSERT(nb00 == sizeof(ggml_fp16_t));
+
+#if defined(GGML_OPT168_CLAMP_F16)
+    if (!params->use_ref && opt168_enabled()) {
+        for (int j = ith; j < n; j += nth) {
+            opt168_clamp_f16(nc, (ggml_fp16_t *) ((char *) dst->data + j*nb1),
+                             (const ggml_fp16_t *) ((const char *) src0->data + j*nb01), min, max);
+        }
+        return;
+    }
+#endif
 
     for (int j = ith; j < n; j += nth) {
         ggml_fp16_t * dst_ptr  = (ggml_fp16_t *) ((char *)  dst->data + j*nb1);
