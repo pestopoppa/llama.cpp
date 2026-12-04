@@ -645,11 +645,97 @@ void ggml_compute_forward_sqrt(const ggml_compute_params * params, ggml_tensor *
     unary_op<op_sqrt>(params, dst);
 }
 
+// OPT-142: env-gated GGML_CPU_SIN_COS_AVX512=1 (default OFF) AVX-512 F32 SIN/COS.
+// Cody-Waite reduction by pi/2 (3-part split) + Cephes minimax polys on [-pi/4,pi/4].
+// Lanes with |x| > 8192 or non-finite fall back to scalar sinf/cosf (exact inf/NaN handling).
+// Input lanes are saved before the store, so in-place dst==src0 is safe.
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+static bool ggml_cpu_sin_cos_avx512_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_SIN_COS_AVX512");
+        v = (e != nullptr && atoi(e) != 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+}
+
+template <int COS>
+static inline void ggml_vec_sincos_f32_avx512(const int n, float * y, const float * x) {
+    const __m512 two_over_pi = _mm512_set1_ps(0.636619772367581343f);
+    const __m512 p1 = _mm512_set1_ps(1.5703125f);
+    const __m512 p2 = _mm512_set1_ps(4.837512969970703125e-4f);
+    const __m512 p3 = _mm512_set1_ps(7.54978995489188216e-8f);
+    const __m512 lim = _mm512_set1_ps(8192.0f);
+    const __m512 absmask = _mm512_castsi512_ps(_mm512_set1_epi32(0x7fffffff));
+    for (int i = 0; i < n; i += 16) {
+        const int cnt = n - i < 16 ? n - i : 16;
+        const __mmask16 lm = (__mmask16) ((1u << cnt) - 1u);
+        const __m512 vx = _mm512_maskz_loadu_ps(lm, x + i);
+        const __m512 ax = _mm512_and_ps(vx, absmask);
+        const __mmask16 bad = _mm512_mask_cmp_ps_mask(lm, ax, lim, _CMP_NLE_UQ);
+        const __m512 xs = _mm512_mask_mov_ps(vx, bad, _mm512_setzero_ps());
+        const __m512 j = _mm512_roundscale_ps(_mm512_mul_ps(xs, two_over_pi), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        __m512 r = _mm512_fnmadd_ps(j, p1, xs);
+        r = _mm512_fnmadd_ps(j, p2, r);
+        r = _mm512_fnmadd_ps(j, p3, r);
+        __m512i q = _mm512_cvtps_epi32(j);
+        if (COS) {
+            q = _mm512_add_epi32(q, _mm512_set1_epi32(1));
+        }
+        const __m512 z = _mm512_mul_ps(r, r);
+        __m512 ps = _mm512_fmadd_ps(_mm512_set1_ps(-1.9515295891e-4f), z, _mm512_set1_ps(8.3321608736e-3f));
+        ps = _mm512_fmadd_ps(ps, z, _mm512_set1_ps(-1.6666654611e-1f));
+        const __m512 s = _mm512_fmadd_ps(_mm512_mul_ps(r, z), ps, r);
+        __m512 pc = _mm512_fmadd_ps(_mm512_set1_ps(2.443315711809948e-5f), z, _mm512_set1_ps(-1.388731625493765e-3f));
+        pc = _mm512_fmadd_ps(pc, z, _mm512_set1_ps(4.166664568298827e-2f));
+        const __m512 c = _mm512_fmadd_ps(_mm512_mul_ps(z, z), pc, _mm512_fnmadd_ps(_mm512_set1_ps(0.5f), z, _mm512_set1_ps(1.0f)));
+        const __mmask16 odd = _mm512_test_epi32_mask(q, _mm512_set1_epi32(1));
+        const __mmask16 neg = _mm512_test_epi32_mask(q, _mm512_set1_epi32(2));
+        __m512 res = _mm512_mask_mov_ps(s, odd, c);
+        res = _mm512_mask_xor_ps(res, neg, res, _mm512_set1_ps(-0.0f));
+        if (!COS) {
+            res = _mm512_mask_mov_ps(res, _mm512_cmp_ps_mask(vx, _mm512_setzero_ps(), _CMP_EQ_OQ), vx); // sin(+-0) = +-0
+        }
+        if (bad) {
+            alignas(64) float xt[16];
+            _mm512_store_ps(xt, vx);
+            _mm512_mask_storeu_ps(y + i, lm, res);
+            for (int k = 0; k < cnt; ++k) {
+                if (bad & (1u << k)) {
+                    y[i + k] = COS ? cosf(xt[k]) : sinf(xt[k]);
+                }
+            }
+        } else {
+            _mm512_mask_storeu_ps(y + i, lm, res);
+        }
+    }
+}
+
+static void ggml_vec_sin_f32_opt142(const int n, float * y, const float * x) { ggml_vec_sincos_f32_avx512<0>(n, y, x); }
+static void ggml_vec_cos_f32_opt142(const int n, float * y, const float * x) { ggml_vec_sincos_f32_avx512<1>(n, y, x); }
+#endif
+
 void ggml_compute_forward_sin(const ggml_compute_params * params, ggml_tensor * dst) {
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    if (!params->use_ref && ggml_cpu_sin_cos_avx512_enabled() && dst->src[0]->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous_rows(dst->src[0]) && ggml_is_contiguous_rows(dst) && ggml_are_same_shape(dst->src[0], dst)) {
+        apply_unary_op_rowfn<ggml_vec_sin_f32_opt142>(params, dst);
+        return;
+    }
+#endif
     unary_op<op_sin>(params, dst);
 }
 
 void ggml_compute_forward_cos(const ggml_compute_params * params, ggml_tensor * dst) {
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    if (!params->use_ref && ggml_cpu_sin_cos_avx512_enabled() && dst->src[0]->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous_rows(dst->src[0]) && ggml_is_contiguous_rows(dst) && ggml_are_same_shape(dst->src[0], dst)) {
+        apply_unary_op_rowfn<ggml_vec_cos_f32_opt142>(params, dst);
+        return;
+    }
+#endif
     unary_op<op_cos>(params, dst);
 }
 
