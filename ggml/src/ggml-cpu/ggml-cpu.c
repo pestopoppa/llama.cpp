@@ -7495,7 +7495,9 @@ static struct ggml_tensor * ggml_cpu_add3_resid_match(const struct ggml_cgraph *
         !ggml_cpu_add3_f32_ok(A->src[0], A) || !ggml_cpu_add3_f32_ok(A->src[1], A) || !ggml_cpu_add3_f32_ok(x, A)) {
         return NULL;
     }
-    if (!ggml_cpu_add3_alias_ok(B, A->src[0]) || !ggml_cpu_add3_alias_ok(B, A->src[1]) ||
+    if (ggml_cpu_mm_ranges_overlap(x, A) || ggml_cpu_mm_ranges_overlap(A->src[0], A) ||
+        ggml_cpu_mm_ranges_overlap(A->src[1], A) ||
+        !ggml_cpu_add3_alias_ok(B, A->src[0]) || !ggml_cpu_add3_alias_ok(B, A->src[1]) ||
         !ggml_cpu_add3_alias_ok(B, x)) {
         return NULL;
     }
