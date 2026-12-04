@@ -13556,6 +13556,11 @@ static bool ggml_cpu_try_flash_attn_ext_mqa512_f16(
         return false;
     }
 
+    static const bool k2tile = []() {
+        const char * e = getenv("GGML_CPU_MQA512_K2TILE");
+        return e != nullptr && strcmp(e, "1") == 0;
+    }();
+
     const ggml_tensor * q     = dst->src[0];
     const ggml_tensor * k     = dst->src[1];
     const ggml_tensor * v     = dst->src[2];
@@ -13823,7 +13828,101 @@ static bool ggml_cpu_try_flash_attn_ext_mqa512_f16(
             }
 
             // 1) Shared K load across all 8 query heads (F16 or Q8_0 512-bit AVX-512 VNNI)
-            for (int m = 0; m < nv; ++m) {
+            int m = 0;
+            if (k2tile && is_f16) {
+                for (; m + 1 < nv; m += 2) {
+                    for (int r = 0; r < 2; ++r) {
+                        if (m + r + 4 < nv) {
+                            const char * pf = krows[m + r + 4];
+                            for (int off = 0; off < 1024; off += 128) {
+                                __builtin_prefetch(pf + off, 0, 1);
+                            }
+                        }
+                    }
+                    const ggml_fp16_t * kp0 = (const ggml_fp16_t *) krows[m];
+                    const ggml_fp16_t * kp1 = (const ggml_fp16_t *) krows[m + 1];
+                    __m512 s00 = _mm512_setzero_ps();
+                    __m512 s01 = _mm512_setzero_ps();
+                    __m512 s02 = _mm512_setzero_ps();
+                    __m512 s03 = _mm512_setzero_ps();
+                    __m512 s04 = _mm512_setzero_ps();
+                    __m512 s05 = _mm512_setzero_ps();
+                    __m512 s06 = _mm512_setzero_ps();
+                    __m512 s07 = _mm512_setzero_ps();
+                    __m512 s10 = _mm512_setzero_ps();
+                    __m512 s11 = _mm512_setzero_ps();
+                    __m512 s12 = _mm512_setzero_ps();
+                    __m512 s13 = _mm512_setzero_ps();
+                    __m512 s14 = _mm512_setzero_ps();
+                    __m512 s15 = _mm512_setzero_ps();
+                    __m512 s16 = _mm512_setzero_ps();
+                    __m512 s17 = _mm512_setzero_ps();
+                    for (int d = 0; d < 512; d += 16) {
+                        const __m512 k0 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (kp0 + d)));
+                        const __m512 k1v = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (kp1 + d)));
+                        const __m512 q0 = _mm512_loadu_ps(pq[0] + d);
+                        s00 = _mm512_fmadd_ps(k0, q0, s00);
+                        s10 = _mm512_fmadd_ps(k1v, q0, s10);
+                        const __m512 q1 = _mm512_loadu_ps(pq[1] + d);
+                        s01 = _mm512_fmadd_ps(k0, q1, s01);
+                        s11 = _mm512_fmadd_ps(k1v, q1, s11);
+                        const __m512 q2 = _mm512_loadu_ps(pq[2] + d);
+                        s02 = _mm512_fmadd_ps(k0, q2, s02);
+                        s12 = _mm512_fmadd_ps(k1v, q2, s12);
+                        const __m512 q3 = _mm512_loadu_ps(pq[3] + d);
+                        s03 = _mm512_fmadd_ps(k0, q3, s03);
+                        s13 = _mm512_fmadd_ps(k1v, q3, s13);
+                        const __m512 q4 = _mm512_loadu_ps(pq[4] + d);
+                        s04 = _mm512_fmadd_ps(k0, q4, s04);
+                        s14 = _mm512_fmadd_ps(k1v, q4, s14);
+                        const __m512 q5 = _mm512_loadu_ps(pq[5] + d);
+                        s05 = _mm512_fmadd_ps(k0, q5, s05);
+                        s15 = _mm512_fmadd_ps(k1v, q5, s15);
+                        const __m512 q6 = _mm512_loadu_ps(pq[6] + d);
+                        s06 = _mm512_fmadd_ps(k0, q6, s06);
+                        s16 = _mm512_fmadd_ps(k1v, q6, s16);
+                        const __m512 q7 = _mm512_loadu_ps(pq[7] + d);
+                        s07 = _mm512_fmadd_ps(k0, q7, s07);
+                        s17 = _mm512_fmadd_ps(k1v, q7, s17);
+                    }
+                    const __m256 a00 = _mm256_add_ps(_mm512_castps512_ps256(s00), _mm512_extractf32x8_ps(s00, 1));
+                    const __m256 a01 = _mm256_add_ps(_mm512_castps512_ps256(s01), _mm512_extractf32x8_ps(s01, 1));
+                    const __m256 a02 = _mm256_add_ps(_mm512_castps512_ps256(s02), _mm512_extractf32x8_ps(s02, 1));
+                    const __m256 a03 = _mm256_add_ps(_mm512_castps512_ps256(s03), _mm512_extractf32x8_ps(s03, 1));
+                    const __m256 a04 = _mm256_add_ps(_mm512_castps512_ps256(s04), _mm512_extractf32x8_ps(s04, 1));
+                    const __m256 a05 = _mm256_add_ps(_mm512_castps512_ps256(s05), _mm512_extractf32x8_ps(s05, 1));
+                    const __m256 a06 = _mm256_add_ps(_mm512_castps512_ps256(s06), _mm512_extractf32x8_ps(s06, 1));
+                    const __m256 a07 = _mm256_add_ps(_mm512_castps512_ps256(s07), _mm512_extractf32x8_ps(s07, 1));
+                    const __m256 q00123 = _mm256_hadd_ps(_mm256_hadd_ps(a00, a01), _mm256_hadd_ps(a02, a03));
+                    const __m256 q04567 = _mm256_hadd_ps(_mm256_hadd_ps(a04, a05), _mm256_hadd_ps(a06, a07));
+                    float dots0[8];
+                    _mm_storeu_ps(dots0, _mm_add_ps(_mm256_castps256_ps128(q00123), _mm256_extractf128_ps(q00123, 1)));
+                    _mm_storeu_ps(dots0 + 4, _mm_add_ps(_mm256_castps256_ps128(q04567), _mm256_extractf128_ps(q04567, 1)));
+                    const __m256 a10 = _mm256_add_ps(_mm512_castps512_ps256(s10), _mm512_extractf32x8_ps(s10, 1));
+                    const __m256 a11 = _mm256_add_ps(_mm512_castps512_ps256(s11), _mm512_extractf32x8_ps(s11, 1));
+                    const __m256 a12 = _mm256_add_ps(_mm512_castps512_ps256(s12), _mm512_extractf32x8_ps(s12, 1));
+                    const __m256 a13 = _mm256_add_ps(_mm512_castps512_ps256(s13), _mm512_extractf32x8_ps(s13, 1));
+                    const __m256 a14 = _mm256_add_ps(_mm512_castps512_ps256(s14), _mm512_extractf32x8_ps(s14, 1));
+                    const __m256 a15 = _mm256_add_ps(_mm512_castps512_ps256(s15), _mm512_extractf32x8_ps(s15, 1));
+                    const __m256 a16 = _mm256_add_ps(_mm512_castps512_ps256(s16), _mm512_extractf32x8_ps(s16, 1));
+                    const __m256 a17 = _mm256_add_ps(_mm512_castps512_ps256(s17), _mm512_extractf32x8_ps(s17, 1));
+                    const __m256 q10123 = _mm256_hadd_ps(_mm256_hadd_ps(a10, a11), _mm256_hadd_ps(a12, a13));
+                    const __m256 q14567 = _mm256_hadd_ps(_mm256_hadd_ps(a14, a15), _mm256_hadd_ps(a16, a17));
+                    float dots1[8];
+                    _mm_storeu_ps(dots1, _mm_add_ps(_mm256_castps256_ps128(q10123), _mm256_extractf128_ps(q10123, 1)));
+                    _mm_storeu_ps(dots1 + 4, _mm_add_ps(_mm256_castps256_ps128(q14567), _mm256_extractf128_ps(q14567, 1)));
+                    for (int h = 0; h < 8; ++h) {
+                        if (logit_softcap != 0.0f) {
+                            scores[h][m] = logit_softcap * tanhf(dots0[h] * scale) + mv_buf[m];
+                            scores[h][m + 1] = logit_softcap * tanhf(dots1[h] * scale) + mv_buf[m + 1];
+                        } else {
+                            scores[h][m] = dots0[h] * scale + mv_buf[m];
+                            scores[h][m + 1] = dots1[h] * scale + mv_buf[m + 1];
+                        }
+                    }
+                }
+            }
+            for (; m < nv; ++m) {
                 if (m + 4 < nv) {
                     const char * pf = krows[m + 4];
                     __builtin_prefetch(pf +   0, 0, 1);
