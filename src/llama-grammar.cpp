@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstdint>
+#include <map>
 #include <cstdlib>
 #include <set>
 #include <stdexcept>
@@ -1192,6 +1193,7 @@ struct llama_grammar * llama_grammar_init_impl(
         /* .trigger_buffer_positions = */ {},
         /* .trigger_tokens = */           {},
         /* .trigger_patterns = */         {},
+        /* .prefix_index = */             nullptr,
     };
 }
 
@@ -1298,6 +1300,7 @@ struct llama_grammar * llama_grammar_init_impl(
         /* .trigger_buffer_positions = */ {},
         std::move(vec_trigger_tokens),
         std::move(vec_trigger_patterns),
+        /* .prefix_index = */             nullptr,
     };
 }
 
@@ -1321,6 +1324,7 @@ struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & gra
         grammar.trigger_buffer_positions,
         grammar.trigger_tokens,
         grammar.trigger_patterns,
+        grammar.prefix_index,
     };
 
     // OPT-260: share the immutable decode cache with the clone (same vocab)
@@ -1632,10 +1636,369 @@ static std::shared_ptr<const llama_grammar_utf8_cache> llama_grammar_get_utf8_ca
     return c;
 }
 
+//
+// OPT-271: LLAMA_GRAMMAR_PREFIX_TRIE=1 sorted-vocab LCP prefix-sharing grammar apply (default OFF)
+//
+// Eligible vocab tokens are sorted ONCE by their decoded codepoints into a flat array with
+// lcp[i] = |common prefix with the previous token| and, for every implicit trie node (token i,
+// depth d >= lcp[i]), node_end = index one past the last token sharing that prefix.
+// apply walks the sorted order keeping a stack of grammar levels (level[d] = interned set of
+// grammar stacks after the first d codepoints of the current token): a token only advances its
+// suffix beyond the reusable prefix, and a prefix whose level becomes empty rejects its whole
+// subtree with a single jump. Exactly equivalent to llama_grammar_reject_candidates when the
+// grammar has no TOKEN/TOKEN_NOT elements and no pending partial UTF-8 (otherwise: fallback).
+//
+
+struct llama_grammar_prefix_index {
+    uint32_t n_vocab = 0;
+    uint32_t max_len = 0;
+    std::vector<llama_token>        order;     // eligible token ids, sorted by codepoints
+    std::vector<uint32_t>           cp_off;    // [n+1] offsets into cps
+    std::vector<uint32_t>           cps;       // flat codepoints (no terminator)
+    std::vector<uint32_t>           lcp;       // lcp with previous sorted token (lcp[0] = 0)
+    std::vector<llama_partial_utf8> partial;   // trailing partial UTF-8 per sorted token
+    std::vector<uint32_t>           node_off;  // [n+1] node j of token i covers depth lcp[i] + j
+    std::vector<uint32_t>           node_end;  // subtree end (exclusive, sorted index) per node
+    std::vector<uint8_t>            eligible;  // [n_vocab]
+};
+
+static bool llama_grammar_prefix_trie_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("LLAMA_GRAMMAR_PREFIX_TRIE");
+        v = (e != nullptr && atoi(e) != 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+static std::shared_ptr<const llama_grammar_prefix_index> llama_grammar_build_prefix_index(const llama_vocab & vocab) {
+    auto idx = std::make_shared<llama_grammar_prefix_index>();
+    const uint32_t n_vocab = vocab.n_tokens();
+    idx->n_vocab = n_vocab;
+    idx->eligible.assign(n_vocab, 0);
+
+    std::vector<uint32_t>           tmp_off{0};
+    std::vector<uint32_t>           tmp_cps;
+    std::vector<llama_partial_utf8> tmp_partial;
+    std::vector<llama_token>        ids;
+
+    for (uint32_t id = 0; id < n_vocab; ++id) {
+        if (vocab.is_eog(id)) {
+            continue;
+        }
+        const std::string & piece = vocab.token_to_piece(id);
+        if (piece.empty() || piece[0] == 0) {
+            continue;
+        }
+        const auto dec = decode_utf8(piece, {});
+        if (dec.second.n_remain < 0) {
+            continue; // invalid UTF-8 -> legacy path
+        }
+        const auto & cp = dec.first;
+        // the terminator is the only allowed 0 (an interior 0 would end the token early)
+        if (cp.empty() || std::find(cp.begin(), cp.end() - 1, 0u) != cp.end() - 1) {
+            continue;
+        }
+        idx->eligible[id] = 1;
+        ids.push_back((llama_token) id);
+        tmp_cps.insert(tmp_cps.end(), cp.begin(), cp.end() - 1);
+        tmp_off.push_back((uint32_t) tmp_cps.size());
+        tmp_partial.push_back(dec.second);
+    }
+
+    const size_t n = ids.size();
+    std::vector<uint32_t> perm(n);
+    for (size_t i = 0; i < n; ++i) {
+        perm[i] = (uint32_t) i;
+    }
+    std::sort(perm.begin(), perm.end(), [&](uint32_t a, uint32_t b) {
+        const uint32_t * pa = tmp_cps.data() + tmp_off[a];
+        const uint32_t * pb = tmp_cps.data() + tmp_off[b];
+        const uint32_t * ea = tmp_cps.data() + tmp_off[a + 1];
+        const uint32_t * eb = tmp_cps.data() + tmp_off[b + 1];
+        if (std::lexicographical_compare(pa, ea, pb, eb)) { return true; }
+        if (std::lexicographical_compare(pb, eb, pa, ea)) { return false; }
+        return a < b;
+    });
+
+    idx->order.resize(n);
+    idx->cp_off.assign(n + 1, 0);
+    idx->cps.reserve(tmp_cps.size());
+    idx->lcp.assign(n, 0);
+    idx->partial.resize(n);
+    idx->node_off.assign(n + 1, 0);
+
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t k = perm[i];
+        idx->order[i]   = ids[k];
+        idx->partial[i] = tmp_partial[k];
+        idx->cps.insert(idx->cps.end(), tmp_cps.begin() + tmp_off[k], tmp_cps.begin() + tmp_off[k + 1]);
+        idx->cp_off[i + 1] = (uint32_t) idx->cps.size();
+        const uint32_t len = idx->cp_off[i + 1] - idx->cp_off[i];
+        idx->max_len = std::max(idx->max_len, len);
+        if (i > 0) {
+            const uint32_t * a = idx->cps.data() + idx->cp_off[i - 1];
+            const uint32_t * b = idx->cps.data() + idx->cp_off[i];
+            const uint32_t   m = std::min(idx->cp_off[i] - idx->cp_off[i - 1], len);
+            uint32_t l = 0;
+            while (l < m && a[l] == b[l]) { ++l; }
+            idx->lcp[i] = l;
+        }
+        idx->node_off[i + 1] = idx->node_off[i] + (len - idx->lcp[i]);
+    }
+
+    // subtree ends: open nodes along the current path, closed when the lcp drops to their depth
+    idx->node_end.assign(idx->node_off[n], (uint32_t) n);
+    std::vector<std::pair<uint32_t, uint32_t>> open; // (depth, node)
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t l   = idx->lcp[i];
+        const uint32_t len = idx->cp_off[i + 1] - idx->cp_off[i];
+        while (!open.empty() && open.back().first >= l) {
+            idx->node_end[open.back().second] = (uint32_t) i;
+            open.pop_back();
+        }
+        for (uint32_t d = l; d < len; ++d) {
+            open.emplace_back(d, idx->node_off[i] + (d - l));
+        }
+    }
+
+    return idx;
+}
+
+// returns false if the fast path is not applicable (caller runs the legacy path)
+static bool llama_grammar_apply_prefix_trie(const struct llama_grammar & grammar, llama_token_data_array * cur_p) {
+    if (grammar.partial_utf8.n_remain != 0 || grammar.stacks.empty()) {
+        return false;
+    }
+    for (const auto & rule : grammar.rules) {
+        for (const auto & el : rule) {
+            if (el.type == LLAMA_GRETYPE_TOKEN || el.type == LLAMA_GRETYPE_TOKEN_NOT) {
+                return false;
+            }
+        }
+    }
+    if (!grammar.prefix_index || grammar.prefix_index->n_vocab != grammar.vocab->n_tokens()) {
+        grammar.prefix_index = llama_grammar_build_prefix_index(*grammar.vocab);
+    }
+    const llama_grammar_prefix_index & idx = *grammar.prefix_index;
+    const size_t n = idx.order.size();
+    if (cur_p->size * 4 < n) {
+        return false; // small candidate sets: walking the whole sorted vocab does not pay off
+    }
+
+    bool allow_eog = false;
+    for (const auto & stack : grammar.stacks) {
+        if (stack.empty()) {
+            allow_eog = true;
+            break;
+        }
+    }
+
+    thread_local std::vector<int32_t> slot_of;
+    if (slot_of.size() != idx.n_vocab) {
+        slot_of.assign(idx.n_vocab, -1);
+    }
+
+    // tokens outside the index (or duplicate ids) keep the exact legacy treatment
+    std::vector<size_t> legacy_idx;
+    for (size_t i = 0; i < cur_p->size; ++i) {
+        const llama_token id = cur_p->data[i].id;
+        if (id >= 0 && (uint32_t) id < idx.n_vocab && idx.eligible[id] && slot_of[id] < 0) {
+            slot_of[id] = (int32_t) i;
+            continue;
+        }
+        const std::string & piece = grammar.vocab->token_to_piece(id);
+        if (grammar.vocab->is_eog(id)) {
+            if (!allow_eog) {
+                cur_p->data[i].logit = -INFINITY;
+            }
+        } else if (piece.empty() || piece[0] == 0) {
+            cur_p->data[i].logit = -INFINITY;
+        } else {
+            legacy_idx.push_back(i);
+        }
+    }
+    std::vector<std::pair<std::vector<uint32_t>, llama_partial_utf8>> legacy_decoded;
+    legacy_decoded.reserve(legacy_idx.size());
+    llama_grammar_candidates legacy;
+    legacy.reserve(legacy_idx.size());
+    for (const size_t i : legacy_idx) {
+        const llama_token id = cur_p->data[i].id;
+        legacy_decoded.push_back(decode_utf8(grammar.vocab->token_to_piece(id), grammar.partial_utf8));
+        legacy.push_back({ i, legacy_decoded.back().first.data(), legacy_decoded.back().second, id });
+    }
+
+    // interned grammar stacks: top element (nullptr = empty stack) + lazily computed successors
+    std::map<llama_grammar_stack, int32_t> intern;
+    std::vector<llama_grammar_stack>       st;
+    std::vector<const llama_grammar_element *> top;
+    std::vector<int32_t> succ_off;  // -1 = not computed, else offset into succ
+    std::vector<int32_t> succ_len;
+    std::vector<int32_t> succ;
+    std::vector<uint32_t> mark;
+    uint32_t stamp = 0;
+
+    auto get_id = [&](const llama_grammar_stack & s) -> int32_t {
+        auto it = intern.find(s);
+        if (it != intern.end()) {
+            return it->second;
+        }
+        const int32_t sid = (int32_t) st.size();
+        intern.emplace(s, sid);
+        st.push_back(s);
+        top.push_back(s.empty() ? nullptr : s.back());
+        succ_off.push_back(-1);
+        succ_len.push_back(0);
+        mark.push_back(0);
+        return sid;
+    };
+
+    auto ensure_succ = [&](int32_t sid) {
+        if (succ_off[sid] >= 0) {
+            return;
+        }
+        const llama_grammar_stack stack = st[sid]; // copy: interning below may reallocate st
+        const auto * after = llama_grammar_match_char(stack.back(), 0).second;
+        llama_grammar_stack stack_after(stack.begin(), stack.end() - 1);
+        if (!llama_grammar_is_end_of_sequence(after)) {
+            stack_after.push_back(after);
+        }
+        llama_grammar_stacks next;
+        llama_grammar_advance_stack(grammar.rules, stack_after, next);
+        std::vector<int32_t> ids;
+        ids.reserve(next.size());
+        for (const auto & s : next) {
+            ids.push_back(get_id(s));
+        }
+        succ_off[sid] = (int32_t) succ.size();
+        succ_len[sid] = (int32_t) ids.size();
+        succ.insert(succ.end(), ids.begin(), ids.end());
+    };
+
+    // level d occupies lvl[lvl_off[d] .. lvl_off[d+1])
+    std::vector<int32_t>  lvl;
+    std::vector<uint32_t> lvl_off(idx.max_len + 2, 0);
+    for (const auto & s : grammar.stacks) {
+        const int32_t sid = get_id(s);
+        if (std::find(lvl.begin(), lvl.end(), sid) == lvl.end()) {
+            lvl.push_back(sid);
+        }
+    }
+    lvl_off[1] = (uint32_t) lvl.size();
+
+    std::vector<uint32_t> path_start(idx.max_len + 1, 0);
+    uint32_t valid = 0; // levels 0..valid are computed for the current path
+
+    auto reject = [&](int32_t slot) {
+        cur_p->data[slot].logit = -INFINITY;
+    };
+
+    size_t i = 0;
+    while (i < n) {
+        const uint32_t   l   = idx.lcp[i];
+        const uint32_t * cp  = idx.cps.data() + idx.cp_off[i];
+        const uint32_t   len = idx.cp_off[i + 1] - idx.cp_off[i];
+        for (uint32_t d = l; d < len; ++d) {
+            path_start[d] = (uint32_t) i;
+        }
+        valid = std::min(valid, l);
+
+        const int32_t slot = slot_of[idx.order[i]];
+        if (slot < 0) {
+            ++i;
+            continue;
+        }
+
+        int64_t dead = -1;
+        for (uint32_t d = valid; d < len; ++d) {
+            // level d+1 = advance(level d, cp[d])
+            lvl.resize(lvl_off[d + 1]);
+            ++stamp;
+            const uint32_t c = cp[d];
+            for (uint32_t k = lvl_off[d]; k < lvl_off[d + 1]; ++k) {
+                const int32_t sid = lvl[k];
+                const llama_grammar_element * pos = top[sid];
+                if (pos == nullptr || !llama_grammar_match_char(pos, c).first) {
+                    continue;
+                }
+                ensure_succ(sid);
+                for (int32_t j = 0; j < succ_len[sid]; ++j) {
+                    const int32_t nid = succ[succ_off[sid] + j];
+                    if (mark[nid] != stamp) {
+                        mark[nid] = stamp;
+                        lvl.push_back(nid);
+                    }
+                }
+            }
+            lvl_off[d + 2] = (uint32_t) lvl.size();
+            valid = d + 1;
+            if (lvl_off[d + 2] == lvl_off[d + 1]) {
+                dead = d;
+                break;
+            }
+        }
+
+        if (dead >= 0) {
+            // every token sharing cp[0..dead] is rejected: jump over the whole subtree
+            const uint32_t ps  = path_start[dead];
+            const uint32_t end = idx.node_end[idx.node_off[ps] + ((uint32_t) dead - idx.lcp[ps])];
+            for (size_t k = i; k < end; ++k) {
+                const int32_t s = slot_of[idx.order[k]];
+                if (s >= 0) {
+                    reject(s);
+                }
+            }
+            i = end;
+            continue;
+        }
+
+        // all codepoints consumed: accept iff some stack admits the trailing partial UTF-8
+        const llama_partial_utf8 pr = idx.partial[i];
+        bool ok = false;
+        if (pr.n_remain == 0) {
+            ok = lvl_off[len + 1] > lvl_off[len];
+        } else {
+            for (uint32_t k = lvl_off[len]; k < lvl_off[len + 1]; ++k) {
+                const auto * pos = top[lvl[k]];
+                if (pos != nullptr && llama_grammar_match_partial_char(pos, pr)) {
+                    ok = true;
+                    break;
+                }
+            }
+        }
+        if (!ok) {
+            reject(slot);
+        }
+        ++i;
+    }
+
+    for (size_t k = 0; k < cur_p->size; ++k) {
+        const llama_token id = cur_p->data[k].id;
+        if (id >= 0 && (uint32_t) id < idx.n_vocab) {
+            slot_of[id] = -1;
+        }
+    }
+
+    if (!legacy.empty()) {
+        const auto rejects = llama_grammar_reject_candidates(grammar.rules, grammar.stacks, legacy);
+        for (const auto & r : rejects) {
+            cur_p->data[r.index].logit = -INFINITY;
+        }
+    }
+
+    return true;
+}
+
 void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_data_array * cur_p) {
     GGML_ASSERT(grammar.vocab != nullptr);
 
     if (grammar.awaiting_trigger) {
+        return;
+    }
+
+    if (llama_grammar_prefix_trie_enabled() && llama_grammar_apply_prefix_trie(grammar, cur_p)) {
         return;
     }
 

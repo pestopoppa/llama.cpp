@@ -13,6 +13,7 @@ struct llama_vocab;
 // OPT-260: immutable flat CSR cache of vocab pieces decoded as UTF-8 from a clean
 // (n_remain == 0) partial state; built lazily under LLAMA_GRAMMAR_CACHE_UTF8=1
 struct llama_grammar_utf8_cache;
+struct llama_grammar_prefix_index; // OPT-271: sorted-vocab LCP index (llama-grammar.cpp)
 
 // grammar element type
 enum llama_gretype {
@@ -152,6 +153,9 @@ struct llama_grammar {
     std::vector<llama_grammar_trigger_pattern>
                              trigger_patterns;         // Regular expressions that trigger a lazy grammar. Must be a full match of the entire generated
                                                        // string, and the grammar will be given the string from the first match group onwards.
+
+    // OPT-271 (LLAMA_GRAMMAR_PREFIX_TRIE=1): lazily built, immutable sorted-vocab LCP index shared across clones
+    mutable std::shared_ptr<const llama_grammar_prefix_index> prefix_index;
 
     // OPT-260: lazily built, immutable, shared with clones; accessed via std::atomic_load/atomic_store
     mutable std::shared_ptr<const llama_grammar_utf8_cache> utf8_cache = nullptr;
