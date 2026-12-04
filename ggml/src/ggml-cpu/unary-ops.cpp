@@ -315,7 +315,7 @@ static void apply_unary_op_rowfn(const ggml_compute_params * params, ggml_tensor
 
 // OPT-105: env-gated GGML_CPU_GELU_ERF_SIGMOID_AVX512=1 (default OFF) AVX-512 GELU_ERF and SIGMOID (F32).
 // GELU_ERF: x*Phi(x) with Phi via erfc rational/exp approximation (rel err ~1.2e-7), |x|>10 clamped
-// (x>0 -> x, x<0 -> 0) so +-inf are exact; NaN propagates. SIGMOID: 1/(1+exp(-x)) with ggml_v_expf.
+// (x>0 -> x, x<0 -> 0); +inf -> +inf, -inf -> NaN (matches scalar), NaN propagates. SIGMOID: 1/(1+exp(-x)) with ggml_v_expf.
 // Elementwise (load-then-store per lane) so in-place dst==src0 is safe.
 bool ggml_cpu_gelu_erf_sigmoid_avx512_enabled(void) {
     static std::atomic<int> cached{-1};
@@ -359,6 +359,8 @@ void ggml_vec_gelu_erf_f32_opt105(const int n, float * y, const float * x) {
         const __mmask16 pos = _mm512_cmp_ps_mask(vx, vzero, _CMP_GT_OQ);
         __m512 r = _mm512_mask_blend_ps(pos, xh, _mm512_sub_ps(vx, xh));
         r = _mm512_mask_blend_ps(big, r, _mm512_maskz_mov_ps(pos, vx));
+        // match scalar: -inf * (1 + erff(-inf)) = -inf * 0 = NaN
+        r = _mm512_mask_mov_ps(r, _mm512_cmp_ps_mask(vx, _mm512_set1_ps(-INFINITY), _CMP_EQ_OQ), _mm512_set1_ps(NAN));
         _mm512_storeu_ps(y + i, r);
     }
 #endif
