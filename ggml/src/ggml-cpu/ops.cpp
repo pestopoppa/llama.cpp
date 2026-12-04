@@ -9,6 +9,7 @@
 #include "ggml.h"
 #include "unary-ops.h"
 #include "vec.h"
+#include "get-rows-iq-avx512.h" // OPT-92
 #ifdef GGML_IQK_FLASH_ATTENTION
 #include "iqk/iqk_mul_mat.h" // AKX-ALL-LB4: iqk_flash_attn_noalibi
 #include <functional>
@@ -7437,6 +7438,18 @@ static struct ggml_get_rows_split ggml_get_rows_split_init(
 
 // OPT-21: env-gated GGML_CPU_GET_ROWS_Q8_AVX512=1 (default OFF) -- AVX-512 Q8_0 dequant +
 // software prefetch of rows t+1/t+2 for Q8_0/F16/F32 GET_ROWS. Bit-exact (int8->f32 exact, single mul).
+// OPT-92: GGML_CPU_GET_ROWS_IQ_AVX512=1 (default OFF)
+static bool ggml_get_rows_iq_avx512_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_GET_ROWS_IQ_AVX512");
+        v = (e && atoi(e) != 0) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
 static bool ggml_get_rows_q8_avx512_enabled() {
     static std::atomic<int> cached{-1};
     int v = cached.load(std::memory_order_relaxed);
@@ -7575,6 +7588,10 @@ static void ggml_compute_forward_get_rows_q(
         }
     }
 #endif
+#if defined(GGML_GET_ROWS_IQ_AVX512)
+    const bool opt92 = !params->use_ref && ggml_get_rows_iq_avx512_enabled() &&
+        (type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_NVFP4);
+#endif
 
     for (int64_t t = split.t0; t < split.t1; ++t) {
         if (opt21) {
@@ -7607,6 +7624,13 @@ static void ggml_compute_forward_get_rows_q(
         if (opt90_fn && (ic1 - ic0) % blck == 0) {
             opt90_fn((const char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03 + (ic0/blck)*nb00,
                      (float *) ((char *) dst->data + i10*nb1 + i11*nb2 + i12*nb3) + ic0, ic1 - ic0);
+            continue;
+        }
+#endif
+#if defined(GGML_GET_ROWS_IQ_AVX512)
+        if (opt92 && ggml_get_rows_dequant_iq_avx512(type,
+                (const void *) ((char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03 + (ic0/blck)*nb00),
+                     (float *) ((char *)  dst->data + i10*nb1  + i11*nb2  + i12*nb3) + ic0, ic1 - ic0)) {
             continue;
         }
 #endif
