@@ -90,6 +90,64 @@ static inline void vec_binary_op_splat_f32(const int64_t n, float * z, const flo
 }
 #endif
 
+
+// OPT-154: env-gated GGML_CPU_BINARY_OPS_AVX512=1 (default OFF) -- AVX-512 F16 contiguous binary ops
+// (bit-exact vs scalar conversions) + F16/F32 scalar broadcast (ne10 == 1) without per-element modulo.
+static bool ggml_cpu_binary_ops_avx512_enabled() {
+    static std::atomic<int> cached{-1};
+    int v = cached.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_BINARY_OPS_AVX512");
+        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        cached.store(v, std::memory_order_relaxed);
+    }
+    return v == 1;
+}
+
+#if defined(__AVX512F__)
+template <float (*op)(float, float)>
+static inline __m512 opt154_vop(__m512 a, __m512 b) {
+    if constexpr (op == op_add) { return _mm512_add_ps(a, b); }
+    else if constexpr (op == op_sub) { return _mm512_sub_ps(a, b); }
+    else if constexpr (op == op_mul) { return _mm512_mul_ps(a, b); }
+    else { return _mm512_div_ps(a, b); }
+}
+
+template <typename T> static inline __m512 opt154_load(const T * p, __mmask16 m);
+template <> inline __m512 opt154_load<float>(const float * p, __mmask16 m) { return _mm512_maskz_loadu_ps(m, p); }
+template <> inline __m512 opt154_load<ggml_fp16_t>(const ggml_fp16_t * p, __mmask16 m) {
+    return _mm512_cvtph_ps(_mm256_maskz_loadu_epi16(m, p));
+}
+template <typename T> static inline void opt154_store(T * p, __m512 v, __mmask16 m);
+template <> inline void opt154_store<float>(float * p, __m512 v, __mmask16 m) { _mm512_mask_storeu_ps(p, m, v); }
+template <> inline void opt154_store<ggml_fp16_t>(ggml_fp16_t * p, __m512 v, __mmask16 m) {
+    // RNE matches the scalar path; scalar GGML_CPU_FP32_TO_FP16 on x86 is the portable
+    // ggml_compute_fp32_to_fp16, which canonicalizes NaN to sign|0x7E00 -- do the same.
+    const __m256i   h   = _mm512_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __mmask16 nan = _mm512_cmp_ps_mask(v, v, _CMP_UNORD_Q);
+    const __m256i   qn  = _mm512_cvtepi32_epi16(_mm512_or_si512(
+                              _mm512_and_si512(_mm512_srli_epi32(_mm512_castps_si512(v), 16), _mm512_set1_epi32(0x8000)),
+                              _mm512_set1_epi32(0x7E00)));
+    _mm256_mask_storeu_epi16(p, m, _mm256_mask_blend_epi16(nan, h, qn));
+}
+// z[i] = op(x[i], y[i]) (or op(x[i], *y) when y_splat)
+template <float (*op)(float, float), typename T>
+static inline void opt154_vec(const int64_t n, T * z, const T * x, const T * y, const bool y_splat) {
+    const __m512 vs = y_splat ? opt154_load<T>(y, 1) : _mm512_setzero_ps();
+    const __m512 vsb = _mm512_permutexvar_ps(_mm512_setzero_si512(), vs);
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m512 b = y_splat ? vsb : opt154_load<T>(y + i, 0xFFFF);
+        opt154_store<T>(z + i, opt154_vop<op>(opt154_load<T>(x + i, 0xFFFF), b), 0xFFFF);
+    }
+    if (i < n) {
+        const __mmask16 m = (__mmask16) ((1u << (n - i)) - 1);
+        const __m512 b = y_splat ? vsb : opt154_load<T>(y + i, m);
+        opt154_store<T>(z + i, opt154_vop<op>(opt154_load<T>(x + i, m), b), m);
+    }
+}
+#endif
+
 template <float (*op)(float, float), typename src0_t, typename src1_t, typename dst_t>
 static void apply_binary_op(const ggml_compute_params * params, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
@@ -130,6 +188,14 @@ static void apply_binary_op(const ggml_compute_params * params, ggml_tensor * ds
         (const char *) dst->data  < (const char *) src1->data + ggml_nbytes(src1) &&
         (const char *) src1->data < (const char *) dst->data  + ggml_nbytes(dst);
     const bool use_splat = splat_types && ne10 == 1 && !dst_src1_overlap && ggml_cpu_binary_splat_enabled();
+    constexpr bool opt154_types = std::is_same_v<src0_t, src1_t> && std::is_same_v<src0_t, dst_t> &&
+                                  (std::is_same_v<dst_t, float> || std::is_same_v<dst_t, ggml_fp16_t>);
+    // src1 overlapping dst: keep scalar order semantics (only exact same-shape aliasing is elementwise-safe).
+    const bool opt154_alias_ok = !dst_src1_overlap || (src1->data == dst->data && ggml_are_same_shape(src1, dst) &&
+                                                      ggml_is_contiguous_rows(src1) && nb11 == nb1 && nb12 == nb2 && nb13 == nb3);
+    const bool use_opt154 = opt154_types && !params->use_ref && is_src1_contiguous_rows && opt154_alias_ok &&
+                            (ne10 == 1 || std::is_same_v<dst_t, ggml_fp16_t>) &&
+                            ggml_cpu_binary_ops_avx512_enabled();
 #endif
 
     for (int64_t t = split.t0; t < split.t1; ++t) {
@@ -161,6 +227,22 @@ static void apply_binary_op(const ggml_compute_params * params, ggml_tensor * ds
         }
 #endif
 
+#if defined(__AVX512F__)
+        if constexpr (opt154_types) {
+            if (use_opt154) {
+                if (ne10 == 1) {
+                    opt154_vec<op, dst_t>(gc1 - gc0, dst_ptr + gc0, src0_ptr + gc0, (const dst_t *) src1_ptr, true);
+                } else {
+                    for (int64_t r = gc0/ne10, r_last = (gc1 - 1)/ne10; r <= r_last; ++r) {
+                        const int64_t c0 = MAX(gc0, r*ne10) - r*ne10;
+                        const int64_t c1 = MIN(gc1, (r + 1)*ne10) - r*ne10;
+                        opt154_vec<op, dst_t>(c1 - c0, dst_ptr + r*ne10 + c0, src0_ptr + r*ne10 + c0, (const dst_t *) src1_ptr + c0, false);
+                    }
+                }
+                continue;
+            }
+        }
+#endif
         if (is_src1_contiguous_rows) {
             // src1 is broadcastable across src0 and dst in i1, i2, i3.
             // The row is nr0 = ne00/ne10 consecutive copies of the src1 row; the column
