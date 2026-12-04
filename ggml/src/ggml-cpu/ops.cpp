@@ -21445,11 +21445,201 @@ static bool ggml_compute_forward_gated_delta_net_rowtile_avx512(
 }
 #endif
 
+#if defined(__AVX512F__)
+// OPT-213 (GGML_CPU_GDN_COL_SHARD_AVX512=1, default OFF): shard over (seq, head, 16-row block of the
+// transposed state, i.e. 16 value columns). 4x finer work units than (seq, head) so H_v=32 fills 48T,
+// and a 16xS_v (8 KiB @ S_v=128) L1d-resident tile is carried across all n_tokens with t-outer /
+// 4-row-group inner order, so k/q/v of token t are loaded once per 16 rows (vs once per 4 rows in
+// the Wave 25 row tile). Per-row FMA + horizontal-reduction order is identical -> bit-exact.
+// Scope: K == 1, no replay, no KDA, chain/no parent links, S_v % 16 == 0, S_v <= 256.
+static bool ggml_compute_forward_gated_delta_net_colshard_avx512(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    static std::atomic<int> col_shard_mode{-1};
+    int mode = col_shard_mode.load(std::memory_order_relaxed);
+    if (mode < 0) {
+        const char * s = getenv("GGML_CPU_GDN_COL_SHARD_AVX512");
+        mode = (s != nullptr && atoi(s) == 1) ? 1 : 0;
+        col_shard_mode.store(mode, std::memory_order_relaxed);
+    }
+    if (mode != 1 || params->use_ref) {
+        return false;
+    }
+
+    ggml_tensor * src_q     = dst->src[0];
+    ggml_tensor * src_k     = dst->src[1];
+    ggml_tensor * src_v     = dst->src[2];
+    ggml_tensor * src_g     = dst->src[3];
+    ggml_tensor * src_beta  = dst->src[4];
+    ggml_tensor * src_state = dst->src[5];
+
+    const int64_t S_v      = src_v->ne[0];
+    const int64_t H        = src_v->ne[1];
+    const int64_t n_tokens = src_v->ne[2];
+    const int64_t n_seqs   = src_v->ne[3];
+    const int64_t K        = ggml_get_op_params_i32(dst, 0);
+    const bool    replay_op = ggml_get_op_params_i32(dst, 1) > 0;
+    const bool    kda      = (src_g->ne[0] == S_v);
+
+    if (K != 1 || kda || replay_op || n_tokens <= 0 || S_v <= 0 || S_v > 256 || (S_v % 16) != 0) {
+        return false;
+    }
+    const ggml_tensor * src_parent = dst->src[6];
+    const int32_t * par_d = src_parent ? (const int32_t *) src_parent->data : nullptr;
+    if (par_d != nullptr) {
+        for (int64_t s = 0; s < n_seqs; ++s) {
+            for (int64_t t = 0; t < n_tokens; ++t) {
+                if (par_d[s * n_tokens + t] != t - 1) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    GGML_TENSOR_LOCALS(int64_t, neq, src_q, ne);
+    GGML_TENSOR_LOCALS(size_t,  nbq, src_q, nb);
+    GGML_TENSOR_LOCALS(int64_t, nek, src_k, ne);
+    GGML_TENSOR_LOCALS(size_t,  nbk, src_k, nb);
+    GGML_TENSOR_LOCALS(int64_t, nev, src_v, ne);
+    GGML_TENSOR_LOCALS(size_t,  nbv, src_v, nb);
+    GGML_TENSOR_LOCALS(size_t,  nbg, src_g, nb);
+    GGML_TENSOR_LOCALS(size_t,  nbb, src_beta, nb);
+
+    const int64_t state_seq_stride = src_state->nb[3] / sizeof(float);
+    const int64_t attn_score_elems = S_v * H * n_tokens * n_seqs;
+    float * attn_out_base  = (float *) dst->data;
+    float * state_out_base = (float *) dst->data + attn_score_elems;
+    const float * state_in_base = (const float *) src_state->data;
+
+    const int64_t rq3 = nev3 / neq3;
+    const int64_t rk3 = nev3 / nek3;
+    const float scale = 1.0f / sqrtf((float) S_v);
+
+    const ggml_tensor * fwd_R_in    = nullptr;
+    const ggml_tensor * fwd_dst_out = nullptr;
+    if ((dst->flags & GGML_CPU_TFLAG_GDN_FWD) != 0) {
+        ggml_cpu_gdn_fwd_lookup(params, dst, &fwd_R_in, &fwd_dst_out);
+    }
+
+    constexpr int64_t BLK = 16;
+    const int64_t nblk        = S_v / BLK;
+    const int64_t nr          = H * n_seqs;
+    const int64_t total_tasks = nr * nblk;
+    const int nth = params->nth;
+    const int ith = params->ith;
+    const int64_t dt = (total_tasks + nth - 1) / nth;
+    const int64_t t0 = dt * ith;
+    const int64_t t1 = MIN(t0 + dt, total_tasks);
+
+    alignas(64) float tile[BLK * 256];
+
+    for (int64_t task = t0; task < t1; ++task) {
+        const int64_t ir  = task / nblk;
+        const int64_t blk = task % nblk;
+
+        const int64_t iv1 = ir % H;
+        const int64_t iv3 = ir / H;
+        const int64_t iq1 = iv1 % neq1;
+        const int64_t ik1 = iv1 % nek1;
+        const int64_t iq3 = iv3 / rq3;
+        const int64_t ik3 = iv3 / rk3;
+        const int64_t jb  = blk * BLK;
+
+        const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v;
+        if (fwd_R_in != nullptr) {
+            const int32_t row_idx = ((const int32_t *) fwd_R_in->src[1]->data)[iv3];
+            s_in = (const float *) ((const char *) fwd_R_in->src[0]->data + (size_t) row_idx * fwd_R_in->src[0]->nb[1]) + iv1 * S_v * S_v;
+        }
+        float * s_out = fwd_dst_out != nullptr
+            ? (float *) ((char *) fwd_dst_out->data + (size_t) iv3 * fwd_dst_out->nb[1]) + iv1 * S_v * S_v
+            : state_out_base + (iv3 * H + iv1) * S_v * S_v;
+        float * attn_head_base = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
+
+        for (int64_t t = 0; t < n_tokens; ++t) {
+            const float * q_d = (const float *)((const char *)src_q->data + iq3 * nbq3 + t * nbq2 + iq1 * nbq1);
+            const float * k_d = (const float *)((const char *)src_k->data + ik3 * nbk3 + t * nbk2 + ik1 * nbk1);
+            const float * v_d = (const float *)((const char *)src_v->data + iv3 * nbv3 + t * nbv2 + iv1 * nbv1);
+            const float beta_val = *(const float *)((const char *)src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
+            const float * g_d    =  (const float *)((const char *)src_g->data    + iv3 * nbg3 + t * nbg2 + iv1 * nbg1);
+            const __m512 vdecay  = _mm512_set1_ps(expf(g_d[0]));
+            const bool last = (t == n_tokens - 1);
+            float * attn_t = attn_head_base + t * (S_v * H);
+
+            for (int64_t jj = 0; jj < BLK; jj += 4) {
+                const int64_t j = jb + jj;
+                const float * src_base = (t == 0) ? (s_in + j * S_v) : (tile + jj * S_v);
+                const float * sr0 = src_base + 0 * S_v;
+                const float * sr1 = src_base + 1 * S_v;
+                const float * sr2 = src_base + 2 * S_v;
+                const float * sr3 = src_base + 3 * S_v;
+
+                __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps(), a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+                for (int64_t i = 0; i < S_v; i += 16) {
+                    const __m512 vk = _mm512_loadu_ps(k_d + i);
+                    a0 = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_loadu_ps(sr0 + i), vdecay), vk, a0);
+                    a1 = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_loadu_ps(sr1 + i), vdecay), vk, a1);
+                    a2 = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_loadu_ps(sr2 + i), vdecay), vk, a2);
+                    a3 = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_loadu_ps(sr3 + i), vdecay), vk, a3);
+                }
+                const __m256 h0 = _mm256_add_ps(_mm512_castps512_ps256(a0), _mm512_extractf32x8_ps(a0, 1));
+                const __m256 h1 = _mm256_add_ps(_mm512_castps512_ps256(a1), _mm512_extractf32x8_ps(a1, 1));
+                const __m256 h2 = _mm256_add_ps(_mm512_castps512_ps256(a2), _mm512_extractf32x8_ps(a2, 1));
+                const __m256 h3 = _mm256_add_ps(_mm512_castps512_ps256(a3), _mm512_extractf32x8_ps(a3, 1));
+                const __m256 q0123 = _mm256_hadd_ps(_mm256_hadd_ps(h0, h1), _mm256_hadd_ps(h2, h3));
+                float sum[4];
+                _mm_storeu_ps(sum, _mm_add_ps(_mm256_castps256_ps128(q0123), _mm256_extractf128_ps(q0123, 1)));
+                const __m512 d0 = _mm512_set1_ps((v_d[j + 0] - sum[0]) * beta_val);
+                const __m512 d1 = _mm512_set1_ps((v_d[j + 1] - sum[1]) * beta_val);
+                const __m512 d2 = _mm512_set1_ps((v_d[j + 2] - sum[2]) * beta_val);
+                const __m512 d3 = _mm512_set1_ps((v_d[j + 3] - sum[3]) * beta_val);
+
+                // last token: write the final state rows straight to the output; otherwise to the L1 tile
+                float * dst_base = last ? (s_out + j * S_v) : (tile + jj * S_v);
+                float * so0 = dst_base + 0 * S_v;
+                float * so1 = dst_base + 1 * S_v;
+                float * so2 = dst_base + 2 * S_v;
+                float * so3 = dst_base + 3 * S_v;
+                a0 = _mm512_setzero_ps(); a1 = _mm512_setzero_ps(); a2 = _mm512_setzero_ps(); a3 = _mm512_setzero_ps();
+                for (int64_t i = 0; i < S_v; i += 16) {
+                    const __m512 vk = _mm512_loadu_ps(k_d + i);
+                    const __m512 vq = _mm512_loadu_ps(q_d + i);
+                    const __m512 s0 = _mm512_fmadd_ps(vk, d0, _mm512_mul_ps(_mm512_loadu_ps(sr0 + i), vdecay));
+                    const __m512 s1 = _mm512_fmadd_ps(vk, d1, _mm512_mul_ps(_mm512_loadu_ps(sr1 + i), vdecay));
+                    const __m512 s2 = _mm512_fmadd_ps(vk, d2, _mm512_mul_ps(_mm512_loadu_ps(sr2 + i), vdecay));
+                    const __m512 s3 = _mm512_fmadd_ps(vk, d3, _mm512_mul_ps(_mm512_loadu_ps(sr3 + i), vdecay));
+                    _mm512_storeu_ps(so0 + i, s0);
+                    _mm512_storeu_ps(so1 + i, s1);
+                    _mm512_storeu_ps(so2 + i, s2);
+                    _mm512_storeu_ps(so3 + i, s3);
+                    a0 = _mm512_fmadd_ps(s0, vq, a0);
+                    a1 = _mm512_fmadd_ps(s1, vq, a1);
+                    a2 = _mm512_fmadd_ps(s2, vq, a2);
+                    a3 = _mm512_fmadd_ps(s3, vq, a3);
+                }
+                const __m256 o0 = _mm256_add_ps(_mm512_castps512_ps256(a0), _mm512_extractf32x8_ps(a0, 1));
+                const __m256 o1 = _mm256_add_ps(_mm512_castps512_ps256(a1), _mm512_extractf32x8_ps(a1, 1));
+                const __m256 o2 = _mm256_add_ps(_mm512_castps512_ps256(a2), _mm512_extractf32x8_ps(a2, 1));
+                const __m256 o3 = _mm256_add_ps(_mm512_castps512_ps256(a3), _mm512_extractf32x8_ps(a3, 1));
+                const __m256 r0123 = _mm256_hadd_ps(_mm256_hadd_ps(o0, o1), _mm256_hadd_ps(o2, o3));
+                _mm_storeu_ps(sum, _mm_add_ps(_mm256_castps256_ps128(r0123), _mm256_extractf128_ps(r0123, 1)));
+                for (int r = 0; r < 4; ++r) {
+                    attn_t[j + r] = sum[r] * scale;
+                }
+            }
+        }
+    }
+    return true;
+}
+#endif
+
 static void ggml_compute_forward_gated_delta_net_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
 
 #if defined(__AVX512F__)
+    if (ggml_compute_forward_gated_delta_net_colshard_avx512(params, dst)) {
+        return;
+    }
     if (ggml_compute_forward_gated_delta_net_rowtile_avx512(params, dst)) {
         return;
     }
