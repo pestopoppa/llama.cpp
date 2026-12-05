@@ -5025,7 +5025,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                                     match.expert_scale->data, ggml_nbytes(match.expert_scale));
                             }
                         }
-                        k_q36_moe_norm_w13b<<<wide ? 8 : 1, 256, 0, cuda_ctx->stream()>>>(
+                        (q36_moe_norm_w18b_enabled() ? k_q36_moe_norm_w13b_512 : k_q36_moe_norm_w13b)<<<wide ? 8 : 1, q36_moe_norm_w18b_enabled() ? 512 : 256, 0, cuda_ctx->stream()>>>(
                             (const float *) match.experts->data,
                             match.expert_scale ? (const float *) match.expert_scale->data : nullptr,
                             (const float *) match.weights->data,
