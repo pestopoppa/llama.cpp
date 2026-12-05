@@ -112,6 +112,7 @@ public:
 
     // [TAG_QSA_IDXK_CACHE] nullptr unless LLAMA_QSA_IDXK_CACHE=1 and every precondition held at construction
     llama_qsa_idxk_store * get_idxk() const { return idxk.get(); }
+    uint32_t get_indexer_top_k() const { return hparams_idx.indexer_top_k; }
 
 private:
     // [TAG_QSA_IDXK_CACHE]

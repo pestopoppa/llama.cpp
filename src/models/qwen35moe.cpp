@@ -657,8 +657,14 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llama_model & model, const llm
     }
     cb(tok_embd, "mtp_tok_embd", il);
 
-    inp->h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd, n_tokens);
-    ggml_set_input(inp->h);
+    inp->device_h = cparams.dflash_dev_inject != nullptr;
+    if (inp->device_h) {
+        inp->h = ggml_view_2d(ctx0, cparams.dflash_dev_inject, hparams.n_embd, n_tokens,
+                hparams.n_embd * sizeof(float), cparams.dflash_dev_inject_offset * hparams.n_embd * sizeof(float));
+    } else {
+        inp->h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd, n_tokens);
+        ggml_set_input(inp->h);
+    }
     ggml_set_name(inp->h, "mtp_h_input");
 
     ggml_tensor * h_embd = inp->h;

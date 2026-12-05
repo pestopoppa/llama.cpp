@@ -168,6 +168,12 @@ LLAMA_API void llama_set_embeddings_nextn(struct llama_context * ctx, bool value
 // inject graph but its contents are ignored. Must be set before the first encode/decode; returns false if unsupported.
 LLAMA_API bool llama_set_dflash_dev_inject(struct llama_context * ctx, bool enable);
 LLAMA_API bool llama_get_dflash_dev_inject(const struct llama_context * ctx);
+
+// Single-sequence Qwen MTP device handoff. Configure before decoding; false keeps the host path.
+LLAMA_API bool llama_mtp_zerocopy_init(struct llama_context * target, struct llama_context * draft);
+// Rows are FP32 hidden states. -1 selects carryover; source -2 clears the destination row.
+LLAMA_API void llama_mtp_copy_h(struct llama_context * dst, int32_t dst_row,
+                              struct llama_context * src, int32_t src_row);
 LLAMA_API void llama_set_dflash_dev_select(struct llama_context * ctx, bool enable);
 LLAMA_API bool llama_get_dflash_dev_select(const struct llama_context * ctx);
 LLAMA_API bool llama_set_ink2_dev_ring(struct llama_context * ctx, bool enable, uint32_t ring_rows);

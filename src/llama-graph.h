@@ -162,6 +162,7 @@ public:
     ggml_tensor * embd   = nullptr; // F32 [n_embd, n_batch]
     ggml_tensor * h      = nullptr; // F32 [n_embd, n_batch]
 
+    bool device_h = false;
     const int64_t n_embd = 0;
 };
 

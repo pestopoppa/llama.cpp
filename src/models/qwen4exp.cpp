@@ -554,8 +554,14 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
     inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hc_dim, n_tokens);
     ggml_set_input(inp->embd);
 
-    inp->h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hc_dim, n_tokens);
-    ggml_set_input(inp->h);
+    inp->device_h = cparams.dflash_dev_inject != nullptr;
+    if (inp->device_h) {
+        inp->h = ggml_view_2d(ctx0, cparams.dflash_dev_inject, hc_dim, n_tokens,
+                hc_dim * sizeof(float), cparams.dflash_dev_inject_offset * hc_dim * sizeof(float));
+    } else {
+        inp->h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hc_dim, n_tokens);
+        ggml_set_input(inp->h);
+    }
     ggml_set_name(inp->h, "mtp_h_input");
 
     ggml_tensor * tok_embd_w = layer.nextn.embed_tokens ? layer.nextn.embed_tokens : model.tok_embd;

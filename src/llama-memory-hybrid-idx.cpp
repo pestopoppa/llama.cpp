@@ -552,6 +552,13 @@ const llama_memory_hybrid_idx_context::idxk_plan & llama_memory_hybrid_idx_conte
 
     const uint32_t r        = ratio;
     const uint32_t n_kv     = kvc->get_n_kv();
+    static const bool short_skip_enabled = [] {
+        const char * v = getenv("LLAMA_Q4_QSA_SHORT_SKIP");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    if (idxk_batch && short_skip_enabled && n_kv <= mem->get_indexer_top_k()) {
+        return pl;
+    }
     const uint32_t n_blocks = (n_kv + r - 1)/r;
     const uint32_t s0       = kvc->get_s0();
     const uint32_t ns       = get_n_stream();

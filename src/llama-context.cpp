@@ -1423,7 +1423,11 @@ bool llama_context::set_dflash_dev_inject(bool enable) {
         dev_inject_ctx.reset();
         return true;
     }
-    if (model.arch != LLM_ARCH_DFLASH && model.arch != LLM_ARCH_DEEPSEEK41_DSPARK) {
+    const bool mtp = model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_QWEN35MOE;
+    if (mtp && !mtp_h) {
+        return false;
+    }
+    if (!mtp && model.arch != LLM_ARCH_DFLASH && model.arch != LLM_ARCH_DEEPSEEK41_DSPARK) {
         LLAMA_LOG_WARN("%s: dflash dev inject requires a DFlash/DSpark draft model\n", __func__);
         return false;
     }
@@ -1449,7 +1453,8 @@ bool llama_context::set_dflash_dev_inject(bool enable) {
     }
     ggml_init_params ip = { ggml_tensor_overhead() * 2, nullptr, true };
     dev_inject_ctx.reset(ggml_init(ip));
-    ggml_tensor * t = ggml_new_tensor_2d(dev_inject_ctx.get(), GGML_TYPE_F32, model.hparams.n_embd, cparams.n_ubatch);
+    ggml_tensor * t = ggml_new_tensor_2d(dev_inject_ctx.get(), GGML_TYPE_F32,
+            mtp ? model.hparams.n_embd_out() : model.hparams.n_embd, mtp ? cparams.n_batch : cparams.n_ubatch);
     ggml_set_name(t, "dflash_dev_inject");
     dev_inject_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(dev_inject_ctx.get(), ggml_backend_get_default_buffer_type(backend)));
     if (!dev_inject_buf) {
@@ -1464,6 +1469,95 @@ bool llama_context::set_dflash_dev_inject(bool enable) {
             ggml_backend_buffer_get_size(dev_inject_buf.get()) / 1048576.0,
             cparams.n_seq_max, (int) cparams.kv_unified, k_dflash_dev_select_inject_marker);
     return true;
+}
+
+namespace {
+
+ggml_tensor mtp_h_view(ggml_tensor * tensor, int64_t offset, int64_t count) {
+    GGML_ASSERT(tensor && tensor->type == GGML_TYPE_F32 && ggml_is_contiguous(tensor));
+    const size_t row_bytes = tensor->ne[0] * sizeof(float);
+    GGML_ASSERT(offset >= 0 && count > 0 && (offset + count) * row_bytes <= ggml_nbytes(tensor));
+    ggml_tensor view = *tensor;
+    view.ne[0] = tensor->ne[0];
+    view.ne[1] = count;
+    view.ne[2] = view.ne[3] = 1;
+    view.nb[1] = row_bytes;
+    view.nb[2] = view.nb[3] = row_bytes * count;
+    view.data = (char *) tensor->data + offset * row_bytes;
+    return view;
+}
+
+}
+
+bool llama_context::mtp_zerocopy_init(llama_context & draft) {
+    const auto supported = [](const llama_context & ctx) {
+        return (ctx.model.arch == LLM_ARCH_QWEN4EXP || ctx.model.arch == LLM_ARCH_QWEN35MOE) &&
+            ctx.cparams.n_seq_max == 1 && ctx.model.devices.size() == 1 &&
+            ctx.model.n_gpu_layers() > ctx.model.hparams.n_layer_all &&
+            ctx.cparams.pooling_type == LLAMA_POOLING_TYPE_NONE && !ctx.cparams.embeddings;
+    };
+    ggml_backend_dev_t dev = model.dev_output();
+    if (this == &draft || !supported(*this) || !supported(draft) ||
+            model.arch != draft.model.arch || draft.model.hparams.n_layer_nextn != 1 ||
+            cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || draft.cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP ||
+            model.hparams.n_embd_out() != draft.model.hparams.n_embd_out() ||
+            !dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU ||
+            dev != draft.model.dev_output() || cparams.embeddings_nextn_masked ||
+            !draft.cparams.embeddings_nextn_masked || mtp_h || draft.mtp_h ||
+            cparams.dflash_dev_inject || draft.cparams.dflash_dev_inject) {
+        return false;
+    }
+    for (auto * ctx : { this, &draft }) {
+        ggml_init_params ip = { ggml_tensor_overhead(), nullptr, true };
+        ctx->mtp_h_ctx.reset(ggml_init(ip));
+        auto * h = ggml_new_tensor_2d(ctx->mtp_h_ctx.get(), GGML_TYPE_F32,
+                ctx->model.hparams.n_embd_out(), ctx->cparams.n_batch + 1);
+        ctx->mtp_h_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(
+                ctx->mtp_h_ctx.get(), ggml_backend_dev_buffer_type(dev)));
+        if (!ctx->mtp_h_buf) {
+            for (auto * cleanup : { this, &draft }) {
+                cleanup->mtp_h = nullptr;
+                cleanup->mtp_h_buf.reset();
+                cleanup->mtp_h_ctx.reset();
+            }
+            return false;
+        }
+        ctx->mtp_h = h;
+        ggml_backend_buffer_clear(ctx->mtp_h_buf.get(), 0);
+    }
+    if (!draft.set_dflash_dev_inject(true)) {
+        for (auto * ctx : { this, &draft }) {
+            ctx->mtp_h = nullptr;
+            ctx->mtp_h_buf.reset();
+            ctx->mtp_h_ctx.reset();
+        }
+        return false;
+    }
+    draft.cparams.dflash_dev_inject_n_tokens = draft.cparams.n_batch;
+    synchronize();
+    draft.synchronize();
+    if (gf_res_prev) {
+        gf_res_prev->reset();
+    }
+    if (draft.gf_res_prev) {
+        draft.gf_res_prev->reset();
+    }
+    sched_need_reserve = draft.sched_need_reserve = true;
+    return true;
+}
+
+void llama_context::mtp_copy_h(int32_t dst_row, llama_context & src, int32_t src_row) {
+    GGML_ASSERT(mtp_h && src.mtp_h);
+    ggml_tensor * dst = dst_row < 0 ? mtp_h : cparams.dflash_dev_inject;
+    GGML_ASSERT(dst_row >= -1 && dst_row < (int32_t) cparams.n_batch && src_row >= -2);
+    GGML_ASSERT(src_row < 0 || src_row < src.mtp_h_rows);
+    auto dst_view = mtp_h_view(dst, dst_row < 0 ? cparams.n_batch : dst_row, 1);
+    if (src_row == -2) {
+        ggml_backend_tensor_memset(&dst_view, 0, 0, ggml_nbytes(&dst_view));
+        return;
+    }
+    auto src_view = mtp_h_view(src.mtp_h, src_row < 0 ? src.cparams.n_batch : src_row, 1);
+    ggml_backend_tensor_copy(&src_view, &dst_view);
 }
 
 void llama_context::set_dflash_dev_select(bool enable) {
@@ -2573,6 +2667,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
     int64_t n_outputs_prev = 0;
     int64_t n_tokens_prev  = 0;
     size_t  embd_nextn_floats_prev = 0;
+    mtp_h_rows = 0;
 
     if (batch_inp.embd != nullptr && cparams.dflash_dev_inject != nullptr && !cparams.kv_unified && cparams.n_seq_max > 1) {
         std::vector<int32_t> batch_seqs((size_t) batch_inp.n_tokens, 0);
@@ -2781,7 +2876,24 @@ int llama_context::decode(const llama_batch & batch_inp) {
             const int64_t n_rows = masked ? n_outputs       : (int64_t) ubatch.n_tokens;
             const int64_t offset = masked ? n_outputs_prev  : n_tokens_prev;
 
-            if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
+            if (mtp_h && t_h_nextn && n_rows > 0) {
+                ggml_backend_sched_synchronize(sched.get());
+                auto src = *t_h_nextn;
+                // Qwen4 exports [n_embd, hc, n_rows]; copy the contiguous FP32 bytes as rows.
+                GGML_ASSERT(src.type == GGML_TYPE_F32 && ggml_is_contiguous(&src));
+                const int64_t width = model.hparams.n_embd_out();
+                GGML_ASSERT(ggml_nbytes(t_h_nextn) >= (size_t) (width * n_rows) * sizeof(float));
+                GGML_ASSERT(ggml_backend_buft_get_device(ggml_backend_buffer_get_type(src.buffer)) == model.dev_output());
+                src.ne[0] = width;
+                src.ne[1] = n_rows;
+                src.ne[2] = src.ne[3] = 1;
+                src.nb[0] = sizeof(float);
+                src.nb[1] = width * sizeof(float);
+                src.nb[2] = src.nb[3] = src.nb[1] * n_rows;
+                auto dst = mtp_h_view(mtp_h, offset, n_rows);
+                ggml_backend_tensor_copy(&src, &dst);
+                mtp_h_rows = offset + n_rows;
+            } else if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
                 ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
                 GGML_ASSERT(backend_h != nullptr);
 
@@ -5090,6 +5202,14 @@ void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool valu
 
 bool llama_set_dflash_dev_inject(llama_context * ctx, bool enable) {
     return ctx->set_dflash_dev_inject(enable);
+}
+
+bool llama_mtp_zerocopy_init(llama_context * target, llama_context * draft) {
+    return target->mtp_zerocopy_init(*draft);
+}
+
+void llama_mtp_copy_h(llama_context * dst, int32_t dst_row, llama_context * src, int32_t src_row) {
+    dst->mtp_copy_h(dst_row, *src, src_row);
 }
 
 bool llama_get_dflash_dev_inject(const llama_context * ctx) {
