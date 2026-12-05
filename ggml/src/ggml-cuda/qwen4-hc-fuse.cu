@@ -1394,7 +1394,7 @@ static __device__ __forceinline__ float q4w17_square(float x) {
     return v;
 }
 
-template <ggml_type WT, int NT>
+template <ggml_type WT, int NT, int RW = Q4W6_RW>
 static __device__ __forceinline__ void q4w17_down_role(const q4hc_down_args & a, const int bd, q4w17_smem_down & sm) {
     const int tid  = threadIdx.x;
     const int lane = tid & 63;
@@ -1405,7 +1405,7 @@ static __device__ __forceinline__ void q4w17_down_role(const q4hc_down_args & a,
     const int rg   = bd / a.H;
     const int c    = sh * 2 + j;
     const int d0   = c * 1024;
-    const int o0   = rg * Q4W6_DR + p * Q4W6_RW;
+    const int o0   = rg * (4 * RW) + p * RW;
     const float * xst = a.x + sh * a.x_s1 + lane * 8;  // + t * x_s2 + chunk * 1024 + h * 512
 
     // Issue RMS tasks, gamma and weights before the token loop.
@@ -1424,9 +1424,9 @@ static __device__ __forceinline__ void q4w17_down_role(const q4hc_down_args & a,
     const float4 gq = ((const float4 *) (a.gamma + sh * 2048))[tid];  // -> LDS (16 fewer VGPR in the loop)
     asm volatile("" ::: "memory");
     __builtin_amdgcn_sched_barrier(0);
-    q4w17_wt<WT> wr[Q4W6_RW][2];
+    q4w17_wt<WT> wr[RW][2];
 #pragma unroll
-    for (int rb = 0; rb < Q4W6_RW; ++rb) {
+    for (int rb = 0; rb < RW; ++rb) {
         const char * wrow = a.W + (size_t) (unsigned) min(o0 + rb, a.Rout - 1) *
                                       (WT == GGML_TYPE_BF16 ? 8192 * 2 : 8192 / QK8_0 * sizeof(block_q8_0));
 #pragma unroll
@@ -1470,9 +1470,9 @@ static __device__ __forceinline__ void q4w17_down_role(const q4hc_down_args & a,
         }
     }
     sm.g[tid] = gq;
-    q4w17_dwt<WT> wd[Q4W6_RW][2];
+    q4w17_dwt<WT> wd[RW][2];
 #pragma unroll
-    for (int rb = 0; rb < Q4W6_RW; ++rb) {
+    for (int rb = 0; rb < RW; ++rb) {
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
             if constexpr (WT == GGML_TYPE_Q8_0) {
@@ -1516,26 +1516,31 @@ static __device__ __forceinline__ void q4w17_down_role(const q4hc_down_args & a,
                 ((float4 *) (a.xn + (size_t) t * (a.E * a.H) + d0 + (k >> 1) * 512 + lane * 8))[k & 1] = y;
             }
             const int h = k >> 1;
-            q4w17_opaque(wd[0][h]); q4w17_opaque(wd[1][h]); q4w17_opaque(wd[2][h]); q4w17_opaque(wd[3][h]);
+            q4w17_opaque(wd[0][h]); q4w17_opaque(wd[1][h]); if constexpr (RW == 4) { q4w17_opaque(wd[2][h]); q4w17_opaque(wd[3][h]); }
             if (k & 1) {
                 s01 = q4w17_dot2q<1>(wd[0][h], wd[1][h], y, s01);
-                s23 = q4w17_dot2q<1>(wd[2][h], wd[3][h], y, s23);
+                if constexpr (RW == 4) { s23 = q4w17_dot2q<1>(wd[2][h], wd[3][h], y, s23); }
             } else {
                 s01 = q4w17_dot2q<0>(wd[0][h], wd[1][h], y, s01);
-                s23 = q4w17_dot2q<0>(wd[2][h], wd[3][h], y, s23);
+                if constexpr (RW == 4) { s23 = q4w17_dot2q<0>(wd[2][h], wd[3][h], y, s23); }
             }
         }
-        float v[Q4W6_RW] = { s01[0], s01[1], s23[0], s23[1] };
-        // 4 rows over 64 lanes: halve on 32 and 16 (row = lane >> 4), then xor 8, 4, 2, 1 inside the 16-lane row
-        q4w17_halve<32, 4>(v, lane);
-        q4w17_halve<16, 2>(v, lane);
+        float v[4] = { s01[0], s01[1], s23[0], s23[1] };
+        // Scatter rows while preserving the xor mask order 32, 16, 8, 4, 2, 1.
+        if constexpr (RW == 4) {
+            q4w17_halve<32, 4>(v, lane);
+            q4w17_halve<16, 2>(v, lane);
+        } else {
+            q4w17_halve<32, 2>(v, lane);
+            v[0] += q4w17_xor<16>(v[0]);
+        }
         float u = v[0];
         u += q4w8_ror<8>(u);
         u += q4w8_ror<4>(u);
         u += q4w8_ror<2>(u);
         u += q4w8_ror<1>(u);
-        const int o = o0 + (lane >> 4);
-        if ((lane & 15) == 0 && o < a.Rout) {
+        const int o = o0 + (lane / (64 / RW));
+        if ((lane % (64 / RW)) == 0 && o < a.Rout) {
             g_q4w6_part[((size_t) t * a.Rout + o) * 8 + c] = u;
         }
     }
@@ -1680,7 +1685,7 @@ static __device__ __forceinline__ void q4w17_up_role(const q4hc_up_args & a, con
     }
 }
 
-template <ggml_type WT, int NT>
+template <ggml_type WT, int NT, bool W19 = false>
 __launch_bounds__(Q4HC_NTH, 4) static __global__
 void k_q4hc_mix17(const q4hc_down_args da, const q4hc_up_args ua, const int n_down, const int n_up) {
     static_assert(WT == GGML_TYPE_BF16 || WT == GGML_TYPE_Q8_0, "q4w17 weight type");
@@ -1694,7 +1699,7 @@ void k_q4hc_mix17(const q4hc_down_args da, const q4hc_up_args ua, const int n_do
     __syncthreads();
     const int b = role;
     if (b < n_down) {
-        q4w17_down_role<WT, NT>(da, b, sm.d);
+        q4w17_down_role<WT, NT, W19 ? 2 : Q4W6_RW>(da, b, sm.d);
         __threadfence();  // part / xn stores reach L2 before the release below
         __syncthreads();
         if (threadIdx.x == 0) {
@@ -1995,19 +2000,24 @@ static bool q4hc_w17d() {
     return v;
 }
 
-template <ggml_type WT>
+static bool q4hc_w19d() {
+    static const bool v = q4hc_env_int("GGML_HIP_Q4HC_T28_W19D", 1) != 0;
+    return v;
+}
+
+template <ggml_type WT, bool W19 = false>
 static void q4hc_launch_mix17_t(const ggml_cuda_q4hc_anchor & an, ggml_tensor * dst, cudaStream_t stream) {
-    const unsigned nd = (unsigned) (an.H * ((an.Rout + Q4W6_DR - 1) / Q4W6_DR)), nu = (unsigned) (an.E * an.H / Q4W8_UR);
+    const unsigned nd = (unsigned) (an.H * ((an.Rout + (W19 ? 8 : Q4W6_DR) - 1) / (W19 ? 8 : Q4W6_DR))), nu = (unsigned) (an.E * an.H / Q4W8_UR);
     const q4hc_down_args da = q4hc_make_down(an);
     const q4hc_up_args   ua = q4hc_make_up(an, dst);  // aq / ad stay nullptr (T > 1)
     switch (an.T) {
-        case 2: k_q4hc_mix17<WT, 2><<<nd + nu, Q4HC_NTH, 0, stream>>>(da, ua, (int) nd, (int) nu); break;
-        case 3: k_q4hc_mix17<WT, 3><<<nd + nu, Q4HC_NTH, 0, stream>>>(da, ua, (int) nd, (int) nu); break;
-        case 4: k_q4hc_mix17<WT, 4><<<nd + nu, Q4HC_NTH, 0, stream>>>(da, ua, (int) nd, (int) nu); break;
-        case 5: k_q4hc_mix17<WT, 5><<<nd + nu, Q4HC_NTH, 0, stream>>>(da, ua, (int) nd, (int) nu); break;
-        case 6: k_q4hc_mix17<WT, 6><<<nd + nu, Q4HC_NTH, 0, stream>>>(da, ua, (int) nd, (int) nu); break;
-        case 7: k_q4hc_mix17<WT, 7><<<nd + nu, Q4HC_NTH, 0, stream>>>(da, ua, (int) nd, (int) nu); break;
-        case 8: k_q4hc_mix17<WT, 8><<<nd + nu, Q4HC_NTH, 0, stream>>>(da, ua, (int) nd, (int) nu); break;
+        case 2: k_q4hc_mix17<WT, 2, W19><<<nd + nu, Q4HC_NTH, 0, stream>>>(da, ua, (int) nd, (int) nu); break;
+        case 3: k_q4hc_mix17<WT, 3, W19><<<nd + nu, Q4HC_NTH, 0, stream>>>(da, ua, (int) nd, (int) nu); break;
+        case 4: k_q4hc_mix17<WT, 4, W19><<<nd + nu, Q4HC_NTH, 0, stream>>>(da, ua, (int) nd, (int) nu); break;
+        case 5: k_q4hc_mix17<WT, 5, W19><<<nd + nu, Q4HC_NTH, 0, stream>>>(da, ua, (int) nd, (int) nu); break;
+        case 6: k_q4hc_mix17<WT, 6, W19><<<nd + nu, Q4HC_NTH, 0, stream>>>(da, ua, (int) nd, (int) nu); break;
+        case 7: k_q4hc_mix17<WT, 7, W19><<<nd + nu, Q4HC_NTH, 0, stream>>>(da, ua, (int) nd, (int) nu); break;
+        case 8: k_q4hc_mix17<WT, 8, W19><<<nd + nu, Q4HC_NTH, 0, stream>>>(da, ua, (int) nd, (int) nu); break;
         default: GGML_ABORT("q4hc mix17: T=%d", (int) an.T);
     }
 }
@@ -2023,14 +2033,30 @@ static bool q4hc_launch_mix17(const ggml_cuda_q4hc_anchor & an, ggml_tensor * ds
             if (an.w_down->nb[1] != 8192 * 2 || an.w_up->nb[1] != Q4W8_R * 2 || (al & 15) != 0) {
                 return false;
             }
-            q4hc_launch_mix17_t<GGML_TYPE_BF16>(an, dst, stream);
+            {
+            const auto & dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
+            if (q4hc_w19d() && dev.cc == GGML_CUDA_CC_CDNA2 && dev.nsm == 104 && dev.warp_size == 64 &&
+                (an.Rout == 256 || an.Rout == 260)) {
+                q4hc_launch_mix17_t<GGML_TYPE_BF16, true>(an, dst, stream);
+            } else {
+                q4hc_launch_mix17_t<GGML_TYPE_BF16>(an, dst, stream);
+            }
+            }
             return true;
         case GGML_TYPE_Q8_0:
             if (an.w_down->nb[1] != 8192 / QK8_0 * sizeof(block_q8_0) ||
                 an.w_up->nb[1] != Q4W8_R / QK8_0 * sizeof(block_q8_0) || (al & 3) != 0) {
                 return false;
             }
-            q4hc_launch_mix17_t<GGML_TYPE_Q8_0>(an, dst, stream);
+            {
+            const auto & dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
+            if (q4hc_w19d() && dev.cc == GGML_CUDA_CC_CDNA2 && dev.nsm == 104 && dev.warp_size == 64 &&
+                (an.Rout == 256 || an.Rout == 260)) {
+                q4hc_launch_mix17_t<GGML_TYPE_Q8_0, true>(an, dst, stream);
+            } else {
+                q4hc_launch_mix17_t<GGML_TYPE_Q8_0>(an, dst, stream);
+            }
+            }
             return true;
         default:
             return false;
@@ -2228,7 +2254,7 @@ int ggml_cuda_q4hc_mode_sig() {
            ((q4hc_wave3a() ? 1 : 0) << 11) | ((o.wave3b ? 1 : 0) << 12) |
            ((q4hc_wave6a() ? 1 : 0) << 13) | ((q4hc_wave8a() ? 1 : 0) << 14) |
            ((q4hc_opts().fold ? 1 : 0) << 15) | ((q4hc_wave10a() ? 1 : 0) << 16) | ((q4hc_wave12b() ? 1 : 0) << 17) |
-           ((q4hc_w17d() ? 1 : 0) << 18) | ((q4hc_wave18c() ? 1 : 0) << 19);
+           ((q4hc_w17d() ? 1 : 0) << 18) | ((q4hc_wave18c() ? 1 : 0) << 19) | ((q4hc_w19d() ? 1 : 0) << 20);
 }
 
 void ggml_cuda_q4hc_add_alloc_deps(ggml_cgraph * cgraph, void (*add_alloc_dep)(void *, ggml_tensor *, ggml_tensor *),
