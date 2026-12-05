@@ -4131,6 +4131,19 @@ struct ggml_tensor * ggml_get_rows_keep_type(
     return result;
 }
 
+void ggml_get_rows_set_identity(struct ggml_tensor * rows, int32_t first_row) {
+    GGML_ASSERT(rows->op == GGML_OP_GET_ROWS && first_row >= 0);
+    GGML_ASSERT(rows->src[0]->ne[2] == 1 && rows->src[0]->ne[3] == 1);
+    GGML_ASSERT((int64_t) first_row + rows->src[1]->ne[0] <= rows->src[0]->ne[1]);
+    ggml_set_op_params_i32(rows, 0, 1);
+    ggml_set_op_params_i32(rows, 1, first_row);
+}
+
+int32_t ggml_get_rows_get_identity(const struct ggml_tensor * rows) {
+    return rows && rows->op == GGML_OP_GET_ROWS && ggml_get_op_params_i32(rows, 0) == 1
+        ? ggml_get_op_params_i32(rows, 1) : -1;
+}
+
 // ggml_get_rows_back
 
 struct ggml_tensor * ggml_get_rows_back(

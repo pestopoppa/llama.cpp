@@ -1732,6 +1732,11 @@ extern "C" {
             struct ggml_tensor  * a,  // data
             struct ggml_tensor  * b); // row indices
 
+    // Promise src[1][i] == first_row + i for every execution, including graph replay.
+    // The caller must rebuild the graph before changing that mapping. Does not change GET_ROWS semantics.
+    GGML_API void ggml_get_rows_set_identity(struct ggml_tensor * rows, int32_t first_row);
+    GGML_API int32_t ggml_get_rows_get_identity(const struct ggml_tensor * rows); // -1 without a promise
+
     GGML_API struct ggml_tensor * ggml_get_rows_back(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,  // gradients of ggml_get_rows result

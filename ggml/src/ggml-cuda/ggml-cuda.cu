@@ -7131,7 +7131,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         const char * q4_env = getenv("GGML_HIP_Q4_REUSE_FUSE");
         const int    q4_m   = (q4_env == nullptr || atoi(q4_env) != 0) ? 16 : 0;
         const int    sl_m   = (sl_on ? (1 | (c_env << 1) | (gr_env << 3)) : 0) | q4_m |
-                              (ggml_q4_wave3b_enabled() ? 32 : 0);
+                              (ggml_q4_wave3b_enabled() ? 32 : 0) |
+                              (ggml_gdn_sublayer_plan_detail::inplace_batch_enabled() ? 64 : 0);
         // bit 0 INK2; bits 1.. S1-Q4-FUSE Track A (GGML_HIP_Q4_HC_FUSE{,_Q8,_MAX_T}); bits 16.. Track C (GGML_HIP_Q4_TAIL_FUSE{,_MASK})
         // (Track B GGML_HIP_Q4_REUSE_FUSE is folded into sl_m bit 4)
         const int    ink2_m = (ggml_cuda_ink2_fuse_enabled() ? 1 : 0) | (ggml_cuda_q4hc_mode_sig() << 1) |

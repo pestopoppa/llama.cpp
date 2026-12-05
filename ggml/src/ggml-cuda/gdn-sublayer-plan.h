@@ -202,6 +202,25 @@ inline bool elide_getrows_batch(int64_t B) {
     return B == 1 || (B >= 2 && B <= 8 && (batch == nullptr || atoi(batch) != 0));
 }
 
+inline bool inplace_batch_enabled() {
+    const char * e = getenv("GGML_HIP_GDN_INPLACE_BATCH_W31J");
+    return e == nullptr || atoi(e) != 0;
+}
+
+inline byte_range identity_read_range(const ggml_tensor * gr, const ggml_tensor * cache,
+                                      const ggml_tensor * idx, int64_t B) {
+    const int32_t first = ggml_get_rows_get_identity(gr);
+    if (!inplace_batch_enabled() || B < 2 || B > 8 || first < 0 || !cache || !idx ||
+        gr->src[0] != cache || gr->src[1] != idx || idx->ne[0] != B ||
+        cache->ne[2] != 1 || cache->ne[3] != 1 || !cache->data ||
+        (int64_t) first + B > cache->ne[1] || ggml_is_quantized(cache->type) ||
+        cache->nb[1] != ggml_row_size(cache->type, cache->ne[0])) {
+        return {};
+    }
+    const uintptr_t lo = (uintptr_t) cache->data + (size_t) first * cache->nb[1];
+    return { lo, lo + (size_t) B * cache->nb[1] };
+}
+
 inline bool match_anchor(const plan_ctx & c, ggml_tensor * anchor, ggml_cuda_gdn_sublayer_plan & plan) {
     if (!anchor || anchor->op != GGML_OP_MUL || !f32c(anchor)) {
         return false;
@@ -713,9 +732,8 @@ inline bool match_anchor(const plan_ctx & c, ggml_tensor * anchor, ggml_cuda_gdn
 
     const int i_anchor = c.pos.at(anchor);
 
-    // Batched indexed reads require disjoint destinations: indices are device data,
-    // and sequence-local tickets do not protect cross-sequence cache aliases.
-    // check_anchor_safe rejects overlap and restores GET_ROWS after allocation.
+    // Batched indexed overlap requires an immutable identity promise from the graph producer.
+    // Unproven device indices keep the GET_ROWS fallback after allocation.
     const char * e_gr = getenv("GGML_HIP_GDN_ELIDE_GETROWS");
     const bool elide_gr_en = (e_gr == nullptr || atoi(e_gr) != 0);
     const ggml_tensor * elided_conv_rs  = nullptr;
@@ -875,6 +893,8 @@ inline int check_anchor_safe(const plan_ctx & c, const ggml_cuda_gdn_sublayer_an
         an.conv_idx, an.state_idx
     };
     const int n_inputs = 12;
+    const byte_range conv_identity = identity_read_range(an.conv_gr_node, an.conv_st, an.conv_idx, an.B);
+    const byte_range state_identity = identity_read_range(an.state_gr_node, an.state_in, an.state_idx, an.B);
     byte_range in_r[12];
     int        in_prod[12];
     for (int k = 0; k < n_inputs; ++k) {
@@ -883,7 +903,8 @@ inline int check_anchor_safe(const plan_ctx & c, const ggml_cuda_gdn_sublayer_an
             in_prod[k] = -1;
             continue;
         }
-        in_r[k]    = tensor_range(inputs[k]);
+        in_r[k]    = k == 0 && conv_identity.valid() ? conv_identity :
+                     k == 7 && state_identity.valid() ? state_identity : tensor_range(inputs[k]);
         in_prod[k] = prod_pos(c, inputs[k]);
         // For elided read-side GET_ROWS on persistent state caches, the logical read point is
         // the elided GET_ROWS node (after build_rs state_zero, before states_extra / anchor).
@@ -947,8 +968,8 @@ inline int check_anchor_safe(const plan_ctx & c, const ggml_cuda_gdn_sublayer_an
 
     // state_dst must not overlap any input EXCEPT:
     //  - exact same-address state_in when K_state == 1, OR
-    //  - state_in cache when B == 1 and read-side GET_ROWS is elided (each WG reads its disjoint
-    //    (h_idx, col) slice into registers before writing any slot of state_dst).
+    //  - indexed state_in for B == 1, or proven identity rows starting at state_dst slot 0.
+    // Each WG loads its disjoint (sequence, h_idx, col) slice before writing any snapshot.
     for (int k = 0; k < n_inputs; ++k) {
         if (ranges_overlap(state_dst_r, in_r[k])) {
             if (inputs[k] == an.state_in) {
@@ -956,7 +977,9 @@ inline int check_anchor_safe(const plan_ctx & c, const ggml_cuda_gdn_sublayer_an
                     state_dst_r.lo == in_r[k].lo && state_dst_r.hi == in_r[k].hi) {
                     continue;
                 }
-                if (an.state_idx != nullptr && an.B == 1) {
+                if (an.state_idx != nullptr && (an.B == 1 ||
+                    (state_identity.valid() && state_identity.lo == sdst_ptr &&
+                     an.state_in->nb[1] == (size_t) D * esz))) {
                     continue;
                 }
             }
@@ -969,10 +992,13 @@ inline int check_anchor_safe(const plan_ctx & c, const ggml_cuda_gdn_sublayer_an
         }
     }
 
-    // Indexed batched conv reads cannot alias writes: tickets only cover one sequence.
+    // Indexed overlap is safe only for matching sequence-local rows; Q/K tickets cover one sequence.
     for (int k = 0; k < an.K_conv; ++k) {
         for (int j = 0; j < n_inputs; ++j) {
-            if (inputs[j] == an.conv_st && (an.conv_idx == nullptr || an.B == 1)) {
+            if (inputs[j] == an.conv_st && (an.conv_idx == nullptr || an.B == 1 ||
+                (conv_identity.valid() && conv_identity.lo == conv_dst_r[k].lo &&
+                 conv_identity.hi == conv_dst_r[k].hi &&
+                 (size_t) an.conv_dst_s1[k] * sizeof(float) == an.conv_st->nb[1]))) {
                 continue;
             }
             if (ranges_overlap(conv_dst_r[k], in_r[j])) {

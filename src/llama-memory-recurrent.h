@@ -231,6 +231,7 @@ public:
     ggml_tensor * get_spgb_l(int32_t il) const;
 
     int32_t s_copy(int i) const;
+    bool s_copy_is_identity(uint32_t n_seqs) const;
 
     bool     get_rs_replay() const;
     uint32_t get_rs_rep(int i) const; // pending tokens replayed by ubatch seq i
