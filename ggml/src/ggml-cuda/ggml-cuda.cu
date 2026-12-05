@@ -5535,6 +5535,57 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
 #if defined(GGML_USE_HIP)
+    // WAVE 26B: K + V [+ indexer K] SET_ROWS of one layer in ONE launch (GGML_HIP_SET_ROWS_PAIR, default ON, =0 disables).
+    // build_attn emits SET_ROWS(K), [VIEW/RESHAPE of v_cur], SET_ROWS(V): only no-op view nodes sit between, so running
+    // the later SET_ROWS at this position changes no data dependency. Bit-exact: identical per-element cast/store.
+    if (node->op == GGML_OP_SET_ROWS) {
+        static const bool set_rows_pair_on = [] {
+            const char * e = getenv("GGML_HIP_SET_ROWS_PAIR");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        if (set_rows_pair_on) {
+            ggml_tensor * grp[GGML_CUDA_SET_ROWS_MULTI_MAX] = { node };
+            int n_grp = 1;
+            int last  = i;
+            int j     = i + 1;
+            while (n_grp < GGML_CUDA_SET_ROWS_MULTI_MAX) {
+                while (j < cgraph->n_nodes && j < last + 8 && ggml_cuda_is_view_or_noop(cgraph->nodes[j]) &&
+                       cgraph->nodes[j]->op != GGML_OP_SET_ROWS) {
+                    ++j;
+                }
+                if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_SET_ROWS) {
+                    break;
+                }
+                ggml_tensor * cand = cgraph->nodes[j];
+                if (!ggml_cuda_set_rows_multi_supported(node, cand)) {
+                    break;
+                }
+                bool indep = true;
+                for (int k = 0; k < n_grp && indep; ++k) {
+                    // cand must not read anything an earlier member writes, nor write what a member reads/writes
+                    if (cand->src[0] == grp[k] || cand->src[1] == grp[k] ||
+                        cand->src[0]->view_src == grp[k] || cand->src[1]->view_src == grp[k] ||
+                        ggml_cuda_tensors_overlap(cand->src[0], grp[k]) || ggml_cuda_tensors_overlap(cand->src[1], grp[k]) ||
+                        ggml_cuda_tensors_overlap(cand, grp[k]) ||
+                        ggml_cuda_tensors_overlap(cand, grp[k]->src[0]) || ggml_cuda_tensors_overlap(cand, grp[k]->src[1])) {
+                        indep = false;
+                    }
+                }
+                if (!indep) {
+                    break;
+                }
+                grp[n_grp++] = cand;
+                last = j;
+                ++j;
+            }
+            if (n_grp >= 2 && ggml_cuda_op_set_rows_multi(*cuda_ctx, grp, n_grp)) {
+                return last - i;
+            }
+        }
+    }
+#endif // GGML_USE_HIP
+
+#if defined(GGML_USE_HIP)
     // WAVE 24B-1: Fused FWHT (MUL_MAT with GGML_HINT_SRC0_IS_HADAMARD) + RESHAPE + VIEW + [optional RESHAPE] + SET_ROWS(Q8_0).
     // Default (=1) targets decode/verify hadamard_n==64 (el_w=1, 4.79us vs 9.16us unfused, 1.91x faster);
     // hadamard_n>=128 (el_w>=2) or prefill n_tokens>32 stays on unfused fwht + w32 unless =2.

@@ -354,11 +354,368 @@ static __global__ void __launch_bounds__(D, 1) k_qsa_sparse_combine(
 }
 
 // ---------------------------------------------------------------------------------------------
+// W25D: latency-hiding redesign of both kernels (default ON; GGML_HIP_QSA_W25D=0 -> kernels above).
+//
+// Profile (MI210, d=23.8k, W23C 130 WGs): attn 47.2 us + combine 26.4 us per layer for ~4 MB of K/V.
+// Neither kernel is bandwidth-bound; both are serial dependent-latency chains:
+//   attn score:  one thread per cell does a 256-dim x G-head dot alone (32 x 16 B loads + 2048 FMA +
+//                512 LDS reads serially) while ~224 of 256 threads idle (32-cell splits);
+//   attn value:  `for i < nc` gather loop, one 2-byte V load per iteration behind an LDS index load and a
+//                data-dependent `continue` -> ~32 back-to-back HBM round trips per split;
+//   combine:     16 WGs x 256 threads, two serial loops over 65 splits (one L2 round trip each).
+// Redesign:
+//   attn: a workgroup = NW independent waves, no LDS, no __syncthreads. Wave w owns q heads
+//         g = w, w+NW, ... (GW of them) and walks every cell of the split (the NW waves gather the same
+//         rows: L1/L2 hits, HBM bytes unchanged). Per 64 cells: lane = cell prefetch of top-k index +
+//         mask (one round trip). Per batch of 8 cells: score with 8 lanes per K row (4 x 16 B coalesced
+//         loads per lane, q in VGPRs, 3-step xor reduce), online softmax across the 8 row slots, value
+//         with lane = 4 dims (8 B loads, one 512 B row per wave instruction) and all 8 V gathers issued
+//         branch-free (row index clamped, contribution zeroed) before any FMA.
+//   combine: grid (rows, D/64); 16 split groups x 16 float4 dims, unrolled -> ~1 round trip per row.
+// Math per cell unchanged; softmax/combine summation order differs (fp32 reassociation).
+
+static bool qsa_w25d() {
+    static const bool v = qsa_env_int("GGML_HIP_QSA_W25D", 1) != 0;
+    return v;
+}
+
+// dim of element i (0..31) of score lane `sub` (0..7): F16 interleaves 16 B pieces so each load
+// instruction covers 128 contiguous bytes of the row; Q8_0 gives a lane one whole 34-byte block.
+template <ggml_type type>
+static __device__ __forceinline__ int qsa_w25d_qdim(const int sub, const int i) {
+    if constexpr (type == GGML_TYPE_F16) {
+        return 8*(sub + 8*(i/8)) + i%8;
+    } else {
+        return QK8_0*sub + i;
+    }
+}
+
+template <int D, int G, ggml_type type>
+static __global__ void __launch_bounds__(D, 2) k_qsa_sparse_attn_w25d(const qsa_params p) {
+    constexpr int WS    = ggml_cuda_get_physical_warp_size();
+    constexpr int NW    = D/WS;
+    constexpr int GW    = (G + NW - 1)/NW; // heads per wave
+    constexpr int LPR   = 8;               // lanes per K row (score)
+    constexpr int NSLOT = WS/LPR;          // K rows per score batch
+    constexpr int KPL   = D/LPR;           // K elements per score lane
+    constexpr int VPL   = D/WS;            // V dims per value lane
+    if constexpr (WS != 64 || D != 256) {
+        NO_DEVICE_CODE; // wave32 targets never launch W25D (host checks warp_size == 64)
+    } else {
+    static_assert(KPL == QK8_0 && VPL == 4, "W25D layout");
+    static_assert(G < NW || G % NW == 0, "W25D: heads must split evenly across waves");
+
+    const int lane = threadIdx.x % WS;
+    const int w    = threadIdx.x / WS;
+    if (w >= G) {
+        return; // G < NW: spare waves. No barriers in this kernel, so early exit is safe.
+    }
+    const int sub   = lane % LPR;
+    const int slot  = lane / LPR;
+    const int token = blockIdx.x;
+    const int kvh   = blockIdx.y;
+    const int st    = blockIdx.z / p.n_split;
+    const int split = blockIdx.z % p.n_split;
+
+    const char * kbase = p.k + kvh*p.nbk2 + st*p.nbk3;
+    const char * vbase = p.v + kvh*p.nbv2 + st*p.nbv3;
+    const half * mrow  = (const half *) (p.mask + token*p.nbm1 + (st % p.mask_ne3)*p.nbm3);
+    const int  * trow  = (const int  *) (p.top_k + token*p.nbt1 + st*p.nbt2);
+
+    float qr[GW][KPL];
+#pragma unroll
+    for (int gi = 0; gi < GW; ++gi) {
+        const int g = w + NW*gi;
+        const float * qrow = (const float *) (p.q + token*p.nbq1 + (kvh*G + g)*p.nbq2 + st*p.nbq3);
+#pragma unroll
+        for (int i4 = 0; i4 < KPL/4; ++i4) {
+            const float4 v = *(const float4 *) (qrow + qsa_w25d_qdim<type>(sub, 4*i4));
+            qr[gi][4*i4 + 0] = v.x;
+            qr[gi][4*i4 + 1] = v.y;
+            qr[gi][4*i4 + 2] = v.z;
+            qr[gi][4*i4 + 3] = v.w;
+        }
+    }
+
+    float acc[GW][VPL];
+    float M[GW];
+    float L[GW];
+#pragma unroll
+    for (int gi = 0; gi < GW; ++gi) {
+        M[gi] = -INFINITY;
+        L[gi] = 0.0f;
+#pragma unroll
+        for (int e = 0; e < VPL; ++e) {
+            acc[gi][e] = 0.0f;
+        }
+    }
+
+    const int c_begin = split*p.cells_per_split;
+    const int c_end   = min(p.width, c_begin + p.cells_per_split);
+
+    for (int c0 = c_begin; c0 < c_end; c0 += WS) {
+        // ---- prefetch: lane = cell (masked / out-of-range cells -> j = -1)
+        int   jl = -1;
+        float ml = -INFINITY;
+        if (c0 + lane < c_end) {
+            const int j = trow[c0 + lane];
+            if (j >= 0 && j < p.n_kv) {
+                const float m = __half2float(mrow[j]);
+                if (m != -INFINITY) {
+                    jl = j;
+                    ml = m;
+                }
+            }
+        }
+        const int nb = (min(WS, c_end - c0) + NSLOT - 1)/NSLOT;
+
+        for (int b = 0; b < nb; ++b) {
+            const int   jb = __shfl_sync(0xffffffff, jl, b*NSLOT + slot, WS);
+            const float mb = __shfl_sync(0xffffffff, ml, b*NSLOT + slot, WS);
+            if (!__any_sync(0xffffffff, jb >= 0)) {
+                continue; // whole batch masked (wave-uniform)
+            }
+
+            // ---- issue all gathers first: K piece for this lane's row slot, 8 V rows for this lane's dims
+            const char * krow = kbase + (int64_t) max(jb, 0)*p.nbk1;
+            float vv[NSLOT][VPL];
+#pragma unroll
+            for (int i = 0; i < NSLOT; ++i) {
+                const int ji = __shfl_sync(0xffffffff, jl, b*NSLOT + i, WS);
+                const char * vrow = vbase + (int64_t) max(ji, 0)*p.nbv1;
+                if constexpr (type == GGML_TYPE_F16) {
+                    const uint2 raw = *(const uint2 *) (vrow + lane*VPL*sizeof(half));
+                    const float2 f0 = __half22float2(*(const half2 *) &raw.x);
+                    const float2 f1 = __half22float2(*(const half2 *) &raw.y);
+                    vv[i][0] = f0.x; vv[i][1] = f0.y; vv[i][2] = f1.x; vv[i][3] = f1.y;
+                } else {
+                    const block_q8_0 * blk = (const block_q8_0 *) vrow + (lane*VPL)/QK8_0;
+                    const int          off = (lane*VPL) % QK8_0;
+                    const float d = __half2float(blk->d);
+                    const uint16_t lo = *(const uint16_t *) (blk->qs + off + 0);
+                    const uint16_t hi = *(const uint16_t *) (blk->qs + off + 2);
+                    vv[i][0] = d*(float) (int8_t) (lo & 0xFF);
+                    vv[i][1] = d*(float) (int8_t) (lo >> 8);
+                    vv[i][2] = d*(float) (int8_t) (hi & 0xFF);
+                    vv[i][3] = d*(float) (int8_t) (hi >> 8);
+                }
+                if (ji < 0) {
+#pragma unroll
+                    for (int e = 0; e < VPL; ++e) {
+                        vv[i][e] = 0.0f;
+                    }
+                }
+            }
+
+            // ---- score
+            float s[GW];
+#pragma unroll
+            for (int gi = 0; gi < GW; ++gi) {
+                s[gi] = 0.0f;
+            }
+            if constexpr (type == GGML_TYPE_F16) {
+                const float4 * r4 = (const float4 *) krow;
+                float4 raw[KPL/8];
+#pragma unroll
+                for (int k = 0; k < KPL/8; ++k) {
+                    raw[k] = r4[sub + LPR*k];
+                }
+#pragma unroll
+                for (int k = 0; k < KPL/8; ++k) {
+                    const half2 * h2 = (const half2 *) &raw[k];
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const float2 f = __half22float2(h2[e]);
+#pragma unroll
+                        for (int gi = 0; gi < GW; ++gi) {
+                            s[gi] += qr[gi][8*k + 2*e + 0]*f.x + qr[gi][8*k + 2*e + 1]*f.y;
+                        }
+                    }
+                }
+            } else {
+                const block_q8_0 * blk = (const block_q8_0 *) krow + sub;
+                const float d = __half2float(blk->d);
+                const uint16_t * qs16 = (const uint16_t *) blk->qs;
+                uint16_t q16[QK8_0/2];
+#pragma unroll
+                for (int i = 0; i < QK8_0/2; ++i) {
+                    q16[i] = qs16[i];
+                }
+                float sb[GW];
+#pragma unroll
+                for (int gi = 0; gi < GW; ++gi) {
+                    sb[gi] = 0.0f;
+                }
+#pragma unroll
+                for (int i = 0; i < QK8_0/2; ++i) {
+                    const float k0 = (float) (int8_t) (q16[i] & 0xFF);
+                    const float k1 = (float) (int8_t) (q16[i] >> 8);
+#pragma unroll
+                    for (int gi = 0; gi < GW; ++gi) {
+                        sb[gi] += qr[gi][2*i + 0]*k0 + qr[gi][2*i + 1]*k1;
+                    }
+                }
+#pragma unroll
+                for (int gi = 0; gi < GW; ++gi) {
+                    s[gi] = d*sb[gi];
+                }
+            }
+#pragma unroll
+            for (int gi = 0; gi < GW; ++gi) {
+#pragma unroll
+                for (int off = 1; off < LPR; off <<= 1) {
+                    s[gi] += __shfl_xor_sync(0xffffffff, s[gi], off, WS);
+                }
+                s[gi] = jb >= 0 ? s[gi]*p.scale + mb : -INFINITY;
+            }
+
+            // ---- online softmax over the NSLOT cells of the batch (all LPR lanes of a slot agree)
+            float pe[GW];
+#pragma unroll
+            for (int gi = 0; gi < GW; ++gi) {
+                float bm = s[gi];
+#pragma unroll
+                for (int off = LPR; off < WS; off <<= 1) {
+                    bm = fmaxf(bm, __shfl_xor_sync(0xffffffff, bm, off, WS));
+                }
+                const float mnew = fmaxf(M[gi], bm);
+                float alpha = 1.0f;
+                pe[gi] = 0.0f;
+                if (mnew != -INFINITY) { // wave-uniform
+                    alpha  = expf(M[gi] - mnew);
+                    pe[gi] = expf(s[gi] - mnew);
+                }
+                float bs = pe[gi];
+#pragma unroll
+                for (int off = LPR; off < WS; off <<= 1) {
+                    bs += __shfl_xor_sync(0xffffffff, bs, off, WS);
+                }
+                L[gi] = L[gi]*alpha + bs;
+                M[gi] = mnew;
+#pragma unroll
+                for (int e = 0; e < VPL; ++e) {
+                    acc[gi][e] *= alpha;
+                }
+            }
+
+            // ---- value
+#pragma unroll
+            for (int i = 0; i < NSLOT; ++i) {
+#pragma unroll
+                for (int gi = 0; gi < GW; ++gi) {
+                    const float pi = __shfl_sync(0xffffffff, pe[gi], i*LPR, WS);
+#pragma unroll
+                    for (int e = 0; e < VPL; ++e) {
+                        acc[gi][e] += pi*vv[i][e];
+                    }
+                }
+            }
+        }
+    }
+
+    const int64_t n_rows = (int64_t) p.n_head*p.n_tps*p.n_stream;
+#pragma unroll
+    for (int gi = 0; gi < GW; ++gi) {
+        const int h = kvh*G + w + NW*gi;
+        const int64_t row = h + (int64_t) p.n_head*(token + (int64_t) p.n_tps*st);
+        float4 o = make_float4(acc[gi][0], acc[gi][1], acc[gi][2], acc[gi][3]);
+        if (p.n_split == 1) {
+            const float inv = L[gi] > 0.0f ? 1.0f/L[gi] : 0.0f;
+            o.x *= inv; o.y *= inv; o.z *= inv; o.w *= inv;
+            *(float4 *) (p.dst + row*D + lane*VPL) = o;
+        } else {
+            *(float4 *) (p.part_o + (split*n_rows + row)*D + lane*VPL) = o;
+            if (lane == 0) {
+                p.part_ml[split*n_rows + row] = make_float2(M[gi], L[gi]);
+            }
+        }
+    }
+    } // WS == 64
+}
+
+// grid (n_rows, D/CD), 256 threads = NG split groups x NQ float4 dims
+template <int D>
+static __global__ void __launch_bounds__(256, 1) k_qsa_sparse_combine_w25d(
+        const float * part_o, const float2 * part_ml, float * dst, const int n_split, const int64_t n_rows) {
+    constexpr int WS = ggml_cuda_get_physical_warp_size();
+    constexpr int NT = 256;
+    constexpr int CD = 64;
+    constexpr int NQ = CD/4;
+    constexpr int NG = NT/NQ;
+    static_assert(D % CD == 0, "W25D combine");
+
+    __shared__ float  sred[NT/WS];
+    __shared__ float4 so[NG][NQ];
+    __shared__ float  sl[NG];
+
+    const int64_t row = blockIdx.x;
+    const int     d0  = blockIdx.y*CD;
+    const int     t   = threadIdx.x;
+    const int     q   = t % NQ;
+    const int     sg  = t / NQ;
+
+    float M = -INFINITY;
+    for (int s = t; s < n_split; s += NT) {
+        M = fmaxf(M, part_ml[s*n_rows + row].x);
+    }
+    M = warp_reduce_max<WS>(M);
+    if (t % WS == 0) {
+        sred[t/WS] = M;
+    }
+    __syncthreads();
+    M = sred[0];
+#pragma unroll
+    for (int i = 1; i < NT/WS; ++i) {
+        M = fmaxf(M, sred[i]);
+    }
+
+    float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float  L = 0.0f;
+    if (M != -INFINITY) {
+#pragma unroll 4
+        for (int s = sg; s < n_split; s += NG) {
+            const float2 ml = part_ml[s*n_rows + row];
+            const float4 v  = *(const float4 *) (part_o + (s*n_rows + row)*D + d0 + 4*q);
+            const float  wt = ml.x == -INFINITY ? 0.0f : expf(ml.x - M);
+            L   += wt*ml.y;
+            o.x += wt*v.x; o.y += wt*v.y; o.z += wt*v.z; o.w += wt*v.w;
+        }
+    }
+    so[sg][q] = o;
+    if (q == 0) {
+        sl[sg] = L;
+    }
+    __syncthreads();
+
+    if (t < NQ) {
+        float4 r  = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float  Ls = 0.0f;
+#pragma unroll
+        for (int g = 0; g < NG; ++g) {
+            const float4 v = so[g][t];
+            r.x += v.x; r.y += v.y; r.z += v.z; r.w += v.w;
+            Ls  += sl[g];
+        }
+        const float inv = Ls > 0.0f ? 1.0f/Ls : 0.0f;
+        r.x *= inv; r.y *= inv; r.z *= inv; r.w *= inv;
+        *(float4 *) (dst + row*D + d0 + 4*t) = r;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // host
 
 template <int D, int G, ggml_type type>
 static void qsa_launch(ggml_backend_cuda_context & ctx, qsa_params p, const int n_chunks) {
     cudaStream_t stream = ctx.stream();
+
+    // W25D needs wave64 (gfx9 CDNA) and 16 B aligned q rows / F16 K rows, 8 B aligned F16 V rows
+    const bool aligned = ((uintptr_t) p.q % 16 == 0) && p.nbq1 % 16 == 0 && p.nbq2 % 16 == 0 && p.nbq3 % 16 == 0 &&
+        (type != GGML_TYPE_F16 || (((uintptr_t) p.k % 16 == 0) && p.nbk1 % 16 == 0 && p.nbk2 % 16 == 0 && p.nbk3 % 16 == 0 &&
+                                   ((uintptr_t) p.v %  8 == 0) && p.nbv1 %  8 == 0 && p.nbv2 %  8 == 0 && p.nbv3 %  8 == 0)) &&
+        (type != GGML_TYPE_Q8_0 || (((uintptr_t) p.k % 2 == 0) && p.nbk1 % 2 == 0 && p.nbk2 % 2 == 0 && p.nbk3 % 2 == 0 &&
+                                    ((uintptr_t) p.v % 2 == 0) && p.nbv1 % 2 == 0 && p.nbv2 % 2 == 0 && p.nbv3 % 2 == 0));
+    const bool w25d = qsa_w25d() && D == 256 && G <= 12 && ggml_cuda_info().devices[ctx.device].warp_size == 64 && aligned;
 
     const int nsm         = ggml_cuda_info().devices[ctx.device].nsm;
     const int64_t n_base  = (int64_t) p.n_tps*p.n_head_kv*p.n_stream;
@@ -395,6 +752,17 @@ static void qsa_launch(ggml_backend_cuda_context & ctx, qsa_params p, const int 
     }
 
     const dim3 grid(p.n_tps, p.n_head_kv, p.n_stream*n_split);
+    // G = 16 keeps 128 q floats per lane in VGPRs and spills (~90 VGPRs): stays on the W23C kernel
+    if constexpr (G <= 12) {
+        if (w25d) {
+            k_qsa_sparse_attn_w25d<D, G, type><<<grid, D, 0, stream>>>(p);
+            if (n_split > 1) {
+                const dim3 grid_c(n_rows, D/64);
+                k_qsa_sparse_combine_w25d<D><<<grid_c, 256, 0, stream>>>(p.part_o, p.part_ml, p.dst, n_split, n_rows);
+            }
+            return;
+        }
+    }
     k_qsa_sparse_attn<D, G, type><<<grid, D, 0, stream>>>(p);
 
     if (n_split > 1) {
