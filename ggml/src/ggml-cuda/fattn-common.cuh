@@ -4,6 +4,8 @@
 #include "convert.cuh"
 #include "dequantize.cuh"
 #include "vecdotq.cuh"
+#include "q8-preq-emit.cuh"
+#include "fattn.cuh"
 
 #include <cstdint>
 
@@ -1297,13 +1299,21 @@ static __global__ void flash_attn_stream_k_fixup_general(
     *dst = fattn_div_rowsum(dst_val, rowsum);
 }
 
-template<int D> // D == head size
+bool ggml_cuda_q8_m1_preq_claim(
+        ggml_backend_cuda_context & ctx, const void * dst_data, const int nblk, int32_t ** out_aq, float ** out_ad);
+
+template<int D, bool sigmoid_epi = false> // D == head size
 __launch_bounds__(D, 1)
 static __global__ void flash_attn_combine_results(
         const float  * VKQ_parts_ptr,
         const float2 * VKQ_meta_ptr,
         float * dst_ptr,
-        const int parallel_blocks) {
+        const int parallel_blocks,
+        const float * gate_ptr,
+        const int64_t gate_s1,
+        const int64_t gate_s2,
+        int32_t * preq_aq,
+        float * preq_ad) {
     ggml_cuda_pdl_lc();
     const float  * GGML_CUDA_RESTRICT VKQ_parts = VKQ_parts_ptr;
     const float2 * GGML_CUDA_RESTRICT VKQ_meta  = VKQ_meta_ptr;
@@ -1352,7 +1362,22 @@ static __global__ void flash_attn_combine_results(
         VKQ_denominator += KQ_max_scale * meta[l].y;
     }
 
-    dst[tid] = fattn_div_rowsum(VKQ_numerator, VKQ_denominator);
+    if constexpr (!sigmoid_epi) {
+        GGML_UNUSED_VARS(gate_ptr, gate_s1, gate_s2, preq_aq, preq_ad);
+        dst[tid] = fattn_div_rowsum(VKQ_numerator, VKQ_denominator);
+    } else {
+        // Same expression and operand order as WAVE 24B-2 (op_sigmoid(g) * attn) -> bit-identical.
+        const float attn = fattn_div_rowsum(VKQ_numerator, VKQ_denominator);
+        const float g    = gate_ptr[(int64_t) tid + (int64_t) head*gate_s1 + (int64_t) (sequence*ne01 + col)*gate_s2];
+        const float out  = (1.0f / (1.0f + expf(-g))) * attn;
+        dst[tid] = out;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+        static_assert(D % 64 == 0, "preq emit needs full waves");
+        if (preq_aq != nullptr) { // one Q8_1 block per 32 lanes, all lanes active (no early exit above)
+            q8_preq_emit_32lane(out, j_dst_unrolled*(D/32) + (tid >> 5), tid, preq_aq, preq_ad);
+        }
+#endif
+    }
 }
 
 // KV split count (gridDim.y) for the non-stream-k kernels: start at the occupancy limit and grow while the tail
@@ -1390,7 +1415,8 @@ void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel, const int nwarps, const size_t nbytes_shared,
     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const int warp_size = WARP_SIZE,
     const bool kv_skip_supported = true, // false if the kernel cannot skip dead KV blocks (see flash_attn_mask_to_KV_live)
-    const int parallel_blocks_fixed = 0  // > 0: use this KV split count (clamped to ntiles_KV) instead of the heuristic
+    const int parallel_blocks_fixed = 0, // > 0: use this KV split count (clamped to ntiles_KV) instead of the heuristic
+    fattn_kernel_t sig_epi_kernel = nullptr // WAVE 26A: gate-epilogue twin of fattn_kernel, used only if parallel_blocks == 1
 ) {
     constexpr int ncols = ncols1 * ncols2;
 
@@ -1653,15 +1679,53 @@ void launch_fattn(
     GGML_ASSERT(block_dim.x % warp_size == 0);
 
         ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, nbytes_shared, main_stream);
-        ggml_cuda_kernel_launch(fattn_kernel, launch_params,
+        // WAVE 26A (GGML_HIP_FA_SIGMOID_W26A, default 1): at parallel_blocks == 1 there is no combine for the 18B/21C
+        // epilogue to ride on, so launch the single-head kernel's sig_epi twin instead: it writes sigmoid(gate) * attn
+        // straight into the MUL output (+ Q8_1 out-proj preq). The otherwise-unused dst_meta/sinks args carry gate/aq.
+        fattn_kernel_t launch_kernel = fattn_kernel;
+        float *        launch_dst    = !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data;
+        float2 *       launch_meta   = dst_tmp_meta.ptr;
+        const char *   launch_sinks  = sinks ? ((const char *) sinks->data) : nullptr;
+#if defined(GGML_USE_HIP)
+        if constexpr (DV == 256 && ncols == 1) {
+            static const bool w26a_on = [] {
+                const char * e = getenv("GGML_HIP_FA_SIGMOID_W26A");
+                return e == nullptr || atoi(e) != 0;
+            }();
+            ggml_cuda_fa_sigmoid_epi & epi = g_fa_sigmoid_epi;
+            if (w26a_on && sig_epi_kernel != nullptr && !stream_k && parallel_blocks == 1 && sinks == nullptr &&
+                    epi.fa == KQV && !epi.consumed && GGML_CUDA_CC_IS_CDNA2(cc) && ggml_is_contiguous(KQV) &&
+                    epi.ne0 == DV && epi.ne1 == Q->ne[2] && epi.ne2 == Q->ne[1]*Q->ne[3] &&
+                    epi.s1 == 2*DV && epi.s2 == epi.s1*epi.ne1 &&
+                    ggml_nelements(KQV) == epi.ne0*epi.ne1*epi.ne2) {
+                int32_t * preq_aq = nullptr;
+                float   * preq_ad = nullptr;
+                const int64_t total = ggml_nelements(KQV);
+                if (epi.want_preq && (total & 1023) == 0 &&
+                        ggml_cuda_q8_m1_preq_claim(ctx, epi.out, (int) (total / 32), &preq_aq, &preq_ad)) {
+                    GGML_ASSERT((char *) preq_ad == (char *) preq_aq + total); // kernel derives ad from aq
+                } else {
+                    preq_aq = nullptr;
+                }
+                launch_kernel = sig_epi_kernel;
+                launch_dst    = epi.out;
+                launch_meta   = (float2 *) const_cast<float *>(epi.gate);
+                launch_sinks  = (const char *) preq_aq;
+                epi.consumed  = true;
+            }
+        }
+#else
+        GGML_UNUSED(sig_epi_kernel);
+#endif // defined(GGML_USE_HIP)
+        ggml_cuda_kernel_launch(launch_kernel, launch_params,
         (const char *) Q->data,
         K_data,
         V_data,
         mask ? ((const char *) mask->data) : nullptr,
-        sinks ? ((const char *) sinks->data) : nullptr,
+        launch_sinks,
         KV_max.ptr,
         KV_live.ptr,
-        !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
+        launch_dst, launch_meta,
         scale, max_bias, m0, m1, n_head_log2, logit_softcap,
         Q->ne[0], ne01,     Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3],
         K->ne[0], K->ne[1], K->ne[2], K->ne[3], nb11, nb12, nb13,
@@ -1713,8 +1777,35 @@ void launch_fattn(
         const size_t nbytes_shared_combine = parallel_blocks*sizeof(float2);
 
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream);
-        ggml_cuda_kernel_launch(flash_attn_combine_results<DV>, launch_params,
-            dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks);
+        bool sigmoid_fused = false;
+#if defined(GGML_USE_HIP)
+        if constexpr (DV == 256) {
+            // WAVE 18B-FA: fused sigmoid gate epilogue (armed by ggml_cuda_try_fuse for this exact FA node only).
+            ggml_cuda_fa_sigmoid_epi & epi = g_fa_sigmoid_epi;
+            if (epi.fa == KQV && !epi.consumed && GGML_CUDA_CC_IS_CDNA2(cc) && ggml_is_contiguous(KQV) &&
+                    epi.ne0 == DV && epi.ne1 == Q->ne[2] && epi.ne2 == Q->ne[1]*Q->ne[3] &&
+                    ggml_nelements(KQV) == epi.ne0*epi.ne1*epi.ne2) {
+                int32_t * preq_aq = nullptr;
+                float   * preq_ad = nullptr;
+                const int64_t total = ggml_nelements(KQV);
+                if (epi.want_preq && (total & 1023) == 0 &&
+                        !ggml_cuda_q8_m1_preq_claim(ctx, epi.out, (int) (total / 32), &preq_aq, &preq_ad)) {
+                    preq_aq = nullptr;
+                    preq_ad = nullptr;
+                }
+                ggml_cuda_kernel_launch(flash_attn_combine_results<DV, true>, launch_params,
+                    dst_tmp.ptr, dst_tmp_meta.ptr, epi.out, parallel_blocks,
+                    epi.gate, epi.s1, epi.s2, preq_aq, preq_ad);
+                epi.consumed  = true;
+                sigmoid_fused = true;
+            }
+        }
+#endif // defined(GGML_USE_HIP)
+        if (!sigmoid_fused) {
+            ggml_cuda_kernel_launch(flash_attn_combine_results<DV>, launch_params,
+                dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks,
+                (const float *) nullptr, (int64_t) 0, (int64_t) 0, (int32_t *) nullptr, (float *) nullptr);
+        }
     }
     CUDA_CHECK(cudaGetLastError());
 }

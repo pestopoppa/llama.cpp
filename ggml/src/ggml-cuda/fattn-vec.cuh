@@ -46,7 +46,7 @@ static __device__ __forceinline__ void ggml_cuda_fattn_dot2_nv(float & acc, cons
 #endif
 
 template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool fuse_combine = false,
-         bool dead_skip_d256 = false, bool mlp_d256 = false> // D == head size
+         bool dead_skip_d256 = false, bool mlp_d256 = false, bool sig_epi = false> // D == head size
 __launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device(), 1)
 static __global__ void flash_attn_ext_vec(
         const char * Q_ptr,
@@ -77,7 +77,9 @@ static __global__ void flash_attn_ext_vec(
     const char * GGML_CUDA_RESTRICT K        = K_ptr;
     const char * GGML_CUDA_RESTRICT V        = V_ptr;
     const char * GGML_CUDA_RESTRICT mask     = mask_ptr;
-    const char * GGML_CUDA_RESTRICT sinks    = sinks_ptr;
+    // WAVE 26A: in the sig_epi variant (parallel_blocks == 1 only, host-guaranteed) the otherwise unused sinks /
+    // dst_meta args carry the Q8_1 preq buffer and the gate base; real sinks are absent (host-checked).
+    const char * GGML_CUDA_RESTRICT sinks    = sig_epi ? nullptr : sinks_ptr;
     const int  * GGML_CUDA_RESTRICT KV_max   = KV_max_ptr;
     const uint8_t * GGML_CUDA_RESTRICT KV_live = KV_live_ptr;
     float      * GGML_CUDA_RESTRICT dst      = dst_ptr;
@@ -719,10 +721,28 @@ static __global__ void flash_attn_ext_vec(
                         dst_val += float(KQ[w*V_cols_per_iter*D + v*D + i0 + tid]);
                     }
                 }
-                if (gridDim.y == 1) {
-                    dst_val = fattn_div_rowsum(dst_val, KQ_sum[j_VKQ]);
+                if constexpr (!sig_epi) {
+                    if (gridDim.y == 1) {
+                        dst_val = fattn_div_rowsum(dst_val, KQ_sum[j_VKQ]);
+                    }
+                    dst[(((sequence*int(ne01.z) + ic0 + j_VKQ)*ne02 + head)*gridDim.y + blockIdx.y)*D + i0 + tid] = dst_val;
+                } else {
+                    // WAVE 26A: parallel_blocks == 1 epilogue, dst = MUL output. Same expression/order as 24B-2 and
+                    // the 21C combine epilogue -> bit-identical. Gate rows are 2*D floats apart (host-checked).
+                    static_assert(D == 256 && ncols == 1, "sig_epi: D == 256, ncols == 1 only");
+                    const int   row  = (sequence*int(ne01.z) + ic0 + j_VKQ)*ne02 + head;
+                    const float attn = fattn_div_rowsum(dst_val, KQ_sum[j_VKQ]);
+                    const float g    = ((const float *) dst_meta_ptr)[(int64_t) row*(2*D) + i0 + tid];
+                    const float out  = (1.0f / (1.0f + expf(-g))) * attn;
+                    dst[(int64_t) row*D + i0 + tid] = out;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+                    if (sinks_ptr != nullptr) { // uniform; all nthreads (<= D) lanes active, 32-lane aligned blocks
+                        int32_t * aq = (int32_t *) sinks_ptr;
+                        float   * ad = (float *) ((char *) aq + (size_t) D*ne02*int(ne01.z)*ne03);
+                        q8_preq_emit_32lane(out, row*(D/32) + ((i0 + tid) >> 5), tid, aq, ad);
+                    }
+#endif
                 }
-                dst[(((sequence*int(ne01.z) + ic0 + j_VKQ)*ne02 + head)*gridDim.y + blockIdx.y)*D + i0 + tid] = dst_val;
             }
         }
 
@@ -1550,11 +1570,34 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
             return;
         }
     }
+    // WAVE 26A: sigmoid output-gate epilogue twin of whichever single-head kernel was selected above. launch_fattn uses it
+    // only when parallel_blocks == 1 and ggml_cuda_try_fuse armed g_fa_sigmoid_epi for this node (else unused).
+    fattn_kernel_t sig_epi_kernel = nullptr;
+    if constexpr (D == 256 && cols_per_block == 1 && type_K == type_V &&
+                  (type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_Q8_0)) {
+        if (g_fa_sigmoid_epi.fa == dst && !g_fa_sigmoid_epi.consumed) {
+            if (fattn_kernel == flash_attn_ext_vec<D, 1, type_K, type_V, use_logit_softcap>) {
+                sig_epi_kernel = flash_attn_ext_vec<D, 1, type_K, type_V, use_logit_softcap, false, false, false, true>;
+            } else if (fattn_kernel == flash_attn_ext_vec<D, 1, type_K, type_V, use_logit_softcap, false, true>) {
+                sig_epi_kernel = flash_attn_ext_vec<D, 1, type_K, type_V, use_logit_softcap, false, true, false, true>;
+            }
+            if constexpr (type_K == GGML_TYPE_F16) {
+                if (fattn_kernel == flash_attn_ext_vec<D, 1, type_K, type_V, use_logit_softcap, false, false, true>) {
+                    sig_epi_kernel = flash_attn_ext_vec<D, 1, type_K, type_V, use_logit_softcap, false, false, true, true>;
+                }
+            }
+        }
+    }
 #endif // GGML_USE_HIP
     const bool need_f16_K = type_K == GGML_TYPE_F16;
     const bool need_f16_V = type_V == GGML_TYPE_F16;
     constexpr size_t nbytes_shared = 0;
+#ifdef GGML_USE_HIP
+    launch_fattn<D, cols_per_block, 1>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false,
+        WARP_SIZE, true, 0, sig_epi_kernel);
+#else
     launch_fattn<D, cols_per_block, 1>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false);
+#endif // GGML_USE_HIP
 }
 
 template <int D, ggml_type type_K, ggml_type type_V>
@@ -2112,8 +2155,36 @@ static void ggml_cuda_flash_attn_ext_vec_kvrows_case_impl(
         const size_t nbytes_shared_combine = parallel_blocks * sizeof(float2);
         const ggml_cuda_kernel_launch_params combine_params =
             ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream);
-        ggml_cuda_kernel_launch(flash_attn_combine_results<D>, combine_params,
-            dst_tmp.ptr, dst_tmp_meta.ptr, (float *) dst->data, parallel_blocks);
+        bool sigmoid_fused = false;
+#if defined(GGML_USE_HIP)
+        // WAVE 21C: the decode vec/kv-rows path launches its own combine (not launch_fattn), so WAVE 18B's
+        // epilogue was never consumed here and the gate fell back to 24B-2 (k_sigmoid_mul_strided_3d). Same math.
+        if constexpr (D == 256) {
+            ggml_cuda_fa_sigmoid_epi & epi = g_fa_sigmoid_epi;
+            if (epi.fa == dst && !epi.consumed && GGML_CUDA_CC_IS_CDNA2(cc) && ggml_is_contiguous(dst) &&
+                    epi.ne0 == D && epi.ne1 == Q->ne[2] && epi.ne2 == Q->ne[1]*Q->ne[3] &&
+                    ggml_nelements(dst) == epi.ne0*epi.ne1*epi.ne2) {
+                int32_t * preq_aq = nullptr;
+                float   * preq_ad = nullptr;
+                const int64_t total = ggml_nelements(dst);
+                if (epi.want_preq && (total & 1023) == 0 &&
+                        !ggml_cuda_q8_m1_preq_claim(ctx, epi.out, (int) (total / 32), &preq_aq, &preq_ad)) {
+                    preq_aq = nullptr;
+                    preq_ad = nullptr;
+                }
+                ggml_cuda_kernel_launch(flash_attn_combine_results<D, true>, combine_params,
+                    dst_tmp.ptr, dst_tmp_meta.ptr, epi.out, parallel_blocks,
+                    epi.gate, epi.s1, epi.s2, preq_aq, preq_ad);
+                epi.consumed  = true;
+                sigmoid_fused = true;
+            }
+        }
+#endif // defined(GGML_USE_HIP)
+        if (!sigmoid_fused) {
+            ggml_cuda_kernel_launch(flash_attn_combine_results<D>, combine_params,
+                dst_tmp.ptr, dst_tmp_meta.ptr, (float *) dst->data, parallel_blocks,
+                (const float *) nullptr, (int64_t) 0, (int64_t) 0, (int32_t *) nullptr, (float *) nullptr);
+        }
         CUDA_CHECK(cudaGetLastError());
     }
 }
