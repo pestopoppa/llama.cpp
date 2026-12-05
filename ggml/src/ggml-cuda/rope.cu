@@ -745,26 +745,28 @@ static __device__ __forceinline__ void rope_multi_cos_sin_f32(
     const int sec_w     = sections.v[1] + sections.v[0];
     const int sector    = (i0 / 2) % sect_dims;
 
+    // Wave 18E-RoPE: hoist powf(theta_scale, i0 / 2.0f) once out of all 8 divergent M-RoPE branches (-58% gfx90a ISA, 7->1 v_exp_f32)
+    const float theta_power = powf(theta_scale, i0 / 2.0f);
     float theta_base = 0.0f;
     if (is_imrope) {
         if (sector % 3 == 1 && sector < 3 * sections.v[1]) {
-            theta_base = pos[i2 + ne02 * 1] * powf(theta_scale, i0 / 2.0f);
+            theta_base = pos[i2 + ne02 * 1] * theta_power;
         } else if (sector % 3 == 2 && sector < 3 * sections.v[2]) {
-            theta_base = pos[i2 + ne02 * 2] * powf(theta_scale, i0 / 2.0f);
+            theta_base = pos[i2 + ne02 * 2] * theta_power;
         } else if (sector % 3 == 0 && sector < 3 * sections.v[0]) {
-            theta_base = pos[i2] * powf(theta_scale, i0 / 2.0f);
+            theta_base = pos[i2] * theta_power;
         } else {
-            theta_base = pos[i2 + ne02 * 3] * powf(theta_scale, i0 / 2.0f);
+            theta_base = pos[i2 + ne02 * 3] * theta_power;
         }
     } else {
         if (sector < sections.v[0]) {
-            theta_base = pos[i2] * powf(theta_scale, i0 / 2.0f);
+            theta_base = pos[i2] * theta_power;
         } else if (sector < sec_w) {
-            theta_base = pos[i2 + ne02 * 1] * powf(theta_scale, i0 / 2.0f);
+            theta_base = pos[i2 + ne02 * 1] * theta_power;
         } else if (sector < sec_w + sections.v[2]) {
-            theta_base = pos[i2 + ne02 * 2] * powf(theta_scale, i0 / 2.0f);
+            theta_base = pos[i2 + ne02 * 2] * theta_power;
         } else {
-            theta_base = pos[i2 + ne02 * 3] * powf(theta_scale, i0 / 2.0f);
+            theta_base = pos[i2 + ne02 * 3] * theta_power;
         }
     }
     rope_yarn<true>(theta_base, freq_scale, corr_dims, i0, ext_factor, attn_factor, cos_theta, sin_theta);
