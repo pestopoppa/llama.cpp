@@ -48,6 +48,9 @@ void ggml_cuda_q8_mf6_gate_up_glu(ggml_backend_cuda_context & ctx, const ggml_te
 
 // WAVE 16A: packed GEMV + natural sibling pair; strictly one token.
 bool ggml_cuda_q8mf_triple_w16a_supported(const ggml_tensor * main, const ggml_tensor * mm1,
-                                         const ggml_tensor * mm2, int cc);
+                                         const ggml_tensor * mm2, int cc, bool extension = false);
 bool ggml_cuda_q8mf_triple_w16a_try(ggml_backend_cuda_context & ctx, ggml_tensor * main,
-                                   ggml_tensor * mm1, ggml_tensor * mm2);
+                                   ggml_tensor * mm1, ggml_tensor * mm2, bool extension = false);
+
+bool ggml_cuda_q8mf_bf16_w16b_supported(const ggml_tensor * main, const ggml_tensor * small, int cc);
+bool ggml_cuda_q8mf_bf16_w16b_try(ggml_backend_cuda_context & ctx, ggml_tensor * main, ggml_tensor * small);

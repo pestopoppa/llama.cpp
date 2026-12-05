@@ -1,6 +1,16 @@
 #include "models.h"
 #include "llama-memory-recurrent.h"
 
+// WAVE 16B: scheduling only; preserve the original graph when disabled.
+static bool q8mf_triple_w16b_graph_on() {
+#if defined(GGML_USE_HIP)
+    const char * v = getenv("GGML_HIP_Q8MF_TRIPLE_W16B");
+    return v == nullptr || atoi(v) != 0;
+#else
+    return false;
+#endif
+}
+
 void llama_model_qwen35moe::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        hparams.n_ff_exp, false);
     ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, false);
@@ -306,6 +316,12 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn(
 
     ggml_tensor * Vcur = build_lora_mm(model.layers[il].wv, cur, model.layers[il].wv_s);
     cb(Vcur, "Vcur", il);
+    if (n_tokens == 1 && q8mf_triple_w16b_graph_on()) {
+        ggml_build_forward_expand(gf, Qcur_full);
+        ggml_build_forward_expand(gf, Kcur);
+        ggml_build_forward_expand(gf, Vcur);
+    }
+
     ggml_build_forward_expand(gf, Kcur);
     ggml_build_forward_expand(gf, Vcur);
 

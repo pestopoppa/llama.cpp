@@ -5246,6 +5246,32 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
 #if defined(GGML_USE_HIP)
+    // WAVE 16B: allow pair-before-main as well as main-before-pair.
+    if (node->op == GGML_OP_MUL_MAT && i + 2 < cgraph->n_nodes) {
+        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        const int out_idxs[3] = { i, i + 1, i + 2 };
+        for (int m : {0, 2}) {
+            ggml_tensor * main = cgraph->nodes[i + m];
+            ggml_tensor * b = cgraph->nodes[i + (m == 0 ? 1 : 0)];
+            ggml_tensor * c = cgraph->nodes[i + (m == 0 ? 2 : 1)];
+            if (ggml_cuda_q8mf_triple_w16a_supported(main, b, c, cc, true) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out_idxs, 3) &&
+                ggml_cuda_q8mf_triple_w16a_try(*cuda_ctx, main, b, c, true)) {
+                return 2;
+            }
+        }
+    }
+    // Qwen4's merged BF16 beta/alpha is one physical output with two downstream views.
+    if (node->op == GGML_OP_MUL_MAT && i + 1 < cgraph->n_nodes) {
+        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        const int out_idxs[2] = {i, i + 1};
+        if (ggml_cuda_q8mf_bf16_w16b_supported(node, cgraph->nodes[i + 1], cc) &&
+            ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, out_idxs, 2) &&
+            ggml_cuda_q8mf_bf16_w16b_try(*cuda_ctx, node, cgraph->nodes[i + 1])) {
+            return 1;
+        }
+    }
+
     // WAVE 16A: piggyback the adjacent natural sibling pair on its packed GEMV.
     if (node->op == GGML_OP_MUL_MAT && i + 2 < cgraph->n_nodes) {
         const int out_idxs[3] = { i, i + 1, i + 2 };
@@ -7014,6 +7040,34 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 params->add_alloc_dep(params->user_data, sm.shexp_out, sm.dst);
                 params->add_alloc_dep(params->user_data, sm.moe_out,   sm.dst);
                 i += 3;
+            }
+        }
+
+        // WAVE 16B: keep inputs and every output disjoint for either sibling order.
+        {
+            const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+            for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
+                ggml_tensor * a = cgraph->nodes[i];
+                ggml_tensor * b = cgraph->nodes[i + 1];
+                ggml_tensor * c = i + 2 < cgraph->n_nodes ? cgraph->nodes[i + 2] : nullptr;
+                const bool triple = c && (ggml_cuda_q8mf_triple_w16a_supported(a, b, c, cc, true) ||
+                    ggml_cuda_q8mf_triple_w16a_supported(c, a, b, cc, true));
+                if (!triple && !ggml_cuda_q8mf_bf16_w16b_supported(a, b, cc)) {
+                    continue;
+                }
+                const int count = triple ? 3 : 2;
+                for (int d = 0; d < count; ++d) {
+                    ggml_tensor * dst = cgraph->nodes[i + d];
+                    for (int t = 0; t < count; ++t) {
+                        ggml_tensor * src = cgraph->nodes[i + t];
+                        params->add_alloc_dep(params->user_data, src->src[0], dst);
+                        params->add_alloc_dep(params->user_data, src->src[1], dst);
+                    }
+                    for (int t = 0; t < d; ++t) {
+                        params->add_alloc_dep(params->user_data, cgraph->nodes[i + t], dst);
+                    }
+                }
+                i += count - 1;
             }
         }
 

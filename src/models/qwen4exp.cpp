@@ -11,6 +11,16 @@
 #include <cinttypes>
 #include <cstdlib>
 
+// WAVE 16B: scheduling only; preserve the original graph when disabled.
+static bool q8mf_triple_w16b_graph_on() {
+#if defined(GGML_USE_HIP)
+    const char * v = getenv("GGML_HIP_Q8MF_TRIPLE_W16B");
+    return v == nullptr || atoi(v) != 0;
+#else
+    return false;
+#endif
+}
+
 void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        hparams.n_ff_exp, false);
     ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, false);
@@ -1168,6 +1178,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 
     ggml_tensor * Vcur = build_lora_mm(model.layers[il].wv, cur, model.layers[il].wv_s);
     cb(Vcur, "Vcur", il);
+    if (n_tokens == 1 && q8mf_triple_w16b_graph_on()) {
+        ggml_build_forward_expand(gf, Qcur_full);
+        ggml_build_forward_expand(gf, Kcur);
+        ggml_build_forward_expand(gf, Vcur);
+    }
+
 
 #if defined(GGML_USE_HIP)
     const char * q4_env = getenv("GGML_HIP_Q4_REUSE_FUSE");
@@ -1260,6 +1276,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
         // merged weight (upstream #31028): beta and alpha read the same input, one matmul, then the beta rows and the alpha rows
         ggml_tensor * ba = build_lora_mm(model.layers[il].ssm_beta_alpha_cat, cur);
         cb(ba, "beta_alpha", il);
+        if (n_seq_tokens == 1 && n_seqs == 1 && q8mf_triple_w16b_graph_on()) {
+            ggml_tensor * main = qkv_mixed;
+            while (main->op == GGML_OP_VIEW || main->op == GGML_OP_RESHAPE) {
+                main = main->src[0];
+            }
+            ggml_build_forward_expand(gf, main);
+            ggml_build_forward_expand(gf, ba);
+        }
+
 
         beta  = ggml_view_4d(ctx0, ba, 1, num_v_heads, n_seq_tokens, n_seqs,
                 ggml_element_size(ba), ba->nb[1], ba->nb[1] * n_seq_tokens, 0);
