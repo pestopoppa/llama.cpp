@@ -48,6 +48,8 @@
 #pragma GCC diagnostic ignored "-Wignored-attributes"
 #endif
 
+#include <cstring>
+
 #include <cstdlib>
 #include "sgemm.h"
 #include "ggml-impl.h"
@@ -611,7 +613,7 @@ class tinyBLAS {
 
         // OPT-280 (W59-02): GGML_CPU_SGEMM_STATIC_JOBS=1 (default OFF): static job=ith; job+=nth partition of the
         // same tile grid -> no shared counter atomics and no counter-publication barrier. Identical tiles -> bit-exact.
-        static const bool static_jobs = [] { const char * e = getenv("GGML_CPU_SGEMM_STATIC_JOBS"); return e != nullptr && atoi(e) != 0; }();
+        static const bool static_jobs = [] { const char * e = getenv("GGML_CPU_SGEMM_STATIC_JOBS"); return (e == nullptr || strcmp(e, "0") != 0); }();
         const bool use_static = static_jobs && !params->use_ref;
 
         if (params->ith == 0) {

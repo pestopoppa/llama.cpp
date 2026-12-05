@@ -278,7 +278,7 @@ static bool llama_opt249_enabled() {
     int en = en_cache.load(std::memory_order_relaxed);
     if (en < 0) {
         const char * e = getenv("LLAMA_SAMPLER_FAST_FILTER");
-        en = (e && strcmp(e, "1") == 0) ? 1 : 0;
+        en = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         en_cache.store(en, std::memory_order_relaxed);
     }
     return en != 0;
@@ -474,7 +474,7 @@ static void llama_sampler_softmax_impl(llama_token_data_array * cur_p, bool do_s
         int en = opt83_en.load(std::memory_order_relaxed);
         if (en < 0) {
             const char * e = getenv("LLAMA_SAMPLER_AVX512_SOFTMAX");
-            en = (e && atoi(e) == 1) ? 1 : 0;
+            en = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
             opt83_en.store(en, std::memory_order_relaxed);
         }
         if (en && llama_opt83_softmax_avx512(cur_p->data, cur_p->size, cur_p->sorted)) {
@@ -2867,7 +2867,7 @@ static bool llama_opt301_dense_penalty_enabled() {
     int en = opt301_en.load(std::memory_order_relaxed);
     if (en < 0) {
         const char * e = getenv("LLAMA_W64_DENSE_PENALTY_COUNTS");
-        en = (e && atoi(e) == 1) ? 1 : 0;
+        en = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         opt301_en.store(en, std::memory_order_relaxed);
     }
     return en != 0;

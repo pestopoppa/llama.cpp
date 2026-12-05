@@ -20,7 +20,7 @@ static bool mtmd_image_fast_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = std::getenv("MTMD_CPU_IMAGE_RESIZE_NORM_FAST");
-        v = (e && std::atoi(e) != 0) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v == 1;

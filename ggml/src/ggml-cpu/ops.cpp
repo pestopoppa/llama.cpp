@@ -57,11 +57,11 @@ static bool ggml_static_chunks(void) {
 #endif
 #endif // GGML_CPU_PROF
 
-static bool ggml_opt_enabled(std::atomic<int> & cached, const char * name) {
+static bool ggml_opt_enabled(std::atomic<int> & cached, const char * name, bool default_on = false) {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * s = getenv(name);
-        v = s && s[0] == '1' && s[1] == '\0';
+        v = s ? strcmp(s, "0") != 0 : default_on;
         cached.store(v, std::memory_order_relaxed);
     }
     return v != 0;
@@ -627,7 +627,7 @@ static void ggml_compute_forward_dup_to_q(
                                    dst->type == GGML_TYPE_Q5_1;
             if (nth > 1 && nr_all < nth && blk_local && ne00 >= 256 && ne00 % qk == 0 &&
                     !params->use_ref && ggml_disjoint(src0, dst) &&
-                    ggml_opt_enabled(opt232, "GGML_CPU_CPY_QUANT_SHARD")) {
+                    ggml_opt_enabled(opt232, "GGML_CPU_CPY_QUANT_SHARD", true)) {
                 const int64_t nbr  = ne00 / qk;            // blocks per row
                 const int64_t nb_t = nr_all * nbr;         // total blocks
                 const int64_t db   = (nb_t + nth - 1) / nth;
@@ -748,7 +748,7 @@ static void ggml_compute_forward_dup_bytes(
             static std::atomic<int> enabled{-1};
             if (src0->type == GGML_TYPE_F32 && !params->use_ref && nb01 == sizeof(float) && nb0 == sizeof(float) &&
                 dst != src0 && ggml_disjoint(dst, src0) &&
-                ggml_opt_enabled(enabled, "GGML_CPU_DUP_TRANSPOSE_AVX512")) {
+                ggml_opt_enabled(enabled, "GGML_CPU_DUP_TRANSPOSE_AVX512", true)) {
                 for (int64_t i03 = 0; i03 < ne03; ++i03) {
                     for (int64_t i02 = 0; i02 < ne02; ++i02) {
                         const char * src = (const char *) src0->data + i02*nb02 + i03*nb03;
@@ -781,7 +781,7 @@ static void ggml_compute_forward_dup_bytes(
             static std::atomic<int> enabled_t16{-1};
             if (type_size == 2 && !params->use_ref && nb01 == 2 && nb0 == 2 &&
                 dst != src0 && ggml_disjoint(dst, src0) &&
-                ggml_opt_enabled(enabled_t16, "GGML_CPU_CONT_TRANSPOSE4D_AVX512")) {
+                ggml_opt_enabled(enabled_t16, "GGML_CPU_CONT_TRANSPOSE4D_AVX512", true)) {
                 for (int64_t i03 = 0; i03 < ne03; ++i03) {
                     for (int64_t i02 = 0; i02 < ne02; ++i02) {
                         const char * src = (const char *) src0->data + i02*nb02 + i03*nb03;
@@ -1906,7 +1906,7 @@ static void ggml_compute_forward_cumsum_f32(
 
 #if defined(__AVX512F__)
     static std::atomic<int> cached{-1};
-    const bool avx512 = ne00 >= 32 && !params->use_ref && ggml_opt_enabled(cached, "GGML_CPU_CUMSUM_AVX512");
+    const bool avx512 = ne00 >= 32 && !params->use_ref && ggml_opt_enabled(cached, "GGML_CPU_CUMSUM_AVX512", true);
 #endif
     for (int64_t ir = ir0; ir < ir1; ++ir) {
         const int64_t i03 = ir/(ne02*ne01);
@@ -2294,7 +2294,7 @@ extern "C" int ggml_cpu_csa2_softpool_enabled(void) {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_CSA2_SOFTPOOL");
-        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v;
@@ -2500,7 +2500,7 @@ static void ggml_compute_forward_mean_f32(
     int opt265 = opt265_enabled.load(std::memory_order_relaxed);
     if (opt265 < 0) {
         const char * env = getenv("GGML_CPU_SUM_ROWS_MEAN_AVX512");
-        opt265 = (env != nullptr && atoi(env) != 0) ? 1 : 0;
+        opt265 = (env == nullptr || strcmp(env, "0") != 0) ? 1 : 0;
         opt265_enabled.store(opt265, std::memory_order_relaxed);
     }
     if (opt265 && !params->use_ref && nb00 == sizeof(float)) {
@@ -2927,7 +2927,7 @@ static bool ggml_repeat_concat_mt_enabled(const ggml_compute_params * params) {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_REPEAT_CONCAT_MT");
-        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v == 1 && !params->use_ref;
@@ -3717,7 +3717,7 @@ static void ggml_compute_forward_gelu_f32(
 
 #if defined(__AVX512F__) && defined(GGML_GELU_FP16) && defined(GGML_GELU_QUICK_FP16)
     static std::atomic<int> cached{-1};
-    const bool avx512 = !params->use_ref && ggml_opt_enabled(cached, "GGML_CPU_GELU_AVX512");
+    const bool avx512 = !params->use_ref && ggml_opt_enabled(cached, "GGML_CPU_GELU_AVX512", true);
 #endif
 
     for (int ir = ir0; ir < ir1; ++ir) {
@@ -3960,7 +3960,7 @@ static void ggml_compute_forward_tri_f32(const ggml_compute_params * params, ggm
 
     // OPT-313 (W69-06): env-gated GGML_CPU_W69_TRI_RUNS=1 -> each row is one kept run + +0.0 runs.
     static std::atomic<int> w69_tri_cached{-1};
-    if (!params->use_ref && ggml_opt_enabled(w69_tri_cached, "GGML_CPU_W69_TRI_RUNS") && ggml_is_contiguous(dst)) {
+    if (!params->use_ref && ggml_opt_enabled(w69_tri_cached, "GGML_CPU_W69_TRI_RUNS", true) && ggml_is_contiguous(dst)) {
         const size_t nbytes = ggml_nbytes(dst);
         const char * s0 = (const char *) src0->data;
         const char * d0 = (const char *) dst->data;
@@ -4174,7 +4174,7 @@ static void ggml_compute_forward_gelu_quick_f32(
 
 #if defined(__AVX512F__) && defined(GGML_GELU_FP16) && defined(GGML_GELU_QUICK_FP16)
     static std::atomic<int> cached{-1};
-    const bool avx512 = !params->use_ref && ggml_opt_enabled(cached, "GGML_CPU_GELU_AVX512");
+    const bool avx512 = !params->use_ref && ggml_opt_enabled(cached, "GGML_CPU_GELU_AVX512", true);
 #endif
 
     for (int ir = ir0; ir < ir1; ++ir) {
@@ -4597,7 +4597,7 @@ static bool ggml_cpu_geglu_reglu_avx512_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_GEGLU_REGLU_AVX512");
-        v = (e && atoi(e) != 0) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v != 0;
@@ -5130,7 +5130,7 @@ static bool ggml_cpu_glu_avx512_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_GLU_AVX512");
-        v = (e && atoi(e) != 0) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v != 0;
@@ -5644,7 +5644,7 @@ static void ggml_compute_forward_norm_f32(
 #if defined(__AVX512F__)
     static std::atomic<int> opt126_cached{-1};
     const bool use_ln_zmm = !params->use_ref && ne00 >= 64 &&
-        ggml_opt_enabled(opt126_cached, "GGML_CPU_LAYER_NORM_AVX512");
+        ggml_opt_enabled(opt126_cached, "GGML_CPU_LAYER_NORM_AVX512", true);
 #endif
 
     for (int64_t i03 = 0; i03 < ne03; i03++) {
@@ -5732,7 +5732,7 @@ static bool ggml_cpu_fuse_expf_avx512_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_FUSE_EXPF_AVX512");
-        v = (e && atoi(e) != 0) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v != 0;
@@ -5746,7 +5746,7 @@ static bool ggml_cpu_rms_norm_zmm_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_RMS_NORM_ZMM");
-        v = (e && atoi(e) != 0) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v != 0;
@@ -5759,7 +5759,7 @@ static bool ggml_cpu_rms_pad_partials_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_RMS_PAD_PARTIALS");
-        v = (e && atoi(e) != 0) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v != 0;
@@ -7010,7 +7010,7 @@ static bool ggml_ds41_moe_route_avx512_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_DS41_MOE_ROUTE_AVX512");
-        v = (e && strcmp(e, "1") == 0) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v != 0;
@@ -7156,7 +7156,7 @@ static bool ggml_cpu_norm_softmax_back_avx512_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_NORM_SOFTMAX_BACK_AVX512");
-        v = (e && atoi(e) != 0) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v != 0;
@@ -7448,7 +7448,7 @@ static void ggml_compute_forward_group_norm_f32(
 
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
     static std::atomic<int> cached{-1};
-    const bool avx512 = ne00 >= 16 && !params->use_ref && ggml_opt_enabled(cached, "GGML_CPU_GROUP_NORM_AVX512");
+    const bool avx512 = ne00 >= 16 && !params->use_ref && ggml_opt_enabled(cached, "GGML_CPU_GROUP_NORM_AVX512", true);
 #endif
 
     float eps;
@@ -7990,7 +7990,7 @@ void ggml_compute_forward_out_prod(
 #if defined(__AVX512F__) && !defined(GGML_USE_ACCELERATE)
 static bool ggml_scale_split_env() {
     static std::atomic<int> scale_split{-1};
-    return ggml_opt_enabled(scale_split, "GGML_CPU_SCALE_SPLIT");
+    return ggml_opt_enabled(scale_split, "GGML_CPU_SCALE_SPLIT", true);
 }
 #endif
 
@@ -8347,7 +8347,7 @@ void ggml_compute_forward_cpy(
     static std::atomic<int> q8_split{-1};
     static std::atomic<int> f16_split{-1};
     if (src->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_Q8_0 &&
-        ggml_opt_enabled(q8_split, "GGML_CPU_CPY_Q8_SPLIT") && ggml_nelements(src) > 0 &&
+        ggml_opt_enabled(q8_split, "GGML_CPU_CPY_Q8_SPLIT", true) && ggml_nelements(src) > 0 &&
         src->nb[0] == sizeof(float) && ggml_is_contiguous(dst) && src->ne[0] % 32 == 0 &&
         ggml_regular_rows(src) && ggml_disjoint(src, dst) && ggml_disjoint(src, dst->src[1])) {
         const int64_t per_row = src->ne[0]/32;
@@ -8367,7 +8367,7 @@ void ggml_compute_forward_cpy(
 #if defined(__AVX512F__)
     if (((src->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F16) ||
          (src->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32)) &&
-        ggml_opt_enabled(f16_split, "GGML_CPU_CPY_STRIDED_F16") && ggml_nelements(src) > 0 &&
+        ggml_opt_enabled(f16_split, "GGML_CPU_CPY_STRIDED_F16", true) && ggml_nelements(src) > 0 &&
         !(ggml_is_contiguous(src) && ggml_is_contiguous(dst)) && ggml_are_same_shape(src, dst) &&
         src->nb[0] == ggml_type_size(src->type) && dst->nb[0] == ggml_type_size(dst->type) &&
         ggml_regular_rows(src) && ggml_regular_rows(dst) && ggml_disjoint(src, dst) &&
@@ -8516,7 +8516,7 @@ static bool ggml_get_rows_iq_avx512_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_GET_ROWS_IQ_AVX512");
-        v = (e && atoi(e) != 0) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v != 0;
@@ -8527,7 +8527,7 @@ static bool ggml_get_rows_q8_avx512_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_GET_ROWS_Q8_AVX512");
-        v = (e && atoi(e) != 0) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v != 0;
@@ -8609,7 +8609,7 @@ static bool ggml_get_rows_q_avx512_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_GET_ROWS_Q_AVX512");
-        v = (e && atoi(e) != 0) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v != 0;
@@ -8622,7 +8622,7 @@ static bool ggml_get_rows_quant_prefetch_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_GET_ROWS_QUANT_PREFETCH");
-        v = (e && atoi(e) != 0) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v != 0;
@@ -8985,7 +8985,7 @@ static inline float ggml_cpu_e4m3_to_fp32(uint8_t x) {
 
 #if defined(__AVX512F__)
 static bool ggml_cpu_engram_avx512_enabled() {
-    static const bool enabled = [] { const char * s = getenv("GGML_CPU_ENGRAM_AVX512"); return s && strcmp(s, "1") == 0; }();
+    static const bool enabled = [] { const char * s = getenv("GGML_CPU_ENGRAM_AVX512"); return (s == nullptr || strcmp(s, "0") != 0); }();
     return enabled;
 }
 
@@ -9387,7 +9387,7 @@ extern "C" int64_t ggml_cpu_set_rows_colsplit_chunks(const ggml_tensor * dst) {
     int value = enabled.load(std::memory_order_relaxed);
     if (value < 0) {
         const char * env = getenv("GGML_CPU_SET_ROWS_COLSPLIT");
-        value = env && strcmp(env, "1") == 0;
+        value = (env == nullptr || strcmp(env, "0") != 0);
         enabled.store(value, std::memory_order_relaxed);
     }
     const ggml_tensor * src = dst->src[0];
@@ -9472,7 +9472,7 @@ static void ggml_compute_forward_set_rows_impl(
     static std::atomic<int> opt309_sr_cached{-1};
     const bool f16_direct = std::is_same_v<src_t, ggml_fp16_t> && dst->type == GGML_TYPE_F32 &&
         !params->use_ref && ggml_disjoint(src0, dst) &&
-        ggml_opt_enabled(opt309_sr_cached, "GGML_CPU_W65_SET_ROWS_F16_DIRECT");
+        ggml_opt_enabled(opt309_sr_cached, "GGML_CPU_W65_SET_ROWS_F16_DIRECT", true);
 
     for (int64_t chunk = begin; chunk < end;) {
         const int64_t head = split ? chunk/ncols : chunk;
@@ -9747,7 +9747,7 @@ static void ggml_compute_forward_diag_mask_f32(
 
 #if defined(__AVX512F__)
     static std::atomic<int> opt156_dm_cached{-1};
-    if (!params->use_ref && ggml_opt_enabled(opt156_dm_cached, "GGML_CPU_DIAG_MASK_PAD_AVX512") &&
+    if (!params->use_ref && ggml_opt_enabled(opt156_dm_cached, "GGML_CPU_DIAG_MASK_PAD_AVX512", true) &&
         src0->ne[1] >= 32 &&
         dst->nb[0] == sizeof(float) && src0->nb[0] == sizeof(float) &&
         (inplace || (2*(int64_t) n_past < src0->ne[0] && ggml_is_contiguous(dst) && ggml_is_contiguous(src0) &&
@@ -9860,7 +9860,7 @@ static bool ggml_softmax_shard_3d_enabled() {
     int enabled = cached.load(std::memory_order_relaxed);
     if (enabled < 0) {
         const char * env = getenv("GGML_CPU_SOFTMAX_SHARD_3D");
-        enabled = env && strcmp(env, "1") == 0;
+        enabled = (env == nullptr || strcmp(env, "0") != 0);
         cached.store(enabled, std::memory_order_relaxed);
     }
     return enabled != 0;
@@ -9872,7 +9872,7 @@ static bool ggml_softmax_fused_enabled() {
     int enabled = cached.load(std::memory_order_relaxed);
     if (enabled < 0) {
         const char * env = getenv("GGML_CPU_SOFTMAX_FUSED");
-        enabled = env && strcmp(env, "1") == 0;
+        enabled = (env == nullptr || strcmp(env, "0") != 0);
         cached.store(enabled, std::memory_order_relaxed);
     }
     return enabled != 0;
@@ -10395,7 +10395,7 @@ static void rope_yarn(
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
 static bool ggml_rope_sincos_avx512_enabled(const ggml_compute_params * params) {
     static std::atomic<int> cached{-1};
-    return !params->use_ref && ggml_opt_enabled(cached, "GGML_CPU_ROPE_SINCOS_AVX512");
+    return !params->use_ref && ggml_opt_enabled(cached, "GGML_CPU_ROPE_SINCOS_AVX512", true);
 }
 
 static inline __m512 ggml_opt226_reduce(__m512 x, __m512i & q) {
@@ -10609,7 +10609,7 @@ static bool ggml_rope_avx512_enabled() {
     int value = enabled.load(std::memory_order_relaxed);
     if (value < 0) {
         const char * env = getenv("GGML_CPU_ROPE_AVX512");
-        value = env && strcmp(env, "1") == 0;
+        value = (env == nullptr || strcmp(env, "0") != 0);
         enabled.store(value, std::memory_order_relaxed);
     }
     return value != 0;
@@ -10637,7 +10637,7 @@ static void rotate_pairs(const int64_t n, const int64_t n_offset, const float * 
 #if defined(__AVX512F__)
 static bool ggml_rope_f16_avx512_enabled() {
     static std::atomic<int> cached{-1};
-    return ggml_opt_enabled(cached, "GGML_CPU_ROPE_F16_AVX512");
+    return ggml_opt_enabled(cached, "GGML_CPU_ROPE_F16_AVX512", true);
 }
 
 static void rotate_pairs_f16_avx512(const int64_t n, const int64_t n_offset, const float * cache,
@@ -10778,7 +10778,7 @@ static void ggml_compute_forward_rope_flt(
     const bool rope_f16_avx512 = src0->type == GGML_TYPE_F16 && !params->use_ref && ggml_rope_f16_avx512_enabled();
     static std::atomic<int> vision_cached{-1};
     const bool vision_avx512 = is_vision && src0->type == GGML_TYPE_F16 && !params->use_ref &&
-        ggml_opt_enabled(vision_cached, "GGML_CPU_ROPE_VISION_AVX512");
+        ggml_opt_enabled(vision_cached, "GGML_CPU_ROPE_VISION_AVX512", true);
 #endif
 
     if (mrope_used) {
@@ -11088,7 +11088,7 @@ static bool ggml_rope_concat_avx512_enabled() {
     int rc_v = rc_avx512_cached.load(std::memory_order_relaxed);
     if (rc_v < 0) {
         const char * e = getenv("GGML_CPU_ROPE_CONCAT_AVX512");
-        rc_v = (e && strcmp(e, "1") == 0) ? 1 : 0;
+        rc_v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         rc_avx512_cached.store(rc_v, std::memory_order_relaxed);
     }
     return rc_v != 0;
@@ -11649,7 +11649,7 @@ static void ggml_compute_forward_conv_transpose_1d_f32(
         int ct_v = ct1d_avx512_cached.load(std::memory_order_relaxed);
         if (ct_v < 0) {
             const char * e = getenv("GGML_CPU_CONV_TRANSPOSE_1D_AVX512");
-            ct_v = (e && strcmp(e, "1") == 0) ? 1 : 0;
+            ct_v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
             ct1d_avx512_cached.store(ct_v, std::memory_order_relaxed);
         }
         if (ct_v && !params->use_ref) {
@@ -12584,7 +12584,7 @@ static bool ggml_conv_t2d_fast_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_CONV_TRANSPOSE_2D_GEMM");
-        v = (e && atoi(e) != 0) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v == 1;
@@ -12980,7 +12980,7 @@ static int ggml_cpu_conv_dw_avx512_enabled(void) {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_CONV_DW_AVX512");
-        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v;
@@ -12993,7 +12993,7 @@ static int ggml_cpu_conv_dw_avx512_enabled(void) {
 static std::atomic<int> opt272_cached{-1};
 
 static inline bool ggml_opt272_enabled(void) {
-    return ggml_opt_enabled(opt272_cached, "GGML_CPU_CONV2D_DW_POOL2D_AVX512");
+    return ggml_opt_enabled(opt272_cached, "GGML_CPU_CONV2D_DW_POOL2D_AVX512", true);
 }
 
 // lane i <- row[ix + i*S] for lanes set in m (others 0, never accessed). S == 1 / 2: contiguous / even-element
@@ -13250,7 +13250,7 @@ static void ggml_compute_forward_pool_1d_ksp(
 
 #if defined(__AVX512F__)
     if (src->type == GGML_TYPE_F32 && !params->use_ref && op != GGML_OP_POOL_COUNT &&
-        ggml_opt_enabled(opt178_cached, "GGML_CPU_POOL1D_TSTEP_AVX512") &&
+        ggml_opt_enabled(opt178_cached, "GGML_CPU_POOL1D_TSTEP_AVX512", true) &&
         p >= 0 && s > 0 && k > 0 && IW <= INT32_MAX && OW <= INT32_MAX &&
         (int64_t)(OW - 1) * s + k <= INT32_MAX && (int64_t)(OW + 15) * s + k <= INT32_MAX &&
         // non-overlapping src/dst byte ranges
@@ -13521,7 +13521,7 @@ void ggml_compute_forward_pool_2d(
     if (!params->use_ref && src->type == GGML_TYPE_F32 && p0 == 0 && p1 == 0 &&
         (k0 == 2 || k0 == 4) && k0 == s0 && k1 > 0 && k1 == s1 &&
         src->nb[0] == sizeof(float) && px <= src->ne[0] / k0 && py <= src->ne[1] / k1 &&
-        ggml_opt_enabled(pool2d_avx512, "GGML_CPU_POOL2D_AVX512")) {
+        ggml_opt_enabled(pool2d_avx512, "GGML_CPU_POOL2D_AVX512", true)) {
         const bool avg = op == GGML_OP_POOL_AVG;
         if (op == GGML_OP_POOL_AVG || op == GGML_OP_POOL_MAX) {
             if (k0 == 2) { avg ? ggml_pool_2d_avx512<true, 2>(src, dst, k1) : ggml_pool_2d_avx512<false, 2>(src, dst, k1); }
@@ -13533,7 +13533,7 @@ void ggml_compute_forward_pool_2d(
     if (!params->use_ref && src->type == GGML_TYPE_F32 && src->nb[0] == sizeof(float) &&
         (op == GGML_OP_POOL_AVG || op == GGML_OP_POOL_MAX) && k0 > 0 && k0 <= 64 && k1 > 0 && s0 > 0 && s1 > 0 &&
         (s0 == 1 || s0 == 2) &&
-        src->ne[0] < (1 << 24) && px * s0 < (1 << 24) && ggml_opt_enabled(opt272_pool, "GGML_CPU_CONV2D_DW_POOL2D_AVX512")) {
+        src->ne[0] < (1 << 24) && px * s0 < (1 << 24) && ggml_opt_enabled(opt272_pool, "GGML_CPU_CONV2D_DW_POOL2D_AVX512", true)) {
         const bool avg = op == GGML_OP_POOL_AVG;
         if (s0 == 1) { avg ? ggml_pool_2d_opt272<true, 1>(src, dst, k0, k1, s1, p0, p1)
                            : ggml_pool_2d_opt272<false, 1>(src, dst, k0, k1, s1, p0, p1); }
@@ -13868,7 +13868,7 @@ static void ggml_compute_forward_upscale_f32(
         const bool bic = mode == GGML_SCALE_MODE_BICUBIC;
         const bool bil = mode == GGML_SCALE_MODE_BILINEAR && !(mode_flags & GGML_SCALE_FLAG_ANTIALIAS);
         if ((bic || bil) && !params->use_ref && nb00 == sizeof(float) && nb0 == sizeof(float) &&
-            ggml_opt_enabled(cached, "GGML_CPU_UPSCALE_AVX512")) {
+            ggml_opt_enabled(cached, "GGML_CPU_UPSCALE_AVX512", true)) {
             // planes are distributed as i2 = ith, ith+nth, ... : idle threads own none -> no allocation
             if (ith >= ne2) {
                 return;
@@ -14184,7 +14184,7 @@ static void ggml_compute_forward_pad_f32(
         if (!params->use_ref && nb00 == sizeof(float) &&
             ((const char *) dst->data + ggml_nbytes(dst) <= (const char *) src0->data ||
              (const char *) src0->data + ggml_nbytes(src0) <= (const char *) dst->data) &&
-            ggml_opt_enabled(opt156_pad_cached, "GGML_CPU_DIAG_MASK_PAD_AVX512")) {
+            ggml_opt_enabled(opt156_pad_cached, "GGML_CPU_DIAG_MASK_PAD_AVX512", true)) {
             const int64_t si0 = ggml_wrap_around(0 - lp0, ne00);
             for (int64_t i3 = 0; i3 < ne3; ++i3) {
                 for (int64_t i2 = 0; i2 < ne2; ++i2) {
@@ -14436,7 +14436,7 @@ static void ggml_compute_forward_timestep_embedding_f32(
     // OPT-283: 16-wide AVX-512F cos/sin (Cody-Waite 3-part pi/2 reduction + cephes minimax
     // polys); freq is computed with the same scalar expf/logf expression as the reference.
     static std::atomic<int> opt283_te_cached{-1};
-    if (!params->use_ref && half >= 16 && ggml_opt_enabled(opt283_te_cached, "GGML_CPU_PAD_DIAGMASK_AVX512")) {
+    if (!params->use_ref && half >= 16 && ggml_opt_enabled(opt283_te_cached, "GGML_CPU_PAD_DIAGMASK_AVX512", true)) {
         const int nblk = (half + 15) / 16;
         const float lmp = logf(max_period);
         for (int b = ith; b < nblk; b += nth) {
@@ -14667,7 +14667,7 @@ static void ggml_compute_forward_argsort_f32(
     // OPT-155: AVX-512 bitonic network on (key<<32|idx) u64; bit-identical to the stable radix path.
     argsort_avx512 = ne0 <= 512 && !params->use_ref &&
         (order == GGML_SORT_ORDER_ASC || order == GGML_SORT_ORDER_DESC) &&
-        ggml_opt_enabled(ggml_cpu_argsort_avx512_cached, "GGML_CPU_ARGSORT_AVX512");
+        ggml_opt_enabled(ggml_cpu_argsort_avx512_cached, "GGML_CPU_ARGSORT_AVX512", true);
 #endif
 
     for (int64_t i = ith; i < nr; i += nth) {
@@ -14715,7 +14715,7 @@ void ggml_compute_forward_moe_softmax_topk_fused(
     bool argsort_avx512 = false;
 #if defined(__AVX512F__)
     argsort_avx512 = E <= 512 && !params->use_ref &&
-        ggml_opt_enabled(ggml_cpu_argsort_avx512_cached, "GGML_CPU_ARGSORT_AVX512");
+        ggml_opt_enabled(ggml_cpu_argsort_avx512_cached, "GGML_CPU_ARGSORT_AVX512", true);
 #endif
     const bool fast = radix_on && E >= 32 && E <= 1024 && K <= 64;
     // Integer keys preserve subnormal ordering under caller-controlled flush modes.
@@ -15171,7 +15171,7 @@ static void ggml_compute_forward_top_k_f32(
 
     static const bool prefill_radix = [] {
         const char * e = getenv("GGML_CPU_TOPK_PREFILL_RADIX");
-        return e != nullptr && strcmp(e, "1") == 0;
+        return (e == nullptr || strcmp(e, "0") != 0);
     }();
     if (prefill_radix && nr >= nth && ne00 >= 4096 && ne00 <= INT32_MAX &&
         top_k >= 64 && top_k <= 2048 && top_k < ne00 &&
@@ -16216,18 +16216,18 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 #if defined(__AVX512F__) && defined(__AVX512BW__)
     static std::atomic<int> v_q80_cached{-1};
     const bool v_q80_fused = v->type == GGML_TYPE_Q8_0 && DV % QK8_0 == 0 && !params->use_ref &&
-        ggml_opt_enabled(v_q80_cached, "GGML_CPU_FA_V_Q80_FUSED_AVX512");
+        ggml_opt_enabled(v_q80_cached, "GGML_CPU_FA_V_Q80_FUSED_AVX512", true);
     static std::atomic<int> v_q40_cached{-1};
     const bool v_q40_fused = v->type == GGML_TYPE_Q4_0 && DV % QK4_0 == 0 && !params->use_ref &&
-        ggml_opt_enabled(v_q40_cached, "GGML_CPU_FA_V_Q40_FUSED_AVX512");
+        ggml_opt_enabled(v_q40_cached, "GGML_CPU_FA_V_Q40_FUSED_AVX512", true);
     static std::atomic<int> v_q4x_cached{-1};
     const bool v_q4x_fused = (v->type == GGML_TYPE_Q4_1 || v->type == GGML_TYPE_Q5_0 || v->type == GGML_TYPE_Q5_1) &&
-        DV % 32 == 0 && !params->use_ref && ggml_opt_enabled(v_q4x_cached, "GGML_CPU_FA_V_Q41_Q50_FUSED_AVX512");
+        DV % 32 == 0 && !params->use_ref && ggml_opt_enabled(v_q4x_cached, "GGML_CPU_FA_V_Q41_Q50_FUSED_AVX512", true);
 #endif
 #if defined(GGML_OPT184_K4ROW)
     static std::atomic<int> k4_cached{-1};
     const int k4_kind = params->use_ref ? (int) OPT184_K_NONE :
-        (opt184_k_kind(k, DK) != OPT184_K_NONE && ggml_opt_enabled(k4_cached, "GGML_CPU_FA_K_4ROW_AVX512")) ?
+        (opt184_k_kind(k, DK) != OPT184_K_NONE && ggml_opt_enabled(k4_cached, "GGML_CPU_FA_K_4ROW_AVX512", true)) ?
         opt184_k_kind(k, DK) : (int) OPT184_K_NONE;
     const size_t k4_row_bytes = ggml_row_size(k->type, DK);
 #endif
@@ -16407,7 +16407,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
             const char * vr[BLK];
 #if defined(__AVX512DQ__)
             static std::atomic<int> sc_cached{-1};
-            const bool sc_vec = !params->use_ref && ggml_opt_enabled(sc_cached, "GGML_CPU_FA_SOFTCAP_EXP_AVX512");
+            const bool sc_vec = !params->use_ref && ggml_opt_enabled(sc_cached, "GGML_CPU_FA_SOFTCAP_EXP_AVX512", true);
 #else
             constexpr bool sc_vec = false;
 #endif
@@ -18111,13 +18111,13 @@ static bool ggml_cpu_try_flash_attn_ext_mqa512_f16(
 
     static const bool k2tile = []() {
         const char * e = getenv("GGML_CPU_MQA512_K2TILE");
-        return e != nullptr && strcmp(e, "1") == 0;
+        return (e == nullptr || strcmp(e, "0") != 0);
     }();
 
 #if defined(FA_SP_HAVE_Q8_SCORES)
     static const bool q8_k2tile = []() {
         const char * e = getenv("GGML_CPU_MQA512_Q8_K2TILE");
-        return e != nullptr && strcmp(e, "1") == 0;
+        return (e == nullptr || strcmp(e, "0") != 0);
     }();
 #endif
 
@@ -18210,7 +18210,7 @@ static bool ggml_cpu_try_flash_attn_ext_mqa512_f16(
         // Changes the partial-merge grouping -> deterministic for fixed nth but NOT bit-identical to SPLIT64=0.
         static const bool kv_split64 = []() {
             const char * e = getenv("GGML_CPU_FA_KV_SPLIT64");
-            return e != nullptr && atoi(e) != 0;
+            return (e == nullptr || strcmp(e, "0") != 0);
         }();
         const int64_t max_sp = kv_split64 ? std::min<int64_t>(32, (n_tot + 63) / 64)
                                           : std::min<int64_t>(16, (n_tot + 127) / 128);
@@ -18833,7 +18833,7 @@ static bool ggml_cpu_fa_gqa_group_enabled() {
     int s = g_cpu_fa_gqa_group_state.load(std::memory_order_relaxed);
     if (s < 0) {
         const char * e = getenv("GGML_CPU_FA_GQA_GROUP");
-        s = (e != nullptr && atoi(e) != 0) ? 1 : 0;
+        s = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         g_cpu_fa_gqa_group_state.store(s, std::memory_order_relaxed);
     }
     return s != 0;
@@ -20030,7 +20030,7 @@ static void ggml_compute_forward_ssm_conv_f32(
                     int opt93 = opt93_env.load(std::memory_order_relaxed);
                     if (opt93 < 0) {
                         const char * e = getenv("GGML_CPU_SSM_CONV_TREE_AVX512");
-                        opt93 = (e && atoi(e) == 1) ? 1 : 0;
+                        opt93 = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
                         opt93_env.store(opt93, std::memory_order_relaxed);
                     }
                     if (opt93 == 1 && !params->use_ref && nc == 4 && ncs <= 16 && ir >= 16) {
@@ -20100,7 +20100,7 @@ static void ggml_compute_forward_ssm_conv_f32(
         int opt210 = opt210_env.load(std::memory_order_relaxed);
         if (opt210 < 0) {
             const char * e = getenv("GGML_CPU_SSM_CONV_PREFILL_AVX512");
-            opt210 = (e && atoi(e) == 1) ? 1 : 0;
+            opt210 = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
             opt210_env.store(opt210, std::memory_order_relaxed);
         }
         if (opt210 == 1 && !params->use_ref && nc == 4 && n_t >= 16 && ir >= 16) {
@@ -20694,7 +20694,7 @@ static void ggml_compute_forward_ssm_scan_f32(
         static std::atomic<int> mamba2_shard_cached{-1};
         if (src0->nb[1] == nc*sizeof(float) && src0->nb[2] == nr*nc*sizeof(float) &&
             src3->nb[1] == sizeof(float) &&
-            ggml_opt_enabled(mamba2_shard_cached, "GGML_CPU_MAMBA2_SCAN_SHARD")) {
+            ggml_opt_enabled(mamba2_shard_cached, "GGML_CPU_MAMBA2_SCAN_SHARD", true)) {
             ggml_compute_forward_ssm_scan_f32_m2_shard(params, dst, nc, nr, nh, ng, nt, ns, K, s_off);
             return;
         }
@@ -20712,9 +20712,9 @@ static void ggml_compute_forward_ssm_scan_f32(
 #if defined(__AVX512F__) && defined(__AVX512DQ__) && !defined(__ARM_FEATURE_SVE)
     // OPT-112: env-gated AVX-512 Mamba-1 SSM_SCAN (vector expf + state FMA + dot)
     static std::atomic<int> ssm_scan_cached{-1};
-    const bool ssm_avx512 = !params->use_ref && ggml_opt_enabled(ssm_scan_cached, "GGML_CPU_SSM_SCAN_EXPF_AVX512");
+    const bool ssm_avx512 = !params->use_ref && ggml_opt_enabled(ssm_scan_cached, "GGML_CPU_SSM_SCAN_EXPF_AVX512", true);
     static std::atomic<int> mamba2_chunk64_cached{-1};
-    if (!params->use_ref && ggml_opt_enabled(mamba2_chunk64_cached, "GGML_CPU_MAMBA2_CHUNK64_PREFILL") &&
+    if (!params->use_ref && ggml_opt_enabled(mamba2_chunk64_cached, "GGML_CPU_MAMBA2_CHUNK64_PREFILL", true) &&
         ggml_ssm_scan_mamba2_chunk64(params, dst, ih0, ih1)) {
         return;
     }
@@ -21350,7 +21350,7 @@ static bool ggml_wkv6_gla_colblock_enabled(const ggml_compute_params * params, i
         head_size <= 0 || head_size % 16 != 0 || T / n_seqs <= 0) {
         return false;
     }
-    return ggml_opt_enabled(cached, "GGML_CPU_WKV6_GLA_COLBLOCK_AVX512");
+    return ggml_opt_enabled(cached, "GGML_CPU_WKV6_GLA_COLBLOCK_AVX512", true);
 }
 
 // is_gla: a0 = scaled q (GLA) / r (WKV6); a1 = g (GLA) / time_decay (WKV6); tf = time_faaaa (WKV6 only)
@@ -21935,7 +21935,7 @@ static void ggml_compute_forward_solve_tri_f32(const struct ggml_compute_params 
 
 #if defined(__AVX512F__)
     static std::atomic<int> opt111_cached{-1};
-    if (!params->use_ref && ggml_opt_enabled(opt111_cached, "GGML_CPU_SOLVE_TRI_AVX512") &&
+    if (!params->use_ref && ggml_opt_enabled(opt111_cached, "GGML_CPU_SOLVE_TRI_AVX512", true) &&
         nb00 == sizeof(float) && nb10 == sizeof(float) && nb0 == sizeof(float)) {
         // OPT-111: parallelize over (batch, 64-column group); vectorize across columns
         const int64_t ng = ((k + 15)/16 + 3)/4;
@@ -22625,7 +22625,7 @@ static bool ggml_compute_forward_gated_delta_net_rowtile_avx512(
     int vt = verify_tile_mode.load(std::memory_order_relaxed);
     if (vt < 0) {
         const char * s = getenv("GGML_CPU_GDN_VERIFY_TILE");
-        vt = (s != nullptr && atoi(s) == 1) ? 1 : 0;
+        vt = (s == nullptr || strcmp(s, "0") != 0) ? 1 : 0;
         verify_tile_mode.store(vt, std::memory_order_relaxed);
     }
     const bool verify_ok = vt == 1 && K == 1 && n_tokens >= 2 && n_tokens < 8;
@@ -23030,7 +23030,7 @@ static bool ggml_compute_forward_gated_delta_net_colshard_avx512(
     int mode = col_shard_mode.load(std::memory_order_relaxed);
     if (mode < 0) {
         const char * s = getenv("GGML_CPU_GDN_COL_SHARD_AVX512");
-        mode = (s != nullptr && atoi(s) == 1) ? 1 : 0;
+        mode = (s == nullptr || strcmp(s, "0") != 0) ? 1 : 0;
         col_shard_mode.store(mode, std::memory_order_relaxed);
     }
     if (mode != 1 || params->use_ref) {
@@ -23302,7 +23302,7 @@ static bool ggml_compute_forward_gated_delta_net_chunk_avx512(
     if (cs < 0) {
         const char * s = getenv("GGML_CPU_GDN_CHUNK_OPT");
         cs = 0;
-        if (s != nullptr && atoi(s) == 1) {
+        if (s == nullptr || strcmp(s, "0") != 0) {
             const char * c = getenv("GGML_CPU_GDN_CHUNK_CS");
             cs = c != nullptr ? atoi(c) : 32;
             if (cs != 16 && cs != 32 && cs != 48 && cs != 64) cs = 32;
@@ -23969,7 +23969,7 @@ extern "C" int ggml_cpu_hc_pre_norm_fuse_enabled(void) {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_HC_PRE_NORM_FUSE");
-        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v;
@@ -24371,7 +24371,7 @@ static void ggml_compute_forward_rwkv_wkv7_f32(
     {
         static std::atomic<int> opt182_cached{-1};
         if (head_size == 64 && !params->use_ref && T % n_seqs == 0 &&
-            ggml_opt_enabled(opt182_cached, "GGML_CPU_RWKV7_REG_TILE_AVX512")) {
+            ggml_opt_enabled(opt182_cached, "GGML_CPU_RWKV7_REG_TILE_AVX512", true)) {
             const int64_t T_seq = T / n_seqs;
             const int64_t n_items = n_seqs * HEADS * 16;
             const int64_t it0 = (n_items * ith) / nth;
@@ -24732,7 +24732,7 @@ static void ggml_compute_forward_cross_entropy_loss_f32(
 
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
     static std::atomic<int> opt179_cached{-1};
-    const bool opt179 = !params->use_ref && ggml_opt_enabled(opt179_cached, "GGML_CPU_XENT_WIN_AVX512");
+    const bool opt179 = !params->use_ref && ggml_opt_enabled(opt179_cached, "GGML_CPU_XENT_WIN_AVX512", true);
 #else
     const bool opt179 = false;
 #endif
@@ -24902,7 +24902,7 @@ static bool ggml_cpu_opt_back_avx512_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_OPT_BACK_AVX512");
-        v = (e && atoi(e) != 0) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v != 0;
@@ -25150,7 +25150,7 @@ static void ggml_compute_forward_fwht_f32(const ggml_compute_params * params, gg
         const int step = n;
 #endif
 #if defined(__AVX512F__) && defined(GGML_SIMD)
-        static const bool fwht_avx512 = [] { const char * s = getenv("GGML_CPU_FWHT_AVX512"); return s && strcmp(s, "1") == 0; }();
+        static const bool fwht_avx512 = [] { const char * s = getenv("GGML_CPU_FWHT_AVX512"); return (s == nullptr || strcmp(s, "0") != 0); }();
         if (fwht_avx512 && step == 16 && n >= 16) {
             const __m512i lane = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
             for (int64_t i = 0; i < n; i += 16) {
@@ -25359,7 +25359,7 @@ void ggml_compute_forward_lightning_indexer(
                     }
                 }
                 const char * tiled_env = getenv("GGML_CPU_LIGHTNING_INDEXER_TILED");
-                const bool tiled = tiled_env && strcmp(tiled_env, "1") == 0;
+                const bool tiled = (tiled_env == nullptr || strcmp(tiled_env, "0") != 0);
                 int ik = ir0;
                 if (tiled) {
                     for (; ik + 4 <= ir1; ik += 4) {
@@ -25506,7 +25506,7 @@ void ggml_compute_forward_lightning_indexer(
         }
 #endif
         const char * f16_tiled_env = getenv("GGML_CPU_LIGHTNING_INDEXER_F16_TILED");
-        if (f16_tiled_env && strcmp(f16_tiled_env, "1") == 0 && !params->use_ref &&
+        if ((f16_tiled_env == nullptr || strcmp(f16_tiled_env, "0") != 0) && !params->use_ref &&
             n_embd == 128 && k->type == GGML_TYPE_F16) {
             for (int t = 0; t < n_tokens; ++t) {
                 const float * w_row = (const float *) ((const char *) w->data + t*nbw1 + s*nbw3);
@@ -25881,7 +25881,7 @@ extern "C" int ggml_cpu_lid_topk_fused_enabled(void) {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_LID_TOPK_FUSED");
-        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v;
@@ -26437,7 +26437,7 @@ bool ggml_cpu_hc_mixes_norm_fuse_enabled(void) {
     int value = cached.load(std::memory_order_relaxed);
     if (value < 0) {
         const char * env = getenv("GGML_CPU_HC_MIXES_NORM_FUSE");
-        value = env && strcmp(env, "1") == 0;
+        value = (env == nullptr || strcmp(env, "0") != 0);
         cached.store(value, std::memory_order_relaxed);
     }
     return value == 1;

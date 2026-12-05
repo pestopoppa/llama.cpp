@@ -24,7 +24,7 @@ static bool iqk_env_enabled(std::atomic<int> & cached, const char * name) {
     int value = cached.load(std::memory_order_relaxed);
     if (value < 0) {
         const char * env = std::getenv(name);
-        value = env && std::strcmp(env, "1") == 0;
+        value = !env || std::strcmp(env, "0") != 0;
         cached.store(value, std::memory_order_relaxed);
     }
     return value != 0;
@@ -1224,7 +1224,7 @@ static inline bool iqk_q4_k_zmm_dense_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * s = std::getenv("GGML_IQK_Q4_K_ZMM_DENSE");
-        v = (s != nullptr && s[0] != '\0' && std::atoi(s) != 0) ? 1 : 0;
+        v = (s == nullptr || strcmp(s, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v != 0;

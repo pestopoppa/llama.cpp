@@ -43,7 +43,7 @@ inline bool iqk_fa_v_reg_tile_enabled() {
     int enabled = cached.load(std::memory_order_relaxed);
     if (enabled < 0) {
         const char * value = std::getenv("GGML_IQK_FA_V_REG_TILE");
-        enabled = value && std::strcmp(value, "1") == 0;
+        enabled = (value == nullptr || std::strcmp(value, "0") != 0);
         cached.store(enabled, std::memory_order_relaxed);
     }
     return enabled == 1;
@@ -1466,7 +1466,7 @@ static inline bool iqk_fa_single_pass_verify_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_IQK_FA_SINGLE_PASS_VERIFY");
-        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v == 1;

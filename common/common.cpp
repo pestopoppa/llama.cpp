@@ -2214,7 +2214,7 @@ bool common_spec_reuse_checkpoint_buf() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("LLAMA_SPEC_REUSE_CHECKPOINT_BUF");
-        v = (e && atoi(e) != 0) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v == 1;

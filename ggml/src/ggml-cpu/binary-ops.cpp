@@ -1,3 +1,5 @@
+#include <cstring>
+
 #include "binary-ops.h"
 
 #include <atomic>
@@ -59,7 +61,7 @@ static bool ggml_cpu_binary_splat_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_BINARY_SPLAT");
-        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v == 1;
@@ -98,7 +100,7 @@ static bool ggml_cpu_binary_ops_avx512_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_BINARY_OPS_AVX512");
-        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v == 1;
@@ -156,7 +158,7 @@ static bool ggml_cpu_binary_bcast_avx512_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_BINARY_BCAST_AVX512");
-        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v == 1;

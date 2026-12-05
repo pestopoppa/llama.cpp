@@ -264,7 +264,7 @@ static void gdn_fuse_run(const gdn_fuse_plan & p, int ith, int nth) {
     int t4 = t4_flag.load(std::memory_order_relaxed);
     if (t4 < 0) {
         const char * e = getenv("GGML_CPU_GDN_CONV_T4");
-        t4 = e && strcmp(e, "1") == 0;
+        t4 = (e == nullptr || strcmp(e, "0") != 0);
         t4_flag.store(t4, std::memory_order_relaxed);
     }
     tiled = p.nc == 4 && p.T >= 4 && t4;

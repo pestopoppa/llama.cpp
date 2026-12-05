@@ -1045,7 +1045,7 @@ static bool ggml_backend_sched_cpu_fast_enabled(void) {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_BACKEND_SCHED_CPU_FAST");
-        v = (e != NULL && atoi(e) != 0) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v != 0;

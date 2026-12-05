@@ -18,7 +18,7 @@ static bool llama_batch_lazy_clear_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("LLAMA_BATCH_LAZY_CLEAR");
-        v = (e && atoi(e) != 0) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v != 0;

@@ -120,7 +120,7 @@ static int ggml_quant_ref_avx512_enabled(void) {
     if (v < 0) {
         const char * e = getenv("GGML_CPU_QUANT_REF_AVX512");
         __builtin_cpu_init();
-        v = (e && atoi(e) == 1 && __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")) ? 1 : 0;
+        v = ((e == NULL || strcmp(e, "0") != 0) && __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")) ? 1 : 0;
         __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
     }
     return v;
@@ -369,7 +369,7 @@ static int ggml_quant_ref2_avx512_enabled(void) {
     if (v < 0) {
         const char * e = getenv("GGML_CPU_QUANT_REF2_AVX512");
         __builtin_cpu_init();
-        v = (e && atoi(e) == 1 && __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")) ? 1 : 0;
+        v = ((e == NULL || strcmp(e, "0") != 0) && __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")) ? 1 : 0;
         __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
     }
     return v;
@@ -458,7 +458,7 @@ static int ggml_w69_nvfp4_quant_simd_enabled(void) {
     if (v < 0) {
         const char * e = getenv("GGML_CPU_W69_NVFP4_QUANT_SIMD");
         __builtin_cpu_init();
-        v = (e && atoi(e) == 1 && __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")) ? 1 : 0;
+        v = ((e == NULL || strcmp(e, "0") != 0) && __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")) ? 1 : 0;
         __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
     }
     return v;
@@ -740,7 +740,7 @@ static int ggml_opt134_enabled(void) {
     int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_DEQUANT_ZOO_AVX512");
-        v = (e && e[0] == '1' && e[1] == '\0' &&
+        v = ((e == NULL || strcmp(e, "0") != 0) &&
              __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")) ? 1 : 0;
         __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
     }
@@ -1073,7 +1073,7 @@ static int ggml_dequant_zoo3_avx512_enabled(void) {
     if (v < 0) {
         const char * e = getenv("GGML_CPU_DEQUANT_ZOO3_AVX512");
         __builtin_cpu_init();
-        v = e && atoi(e) == 1 && __builtin_cpu_supports("avx512f") &&
+        v = (e == NULL || strcmp(e, "0") != 0) && __builtin_cpu_supports("avx512f") &&
             __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vl") &&
             __builtin_cpu_supports("avx512dq");
         __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
@@ -1201,7 +1201,7 @@ static int ggml_dequant_avx512_enabled(void) {
     if (v < 0) {
         const char * e = getenv("GGML_CPU_DEQUANT_Q80_AVX512");
         __builtin_cpu_init();
-        v = (e && atoi(e) == 1 && __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")) ? 1 : 0;
+        v = ((e == NULL || strcmp(e, "0") != 0) && __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")) ? 1 : 0;
         __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
     }
     return v;
@@ -2254,7 +2254,7 @@ static int ggml_dequant_zoo2_avx512_enabled(void) {
     if (v < 0) {
         const char * e = getenv("GGML_CPU_DEQUANT_ZOO2_AVX512");
         __builtin_cpu_init();
-        v = (e && atoi(e) == 1 &&
+        v = ((e == NULL || strcmp(e, "0") != 0) &&
              __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
              __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512dq")) ? 1 : 0;
         __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
@@ -2351,7 +2351,7 @@ static int ggml_dequant_iqzoo_avx512_enabled(void) {
     if (v < 0) {
         const char * e = getenv("GGML_CPU_DEQUANT_IQ_ZOO_AVX512");
         __builtin_cpu_init();
-        v = (e && atoi(e) == 1 &&
+        v = ((e == NULL || strcmp(e, "0") != 0) &&
              __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx2")) ? 1 : 0;
         __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
     }
@@ -6128,7 +6128,7 @@ static int ggml_w69_iq4_index_simd_enabled(void) {
     if (v < 0) {
         const char * e = getenv("GGML_CPU_W69_IQ4_INDEX_SIMD");
         __builtin_cpu_init();
-        v = (e && atoi(e) == 1 && __builtin_cpu_supports("avx512f")) ? 1 : 0;
+        v = ((e == NULL || strcmp(e, "0") != 0) && __builtin_cpu_supports("avx512f")) ? 1 : 0;
         __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
     }
     return v;

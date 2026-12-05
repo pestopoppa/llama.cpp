@@ -1,3 +1,5 @@
+#include <cstring>
+
 #include "iqk_common.h"
 #include "iqk_gemm_ktquants.h"
 #include "ggml.h"
@@ -27,7 +29,7 @@ inline bool iqk_kt_zmm_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * s = std::getenv("GGML_IQK_KT_ZMM");
-        v = s && s[0] == '1' && s[1] == '\0';
+        v = (s == nullptr || strcmp(s, "0") != 0);
         int expected = -1;
         if (!cached.compare_exchange_strong(expected, v, std::memory_order_relaxed)) {
             v = expected;

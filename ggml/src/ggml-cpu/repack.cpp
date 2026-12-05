@@ -4900,7 +4900,7 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
     // Mirrors ik_llama (which has no CPU_REPACK). Type list MUST match iqk_typeA_supported
     // (iqk_dispatch.cpp). Decided once at load (ggml_backend_cpu_repack_buffer_init_tensor).
     {
-        static const bool iqk_on = []() { const char * s = getenv("GGML_IQK"); return s && atoi(s) != 0; }();
+        static const bool iqk_on = []() { const char * s = getenv("GGML_IQK"); return (s == nullptr || strcmp(s, "0") != 0); }();
         if (iqk_on) {
             switch (cur->type) {
                 case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
@@ -4914,13 +4914,13 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
             // Q38FN-GEMV2 F1 fix: GGML_IQK_IQ4_NL=1 adds IQ4_NL to iqk_typeA_supported at runtime, so it must leave
             // CPU_REPACK too; otherwise the served model's IQ4_NL experts are repacked to iq4_nl_8x8 and the extra-buffer
             // forward claims them before the iqk hook (smoke ak-q38fn-cpu-gemv2-gate-20261125: knob set, never engaged).
-            static const bool iq4nl_on = []() { const char * s = getenv("GGML_IQK_IQ4_NL"); return s && atoi(s) != 0; }();
+            static const bool iq4nl_on = []() { const char * s = getenv("GGML_IQK_IQ4_NL"); return (s == nullptr || strcmp(s, "0") != 0); }();
             if (iq4nl_on && cur->type == GGML_TYPE_IQ4_NL) {
                 return nullptr;
             }
             // DS41F #35a: GGML_IQK_MXFP4=1 routes MXFP4 through iqk kernels instead of CPU_REPACK
             // (eliminates ~276 GiB anon repack and prevents llama-moe-cache .is_host collision).
-            static const bool mxfp4_on = []() { const char * s = getenv("GGML_IQK_MXFP4"); return s && atoi(s) != 0; }();
+            static const bool mxfp4_on = []() { const char * s = getenv("GGML_IQK_MXFP4"); return (s == nullptr || strcmp(s, "0") != 0); }();
             if (mxfp4_on && cur->type == GGML_TYPE_MXFP4) {
                 return nullptr;
             }

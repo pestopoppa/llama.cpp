@@ -2506,7 +2506,7 @@ static int ggml_hina_env_int(const char * name, int def) {
     const char * s = getenv(name);
     return s ? atoi(s) : def;
 }
-static int ggml_hina_moe_enabled(void) { static int f = -1; if (f < 0) f = ggml_hina_env_int("GGML_CPU_HINA_MOE", 0) != 0; return f; }
+static int ggml_hina_moe_enabled(void) { static int f = -1; if (f < 0) f = ggml_hina_env_int("GGML_CPU_HINA_MOE", 1) != 0; return f; }
 static int ggml_hina_moe_pin(void)     { static int f = -1; if (f < 0) f = ggml_hina_env_int("GGML_CPU_HINA_MOE_PIN", 0) != 0; return f; }
 static int ggml_hina_moe_check(void)   { static int f = -1; if (f < 0) f = ggml_hina_env_int("GGML_CPU_HINA_MOE_CHECK", 0) != 0; return f; }
 static int ggml_hina_moe_min_run(void) {
@@ -3816,7 +3816,7 @@ static int ggml_cpu_numa_pin_once_enabled(void) {
     int v = atomic_load_explicit(&cached, memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_NUMA_PIN_ONCE");
-        v = (e != NULL && atoi(e) == 1) ? 1 : 0;
+        v = (e == NULL || strcmp(e, "0") != 0) ? 1 : 0;
         atomic_store_explicit(&cached, v, memory_order_relaxed);
     }
     return v;
@@ -4004,7 +4004,7 @@ static inline bool ggml_cpu_tiny_solo_verify_enabled(void) {
     int v = atomic_load_explicit(&ggml_cpu_tiny_solo_verify_cached, memory_order_relaxed);
     if (v < 0) {
         const char * s = getenv("GGML_CPU_TINY_SOLO_VERIFY");
-        v = (s != NULL && *s != '\0' && atoi(s) != 0) ? 1 : 0;
+        v = (s == NULL || strcmp(s, "0") != 0) ? 1 : 0;
         atomic_store_explicit(&ggml_cpu_tiny_solo_verify_cached, v, memory_order_relaxed);
     }
     return v != 0;
@@ -4169,7 +4169,7 @@ static int ggml_cpu_graph_setup_fuse_enabled(void) {
     int v = atomic_load_explicit(&cached, memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_GRAPH_SETUP_FUSE");
-        v = (e != NULL && atoi(e) != 0) ? 1 : 0;
+        v = (e == NULL || strcmp(e, "0") != 0) ? 1 : 0;
         atomic_store_explicit(&cached, v, memory_order_relaxed);
     }
     return v;
@@ -4734,7 +4734,7 @@ static void ggml_cpu_ssm_fwd_setup(struct ggml_threadpool * tp, struct ggml_cgra
     int en = atomic_load_explicit(&ssm_state_fwd_cached, memory_order_relaxed);
     if (en < 0) {
         const char * env = getenv("GGML_CPU_MAMBA2_STATE_FWD");
-        en = (env && atoi(env) != 0) ? 1 : 0;
+        en = (env == NULL || strcmp(env, "0") != 0) ? 1 : 0;
         atomic_store_explicit(&ssm_state_fwd_cached, en, memory_order_relaxed);
     }
     if (!en || (cplan && cplan->use_ref)) {
@@ -4934,7 +4934,7 @@ static int ggml_cpu_solo_ext2_enabled(void) {
     int v = atomic_load_explicit(&cached, memory_order_relaxed);
     if (v < 0) {
         const char * s = getenv("GGML_CPU_SOLO_EXT2");
-        v = (s != NULL && atoi(s) != 0) ? 1 : 0;
+        v = (s == NULL || strcmp(s, "0") != 0) ? 1 : 0;
         atomic_store_explicit(&cached, v, memory_order_relaxed);
     }
     return v;
@@ -5681,7 +5681,7 @@ static bool ggml_cpu_rms_pad_partials_enabled(void) {
     int v = atomic_load_explicit(&cached, memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_RMS_PAD_PARTIALS");
-        v = (e && atoi(e) != 0) ? 1 : 0;
+        v = (e == NULL || strcmp(e, "0") != 0) ? 1 : 0;
         atomic_store_explicit(&cached, v, memory_order_relaxed);
     }
     return v != 0;
@@ -5806,7 +5806,7 @@ struct ggml_cplan ggml_graph_plan_impl(
                         if (node->src[0]->type == GGML_TYPE_MXFP4 && node->src[1]->type == GGML_TYPE_F32 &&
                                 node->src[1]->ne[0] % 32 == 0) {
                             const char * e = getenv("GGML_IQK_MXFP4");
-                            if (e && atoi(e) != 0) {
+                            if (e == NULL || strcmp(e, "0") != 0) {
                                 size_t iqk_act = (size_t) (node->src[1]->ne[0]/32) * 36 *
                                     (size_t) (node->src[1]->ne[1]*node->src[1]->ne[2]*node->src[1]->ne[3]);
                                 // P3: also cover the DS41F #35h ne11=2..4 private-quant path
@@ -5838,7 +5838,7 @@ struct ggml_cplan ggml_graph_plan_impl(
                         if (node->src[0]->type == GGML_TYPE_IQ4_NL && node->src[1]->type == GGML_TYPE_F32 &&
                                 node->src[1]->ne[0] % 32 == 0) {
                             const char * e = getenv("GGML_IQK_IQ4_NL");
-                            if (e && atoi(e) != 0) {
+                            if (e == NULL || strcmp(e, "0") != 0) {
                                 size_t iqk_act = (size_t) (node->src[1]->ne[0]/32) * 36 *
                                     (size_t) (node->src[1]->ne[1]*node->src[1]->ne[2]*node->src[1]->ne[3]);
                                 if (node->src[1]->ne[1]*node->src[1]->ne[2]*node->src[1]->ne[3] == 1) {
@@ -5895,7 +5895,7 @@ struct ggml_cplan ggml_graph_plan_impl(
                         // carve; at one token (D1 fast path) every thread needs a private activation slice.
                         if (src0->type == GGML_TYPE_IQ4_NL && src1->type == GGML_TYPE_F32) {
                             const char * e = getenv("GGML_IQK_IQ4_NL");
-                            if (e && atoi(e) != 0) {
+                            if (e == NULL || strcmp(e, "0") != 0) {
                                 const size_t q8k_act = ggml_type_size(GGML_TYPE_Q8_K) * (size_t) ggml_nelements(src1) /
                                                        (size_t) ggml_blck_size(GGML_TYPE_Q8_K);
                                 const size_t n_act = ids->ne[1] == 1 ? (size_t) n_tasks : 1;
@@ -5907,7 +5907,7 @@ struct ggml_cplan ggml_graph_plan_impl(
                         }
                         if (src0->type == GGML_TYPE_MXFP4 && src1->type == GGML_TYPE_F32) {
                             const char * e = getenv("GGML_IQK_MXFP4");
-                            if (e && atoi(e) != 0) {
+                            if (e == NULL || strcmp(e, "0") != 0) {
                                 const size_t q8k_act = ggml_type_size(GGML_TYPE_Q8_K) * (size_t) ggml_nelements(src1) /
                                                        (size_t) ggml_blck_size(GGML_TYPE_Q8_K);
                                 const size_t n_act = ids->ne[1] == 1 ? (size_t) n_tasks : 1;
@@ -5934,7 +5934,7 @@ struct ggml_cplan ggml_graph_plan_impl(
                         // adding it on top covers whichever carve applies. No change when the env is unset.
                         if (ids->ne[1] > 1) {
                             const char * e = getenv("GGML_IQK_MOE_COMPACT_ACTIVE_EXPERTS");
-                            if (e && atoi(e) != 0) {
+                            if (e == NULL || strcmp(e, "0") != 0) {
                                 cur += (size_t) (n_as + 1) * sizeof(int32_t) + sizeof(int64_t);
                             }
                         }
@@ -7225,7 +7225,7 @@ static inline bool ggml_cpu_gdn_gated_rmsnorm_fuse_enabled(void) {
     int v = atomic_load_explicit(&ggml_cpu_gdn_gated_rmsnorm_fuse_cached, memory_order_relaxed);
     if (v < 0) {
         const char * env = getenv("GGML_CPU_GDN_GATED_RMSNORM_FUSE");
-        v = (env && atoi(env) != 0) ? 1 : 0;
+        v = (env == NULL || strcmp(env, "0") != 0) ? 1 : 0;
         atomic_store_explicit(&ggml_cpu_gdn_gated_rmsnorm_fuse_cached, v, memory_order_relaxed);
     }
     return v != 0;
@@ -7302,7 +7302,7 @@ static bool ggml_cpu_qkv_shared_quant_enabled(void) {
     int r = atomic_load_explicit(&v, memory_order_relaxed);
     if (r < 0) {
         const char * e = getenv("GGML_CPU_QKV_SHARED_QUANT_FUSE");
-        r = (e != NULL && atoi(e) != 0) ? 1 : 0;
+        r = (e == NULL || strcmp(e, "0") != 0) ? 1 : 0;
         atomic_store_explicit(&v, r, memory_order_relaxed);
     }
     return r != 0;
@@ -7368,7 +7368,7 @@ static inline bool ggml_cpu_logit_softcap_fuse_enabled(void) {
     int v = atomic_load_explicit(&ggml_cpu_logit_softcap_fuse_cached, memory_order_relaxed);
     if (v < 0) {
         const char * env = getenv("GGML_CPU_LOGIT_SOFTCAP_FUSE");
-        v = (env && atoi(env) != 0) ? 1 : 0;
+        v = (env == NULL || strcmp(env, "0") != 0) ? 1 : 0;
         atomic_store_explicit(&ggml_cpu_logit_softcap_fuse_cached, v, memory_order_relaxed);
     }
     return v != 0;
@@ -7381,7 +7381,7 @@ static inline bool ggml_cpu_post_silu_clamp_glu_fuse_enabled(void) {
     int v = atomic_load_explicit(&ggml_cpu_post_silu_clamp_glu_fuse_cached, memory_order_relaxed);
     if (v < 0) {
         const char * env = getenv("GGML_CPU_POST_SILU_CLAMP_GLU_FUSE");
-        v = (env && atoi(env) != 0) ? 1 : 0;
+        v = (env == NULL || strcmp(env, "0") != 0) ? 1 : 0;
         atomic_store_explicit(&ggml_cpu_post_silu_clamp_glu_fuse_cached, v, memory_order_relaxed);
     }
     return v != 0;
@@ -7525,7 +7525,7 @@ static bool ggml_cpu_add_rms_norm_fuse_enabled(void) {
     int c = (int) atomic_load(&v);
     if (c < 0) {
         const char * env = getenv("GGML_CPU_ADD_RMS_NORM_FUSE");
-        c = (env != NULL && atoi(env) != 0) ? 1 : 0;
+        c = (env == NULL || strcmp(env, "0") != 0) ? 1 : 0;
         atomic_store(&v, c);
     }
     return c == 1;
@@ -7829,7 +7829,7 @@ static bool ggml_cpu_moe_wsum_resid_enabled(void) {
     int r = atomic_load_explicit(&v, memory_order_relaxed);
     if (r < 0) {
         const char * e = getenv("GGML_CPU_MOE_WSUM_RESIDUAL_FUSE");
-        r = (e != NULL && atoi(e) != 0) ? 1 : 0;
+        r = (e == NULL || strcmp(e, "0") != 0) ? 1 : 0;
         atomic_store_explicit(&v, r, memory_order_relaxed);
     }
     return r != 0;
@@ -7888,7 +7888,7 @@ static bool ggml_cpu_add3_resid_enabled(void) {
     int r = atomic_load_explicit(&v, memory_order_relaxed);
     if (r < 0) {
         const char * e = getenv("GGML_CPU_ADD3_RESIDUAL_FUSE");
-        r = (e != NULL && atoi(e) != 0) ? 1 : 0;
+        r = (e == NULL || strcmp(e, "0") != 0) ? 1 : 0;
         atomic_store_explicit(&v, r, memory_order_relaxed);
     }
     return r != 0;
@@ -8020,7 +8020,7 @@ static bool ggml_cpu_opt205_enabled(void) {
     if (r < 0) {
         const char * e = getenv("GGML_CPU_GDN_DT_SIGMOID_FUSE");
         const char * vec = getenv("GGML_VEC_SIGMOID");
-        r = (e != NULL && atoi(e) != 0 && (vec == NULL || atoi(vec) == 0) &&
+        r = ((e == NULL || strcmp(e, "0") != 0) && (vec == NULL || atoi(vec) == 0) &&
              !ggml_cpu_gelu_erf_sigmoid_avx512_enabled()) ? 1 : 0;
         atomic_store_explicit(&v, r, memory_order_relaxed);
     }
@@ -8120,7 +8120,7 @@ static bool ggml_cpu_mmid_down_wsum_enabled(void) {
     int v = atomic_load_explicit(&cached, memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_MMID_DOWN_WSUM_FUSE");
-        v = e != NULL && atoi(e) != 0;
+        v = (e == NULL || strcmp(e, "0") != 0);
         atomic_store_explicit(&cached, v, memory_order_relaxed);
     }
     return v != 0;
@@ -8380,7 +8380,7 @@ static bool ggml_cpu_sigmoid_mul_avx512_enabled(void) {
     int c = atomic_load_explicit(&v, memory_order_relaxed);
     if (c < 0) {
         const char * e = getenv("GGML_CPU_SIGMOID_MUL_AVX512");
-        c = (e && atoi(e) == 1) ? 1 : 0;
+        c = (e == NULL || strcmp(e, "0") != 0) ? 1 : 0;
         atomic_store_explicit(&v, c, memory_order_relaxed);
     }
     return c == 1;
@@ -8498,7 +8498,7 @@ static bool ggml_cpu_inkling_fuse_enabled(void) {
     int c = atomic_load_explicit(&v, memory_order_relaxed);
     if (c < 0) {
         const char * e = getenv("GGML_CPU_INKLING_FUSE");
-        c = (e && atoi(e) == 1) ? 1 : 0;
+        c = (e == NULL || strcmp(e, "0") != 0) ? 1 : 0;
         atomic_store_explicit(&v, c, memory_order_relaxed);
     }
     return c == 1;
@@ -8528,7 +8528,7 @@ static bool ggml_cpu_inkling_relbias_fa_enabled(void) {
     int c = atomic_load_explicit(&v, memory_order_relaxed);
     if (c < 0) {
         const char * e = getenv("GGML_CPU_INKLING_RELBIAS_FA");
-        c = (e && atoi(e) == 1) ? 1 : 0;
+        c = (e == NULL || strcmp(e, "0") != 0) ? 1 : 0;
         atomic_store_explicit(&v, c, memory_order_relaxed);
     }
     return c == 1;
@@ -8752,7 +8752,7 @@ static bool ggml_cpu_rms_rope_fuse_enabled(void) {
     int v = atomic_load_explicit(&enabled, memory_order_relaxed);
     if (v < 0) {
         const char * env = getenv("GGML_CPU_RMS_ROPE_FUSE");
-        v = env && strcmp(env, "1") == 0;
+        v = (env == NULL || strcmp(env, "0") != 0);
         atomic_store_explicit(&enabled, v, memory_order_relaxed);
     }
     return v != 0;
@@ -8766,7 +8766,7 @@ static bool ggml_cpu_rope_set_rows_fuse_enabled(void) {
     int c = (int) atomic_load(&v);
     if (c < 0) {
         const char * env = getenv("GGML_CPU_ROPE_SET_ROWS_FUSE");
-        c = (env != NULL && atoi(env) != 0) ? 1 : 0;
+        c = (env == NULL || strcmp(env, "0") != 0) ? 1 : 0;
         atomic_store(&v, c);
     }
     return c == 1;
@@ -9089,7 +9089,7 @@ static int ggml_cpu_moe_smx_topk_enabled(void) {
     int v = atomic_load_explicit(&cached, memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_MOE_SOFTMAX_TOPK_FUSE");
-        v = (e != NULL && atoi(e) == 1) ? 1 : 0;
+        v = (e == NULL || strcmp(e, "0") != 0) ? 1 : 0;
         atomic_store_explicit(&cached, v, memory_order_relaxed);
     }
     return v;
@@ -9186,7 +9186,7 @@ static bool ggml_cpu_ds41_mla_store_fuse_enabled(void) {
     int c = (int) atomic_load_explicit(&v, memory_order_relaxed);
     if (c < 0) {
         const char * env = getenv("GGML_CPU_DS41_MLA_STORE_FUSE");
-        c = (env != NULL && atoi(env) != 0) ? 1 : 0;
+        c = (env == NULL || strcmp(env, "0") != 0) ? 1 : 0;
         atomic_store_explicit(&v, c, memory_order_relaxed);
     }
     return c != 0;
@@ -9271,7 +9271,7 @@ static bool ggml_cpu_gemma4_post_fuse_enabled(void) {
     int r = atomic_load_explicit(&cached, memory_order_relaxed);
     if (r < 0) {
         const char * e = getenv("GGML_CPU_GEMMA4_POST_FUSE");
-        r = (e != NULL && atoi(e) != 0) ? 1 : 0;
+        r = (e == NULL || strcmp(e, "0") != 0) ? 1 : 0;
         atomic_store_explicit(&cached, r, memory_order_relaxed);
     }
     return r != 0;
@@ -9472,7 +9472,7 @@ static int ggml_cpu_try_fuse_ops(
         int fuse = atomic_load_explicit(&enabled, memory_order_relaxed);
         if (fuse < 0) {
             const char * env = getenv("GGML_CPU_HC_POST_ADD_FUSE");
-            fuse = env && strcmp(env, "1") == 0;
+            fuse = (env == NULL || strcmp(env, "0") != 0);
             atomic_store_explicit(&enabled, fuse, memory_order_relaxed);
         }
         struct ggml_tensor * out = cgraph->nodes[node_n + 1];
@@ -9890,7 +9890,7 @@ static int ggml_cpu_try_fuse_ops(
             memcmp(gate_w->ne, up_w->ne, sizeof(up_w->ne)) == 0 &&
             memcmp(gate_w->nb, up_w->nb, sizeof(up_w->nb)) == 0;
 
-        if (iqk && atoi(iqk) != 0 &&
+        if ((iqk == NULL || strcmp(iqk, "0") != 0) &&
             gate->op == GGML_OP_MUL_MAT_ID && glu->op == GGML_OP_GLU &&
             (gate->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
             (glu->flags  & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
@@ -11005,7 +11005,7 @@ static int ggml_cpu_dep_barrier_elide_on(void) {
     int v = atomic_load_explicit(&cached, memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_DEP_BARRIER_ELIDE");
-        v = (e != NULL && atoi(e) == 1) ? 1 : 0;
+        v = (e == NULL || strcmp(e, "0") != 0) ? 1 : 0;
         atomic_store_explicit(&cached, v, memory_order_relaxed);
     }
     return v;
@@ -11141,7 +11141,7 @@ static int ggml_cpu_graph_dispatch_plan_enabled(void) {
     int v = atomic_load_explicit(&cached, memory_order_relaxed);
     if (v < 0) {
         const char * s = getenv("GGML_CPU_GRAPH_DISPATCH_PLAN");
-        v = (s != NULL && atoi(s) != 0) ? 1 : 0;
+        v = (s == NULL || strcmp(s, "0") != 0) ? 1 : 0;
         atomic_store_explicit(&cached, v, memory_order_relaxed);
     }
     return v;
@@ -12502,7 +12502,7 @@ void ggml_cpu_init(void) {
             ggml_cpu_tiny_solo = (env == NULL || *env == '\0') ? true : (atoi(env) != 0);
 
             const char * envs = getenv("GGML_CPU_SIBLING_GEMV");
-            ggml_cpu_sibling_gemv = (envs != NULL && *envs != '\0' && atoi(envs) != 0);   // OPT-4, default OFF
+            ggml_cpu_sibling_gemv = (envs == NULL || strcmp(envs, "0") != 0);   // OPT-4, default ON
             if (ggml_cpu_sibling_gemv) {
                 fprintf(stderr, "[ggml-cpu] OPT-4 GGML_CPU_SIBLING_GEMV=1: sibling GEMV src1 quant cache ON\n");
             }

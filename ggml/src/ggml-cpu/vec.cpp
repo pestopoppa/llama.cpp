@@ -49,7 +49,7 @@ ggml_vec_dot_t ggml_vec_dot_float_multirow(enum ggml_type type) {
     int value = enabled.load(std::memory_order_relaxed);
     if (value < 0) {
         const char * env = std::getenv("GGML_CPU_FLOAT_MULTIROW_DOT");
-        value = env && std::strcmp(env, "1") == 0;
+        value = (env == nullptr || std::strcmp(env, "0") != 0);
         enabled.store(value, std::memory_order_relaxed);
     }
     if (value) {
@@ -76,7 +76,7 @@ int ggml_cpu_f16_act_zmm_enabled(void) {
     int value = enabled.load(std::memory_order_relaxed);
     if (value < 0) {
         const char * env = std::getenv("GGML_CPU_F16_ACTIVATION_ZMM");
-        value = env && std::strcmp(env, "1") == 0;
+        value = (env == nullptr || std::strcmp(env, "0") != 0);
         enabled.store(value, std::memory_order_relaxed);
     }
     return value;

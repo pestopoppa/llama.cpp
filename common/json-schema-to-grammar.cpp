@@ -1,3 +1,5 @@
+#include <cstring>
+
 #include "json-schema-to-grammar.h"
 #include "common.h"
 
@@ -307,7 +309,7 @@ static bool w65_schema_ascii_scan() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * s = getenv("LLAMA_W65_SCHEMA_ASCII_SCAN");
-        v = s && s[0] == '1' && s[1] == '\0';
+        v = (s == nullptr || strcmp(s, "0") != 0);
         cached.store(v, std::memory_order_relaxed);
     }
     return v != 0;

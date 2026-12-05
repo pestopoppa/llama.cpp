@@ -53,7 +53,7 @@ extern "C" void quantize_row_q8_2_x4(const float * x, void * vy, int64_t k);
 namespace {
 inline bool iqk_enabled() {
     // C++ magic-static: thread-safe one-time init
-    static const bool e = []() { const char * s = getenv("GGML_IQK"); return s && atoi(s) != 0; }();
+    static const bool e = []() { const char * s = getenv("GGML_IQK"); return (s == nullptr || strcmp(s, "0") != 0); }();
     return e;
 }
 // INF-70 B3-k: flat (expert, row) slab partition of the single-token mul_mat_id — on by
@@ -69,7 +69,7 @@ inline bool iqk_mmid_prefill_slab_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * s = getenv("GGML_IQK_MMID_PREFILL_SLAB");
-        v = (s && atoi(s) != 0) ? 1 : 0;
+        v = (s == nullptr || strcmp(s, "0") != 0) ? 1 : 0;
         int expected = -1;
         if (cached.compare_exchange_strong(expected, v, std::memory_order_relaxed) && v) {
             fprintf(stderr, "[iqk] INFO: GGML_IQK_MMID_PREFILL_SLAB=1 (OPT-49 flat work-weighted MoE prefill slabs)\n");
@@ -86,7 +86,7 @@ inline bool iqk_moe_compact_active_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * s = getenv("GGML_IQK_MOE_COMPACT_ACTIVE_EXPERTS");
-        v = (s && atoi(s) != 0) ? 1 : 0;
+        v = (s == nullptr || strcmp(s, "0") != 0) ? 1 : 0;
         int expected = -1;
         if (cached.compare_exchange_strong(expected, v, std::memory_order_relaxed) && v) {
             fprintf(stderr, "[iqk] INFO: GGML_IQK_MOE_COMPACT_ACTIVE_EXPERTS=1 (OPT-252 compact active-expert list for MoE verify)\n");
@@ -310,7 +310,7 @@ constexpr bool iqk_typeA_supported(int t) {
 inline bool iqk_iq4_nl_enabled() {
     static const bool e = []() {
         const char * s = getenv("GGML_IQK_IQ4_NL");
-        const bool on = s && atoi(s) != 0;
+        const bool on = (s == nullptr || strcmp(s, "0") != 0);
         fprintf(stderr, "[iqk] INFO: GGML_IQK_IQ4_NL=%d (Q38FN-GEMV2 F1: IQ4_NL weights via iqk kernels)\n", on ? 1 : 0);
         return on;
     }();
@@ -321,7 +321,7 @@ inline bool iqk_iq4_nl_enabled() {
 inline bool iqk_mxfp4_enabled() {
     static const bool e = []() {
         const char * s = getenv("GGML_IQK_MXFP4");
-        const bool on = s && atoi(s) != 0;
+        const bool on = (s == nullptr || strcmp(s, "0") != 0);
         fprintf(stderr, "[iqk] INFO: GGML_IQK_MXFP4=%d (DS41F #35a: MXFP4 weights via iqk kernels)\n", on ? 1 : 0);
         return on;
     }();

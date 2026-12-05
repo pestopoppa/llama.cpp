@@ -625,7 +625,7 @@ static bool fast_greedy_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("LLAMA_SAMPLER_FAST_GREEDY");
-        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v == 1;
@@ -1225,7 +1225,7 @@ llama_token common_sampler_spec_reject_step(
 
     static const std::atomic<int> lazy_map{[] {
         const char * e = getenv("LLAMA_SPEC_VERIFY_LAZY_MAP");
-        return e != nullptr && strcmp(e, "1") == 0 ? 1 : 0;
+        return (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
     }()};
     const bool lazy = lazy_map.load(std::memory_order_relaxed) != 0;
     std::unordered_map<llama_token, float> q_probs;

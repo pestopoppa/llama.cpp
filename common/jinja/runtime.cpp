@@ -1,3 +1,5 @@
+#include <cstring>
+
 #include "lexer.h"
 #include "runtime.h"
 #include "value.h"
@@ -28,7 +30,7 @@ static bool w69_jinja_fast() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = std::getenv("LLAMA_W69_JINJA_FAST");
-        v = (e != nullptr && std::atoi(e) == 1) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v == 1;

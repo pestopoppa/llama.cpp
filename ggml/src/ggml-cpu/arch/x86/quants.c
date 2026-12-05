@@ -309,7 +309,7 @@ static inline int ggml_q8_quant_zmm_enabled(void) {
     int f = __atomic_load_n(&ggml_q8_quant_zmm_flag, __ATOMIC_RELAXED);
     if (__builtin_expect(f < 0, 0)) {
         const char * s = getenv("GGML_CPU_Q8_QUANT_ZMM");
-        f = (s != NULL && s[0] == '1' && s[1] == '\0') ? 1 : 0;
+        f = (s == NULL || strcmp(s, "0") != 0) ? 1 : 0;
         __atomic_store_n(&ggml_q8_quant_zmm_flag, f, __ATOMIC_RELAXED);
     }
     return f;
@@ -593,7 +593,7 @@ static inline int ggml_cpu_q8h_batch_scale_enabled(void) {
     int v = __atomic_load_n(&ggml_cpu_q8h_batch_scale_flag, __ATOMIC_RELAXED);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_Q8H_BATCH_SCALE");
-        v = (e && atoi(e) != 0) ? 1 : 0;
+        v = (e == NULL || strcmp(e, "0") != 0) ? 1 : 0;
         __atomic_store_n(&ggml_cpu_q8h_batch_scale_flag, v, __ATOMIC_RELAXED);
     }
     return v;
@@ -771,7 +771,7 @@ static int ggml_opt100_kq_zmm_enabled(void) {
     int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_VEC_DOT_KQ_ZMM");
-        v = (e && e[0] == '1' && e[1] == '\0') ? 1 : 0;
+        v = (e == NULL || strcmp(e, "0") != 0) ? 1 : 0;
         __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
     }
     return v;
@@ -966,7 +966,7 @@ static inline int ggml_q2_0_avx512_enabled(void) {
     int f = __atomic_load_n(&ggml_q2_0_avx512_flag, __ATOMIC_RELAXED);
     if (__builtin_expect(f < 0, 0)) {
         const char * e = getenv("GGML_CPU_Q2_0_AVX512");
-        f = (e != NULL && e[0] == '1' && e[1] == '\0') ? 1 : 0;
+        f = (e == NULL || strcmp(e, "0") != 0) ? 1 : 0;
         __atomic_store_n(&ggml_q2_0_avx512_flag, f, __ATOMIC_RELAXED);
     }
     return f;
@@ -1065,7 +1065,7 @@ static inline int ggml_vec_dot_q50_zmm_enabled(void) {
     int f = __atomic_load_n(&ggml_vec_dot_q50_zmm_flag, __ATOMIC_RELAXED);
     if (__builtin_expect(f < 0, 0)) {
         const char * e = getenv("GGML_CPU_VEC_DOT_Q50_ZMM");
-        f = (e != NULL && e[0] == '1' && e[1] == '\0') ? 1 : 0;
+        f = (e == NULL || strcmp(e, "0") != 0) ? 1 : 0;
         __atomic_store_n(&ggml_vec_dot_q50_zmm_flag, f, __ATOMIC_RELAXED);
     }
     return f;
@@ -1344,7 +1344,7 @@ static inline int ggml_vec_dot_mxfp4_zmm_enabled(void) {
     int f = __atomic_load_n(&ggml_vec_dot_mxfp4_zmm_flag, __ATOMIC_RELAXED);
     if (__builtin_expect(f < 0, 0)) {
         const char * e = getenv("GGML_CPU_VEC_DOT_MXFP4_ZMM");
-        f = (e != NULL && e[0] == '1' && e[1] == '\0') ? 1 : 0;
+        f = (e == NULL || strcmp(e, "0") != 0) ? 1 : 0;
         __atomic_store_n(&ggml_vec_dot_mxfp4_zmm_flag, f, __ATOMIC_RELAXED);
     }
     return f;
@@ -1891,7 +1891,7 @@ static inline int ggml_opt299_enabled(void) {
     int f = __atomic_load_n(&ggml_opt299_flag, __ATOMIC_RELAXED);
     if (__builtin_expect(f < 0, 0)) {
         const char * e = getenv("GGML_CPU_W63_Q80_NRC2_ZMM");
-        f = (e != NULL && e[0] == '1' && e[1] == '\0') ? 1 : 0;
+        f = (e == NULL || strcmp(e, "0") != 0) ? 1 : 0;
         __atomic_store_n(&ggml_opt299_flag, f, __ATOMIC_RELAXED);
     }
     return f;
@@ -2479,7 +2479,7 @@ static inline int ggml_opt296_enabled(void) {
     int f = __atomic_load_n(&ggml_opt296_flag, __ATOMIC_RELAXED);
     if (__builtin_expect(f < 0, 0)) {
         const char * e = getenv("GGML_CPU_W63_TQ_VNNI");
-        f = (e != NULL && e[0] == '1' && e[1] == '\0') ? 1 : 0;
+        f = (e == NULL || strcmp(e, "0") != 0) ? 1 : 0;
         __atomic_store_n(&ggml_opt296_flag, f, __ATOMIC_RELAXED);
     }
     return f;
@@ -2776,7 +2776,7 @@ static inline int ggml_opt188_enabled(void) {
     int f = __atomic_load_n(&ggml_opt188_flag, __ATOMIC_RELAXED);
     if (__builtin_expect(f < 0, 0)) {
         const char * e = getenv("GGML_CPU_VEC_DOT_IQ4XS_Q2K_AVX512");
-        f = (e != NULL && e[0] == '1' && e[1] == '\0') ? 1 : 0;
+        f = (e == NULL || strcmp(e, "0") != 0) ? 1 : 0;
         __atomic_store_n(&ggml_opt188_flag, f, __ATOMIC_RELAXED);
     }
     return f;
@@ -3050,7 +3050,7 @@ static inline int ggml_vec_dot_q3k_q5k_zmm_enabled(void) {
     int f = __atomic_load_n(&ggml_vec_dot_q3k_q5k_zmm_flag, __ATOMIC_RELAXED);
     if (__builtin_expect(f < 0, 0)) {
         const char * e = getenv("GGML_CPU_VEC_DOT_Q3K_Q5K_ZMM");
-        f = (e != NULL && e[0] == '1' && e[1] == '\0') ? 1 : 0;
+        f = (e == NULL || strcmp(e, "0") != 0) ? 1 : 0;
         __atomic_store_n(&ggml_vec_dot_q3k_q5k_zmm_flag, f, __ATOMIC_RELAXED);
     }
     return f;

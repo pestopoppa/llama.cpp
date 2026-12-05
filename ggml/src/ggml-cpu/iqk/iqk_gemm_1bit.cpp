@@ -1008,7 +1008,7 @@ static inline bool iqk_iq1_r4_zmm_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_IQK_IQ1_R4_ZMM");
-        v = e && atoi(e) == 1 ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v == 1;

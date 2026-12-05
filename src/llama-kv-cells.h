@@ -40,7 +40,7 @@ static inline bool llama_kv_find_slot_bitmap_enabled() {
     int value = enabled.load(std::memory_order_relaxed);
     if (value < 0) {
         const char * env = std::getenv("LLAMA_KV_FIND_SLOT_BITMAP");
-        value = env && std::strcmp(env, "1") == 0 ? 1 : 0;
+        value = (env == nullptr || std::strcmp(env, "0") != 0) ? 1 : 0;
         enabled.store(value, std::memory_order_relaxed);
     }
     return value == 1;

@@ -104,7 +104,7 @@ static bool llama_cpu_sched_output_fast() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("LLAMA_CPU_SCHED_OUTPUT_FAST");
-        v = (e != nullptr && atoi(e) != 0) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v != 0;
@@ -1224,7 +1224,7 @@ static bool llama_verify_borrow_host_logits_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("LLAMA_VERIFY_BORROW_HOST_LOGITS");
-        v = (e != nullptr && e[0] == '1') ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
         if (v) {
             fprintf(stderr, "llama_verify_borrow_host_logits: ENABLED (LLAMA_VERIFY_BORROW_HOST_LOGITS=1)\n");

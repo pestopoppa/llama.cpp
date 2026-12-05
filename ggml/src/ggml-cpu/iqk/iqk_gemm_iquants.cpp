@@ -1484,7 +1484,7 @@ static bool iqk_iq3xxs_vbmi_ny8_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * s = getenv("GGML_IQK_IQ3XXS_VBMI_NY8");
-        v = (s != nullptr && *s != '\0' && atoi(s) != 0) ? 1 : 0;
+        v = (s == nullptr || strcmp(s, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
         if (v) fprintf(stderr, "[iqk] INFO: GGML_IQK_IQ3XXS_VBMI_NY8=1 (OPT-292: IQ3_XXS VBMI ny=5..8)\n");
     }

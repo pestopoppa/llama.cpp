@@ -101,7 +101,7 @@ static bool iqk_fa_balanced_split_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_IQK_FA_BALANCED_SPLIT");
-        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v == 1;
@@ -121,7 +121,7 @@ static bool iqk_fa_mla_merge_avx512_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_IQK_FA_MLA_MERGE_AVX512");
-        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v == 1;
@@ -249,7 +249,7 @@ static bool iqk_fa_shared_q_quant_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_IQK_FA_SHARED_Q_QUANT");
-        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v == 1;
@@ -266,7 +266,7 @@ static bool iqk_fa_causal_pair_balance_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_IQK_FA_CAUSAL_PAIR_BALANCE");
-        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v == 1;

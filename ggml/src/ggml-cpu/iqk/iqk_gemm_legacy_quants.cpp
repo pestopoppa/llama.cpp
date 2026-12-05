@@ -1,3 +1,5 @@
+#include <cstring>
+
 #include "iqk_gemm_legacy_quants.h"
 
 #include <atomic>
@@ -882,7 +884,7 @@ static inline bool iqk_q41_q51_zmm_rows_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * s = getenv("GGML_IQK_Q41_Q51_ZMM_ROWS");
-        v = (s != nullptr && atoi(s) == 1) ? 1 : 0;
+        v = (s == nullptr || strcmp(s, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v == 1;
@@ -1320,7 +1322,7 @@ static inline bool iqk_legacy_r_decode_zmm_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * s = getenv("GGML_IQK_LEGACY_R_DECODE_ZMM");
-        v = (s && atoi(s) == 1) ? 1 : 0;
+        v = (s == nullptr || strcmp(s, "0") != 0) ? 1 : 0;
         int expected = -1;
         if (cached.compare_exchange_strong(expected, v, std::memory_order_relaxed) && v) {
             fprintf(stderr, "[iqk] INFO: GGML_IQK_LEGACY_R_DECODE_ZMM=1 (OPT-319 Q4_0_R8/Q5_0_R4 ny=1 ZMM)\n");
@@ -3147,8 +3149,8 @@ static IQK_Q8_ZMM_NOINLINE void mul_mat_mxfp4_q8_2H_zmm_nyN(
 static inline bool iqk_iq4_nl_zmm_enabled() {
     static const bool enabled = []() {
         const char * s = getenv("GGML_IQK_IQ4NL_ZMM");
-        const bool on = (s == nullptr || s[0] == '\0') ? false : (atoi(s) != 0);
-        fprintf(stderr, "[iqk] INFO: GGML_IQK_IQ4NL_ZMM=%d (Wave 7B-1: AVX-512 VNNI ZMM IQ4_NL kernel; default OFF, YMM faster on 48T)\n", on ? 1 : 0);
+        const bool on = (s == nullptr || s[0] == '\0') ? true : (atoi(s) != 0);
+        fprintf(stderr, "[iqk] INFO: GGML_IQK_IQ4NL_ZMM=%d (Wave 7B-1: AVX-512 VNNI ZMM IQ4_NL kernel; default ON)\n", on ? 1 : 0);
         return on;
     }();
     return enabled;
@@ -4043,7 +4045,7 @@ static inline bool iqk_fp4_vnni_bias_seed_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * s = getenv("GGML_IQK_FP4_VNNI_BIAS_SEED");
-        v = (s && atoi(s) == 1) ? 1 : 0;
+        v = (s == nullptr || strcmp(s, "0") != 0) ? 1 : 0;
         int expected = -1;
         if (cached.compare_exchange_strong(expected, v, std::memory_order_relaxed) && v) {
             fprintf(stderr, "[iqk] INFO: GGML_IQK_FP4_VNNI_BIAS_SEED=1 (OPT-190 MXFP4/NVFP4 VNNI bias seed)\n");

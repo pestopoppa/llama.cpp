@@ -512,7 +512,7 @@ static int ggml_rowcvt_avx512_enabled(void) {
     if (v < 0) {
         const char * e = getenv("GGML_CPU_FP16_BF16_ROW_AVX512");
         __builtin_cpu_init();
-        v = (e && atoi(e) == 1 && __builtin_cpu_supports("avx512f")) ? 1 : 0;
+        v = ((e == NULL || strcmp(e, "0") != 0) && __builtin_cpu_supports("avx512f")) ? 1 : 0;
         __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
     }
     return v;

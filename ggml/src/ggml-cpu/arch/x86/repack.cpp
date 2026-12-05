@@ -188,7 +188,7 @@ static bool opt253_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * s = getenv("GGML_CPU_REPACK_Q8_ZMM_4ROW");
-        v = s && s[0] == '1' && s[1] == '\0';
+        v = (s == nullptr || strcmp(s, "0") != 0);
         cached.store(v, std::memory_order_relaxed);
     }
     return v != 0;
@@ -796,7 +796,7 @@ static int opt294_q40_iq4nl_gemm_zmm_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_W63_Q40_IQ4NL_GEMM_ZMM");
-        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v;
@@ -1728,7 +1728,7 @@ static int opt295_zmm_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_W63_Q40_Q80_Q81_ZMM");
-        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v;
@@ -2499,7 +2499,7 @@ static int opt189_mxfp4_zmm_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_REPACK_MXFP4_AVX512");
-        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v;
@@ -7760,11 +7760,11 @@ void ggml_gemm_q5_0_4x8_q8_0_avx512vnni(int n, float * GGML_RESTRICT s, size_t b
 // With both knobs unset (or without the ISA) every entry point uses the *_generic scalar code.
 #include <atomic>
 
-static int opt187_env_cached(std::atomic<int> & cached, const char * name) {
+static int opt187_env_cached(std::atomic<int> & cached, const char * name, bool default_on = false) {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv(name);
-        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        v = e ? strcmp(e, "0") != 0 : default_on;
 #if !(defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__) && defined(__F16C__))
         v = 0; // no kernel compiled in -> never route Q5_K/Q6_K to repack on x86
 #endif
@@ -7776,7 +7776,7 @@ static int opt187_env_cached(std::atomic<int> & cached, const char * name) {
 // Selects Q5_K -> 8x8 repack (e2e: 1.31-2.18x vs IQK, M=1..64).
 int ggml_cpu_repack_q5k_avx512_select(void) {
     static std::atomic<int> cached{-1};
-    return opt187_env_cached(cached, "GGML_CPU_REPACK_Q5K_Q6K_AVX512");
+    return opt187_env_cached(cached, "GGML_CPU_REPACK_Q5K_Q6K_AVX512", true);
 }
 
 // Selects Q6_K -> 8x8 repack: separate opt-in (e2e: 0.27-0.72x vs IQK ZMM, regression).

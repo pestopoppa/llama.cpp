@@ -927,7 +927,7 @@ static inline bool iqk_q8_quant_zmm_enabled() {
     int f = flag.load(std::memory_order_relaxed);
     if (__builtin_expect(f < 0, 0)) {
         const char * s = getenv("GGML_CPU_Q8_QUANT_ZMM");
-        f = (s != nullptr && s[0] == '1' && s[1] == '\0') ? 1 : 0;
+        f = (s == nullptr || strcmp(s, "0") != 0) ? 1 : 0;
         flag.store(f, std::memory_order_relaxed);
     }
     return f == 1;

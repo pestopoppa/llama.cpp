@@ -35,8 +35,7 @@ static bool kv_seq_rm_fast_enabled() {
     int value = enabled.load(std::memory_order_relaxed);
     if (value < 0) {
         const char * env = std::getenv("LLAMA_KV_SEQ_RM_FAST");
-        const char * env2 = std::getenv("LLAMA_KV_FAST_ROLLBACK"); // OPT-215 implies recent-cell tracking
-        value = (env && std::strcmp(env, "1") == 0) || (env2 && std::strcmp(env2, "1") == 0) ? 1 : 0;
+        value = (env == nullptr || std::strcmp(env, "0") != 0) ? 1 : 0;
         enabled.store(value, std::memory_order_relaxed);
     }
     return value == 1;
@@ -49,7 +48,7 @@ static bool kv_fast_rollback_enabled() {
     int value = enabled.load(std::memory_order_relaxed);
     if (value < 0) {
         const char * env = std::getenv("LLAMA_KV_FAST_ROLLBACK");
-        value = env && std::strcmp(env, "1") == 0 ? 1 : 0;
+        value = (env == nullptr || std::strcmp(env, "0") != 0) ? 1 : 0;
         enabled.store(value, std::memory_order_relaxed);
     }
     return value == 1;
@@ -60,7 +59,7 @@ static bool kv_kshift_fast_enabled() {
     int value = enabled.load(std::memory_order_relaxed);
     if (value < 0) {
         const char * env = std::getenv("LLAMA_KV_KSHIFT_FAST");
-        value = env && std::strcmp(env, "1") == 0 ? 1 : 0;
+        value = (env == nullptr || std::strcmp(env, "0") != 0) ? 1 : 0;
         enabled.store(value, std::memory_order_relaxed);
     }
     return value == 1;
@@ -75,7 +74,7 @@ static bool kv_single_ubatch_plan_enabled() {
     int value = enabled.load(std::memory_order_relaxed);
     if (value < 0) {
         const char * env = std::getenv("LLAMA_KV_SINGLE_UBATCH_PLAN");
-        value = env && std::strcmp(env, "1") == 0 ? 1 : 0;
+        value = (env == nullptr || std::strcmp(env, "0") != 0) ? 1 : 0;
         enabled.store(value, std::memory_order_relaxed);
     }
     return value == 1;
@@ -87,7 +86,7 @@ static bool kv_pos_gather_host_direct_enabled() {
     int value = enabled.load(std::memory_order_relaxed);
     if (value < 0) {
         const char * env = std::getenv("LLAMA_KV_POS_GATHER_HOST_DIRECT");
-        value = env && std::strcmp(env, "1") == 0 ? 1 : 0;
+        value = (env == nullptr || std::strcmp(env, "0") != 0) ? 1 : 0;
         enabled.store(value, std::memory_order_relaxed);
     }
     return value == 1;
@@ -2636,7 +2635,7 @@ static bool kv_fast_mask_build_enabled() {
     int v = g_kv_fast_mask_build.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("LLAMA_KV_FAST_MASK_BUILD");
-        v = (e && std::strcmp(e, "1") == 0) ? 1 : 0;
+        v = (e == nullptr || std::strcmp(e, "0") != 0) ? 1 : 0;
         g_kv_fast_mask_build.store(v, std::memory_order_relaxed);
     }
     return v != 0;

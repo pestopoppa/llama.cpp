@@ -2,6 +2,8 @@
 // OPT-168: env-gated GGML_CPU_CLAMP_LRELU_AVX512=1 (default OFF) AVX-512 kernels for
 // CLAMP F16 (bit-exact) and XIELU F32 (max_rel ~1.3e-7 vs scalar expm1f).
 // LEAKY_RELU / SQR / SCALE+bias were measured already vectorized (~1.0x) and are not included.
+#include <cstring>
+
 #include "ggml.h"
 #include <atomic>
 #include <cstdlib>
@@ -15,7 +17,7 @@ static inline bool opt168_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * s = getenv("GGML_CPU_CLAMP_LRELU_AVX512");
-        v = s && s[0] == '1' && s[1] == '\0';
+        v = (s == nullptr || strcmp(s, "0") != 0);
         cached.store(v, std::memory_order_relaxed);
     }
     return v != 0;

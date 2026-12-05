@@ -473,7 +473,7 @@ ggml_tensor * llama_model_deepseek4::graph::build_engram(
     // into one custom CPU node. Default OFF -> baseline graph below, unchanged.
     static const std::atomic<int> engram_gate_fused_env{[]() {
         const char * e = std::getenv("GGML_CPU_DS41_ENGRAM_GATE_FUSED");
-        return (e && std::atoi(e) == 1) ? 1 : 0;
+        return (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
     }()};
     if (engram_gate_fused_env.load(std::memory_order_relaxed) == 1) {
         ggml_tensor * fused = ds41_engram_gate_fused_build(ctx0, h, kv,
@@ -1312,7 +1312,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_compressed_attention(
                 comp_k_full->nb[2], comp_k_full->nb[3], 0);
         static const std::atomic<int> prealloc_env{[]() {
             const char * e = std::getenv("LLAMA_DSV41_SPARSE_CHUNK_PREALLOC");
-            return (e && std::atoi(e) == 1) ? 1 : 0;
+            return (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         }()};
         const bool use_prealloc = prealloc_env.load(std::memory_order_relaxed) == 1 && nt > 3*chunk_sz;
         for (int64_t start = 0; start < nt; start += chunk_sz) {

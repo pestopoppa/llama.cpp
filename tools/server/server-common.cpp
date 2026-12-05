@@ -516,7 +516,7 @@ static bool server_lcp_fast_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("LLAMA_SERVER_LCP_FAST");
-        v = (e && atoi(e) == 1) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v == 1;
@@ -760,7 +760,7 @@ bool server_fast_stream_scan_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("LLAMA_SERVER_FAST_STREAM_SCAN");
-        v = (e && atoi(e) == 1) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v == 1;
@@ -1042,7 +1042,7 @@ static bool opt307_env_flag(const char * name, std::atomic<int> & cache) {
     int v = cache.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = std::getenv(name);
-        v = (e != nullptr && e[0] == '1' && e[1] == '\0') ? 1 : 0;
+        v = (!e || std::strcmp(e, "0") != 0) ? 1 : 0;
         cache.store(v, std::memory_order_relaxed);
     }
     return v == 1;

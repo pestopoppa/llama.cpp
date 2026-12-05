@@ -4,6 +4,8 @@
 // rollback depth (n_rs_seq >= 1), clamp the draft to n_rs_seq so verify uses O(1) in-cache rollback
 // instead of serializing a full PARTIAL_ONLY recurrent-state checkpoint every speculative round.
 
+#include <cstring>
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -14,7 +16,7 @@ inline bool server_spec_clamp_draft_rs_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = std::getenv("LLAMA_SPEC_CLAMP_DRAFT_RS");
-        v = (e && std::atoi(e) == 1) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v == 1;

@@ -6,6 +6,8 @@
 // (k+1)-th. Then the selected set and its descending order are unique, independent of tie handling.
 // Otherwise returns false and the caller materializes the full vocab as before.
 
+#include <cstring>
+
 #include "llama.h"
 
 #include <atomic>
@@ -104,7 +106,7 @@ inline bool enabled() {
     int en = cached.load(std::memory_order_relaxed);
     if (en < 0) {
         const char * e = getenv("LLAMA_SAMPLER_FAST_TOPK");
-        en = (e && atoi(e) == 1) ? 1 : 0;
+        en = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(en, std::memory_order_relaxed);
     }
     return en != 0;

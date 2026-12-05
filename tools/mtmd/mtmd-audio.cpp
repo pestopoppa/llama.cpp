@@ -285,7 +285,7 @@ static bool mtmd_audio_fft_mel_fast_enabled() {
     int v = g_mtmd_audio_fft_mel_fast.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = std::getenv("MTMD_CPU_AUDIO_FFT_MEL_FAST");
-        v = (e != nullptr && std::strcmp(e, "1") == 0) ? 1 : 0;
+        v = (e == nullptr || std::strcmp(e, "0") != 0) ? 1 : 0;
         g_mtmd_audio_fft_mel_fast.store(v, std::memory_order_relaxed);
     }
     return v == 1;

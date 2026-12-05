@@ -35,8 +35,8 @@ static inline int llama_ckpt_mt_threads() {
     }
     int n = 0;
     const char * e = getenv("LLAMA_RECURRENT_CKPT_MT");
-    if (e != nullptr) {
-        const long req = strtol(e, nullptr, 10);
+    {
+        const long req = e ? strtol(e, nullptr, 10) : 1;
         if (req > 0) {
             const int hw = std::max(1, (int) std::thread::hardware_concurrency());
             n = req == 1 ? std::min(8, hw) : (int) std::min<long>(std::min<long>(req, hw), 64);

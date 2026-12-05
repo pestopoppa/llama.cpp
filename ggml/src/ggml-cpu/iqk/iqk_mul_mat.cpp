@@ -64,7 +64,7 @@ static bool iqk_nvfp4_panel_enabled() {
     int value = enabled.load(std::memory_order_relaxed);
     if (value < 0) {
         const char * s = std::getenv("GGML_IQK_NVFP4_PANEL");
-        value = s && std::atoi(s) == 1;
+        value = (s == nullptr || strcmp(s, "0") != 0);
         enabled.store(value, std::memory_order_relaxed);
     }
     return value != 0;
@@ -78,7 +78,7 @@ static bool iqk_nvfp4_prefill_tile_enabled() {
     int value = enabled.load(std::memory_order_relaxed);
     if (value < 0) {
         const char * s = std::getenv("GGML_IQK_NVFP4_PREFILL_TILE");
-        value = s != nullptr && std::atoi(s) == 1;
+        value = (s == nullptr || strcmp(s, "0") != 0);
         enabled.store(value, std::memory_order_relaxed);
     }
     return value != 0;
@@ -95,7 +95,7 @@ static bool iqk_q6_k_r16u_enabled() {
     int value = enabled.load(std::memory_order_relaxed);
     if (value < 0) {
         const char * s = std::getenv("GGML_IQK_Q6_K_R16U_ZMM");
-        value = s != nullptr && std::atoi(s) == 1;
+        value = (s == nullptr || strcmp(s, "0") != 0);
         enabled.store(value, std::memory_order_relaxed);
     }
     return value != 0;
@@ -110,7 +110,7 @@ static bool iqk_iq4_nl_r16u_enabled() {
     int value = enabled.load(std::memory_order_relaxed);
     if (value < 0) {
         const char * s = std::getenv("GGML_IQK_IQ4_NL_R16U");
-        value = s != nullptr && std::atoi(s) == 1;
+        value = (s == nullptr || strcmp(s, "0") != 0);
         enabled.store(value, std::memory_order_relaxed);
     }
     return value != 0;
@@ -155,7 +155,7 @@ static inline bool iqk_iq2xxs_repack_enabled() {
     int value = enabled.load(std::memory_order_relaxed);
     if (value < 0) {
         const char * s = std::getenv("GGML_IQK_IQ2XXS_REPACK");
-        value = s && std::atoi(s) == 1;
+        value = (s == nullptr || strcmp(s, "0") != 0);
         enabled.store(value, std::memory_order_relaxed);
     }
     return value != 0;
@@ -166,7 +166,7 @@ static inline bool iqk_q4_0_r16u_enabled() {
     int value = enabled.load(std::memory_order_relaxed);
     if (value < 0) {
         const char * s = std::getenv("GGML_IQK_Q4_0_R16U");
-        value = s && std::atoi(s) == 1;
+        value = (s == nullptr || strcmp(s, "0") != 0);
         enabled.store(value, std::memory_order_relaxed);
     }
     return value != 0;
@@ -177,7 +177,7 @@ static inline bool iqk_kq_prefill_r16u_enabled() {
     int value = enabled.load(std::memory_order_relaxed);
     if (value < 0) {
         const char * s = std::getenv("GGML_IQK_KQ_PREFILL_R16U");
-        value = s && std::atoi(s) == 1;
+        value = (s == nullptr || strcmp(s, "0") != 0);
         enabled.store(value, std::memory_order_relaxed);
     }
     return value != 0;
@@ -195,7 +195,7 @@ static inline long iqk_prefetch_nta_distance() {
     long value = d.load(std::memory_order_relaxed);
     if (value < 0) {
         const char * s = getenv("GGML_IQK_PREFETCH_NTA");
-        long v = s ? atol(s) : 0;
+        long v = s ? atol(s) : 1;
         value = v > 0 ? v : 0;
         d.store(value, std::memory_order_relaxed);
     }
@@ -878,7 +878,7 @@ static bool iqk_skinny_balance_enabled() {
 static int iqk_prefill_y_block_enabled() {
     static const std::atomic<int> enabled{[]() {
         const char * s = std::getenv("GGML_IQK_PREFILL_Y_BLOCK");
-        return s != nullptr && std::strcmp(s, "1") == 0 ? 1 : 0;
+        return (s == nullptr || std::strcmp(s, "0") != 0) ? 1 : 0;
     }()};
     return enabled.load(std::memory_order_relaxed);
 }
@@ -899,7 +899,7 @@ static bool iqk_skinny_repack_reuse_enabled() {
     int value = enabled.load(std::memory_order_relaxed);
     if (value < 0) {
         const char * s = std::getenv("GGML_IQK_SKINNY_REPACK_REUSE");
-        value = s != nullptr && std::atoi(s) == 1;
+        value = (s == nullptr || strcmp(s, "0") != 0);
         enabled.store(value, std::memory_order_relaxed);
     }
     return value != 0;
@@ -1588,7 +1588,7 @@ static inline bool iqk_mxfp4_fused_hybrid_two_pass(long Ny) {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * s = getenv("GGML_IQK_MXFP4_FUSED_HYBRID");
-        v = (s != nullptr && atoi(s) != 0) ? 1 : 0;
+        v = (s == nullptr || strcmp(s, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v != 0 && (Ny == 1 || Ny == 3 || Ny == 4 || Ny == 5);
@@ -1601,7 +1601,7 @@ static inline bool iqk_mxfp4_fused_hybrid_two_pass(long Ny) {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * s = getenv("GGML_IQK_IQ4NL_FUSED_UPGATE_NY1");
-        v = (s != nullptr && atoi(s) != 0) ? 1 : 0;
+        v = (s == nullptr || strcmp(s, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v != 0;

@@ -1830,7 +1830,7 @@ static bool iqk_iq23k_r4_zmm_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * s = getenv("GGML_IQK_IQ23K_R4_ZMM");
-        v = (s && std::strcmp(s, "1") == 0) ? 1 : 0;
+        v = (s == nullptr || std::strcmp(s, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v != 0;
@@ -2226,7 +2226,7 @@ static bool iqk_iq45k_r4_zmm_enabled() {
     int value = cached.load(std::memory_order_relaxed);
     if (value < 0) {
         const char * env = std::getenv("GGML_IQK_IQ45K_R4_ZMM");
-        value = env && std::strcmp(env, "1") == 0;
+        value = (env == nullptr || std::strcmp(env, "0") != 0);
         cached.store(value, std::memory_order_relaxed);
     }
     return value != 0;
@@ -2659,7 +2659,7 @@ static bool iqk_iq4ksr4_zmm_enabled() {
     int value = cached.load(std::memory_order_relaxed);
     if (value < 0) {
         const char * s = std::getenv("GGML_IQK_IQ4KSR4_ZMM");
-        value = s && std::strcmp(s, "1") == 0;
+        value = (s == nullptr || std::strcmp(s, "0") != 0);
         cached.store(value, std::memory_order_relaxed);
     }
     return value != 0;

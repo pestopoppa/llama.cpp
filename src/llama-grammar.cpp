@@ -1,3 +1,5 @@
+#include <cstring>
+
 #include "llama-grammar.h"
 
 #include "llama-impl.h"
@@ -1352,7 +1354,7 @@ static bool llama_grammar_fast_apply_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("LLAMA_GRAMMAR_FAST_APPLY");
-        v = (e != nullptr && atoi(e) != 0) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v != 0;
@@ -1585,7 +1587,7 @@ static bool llama_grammar_cache_utf8_enabled() {
     int v = enabled.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("LLAMA_GRAMMAR_CACHE_UTF8");
-        v = (e != nullptr && atoi(e) != 0) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         enabled.store(v, std::memory_order_relaxed);
     }
     return v != 0;
@@ -1668,7 +1670,7 @@ static bool llama_grammar_prefix_trie_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("LLAMA_GRAMMAR_PREFIX_TRIE");
-        v = (e != nullptr && atoi(e) != 0) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v != 0;

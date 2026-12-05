@@ -1,3 +1,5 @@
+#include <cstring>
+
 #include "unary-ops.h"
 #include "vec.h"
 #include "opt168-avx512.h"
@@ -305,7 +307,7 @@ static bool ggml_cpu_softplus_log_avx512_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_SOFTPLUS_LOG_AVX512");
-        v = (e && atoi(e) != 0) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
@@ -550,7 +552,7 @@ static bool ggml_cpu_tanh_avx512_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_TANH_AVX512");
-        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v == 1;
@@ -625,7 +627,7 @@ static bool ggml_cpu_unary_exp_avx512_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_UNARY_EXP_AVX512");
-        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v == 1;
@@ -683,7 +685,7 @@ static bool ggml_cpu_binary_splat_enabled_unary() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_BINARY_SPLAT");
-        v = (e != nullptr && atoi(e) == 1) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v == 1;
@@ -838,7 +840,7 @@ static bool ggml_cpu_fuse_expf_avx512_enabled_u() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_FUSE_EXPF_AVX512");
-        v = (e && atoi(e) != 0) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v != 0;
@@ -891,7 +893,7 @@ static bool ggml_cpu_unary_round_avx512_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_UNARY_ROUND_AVX512");
-        v = (e && atoi(e) != 0) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
 #if defined(__AVX512F__)
@@ -1032,7 +1034,7 @@ bool ggml_cpu_glu_opt258_enabled(void) {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_GLU_AVX512");
-        v = (e && atoi(e) != 0) ? 1 : 0;
+        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
 #if defined(__AVX512F__) && defined(__AVX512DQ__)

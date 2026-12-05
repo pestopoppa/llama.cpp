@@ -1,3 +1,5 @@
+#include <cstring>
+
 #include "models.h"
 
 #include <atomic>
@@ -299,7 +301,7 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
             // and apply each branch's own weight. Saves 2 row-reduction passes per MoE layer.
             static const std::atomic<int> shared_norm_env{[]() {
                 const char * e = std::getenv("LLAMA_GEMMA4_SHARED_NORM");
-                return (e && std::atoi(e) == 1) ? 1 : 0;
+                return (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
             }()};
             ggml_tensor * attn_out_rms = nullptr;
             if (shared_norm_env.load(std::memory_order_relaxed) == 1) {

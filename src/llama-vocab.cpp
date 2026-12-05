@@ -613,7 +613,7 @@ struct llm_tokenizer_bpe_session {
         // OPT-223: per-call word -> merged-piece cache (LLAMA_BPE_WORD_CACHE=1, default off)
         static const int bpe_word_cache_env = [] {
             const char * e = getenv("LLAMA_BPE_WORD_CACHE");
-            return (e && atoi(e) != 0) ? 1 : 0;
+            return (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
         }();
         static std::atomic<int> bpe_word_cache_on{bpe_word_cache_env};
         const bool use_wcache = bpe_word_cache_on.load(std::memory_order_relaxed) != 0;
