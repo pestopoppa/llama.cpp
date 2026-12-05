@@ -1627,10 +1627,10 @@ q8_prequant_vecs_f32(const char * __restrict__ src, const uint32_t vec_stride_by
 
 // 1-wave64 (64-thread), ZERO-LDS, ZERO-BARRIER, ZERO-QUANT Q8_0 MoE MUL_MAT_ID kernel (n_tokens * n_used <= 16).
 // Reads L2-hot pre-quantized {aq, ad} once per K-step and reuses across all NROW (2 or 4) weight rows.
-template <int YT, bool FUSED_SWIGLU, int AUX>
+template <int YT, bool FUSED_SWIGLU, int AUX, bool W18A = false>
 static __global__ void __launch_bounds__(64, 8)
 q8_moe_m1_w64_preq(const char * __restrict__ W, const char * __restrict__ W_gate,
-                   const int nblk, const int nblk_pad, const int N, const uint32_t wbytes, const int n_experts,
+                   const int nblk_arg, const int nblk_pad, const int N, const uint32_t wbytes, const int n_experts,
                    const int32_t * __restrict__ aq, const float * __restrict__ ad, const int src1_bcast,
                    const int32_t * __restrict__ ids, const int n_used, const uint32_t ids_nb1,
                    char * dst, const uint32_t dst_nb1, const uint32_t dst_nb2,
@@ -1640,6 +1640,7 @@ q8_moe_m1_w64_preq(const char * __restrict__ W, const char * __restrict__ W_gate
     static_assert((YT == 1 && FUSED_SWIGLU) || (YT == 2 && !FUSED_SWIGLU),
         "q8_moe_m1_w64_preq uses YT=1 for fused SwiGLU (2 rows/wave, 0 spills) and YT=2 for unfused");
     constexpr int NROW = FUSED_SWIGLU ? (2 * YT) : YT;
+    const int nblk = W18A ? 64 : nblk_arg;
 
     const int lane = threadIdx.x;
     const int row0 = (int) blockIdx.x * YT;
@@ -1689,9 +1690,16 @@ q8_moe_m1_w64_preq(const char * __restrict__ W, const char * __restrict__ W_gate
     struct stage_regs {
         q8m1_int4 w[NROW];
         int       w4[NROW];
+        q8m1_int4 a;
+        float     da;
     };
 
     auto load_step = [&](stage_regs & R, const int k0) __attribute__((always_inline)) {
+        if constexpr (W18A) {
+            const int bl = k0 + bl_l;
+            R.a  = *(const q8m1_int4 *) (aq_v + bl * 8 + hb * 4);
+            R.da = ad_v[bl];
+        }
         const bool pair_ok = (k0 + 2 * m) < nblk;
         const bool x1_ok   = pair_ok && is_q1;
         const int  soff    = k0 * 34;
@@ -1711,8 +1719,8 @@ q8_moe_m1_w64_preq(const char * __restrict__ W, const char * __restrict__ W_gate
 
     auto compute_step = [&](const stage_regs & R, const int k0) __attribute__((always_inline)) {
         const int bl = k0 + bl_l;
-        const q8m1_int4 a  = *(const q8m1_int4 *) (aq_v + bl * 8 + hb * 4);
-        const float     da = ad_v[bl];
+        const q8m1_int4 a  = W18A ? R.a : *(const q8m1_int4 *) (aq_v + bl * 8 + hb * 4);
+        const float     da = W18A ? R.da : ad_v[bl];
 #pragma unroll
         for (int r = 0; r < NROW; ++r) {
             q8m1_dot_row(R.w[r], R.w4[r], q, sh, a, da, acc[r]);
@@ -1722,6 +1730,9 @@ q8_moe_m1_w64_preq(const char * __restrict__ W, const char * __restrict__ W_gate
     const int n_steps = (nblk + 31) >> 5;
     stage_regs R[2];
     load_step(R[0], 0);
+    if constexpr (W18A) {
+        __builtin_amdgcn_sched_barrier(0);
+    }
 
     int s = 0;
     for (; s + 2 < n_steps; s += 2) {
@@ -1801,7 +1812,7 @@ q8_moe_m1_w64_preq(const char * __restrict__ W, const char * __restrict__ W_gate
         }
     }
 #else
-    GGML_UNUSED_VARS(W, W_gate, nblk, nblk_pad, N, wbytes, n_experts, aq, ad, src1_bcast,
+    GGML_UNUSED_VARS(W, W_gate, nblk_arg, nblk_pad, N, wbytes, n_experts, aq, ad, src1_bcast,
         ids, n_used, ids_nb1, dst, dst_nb1, dst_nb2, emit_aq, emit_ad, emit_count, W_shared, W_shared_gate, shared_dst);
     NO_DEVICE_CODE;
 #endif
@@ -1809,7 +1820,7 @@ q8_moe_m1_w64_preq(const char * __restrict__ W, const char * __restrict__ W_gate
 
 // 1-wave64 (64-thread = 2 half-waves x 4 rows = 8 rows/WG), ZERO-LDS, ZERO-BARRIER, ZERO-QUANT
 // K==512 (nblk==16) unfused Q8_0 MoE `down` kernel reading L2-hot pre-quantized {aq, ad}.
-template <int AUX>
+template <int AUX, bool W18A = false>
 static __global__ void __launch_bounds__(64, 8)
 q8_moe_m1_hw16_w64_preq(const char * __restrict__ W, const int nblk_pad, const int N,
                         const uint32_t wbytes, const int n_experts,
@@ -1873,11 +1884,22 @@ q8_moe_m1_hw16_w64_preq(const char * __restrict__ W, const int nblk_pad, const i
     };
 
     pair_regs R[2];
+    q8m1_int4 a;
+    float da;
+    if constexpr (W18A) {
+        a  = *(const q8m1_int4 *) (aq_v + bl_l * 8 + hb * 4);
+        da = ad_v[bl_l];
+        __builtin_amdgcn_sched_barrier(0);
+    }
     load_pair(R[0], 0);
+    if constexpr (W18A) {
+        __builtin_amdgcn_sched_barrier(0);
+    }
     load_pair(R[1], 2);
-
-    const q8m1_int4 a  = *(const q8m1_int4 *) (aq_v + bl_l * 8 + hb * 4);
-    const float     da = ad_v[bl_l];
+    if constexpr (!W18A) {
+        a  = *(const q8m1_int4 *) (aq_v + bl_l * 8 + hb * 4);
+        da = ad_v[bl_l];
+    }
 
     float acc[NROW] = { 0.0f, 0.0f, 0.0f, 0.0f };
     __builtin_amdgcn_sched_barrier(0);
@@ -2320,17 +2342,22 @@ bool ggml_cuda_q8_moe_shexp9_try(ggml_backend_cuda_context & ctx,
     const int32_t * ids = (const int32_t *) rm->src[2]->data;
     const uint32_t ids_stride = (uint32_t) rm->src[2]->nb[1];
     const int aux = q8m1_get_cfg().slc ? 2 : 0;
+    static const bool w18a = q8m1_env_int("GGML_HIP_MOE_W18A", 1) != 0;
     if (up) {
         int32_t * eq = (int32_t *) ((char *) ctx.q8_m1_preq_buf + Q8_M1_PREQ_BYTES);
         float * ed = (float *) (eq + 9 * 32 * 8);
         unsigned * ec = (unsigned *) ((char *) ctx.q8_m1_preq_buf + 2 * Q8_M1_PREQ_BYTES);
         const dim3 grid(512, 9, 1);
-#define SHEXP9_UP(A) \
-        q8_moe_m1_w64_preq<1, true, A><<<grid, 64, 0, ctx.stream()>>>(W, \
+#define SHEXP9_UP(A, P) \
+        q8_moe_m1_w64_preq<1, true, A, P><<<grid, 64, 0, ctx.stream()>>>(W, \
             (const char *) fusion.gate->data, 64, pad, 512, bytes, sh.n_experts, aq, ad, 1, \
             ids, 8, ids_stride, (char *) routed->data, routed->nb[1], routed->nb[2], eq, ed, ec, \
             S, (const char *) shared->src[0]->src[0]->data, (char *) shared->data)
-        if (aux) { SHEXP9_UP(2); } else { SHEXP9_UP(0); }
+        if (w18a) {
+            if (aux) { SHEXP9_UP(2, true); } else { SHEXP9_UP(0, true); }
+        } else {
+            if (aux) { SHEXP9_UP(2, false); } else { SHEXP9_UP(0, false); }
+        }
 #undef SHEXP9_UP
         ctx.q8_m1_preq_src_data = routed->data;
         ctx.q8_m1_preq_src_bytes = ggml_nbytes(routed);
@@ -2342,11 +2369,15 @@ bool ggml_cuda_q8_moe_shexp9_try(ggml_backend_cuda_context & ctx,
         ctx.q8_m1_preq_epoch = ctx.graph_compute_epoch;
     } else {
         const dim3 grid(256, 9, 1);
-#define SHEXP9_DOWN(A) \
-        q8_moe_m1_hw16_w64_preq<A><<<grid, 64, 0, ctx.stream()>>>(W, pad, 2048, bytes, \
+#define SHEXP9_DOWN(A, P) \
+        q8_moe_m1_hw16_w64_preq<A, P><<<grid, 64, 0, ctx.stream()>>>(W, pad, 2048, bytes, \
             sh.n_experts, aq, ad, 0, ids, 8, ids_stride, (char *) routed->data, \
             routed->nb[1], routed->nb[2], S, (char *) shared->data)
-        if (aux) { SHEXP9_DOWN(2); } else { SHEXP9_DOWN(0); }
+        if (w18a) {
+            if (aux) { SHEXP9_DOWN(2, true); } else { SHEXP9_DOWN(0, true); }
+        } else {
+            if (aux) { SHEXP9_DOWN(2, false); } else { SHEXP9_DOWN(0, false); }
+        }
 #undef SHEXP9_DOWN
         ctx.q8_m1_preq_invalidate();
     }
