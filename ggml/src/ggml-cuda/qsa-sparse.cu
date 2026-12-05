@@ -15,6 +15,7 @@
 #include "qsa-sparse.cuh"
 #include "qsa-sparse-plan.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstdio>
@@ -42,6 +43,21 @@ static int qsa_max_tokens() {
 // n_tokens 1 and 16 (0.78-0.94x) and won 1.0-1.4x elsewhere; at 16 (32k ctx) it won 2.2-4.6x in every cell.
 static int qsa_min_kv_ratio() {
     static const int v = qsa_env_int("GGML_CUDA_QSA_SPARSE_MIN_KV_RATIO", 8);
+    return v;
+}
+
+// W23C: cell-granular split sizing for decode/verify (default ON, GGML_HIP_QSA_W23C=0 restores
+// chunk-granular splits). Old sizing split only on D-cell chunk boundaries, so width=2051 at np=1 gave
+// 9 splits x 2 kv heads = 18 WGs on 104 CUs (split 9: 3 cells). Same math per cell; only the
+// partition of the softmax sum across splits changes (fp32 reassociation, merged by the combine kernel).
+static bool qsa_w23c() {
+    static const bool v = qsa_env_int("GGML_HIP_QSA_W23C", 1) != 0;
+    return v;
+}
+
+// minimum cells per split (keeps per-WG work >= one wave of gathers)
+static int qsa_w23c_min_cells() {
+    static const int v = std::max(1, qsa_env_int("GGML_HIP_QSA_W23C_MIN_CELLS", 32));
     return v;
 }
 
@@ -88,7 +104,7 @@ struct qsa_params {
     int     n_head_kv;
     int     n_stream;
     int     n_split;
-    int     chunks_per_split;
+    int     cells_per_split; // multiple of D unless W23C
     int     mask_ne3;
     float   scale;
 
@@ -208,8 +224,8 @@ static __global__ void __launch_bounds__(D, 2) k_qsa_sparse_attn(const qsa_param
 
     __syncthreads();
 
-    const int c_begin = split*p.chunks_per_split*D;
-    const int c_end   = min(p.width, (split + 1)*p.chunks_per_split*D);
+    const int c_begin = split*p.cells_per_split;
+    const int c_end   = min(p.width, c_begin + p.cells_per_split);
 
     for (int c0 = c_begin; c0 < c_end; c0 += D) {
         // ---- score: thread = cell
@@ -348,11 +364,23 @@ static void qsa_launch(ggml_backend_cuda_context & ctx, qsa_params p, const int 
     const int64_t n_base  = (int64_t) p.n_tps*p.n_head_kv*p.n_stream;
     const int64_t target  = 4*(int64_t) nsm;
     int n_split = 1;
-    if (n_base < target) {
-        n_split = (int) std::min<int64_t>(n_chunks, (target + n_base - 1)/n_base);
+    if (qsa_w23c()) {
+        // cell-granular: aim for >= target WGs, each split >= min_cells cells, balanced
+        const int min_cells = qsa_w23c_min_cells();
+        const int max_split = std::max(1, (p.width + min_cells - 1)/min_cells);
+        if (n_base < target) {
+            n_split = (int) std::min<int64_t>(max_split, (target + n_base - 1)/n_base);
+        }
+        p.cells_per_split = (p.width + n_split - 1)/n_split;
+        n_split = (p.width + p.cells_per_split - 1)/p.cells_per_split;
+    } else {
+        if (n_base < target) {
+            n_split = (int) std::min<int64_t>(n_chunks, (target + n_base - 1)/n_base);
+        }
+        const int chunks_per_split = (n_chunks + n_split - 1)/n_split;
+        n_split = (n_chunks + chunks_per_split - 1)/chunks_per_split;
+        p.cells_per_split = chunks_per_split*D;
     }
-    p.chunks_per_split = (n_chunks + n_split - 1)/n_split;
-    n_split = (n_chunks + p.chunks_per_split - 1)/p.chunks_per_split;
     p.n_split = n_split;
 
     const int64_t n_rows = (int64_t) p.n_head*p.n_tps*p.n_stream;

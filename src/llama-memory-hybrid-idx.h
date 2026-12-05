@@ -11,8 +11,7 @@
 
 // [TAG_QSA_IDXK_CACHE] persistent pooled indexer keys (LLAMA_QSA_IDXK_CACHE=1), see llama-qsa-idxk-cache.h
 struct llama_qsa_idxk_store {
-    ggml_context_ptr        ctx;
-    ggml_backend_buffer_ptr buf;
+    std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> ctxs_bufs;
 
     std::map<int32_t, ggml_tensor *> rows;   // il -> F32 [idx_dim, ceil(kv_size/ratio), n_stream], post-rope rows
     std::map<uint32_t, int32_t>      n_layers;   // ratio -> layers holding rows for it

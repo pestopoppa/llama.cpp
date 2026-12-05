@@ -12,6 +12,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <stdexcept>
 
@@ -70,9 +71,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
     }
 }
 
-// [TAG_QSA_IDXK_CACHE] the cache is enabled only where bit identity with the full recompute is provable:
-// a CPU-only model (no device that op offload could move a short recompute to), the indexer cache and every
-// index_k_norm weight in host memory, and one sequence per stream. Anything else logs and stays off.
+// GPU reuse is opt-in until backend parity is validated; LLAMA_QSA_IDXK_CACHE=0 disables both paths.
 void llama_memory_hybrid_idx::idxk_init(const llama_model & model, bool unified, uint32_t n_seq_max) {
     const auto & hp = model.hparams;
 
@@ -80,16 +79,16 @@ void llama_memory_hybrid_idx::idxk_init(const llama_model & model, bool unified,
         LLAMA_LOG_DEBUG("%s: LLAMA_QSA_IDXK_CACHE ignored (%s); full indexer-key recompute\n", "idxk_init", why);
     };
 
-    if (model.n_devices() > 0) {
-        return fail("model has GPU devices");
+    const bool gpu = model.n_devices() > 0;
+    const char * e_gpu = getenv("LLAMA_QSA_IDXK_CACHE_GPU");
+    if (gpu && e_gpu != nullptr && atoi(e_gpu) == 0) {
+        return fail("GPU reuse requires LLAMA_QSA_IDXK_CACHE_GPU=1");
+    }
+    if (hp.no_alloc) {
+        return fail("model tensors are not allocated");
     }
     if (unified && n_seq_max > 1) {
         return fail("unified KV with several sequences per stream");
-    }
-    for (const auto & bs : mem_idx->memory_breakdown()) {
-        if (!ggml_backend_buft_is_host(bs.first)) {
-            return fail("indexer cache is not in host memory");
-        }
     }
 
     std::vector<int32_t> layers;
@@ -98,8 +97,21 @@ void llama_memory_hybrid_idx::idxk_init(const llama_model & model, bool unified,
             continue;
         }
         const ggml_tensor * w = model.layers[il].index_k_norm;
-        if (w == nullptr || w->buffer == nullptr || !ggml_backend_buffer_is_host(w->buffer)) {
-            return fail("index_k_norm weight is not in host memory");
+        const ggml_tensor * k = mem_idx->get_k_storage(il);
+        if (w == nullptr || w->buffer == nullptr || k == nullptr || k->buffer == nullptr) {
+            return fail("indexer tensors are not allocated");
+        }
+        if (gpu) {
+            const auto kb = ggml_backend_buffer_get_type(k->buffer);
+            const auto wb = ggml_backend_buffer_get_type(w->buffer);
+            const auto dev = ggml_backend_buft_get_device(kb);
+            if (ggml_backend_buft_is_host(kb) || ggml_backend_buft_is_host(wb) || dev == nullptr ||
+                ggml_backend_buft_get_device(wb) != dev ||
+                strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "ROCm") != 0) {
+                return fail("GPU indexer K and index_k_norm must share a ROCm device");
+            }
+        } else if (!ggml_backend_buffer_is_host(k->buffer) || !ggml_backend_buffer_is_host(w->buffer)) {
+            return fail("CPU indexer tensors are not in host memory");
         }
         layers.push_back(il);
     }
@@ -109,15 +121,29 @@ void llama_memory_hybrid_idx::idxk_init(const llama_model & model, bool unified,
 
     auto st = std::make_unique<llama_qsa_idxk_store>();
 
-    ggml_init_params ip = { layers.size()*ggml_tensor_overhead(), nullptr, true };
-    st->ctx.reset(ggml_init(ip));
+    std::map<ggml_backend_buffer_type_t, ggml_context_ptr> ctxs;
+    for (int32_t il : layers) {
+        const auto buft = gpu ? ggml_backend_buffer_get_type(mem_idx->get_k_storage(il)->buffer) :
+                               ggml_backend_cpu_buffer_type();
+        if (ctxs.find(buft) == ctxs.end()) {
+            ggml_init_params ip = { layers.size()*ggml_tensor_overhead(), nullptr, true };
+            ggml_context_ptr ctx(ggml_init(ip));
+            if (!ctx) {
+                return fail("context allocation failed");
+            }
+            ctxs.emplace(buft, std::move(ctx));
+        }
+    }
 
     const uint32_t kv_size  = mem_idx->get_size();
     const uint32_t n_stream = mem_idx->get_n_stream();
 
     for (int32_t il : layers) {
         const uint32_t r = hp.dsv4_compress_ratios[il];
-        ggml_tensor * t = ggml_new_tensor_3d(st->ctx.get(), GGML_TYPE_F32, hp.indexer_head_size, (kv_size + r - 1)/r, n_stream);
+        const auto buft = gpu ? ggml_backend_buffer_get_type(mem_idx->get_k_storage(il)->buffer) :
+                               ggml_backend_cpu_buffer_type();
+        ggml_tensor * t = ggml_new_tensor_3d(ctxs.at(buft).get(), GGML_TYPE_F32,
+                hp.indexer_head_size, (kv_size + r - 1)/r, n_stream);
         ggml_format_name(t, "idxk_cache_l%d", il);
         st->rows[il] = t;
         st->n_layers[r]++;
@@ -128,14 +154,19 @@ void llama_memory_hybrid_idx::idxk_init(const llama_model & model, bool unified,
         }
     }
 
-    st->buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(st->ctx.get(), ggml_backend_cpu_buffer_type()));
-    if (!st->buf) {
-        return fail("buffer allocation failed");
+    size_t size = 0;
+    for (auto & entry : ctxs) {
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(entry.second.get(), entry.first));
+        if (!buf) {
+            return fail("buffer allocation failed");
+        }
+        ggml_backend_buffer_clear(buf.get(), 0);
+        size += ggml_backend_buffer_get_size(buf.get());
+        st->ctxs_bufs.emplace_back(std::move(entry.second), std::move(buf));
     }
-    ggml_backend_buffer_clear(st->buf.get(), 0);
 
-    LLAMA_LOG_INFO("%s: LLAMA_QSA_IDXK_CACHE=1: caching post-rope pooled indexer keys, %zu layers, %u streams, %.2f MiB\n",
-            __func__, layers.size(), n_stream, ggml_backend_buffer_get_size(st->buf.get())/1024.0/1024.0);
+    LLAMA_LOG_INFO("%s: LLAMA_QSA_IDXK_CACHE=1: caching post-rope pooled indexer keys on %s, %zu layers, %u streams, %.2f MiB\n",
+            __func__, gpu ? "GPU (experimental)" : "CPU", layers.size(), n_stream, size/1024.0/1024.0);
 
     idxk = std::move(st);
 }
@@ -317,8 +348,10 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
         }
     }
 
-    if (idxk && idxk->buf) {   // [TAG_QSA_IDXK_CACHE]
-        mb[ggml_backend_buffer_get_type(idxk->buf.get())] += ggml_backend_buffer_get_size(idxk->buf.get());
+    if (idxk) {
+        for (const auto & entry : idxk->ctxs_bufs) {
+            mb[ggml_backend_buffer_get_type(entry.second.get())] += ggml_backend_buffer_get_size(entry.second.get());
+        }
     }
 
     return mb;

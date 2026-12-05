@@ -1,6 +1,6 @@
 #pragma once
 
-// [TAG_QSA_IDXK_CACHE] LLAMA_QSA_IDXK_CACHE=1 (default off): keep the qwen4exp QSA indexer's pooled,
+// [TAG_QSA_IDXK_CACHE] LLAMA_QSA_IDXK_CACHE=1 (default on for CPU; GPU also requires LLAMA_QSA_IDXK_CACHE_GPU=1): keep the qwen4exp QSA indexer's pooled,
 // normed and roped block keys across decode steps, so a step pools+norms+ropes only the blocks that
 // are new or changed instead of all n_blocks.
 //
@@ -9,6 +9,7 @@
 // before it and also saves the rope. The cached row is only ever produced by the same graph ops the
 // full recompute runs (get_rows -> slice sum -> scale -> rms_norm*w -> rope), all of which are row
 // independent on the CPU backend, so a row computed from identical inputs is bit-identical.
+// GPU reuse uses the same graph with device-resident rows; backend parity must be verified separately.
 //
 // The only job of this header is the identical-inputs guarantee. A block's row depends on the raw
 // indexer keys of its ratio cells and on its index. Validity rule, per (ratio, stream):

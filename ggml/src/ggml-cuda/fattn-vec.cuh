@@ -818,8 +818,21 @@ static __global__ void flash_attn_ext_vec(
 #ifndef FATTN_VEC_W11A_V_CELLS
 #define FATTN_VEC_W11A_V_CELLS 4
 #endif
+// Wave 23B: Q8_0 K/V variant (type_KV = GGML_TYPE_Q8_0) of the same grouped kernel. Per query head the arithmetic is
+// the generic flash_attn_ext_vec<256, 1, Q8_0, Q8_0> (Wave 6C dead-skip) kernel verbatim: Q quantized to q8_1 with
+// quantize_q8_1_to_shared, nthreads_KQ = 4 lanes per K row, vec_dot_q8_0_q8_1_impl<float, 1> per int in the same
+// k_KQ_0 order, warp_reduce_sum<4>, nthreads_V = 32 / 4 V rows per thread dequantize_V_q8_0<half, 4> in the same
+// (k, i_VKQ_0, i_VKQ_1) order -> bit-identical (KQ_max, KQ_sum, VKQ) per (head, blockIdx.y) at equal parallel_blocks.
+// gfx90a (-Rpass-analysis=kernel-resource-usage): K_ROWS=2/V_CELLS=4 -> G4 232 VGPR (softcap 234), G2 201, 0 AGPR,
+// 0 spills, 2 waves/SIMD; K_ROWS=4 -> 256 VGPR + 74 AGPR, 1 wave/SIMD; K_ROWS=1 -> G4 200 VGPR (fewer loads in flight).
+#ifndef FATTN_VEC_W23B_Q8_K_ROWS
+#define FATTN_VEC_W23B_Q8_K_ROWS 2
+#endif
+#ifndef FATTN_VEC_W23B_Q8_V_CELLS
+#define FATTN_VEC_W23B_Q8_V_CELLS 4
+#endif
 
-template<int G, bool use_logit_softcap>
+template<int G, bool use_logit_softcap, ggml_type type_KV = GGML_TYPE_F16>
 __launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device(), 1)
 static __global__ void flash_attn_ext_vec_gqa_d256(
         const char * Q_ptr,
@@ -861,17 +874,26 @@ static __global__ void flash_attn_ext_vec_gqa_d256(
     constexpr int cpy_ne   = cpy_nb / 4;
     constexpr int nthreads = ggml_cuda_fattn_vec_get_nthreads_device();
     constexpr int nwarps   = nthreads / WARP_SIZE;
-    constexpr int nthreads_KQ = 128 / cpy_nb;
-    constexpr int nthreads_V  = 128 / cpy_nb;
-    constexpr int V_rows_per_thread = 2*cpy_ne;
+    constexpr bool is_q8 = type_KV == GGML_TYPE_Q8_0;
+    static_assert(type_KV == GGML_TYPE_F16 || type_KV == GGML_TYPE_Q8_0, "bad Wave 11A/23B type");
+    // Q8_0 lane geometry = generic kernel on HIP non-RDNA: nthreads_KQ_q = 4, nthreads_V_q = min(D/4, 32) = 32.
+    constexpr int nthreads_KQ = is_q8 ? 4  : 128 / cpy_nb;
+    constexpr int nthreads_V  = is_q8 ? 32 : 128 / cpy_nb;
+    constexpr int V_rows_per_thread = is_q8 ? 4 : 2*cpy_ne;
     constexpr int V_cols_per_iter   = WARP_SIZE / nthreads_V;
-    constexpr int ne_K_thread = (D/2)/nthreads_KQ; // half2 per thread per K row
+    constexpr int ne_K_thread = is_q8 ? D/(int(sizeof(int))*nthreads_KQ) // q8 ints per thread per K row
+                                      : (D/2)/nthreads_KQ;                // half2 per thread per K row
     constexpr int ne_V_thread = (D/2)/nthreads_V;  // half2 per thread per V row
-    constexpr int K_ROWS  = G >= 4 ? FATTN_VEC_W11A_K_ROWS_G4 : FATTN_VEC_W11A_K_ROWS;
-    constexpr int V_CELLS = FATTN_VEC_W11A_V_CELLS;
-    static_assert((G == 2 || G == 4) && nthreads_KQ < WARP_SIZE && nthreads_V < WARP_SIZE, "bad Wave 11A config");
+    constexpr int K_ROWS  = is_q8 ? FATTN_VEC_W23B_Q8_K_ROWS : (G >= 4 ? FATTN_VEC_W11A_K_ROWS_G4 : FATTN_VEC_W11A_K_ROWS);
+    constexpr int V_CELLS = is_q8 ? FATTN_VEC_W23B_Q8_V_CELLS : FATTN_VEC_W11A_V_CELLS;
+    // Q8_0: nthreads_V == WARP_SIZE (32) -> V_cols_per_iter == 1, exactly as in the generic kernel.
+    static_assert((G == 2 || G == 4) && nthreads_KQ < WARP_SIZE && nthreads_V <= WARP_SIZE, "bad Wave 11A config");
     static_assert(nthreads_KQ % K_ROWS == 0 && WARP_SIZE % (V_CELLS*V_cols_per_iter) == 0, "bad W11A batch");
-    constexpr dequantize_V_t dequantize_V = get_dequantize_V<GGML_TYPE_F16, half, V_rows_per_thread>();
+    static_assert(!is_q8 || (QI8_0 % nthreads_KQ == 0 && QI8_1 == QI8_0 && ne_K_thread*nthreads_KQ == D/4), "bad W23B");
+    constexpr dequantize_V_t dequantize_V = get_dequantize_V<type_KV, half, V_rows_per_thread>();
+    // Q8_0: q8_1 Q per head, lane-major ([g][lane % nthreads_KQ][ne_K_thread] ints -> 16 B ds_reads) + one d per
+    // 32-element block ([g][D/QK8_1] floats, only .x of the q8_1 ds is used by vec_dot_q8_0_q8_1_impl).
+    constexpr int ne_Qd = D/QK8_1;
 
     const int ic0       = blockIdx.x; // ncols1 == 1
     const int ngroups   = ne02 / G;
@@ -893,10 +915,14 @@ static __global__ void flash_attn_ext_vec_gqa_d256(
 
     // LDS: [G*nthreads] softmax weights | [G*D] scaled Q (half); aliased by the [nwarps*V_cols_per_iter*D] combine.
     constexpr int ne_KQ      = G*nthreads;
-    constexpr int ne_Q       = G*D;
+    constexpr int ne_Q       = is_q8 ? 0 : G*D;
     constexpr int ne_combine = nwarps*V_cols_per_iter*D;
     __shared__ __align__(16) half KQ[ne_KQ + ne_Q > ne_combine ? ne_KQ + ne_Q : ne_combine];
     half2 * Q_sh = (half2 *) (KQ + ne_KQ);
+    // Q8_0 only (size 1 for F16): final lane-major q8_1 Q + per-block d, and the quantizer's natural-order scratch.
+    __shared__ __align__(16) int   Q8_sh [is_q8 ? G*nthreads_KQ*ne_K_thread : 1];
+    __shared__ __align__(16) float Q8d_sh[is_q8 ? G*ne_Qd : 1];
+    __shared__ __align__(16) int   Q8_tmp[is_q8 ? G*(D/int(sizeof(int)) + 2*ne_Qd) : 1];
 
     half2 VKQ[G][ne_V_thread] = {{{0.0f, 0.0f}}};
     float KQ_max[G];
@@ -908,7 +934,42 @@ static __global__ void flash_attn_ext_vec_gqa_d256(
     }
 
     ggml_cuda_pdl_sync();
-    {
+    if constexpr (is_q8) {
+        // Same quantizer call as the generic kernel (one warp per head, ni = min(D/4, WARP_SIZE) lanes) -> identical
+        // q8_1 values; then transpose to lane-major so the K loop reads its ne_K_thread ints with 16 B ds_reads.
+        constexpr int nthreads_quantize = D/int(sizeof(int)) < WARP_SIZE ? D/int(sizeof(int)) : WARP_SIZE;
+#pragma unroll
+        for (int g0 = 0; g0 < G; g0 += nwarps) {
+            const int g = g0 + threadIdx.y;
+            if (g0 + nwarps > G && g >= G) {
+                break;
+            }
+            int    * tmp_q_i32 = Q8_tmp + g*(D/int(sizeof(int)) + 2*ne_Qd);
+            float2 * tmp_q_ds  = (float2 *) (tmp_q_i32 + D/int(sizeof(int)));
+            const float * Q_f = (const float *) (Q + int64_t(nb02)*g);
+#pragma unroll
+            for (int i0 = 0; i0 < int(D/sizeof(int)); i0 += nthreads_quantize) {
+                quantize_q8_1_to_shared<float2, nthreads_quantize>
+                    (Q_f + i0*sizeof(int), scale, tmp_q_i32 + i0, tmp_q_ds + i0/QI8_1);
+            }
+        }
+        __syncthreads();
+        // Generic mapping: lane l (l = lane % nthreads_KQ) uses Q_i32[m] = q[m*nthreads_KQ + l], Q_d = ds[that/QI8_1].x
+#pragma unroll
+        for (int idx0 = 0; idx0 < G*(D/int(sizeof(int))); idx0 += nthreads) {
+            const int idx = idx0 + tid;
+            const int g   = idx / (D/int(sizeof(int)));
+            const int i   = idx % (D/int(sizeof(int)));       // natural int index = m*nthreads_KQ + l
+            const int l   = i % nthreads_KQ;
+            const int m   = i / nthreads_KQ;
+            Q8_sh[(g*nthreads_KQ + l)*ne_K_thread + m] = Q8_tmp[g*(D/int(sizeof(int)) + 2*ne_Qd) + i];
+        }
+        if (tid < G*ne_Qd) {
+            const int g = tid / ne_Qd;
+            const int b = tid % ne_Qd;
+            Q8d_sh[tid] = ((const float2 *) (Q8_tmp + g*(D/int(sizeof(int)) + 2*ne_Qd) + D/int(sizeof(int))))[b].x;
+        }
+    } else {
         // Same conversion as the single-head kernel: make_half2(q.x, q.y) * half2(scale) -> identical half2 Q values.
         const half2 scale_h2 = make_half2(scale, scale);
 #pragma unroll
@@ -951,6 +1012,70 @@ static __global__ void flash_attn_ext_vec_gqa_d256(
         }
 
         // K: each K row batch is loaded once and dotted with all G Q vectors (Wave 10C order per head).
+        if constexpr (is_q8) {
+#pragma unroll
+        for (int i_KQ_b = 0; i_KQ_b < nthreads_KQ; i_KQ_b += K_ROWS) {
+            int  K_pf[K_ROWS][ne_K_thread];
+            half Kd_pf[K_ROWS][ne_Qd];
+            half mask_pf[K_ROWS];
+            const int l = threadIdx.x % nthreads_KQ;
+#pragma unroll
+            for (int i_KQ_1 = 0; i_KQ_1 < K_ROWS; ++i_KQ_1) {
+                const int i_KQ = threadIdx.y*WARP_SIZE + (threadIdx.x & ~(nthreads_KQ-1)) + i_KQ_b + i_KQ_1;
+                const block_q8_0 * K_q8_0 = (const block_q8_0 *) (K + i_KQ*nb11);
+#pragma unroll
+                for (int m = 0; m < ne_K_thread; ++m) {
+                    const int k_KQ = m*nthreads_KQ + l;
+                    ggml_cuda_memcpy_1<sizeof(int), 2>(&K_pf[i_KQ_1][m], K_q8_0[k_KQ/QI8_0].qs + sizeof(int)*(k_KQ % QI8_0));
+                }
+#pragma unroll
+                for (int b = 0; b < ne_Qd; ++b) {
+                    Kd_pf[i_KQ_1][b] = K_q8_0[b].d;
+                }
+                mask_pf[i_KQ_1] = mask ? maskh0[k_VKQ_0 + i_KQ] : __float2half(0.0f);
+            }
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                __align__(16) int   Q_i[ne_K_thread];
+                __align__(16) float Q_d[ne_Qd];
+#pragma unroll
+                for (int m0 = 0; m0 < ne_K_thread; m0 += cpy_nb/int(sizeof(int))) {
+                    ggml_cuda_memcpy_1<cpy_nb>(&Q_i[m0], Q8_sh + (g*nthreads_KQ + l)*ne_K_thread + m0);
+                }
+#pragma unroll
+                for (int b0 = 0; b0 < ne_Qd; b0 += cpy_nb/int(sizeof(float))) {
+                    ggml_cuda_memcpy_1<cpy_nb>(&Q_d[b0], Q8d_sh + g*ne_Qd + b0);
+                }
+#pragma unroll
+                for (int i_KQ_1 = 0; i_KQ_1 < K_ROWS; ++i_KQ_1) {
+                    // == vec_dot_fattn_vec_KQ_q8_0<D, nthreads_KQ>: same per-int term, same accumulation order.
+                    float sum = 0.0f;
+#pragma unroll
+                    for (int m = 0; m < ne_K_thread; ++m) {
+                        const int ib = (m*nthreads_KQ)/QI8_0; // == (m*nthreads_KQ + l)/QI8_0 since QI8_0 % nthreads_KQ == 0
+                        const float Kd = Kd_pf[i_KQ_1][ib];
+                        sum += vec_dot_q8_0_q8_1_impl<float, 1>(&K_pf[i_KQ_1][m], &Q_i[m], Kd, Q_d[ib]);
+                    }
+                    sum = warp_reduce_sum<nthreads_KQ>(sum);
+
+                    if (use_logit_softcap) {
+                        sum = logit_softcap*tanhf(sum);
+                    }
+
+                    if (mask) {
+                        sum += slope*__half2float(mask_pf[i_KQ_1]);
+                    }
+
+                    KQ_max_new[g] = fmaxf(KQ_max_new[g], sum + FATTN_KQ_MAX_OFFSET);
+
+                    if (l == i_KQ_b + i_KQ_1) {
+                        KQ_reg[g] = sum;
+                    }
+                }
+            }
+            FATTN_VEC_W10C_SCHED_FENCE();
+        }
+        } else {
 #pragma unroll
         for (int i_KQ_b = 0; i_KQ_b < nthreads_KQ; i_KQ_b += K_ROWS) {
             __align__(16) half2 K_pf[K_ROWS][ne_K_thread];
@@ -997,6 +1122,7 @@ static __global__ void flash_attn_ext_vec_gqa_d256(
                 }
             }
             FATTN_VEC_W10C_SCHED_FENCE();
+        }
         }
 
 #pragma unroll
@@ -1272,19 +1398,28 @@ static bool launch_flash_attn_ext_vec_fused_combine(ggml_backend_cuda_context & 
 #endif // GGML_USE_HIP
 
 #ifdef GGML_USE_HIP
-// Wave 11A host side: GQA-grouped D = 256 F16 decode (see flash_attn_ext_vec_gqa_d256). Returns false -> the caller
-// launches the single-head kernel. Env (read once):
+// Wave 11A host side: GQA-grouped D = 256 F16 decode (see flash_attn_ext_vec_gqa_d256); Wave 23B adds the Q8_0 K/V
+// instance (type_KV). Returns false -> the caller launches the single-head kernel. Env (read once):
 //   GGML_HIP_FA256_GQA          unset/!=0 = ON (default), 0 = OFF (Wave 10C single-head kernel)
+//   GGML_HIP_FA256_GQA_Q8       unset/!=0 = ON (default), 0 = OFF for Q8_0 K/V only (generic Wave 6C Q8_0 kernel)
 //   GGML_HIP_FA256_GQA_G        heads per CTA, 2/4 (default 4); halved until it divides n_head/n_head_kv
 //   GGML_HIP_FA256_GQA_MIN_KV   use the grouped kernel only for n_kv >= this (default 0)
 //   GGML_HIP_FA256_GQA_EXACT_PB =1: use the KV split count the single-head kernel would use -> output bitwise
 //                               identical to Wave 10C (A/B validation; with GGML_HIP_FA_VEC_LONGCTX_PB unset)
-template <bool use_logit_softcap>
+template <bool use_logit_softcap, ggml_type type_KV = GGML_TYPE_F16>
 static bool launch_flash_attn_ext_vec_gqa_d256(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst, const fattn_kernel_t single_head_kernel) {
+    static_assert(type_KV == GGML_TYPE_F16 || type_KV == GGML_TYPE_Q8_0, "bad Wave 11A/23B type");
     static const bool enabled = [] {
         const char * e = getenv("GGML_HIP_FA256_GQA");
-        return e == nullptr || atoi(e) != 0;
+        if (e != nullptr && atoi(e) == 0) {
+            return false;
+        }
+        if constexpr (type_KV == GGML_TYPE_Q8_0) {
+            const char * e8 = getenv("GGML_HIP_FA256_GQA_Q8");
+            return e8 == nullptr || atoi(e8) != 0;
+        }
+        return true;
     }();
     static const int G_req = [] {
         const char * e = getenv("GGML_HIP_FA256_GQA_G");
@@ -1308,7 +1443,7 @@ static bool launch_flash_attn_ext_vec_gqa_d256(
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
 
-    if (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16 || K->ne[0] != D || V->ne[0] != D ||
+    if (K->type != type_KV || V->type != type_KV || K->ne[0] != D || V->ne[0] != D ||
             K->ne[1] < min_kv || K->ne[1] % nthreads != 0 || Q->ne[2] % K->ne[2] != 0) {
         return false;
     }
@@ -1344,14 +1479,15 @@ static bool launch_flash_attn_ext_vec_gqa_d256(
 
     // nbatch_fa = 128 (one kernel chunk): lets the split count go up to n_kv/128 to make up for the G x fewer CTAs.
     constexpr int nbatch_fa = nthreads;
+    constexpr bool need_f16 = type_KV == GGML_TYPE_F16; // Q8_0 K/V are read in place (no F16 conversion pass)
     switch (G) {
         case 4:
-            launch_fattn<D, 1, 4>(ctx, dst, flash_attn_ext_vec_gqa_d256<4, use_logit_softcap>, nwarps, 0, nbatch_fa,
-                true, true, false, WARP_SIZE, true, parallel_blocks_fixed);
+            launch_fattn<D, 1, 4>(ctx, dst, flash_attn_ext_vec_gqa_d256<4, use_logit_softcap, type_KV>, nwarps, 0, nbatch_fa,
+                need_f16, need_f16, false, WARP_SIZE, true, parallel_blocks_fixed);
             break;
         default:
-            launch_fattn<D, 1, 2>(ctx, dst, flash_attn_ext_vec_gqa_d256<2, use_logit_softcap>, nwarps, 0, nbatch_fa,
-                true, true, false, WARP_SIZE, true, parallel_blocks_fixed);
+            launch_fattn<D, 1, 2>(ctx, dst, flash_attn_ext_vec_gqa_d256<2, use_logit_softcap, type_KV>, nwarps, 0, nbatch_fa,
+                need_f16, need_f16, false, WARP_SIZE, true, parallel_blocks_fixed);
             break;
     }
     return true;
@@ -1406,8 +1542,11 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
         }
     }
     // Wave 11A: G query heads sharing one KV head per CTA -> K/V streamed once per G heads (GGML_HIP_FA256_GQA=0 off).
-    if constexpr (D == 256 && cols_per_block == 1 && type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) {
-        if (GGML_CUDA_CC_IS_CDNA(cc) && launch_flash_attn_ext_vec_gqa_d256<use_logit_softcap>(ctx, dst, fattn_kernel)) {
+    // Wave 23B: same for Q8_0 K/V (GGML_HIP_FA256_GQA_Q8=0 off).
+    if constexpr (D == 256 && cols_per_block == 1 && type_K == type_V &&
+                  (type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_Q8_0)) {
+        if (GGML_CUDA_CC_IS_CDNA(cc) &&
+                launch_flash_attn_ext_vec_gqa_d256<use_logit_softcap, type_K>(ctx, dst, fattn_kernel)) {
             return;
         }
     }
