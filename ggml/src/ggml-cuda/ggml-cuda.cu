@@ -4953,6 +4953,7 @@ static void ggml_cuda_shexp9_order(ggml_cgraph * g, ggml_backend_graph_optimize_
 // order, right before the dense FA, so the result is bit-identical either way. GGML_HIP_QSA_ELIDE_MASK=0 disables.
 struct ggml_cuda_qsa_elide_plan {
     std::unordered_set<const ggml_tensor *> skip;
+    std::unordered_map<const ggml_tensor *, const ggml_tensor *> score_keys;
     std::unordered_map<const ggml_tensor *, std::vector<ggml_tensor *>> anchors;   // FA -> elided nodes, graph order
 };
 
@@ -4965,7 +4966,7 @@ static bool ggml_cuda_qsa_elide_enabled() {
     return v;
 }
 
-static void ggml_cuda_qsa_elide_build_plan(ggml_cgraph * cgraph, ggml_cuda_qsa_elide_plan & plan,
+static void ggml_cuda_qsa_elide_build_plan(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, ggml_cuda_qsa_elide_plan & plan,
                                            const std::unordered_set<const ggml_tensor *> * claimed) {
     if (!ggml_cuda_qsa_elide_enabled()) {
         return;
@@ -5062,6 +5063,47 @@ static void ggml_cuda_qsa_elide_build_plan(ggml_cgraph * cgraph, ggml_cuda_qsa_e
             }
         }
         plan.anchors.emplace(fa, std::move(ordered));
+    }
+
+    const char * disable_fusion = getenv("GGML_CUDA_DISABLE_FUSION");
+    if (disable_fusion && atoi(disable_fusion)) return;
+
+    // Score cached keys in place: the fused scorer already accepts the store's stream stride.
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * mm = cgraph->nodes[i];
+        if (mm->op != GGML_OP_MUL_MAT || (claimed && claimed->count(mm))) continue;
+        const ggml_tensor * copy = mm->src[0];
+        if (!copy || copy->op != GGML_OP_CONT || (copy->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+            (claimed && claimed->count(copy)) || plan.skip.count(copy)) continue;
+        const auto ci = idx.find(copy);
+        if (ci == idx.end() || ci->second >= i || ggml_node_get_use_count(cgraph, ci->second) != 1) continue;
+        const ggml_tensor * key = copy->src[0];
+        const ggml_tensor * root = key ? key->view_src : nullptr;
+        if (!key || key->op != GGML_OP_VIEW || key->ne[2] <= 1 ||
+            key->type != copy->type || !ggml_are_same_shape(key, copy) ||
+            !root || root->op != GGML_OP_NONE || !root->buffer || !root->data ||
+            ggml_backend_buffer_get_type(root->buffer) != ggml_backend_cuda_buffer_type(ctx.device)) continue;
+        if (!ggml_cuda_try_qsa_score_fuse(ctx, cgraph, i, nullptr, true)) continue;
+        const int skip = ggml_cuda_try_qsa_score_fuse(ctx, cgraph, i, key, true);
+        if (!skip) continue;
+        bool unclaimed = true;
+        for (int j = i; j <= i + skip; ++j) {
+            const ggml_tensor * n = cgraph->nodes[j];
+            if ((claimed && claimed->count(n)) || plan.skip.count(n)) { unclaimed = false; break; }
+        }
+        if (!unclaimed) continue;
+        const uintptr_t lo = (uintptr_t) key->data, hi = lo + ggml_nbytes(key);
+        bool stable = true;
+        for (int j = ci->second + 1; j < i; ++j) {
+            const ggml_tensor * w = cgraph->nodes[j];
+            if (ggml_cuda_is_view_or_noop(w) || (w->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) continue;
+            const uintptr_t wl = (uintptr_t) w->data, wh = wl + ggml_nbytes(w);
+            if (lo < wh && wl < hi) { stable = false; break; }
+        }
+        if (stable) {
+            plan.skip.insert(copy);
+            plan.score_keys.emplace(mm, key);
+        }
     }
 }
 
@@ -6791,9 +6833,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     }
                 }
                 // WAVE 28B-2: dead dense QSA mask chains (planned last; never touches nodes another planner owns)
-                ggml_cuda_qsa_elide_build_plan(cgraph, qsa_elide_plan, q4_claimed.empty() ? nullptr : &q4_claimed);
+                ggml_cuda_qsa_elide_build_plan(*cuda_ctx, cgraph, qsa_elide_plan, q4_claimed.empty() ? nullptr : &q4_claimed);
                 q4_claimed.insert(qsa_elide_plan.skip.begin(), qsa_elide_plan.skip.end());
                 for (const auto & kv : qsa_elide_plan.anchors) q4_claimed.insert(kv.first);
+                for (const auto & kv : qsa_elide_plan.score_keys) q4_claimed.insert(kv.first);
                 if (!q4_claimed.empty()) {
                     q4_next_claimed.assign(cgraph->n_nodes, cgraph->n_nodes);
                     for (int k = cgraph->n_nodes - 2; k >= 0; --k) {
@@ -6848,7 +6891,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
-                if (!qsa_elide_plan.anchors.empty()) {
+                if (!qsa_elide_plan.skip.empty() || !qsa_elide_plan.anchors.empty()) {
                     if (qsa_elide_plan.skip.count(node)) {
                         continue;  // WAVE 28B-2: dense QSA mask node, unread by the fused sparse FA
                     }
@@ -6932,7 +6975,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (!q4_next_claimed.empty()) {
                     cgraph->n_nodes = q4_next_claimed[i];
                 }
-                int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i, nodes_fused);
+                int nodes_to_skip;
+                const auto score_key = qsa_elide_plan.score_keys.find(node);
+                if (score_key != qsa_elide_plan.score_keys.end()) {
+                    nodes_to_skip = ggml_cuda_try_qsa_score_fuse(*cuda_ctx, cgraph, i, score_key->second);
+                    GGML_ASSERT(nodes_to_skip > 0);
+                } else {
+                    nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i, nodes_fused);
+                }
                 cgraph->n_nodes = q4_saved_n_nodes;
 
                 if (nodes_fused[i]) {

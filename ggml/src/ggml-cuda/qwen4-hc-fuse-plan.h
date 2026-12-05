@@ -109,6 +109,9 @@ struct q4_ctx {
     std::unordered_map<const ggml_tensor *, int>                           uses;       // uses inside this split
     std::unordered_map<const ggml_tensor *, int>                           pos;        // node index inside this split
     std::unordered_map<const ggml_tensor *, std::vector<const ggml_tensor *>> users;   // consumers inside this split
+    // Wave 31F: view_src -> the split nodes that are views of it. match_mix used to scan ALL of c.pos per merged anchor
+    // (O(n_mix * n_nodes), 8.9% self of host time at np=4); this index visits exactly the same nodes.
+    std::unordered_map<const ggml_tensor *, std::vector<const ggml_tensor *>> views;
     ggml_cuda_q4hc_opts                                                    opts;
 };
 
@@ -221,9 +224,9 @@ inline bool match_mix(const q4_ctx & c, const ggml_tensor * mean, ggml_cuda_q4hc
             }
         }
         // views of the SCALE (the hc_inject VIEW) are consumers of sc too; their own readers must also come later
-        for (const auto & kv : c.pos) {
-            const ggml_tensor * v = kv.first;
-            if (v != lov && v->view_src == sc) {
+        const auto iv = c.views.find(sc);
+        if (iv != c.views.end()) for (const ggml_tensor * v : iv->second) {
+            if (v != lov) {
                 const auto ivu = c.users.find(v);
                 if (ivu == c.users.end()) continue;
                 for (const ggml_tensor * u : ivu->second) {
@@ -531,9 +534,11 @@ inline void ggml_cuda_q4hc_plan_build(const ggml_cgraph * cgraph, const ggml_cud
     c.opts  = opts;
     c.pos.reserve((size_t) cgraph->n_nodes * 2);
     c.uses.reserve((size_t) cgraph->n_nodes * 2);
+    c.users.reserve((size_t) cgraph->n_nodes * 2);
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * n = cgraph->nodes[i];
         c.pos[n] = i;
+        if (n->view_src) c.views[n->view_src].push_back(n);
         for (int j = 0; j < GGML_MAX_SRC; ++j) {
             if (n->src[j]) { c.uses[n->src[j]]++; c.users[n->src[j]].push_back(n); }
         }

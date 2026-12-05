@@ -3,6 +3,7 @@
 #include "llama-batch.h"
 #include "llama-graph.h"
 #include "llama-kv-cells.h"
+#include "llama-kv-prev-tokens.h"
 #include "llama-lsa-cpu.h"
 #include "llama-memory.h"
 
@@ -521,6 +522,9 @@ private:
     mutable int32_t fa_rows_key = 0; // UP-FAROWS-HIP C13: see get_fa_rows_key
     // [AK-DTREE-2] cells (stream, idx) of the last tree ubatch per seq, in tree column order
     std::unordered_map<llama_seq_id, std::vector<std::pair<uint32_t, uint32_t>>> tree_cells;
+
+    // Wave 31F: per-seq ring of the last cells apply_ubatch() wrote, probed by get_prev_tokens() (validated, never trusted blindly)
+    std::vector<llama_kv_prev_hint_ring> prev_hints = std::vector<llama_kv_prev_hint_ring>(LLAMA_MAX_SEQ);
 
     const llama_model & model;
     const llama_hparams & hparams;

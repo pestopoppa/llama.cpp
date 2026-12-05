@@ -80,7 +80,8 @@ qsa_score_expand_kernel(const float * __restrict__ scr, const int32_t * __restri
 }
 
 // Graph-side matcher. Returns extra nodes consumed, or 0 if the chain does not match.
-static int ggml_cuda_try_qsa_score_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+static int ggml_cuda_try_qsa_score_fuse(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i,
+                                         const ggml_tensor * key = nullptr, bool check_only = false) {
     static const bool on = [] {
         const char * e = getenv("GGML_HIP_QSA_SCORE_FUSE");
         return e == nullptr || atoi(e) != 0;
@@ -138,7 +139,7 @@ static int ggml_cuda_try_qsa_score_fuse(ggml_backend_cuda_context & ctx, ggml_cg
     if (!swap01(n[3]) || (batched && (!swap01(n[8]) || !swap01(n[11])))) {
         return 0;
     }
-    const ggml_tensor * K = mm->src[0], * bias = add_b->src[1], * cb = gr->src[1], * M = mrs->src[0];
+    const ggml_tensor * K = key ? key : mm->src[0], * bias = add_b->src[1], * cb = gr->src[1], * M = mrs->src[0];
     const int64_t B = K->ne[1], S = K->ne[2], n_kv = out->ne[0];
     if (K->type != GGML_TYPE_F32 || Q->type != GGML_TYPE_F32 || bias->type != GGML_TYPE_F32 ||
         M->type != GGML_TYPE_F32 || out->type != GGML_TYPE_F32 || cb->type != GGML_TYPE_I32 ||
@@ -170,6 +171,10 @@ static int ggml_cuda_try_qsa_score_fuse(ggml_backend_cuda_context & ctx, ggml_cg
     }
     if (B == 0 || n_kv == 0) {
         return 0;
+    }
+
+    if (check_only) {
+        return N - 1;
     }
 
     cudaStream_t stream = ctx.stream();
