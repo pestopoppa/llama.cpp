@@ -1,6 +1,26 @@
 #include "models.h"
 #include "llama-memory-recurrent.h"
 
+// WAVE 17A: schedule only single-token siblings; backend validates types/layouts.
+static bool q8mf_quad_w17a_graph_on() {
+#if defined(GGML_USE_HIP)
+    const char * v = getenv("GGML_HIP_Q8MF_QUAD_W17A");
+    return v == nullptr || atoi(v) != 0;
+#else
+    return false;
+#endif
+}
+
+// WAVE 16B: scheduling only; preserve the original graph when disabled.
+static bool q8mf_triple_w16b_graph_on() {
+#if defined(GGML_USE_HIP)
+    const char * v = getenv("GGML_HIP_Q8MF_TRIPLE_W16B");
+    return v == nullptr || atoi(v) != 0;
+#else
+    return false;
+#endif
+}
+
 void llama_model_qwen35moe::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        hparams.n_ff_exp, false);
     ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, false);
@@ -259,6 +279,14 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen35moe::graph::build_qkvz
     cb(qkv_mixed, "linear_attn_qkv_mixed", il);
 
     ggml_tensor * z = build_lora_mm(model.layers[il].wqkv_gate, input, model.layers[il].wqkv_gate_s);
+    if (n_seq_tokens == 1 && n_seqs == 1 && q8mf_quad_w17a_graph_on()) {
+        ggml_tensor * main = qkv_mixed;
+        while (main->op == GGML_OP_VIEW || main->op == GGML_OP_RESHAPE) {
+            main = main->src[0];
+        }
+        ggml_build_forward_expand(gf, main);
+        ggml_build_forward_expand(gf, z);
+    }
     cb(z, "z", il);
     // Expand z while input is L2-hot so MUL_MAT(wqkv_gate) does not sit between RMS_NORM*w and SILU(z) (unlocks TF2 G5).
     ggml_build_forward_expand(gf, z);
@@ -306,6 +334,12 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn(
 
     ggml_tensor * Vcur = build_lora_mm(model.layers[il].wv, cur, model.layers[il].wv_s);
     cb(Vcur, "Vcur", il);
+    if (n_tokens == 1 && q8mf_triple_w16b_graph_on()) {
+        ggml_build_forward_expand(gf, Qcur_full);
+        ggml_build_forward_expand(gf, Kcur);
+        ggml_build_forward_expand(gf, Vcur);
+    }
+
     ggml_build_forward_expand(gf, Kcur);
     ggml_build_forward_expand(gf, Vcur);
 

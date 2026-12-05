@@ -618,7 +618,15 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
     GGML_ASSERT(ratio > 0);
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
 
-    GGML_ASSERT(ggml_backend_buffer_is_host(cell_blk->buffer));
+    const bool has_cell_blk  = cell_blk->buffer  != nullptr;
+    const bool has_blk_cells = blk_cells->buffer != nullptr;
+    const bool has_blk_pos   = blk_pos->buffer   != nullptr;
+    const bool has_bias      = bias->buffer      != nullptr;
+
+    GGML_ASSERT(!has_cell_blk  || ggml_backend_buffer_is_host(cell_blk->buffer));
+    GGML_ASSERT(!has_blk_cells || ggml_backend_buffer_is_host(blk_cells->buffer));
+    GGML_ASSERT(!has_blk_pos   || ggml_backend_buffer_is_host(blk_pos->buffer));
+    GGML_ASSERT(!has_bias      || ggml_backend_buffer_is_host(bias->buffer));
 
     const int64_t n_kv     = cell_blk->ne[0];
     const int64_t n_ns     = cell_blk->ne[1];        // streams in this ubatch
@@ -630,19 +638,25 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
     GGML_ASSERT(n_tokens % n_ns == 0);
     const int64_t n_tps = n_tokens/n_ns;             // tokens per stream
 
-    int32_t * dst_cell_blk  = (int32_t *) cell_blk->data;
-    int32_t * dst_blk_cells = (int32_t *) blk_cells->data;
-    int32_t * dst_blk_pos   = (int32_t *) blk_pos->data;
-    float   * dst_bias      = (float   *) bias->data;
+    int32_t * dst_cell_blk  = has_cell_blk  ? (int32_t *) cell_blk->data  : nullptr;
+    int32_t * dst_blk_cells = has_blk_cells ? (int32_t *) blk_cells->data : nullptr;
+    int32_t * dst_blk_pos   = has_blk_pos   ? (int32_t *) blk_pos->data   : nullptr;
+    float   * dst_bias      = has_bias      ? (float   *) bias->data      : nullptr;
 
     // block b covers [b*ratio, (b+1)*ratio), so its first token is at b*ratio
     // all mrope sections carry it: exact for text, approximate for images
-    for (int64_t sec = 0; sec < 4; ++sec) {
-        for (int64_t s = 0; s < n_ns; ++s) {
-            for (int64_t b = 0; b < n_pb; ++b) {
-                dst_blk_pos[sec*(n_pb*n_ns) + s*n_pb + b] = (int32_t) ((blk0 + b)*r);
+    if (dst_blk_pos != nullptr) {
+        for (int64_t sec = 0; sec < 4; ++sec) {
+            for (int64_t s = 0; s < n_ns; ++s) {
+                for (int64_t b = 0; b < n_pb; ++b) {
+                    dst_blk_pos[sec*(n_pb*n_ns) + s*n_pb + b] = (int32_t) ((blk0 + b)*r);
+                }
             }
         }
+    }
+
+    if (dst_cell_blk == nullptr && dst_blk_cells == nullptr && dst_bias == nullptr) {
+        return;
     }
 
     // one pass per stream: cell j is a different token in each, so no mapping is shared
@@ -654,14 +668,16 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
         const llama_seq_id seq_of_stream = ubatch->seq_id[s*n_tps][0];
         const auto & cells = mem->get_mem_idx()->get_cells(seq_of_stream);
 
-        int32_t * cur_cell_blk  = dst_cell_blk  + s*n_kv;
-        int32_t * cur_blk_cells = dst_blk_cells + s*(r*n_blocks);
+        int32_t * cur_cell_blk  = dst_cell_blk  ? dst_cell_blk  + s*n_kv           : nullptr;
+        int32_t * cur_blk_cells = dst_blk_cells ? dst_blk_cells + s*(r*n_blocks)   : nullptr;
 
         // an incomplete block cannot be pooled; the bias below forces those tail cells in
         // -1 means no usable block, and block 0 only keeps the gather in range
         std::fill(blk_of.begin(),  blk_of.end(),  -1);
         std::fill(filled.begin(),  filled.end(),   0);
-        std::fill(cur_blk_cells, cur_blk_cells + r*n_blocks, 0);
+        if (cur_blk_cells != nullptr) {
+            std::fill(cur_blk_cells, cur_blk_cells + r*n_blocks, 0);
+        }
 
         // [AK-DTREE-2] in a tree batch, sibling columns share positions >= tree_p0; keep all blocks
         // starting at tree_p0/r unpooled and always in the QSA tail (causal tree kq_mask filters siblings)
@@ -695,7 +711,9 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
 
             blk_of[j] = (int32_t) b;
             if (p < tree_cut) {
-                cur_blk_cells[b*r + (p%r)] = (int32_t) j;
+                if (cur_blk_cells != nullptr) {
+                    cur_blk_cells[b*r + (p%r)] = (int32_t) j;
+                }
                 filled[b]++;
             }
         }
@@ -704,11 +722,17 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
 
         // per-block mode keeps an unpooled cell's real block, so the block's own -inf reaches it
         // per-cell mode carries that -inf itself and only needs the gather in range
-        for (int64_t j = 0; j < n_kv; ++j) {
-            if (blk_of[j] >= 0 && filled[blk_of[j]] < r && !blk_bias) {
-                blk_of[j] = -1;
+        if (cur_cell_blk != nullptr) {
+            for (int64_t j = 0; j < n_kv; ++j) {
+                if (blk_of[j] >= 0 && filled[blk_of[j]] < r && !blk_bias) {
+                    blk_of[j] = -1;
+                }
+                cur_cell_blk[j] = blk_of[j] < 0 ? 0 : blk_of[j];
             }
-            cur_cell_blk[j] = blk_of[j] < 0 ? 0 : blk_of[j];
+        }
+
+        if (dst_bias == nullptr) {
+            continue;
         }
 
         for (int64_t ii = 0; ii < n_tps; ++ii) {

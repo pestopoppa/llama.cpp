@@ -46,6 +46,7 @@
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/moe-weighted-reduction.cuh"
 #include "ggml-cuda/norm.cuh"
+#include "ggml-cuda/q36-norm-w13b.cuh"
 #include "ggml-cuda/ak-tf2.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
@@ -4821,13 +4822,161 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
 }
 
 // try and fuse nodes and return the number of nodes to skip
+
+#if defined(GGML_USE_HIP)
+// O(N) chain check: `nuse`/`first_use` are precomputed per-graph reference counts / min user index.
+static bool ggml_cuda_shexp9_chain(const ggml_cgraph * g, int i, ggml_op op,
+        const std::unordered_map<const ggml_tensor *, int> & nuse) {
+    if (i + 3 >= g->n_nodes) { return false; }
+    auto u = g->nodes[i];
+    auto a = g->nodes[i + 1];
+    auto h = g->nodes[i + 2];
+    auto d = g->nodes[i + 3];
+    if (u->op != op || a->op != op || h->op != GGML_OP_GLU || d->op != op ||
+            ggml_get_glu_op(h) != GGML_GLU_OP_SWIGLU || !((h->src[0] == a && h->src[1] == u) || (h->src[0] == u && h->src[1] == a)) ||
+            d->src[1] != h || u->src[1] != a->src[1] ||
+            !u->src[0] || !a->src[0] || !d->src[0] ||
+            u->src[0]->op != GGML_OP_NONE || a->src[0]->op != GGML_OP_NONE ||
+            d->src[0]->op != GGML_OP_NONE ||
+            u->src[0]->type != GGML_TYPE_Q8_0 || a->src[0]->type != GGML_TYPE_Q8_0 ||
+            d->src[0]->type != GGML_TYPE_Q8_0 || u->ne[0] != 512 || d->ne[0] != 2048 ||
+            u->src[1]->ne[0] != 2048 || u->src[1]->ne[1] != 1 || u->src[1]->ne[2] != 1 || u->ne[2] != 1 ||
+            !ggml_is_contiguous(u->src[0]) || !ggml_is_contiguous(a->src[0]) ||
+            !ggml_is_contiguous(d->src[0])) { return false; }
+    if (op == GGML_OP_MUL_MAT_ID) {
+        if (u->ne[1] != 8 || u->src[1]->ne[1] != 1 || !u->src[2] ||
+                u->src[2] != a->src[2] || u->src[2] != d->src[2]) { return false; }
+    } else if (ggml_nelements(u) != 512 || ggml_nelements(d) != 2048) { return false; }
+    // u, a, h may only be referenced by h (i+2) and d (i+3).
+    for (int k = 0; k < 3; ++k) {
+        auto t = g->nodes[i + k];
+        if (t->flags & GGML_TENSOR_FLAG_OUTPUT) { return false; }
+        int local = 0;
+        for (auto src : h->src) { local += src == t; }
+        for (auto src : d->src) { local += src == t; }
+        auto it = nuse.find(t);
+        if ((it == nuse.end() ? 0 : it->second) != local) { return false; }
+    }
+    return true;
+}
+
+static void ggml_cuda_shexp9_order(ggml_cgraph * g, ggml_backend_graph_optimize_params * params) {
+    if ((getenv("GGML_CUDA_DISABLE_FUSION") && atoi(getenv("GGML_CUDA_DISABLE_FUSION"))) ||
+            !ggml_cuda_q8_moe_shexp9_enabled() || !params || !params->add_alloc_dep) { return; }
+    auto base = [](ggml_tensor * t) {
+        while (t->view_src && t->view_offs == 0) { t = t->view_src; }
+        return t;
+    };
+    const int n = g->n_nodes;
+    // Pass 1: reference counts + first user index.
+    std::unordered_map<const ggml_tensor *, int> nuse, first_use;
+    nuse.reserve(2 * n); first_use.reserve(2 * n);
+    for (int j = 0; j < n; ++j) {
+        for (auto src : g->nodes[j]->src) {
+            if (!src) { continue; }
+            ++nuse[src];
+            first_use.emplace(src, j);
+        }
+    }
+    // Pass 2: collect chains; shared chain keyed by base(src[1]) (first one wins, as before).
+    std::unordered_map<const ggml_tensor *, int> shared_by_base;
+    std::vector<int> routed;
+    for (int j = 0; j + 3 < n; ++j) {
+        if (ggml_cuda_shexp9_chain(g, j, GGML_OP_MUL_MAT_ID, nuse)) { routed.push_back(j); j += 3; continue; }
+        if (ggml_cuda_shexp9_chain(g, j, GGML_OP_MUL_MAT, nuse)) {
+            shared_by_base.emplace(base(g->nodes[j]->src[1]), j); j += 3;
+        }
+    }
+    if (routed.empty() || shared_by_base.empty()) { return; }
+    // Per-node action: 0 keep, 1 skip, 2 = routed first (emit prefix), 3 = rd (emit shared[3] after).
+    std::unordered_map<const ggml_tensor *, std::pair<int, int>> act; // tensor -> (kind, pair idx)
+    struct pair_t { ggml_tensor * s[4]; ggml_tensor * ru, * ra, * rg; };
+    std::vector<pair_t> pairs;
+    for (int r : routed) {
+        auto it = shared_by_base.find(base(g->nodes[r]->src[1]));
+        if (it == shared_by_base.end() || it->second < 0) { continue; }
+        const int h = it->second;
+        pair_t p = {{g->nodes[h+2]->src[1], g->nodes[h+2]->src[0], g->nodes[h+2], g->nodes[h+3]},
+            g->nodes[r+2]->src[1], g->nodes[r+2]->src[0], g->nodes[r+2]};
+        auto fu = first_use.find(p.s[3]);
+        if (fu != first_use.end() && fu->second <= r + 3) { continue; }
+        it->second = -1;
+        const int pi = (int) pairs.size();
+        pairs.push_back(p);
+        for (int k = 0; k < 4; ++k) { act[p.s[k]] = {1, pi}; }
+        act[g->nodes[r]] = {2, pi};
+        act[g->nodes[r] == p.ru ? p.ra : p.ru] = {1, pi};
+        act[g->nodes[r+3]] = {3, pi};
+    }
+    if (pairs.empty()) { return; }
+    // Pass 3: single emission pass.
+    std::vector<ggml_tensor *> order;
+    order.reserve(n);
+    for (int j = 0; j < n; ++j) {
+        auto t = g->nodes[j];
+        auto it = act.find(t);
+        if (it == act.end()) { order.push_back(t); continue; }
+        const pair_t & p = pairs[it->second.second];
+        switch (it->second.first) {
+            case 1: break;
+            case 2: order.insert(order.end(), p.s, p.s + 3); order.push_back(p.ru); order.push_back(p.ra); break;
+            case 3: order.push_back(t); order.push_back(p.s[3]); break;
+        }
+    }
+    GGML_ASSERT((int) order.size() == n);
+    std::copy(order.begin(), order.end(), g->nodes);
+    for (const pair_t & p : pairs) {
+        params->add_alloc_dep(params->user_data, p.s[0]->src[1], p.rg);
+        params->add_alloc_dep(params->user_data, p.s[0]->src[0], p.rg);
+        params->add_alloc_dep(params->user_data, p.s[1]->src[0], p.rg);
+        params->add_alloc_dep(params->user_data, p.ru->src[1], p.rg);
+        params->add_alloc_dep(params->user_data, p.s[2], p.s[3]);
+        params->add_alloc_dep(params->user_data, p.rg, p.s[3]);
+    }
+}
+#endif
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i, std::vector<bool> & nodes_fused) {
+
+
 
     static bool disable_fusion = getenv("GGML_CUDA_DISABLE_FUSION") != nullptr && std::atoi(getenv("GGML_CUDA_DISABLE_FUSION"));
     if (disable_fusion) {
         return 0;
     }
 
+#if defined(GGML_USE_HIP)
+    if (ggml_cuda_q8_moe_shexp9_enabled()) {
+        const int outputs_up[2] = {i + 2, i + 5};
+        const int outputs_down[2] = {i, i + 1};
+        const ggml_op ops_up[6] = {GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU,
+            GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU};
+        const ggml_op ops_down[2] = {GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT};
+        if (i + 5 < cgraph->n_nodes &&
+                ggml_can_fuse_subgraph(cgraph, i, 6, ops_up, outputs_up, 2) &&
+                cgraph->nodes[i+2]->src[0] == cgraph->nodes[i+1] &&
+                cgraph->nodes[i+2]->src[1] == cgraph->nodes[i] &&
+                cgraph->nodes[i+5]->src[0] == cgraph->nodes[i+4] &&
+                cgraph->nodes[i+5]->src[1] == cgraph->nodes[i+3] &&
+                cgraph->nodes[i]->src[1] == cgraph->nodes[i+1]->src[1] &&
+                cgraph->nodes[i+3]->src[1] == cgraph->nodes[i+4]->src[1] &&
+                cgraph->nodes[i+3]->src[2] == cgraph->nodes[i+4]->src[2] &&
+                ggml_get_glu_op(cgraph->nodes[i+2]) == GGML_GLU_OP_SWIGLU &&
+                ggml_get_glu_op(cgraph->nodes[i+5]) == GGML_GLU_OP_SWIGLU &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 6, outputs_up, 2) &&
+                ggml_cuda_q8_moe_shexp9_try(*cuda_ctx, cgraph->nodes[i+5], cgraph->nodes[i+2], true)) {
+            return 5;
+        }
+        if (i >= 6 && i + 1 < cgraph->n_nodes &&
+                cgraph->nodes[i]->src[1] == cgraph->nodes[i-1] &&
+                cgraph->nodes[i+1]->src[1] == cgraph->nodes[i-4] &&
+                ggml_can_fuse_subgraph(cgraph, i, 2, ops_down, outputs_down, 2) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, outputs_down, 2) &&
+                ggml_cuda_q8_moe_shexp9_try(*cuda_ctx, cgraph->nodes[i], cgraph->nodes[i+1], false)) {
+            return 1;
+        }
+    }
+#endif
     ggml_tensor * node = cgraph->nodes[i];
 
     // #25952 + WAVE 23A: fuse MoE expert weighting + ordered reduction (+ optional 7-op shexp gate + residual + RMS_NORM + mul)
@@ -4863,15 +5012,38 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                     if (snm.x->ne[1] == 1 && snm.w->ne[0] <= 2048 && (snm.w->ne[0] & 1023) == 0) {
                         ggml_cuda_q8_m1_preq_claim(*cuda_ctx, snm.dst_norm->data, (int) (snm.w->ne[0] / 32), &aq, &ad);
                     }
-                    k_moe_red_shexp_add_rms_norm_mul_f32<<<(unsigned) snm.x->ne[1], 512, 0, cuda_ctx->stream()>>>(
-                        (const float *) match.experts->data,
-                        match.expert_scale ? (const float *) match.expert_scale->data : nullptr,
-                        (const float *) match.weights->data,
-                        (const float *) snm.w->data, (const float *) snm.x->data,
-                        (const float *) snm.shexp_out->data, (const float *) snm.residual->data,
-                        (const float *) snm.norm_w->data,
-                        (float *) snm.dst_res->data, (float *) snm.dst_norm->data,
-                        (int) snm.w->ne[0], (int) match.experts->ne[1], snm.eps, aq, ad);
+                    if (snm.x->ne[1] == 1 && snm.w->ne[0] == 2048 && match.experts->ne[1] == 8 &&
+                            q36_norm_w13b_enabled() && GGML_CUDA_CC_IS_CDNA2(cc)) {
+                        bool wide = true;
+                        for (const ggml_tensor * out : { snm.dst_res, snm.dst_norm }) {
+                            for (const ggml_tensor * in : std::initializer_list<const ggml_tensor *> { match.experts, match.weights, snm.w, snm.x,
+                                                           snm.shexp_out, snm.residual, snm.norm_w }) {
+                                wide &= q36_norm_w13b_disjoint(out->data, ggml_nbytes(out), in->data, ggml_nbytes(in));
+                            }
+                            if (match.expert_scale != nullptr) {
+                                wide &= q36_norm_w13b_disjoint(out->data, ggml_nbytes(out),
+                                    match.expert_scale->data, ggml_nbytes(match.expert_scale));
+                            }
+                        }
+                        (q36_moe_norm_w18b_enabled() ? k_q36_moe_norm_w13b_512 : k_q36_moe_norm_w13b)<<<wide ? 8 : 1, q36_moe_norm_w18b_enabled() ? 512 : 256, 0, cuda_ctx->stream()>>>(
+                            (const float *) match.experts->data,
+                            match.expert_scale ? (const float *) match.expert_scale->data : nullptr,
+                            (const float *) match.weights->data,
+                            (const float *) snm.w->data, (const float *) snm.x->data,
+                            (const float *) snm.shexp_out->data, (const float *) snm.residual->data,
+                            (const float *) snm.norm_w->data,
+                            (float *) snm.dst_res->data, (float *) snm.dst_norm->data, snm.eps, aq, ad);
+                    } else {
+                        k_moe_red_shexp_add_rms_norm_mul_f32<<<(unsigned) snm.x->ne[1], 512, 0, cuda_ctx->stream()>>>(
+                            (const float *) match.experts->data,
+                            match.expert_scale ? (const float *) match.expert_scale->data : nullptr,
+                            (const float *) match.weights->data,
+                            (const float *) snm.w->data, (const float *) snm.x->data,
+                            (const float *) snm.shexp_out->data, (const float *) snm.residual->data,
+                            (const float *) snm.norm_w->data,
+                            (float *) snm.dst_res->data, (float *) snm.dst_norm->data,
+                            (int) snm.w->ne[0], (int) match.experts->ne[1], snm.eps, aq, ad);
+                    }
                     return total_nodes - 1;
                 }
             }
@@ -5074,6 +5246,59 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
 #if defined(GGML_USE_HIP)
+    // WAVE 17A: prefer four siblings, then split-qkv/z + BF16, then two packed.
+    if (node->op == GGML_OP_MUL_MAT) {
+        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        for (int count : {4, 3, 2}) {
+            if (i + count > cgraph->n_nodes) { continue; }
+            ggml_tensor * b = cgraph->nodes[i + 1];
+            ggml_tensor * c = count >= 3 ? cgraph->nodes[i + 2] : nullptr;
+            ggml_tensor * d = count == 4 ? cgraph->nodes[i + 3] : nullptr;
+            const int out_idxs[] = {i, i + 1, i + 2, i + 3};
+            if (ggml_cuda_q8mf_quad_w17a_supported(node, b, c, d, cc) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, count, out_idxs, count) &&
+                ggml_cuda_q8mf_quad_w17a_try(*cuda_ctx, node, b, c, d)) {
+                return count - 1;
+            }
+        }
+    }
+    // WAVE 16B: allow pair-before-main as well as main-before-pair.
+    if (node->op == GGML_OP_MUL_MAT && i + 2 < cgraph->n_nodes) {
+        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        const int out_idxs[3] = { i, i + 1, i + 2 };
+        for (int m : {0, 2}) {
+            ggml_tensor * main = cgraph->nodes[i + m];
+            ggml_tensor * b = cgraph->nodes[i + (m == 0 ? 1 : 0)];
+            ggml_tensor * c = cgraph->nodes[i + (m == 0 ? 2 : 1)];
+            if (ggml_cuda_q8mf_triple_w16a_supported(main, b, c, cc, true) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out_idxs, 3) &&
+                ggml_cuda_q8mf_triple_w16a_try(*cuda_ctx, main, b, c, true)) {
+                return 2;
+            }
+        }
+    }
+    // Qwen4's merged BF16 beta/alpha is one physical output with two downstream views.
+    if (node->op == GGML_OP_MUL_MAT && i + 1 < cgraph->n_nodes) {
+        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        const int out_idxs[2] = {i, i + 1};
+        if (ggml_cuda_q8mf_bf16_w16b_supported(node, cgraph->nodes[i + 1], cc) &&
+            ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, out_idxs, 2) &&
+            ggml_cuda_q8mf_bf16_w16b_try(*cuda_ctx, node, cgraph->nodes[i + 1])) {
+            return 1;
+        }
+    }
+
+    // WAVE 16A: piggyback the adjacent natural sibling pair on its packed GEMV.
+    if (node->op == GGML_OP_MUL_MAT && i + 2 < cgraph->n_nodes) {
+        const int out_idxs[3] = { i, i + 1, i + 2 };
+        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        if (ggml_cuda_q8mf_triple_w16a_supported(node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], cc) &&
+            ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out_idxs, 3) &&
+            ggml_cuda_q8mf_triple_w16a_try(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2])) {
+            return 2;
+        }
+    }
+
     // WAVE 23C (GGML_HIP_Q8_M1_PAIR=1): fuse two adjacent small-N (N <= 512) natural-Q8_0 M==1 MUL_MAT ops
     // sharing the same src1 (e.g. ssm_alpha+ssm_beta on 35B/27B, attn_k+attn_v on 35B) into 1 launch (grid.y=2).
     if (node->op == GGML_OP_MUL_MAT && i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT) {
@@ -6661,6 +6886,12 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
 static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
+#if defined(GGML_USE_HIP)
+    if (GGML_CUDA_CC_IS_CDNA2(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+        ggml_cuda_shexp9_order(cgraph, params);
+    }
+#endif
+
     // C25-TAILFUSE3 (GGML_CUDA_AK_TF3_NORM_Q8MF=1): plan [ADD+]RMS_NORM+MUL -> q8mf_pre_i8 scratch reservations
     // before gallocr allocates buffers (runs whether or not HIP graphs / GGML_CUDA_GRAPH_OPT are active).
     cuda_ctx->ak_tf3_producers.clear();
@@ -6825,6 +7056,82 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 params->add_alloc_dep(params->user_data, sm.shexp_out, sm.dst);
                 params->add_alloc_dep(params->user_data, sm.moe_out,   sm.dst);
                 i += 3;
+            }
+        }
+
+        // WAVE 17A: reserve all inputs and outputs across the entire sibling group.
+        {
+            const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+            for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
+                for (int count : {4, 3, 2}) {
+                    if (i + count > cgraph->n_nodes) { continue; }
+                    ggml_tensor * a = cgraph->nodes[i];
+                    ggml_tensor * b = cgraph->nodes[i + 1];
+                    ggml_tensor * c = count >= 3 ? cgraph->nodes[i + 2] : nullptr;
+                    ggml_tensor * d = count == 4 ? cgraph->nodes[i + 3] : nullptr;
+                    if (!ggml_cuda_q8mf_quad_w17a_supported(a, b, c, d, cc)) { continue; }
+                    for (int t = 0; t < count; ++t) {
+                        ggml_tensor * dst = cgraph->nodes[i + t];
+                        for (int j = 0; j < count; ++j) {
+                            ggml_tensor * src = cgraph->nodes[i + j];
+                            params->add_alloc_dep(params->user_data, src->src[0], dst);
+                            params->add_alloc_dep(params->user_data, src->src[1], dst);
+                            if (j < t) { params->add_alloc_dep(params->user_data, src, dst); }
+                        }
+                    }
+                    i += count - 1;
+                    break;
+                }
+            }
+        }
+
+        // WAVE 16B: keep inputs and every output disjoint for either sibling order.
+        {
+            const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+            for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
+                ggml_tensor * a = cgraph->nodes[i];
+                ggml_tensor * b = cgraph->nodes[i + 1];
+                ggml_tensor * c = i + 2 < cgraph->n_nodes ? cgraph->nodes[i + 2] : nullptr;
+                const bool triple = c && (ggml_cuda_q8mf_triple_w16a_supported(a, b, c, cc, true) ||
+                    ggml_cuda_q8mf_triple_w16a_supported(c, a, b, cc, true));
+                if (!triple && !ggml_cuda_q8mf_bf16_w16b_supported(a, b, cc)) {
+                    continue;
+                }
+                const int count = triple ? 3 : 2;
+                for (int d = 0; d < count; ++d) {
+                    ggml_tensor * dst = cgraph->nodes[i + d];
+                    for (int t = 0; t < count; ++t) {
+                        ggml_tensor * src = cgraph->nodes[i + t];
+                        params->add_alloc_dep(params->user_data, src->src[0], dst);
+                        params->add_alloc_dep(params->user_data, src->src[1], dst);
+                    }
+                    for (int t = 0; t < d; ++t) {
+                        params->add_alloc_dep(params->user_data, cgraph->nodes[i + t], dst);
+                    }
+                }
+                i += count - 1;
+            }
+        }
+
+        // WAVE 16A: preserve all three outputs and the shared activation across the fused launch.
+        {
+            const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+            for (int i = 0; i + 2 < cgraph->n_nodes; ++i) {
+                ggml_tensor * a = cgraph->nodes[i];
+                ggml_tensor * b = cgraph->nodes[i + 1];
+                ggml_tensor * c = cgraph->nodes[i + 2];
+                if (!ggml_cuda_q8mf_triple_w16a_supported(a, b, c, cc)) {
+                    continue;
+                }
+                for (ggml_tensor * dst : { a, b, c }) {
+                    for (ggml_tensor * src : { a->src[0], b->src[0], c->src[0], a->src[1] }) {
+                        params->add_alloc_dep(params->user_data, src, dst);
+                    }
+                }
+                params->add_alloc_dep(params->user_data, a, b);
+                params->add_alloc_dep(params->user_data, a, c);
+                params->add_alloc_dep(params->user_data, b, c);
+                i += 2;
             }
         }
 

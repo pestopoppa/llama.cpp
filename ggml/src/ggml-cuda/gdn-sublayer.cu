@@ -11,10 +11,12 @@
 //   + GATED_DELTA_NET (+ state snapshot scatter)[single-pass S^T k + S^T q, strict __fmul_rn/__fmaf_rn]
 //   + RMS_NORM + MUL(ssm_norm) + SILU(z) + MUL  [in-LDS for CTAS=1; deterministic last-WG atomicInc for CTAS=2]
 //
-// Default OFF (0). Enable via GGML_HIP_GDN_SUBLAYER=1 (read dynamically per call for clean ABBA & in-process parity).
+// Default ON on HIP; GGML_HIP_GDN_SUBLAYER=0 disables (read dynamically per call).
 // Optional CTAS override: GGML_HIP_GDN_SUBLAYER_CTAS=1|2 (default auto: CTAS=2 when S_v==128 && H_v*B<=64 else 1).
 
 #include "gdn-sublayer.cuh"
+#include "mmq-q8-m1.cuh"
+#include "q8-preq-emit.cuh"
 
 #include <algorithm>
 #include <atomic>
@@ -37,6 +39,21 @@ bool ggml_cuda_gdn_sublayer_enabled() {
     // WAVE 20A: default ON on HIP (GGML_HIP_GDN_SUBLAYER=0 disables; read dynamically for parity tests).
     const char * s = getenv("GGML_HIP_GDN_SUBLAYER");
     return s == nullptr || atoi(s) != 0;
+#else
+    return false;
+#endif
+}
+
+// WAVE 7C-R3 (GGML_HIP_OUTPROJ_PREQ, default 1): at T == 1 && B == 1, the gated-RMSNorm epilogue also writes the
+// Q8_1 {aq, ad} of its output into the claimed L2-hot preq cache (ggml_cuda_q8_m1_preq_claim), so the following
+// ssm_out GEMV (q8mf6_direct_m1_nosk_ksplit_preq<2>) skips per-K-step inline re-quantization. 0 = previous behavior.
+static bool gdn_sl_outproj_preq_on() {
+#if defined(GGML_USE_HIP)
+    static const bool on = [] {
+        const char * e = getenv("GGML_HIP_OUTPROJ_PREQ");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
 #else
     return false;
 #endif
@@ -221,7 +238,23 @@ struct gdn_sublayer_params {
     int32_t         conv_sidx[GDN_SUBLAYER_MAX_CONV_SLOTS];
     float *         conv_dst[GDN_SUBLAYER_MAX_CONV_SLOTS];
     int64_t         conv_dst_s1[GDN_SUBLAYER_MAX_CONV_SLOTS];
+
+    int32_t *       preq_aq;     // WAVE 7C-R3: Q8_1 emit target (nullptr = off; host sets it only for T == 1 && B == 1)
+    float *         preq_ad;
 };
+
+// WAVE 7C-R3: one wave stores 64 contiguous outputs (two 32-float Q8 blocks, lane L <-> element L). elem is the
+// flat dst index (row * S_v + cidx), so elem & 31 == lane & 31. Bit-identical to q8_prequant_vecs_f32: same
+// exact max, d = amax / 127, rintf(v * 127 / amax), ok_d guard. All 64 lanes of the wave must be active.
+template <typename state_t>
+static __device__ __forceinline__ void gdn_sl_preq_emit(const gdn_sublayer_params<state_t> & p, const float y,
+                                                        const int64_t elem) {
+#if defined(GGML_USE_HIP) && defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+    q8_preq_emit_32lane(y, (int) (elem >> 5), (int) (elem & 31), p.preq_aq, p.preq_ad);
+#else
+    GGML_UNUSED(p); GGML_UNUSED(y); GGML_UNUSED(elem);
+#endif
+}
 
 // -----------------------------------------------------------------------------
 // Fused 10-op GDN decode/verify sub-layer kernel (gfx90a wave64, 0 spills)
@@ -229,7 +262,11 @@ struct gdn_sublayer_params {
 //   block = (256, 1, 1)
 // -----------------------------------------------------------------------------
 
-template <int S_v, bool keep_rs_t, typename state_t, int C, bool NT>
+// WAVE 15C (HOIST, GGML_HIP_GDN_HOIST_W15C, default 1; only with SINGLE / T == 1): the recurrent-state register
+// loads (Phase 1, C * NCH 16-B loads/thread, 4.19 MB/layer) are issued at kernel entry, before Phase 0, so the HBM
+// latency of S overlaps the conv / L2-norm / atomicInc / k.q chain. Pure load re-ordering: S is only read by this WG
+// (its own CPB columns) and is not touched by Phase 0, so every arithmetic op and FP32 reduction order is unchanged.
+template <int S_v, bool keep_rs_t, typename state_t, int C, bool NT, bool SINGLE = false, bool HOIST = false>
 __global__ void __launch_bounds__(GDN_SL_THREADS, 2)
 gdn_sublayer_cuda(const gdn_sublayer_params<state_t> p) {
     constexpr int TPB  = GDN_SL_THREADS; // 256
@@ -238,7 +275,7 @@ gdn_sublayer_cuda(const gdn_sublayer_params<state_t> p) {
     constexpr int CTAS = S_v / CPB;      // 1 or 2
     constexpr int RPL  = S_v / LPC;      // 16 (S_v=128) or 8 (S_v=64)
     constexpr int NCH  = RPL / 4;        // 4 or 2
-    constexpr int CH   = GDN_SL_CH;      // 8
+    constexpr int CH   = SINGLE ? 1 : GDN_SL_CH;      // 8
     constexpr int WARP = ggml_cuda_get_physical_warp_size();
     constexpr int NW   = TPB / WARP;     // 4 on gfx90a (wave64)
     constexpr int WPG  = S_v / WARP;     // 2 (S_v=128) or 1 (S_v=64) on gfx90a
@@ -252,8 +289,8 @@ gdn_sublayer_cuda(const gdn_sublayer_params<state_t> p) {
     __shared__ float v_s[CH][CPB];
     __shared__ float o_s[CH][CPB];
     __shared__ float kq_s[CH];
-    __shared__ float eg_s[GDN_SUBLAYER_TMAX];
-    __shared__ float b_s[GDN_SUBLAYER_TMAX];
+    __shared__ float eg_s[SINGLE ? 1 : GDN_SUBLAYER_TMAX];
+    __shared__ float b_s[SINGLE ? 1 : GDN_SUBLAYER_TMAX];
     __shared__ float red_s[CH][NW];
     __shared__ int   s_flag;
 
@@ -268,11 +305,39 @@ gdn_sublayer_cuda(const gdn_sublayer_params<state_t> p) {
     const int      col0     = (int) bidz * CPB;
     const int      col      = col0 + cl * C;
     const uint32_t hk       = fastmodulo(h_idx, p.hk_magic);
-    const int      n_tokens = p.n_tokens;
+    // WAVE11B: identical arithmetic and CTA mapping; only specialize the token extent.
+    const int      n_tokens = SINGLE ? 1 : p.n_tokens;
 
     const float * qkv_seq = p.qkv + (int64_t) sequence * p.qkv_s2;
     const int64_t conv_row = p.conv_idx ? (int64_t) p.conv_idx[sequence] : (int64_t) sequence;
     const float * st_seq  = p.conv_st + conv_row * p.st_s2;
+
+    constexpr bool EARLY_S = SINGLE && HOIST;
+    const state_t * curr_state;
+    state_t       * state_out;
+    float s[C * RPL];
+    // Phase 1 state-pointer setup + S register load (at kernel entry when EARLY_S, else at Phase 1). A macro, not a
+    // lambda: a by-reference capture of p makes the compiler emit flat_load (also counted by lgkmcnt) instead of
+    // global_load for S.
+#define GDN_SL_LOAD_STATE()                                                                                         \
+    {                                                                                                               \
+        const int64_t state_row  = p.state_idx ? (int64_t) p.state_idx[sequence] : (int64_t) sequence;            \
+        const int64_t state_in_head  = state_row * p.state_in_s3 + (int64_t) h_idx * S_v * S_v;                    \
+        /* Indexed reads do not change the contiguous sequence-indexed destination. */                             \
+        const int64_t state_dst_head = ((int64_t) sequence * p.H_v + h_idx) * S_v * S_v;                           \
+        curr_state = p.state_in  + state_in_head  + (int64_t) col * S_v;                                           \
+        state_out  = p.state_dst + state_dst_head + (int64_t) col * S_v;                                           \
+        _Pragma("unroll")                                                                                           \
+        for (int cc = 0; cc < C; ++cc) {                                                                            \
+            _Pragma("unroll")                                                                                       \
+            for (int c = 0; c < NCH; ++c) {                                                                         \
+                gdn_sl_ld4(curr_state + cc * S_v + c * 4 * LPC + 4 * lane, s + cc * RPL + 4 * c);                  \
+            }                                                                                                       \
+        }                                                                                                           \
+    }
+    if constexpr (EARLY_S) {
+        GDN_SL_LOAD_STATE();
+    }
 
     // -------------------------------------------------------------------------
     // Phase 0.0: Per-token gate (exp(softplus(alpha + dt) * a)) & beta (sigmoid)
@@ -452,20 +517,10 @@ gdn_sublayer_cuda(const gdn_sublayer_params<state_t> p) {
     // -------------------------------------------------------------------------
     // Phase 1: Load recurrent state S into registers & run chunked recurrence
     // -------------------------------------------------------------------------
-    const int64_t state_row  = p.state_idx ? (int64_t) p.state_idx[sequence] : (int64_t) sequence;
-    const int64_t state_in_head  = state_row * p.state_in_s3 + (int64_t) h_idx * S_v * S_v;
-    const int64_t state_dst_head = ((int64_t) sequence * p.H_v + h_idx) * S_v * S_v;
-    const state_t * curr_state = p.state_in  + state_in_head  + (int64_t) col * S_v;
-    state_t       * state_out  = p.state_dst + state_dst_head + (int64_t) col * S_v;
-
-    float s[C * RPL];
-#pragma unroll
-    for (int cc = 0; cc < C; ++cc) {
-#pragma unroll
-        for (int c = 0; c < NCH; ++c) {
-            gdn_sl_ld4(curr_state + cc * S_v + c * 4 * LPC + 4 * lane, s + cc * RPL + 4 * c);
-        }
+    if constexpr (!EARLY_S) {
+        GDN_SL_LOAD_STATE();
     }
+#undef GDN_SL_LOAD_STATE
 
     for (int t0 = 0; t0 < n_tokens; t0 += CH) {
         const int nc = (n_tokens - t0) < CH ? (n_tokens - t0) : CH;
@@ -641,7 +696,11 @@ gdn_sublayer_cuda(const gdn_sublayer_params<state_t> p) {
                     const float zc    = p.z_in[(int64_t) sequence * p.z_s3 + (int64_t) (t0 + tt) * p.z_s2 +
                                                   (int64_t) h_idx * p.z_s1 + cidx];
                     const float nv    = __fmul_rn(__fmul_rn(rsc, ov), w_c);
-                    p.dst[row * S_v + cidx] = __fmul_rn(p.z_sigmoid ? gdn_sl_sigmoid(zc) : gdn_sl_silu(zc), nv);
+                    const float yv    = __fmul_rn(p.z_sigmoid ? gdn_sl_sigmoid(zc) : gdn_sl_silu(zc), nv);
+                    p.dst[row * S_v + cidx] = yv;
+                    if (p.preq_aq != nullptr) {
+                        gdn_sl_preq_emit(p, yv, row * S_v + cidx);
+                    }
                 }
             } else {
                 const int wlocal = wv % WPG;
@@ -666,7 +725,11 @@ gdn_sublayer_cuda(const gdn_sublayer_params<state_t> p) {
                     const float zc    = p.z_in[(int64_t) sequence * p.z_s3 + (int64_t) (t0 + tt) * p.z_s2 +
                                                   (int64_t) h_idx * p.z_s1 + cidx];
                     const float nv    = __fmul_rn(__fmul_rn(rsc, ov), w_c);
-                    p.dst[row * S_v + cidx] = __fmul_rn(p.z_sigmoid ? gdn_sl_sigmoid(zc) : gdn_sl_silu(zc), nv);
+                    const float yv    = __fmul_rn(p.z_sigmoid ? gdn_sl_sigmoid(zc) : gdn_sl_silu(zc), nv);
+                    p.dst[row * S_v + cidx] = yv;
+                    if (p.preq_aq != nullptr) {
+                        gdn_sl_preq_emit(p, yv, row * S_v + cidx);
+                    }
                 }
             }
         } else {
@@ -745,7 +808,11 @@ gdn_sublayer_cuda(const gdn_sublayer_params<state_t> p) {
                 const float zc    = p.z_in[(int64_t) sequence * p.z_s3 + (int64_t) t * p.z_s2 +
                                               (int64_t) h_idx * p.z_s1 + cidx];
                 const float nv    = __fmul_rn(__fmul_rn(rsc, ov), w_c);
-                p.dst[row * S_v + cidx] = __fmul_rn(p.z_sigmoid ? gdn_sl_sigmoid(zc) : gdn_sl_silu(zc), nv);
+                const float yv    = __fmul_rn(p.z_sigmoid ? gdn_sl_sigmoid(zc) : gdn_sl_silu(zc), nv);
+                p.dst[row * S_v + cidx] = yv;
+                if (p.preq_aq != nullptr) {
+                    gdn_sl_preq_emit(p, yv, row * S_v + cidx);
+                }
             }
         }
     }
@@ -904,31 +971,103 @@ static void gdn_sublayer_launch_typed(ggml_backend_cuda_context & ctx, const ggm
         p.conv_dst_s1[k] = an.conv_dst_s1[k];
     }
 
+    // WAVE 7C-R3: the dispatcher invalidated the preq cache before this anchor; a successful claim publishes dst
+    // (S_v * H_v floats, T == B == 1) as the cache source for the following out-proj (ensure() cache hit).
+    p.preq_aq = nullptr;
+    p.preq_ad = nullptr;
+    if (gdn_sl_outproj_preq_on() && an.T == 1 && an.B == 1 && ((an.S_v * an.H_v) & 1023) == 0) {
+        int32_t * aq = nullptr;
+        float *   ad = nullptr;
+        if (ggml_cuda_q8_m1_preq_claim(ctx, an.dst->data, (int) ((an.S_v * an.H_v) / 32), &aq, &ad)) {
+            p.preq_aq = aq;
+            p.preq_ad = ad;
+        }
+    }
+
     const dim3 grid((unsigned) an.H_v, (unsigned) an.B, (unsigned) ctas);
     const dim3 block(GDN_SL_THREADS, 1, 1);
     cudaStream_t stream = ctx.stream();
     const bool keep_rs = an.K_state > 1;
 
+    static const bool wave11b = [] {
+        const char * e = getenv("GGML_HIP_GDN_WAVE11B");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    const bool single = wave11b && an.T == 1;
+    // WAVE 15C: hoist the S register loads to kernel entry in the T == 1 kernel (bit-identical; load order only).
+    static const bool hoist = [] {
+        const char * e = getenv("GGML_HIP_GDN_HOIST_W15C");
+        return e == nullptr || atoi(e) != 0;
+    }();
+
     if (an.S_v == 128) {
         if (ctas == 2) {
             if (keep_rs) {
-                gdn_sublayer_cuda<128, true,  state_t, 2, true ><<<grid, block, 0, stream>>>(p);
+                if (single) {
+                    if (hoist) {
+                        gdn_sublayer_cuda<128, true,  state_t, 2, true , true, true><<<grid, block, 0, stream>>>(p);
+                    } else {
+                        gdn_sublayer_cuda<128, true,  state_t, 2, true , true><<<grid, block, 0, stream>>>(p);
+                    }
+                } else {
+                    gdn_sublayer_cuda<128, true,  state_t, 2, true ><<<grid, block, 0, stream>>>(p);
+                }
             } else {
-                gdn_sublayer_cuda<128, false, state_t, 2, false><<<grid, block, 0, stream>>>(p);
+                if (single) {
+                    if (hoist) {
+                        gdn_sublayer_cuda<128, false, state_t, 2, false, true, true><<<grid, block, 0, stream>>>(p);
+                    } else {
+                        gdn_sublayer_cuda<128, false, state_t, 2, false, true><<<grid, block, 0, stream>>>(p);
+                    }
+                } else {
+                    gdn_sublayer_cuda<128, false, state_t, 2, false><<<grid, block, 0, stream>>>(p);
+                }
             }
         } else {
             if (keep_rs) {
-                gdn_sublayer_cuda<128, true,  state_t, 4, true ><<<grid, block, 0, stream>>>(p);
+                if (single) {
+                    if (hoist) {
+                        gdn_sublayer_cuda<128, true,  state_t, 4, true , true, true><<<grid, block, 0, stream>>>(p);
+                    } else {
+                        gdn_sublayer_cuda<128, true,  state_t, 4, true , true><<<grid, block, 0, stream>>>(p);
+                    }
+                } else {
+                    gdn_sublayer_cuda<128, true,  state_t, 4, true ><<<grid, block, 0, stream>>>(p);
+                }
             } else {
-                gdn_sublayer_cuda<128, false, state_t, 4, false><<<grid, block, 0, stream>>>(p);
+                if (single) {
+                    if (hoist) {
+                        gdn_sublayer_cuda<128, false, state_t, 4, false, true, true><<<grid, block, 0, stream>>>(p);
+                    } else {
+                        gdn_sublayer_cuda<128, false, state_t, 4, false, true><<<grid, block, 0, stream>>>(p);
+                    }
+                } else {
+                    gdn_sublayer_cuda<128, false, state_t, 4, false><<<grid, block, 0, stream>>>(p);
+                }
             }
         }
     } else {
         // S_v == 64: CTAS == 1 (C == 2, all 64 cols in one WG)
         if (keep_rs) {
-            gdn_sublayer_cuda<64, true,  state_t, 2, true ><<<grid, block, 0, stream>>>(p);
+            if (single) {
+                if (hoist) {
+                    gdn_sublayer_cuda<64, true,  state_t, 2, true , true, true><<<grid, block, 0, stream>>>(p);
+                } else {
+                    gdn_sublayer_cuda<64, true,  state_t, 2, true , true><<<grid, block, 0, stream>>>(p);
+                }
+            } else {
+                gdn_sublayer_cuda<64, true,  state_t, 2, true ><<<grid, block, 0, stream>>>(p);
+            }
         } else {
-            gdn_sublayer_cuda<64, false, state_t, 2, false><<<grid, block, 0, stream>>>(p);
+            if (single) {
+                if (hoist) {
+                    gdn_sublayer_cuda<64, false, state_t, 2, false, true, true><<<grid, block, 0, stream>>>(p);
+                } else {
+                    gdn_sublayer_cuda<64, false, state_t, 2, false, true><<<grid, block, 0, stream>>>(p);
+                }
+            } else {
+                gdn_sublayer_cuda<64, false, state_t, 2, false><<<grid, block, 0, stream>>>(p);
+            }
         }
     }
     CUDA_CHECK(cudaGetLastError());
@@ -947,6 +1086,7 @@ void ggml_cuda_gdn_sublayer_run(ggml_backend_cuda_context & ctx, const ggml_cuda
         if (ce != nullptr && (ce[0] == '1' || ce[0] == '2')) {
             ctas = ce[0] - '0';
         } else {
+            // C=2 means CTAS=2; C=4 means CTAS=1 (not four CTAs).
             // Fill MI210 104 CUs at np=1 (48*2 = 96 WGs = 92% fill); avoid peer traffic at np>=2 (>=96 WGs at CTAS=1)
             ctas = (an.H_v * an.B <= 64) ? 2 : 1;
         }

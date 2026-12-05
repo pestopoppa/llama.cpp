@@ -197,6 +197,11 @@ inline bool conv_view_ok(const ggml_tensor * view, const ggml_tensor * silu,
     return off_ch >= 0 && off_ch + n_heads * head_dim <= silu->ne[0];
 }
 
+inline bool elide_getrows_batch(int64_t B) {
+    const char * batch = getenv("GGML_HIP_GDN_ELIDE_BATCH");
+    return B == 1 || (B >= 2 && B <= 8 && (batch == nullptr || atoi(batch) != 0));
+}
+
 inline bool match_anchor(const plan_ctx & c, ggml_tensor * anchor, ggml_cuda_gdn_sublayer_plan & plan) {
     if (!anchor || anchor->op != GGML_OP_MUL || !f32c(anchor)) {
         return false;
@@ -708,18 +713,16 @@ inline bool match_anchor(const plan_ctx & c, ggml_tensor * anchor, ggml_cuda_gdn
 
     const int i_anchor = c.pos.at(anchor);
 
-    // Wave 21A (S1-GDN-READ-GETROWS-ELIDE): for B == 1, elide single-consumer read-side GET_ROWS
-    // feeding conv_st and/or state_in so the fused kernel indexes conv_states_all / ssm_states_all
-    // directly using uniform SGPR row loads (zero extra VGPRs, zero spills). For B == 1 every WG
-    // loads its disjoint slice into registers before writing conv_dst/state_dst (conv Q/K protected
-    // by atomicInc), so in-place overlap with the state cache is race-free for all K_state/K_conv.
+    // Batched indexed reads require disjoint destinations: indices are device data,
+    // and sequence-local tickets do not protect cross-sequence cache aliases.
+    // check_anchor_safe rejects overlap and restores GET_ROWS after allocation.
     const char * e_gr = getenv("GGML_HIP_GDN_ELIDE_GETROWS");
     const bool elide_gr_en = (e_gr == nullptr || atoi(e_gr) != 0);
     const ggml_tensor * elided_conv_rs  = nullptr;
     const ggml_tensor * elided_conv_gr  = nullptr;
     const ggml_tensor * elided_state_rs = nullptr;
     const ggml_tensor * elided_state_gr = nullptr;
-    if (elide_gr_en && B == 1) {
+    if (elide_gr_en && elide_getrows_batch(B)) {
         if (conv_st->op == GGML_OP_RESHAPE && inner_uses(c, conv_st, 1) &&
             conv_st->src[0] && conv_st->src[0]->op == GGML_OP_GET_ROWS) {
             const ggml_tensor * cgr = conv_st->src[0];
@@ -904,6 +907,9 @@ inline int check_anchor_safe(const plan_ctx & c, const ggml_cuda_gdn_sublayer_an
     const int64_t D         = an.S_v * an.S_v * an.H_v;
     const int64_t n_written = (an.K_state > 1) ? std::min<int64_t>(an.T, an.K_state) : 1;
     const size_t  slot_sz   = (size_t) D * (size_t) an.B * esz;
+    if (an.B > 1 && n_written > 1 && an.state_slot_stride < D * an.B) {
+        return 2;
+    }
     byte_range state_dst_r;
     if (an.K_state == 1 || n_written == 1) {
         state_dst_r = { sdst_ptr, sdst_ptr + slot_sz };
@@ -914,6 +920,9 @@ inline int check_anchor_safe(const plan_ctx & c, const ggml_cuda_gdn_sublayer_an
 
     byte_range conv_dst_r[GDN_SUBLAYER_MAX_CONV_SLOTS];
     for (int k = 0; k < an.K_conv; ++k) {
+        if (an.B > 1 && an.conv_dst_s1[k] < (GDN_SUBLAYER_DCONV - 1) * an.C) {
+            return 5;
+        }
         conv_dst_r[k] = tensor_range(an.conv_dst[k]);
         if (!conv_dst_r[k].valid()) {
             return 5;
@@ -943,7 +952,8 @@ inline int check_anchor_safe(const plan_ctx & c, const ggml_cuda_gdn_sublayer_an
     for (int k = 0; k < n_inputs; ++k) {
         if (ranges_overlap(state_dst_r, in_r[k])) {
             if (inputs[k] == an.state_in) {
-                if (an.K_state == 1 && state_dst_r.lo == in_r[k].lo && state_dst_r.hi == in_r[k].hi) {
+                if (an.state_idx == nullptr && an.K_state == 1 &&
+                    state_dst_r.lo == in_r[k].lo && state_dst_r.hi == in_r[k].hi) {
                     continue;
                 }
                 if (an.state_idx != nullptr && an.B == 1) {
@@ -959,10 +969,10 @@ inline int check_anchor_safe(const plan_ctx & c, const ggml_cuda_gdn_sublayer_an
         }
     }
 
-    // conv_dst[k] must not overlap any input EXCEPT conv_st (protected by atomicInc + register h_init!)
+    // Indexed batched conv reads cannot alias writes: tickets only cover one sequence.
     for (int k = 0; k < an.K_conv; ++k) {
         for (int j = 0; j < n_inputs; ++j) {
-            if (inputs[j] == an.conv_st) {
+            if (inputs[j] == an.conv_st && (an.conv_idx == nullptr || an.B == 1)) {
                 continue;
             }
             if (ranges_overlap(conv_dst_r[k], in_r[j])) {
@@ -1136,7 +1146,7 @@ inline void ggml_gdn_sublayer_plan_build(const ggml_cgraph * cgraph, ggml_cuda_g
         for (auto & kv : plan.anchors) {
             const int rc = check_anchor_safe(ctx, kv.second, plan.skip);
             if (rc != 0) {
-                const bool conv_fail  = (rc == 10 || rc == 20 || rc == 30 || rc == 70 || rc == 80 || rc == 81 || rc == 2);
+                const bool conv_fail  = (rc == 10 || rc == 20 || rc == 30 || rc == 50 || rc == 70 || rc == 80 || rc == 81 || rc == 2);
                 const bool state_fail = (rc == 17 || rc == 37 || rc == 57 || rc == 77 || rc == 2);
                 if ((kv.second.conv_idx != nullptr || kv.second.state_idx != nullptr) &&
                     unelide_getrows_on_anchor(kv.second, plan.skip,

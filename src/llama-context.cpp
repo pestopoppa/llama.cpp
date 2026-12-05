@@ -3641,9 +3641,40 @@ ggml_status llama_context::graph_compute(
         set_rowexact_fn(backend_cpu, rowexact_enabled);
     }
 
+    int n_threads_cpu = n_threads;
+    static const bool mtp_fast_gap = [] {
+        const char * value = std::getenv("LLAMA_MTP_FAST_GAP");
+        return value == nullptr || std::strcmp(value, "0") != 0;
+    }();
+    if (mtp_fast_gap && backend_cpu != nullptr && n_threads > 1 &&
+            model.arch == LLM_ARCH_QWEN4EXP && cparams.embeddings_nextn) {
+        int64_t n_elements = 0;
+        bool small_gathers = true;
+        bool has_ple = false;
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            ggml_tensor * node = ggml_graph_node(gf, i);
+            if (node->op == GGML_OP_NONE || node->op == GGML_OP_VIEW ||
+                    node->op == GGML_OP_RESHAPE || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE ||
+                    ggml_backend_sched_get_tensor_backend(sched.get(), node) != backend_cpu) {
+                continue;
+            }
+            if (node->op != GGML_OP_GET_ROWS || ggml_nelements(node) > 65536 - n_elements) {
+                small_gathers = false;
+                break;
+            }
+            n_elements += ggml_nelements(node);
+            has_ple = has_ple || (node->src[0] != nullptr && node->src[0]->type == GGML_TYPE_IQ4_NL);
+        }
+        // Avoid waking a full CPU team for a few PLE rows between GPU splits.
+        if (small_gathers && has_ple) {
+            n_threads_cpu = 1;
+        }
+    }
+
     // set the number of threads for all the backends
     for (const auto & set_n_threads_fn : set_n_threads_fns) {
-        set_n_threads_fn.second(set_n_threads_fn.first, n_threads);
+        set_n_threads_fn.second(set_n_threads_fn.first,
+                set_n_threads_fn.first == backend_cpu ? n_threads_cpu : n_threads);
     }
 
     mmap_eviction_failed = false;

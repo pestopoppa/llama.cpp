@@ -1,6 +1,8 @@
 #include "unary.cuh"
 #include "mmvq.cuh"
 #include "convert.cuh"
+#include "mmq-q8-m1.cuh"
+#include "q8-preq-emit.cuh"
 
 static __device__ __forceinline__ float op_abs(float x) {
     return fabsf(x);
@@ -680,7 +682,9 @@ k_sigmoid_mul_strided_3d_vec4_f32(
         const int64_t              ne0_4,
         const int64_t              ne1,
         const int64_t              s1_4,
-        const int64_t              s2_4) {
+        const int64_t              s2_4,
+        int32_t * __restrict__     preq_aq,
+        float * __restrict__       preq_ad) {
     const int64_t idx4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (idx4 >= total4) {
         return;
@@ -698,6 +702,11 @@ k_sigmoid_mul_strided_3d_vec4_f32(
     out.z = op_sigmoid(g.z) * o.z;
     out.w = op_sigmoid(g.w) * o.w;
     ((float4 *) dst)[idx4] = out;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+    if (preq_aq != nullptr) {  // WAVE 7C-R3: host guarantees total4 % 64 == 0 (full waves) and contiguous dst
+        q8_preq_emit_8lane_f4(out, (int) (idx4 >> 3), (int) (idx4 & 7), preq_aq, preq_ad);
+    }
+#endif
 }
 
 static __global__ void __launch_bounds__(256, 4)
@@ -800,8 +809,21 @@ bool ggml_cuda_op_cont_sigmoid_mul(
         (((uintptr_t) gate_d) & 15u) == 0 && (((uintptr_t) other_d) & 15u) == 0 && (((uintptr_t) dst_d) & 15u) == 0) {
         const int64_t total4 = total >> 2;
         const dim3 grid((unsigned) ((total4 + 255) / 256), 1, 1);
+        // WAVE 7C-R3 (GGML_HIP_OUTPROJ_PREQ, default 1): single-token gate output -> also emit Q8_1 {aq, ad} for the
+        // following attn_output GEMV. The caller (ggml_cuda_try_fuse) keeps a fresh claim alive (src changed).
+        static const bool outproj_preq_on = [] {
+            const char * e = getenv("GGML_HIP_OUTPROJ_PREQ");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        int32_t * preq_aq = nullptr;
+        float *   preq_ad = nullptr;
+        if (outproj_preq_on && gate_v->ne[2] == 1 && (total & 1023) == 0 &&
+                !ggml_cuda_q8_m1_preq_claim(ctx, dst_d, (int) (total / 32), &preq_aq, &preq_ad)) {
+            preq_aq = nullptr;
+            preq_ad = nullptr;
+        }
         k_sigmoid_mul_strided_3d_vec4_f32<<<grid, 256, 0, stream>>>(
-            gate_d, other_d, dst_d, total4, ne0 >> 2, ne1, s1 >> 2, s2 >> 2);
+            gate_d, other_d, dst_d, total4, ne0 >> 2, ne1, s1 >> 2, s2 >> 2, preq_aq, preq_ad);
     } else {
         const dim3 grid((unsigned) ((total + 255) / 256), 1, 1);
         k_sigmoid_mul_strided_3d_f32<<<grid, 256, 0, stream>>>(

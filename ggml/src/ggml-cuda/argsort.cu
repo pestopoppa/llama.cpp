@@ -213,6 +213,68 @@ static __global__ void k_argsort_f32_i32(const float * x, int * dst, const int n
     }
 }
 
+// Wave 6C (GGML_HIP_Q4_WAVE6C, default 1): the kernel above re-reads both keys of every compare-exchange from global
+// memory (x_row[dst_row[...]]) after each of the log2(n)*(log2(n)+1)/2 barriers: a dependent LDS->global load chain
+// per stage. For the Qwen4 QSA top-k row (ncols_pad = 256, one block) that is 36 stages x ~0.5 us L2 latency = 18 us.
+// This variant stages the keys in LDS once and swaps (key, index) pairs, so every stage is LDS-only. Same network,
+// same comparisons (strict < / >, padding indices >= ncols sort last), hence bit-identical output.
+static bool argsort_wave6c_enabled() {
+    static const bool v = [] {
+        const char * e = getenv("GGML_HIP_Q4_WAVE6C");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return v;
+}
+
+template<ggml_sort_order order>
+static __global__ void k_argsort_f32_i32_lds(const float * x, int * dst, const int ncols, const int ncols_pad) {
+    const int col = threadIdx.x;
+    const int row = blockIdx.x;
+
+    if (col >= ncols_pad) {
+        return;
+    }
+
+    const float * x_row = x + int64_t(row) * ncols;
+    extern __shared__ int smem_argsort[];
+    int   * idx = smem_argsort;
+    float * key = (float *) (smem_argsort + ncols_pad);
+
+    idx[col] = col;
+    key[col] = col < ncols ? x_row[col] : 0.0f;
+
+    __syncthreads();
+
+    for (int k = 2; k <= ncols_pad; k *= 2) {
+        for (int j = k / 2; j > 0; j /= 2) {
+            const int ixj = col ^ j;
+            if (ixj > col) {
+                const int   ic = idx[col];
+                const int   ij = idx[ixj];
+                const float kc = key[col];
+                const float kj = key[ixj];
+                bool swap;
+                if ((col & k) == 0) {
+                    swap = ic >= ncols || (ij < ncols && (order == GGML_SORT_ORDER_ASC ? kc > kj : kc < kj));
+                } else {
+                    swap = ij >= ncols || (ic < ncols && (order == GGML_SORT_ORDER_ASC ? kc < kj : kc > kj));
+                }
+                if (swap) {
+                    idx[col] = ij;
+                    idx[ixj] = ic;
+                    key[col] = kj;
+                    key[ixj] = kc;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (col < ncols) {
+        dst[int64_t(row) * ncols + col] = idx[col];
+    }
+}
+
 static int next_power_of_2(int x) {
     int n = 1;
     while (n < x) {
@@ -235,7 +297,22 @@ void argsort_f32_i32_cuda_bitonic(const float *   x,
     const size_t shared_mem = ncols_pad * sizeof(int);
 
     // FIXME: this limit could be raised by ~2-4x on Ampere or newer
-    GGML_ASSERT(shared_mem <= ggml_cuda_info().devices[ggml_cuda_get_device()].smpb);
+    const size_t smpb = ggml_cuda_info().devices[ggml_cuda_get_device()].smpb;
+    GGML_ASSERT(shared_mem <= smpb);
+
+    // Wave 6C: LDS-staged keys (2x the shared memory); one thread per element, so at most 1024 columns
+    if (argsort_wave6c_enabled() && ncols_pad <= 1024 && 2*shared_mem <= smpb) {
+        if (order == GGML_SORT_ORDER_ASC) {
+            k_argsort_f32_i32_lds<GGML_SORT_ORDER_ASC>
+                <<<block_nums, block_dims, 2*shared_mem, stream>>>(x, dst, ncols, ncols_pad);
+        } else if (order == GGML_SORT_ORDER_DESC) {
+            k_argsort_f32_i32_lds<GGML_SORT_ORDER_DESC>
+                <<<block_nums, block_dims, 2*shared_mem, stream>>>(x, dst, ncols, ncols_pad);
+        } else {
+            GGML_ABORT("fatal error");
+        }
+        return;
+    }
 
     if (order == GGML_SORT_ORDER_ASC) {
         k_argsort_f32_i32<GGML_SORT_ORDER_ASC>
