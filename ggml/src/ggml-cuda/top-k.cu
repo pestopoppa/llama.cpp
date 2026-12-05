@@ -912,6 +912,221 @@ static void top_k_cand_w25c_cuda(ggml_cuda_pool & pool, const float * src, int *
 }
 #endif
 
+
+#if defined(GGML_USE_HIP)
+static bool top_k_prefill_w29e_enabled() {
+    static const bool enabled = [] {
+        const char * s = getenv("GGML_HIP_TOPK_PREFILL_W29E");
+        return s == nullptr || atoi(s) != 0;
+    }();
+    return enabled;
+}
+
+static __device__ __forceinline__ float4 top_k_w29e_load(const float * x, const int i, const int n) {
+    if (i + 3 < n && ((uintptr_t) (x + i) & 15u) == 0) {
+        return *reinterpret_cast<const float4 *>(x + i);
+    }
+    return make_float4(i < n ? x[i] : 0.0f, i + 1 < n ? x[i + 1] : 0.0f,
+                      i + 2 < n ? x[i + 2] : 0.0f, i + 3 < n ? x[i + 3] : 0.0f);
+}
+
+// Each thread scans a contiguous slice; only the four wave totals need extra LDS.
+template <int SHIFT, int BITS>
+static __device__ __forceinline__ void top_k_w29e_threshold(
+        int * hist, int * waves, uint32_t & prefix, int & remaining) {
+    constexpr int NT = 256;
+    constexpr int WS = ggml_cuda_get_physical_warp_size();
+    constexpr int NW = NT / WS;
+    constexpr int LOCAL = (1 << BITS) / NT;
+    const int t = threadIdx.x;
+    const int lane = t % WS;
+    const int wave = t / WS;
+    const uint32_t old_prefix = prefix;
+    const int old_remaining = remaining;
+    int count = 0;
+#pragma unroll
+    for (int j = 0; j < LOCAL; ++j) {
+        count += hist[t * LOCAL + j];
+    }
+    int suffix = count;
+#pragma unroll
+    for (int off = 1; off < WS; off *= 2) {
+        const int other = __shfl_down(suffix, off, WS);
+        if (lane + off < WS) {
+            suffix += other;
+        }
+    }
+    if (lane == 0) {
+        waves[wave] = suffix;
+    }
+    __syncthreads();
+    int above = suffix - count;
+#pragma unroll
+    for (int w = 0; w < NW; ++w) {
+        if (w > wave) {
+            above += waves[w];
+        }
+    }
+#pragma unroll
+    for (int j = LOCAL - 1; j >= 0; --j) {
+        const int bin = t * LOCAL + j;
+        const int n = hist[bin];
+        if (above < old_remaining && above + n >= old_remaining) {
+            prefix = old_prefix | ((uint32_t) bin << SHIFT);
+            remaining = old_remaining - above;
+        }
+        above += n;
+    }
+    __syncthreads();
+}
+
+static __global__ void __launch_bounds__(256) k_top_k_prefill_w29e(
+        const float * __restrict__ src, int * __restrict__ dst,
+        uint32_t * __restrict__ candidates, const int ncols, const int k) {
+    constexpr int NT = 256;
+    constexpr int WS = ggml_cuda_get_physical_warp_size();
+    constexpr int NW = NT / WS;
+    __shared__ int hist[4096];
+    __shared__ int waves[NW];
+    __shared__ uint32_t prefix;
+    __shared__ int remaining;
+    __shared__ int candidate_count;
+    const int t = threadIdx.x;
+    const float * x = src + (size_t) blockIdx.x * ncols;
+    int * y = dst + (size_t) blockIdx.x * k;
+    uint32_t * keys = candidates + (size_t) blockIdx.x * ncols;
+    if (t == 0) {
+        prefix = 0;
+        remaining = k;
+        candidate_count = 0;
+    }
+    for (int b = t; b < 4096; b += NT) {
+        hist[b] = 0;
+    }
+    __syncthreads();
+    for (int64_t base = 0; base < ncols; base += 4 * NT) {
+        const int64_t i = base + 4 * t;
+        const float4 v = top_k_w29e_load(x, (int) min(i, (int64_t) ncols), ncols);
+        const uint32_t key[4] = { top_k_radix_key(v.x), top_k_radix_key(v.y),
+                                  top_k_radix_key(v.z), top_k_radix_key(v.w) };
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            top_k_w25c_hist_add(hist, i + j < ncols ? (int) (key[j] >> 20) : -1);
+        }
+    }
+    __syncthreads();
+    top_k_w29e_threshold<20, 12>(hist, waves, prefix, remaining);
+    const uint32_t initial_prefix = prefix;
+    const bool whole_bucket = hist[initial_prefix >> 20] == remaining;
+    if (!whole_bucket) {
+        // Compact only the boundary bucket; the scratch row cannot overflow, even for all-equal inputs.
+        for (int64_t base = 0; base < ncols; base += 4 * NT) {
+            const int64_t i = base + 4 * t;
+            const float4 v = top_k_w29e_load(x, (int) min(i, (int64_t) ncols), ncols);
+            const uint32_t key[4] = { top_k_radix_key(v.x), top_k_radix_key(v.y),
+                                      top_k_radix_key(v.z), top_k_radix_key(v.w) };
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const bool take = i + j < ncols && (key[j] & 0xfff00000u) == initial_prefix;
+                const int at = top_k_w25c_reserve(&candidate_count, take);
+                if (take) {
+                    keys[at] = key[j];
+                }
+            }
+        }
+        __syncthreads();
+        for (int shift = 10; shift >= 0; shift -= 10) {
+            for (int b = t; b < 1024; b += NT) {
+                hist[b] = 0;
+            }
+            __syncthreads();
+            const uint32_t selected = prefix;
+            const uint32_t mask = shift == 10 ? 0xfff00000u : 0xfffffc00u;
+            for (int64_t base = 0; base < candidate_count; base += NT) {
+                const int64_t i = base + t;
+                const uint32_t key = i < candidate_count ? keys[i] : 0;
+                const int bin = i < candidate_count && (key & mask) == selected ? (int) ((key >> shift) & 1023) : -1;
+                top_k_w25c_hist_add(hist, bin);
+            }
+            __syncthreads();
+            if (shift == 10) {
+                top_k_w29e_threshold<10, 10>(hist, waves, prefix, remaining);
+            } else {
+                top_k_w29e_threshold<0, 10>(hist, waves, prefix, remaining);
+            }
+        }
+    }
+    const uint32_t threshold = prefix;
+    const int ties = whole_bucket ? 0 : remaining;
+    int gt_cursor = 0;
+    int eq_cursor = 0;
+    // Ordered block scans make cutoff ties select the lowest column indices.
+    for (int64_t base = 0; base < ncols; base += 4 * NT) {
+        const int64_t i = base + 4 * t;
+        const float4 v = top_k_w29e_load(x, (int) min(i, (int64_t) ncols), ncols);
+        const uint32_t key[4] = { top_k_radix_key(v.x), top_k_radix_key(v.y),
+                                  top_k_radix_key(v.z), top_k_radix_key(v.w) };
+        unsigned count = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            count += i + j < ncols ? (key[j] > threshold || (whole_bucket && key[j] == threshold) ? 1u :
+                                      (key[j] == threshold ? 65536u : 0u)) : 0u;
+        }
+        unsigned scan = count;
+#pragma unroll
+        for (int off = 1; off < WS; off *= 2) {
+            const unsigned other = __shfl_up(scan, off, WS);
+            if (t % WS >= off) {
+                scan += other;
+            }
+        }
+        if (t % WS == WS - 1) {
+            waves[t / WS] = (int) scan;
+        }
+        __syncthreads();
+        unsigned before = scan - count;
+        unsigned total = 0;
+#pragma unroll
+        for (int w = 0; w < NW; ++w) {
+            const unsigned n = (unsigned) waves[w];
+            if (w < t / WS) {
+                before += n;
+            }
+            total += n;
+        }
+        int gt = gt_cursor + (int) (before & 65535u);
+        int eq = eq_cursor + (int) (before >> 16);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (i + j < ncols && (key[j] > threshold || (whole_bucket && key[j] == threshold))) {
+                y[gt++] = (int) (i + j);
+            } else if (i + j < ncols && key[j] == threshold) {
+                if (eq < ties) {
+                    y[k - ties + eq] = (int) (i + j);
+                }
+                ++eq;
+            }
+        }
+        gt_cursor += (int) (total & 65535u);
+        eq_cursor += (int) (total >> 16);
+        __syncthreads();
+    }
+}
+
+static void top_k_prefill_w29e_cuda(ggml_cuda_pool & pool, const float * src, int * dst,
+                                   const int ncols, const int64_t nrows, const int k, cudaStream_t stream) {
+    // Bound scratch to 256 rows while keeping enough independent workgroups for MI210.
+    const int64_t batch = std::min(nrows, (int64_t) 256);
+    ggml_cuda_pool_alloc<uint32_t> candidates(pool, (size_t) batch * ncols);
+    for (int64_t row = 0; row < nrows; row += batch) {
+        const int rows = (int) std::min(batch, nrows - row);
+        k_top_k_prefill_w29e<<<rows, 256, 0, stream>>>(
+            src + row * ncols, dst + row * k, candidates.get(), ncols, k);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+#endif
+
 static void top_k_cand_exact_cuda(ggml_cuda_pool & pool, const float * src, int * dst,
                                   const int ncols, const int64_t nrows, const int k, cudaStream_t stream) {
 #if defined(GGML_USE_HIP)
@@ -1003,6 +1218,13 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         top_k_cand_exact_cuda(pool, src0_d, dst_d, (int) ncols, nrows, (int) k, stream);
         return;
     }
+#if defined(GGML_USE_HIP)
+    if (nrows > 32 && ncols >= 4096 && ncols <= INT32_MAX - 4 && k > 0 && k <= 4096 && k <= ncols &&
+        top_k_prefill_w29e_enabled()) {
+        top_k_prefill_w29e_cuda(pool, src0_d, dst_d, (int) ncols, nrows, (int) k, stream);
+        return;
+    }
+#endif
     if (ncols > 1024 && ggml_cuda_top_k_radix_enabled()) {
         top_k_radix_cuda(src0_d, dst_d, (int) ncols, nrows, (int) k, stream);
         return;

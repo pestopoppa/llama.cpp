@@ -204,6 +204,85 @@ static __global__ void ssm_conv_long_token_f32(const float * __restrict__ src0, 
     }
 }
 
+// [W29I-SSM-CONV-FAST] stage prefill tiles in registers before writing LDS.
+// Keep the original compute loop: full unrolling changes HIP FP contraction.
+template <bool apply_silu, size_t split_d_inner, size_t d_conv, int64_t split_n_t>
+__launch_bounds__(split_d_inner)
+static __global__ void ssm_conv_long_token_fast_f32(const float * __restrict__ src0, const float * __restrict__ src1,
+                                                    const float * __restrict__ bias,
+                                                    const int src0_nb0, const int src0_nb1, const int src0_nb2,
+                                                    const int src1_nb1, float * __restrict__ dst, const int dst_nb0,
+                                                    const int dst_nb1, const int dst_nb2, const int64_t n_t) {
+    constexpr int load_cols   = d_conv - 1 + split_n_t;
+    constexpr int total_elems = split_d_inner * load_cols;
+    constexpr int n_loads     = (total_elems + split_d_inner - 1) / split_d_inner;
+
+    const int tid  = threadIdx.x;
+    const int bidz = blockIdx.x;   // token chunk (fastest)
+    const int bidy = blockIdx.y;   // channel block
+    const int bidx = blockIdx.z;   // sequence
+
+    const float * x_block = (const float *) ((const char *) src0 + bidx * src0_nb2 + bidy * split_d_inner * src0_nb1 +
+                                             bidz * split_n_t * src0_nb0);
+    const float * w_block = (const float *) ((const char *) src1 + bidy * split_d_inner * src1_nb1);
+    float *       y_block =
+        (float *) ((char *) dst + bidx * dst_nb2 + bidz * split_n_t * dst_nb1 + bidy * split_d_inner * dst_nb0);
+
+    const int stride_x = src0_nb1 / sizeof(float);
+    const int stride_w = src1_nb1 / sizeof(float);
+    const int stride_y = dst_nb1 / sizeof(float);
+
+    const int64_t local_n_t = min(split_n_t, n_t - bidz * split_n_t);
+    const int valid_col = d_conv - 1 + local_n_t;
+    const int n_cols = load_cols;
+
+    __shared__ float smem[total_elems];
+
+    float stage[n_loads];
+#pragma unroll
+    for (int k = 0; k < n_loads; ++k) {
+        const int e   = k * split_d_inner + tid;
+        const int row = e / load_cols;
+        const int col = e - row * load_cols;
+        stage[k] = (e < total_elems && col < valid_col) ? x_block[row * stride_x + col] : 0.0f;
+    }
+
+    float w[d_conv];
+#pragma unroll
+    for (int j = 0; j < d_conv; j++) {
+        w[j] = w_block[tid * stride_w + j];
+    }
+    const float b = bias != nullptr ? bias[bidy * split_d_inner + tid] : 0.0f;
+
+#pragma unroll
+    for (int k = 0; k < n_loads; ++k) {
+        const int e = k * split_d_inner + tid;
+        if (e < total_elems) {
+            smem[e] = stage[k];
+        }
+    }
+    __syncthreads();
+
+    // Compute from shared memory
+    for (int64_t i = 0; i < local_n_t; i++) {
+        float sumf = 0.0f;
+#pragma unroll
+        for (size_t j = 0; j < d_conv; j++) {
+            sumf += smem[tid * n_cols + i + j] * w[j];
+        }
+        sumf += b;
+        y_block[i * stride_y + tid] = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
+    }
+}
+
+static bool ggml_cuda_ssm_conv_fast_w29i_enabled() {
+    static const bool on = []() {
+        const char * e = getenv("GGML_HIP_SSM_CONV_FAST_W29I");   // default ON; =0 -> original long-token kernel
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
 // [AK-DTREE-2] tree-verification SSM_CONV: token t's window is its d_conv-1 nearest ancestors (walking
 // parent links; conv history columns once the walk passes the root) then t. One thread per channel,
 // taps summed in the chain kernel's order. parent: I32 [n_t, n_s].
@@ -393,6 +472,12 @@ static void ssm_conv_f32_cuda(const float * src0, const float * src1, const floa
                                                                         src0_nb2, src1_nb1, dst, dst_nb0, dst_nb1, dst_nb2, n_t);
         } else {
             const int64_t split_n_t = 32;
+            if (ggml_cuda_ssm_conv_fast_w29i_enabled() && (n_t + split_n_t - 1) / split_n_t <= INT_MAX && n_s <= 65535) {
+                const dim3 fblocks((unsigned) ((n_t + split_n_t - 1) / split_n_t), (nr + threads - 1) / threads, n_s);
+                ssm_conv_long_token_fast_f32<apply_silu, threads, kNC, split_n_t><<<fblocks, threads, 0, stream>>>(
+                    src0, src1, bias, src0_nb0, src0_nb1, src0_nb2, src1_nb1, dst, dst_nb0, dst_nb1, dst_nb2, n_t);
+                return;
+            }
             dim3          blocks(n_s, (nr + threads - 1) / threads, (n_t + split_n_t - 1) / split_n_t);
             const size_t  smem_size = threads * (kNC - 1 + split_n_t) * sizeof(float);
             ssm_conv_long_token_f32<apply_silu, threads, kNC, split_n_t><<<blocks, threads, smem_size, stream>>>(

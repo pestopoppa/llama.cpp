@@ -36,6 +36,9 @@ struct llama_kv_cell_ext {
 class llama_kv_cells {
 public:
     void reset() {
+        qsa_dense_valid = false;
+        qsa_append_valid = false;
+        ++qsa_revision;
         for (uint32_t i = 0; i < pos.size(); ++i) {
             pos[i]   = -1;
             ext[i].reset();
@@ -162,6 +165,9 @@ public:
 
     // set the state of cells [i, i + other.pos.size()) (used for save/restore the state of the cells)
     void set(uint32_t i, const llama_kv_cells & other) {
+        qsa_dense_valid = false;
+        qsa_append_valid = false;
+        ++qsa_revision;
         assert(i + other.pos.size() <= pos.size());
 
         for (uint32_t j = 0; j < other.pos.size(); ++j) {
@@ -193,6 +199,9 @@ public:
 
     // set the state of cells [idxs[0], idxs[1], ..., idxs[idxs.size() - 1])
     void set(const std::vector<uint32_t> & idxs, const llama_kv_cells & other) {
+        qsa_dense_valid = false;
+        qsa_append_valid = false;
+        ++qsa_revision;
         assert(idxs.size() == other.pos.size());
 
         for (uint32_t j = 0; j < other.pos.size(); ++j) {
@@ -224,6 +233,9 @@ public:
 
     // clear a non-empty cell
     void rm(uint32_t i) {
+        qsa_dense_valid = false;
+        qsa_append_valid = false;
+        ++qsa_revision;
         assert(i < pos.size());
         assert(pos[i] != -1);
 
@@ -240,6 +252,9 @@ public:
     // note: call only if the cell has seq_id
     // return true if the cell becomes empty
     bool seq_rm(uint32_t i, llama_seq_id seq_id) {
+        qsa_dense_valid = false;
+        qsa_append_valid = false;
+        ++qsa_revision;
         assert(i < pos.size());
         assert(seq[i].test(seq_id));
         assert(pos[i] != -1);
@@ -263,6 +278,9 @@ public:
 
     // return true if the cell becomes empty (i.e. it did not contain seq_id before the call)
     bool seq_keep(uint32_t i, llama_seq_id seq_id) {
+        qsa_dense_valid = false;
+        qsa_append_valid = false;
+        ++qsa_revision;
         assert(i < pos.size());
 
         if (seq[i].test(seq_id)) {
@@ -362,6 +380,14 @@ public:
         assert(pos[i] != -1);
         assert(!seq[i].test(seq_id));
 
+        if (qsa_dense_valid && (i + 1 != qsa_dense_count || seq_id != qsa_dense_seq || seq[i].any())) {
+            qsa_dense_valid = false;
+        }
+        if (qsa_append_valid && (i + 1 != qsa_append_count || seq[i].any() ||
+            pos[i] != seq_pos_max(seq_id) + 1)) {
+            qsa_append_valid = false;
+            ++qsa_revision;
+        }
         seq[i].set(seq_id);
         seq_pos_inc(seq_id, pos[i]);
     }
@@ -448,6 +474,17 @@ public:
         assert(pos[i] == -1);
         assert(seq[i].none());
 
+        if (qsa_dense_valid && i == qsa_dense_count && p == (llama_pos) i) {
+            ++qsa_dense_count;
+        } else {
+            qsa_dense_valid = false;
+        }
+        if (qsa_append_valid && i == qsa_append_count) {
+            ++qsa_append_count;
+        } else {
+            qsa_append_valid = false;
+            ++qsa_revision;
+        }
         pos[i] = p;
 
         used.insert(i);
@@ -462,6 +499,9 @@ public:
     // sets "has_shift" to true
     // note: call only if the cell is not empty
     bool pos_add(uint32_t i, llama_pos d) {
+        qsa_dense_valid = false;
+        qsa_append_valid = false;
+        ++qsa_revision;
         assert(i < pos.size());
         assert(pos[i] != -1);
 
@@ -492,6 +532,9 @@ public:
     // sets "has_shift" to true
     // note: call only if the cell is not empty
     void mark_shift(uint32_t i, llama_pos d) {
+        qsa_dense_valid = false;
+        qsa_append_valid = false;
+        ++qsa_revision;
         assert(i < pos.size());
         assert(pos[i] != -1);
 
@@ -504,6 +547,9 @@ public:
     // sets "has_shift" to true
     // note: call only if the cell is not empty
     void pos_div(uint32_t i, int d) {
+        qsa_dense_valid = false;
+        qsa_append_valid = false;
+        ++qsa_revision;
         assert(i < pos.size());
         assert(pos[i] != -1);
 
@@ -519,7 +565,58 @@ public:
         has_shift = true;
     }
 
+    // A verified, single-sequence position == cell prefix; tail appends preserve the proof.
+    uint32_t qsa_dense_prefix(llama_seq_id seq_id) const {
+        if (qsa_dense_valid && qsa_dense_seq == seq_id && qsa_dense_count &&
+            seq[qsa_dense_count - 1].count() == 1 && seq[qsa_dense_count - 1].test(seq_id)) {
+            return qsa_dense_count;
+        }
+        const uint32_t n = get_used();
+        if (n == 0 || used_max_p1() != n) {
+            return 0;
+        }
+        for (uint32_t i = 0; i < n; ++i) {
+            if (pos[i] != (llama_pos) i || seq[i].count() != 1 || !seq[i].test(seq_id)) {
+                return 0;
+            }
+        }
+        qsa_dense_valid = true;
+        qsa_dense_seq = seq_id;
+        return qsa_dense_count = n;
+    }
+
+    uint64_t qsa_append_revision() const { return qsa_revision; }
+
+    uint32_t qsa_append_prefix() const {
+        if (qsa_append_valid) {
+            return qsa_append_count;
+        }
+        const uint32_t n = get_used();
+        if (!n || used_max_p1() != n || has_shift) {
+            return 0;
+        }
+        std::vector<llama_pos> next(LLAMA_MAX_SEQ, 0);
+        for (uint32_t j = 0; j < n; ++j) {
+            if (seq[j].count() != 1) {
+                return 0;
+            }
+            const auto id = seq_get(j);
+            if (pos[j] != next[id]++) {
+                return 0;
+            }
+        }
+        qsa_append_valid = true;
+        return qsa_append_count = n;
+    }
+
 private:
+    mutable bool qsa_append_valid = false;
+    mutable uint32_t qsa_append_count = 0;
+    uint64_t qsa_revision = 0;
+    mutable bool qsa_dense_valid = false;
+    mutable llama_seq_id qsa_dense_seq = -1;
+    mutable uint32_t qsa_dense_count = 0;
+
     bool has_shift = false;
 
     // set of indices of used cells (i.e. pos[i] != -1, allowed to not have any seq_id)

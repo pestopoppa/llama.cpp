@@ -855,6 +855,81 @@ k_rms_norm_mul_rope_multi_256(
     NO_DEVICE_CODE;
 #endif
 }
+
+// WAVE 30D (GGML_HIP_QSA_NORM_ROPE_W30D=1 default, =0 disables): head_dim=128 twin of the kernel above for the
+// Qwen4 QSA indexer q/k (idx_dim=128, n_rot=64), which the ne[0]==256 planner check used to reject (20 rms_norm_f32<256>
+// + 20 rope_multi launches/tok). Bit-exact vs rms_norm_f32<256,true> + rope_multi: thread t of warps 0/1 holds x[t] /
+// x[64+t] there too, warps 2/3 add 0.0f, and the DPP block reduce yields (sq0 + sq1) + 0; mean = sum / 128.
+template <int N_DIMS>
+static __global__ void __launch_bounds__(64, 8)
+k_rms_norm_mul_rope_multi_128(
+        const float * __restrict__   x,
+        const float * __restrict__   w,
+        float * __restrict__         dst,
+        const int64_t                s01,
+        const int64_t                s02,
+        const int64_t                s1,
+        const int64_t                s2,
+        const int                    ne02,
+        const float                  eps,
+        const int32_t * __restrict__ pos,
+        const float                  freq_scale,
+        const float                  ext_factor,
+        const float                  attn_factor,
+        const rope_corr_dims         corr_dims,
+        const float                  theta_scale,
+        const mrope_sections         sections,
+        const bool                   is_imrope) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+    const int i1   = (int) blockIdx.x;
+    const int i2   = (int) blockIdx.y;
+    const int lane = (int) threadIdx.x;
+
+    const float * x_row   = x   + (int64_t) i1 * s01 + (int64_t) i2 * s02;
+    float *       dst_row = dst + (int64_t) i1 * s1  + (int64_t) i2 * s2;
+
+    float v0 = x_row[lane +  0];
+    float v1 = x_row[lane + 64];
+
+    const float sq0 = warp_reduce_sum<64, false>(v0 * v0);
+    const float sq1 = warp_reduce_sum<64, false>(v1 * v1);
+    const float sq  = sq0 + sq1;
+    const float scale = rsqrtf(sq / 128.0f + eps);
+
+    v0 = v0 * scale * w[lane +  0];
+    v1 = v1 * scale * w[lane + 64];
+
+    if constexpr (N_DIMS == 64) {
+        const int i0 = 2 * (lane & 31);
+        float c, s;
+        rope_multi_cos_sin_f32(i0, i2, ne02, pos, freq_scale, ext_factor, attn_factor,
+                               corr_dims, theta_scale, sections, is_imrope, c, s);
+        const float vp = __shfl_xor(v0, 32, 64);
+        dst_row[lane +  0] = (lane < 32) ? (v0 * c - vp * s) : (vp * s + v0 * c);
+        dst_row[lane + 64] = v1;
+    } else {
+        static_assert(N_DIMS == 128, "N_DIMS must be 64 or 128");
+        const int i0 = 2 * lane;
+        float c, s;
+        rope_multi_cos_sin_f32(i0, i2, ne02, pos, freq_scale, ext_factor, attn_factor,
+                               corr_dims, theta_scale, sections, is_imrope, c, s);
+        dst_row[lane +  0] = v0 * c - v1 * s;
+        dst_row[lane + 64] = v0 * s + v1 * c;
+    }
+#else
+    GGML_UNUSED_VARS(x, w, dst, s01, s02, s1, s2, ne02, eps, pos, freq_scale, ext_factor, attn_factor,
+                     corr_dims, theta_scale, sections, is_imrope);
+    NO_DEVICE_CODE;
+#endif
+}
+
+static bool ggml_hip_qsa_norm_rope_w30d_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_HIP_QSA_NORM_ROPE_W30D");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
 #endif
 
 bool ggml_cuda_op_rms_norm_mul_rope_multi_256(
@@ -876,8 +951,12 @@ bool ggml_cuda_op_rms_norm_mul_rope_multi_256(
         pos_t->type != GGML_TYPE_I32) {
         return false;
     }
-    if (x->ne[0] != 256 || x->ne[3] != 1 || rope_node->ne[3] != 1 ||
-        !ggml_are_same_shape(x, rope_node) || w->ne[0] != 256 || ggml_nrows(w) != 1 || !ggml_is_contiguous(w)) {
+    const int64_t head_dim = x->ne[0];
+    if (head_dim != 256 && !(head_dim == 128 && ggml_hip_qsa_norm_rope_w30d_enabled())) {
+        return false;
+    }
+    if (x->ne[3] != 1 || rope_node->ne[3] != 1 ||
+        !ggml_are_same_shape(x, rope_node) || w->ne[0] != head_dim || ggml_nrows(w) != 1 || !ggml_is_contiguous(w)) {
         return false;
     }
     if (x->nb[0] != sizeof(float) || (x->nb[1] % sizeof(float)) != 0 || (x->nb[2] % sizeof(float)) != 0 ||
@@ -897,7 +976,7 @@ bool ggml_cuda_op_rms_norm_mul_rope_multi_256(
     const bool is_mrope  = (mode & GGML_ROPE_TYPE_MROPE) != 0;
     const bool is_imrope = mode == GGML_ROPE_TYPE_IMROPE;
     const bool is_vision = mode == GGML_ROPE_TYPE_VISION;
-    if (!is_mrope || is_vision || (n_dims != 64 && n_dims != 128 && n_dims != 256)) {
+    if (!is_mrope || is_vision || (n_dims != 64 && n_dims != 128 && n_dims != 256) || n_dims > head_dim) {
         return false;
     }
 
@@ -926,7 +1005,19 @@ bool ggml_cuda_op_rms_norm_mul_rope_multi_256(
     const dim3 block(64, 1, 1);
     cudaStream_t stream = ctx.stream();
 
-    if (n_dims == 64) {
+    if (head_dim == 128) {
+        if (n_dims == 64) {
+            k_rms_norm_mul_rope_multi_128<64><<<grid, block, 0, stream>>>(
+                (const float *) x->data, (const float *) w->data, (float *) rope_node->data,
+                s01, s02, s1, s2, (int) x->ne[2], eps, (const int32_t *) pos_t->data,
+                freq_scale, ext_factor, attn_factor, corr_dims, theta_scale, sections, is_imrope);
+        } else {
+            k_rms_norm_mul_rope_multi_128<128><<<grid, block, 0, stream>>>(
+                (const float *) x->data, (const float *) w->data, (float *) rope_node->data,
+                s01, s02, s1, s2, (int) x->ne[2], eps, (const int32_t *) pos_t->data,
+                freq_scale, ext_factor, attn_factor, corr_dims, theta_scale, sections, is_imrope);
+        }
+    } else if (n_dims == 64) {
         k_rms_norm_mul_rope_multi_256<64><<<grid, block, 0, stream>>>(
             (const float *) x->data, (const float *) w->data, (float *) rope_node->data,
             s01, s02, s1, s2, (int) x->ne[2], eps, (const int32_t *) pos_t->data,

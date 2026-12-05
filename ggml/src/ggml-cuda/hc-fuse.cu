@@ -4,6 +4,7 @@
 // sum over ne1 then / ne1).
 
 #include "hc-fuse.cuh"
+#include "convert.cuh"
 #include "norm.cuh"
 #include "mmq-q8-m1.cuh"
 #include "q8-preq-emit.cuh"
@@ -107,7 +108,8 @@ static __global__ void k_hc_combine(const float * __restrict__ res, const float 
 }
 
 // ---- mix tail: out[e,t] = (sum_h xn[e + h*E, t] * sigmoid(u[e + h*E, t])) / H
-static __global__ void k_hc_mix_tail(const float * __restrict__ xn, const float * __restrict__ u, float * __restrict__ out,
+template <typename U>
+static __global__ void k_hc_mix_tail(const float * __restrict__ xn, const U * __restrict__ u, float * __restrict__ out,
                                      const int64_t E, const int64_t H, const int64_t T) {
     const int64_t n = E * T;
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) blockDim.x * gridDim.x) {
@@ -116,7 +118,7 @@ static __global__ void k_hc_mix_tail(const float * __restrict__ xn, const float 
         float sum = 0.0f;
         for (int64_t h = 0; h < H; ++h) {
             const int64_t j = t * E * H + h * E + e;
-            sum += xn[j] * hc_sigmoid(u[j]);
+            sum += xn[j] * hc_sigmoid(ggml_cuda_cast<float>(u[j]));
         }
         out[i] = sum / (float) H;
     }
@@ -142,8 +144,14 @@ void ggml_cuda_hc_fuse_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst, c
         case HC_FUSE_MIX_TAIL: {
             const int64_t E = dst->ne[0], T = dst->ne[2];
             const int64_t H = ggml_nelements(an.a) / (E * T);
-            k_hc_mix_tail<<<hc_blocks(E * T), 256, 0, stream>>>((const float *) an.a->data, (const float *) an.b->data,
-                (float *) dst->data, E, H, T);
+            const auto seam = ctx.hc_bf16_seams.find(an.b);
+            if (seam != ctx.hc_bf16_seams.end() && seam->second) {
+                k_hc_mix_tail<<<hc_blocks(E * T), 256, 0, stream>>>((const float *) an.a->data, (const nv_bfloat16 *) an.b->data,
+                    (float *) dst->data, E, H, T);
+            } else {
+                k_hc_mix_tail<<<hc_blocks(E * T), 256, 0, stream>>>((const float *) an.a->data, (const float *) an.b->data,
+                    (float *) dst->data, E, H, T);
+            }
         } break;
         case HC_FUSE_RMS_GAMMA: {
             // the existing fused rms_norm*mul kernel, given views in the RMS_NORM layout: output [E,hc,T] contiguous is

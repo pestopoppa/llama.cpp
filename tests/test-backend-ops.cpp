@@ -9299,36 +9299,43 @@ struct test_concat_transpose_dim0 : public test_case {
     const ggml_type type;
     const int64_t n_seq;
     const int transposed;
+    const int64_t na; // a cols (dim 0)
+    const int64_t nc; // channels (dim 1)
+    const int64_t nb; // b cols (dim 0)
 
     std::string vars() override {
-        return VARS_TO_STR3(type, n_seq, transposed);
+        if (na == 3 && nc == 5 && nb == 7) {
+            return VARS_TO_STR3(type, n_seq, transposed);
+        }
+        return VARS_TO_STR6(type, n_seq, transposed, na, nc, nb);
     }
 
-    test_concat_transpose_dim0(ggml_type type = GGML_TYPE_F32, int64_t n_seq = 1, int transposed = 1)
-        : type(type), n_seq(n_seq), transposed(transposed) {}
+    test_concat_transpose_dim0(ggml_type type = GGML_TYPE_F32, int64_t n_seq = 1, int transposed = 1,
+                               int64_t na = 3, int64_t nc = 5, int64_t nb = 7)
+        : type(type), n_seq(n_seq), transposed(transposed), na(na), nc(nc), nb(nb) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = nullptr;
         if (transposed & 1) {
-            ggml_tensor * a_base = ggml_new_tensor_3d(ctx, type, 5, 3, n_seq);
+            ggml_tensor * a_base = ggml_new_tensor_3d(ctx, type, nc, na, n_seq);
             ggml_set_name(a_base, "a_base");
 
             a = ggml_transpose(ctx, a_base);
             ggml_set_name(a, "a_transposed");
         } else {
-            a = ggml_new_tensor_3d(ctx, type, 3, 5, n_seq);
+            a = ggml_new_tensor_3d(ctx, type, na, nc, n_seq);
             ggml_set_name(a, "a");
         }
 
         ggml_tensor * b = nullptr;
         if (transposed & 2) {
-            ggml_tensor * b_base = ggml_new_tensor_3d(ctx, type, 5, 7, n_seq);
+            ggml_tensor * b_base = ggml_new_tensor_3d(ctx, type, nc, nb, n_seq);
             ggml_set_name(b_base, "b_base");
 
             b = ggml_transpose(ctx, b_base);
             ggml_set_name(b, "b_transposed");
         } else {
-            b = ggml_new_tensor_3d(ctx, type, 7, 5, n_seq);
+            b = ggml_new_tensor_3d(ctx, type, nb, nc, n_seq);
             ggml_set_name(b, "b");
         }
 
@@ -15526,6 +15533,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_concat_transpose_dim0(GGML_TYPE_F16,  n_seq, transposed));
             test_cases.emplace_back(new test_concat_transpose_dim0(GGML_TYPE_BF16, n_seq, transposed));
         }
+    }
+    // Wave 29G: GDN conv-input shapes (state cols 3, b transposed) large enough to take the tiled dim-0 path,
+    // with partial 64x64 tiles on both axes
+    for (int64_t n_seq : {1, 2}) {
+        for (int64_t nb : {29, 64, 77, 200}) {
+            test_cases.emplace_back(new test_concat_transpose_dim0(GGML_TYPE_F32,  n_seq, 2, 3, 200, nb));
+            test_cases.emplace_back(new test_concat_transpose_dim0(GGML_TYPE_F16,  n_seq, 2, 3, 200, nb));
+        }
+        test_cases.emplace_back(new test_concat_transpose_dim0(GGML_TYPE_F32, n_seq, 3, 3, 130, 77));
+        test_cases.emplace_back(new test_concat_transpose_dim0(GGML_TYPE_I32, n_seq, 2, 3, 1024, 512));
     }
 
     for (ggml_sort_order order : {GGML_SORT_ORDER_ASC, GGML_SORT_ORDER_DESC}) {

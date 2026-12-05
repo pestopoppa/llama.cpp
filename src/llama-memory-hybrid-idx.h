@@ -112,6 +112,7 @@ public:
 
     // [TAG_QSA_IDXK_CACHE] nullptr unless LLAMA_QSA_IDXK_CACHE=1 and every precondition held at construction
     llama_qsa_idxk_store * get_idxk() const { return idxk.get(); }
+    uint64_t get_qsa_input_epoch() const { return qsa_input_epoch; }
     uint32_t get_indexer_top_k() const { return hparams_idx.indexer_top_k; }
 
 private:
@@ -128,6 +129,8 @@ private:
     llama_hparams hparams_idx;
 
     const std::unique_ptr<llama_kv_cache> mem_idx;
+
+    uint64_t qsa_input_epoch = 0;
 
     std::unique_ptr<llama_qsa_idxk_store> idxk;   // [TAG_QSA_IDXK_CACHE]
 };
@@ -183,15 +186,37 @@ public:
     // blk_bias asks for the bias per block instead: [n_blocks, n_tokens/ns, ns]
     // the caller then adds the attention mask, the only part of the bias that varies within a block
     // [TAG_QSA_IDXK_CACHE] blk_pos may hold only blocks [blk0, blk0 + blk_pos->ne[0]/(4*ns)) (default: all)
+    struct qsa_input_state {
+        const llama_memory_hybrid_idx * owner = nullptr;
+        uint64_t epoch = 0;
+        uint32_t n = 0;
+        uint32_t blk0 = 0;
+        uint32_t ratio = 0;
+        uint32_t s0 = 0;
+        std::vector<uint32_t> counts;
+        std::vector<uint64_t> revisions;
+        std::vector<llama_seq_id> seqs;
+        std::vector<llama_pos> queries;
+        std::vector<std::vector<int32_t>> filled;
+        std::vector<ggml_backend_input_range> ranges[4];
+        ggml_tensor * tensors[4] = {};
+        ggml_backend_buffer_t buffers[4] = {};
+        void * data[4] = {};
+        size_t bytes[4] = {};
+        int64_t ne[4][GGML_MAX_DIMS] = {};
+        size_t nb[4][GGML_MAX_DIMS] = {};
+    };
+
     void set_input_qsa(ggml_tensor * cell_blk, ggml_tensor * blk_cells, ggml_tensor * blk_pos,
                        ggml_tensor * bias, const llama_ubatch * ubatch, uint32_t ratio,
-                       bool blk_bias, uint32_t blk0 = 0) const;
+                       bool blk_bias, uint32_t blk0 = 0, qsa_input_state * input_state = nullptr) const;
 
     // [TAG_QSA_IDXK_CACHE] the pooled-key split for the current ubatch and ratio: blocks [0, c) come from
     // the persistent rows, blocks [c, n_blocks) are recomputed and written back. on == false: full recompute.
     struct idxk_plan {
         bool     on       = false;
         bool     batch    = false;   // a real ubatch (commit allowed), not the reservation context
+        std::vector<uint32_t> dense_ns;
         uint32_t c        = 0;
         uint32_t n_blocks = 0;
         uint32_t s0       = 0;
@@ -210,6 +235,8 @@ public:
     void idxk_mark_written(uint32_t ratio, uint32_t c, int32_t n_layers) const;
 
 private:
+    std::vector<uint32_t> qsa_dense_ns(const llama_ubatch & ub) const;
+
     const llama_memory_hybrid_idx * mem = nullptr;
 
     // streams per ubatch, read from the slot infos before ctx_idx takes them

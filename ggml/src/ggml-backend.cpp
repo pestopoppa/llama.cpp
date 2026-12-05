@@ -778,7 +778,59 @@ struct ggml_backend_sched_split {
     struct ggml_cgraph graph;
 };
 
+struct ggml_backend_input_dirty {
+    uint64_t version;
+    size_t offset;
+    size_t size;
+    const ggml_backend_input_range * ranges;
+    size_t count;
+};
+
+void ggml_backend_tensor_set_input_dirty(struct ggml_tensor * tensor, size_t offset, size_t size) {
+    GGML_ASSERT(tensor->op == GGML_OP_NONE && tensor->view_src == NULL && ggml_is_contiguous(tensor));
+    GGML_ASSERT(tensor->flags & GGML_TENSOR_FLAG_INPUT);
+    GGML_ASSERT(offset <= ggml_nbytes(tensor) && size <= ggml_nbytes(tensor) - offset);
+    static_assert(sizeof(ggml_backend_input_dirty) <= GGML_MAX_OP_PARAMS, "input dirty metadata");
+    ggml_backend_input_dirty dirty = {};
+    if (tensor->flags & GGML_TENSOR_FLAG_INPUT_INCREMENTAL) {
+        memcpy(&dirty, tensor->op_params, sizeof(dirty));
+    }
+    ++dirty.version;
+    dirty.offset = offset;
+    dirty.size = size;
+    dirty.ranges = nullptr;
+    dirty.count = 0;
+    memcpy(tensor->op_params, &dirty, sizeof(dirty));
+    tensor->flags |= GGML_TENSOR_FLAG_INPUT_INCREMENTAL;
+}
+
+void ggml_backend_tensor_set_input_dirty_ranges(struct ggml_tensor * tensor,
+        const ggml_backend_input_range * ranges, size_t count) {
+    GGML_ASSERT(!count || ranges);
+    for (size_t i = 0; i < count; ++i) {
+        GGML_ASSERT(ranges[i].offset <= ggml_nbytes(tensor) &&
+            ranges[i].size <= ggml_nbytes(tensor) - ranges[i].offset);
+    }
+    ggml_backend_tensor_set_input_dirty(tensor, 0, 0);
+    ggml_backend_input_dirty dirty;
+    memcpy(&dirty, tensor->op_params, sizeof(dirty));
+    dirty.ranges = ranges;
+    dirty.count = count;
+    memcpy(tensor->op_params, &dirty, sizeof(dirty));
+}
+
+struct ggml_backend_input_copy {
+    const void * src_data;
+    const void * dst_data;
+    ggml_backend_buffer_t src_buffer;
+    ggml_backend_buffer_t dst_buffer;
+    uint64_t version;
+};
+
+using ggml_backend_input_copies = std::unordered_map<const ggml_tensor *, ggml_backend_input_copy>;
+
 struct ggml_backend_sched {
+    ggml_backend_input_copies * incremental_inputs;
     bool is_reset; // true if the scheduler has been reset since the last graph split
     bool is_alloc;
 
@@ -1386,7 +1438,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                         for (int c = 0; c < sched->n_copies; c++) {
                             struct ggml_tensor * tensor_copy = ggml_dup_tensor_layout(sched->ctx, src);
                             ggml_format_name(tensor_copy, "%s#%s#%d", ggml_backend_name(backend), src->name, c);
-                            if (sched->n_copies > 1) {
+                            if (sched->n_copies > 1 || (src->flags & GGML_TENSOR_FLAG_INPUT_INCREMENTAL)) {
                                 ggml_set_input(tensor_copy);
                                 ggml_set_output(tensor_copy); // prevent ggml-alloc from overwriting the tensor
                             }
@@ -1694,6 +1746,31 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
                 *split_backend_synced = true;
             }
         }
+        if (sched->n_copies == 1 && (input->flags & GGML_TENSOR_FLAG_INPUT_INCREMENTAL)) {
+            ggml_backend_input_dirty dirty;
+            memcpy(&dirty, input->op_params, sizeof(dirty));
+            auto & previous = (*sched->incremental_inputs)[input_cpy];
+            const bool matches = previous.version != 0 && previous.src_data == input->data &&
+                previous.dst_data == input_cpy->data && previous.src_buffer == input->buffer &&
+                previous.dst_buffer == input_cpy->buffer;
+            const bool current = matches && previous.version == dirty.version;
+            const bool partial = matches && previous.version + 1 == dirty.version;
+            const size_t offset = partial ? dirty.offset : 0;
+            const size_t size = partial ? dirty.size : ggml_nbytes(input);
+            if (!current && partial && dirty.ranges) {
+                for (size_t i = 0; i < dirty.count; ++i) {
+                    const auto & range = dirty.ranges[i];
+                    if (range.size) {
+                        ggml_backend_tensor_set(input_cpy, (const char *) input->data + range.offset,
+                                range.offset, range.size);
+                    }
+                }
+            } else if (!current && size) {
+                ggml_backend_tensor_set(input_cpy, (const char *) input->data + offset, offset, size);
+            }
+            previous = { input->data, input_cpy->data, input->buffer, input_cpy->buffer, dirty.version };
+            return;
+        }
         // WAVE 19C-1: when host->device cpy_tensor_async stages input->data into a pinned ring synchronously before
         // returning, enqueue all input DMAs onto split_backend's stream without per-tensor hipStreamSynchronize stalls.
         ggml_backend_buffer_t in_buf = input->view_src ? input->view_src->buffer : input->buffer;
@@ -1892,6 +1969,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
     GGML_ASSERT(ggml_backend_dev_type(ggml_backend_get_device(backends[n_backends - 1])) == GGML_BACKEND_DEVICE_TYPE_CPU);
 
     struct ggml_backend_sched * sched = (ggml_backend_sched *) calloc(1, sizeof(struct ggml_backend_sched));
+    sched->incremental_inputs = new ggml_backend_input_copies;
 
     const char * GGML_SCHED_DEBUG = getenv("GGML_SCHED_DEBUG");
     sched->debug = GGML_SCHED_DEBUG ? atoi(GGML_SCHED_DEBUG) : 0;
@@ -1972,11 +2050,13 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     free(sched->context_buffer);
     free(sched->graph.nodes);
     free(sched->graph.leafs);
+    delete sched->incremental_inputs;
     free(sched);
 }
 
 void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
+    sched->incremental_inputs->clear();
     // reset state for the next run
     if (!sched->is_reset) {
         ggml_hash_set_reset(&sched->hash_set);
@@ -2023,6 +2103,7 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     GGML_ASSERT((int)sched->hash_set.size >= graph->n_nodes + graph->n_leafs);
     GGML_ASSERT(!sched->is_alloc);
 
+    sched->incremental_inputs->clear();
     sched->cur_copy = sched->next_copy;
     sched->next_copy = (sched->next_copy + 1) % sched->n_copies;
 

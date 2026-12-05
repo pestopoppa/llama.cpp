@@ -5,6 +5,18 @@
 
 #include <cstdint>
 
+bool ggml_cuda_bf16_seam_w29d_enabled() {
+#if defined(GGML_USE_HIP)
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_HIP_BF16_SEAM_W29D");
+        return !e || atoi(e) != 0;
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
 #define CUDA_Q8_0_NE_ALIGN 2048
 
 template <int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
@@ -703,8 +715,47 @@ static void convert_unary_cuda(const void * vx, dst_t * y,
         (vx, y, ne00, ne01, ne0203, ne02_fdv, s01, s02, s03);
 }
 
+struct alignas(8) bf16_seam_vec4 {
+    nv_bfloat16 x, y, z, w;
+};
+
+// Keep the scalar conversion intrinsics, including their NaN and tie rounding.
+template <bool to_bf16>
+static __global__ void convert_bf16_seam_vec4(const void * __restrict__ vx, void * __restrict__ vy, int64_t k) {
+    const int64_t i = 4 * ((int64_t) blockIdx.x * blockDim.x + threadIdx.x);
+    if (i + 3 < k) {
+        if constexpr (to_bf16) {
+            const float4 v = ((const float4 *) vx)[i / 4];
+            const bf16_seam_vec4 r = { ggml_cuda_cast<nv_bfloat16>(v.x), ggml_cuda_cast<nv_bfloat16>(v.y),
+                                      ggml_cuda_cast<nv_bfloat16>(v.z), ggml_cuda_cast<nv_bfloat16>(v.w) };
+            ((bf16_seam_vec4 *) vy)[i / 4] = r;
+        } else {
+            const bf16_seam_vec4 v = ((const bf16_seam_vec4 *) vx)[i / 4];
+            ((float4 *) vy)[i / 4] = make_float4(ggml_cuda_cast<float>(v.x), ggml_cuda_cast<float>(v.y),
+                                                ggml_cuda_cast<float>(v.z), ggml_cuda_cast<float>(v.w));
+        }
+    } else {
+        for (int64_t j = i; j < k; ++j) {
+            if constexpr (to_bf16) {
+                ((nv_bfloat16 *) vy)[j] = ggml_cuda_cast<nv_bfloat16>(((const float *) vx)[j]);
+            } else {
+                ((float *) vy)[j] = ggml_cuda_cast<float>(((const nv_bfloat16 *) vx)[j]);
+            }
+        }
+    }
+}
+
 template <typename src_t, typename dst_t>
 static void convert_unary_cont_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    if constexpr ((std::is_same_v<src_t, float> && std::is_same_v<dst_t, nv_bfloat16>) ||
+                  (std::is_same_v<src_t, nv_bfloat16> && std::is_same_v<dst_t, float>)) {
+        if (ggml_cuda_bf16_seam_w29d_enabled() && k > 0 &&
+            (uintptr_t) vx % (4 * sizeof(src_t)) == 0 && (uintptr_t) y % (4 * sizeof(dst_t)) == 0) {
+            const int64_t blocks = (k + 4 * CUDA_DEQUANTIZE_BLOCK_SIZE - 1) / (4 * CUDA_DEQUANTIZE_BLOCK_SIZE);
+            convert_bf16_seam_vec4<std::is_same_v<dst_t, nv_bfloat16>><<<blocks, CUDA_DEQUANTIZE_BLOCK_SIZE, 0, stream>>>(vx, y, k);
+            return;
+        }
+    }
     convert_unary_cuda<src_t>(vx, y, k, 1, 1, 1, k, k, k, stream);
 }
 

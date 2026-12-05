@@ -10,6 +10,8 @@
 //      full recompute, across thread counts and after the cache content was produced by an earlier step.
 
 #include "../src/llama-qsa-idxk-cache.h"
+#include "../src/llama-kv-cells.h"
+#include "../ggml/src/ggml-backend-impl.h"
 
 #include "ggml.h"
 #include "ggml-cpu.h"
@@ -133,6 +135,329 @@ static std::vector<std::pair<llama_pos, int32_t>> run(llama_pos p0, int n, int32
     std::vector<std::pair<llama_pos, int32_t>> v;
     for (int i = 0; i < n; ++i) v.push_back({ p0 + i, t0 + i });
     return v;
+}
+
+
+static void test_multiseq_input() {
+    for (uint32_t np : { 2u, 4u, 8u, 16u }) {
+        for (bool unified : { false, true }) {
+            for (uint32_t total : { 32768u, 65536u, 131072u, 262144u }) {
+                const uint32_t ns = unified ? 1 : np, nt = unified ? np : 1;
+                const uint32_t nk = total/ns, r = 4, nb = nk/r;
+                for (uint32_t stream = 0; stream < ns; ++stream) {
+                    llama_kv_cells cells;
+                    cells.resize(nk);
+                    std::vector<llama_pos> pos(nk, -1), q(nt), old_q;
+                    std::vector<int32_t> cb(nk), bc(nk), filled, ref_bc(nk), ref_filled(nb), ref_cb(nk);
+                    std::vector<float> bias(nt*nb), ref_bias(nt*nb);
+                    // Unequal sequence lengths expose repeated-position gather and bias semantics.
+                    std::vector<uint32_t> lengths(nt);
+                    uint32_t n = 0;
+                    for (uint32_t t = 0; t < nt; ++t) {
+                        lengths[t] = nk/nt - 64 - 2*t;
+                        for (uint32_t j = 0; j < lengths[t]; ++j) {
+                            pos[n] = j;
+                            cells.pos_set(n, j);
+                            cells.seq_add(n++, stream*nt + t);
+                        }
+                        q[t] = lengths[t] - 1;
+                    }
+                    CHECK(cells.qsa_append_prefix() == n);
+                    const auto revision = cells.qsa_append_revision();
+                    for (uint32_t step = 0; step < 20; ++step) {
+                        const uint32_t old_n = step ? n : 0;
+                        if (step) {
+                            old_q = q;
+                            for (uint32_t t = 0; t < nt; ++t) {
+                                pos[n] = ++q[t];
+                                cells.pos_set(n, q[t]);
+                                cells.seq_add(n++, stream*nt + t);
+                            }
+                            CHECK(cells.qsa_append_revision() == revision);
+                            CHECK(cells.qsa_append_prefix() == n);
+                        }
+                        size_t reads = 0;
+                        std::vector<std::pair<size_t, size_t>> dirty;
+                        llama_qsa_append_input(r, nk, n, old_n, q, old_q, filled,
+                            [&](uint32_t j) { ++reads; return pos[j]; },
+                            [&](size_t k, size_t j) { dirty.push_back({k, j}); }, cb.data(), bc.data(), bias.data());
+                        CHECK(!step || reads <= nt*(nt + 1));
+                        CHECK(llama_qsa_idxk_map(r, nb, pos.data(), nk, ref_bc.data(), ref_filled.data()));
+                        for (uint32_t j = 0; j < nk; ++j) { ref_cb[j] = pos[j] < 0 ? 0 : pos[j]/r; }
+                        for (uint32_t t = 0; t < nt; ++t) {
+                            const uint32_t tail = (q[t] + 1)/r;
+                            for (uint32_t b = 0; b < nb; ++b) {
+                                ref_bias[t*nb + b] = b >= tail ? 1e9f : (ref_filled[b] < (int32_t) r ? -INFINITY : 0.0f);
+                            }
+                        }
+                        CHECK(cb == ref_cb && bc == ref_bc && filled == ref_filled);
+                        CHECK(memcmp(bias.data(), ref_bias.data(), bias.size()*sizeof(float)) == 0);
+                        if (step) { CHECK(dirty.size() <= 2*nt + nt*(nt + 1)); }
+                    }
+                    const auto original = cells;
+                    cells.seq_rm(0, stream*nt);
+                    CHECK(cells.qsa_append_revision() != revision && cells.qsa_append_prefix() == 0);
+                    cells = original;
+                    cells.seq_add(0, 100);
+                    CHECK(cells.qsa_append_revision() != revision && cells.qsa_append_prefix() == 0);
+                    cells = original;
+                    cells.pos_add(0, 1);
+                    CHECK(cells.qsa_append_revision() != revision && cells.qsa_append_prefix() == 0);
+                    cells = original;
+                    cells.mark_shift(0, 1);
+                    CHECK(cells.qsa_append_revision() != revision && cells.qsa_append_prefix() == 0);
+                    cells = original;
+                    cells.rm(n - 1);
+                    CHECK(cells.qsa_append_revision() != revision);
+                    cells.reset();
+                    CHECK(cells.qsa_append_prefix() == 0);
+                }
+            }
+        }
+    }
+    printf("multi-sequence inputs: np=2/4/8/16, unified/separate, byte exact through 256k total cells\n");
+}
+
+static void test_dense_input() {
+    for (uint32_t r : { 1u, 2u, 4u, 7u, 16u }) {
+        const uint32_t nk = 259, nb = (nk + r - 1)/r;
+        std::vector<int32_t> cb(nk), bc(r*nb), bp(4*nb), reference(r*nb), filled(nb);
+        std::vector<float> bias(nb);
+        std::vector<llama_pos> pos(nk, -1);
+        llama_qsa_idxk_validity v, full;
+        v.r = full.r = r;
+        for (uint32_t n = 1; n <= nk; ++n) {
+            pos[n - 1] = n - 1;
+            const bool append = n > 1;
+            llama_qsa_dense_input(r, nk, n, 0, nb, append, cb.data(), bc.data(), bp.data(), bias.data());
+            CHECK(llama_qsa_idxk_map(r, nb, pos.data(), nk, reference.data(), filled.data()));
+            CHECK(bc == reference);
+            for (uint32_t j = 0; j < nk; ++j) CHECK(cb[j] == (j < n ? (int32_t) (j/r) : 0));
+            const uint32_t tail_start = n/r*r;
+            for (uint32_t b = 0; b < nb; ++b) {
+                const float expected = b*r >= tail_start ? 1e9f : (filled[b] < (int32_t) r ? -INFINITY : 0.0f);
+                CHECK(memcmp(&expected, &bias[b], sizeof(float)) == 0);
+                for (uint32_t sec = 0; sec < 4; ++sec) CHECK(bp[sec*nb + b] == (int32_t) (b*r));
+            }
+            v.on_write(n - 1);
+            full.on_write(n - 1);
+            CHECK(v.n_reusable(reference.data(), filled.data(), nb) == full.n_reusable(reference.data(), filled.data(), nb));
+            v.commit_dense(n, n - 1);
+            full.commit(reference.data(), filled.data(), nb, n - 1);
+            CHECK(v.n_valid == full.n_valid && v.cells == full.cells);
+        }
+        // Rollback and switching from a noncanonical map cannot retain canonical validity.
+        v.on_write(13);
+        CHECK(v.n_valid == 13/r);
+        v.reset();
+        CHECK(!v.dense && v.n_valid == 0);
+        v.commit(reference.data(), filled.data(), nb, nk - 1);
+        CHECK(!v.dense);
+        v.commit_dense(23, 22);
+        for (size_t j = 0; j < v.cells.size(); ++j) CHECK(v.cells[j] == (int32_t) j);
+        // Split position rows use their own packed stride, including at a changed split.
+        const uint32_t b0 = nb/2, np = nb - b0;
+        std::fill(bp.begin(), bp.end(), -999);
+        llama_qsa_dense_input(r, nk, 23, b0, np, false, nullptr, nullptr, bp.data(), nullptr);
+        for (uint32_t sec = 0; sec < 4; ++sec)
+            for (uint32_t b = 0; b < np; ++b) CHECK(bp[sec*np + b] == (int32_t) ((b0 + b)*r));
+        CHECK(bp[4*np] == -999);
+    }
+    // Large padded windows: compare every byte after one incremental decode step.
+    for (uint32_t nk : { 32768u, 131072u, 1048576u }) {
+        const uint32_t r = 4, nb = nk/r, n = nk - 7;
+        std::vector<int32_t> cb(nk), bc(nk), bp(4*nb), cb_full(nk), bc_full(nk), bp_full(4*nb);
+        std::vector<float> bias(nb), bias_full(nb);
+        llama_qsa_dense_input(r, nk, n, 0, nb, false, cb.data(), bc.data(), bp.data(), bias.data());
+        llama_qsa_dense_input(r, nk, n + 1, 0, nb, true, cb.data(), bc.data(), bp.data(), bias.data());
+        llama_qsa_dense_input(r, nk, n + 1, 0, nb, false, cb_full.data(), bc_full.data(), bp_full.data(), bias_full.data());
+        CHECK(cb == cb_full && bc == bc_full && bp == bp_full && bias == bias_full);
+    }
+    printf("incremental dense inputs: exact through 1M cells\n");
+}
+
+static void test_dense_cells() {
+    llama_kv_cells c;
+    c.resize(64);
+    auto append = [&](uint32_t i, llama_seq_id seq = 0) {
+        c.pos_set(i, i);
+        c.seq_add(i, seq);
+    };
+    for (uint32_t n = 1; n <= 40; ++n) {
+        append(n - 1);
+        CHECK(c.qsa_dense_prefix(0) == n);
+    }
+    auto original = c;
+    c.seq_add(2, 1);
+    CHECK(c.qsa_dense_prefix(0) == 0);
+    c.seq_rm(2, 1);
+    CHECK(c.qsa_dense_prefix(0) == 40);
+    c.rm(10);
+    CHECK(c.qsa_dense_prefix(0) == 0);
+    append(10);
+    CHECK(c.qsa_dense_prefix(0) == 40);
+    c.pos_add(3, 10);
+    CHECK(c.qsa_dense_prefix(0) == 0);
+    c = original;
+    c.pos_div(3, 2);
+    CHECK(c.qsa_dense_prefix(0) == 0);
+    c = original;
+    c.seq_keep(3, 1);
+    CHECK(c.qsa_dense_prefix(0) == 0);
+    c = original;
+    c.seq_rm(39, 0);
+    CHECK(c.qsa_dense_prefix(0) == 39);
+    append(39, 1);
+    CHECK(c.qsa_dense_prefix(0) == 0);
+    c = original;
+    llama_kv_cells other;
+    other.resize(1);
+    other.pos_set(0, 7);
+    other.seq_add(0, 0);
+    c.set(2, other);
+    CHECK(c.qsa_dense_prefix(0) == 0);
+    c = original;
+    c.set(std::vector<uint32_t>{ 2 }, other);
+    CHECK(c.qsa_dense_prefix(0) == 0);
+    c.reset();
+    CHECK(c.qsa_dense_prefix(0) == 0);
+    append(0);
+    CHECK(c.qsa_dense_prefix(0) == 1);
+    c.resize(16);
+    CHECK(c.qsa_dense_prefix(0) == 0);
+    printf("canonical cell proof: mutation invalidation passed\n");
+}
+
+// A CPU-backed device with a distinct buffer type exercises real scheduler copies without a GPU.
+static ggml_backend_buffer_type test_buft;
+static size_t test_uploaded = 0;
+static void (*test_cpu_set)(ggml_backend_buffer_t, ggml_tensor *, const void *, size_t, size_t);
+
+static void test_counted_set(ggml_backend_buffer_t buffer, ggml_tensor * t, const void * data, size_t off, size_t size) {
+    test_uploaded += size;
+    test_cpu_set(buffer, t, data, off, size);
+}
+
+static ggml_backend_buffer_t test_alloc(ggml_backend_buffer_type_t buft, size_t size) {
+    auto * buffer = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+    test_cpu_set = buffer->iface.set_tensor;
+    buffer->iface.set_tensor = test_counted_set;
+    buffer->buft = buft;
+    return buffer;
+}
+
+static bool test_supports_buft(ggml_backend_dev_t, ggml_backend_buffer_type_t buft) {
+    return buft == &test_buft;
+}
+
+static ggml_backend_buffer_type_t test_get_buft(ggml_backend_dev_t) { return &test_buft; }
+
+static void test_incremental_upload() {
+    auto * host = ggml_backend_cpu_init();
+    auto * device = ggml_backend_cpu_init();
+    ggml_backend_device dev = *device->device;
+    test_buft = *ggml_backend_cpu_buffer_type();
+    test_buft.iface.alloc_buffer = test_alloc;
+    test_buft.device = &dev;
+    dev.iface.supports_buft = test_supports_buft;
+    dev.iface.get_buffer_type = test_get_buft;
+    device->device = &dev;
+    ggml_backend_t backends[] = { device, host };
+    ggml_backend_buffer_type_t bufts[] = { &test_buft, ggml_backend_cpu_buffer_type() };
+    auto * sched = ggml_backend_sched_new(backends, bufts, 2, 128, false, false);
+    ggml_init_params ip = { 16*ggml_tensor_overhead() + ggml_graph_overhead_custom(128, false), nullptr, true };
+    auto * ctx = ggml_init(ip);
+    auto * input = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1024);
+    ggml_set_input(input);
+    ggml_backend_tensor_set_input_dirty(input, 0, ggml_nbytes(input));
+    auto * host_buffer = ggml_backend_alloc_ctx_tensors(ctx, host);
+    auto * output = ggml_scale(ctx, input, 2.0f);
+    ggml_set_output(output);
+    auto * graph = ggml_new_graph_custom(ctx, 128, false);
+    ggml_build_forward_expand(graph, output);
+    ggml_backend_sched_set_tensor_backend(sched, output, device);
+    CHECK(ggml_backend_sched_alloc_graph(sched, graph));
+    std::vector<float> values(1024, 3.0f), result(1024);
+    int step = 0;
+    auto run = [&](size_t expected_bytes) {
+        ++step;
+        test_uploaded = 0;
+        CHECK(ggml_backend_sched_graph_compute(sched, graph) == GGML_STATUS_SUCCESS);
+        if (test_uploaded != expected_bytes) {
+            fprintf(stderr, "scheduler step %d: uploaded %zu, expected %zu\n", step, test_uploaded, expected_bytes);
+        }
+        CHECK(test_uploaded == expected_bytes);
+        ggml_backend_tensor_get(output, result.data(), 0, ggml_nbytes(output));
+        for (size_t j = 0; j < values.size(); ++j) CHECK(result[j] == 2*values[j]);
+    };
+    ggml_backend_tensor_set(input, values.data(), 0, ggml_nbytes(input));
+    run(4096);
+    values[1000] = 9;
+    ggml_backend_tensor_set(input, &values[1000], 4000, 4);
+    ggml_backend_tensor_set_input_dirty(input, 4000, 4);
+    run(4);
+    ggml_backend_tensor_set_input_dirty(input, 0, 0);
+    run(0);
+    run(0);
+    ggml_backend_input_range ranges[16];
+    for (size_t j = 0; j < 16; ++j) {
+        const size_t index = 16 + 61*j;
+        values[index] += j + 1;
+        ggml_backend_tensor_set(input, &values[index], index*4, 4);
+        ranges[j] = { index*4, 4 };
+    }
+    ggml_backend_tensor_set_input_dirty_ranges(input, ranges, 16);
+    run(64);
+    run(0);
+
+    // Missing a publication forces a full copy rather than losing an earlier dirty range.
+    values[1] = 11;
+    ggml_backend_tensor_set(input, &values[1], 4, 4);
+    ggml_backend_tensor_set_input_dirty(input, 4, 4);
+    values[2] = 13;
+    ggml_backend_tensor_set(input, &values[2], 8, 4);
+    ggml_backend_tensor_set_input_dirty(input, 8, 4);
+    run(4096);
+    // A changed source address forces a full upload, even for an empty update.
+    void * original_data = input->data;
+    auto * alternate = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), 4096);
+    memcpy(ggml_backend_buffer_get_base(alternate), values.data(), 4096);
+    auto * original_buffer = input->buffer;
+    input->data = ggml_backend_buffer_get_base(alternate);
+    input->buffer = alternate;
+    ggml_backend_tensor_set_input_dirty(input, 0, 0);
+    run(4096);
+    input->data = original_data;
+    input->buffer = original_buffer;
+    ggml_backend_buffer_free(alternate);
+    ggml_backend_tensor_set_input_dirty(input, 0, 0);
+    run(4096);
+    auto * copied = output->src[0];
+    CHECK(copied != input && copied->buffer->buft == &test_buft);
+    auto * copied_buffer = copied->buffer;
+    void * copied_data = copied->data;
+    auto * replacement = ggml_backend_buft_alloc_buffer(&test_buft, 4096);
+    copied->buffer = replacement;
+    copied->data = ggml_backend_buffer_get_base(replacement);
+    ggml_backend_tensor_set_input_dirty(input, 0, 0);
+    run(4096);
+    copied->buffer = copied_buffer;
+    copied->data = copied_data;
+    ggml_backend_buffer_free(replacement);
+    ggml_backend_tensor_set_input_dirty(input, 0, 0);
+    run(4096);
+    ggml_backend_sched_reset(sched);
+    output->src[0] = input; // splitting rewrites cross-backend edges
+    ggml_backend_sched_set_tensor_backend(sched, output, device);
+    CHECK(ggml_backend_sched_alloc_graph(sched, graph));
+    ggml_backend_tensor_set_input_dirty(input, 0, 0);
+    run(4096);
+    ggml_backend_sched_free(sched);
+    ggml_backend_buffer_free(host_buffer);
+    ggml_free(ctx);
+    ggml_backend_free(device);
+    ggml_backend_free(host);
+    printf("incremental scheduler copies: full, partial, unchanged and invalidation passed\n");
 }
 
 static void test_named() {
@@ -508,6 +833,10 @@ int main(int argc, char ** argv) {
     ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
     if (!backend) return 1;
     printf("identity backend: %s, n_kv=%" PRId64 "\n", ggml_backend_name(backend), n_kv);
+    test_multiseq_input();
+    test_dense_input();
+    test_dense_cells();
+    test_incremental_upload();
     test_named();
 
     int64_t reused = 0, stale = 0;

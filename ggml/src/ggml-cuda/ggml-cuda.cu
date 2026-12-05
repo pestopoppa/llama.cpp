@@ -1827,6 +1827,11 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         prefer_f32_output = !GGML_CUDA_CC_IS_RDNA3(cc) && !GGML_CUDA_CC_IS_CDNA(cc);
     }
 
+    bool bf16_seam = false;
+    if constexpr (compute_type == GGML_TYPE_BF16) {
+        bf16_seam = !prefer_f32_output && ctx.hc_bf16_seams.count(dst) != 0;
+    }
+
     if (prefer_f32_output) {
         dst_ptr = (char *) dst_ddf;
         cu_compute_type = batched_mul_mat_traits<GGML_TYPE_F32>::compute_type;
@@ -1837,7 +1842,8 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         if constexpr (compute_type == GGML_TYPE_F32) {
             dst_ptr = (char *) dst_ddf;  // Direct F32 output
         } else {
-            dst_ptr = (char *) dst_temp.alloc(ne_dst);
+            // The planner reserves the full F32 allocation through the sole HC reader.
+            dst_ptr = bf16_seam ? (char *) dst_ddf : (char *) dst_temp.alloc(ne_dst);
             nbd2 /= sizeof(float) / sizeof(cuda_t);
             nbd3 /= sizeof(float) / sizeof(cuda_t);
         }
@@ -1926,7 +1932,9 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     }
 
     // Convert output back to F32 if needed
-    if (cu_data_type != CUDA_R_32F) {
+    if (bf16_seam) {
+        ctx.hc_bf16_seams.at(dst) = true;
+    } else if (cu_data_type != CUDA_R_32F) {
         const to_fp32_cuda_t to_fp32_cuda = ggml_get_to_fp32_cuda(traits::ggml_type_val);
         to_fp32_cuda(dst_temp.get(), dst_ddf, ne_dst, main_stream);
     }
@@ -6740,6 +6748,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
             // AK-ASM-H13b: hyper-connection seam fusions (hc-fuse.cu). Single-stream graphs only.
             ggml_cuda_hc_plan hc_plan;
+            cuda_ctx->hc_bf16_seams.clear();
             // C26-GDN-SUBLAYER: 10-op GDN decode/verify sub-layer fusion (gdn-sublayer.cu). Single-stream graphs only.
             ggml_cuda_gdn_sublayer_plan gdn_sl_plan;
             // EVL-02 INK2-FUSE: Inkling-2 fused micro-kernels + SITU (inkling2-fuse.cu). Single-stream graphs only.
@@ -6769,6 +6778,17 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (hc_plan.anchors.empty() && gdn_sl_plan.anchors.empty() && q4hc_plan.anchors.empty() &&
                     q4t_plan.anchors.empty()) {
                     ggml_cuda_ink2_fuse_plan(cgraph, ink2_plan, /*check_addresses=*/true);
+                }
+                if (ggml_cuda_bf16_seam_w29d_enabled()) {
+                    for (const auto & kv : hc_plan.anchors) {
+                        const auto & an = kv.second;
+                        const ggml_tensor * u = an.b;
+                        if (an.kind == HC_FUSE_MIX_TAIL && !q4_claimed.count(u) &&
+                            ggml_hc_bf16_seam_eligible(cgraph, u)) {
+                            cuda_ctx->hc_bf16_seams.emplace(u, false);
+                            q4_claimed.insert(u);
+                        }
+                    }
                 }
                 // WAVE 28B-2: dead dense QSA mask chains (planned last; never touches nodes another planner owns)
                 ggml_cuda_qsa_elide_build_plan(cgraph, qsa_elide_plan, q4_claimed.empty() ? nullptr : &q4_claimed);
