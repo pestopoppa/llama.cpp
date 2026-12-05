@@ -2177,12 +2177,18 @@ bool ggml_cuda_q8_moe_pair_try(
             if (ggml_cuda_q8_m1_preq_ensure(ctx, src1->data, sh.nblk, n_vecs, vstride, &aq, &ad, &nblk_pad, allow_launch)) {
                 const dim3 grid_w64((unsigned) gx_w64, (unsigned) sh.n_used, (unsigned) sh.n_tokens);
                 const int bcast_i = sh.src1_bcast ? 1 : 0;
+                // WAVE 19C (GGML_HIP_MOE_T28_W19C, default 1): reuse the compiled Wave 18A early activation
+                // staging for batched T=2..8 only on the exact q4_batch shapes (up: K=2048/nblk=64; down: hw16 nblk=16).
+                static const bool w19c = q8m1_env_int("GGML_HIP_MOE_T28_W19C", 1) != 0;
+                const bool w19c_up = w19c && q4_batch && sh.n_tokens > 1 && sh.fused && sh.nblk == 64 && sh.K == 2048 && N == 512;
+                const bool w19c_dn = w19c && q4_batch && sh.n_tokens > 1 && hw16 && sh.nblk == Q8HW_NBLK && sh.K == 512 && N == 2048;
                 if (hw16) {
-#define Q8MOE_HW_W64_LAUNCH(A_) \
-                    q8_moe_m1_hw16_w64_preq<A_><<<grid_w64, 64, 0, stream>>>(W, nblk_pad, N, wbytes, n_experts, \
+#define Q8MOE_HW_W64_LAUNCH(A_, P_) \
+                    q8_moe_m1_hw16_w64_preq<A_, P_><<<grid_w64, 64, 0, stream>>>(W, nblk_pad, N, wbytes, n_experts, \
                         aq, ad, bcast_i, (const int32_t *) ids->data, (int) sh.n_used, (uint32_t) ids->nb[1], \
                         (char *) dst->data, (uint32_t) dst->nb[1], (uint32_t) dst->nb[2])
-                    if (slc) { Q8MOE_HW_W64_LAUNCH(2); } else { Q8MOE_HW_W64_LAUNCH(0); }
+                    if (w19c_dn) { if (slc) { Q8MOE_HW_W64_LAUNCH(2, true);  } else { Q8MOE_HW_W64_LAUNCH(0, true);  } }
+                    else         { if (slc) { Q8MOE_HW_W64_LAUNCH(2, false); } else { Q8MOE_HW_W64_LAUNCH(0, false); } }
 #undef Q8MOE_HW_W64_LAUNCH
                     CUDA_CHECK(cudaGetLastError());
                     return true;
@@ -2199,12 +2205,13 @@ bool ggml_cuda_q8_moe_pair_try(
                     emit_ad = (float *) (emit_aq + 8 * 32 * 8);
                     emit_count = (unsigned *) ((char *) ctx.q8_m1_preq_buf + 2 * Q8_M1_PREQ_BYTES);
                 }
-#define Q8MOE_W64_LAUNCH(Y_, F_, A_) \
-                q8_moe_m1_w64_preq<Y_, F_, A_><<<grid_w64, 64, 0, stream>>>(W, Wg, sh.nblk, nblk_pad, N, wbytes, n_experts, \
+#define Q8MOE_W64_LAUNCH(Y_, F_, A_, P_) \
+                q8_moe_m1_w64_preq<Y_, F_, A_, P_><<<grid_w64, 64, 0, stream>>>(W, Wg, sh.nblk, nblk_pad, N, wbytes, n_experts, \
                     aq, ad, bcast_i, (const int32_t *) ids->data, (int) sh.n_used, (uint32_t) ids->nb[1], \
                     (char *) dst->data, (uint32_t) dst->nb[1], (uint32_t) dst->nb[2], emit_aq, emit_ad, emit_count)
-                if (sh.fused) { if (slc) { Q8MOE_W64_LAUNCH(1, true, 2); } else { Q8MOE_W64_LAUNCH(1, true, 0); } }
-                else          { if (slc) { Q8MOE_W64_LAUNCH(YT, false, 2); } else { Q8MOE_W64_LAUNCH(YT, false, 0); } }
+                if (sh.fused && w19c_up) { if (slc) { Q8MOE_W64_LAUNCH(1, true, 2, true); } else { Q8MOE_W64_LAUNCH(1, true, 0, true); } }
+                else if (sh.fused) { if (slc) { Q8MOE_W64_LAUNCH(1, true, 2, false); } else { Q8MOE_W64_LAUNCH(1, true, 0, false); } }
+                else          { if (slc) { Q8MOE_W64_LAUNCH(YT, false, 2, false); } else { Q8MOE_W64_LAUNCH(YT, false, 0, false); } }
 #undef Q8MOE_W64_LAUNCH
                 CUDA_CHECK(cudaGetLastError());
                 if (emit) {
