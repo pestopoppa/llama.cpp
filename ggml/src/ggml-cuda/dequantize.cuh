@@ -22,6 +22,14 @@ static __device__ __forceinline__ void dequantize_q1_0(const void * vx, const in
     v.y = (2*bit_1 - 1) * d;
 }
 
+static __device__ __forceinline__ void dequantize_iq4_nl(const void * vx, const int64_t ib, const int iqs, float2 & v) {
+    const block_iq4_nl * x = (const block_iq4_nl *) vx;
+    const float d = x[ib].d;
+    const int q = x[ib].qs[iqs];
+    v.x = d * kvalues_iq4nl[q & 0xf];
+    v.y = d * kvalues_iq4nl[q >> 4];
+}
+
 static __device__ __forceinline__ void dequantize_q4_0(const void * vx, const int64_t ib, const int iqs, float2 & v){
     const block_q4_0 * x = (const block_q4_0 *) vx;
 
