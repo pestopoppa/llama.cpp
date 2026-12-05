@@ -54,3 +54,9 @@ bool ggml_cuda_q8mf_triple_w16a_try(ggml_backend_cuda_context & ctx, ggml_tensor
 
 bool ggml_cuda_q8mf_bf16_w16b_supported(const ggml_tensor * main, const ggml_tensor * small, int cc);
 bool ggml_cuda_q8mf_bf16_w16b_try(ggml_backend_cuda_context & ctx, ggml_tensor * main, ggml_tensor * small);
+
+// WAVE 17A: two packed + optional natural pair (or merged BF16 rows), T == 1 only.
+bool ggml_cuda_q8mf_quad_w17a_supported(const ggml_tensor * a, const ggml_tensor * b,
+                                      const ggml_tensor * c, const ggml_tensor * d, int cc);
+bool ggml_cuda_q8mf_quad_w17a_try(ggml_backend_cuda_context & ctx, ggml_tensor * a,
+                                ggml_tensor * b, ggml_tensor * c, ggml_tensor * d);

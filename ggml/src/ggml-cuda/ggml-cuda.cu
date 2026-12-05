@@ -5246,6 +5246,22 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
 #if defined(GGML_USE_HIP)
+    // WAVE 17A: prefer four siblings, then split-qkv/z + BF16, then two packed.
+    if (node->op == GGML_OP_MUL_MAT) {
+        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        for (int count : {4, 3, 2}) {
+            if (i + count > cgraph->n_nodes) { continue; }
+            ggml_tensor * b = cgraph->nodes[i + 1];
+            ggml_tensor * c = count >= 3 ? cgraph->nodes[i + 2] : nullptr;
+            ggml_tensor * d = count == 4 ? cgraph->nodes[i + 3] : nullptr;
+            const int out_idxs[] = {i, i + 1, i + 2, i + 3};
+            if (ggml_cuda_q8mf_quad_w17a_supported(node, b, c, d, cc) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, count, out_idxs, count) &&
+                ggml_cuda_q8mf_quad_w17a_try(*cuda_ctx, node, b, c, d)) {
+                return count - 1;
+            }
+        }
+    }
     // WAVE 16B: allow pair-before-main as well as main-before-pair.
     if (node->op == GGML_OP_MUL_MAT && i + 2 < cgraph->n_nodes) {
         const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
@@ -7040,6 +7056,32 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 params->add_alloc_dep(params->user_data, sm.shexp_out, sm.dst);
                 params->add_alloc_dep(params->user_data, sm.moe_out,   sm.dst);
                 i += 3;
+            }
+        }
+
+        // WAVE 17A: reserve all inputs and outputs across the entire sibling group.
+        {
+            const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+            for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
+                for (int count : {4, 3, 2}) {
+                    if (i + count > cgraph->n_nodes) { continue; }
+                    ggml_tensor * a = cgraph->nodes[i];
+                    ggml_tensor * b = cgraph->nodes[i + 1];
+                    ggml_tensor * c = count >= 3 ? cgraph->nodes[i + 2] : nullptr;
+                    ggml_tensor * d = count == 4 ? cgraph->nodes[i + 3] : nullptr;
+                    if (!ggml_cuda_q8mf_quad_w17a_supported(a, b, c, d, cc)) { continue; }
+                    for (int t = 0; t < count; ++t) {
+                        ggml_tensor * dst = cgraph->nodes[i + t];
+                        for (int j = 0; j < count; ++j) {
+                            ggml_tensor * src = cgraph->nodes[i + j];
+                            params->add_alloc_dep(params->user_data, src->src[0], dst);
+                            params->add_alloc_dep(params->user_data, src->src[1], dst);
+                            if (j < t) { params->add_alloc_dep(params->user_data, src, dst); }
+                        }
+                    }
+                    i += count - 1;
+                    break;
+                }
             }
         }
 

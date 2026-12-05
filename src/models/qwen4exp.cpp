@@ -11,6 +11,16 @@
 #include <cinttypes>
 #include <cstdlib>
 
+// WAVE 17A: schedule only single-token siblings; backend validates types/layouts.
+static bool q8mf_quad_w17a_graph_on() {
+#if defined(GGML_USE_HIP)
+    const char * v = getenv("GGML_HIP_Q8MF_QUAD_W17A");
+    return v == nullptr || atoi(v) != 0;
+#else
+    return false;
+#endif
+}
+
 // WAVE 16B: scheduling only; preserve the original graph when disabled.
 static bool q8mf_triple_w16b_graph_on() {
 #if defined(GGML_USE_HIP)
@@ -741,6 +751,14 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
     cb(qkv_mixed, "linear_attn_qkv_mixed", il);
 
     ggml_tensor * z = build_lora_mm(model.layers[il].wqkv_gate, input, model.layers[il].wqkv_gate_s);
+    if (n_seq_tokens == 1 && n_seqs == 1 && q8mf_quad_w17a_graph_on()) {
+        ggml_tensor * main = qkv_mixed;
+        while (main->op == GGML_OP_VIEW || main->op == GGML_OP_RESHAPE) {
+            main = main->src[0];
+        }
+        ggml_build_forward_expand(gf, main);
+        ggml_build_forward_expand(gf, z);
+    }
     cb(z, "z", il);
 
     return { qkv_mixed, z };
@@ -1301,7 +1319,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
         const char * s = getenv("GGML_Q38FN_GDNPROJ_FUSE");
         return s != nullptr && atoi(s) != 0;
     }();
-    if (gdnproj_fuse) {
+    if (gdnproj_fuse || (!model.layers[il].wqkv_z && n_seq_tokens == 1 && n_seqs == 1 && q8mf_quad_w17a_graph_on())) {
         alpha_mm = build_lora_mm(model.layers[il].ssm_alpha, cur, model.layers[il].ssm_alpha_s);
         ggml_tensor * qkv_mm = qkv_mixed->op == GGML_OP_RESHAPE ? qkv_mixed->src[0] : qkv_mixed;
         ggml_build_forward_expand(gf, qkv_mm);
@@ -1678,6 +1696,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
 
     ggml_tensor * key   = build_lora_mm(model.layers[il].ple_key,   emb);
     ggml_tensor * value = build_lora_mm(model.layers[il].ple_value, emb);
+    if (n_tokens == 1 && q8mf_quad_w17a_graph_on()) {
+        ggml_build_forward_expand(gf, key);
+        ggml_build_forward_expand(gf, value);
+    }
 
     // both norms group over one hc stream, with a [n_embd, hc] weight
     auto grouped_norm = [&](ggml_tensor * x, ggml_tensor * w) {
