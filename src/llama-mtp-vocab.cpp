@@ -99,7 +99,13 @@ void vocab_build(const ggml_tensor * w) {
 } // namespace
 
 const llama_mtp_vocab * llama_mtp_vocab_get(const ggml_tensor * head_w) {
-    if (!head_w) {
+    // no_alloc graph reservation (--fit) has no weight data: return before call_once so the real load can still build
+    if (!head_w || !head_w->data || !head_w->buffer) {
+        return nullptr;
+    }
+    const size_t buf_size = ggml_backend_buffer_get_size(head_w->buffer);
+    // every row id < ne[1] must satisfy id * nb[1] + nb[1] <= buf_size
+    if (buf_size == 0 || head_w->nb[1] == 0 || (size_t) head_w->ne[1] > buf_size / head_w->nb[1]) {
         return nullptr;
     }
     std::call_once(g_vs_once, vocab_build, head_w);
