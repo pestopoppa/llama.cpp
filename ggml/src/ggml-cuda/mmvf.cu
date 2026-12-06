@@ -141,7 +141,127 @@ static __global__ void mul_mat_vec_f_cdna_mt(
 #endif
 }
 
+// WAVE 32L (GGML_HIP_MMVF_W32L, default ON): K=2048 GEMV with one wave64 CTA per output element, no LDS / barrier.
+// Must return the bits of mul_mat_vec_f_cdna_mt, including WHERE THAT KERNEL ROUNDS. ggml_cuda_mad is "acc += v*u" and
+// the HIP default -ffp-contract=fast leaves fusing to the backend: for F32 the SLP vectorizer pairs the last two columns
+// into v_pk_mul_f32 + v_pk_add_f32 (two roundings) while the other columns become v_fmac_f32 (one rounding).
+// The bit mask holds the unfused steps of a lane chain (step = 2*u + component). ROCm 6.2 / clang 18, gfx90a:
+//   F32  ncols_dst 3..8: columns ncols_dst-2 and ncols_dst-1 unfused in all 16 steps, other columns fused
+//   F32  ncols_dst 2   : column 1 unfused in step 1 only, column 0 fused
+//   BF16 ncols_dst 2..8: all columns fused
+// Re-derive the table from the ISA when the compiler, the HIP FP flags or mul_mat_vec_f_cdna_mt change.
+static constexpr uint32_t MMVF_W32L_FUSED    = 0x0000u;
+static constexpr uint32_t MMVF_W32L_UNFUSED  = 0xFFFFu;
+static constexpr uint32_t MMVF_W32L_T2_COL1  = 0x0002u;
+
+template <bool unfused>
+static __device__ __forceinline__ float mmvf_w32l_mad(const float acc, const float v, const float u) {
+    if constexpr (unfused) {
+#pragma clang fp contract(off)
+        const float p = v*u;
+        return acc + p;
+    } else {
+        return __builtin_fmaf(v, u, acc);
+    }
+}
+
+// Both 128-thread lane chains (tid = lane, lane + 64) of mul_mat_vec_f_cdna_mt for one output element.
+template <typename T, uint32_t unfused_steps>
+static __device__ __forceinline__ float mmvf_w32l_dot(const T * __restrict__ x_row, const float * __restrict__ y, const int lane) {
+    using raw_t = std::conditional_t<std::is_same_v<T, float>, float2, int>;
+    const raw_t  * x2 = (const raw_t *) x_row;
+    const float2 * y2 = (const float2 *) y;
+    raw_t  xr[2][8];
+    float2 yr[2][8];
+    // The unfused chain needs product temporaries: its last load pair is issued after step 0 to stay within 64 VGPRs.
+    constexpr int n_first = unfused_steps == MMVF_W32L_UNFUSED ? 7 : 8;
+    auto load = [&](const int u) {
+#pragma unroll
+        for (int w = 0; w < 2; ++w) {
+            const int k = lane + 64*w + 128*u;
+            xr[w][u] = x2[k];
+            yr[w][u] = y2[k];
+        }
+    };
+#pragma unroll
+    for (int u = 0; u < n_first; ++u) {
+        load(u);
+    }
+    float sum[2] = {0.0f, 0.0f};
+    auto step = [&](auto iu) {
+        constexpr int u = decltype(iu)::value;
+#pragma unroll
+        for (int w = 0; w < 2; ++w) {
+            float2 xv;
+            if constexpr (std::is_same_v<T, float>) {
+                xv = xr[w][u];
+            } else {
+                xv.x = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&xr[w][u])[0]);
+                xv.y = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&xr[w][u])[1]);
+            }
+            sum[w] = mmvf_w32l_mad<((unfused_steps >> (2*u + 0)) & 1u) != 0>(sum[w], xv.x, yr[w][u].x);
+            sum[w] = mmvf_w32l_mad<((unfused_steps >> (2*u + 1)) & 1u) != 0>(sum[w], xv.y, yr[w][u].y);
+        }
+    };
+    step(std::integral_constant<int, 0>{});
+    if constexpr (n_first == 7) {
+        load(7);
+    }
+    step(std::integral_constant<int, 1>{});
+    step(std::integral_constant<int, 2>{});
+    step(std::integral_constant<int, 3>{});
+    step(std::integral_constant<int, 4>{});
+    step(std::integral_constant<int, 5>{});
+    step(std::integral_constant<int, 6>{});
+    step(std::integral_constant<int, 7>{});
+    sum[0] = warp_reduce_sum<64, true>(sum[0]);
+    sum[1] = warp_reduce_sum<64, true>(sum[1]);
+    return sum[0] + sum[1];
+}
+
+// Columns >= tail_col use tail_steps, the others are fully fused. blockIdx.y is uniform, so the branch is scalar.
+template <typename T, bool single_column, uint32_t tail_steps = MMVF_W32L_FUSED>
+__launch_bounds__(64, 8)
+static __global__ void mul_mat_vec_f_cdna_w32l(
+        const T * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst,
+        const int64_t stride_row, const int64_t stride_col_y, const int64_t stride_col_dst, const int tail_col) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+    const int row  = (int) blockIdx.x;
+    const int col  = (int) blockIdx.y;
+    const int lane = (int) threadIdx.x;
+    const T * x_row = x + (int64_t) row * stride_row;
+    y   += (int64_t) col * stride_col_y;
+    dst += (int64_t) col * stride_col_dst;
+    float sum;
+    if constexpr (single_column) {
+        constexpr int U = std::is_same_v<T, float> ? 8 : 4;
+        sum = warp_reduce_sum<64, true>(mmvf_cdna_m1_row_dot<T, U>(x_row, y, 2048, lane));
+    } else if constexpr (tail_steps == MMVF_W32L_FUSED) {
+        sum = mmvf_w32l_dot<T, MMVF_W32L_FUSED>(x_row, y, lane);
+    } else if (col >= tail_col) {
+        sum = mmvf_w32l_dot<T, tail_steps>(x_row, y, lane);
+    } else {
+        sum = mmvf_w32l_dot<T, MMVF_W32L_FUSED>(x_row, y, lane);
+    }
+    if (lane == 0) {
+        dst[row] = sum;
+    }
+    GGML_UNUSED(tail_col);
+#else
+    GGML_UNUSED_VARS(x, y, dst, stride_row, stride_col_y, stride_col_dst, tail_col);
+    NO_DEVICE_CODE;
+#endif
+}
+
 #if defined(GGML_USE_HIP)
+static bool ggml_hip_mmvf_w32l_enabled() {
+    static const bool en = []() {
+        const char * v = getenv("GGML_HIP_MMVF_W32L");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    return en;
+}
+
 static bool ggml_hip_mmvf_wave6g_enabled() {
     static const bool en = []() {
         const char * v = getenv("GGML_HIP_MMVF_WAVE6G");
@@ -911,6 +1031,38 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
         const char * v = getenv("GGML_HIP_MMVF_CDNA_M1");
         return v == nullptr || atoi(v) != 0;
     }();
+    if (ggml_hip_mmvf_w32l_enabled() && ggml_hip_mmvf_wave6g_enabled() &&
+        (ncols_dst != 1 || cdna_m1_en) && GGML_CUDA_CC_IS_CDNA2(cc) &&
+        ne00 == 2048 && ne01 >= 16 && ne01 <= 256 && ncols_dst >= 1 && ncols_dst <= 8 &&
+        ids == nullptr && fusion == nullptr && ne02 == 1 && ne12 == 1 && ne03 == 1 && ne13 == 1 &&
+        (((uintptr_t) src0->data) & 15u) == 0 && (((uintptr_t) src1->data) & 15u) == 0 &&
+        (s01 & 7) == 0 && (stride_col_y & 3) == 0) {
+        const dim3 grid((unsigned) ne01, (unsigned) ncols_dst, 1);
+        const dim3 block(64, 1, 1);
+        if (src0->type == GGML_TYPE_F32) {
+            if (ncols_dst == 1) {
+                mul_mat_vec_f_cdna_w32l<float, true><<<grid, block, 0, ctx.stream()>>>(
+                    (const float *) src0->data, src1_d, dst_d, s01, stride_col_y, stride_col_dst, 0);
+            } else if (ncols_dst == 2) {
+                mul_mat_vec_f_cdna_w32l<float, false, MMVF_W32L_T2_COL1><<<grid, block, 0, ctx.stream()>>>(
+                    (const float *) src0->data, src1_d, dst_d, s01, stride_col_y, stride_col_dst, 1);
+            } else {
+                mul_mat_vec_f_cdna_w32l<float, false, MMVF_W32L_UNFUSED><<<grid, block, 0, ctx.stream()>>>(
+                    (const float *) src0->data, src1_d, dst_d, s01, stride_col_y, stride_col_dst, (int) ncols_dst - 2);
+            }
+            return;
+        }
+        if (src0->type == GGML_TYPE_BF16) {
+            if (ncols_dst == 1) {
+                mul_mat_vec_f_cdna_w32l<nv_bfloat16, true><<<grid, block, 0, ctx.stream()>>>(
+                    (const nv_bfloat16 *) src0->data, src1_d, dst_d, s01, stride_col_y, stride_col_dst, 0);
+            } else {
+                mul_mat_vec_f_cdna_w32l<nv_bfloat16, false><<<grid, block, 0, ctx.stream()>>>(
+                    (const nv_bfloat16 *) src0->data, src1_d, dst_d, s01, stride_col_y, stride_col_dst, 0);
+            }
+            return;
+        }
+    }
     if (cdna_m1_en && GGML_CUDA_CC_IS_CDNA2(cc) && ncols_dst == 1 && ids == nullptr && fusion == nullptr &&
         ne02 == 1 && ne12 == 1 && ne03 == 1 && ne13 == 1 &&
         (((uintptr_t) src0->data) & 15u) == 0 && (((uintptr_t) src1->data) & 15u) == 0) {

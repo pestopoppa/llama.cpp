@@ -2,6 +2,11 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstring>
+
+#ifndef GGML_HIP_MOERED_W32Z
+#define GGML_HIP_MOERED_W32Z 1
+#endif
 
 static __global__ void moe_weighted_reduction_f32(const float * __restrict__ experts,
                                                   const float * __restrict__ expert_scale,
@@ -62,6 +67,49 @@ static __global__ void moe_weighted_reduction_f32_vec4(const float4 * __restrict
     dst[token * n_embd4 + col4] = sum;
 }
 
+#if defined(GGML_USE_HIP) && GGML_HIP_MOERED_W32Z
+template <int n_experts>
+static __global__ void moe_weighted_reduction_f32_w32z(const float4 * __restrict__ experts,
+                                                       const float * __restrict__ expert_scale,
+                                                       const float * __restrict__ weights,
+                                                       float4 * __restrict__ dst,
+                                                       const int64_t n_embd4) {
+    const int64_t token = blockIdx.y;
+    const int64_t col4  = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (col4 >= n_embd4) {
+        return;
+    }
+
+    const uint64_t first_row   = (uint64_t) token * n_experts;
+    const float    first_scale = expert_scale != nullptr ? expert_scale[first_row] : 1.0f;
+    const float    first_w     = weights[first_row];
+    const float4   e0          = experts[first_row * n_embd4 + col4];
+    // Round expert 0 before contracting subsequent multiply-adds.
+    float4 sum;
+    {
+        #pragma clang fp contract(off)
+        sum.x = (e0.x * first_scale) * first_w;
+        sum.y = (e0.y * first_scale) * first_w;
+        sum.z = (e0.z * first_scale) * first_w;
+        sum.w = (e0.w * first_scale) * first_w;
+    }
+
+    #pragma unroll
+    for (int expert = 1; expert < n_experts; ++expert) {
+        const uint64_t row   = first_row + expert;
+        const float    scale = expert_scale != nullptr ? expert_scale[row] : 1.0f;
+        const float    w     = weights[row];
+        const float4   e     = experts[row * n_embd4 + col4];
+        sum.x += (e.x * scale) * w;
+        sum.y += (e.y * scale) * w;
+        sum.z += (e.z * scale) * w;
+        sum.w += (e.w * scale) * w;
+    }
+    dst[token * n_embd4 + col4] = sum;
+}
+
+#endif
+
 static void launch_moe_weighted_reduction(const float * experts,
                                           const float * expert_scale,
                                           const float * weights,
@@ -72,6 +120,25 @@ static void launch_moe_weighted_reduction(const float * experts,
                                           cudaStream_t  stream) {
     if ((n_embd & 3) == 0 && (((uintptr_t) experts) & 15) == 0 && (((uintptr_t) dst) & 15) == 0) {
         const int64_t n_embd4 = n_embd >> 2;
+#if defined(GGML_USE_HIP) && GGML_HIP_MOERED_W32Z
+        static const bool enabled = [] {
+            const char * value = std::getenv("GGML_HIP_MOERED_W32Z");
+            return value == nullptr || std::strcmp(value, "0") != 0;
+        }();
+        if (enabled && n_tokens > 0 && n_tokens <= 65535 && (n_embd == 2048 || n_embd == 4096)) {
+            constexpr int threads = 128;
+            const dim3 blocks((n_embd4 + threads - 1) / threads, n_tokens, 1);
+#define LAUNCH_MOERED_W32Z(K) \
+    moe_weighted_reduction_f32_w32z<K><<<blocks, threads, 0, stream>>>( \
+        (const float4 *) experts, expert_scale, weights, (float4 *) dst, n_embd4)
+            switch (n_expert_used) {
+                case 4: LAUNCH_MOERED_W32Z(4); return;
+                case 6: LAUNCH_MOERED_W32Z(6); return;
+                case 8: LAUNCH_MOERED_W32Z(8); return;
+            }
+#undef LAUNCH_MOERED_W32Z
+        }
+#endif
         constexpr int threads = 64;
         const dim3 blocks(n_tokens, (n_embd4 + threads - 1) / threads, 1);
         moe_weighted_reduction_f32_vec4<<<blocks, threads, 0, stream>>>(

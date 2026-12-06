@@ -79,6 +79,18 @@ static int gdn_chunked_nc() {
     return v;
 }
 
+static bool gdn_prefill_w32s() {
+#if defined(GGML_USE_HIP) && !defined(GGML_HIP_NO_MMQ_MFMA)
+    static const bool enabled = [] {
+        const char * s = getenv("GGML_HIP_GDN_PREFILL_W32S");
+        return s == nullptr || s[0] != '0';
+    }();
+    return enabled && ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_CDNA2;
+#else
+    return false;
+#endif
+}
+
 static bool gdn_chunked_debug() {
     static const bool v = [] {
         const char * s = getenv("GGML_CUDA_GDN_CHUNKED_DEBUG");
@@ -112,7 +124,7 @@ static __device__ __forceinline__ void gdn_ch_bounds(const int c, const int Nm, 
 
 // grid (n_chunks, H, n_seqs), block 256. Writes per chunk: G[64], T[64x64] (row-major, unit lower), Mq[64x64]
 // (lower incl. diagonal; the strictly-upper 16x16 tiles are never written and never read).
-template <int S_v>
+template <int S_v, bool PREFILL_W32S = false>
 __global__ void __launch_bounds__(256)
 gdn_ch_prep(const float * __restrict__ q, const float * __restrict__ k,
             const float * __restrict__ g, const float * __restrict__ beta,
@@ -122,7 +134,7 @@ gdn_ch_prep(const float * __restrict__ q, const float * __restrict__ k,
             const int64_t sb1, const int64_t sb2, const int64_t sb3,
             const uint3 neqk1_magic, const uint3 rq3_magic, const float scale) {
 #if defined(AMD_MFMA_AVAILABLE)
-    constexpr int AP = GDN_CH_C + 1;
+    constexpr int AP = GDN_CH_C + (PREFILL_W32S ? 4 : 1);
     __shared__ float glog[GDN_CH_C];
     __shared__ float bet[GDN_CH_C];
     __shared__ float A_lds[GDN_CH_C * AP];
@@ -161,9 +173,9 @@ gdn_ch_prep(const float * __restrict__ q, const float * __restrict__ k,
     }
     __syncthreads();
 
-    // 20 lower-triangular 16x16 tile jobs: 10 of K K^T (-> A) and 10 of Q K^T (-> Mq), contracting S_v.
-    for (int j = w; j < 20; j += 4) {
-        const bool is_qk = j >= 10;
+    // Pair K K^T and Q K^T tiles on the fast path to reuse their K operand.
+    for (int j = w; j < (PREFILL_W32S ? 10 : 20); j += 4) {
+        const bool is_qk = !PREFILL_W32S && j >= 10;
         const int  jj    = is_qk ? j - 10 : j;
         const int  a     = jj >= 6 ? 3 : (jj >= 3 ? 2 : (jj >= 1 ? 1 : 0));
         const int  b     = jj - a * (a + 1) / 2;
@@ -174,6 +186,7 @@ gdn_ch_prep(const float * __restrict__ q, const float * __restrict__ k,
         const bool va = ra < L;
         const bool vb = rb < L;
         gdn_floatx4 acc = gdn_zero4();
+        gdn_floatx4 acc_q = gdn_zero4();
 #pragma unroll
         for (int p = 0; p < S_v / 16; ++p) {
             const int i0 = 16 * p + 4 * lk;
@@ -183,6 +196,14 @@ gdn_ch_prep(const float * __restrict__ q, const float * __restrict__ k,
             acc = gdn_mfma(av.y, bv.y, acc);
             acc = gdn_mfma(av.z, bv.z, acc);
             acc = gdn_mfma(av.w, bv.w, acc);
+            if constexpr (PREFILL_W32S) {
+                const float4 qv = va ? *(const float4 *) (qb + (int64_t) ra * sq2 + i0) :
+                                      make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                acc_q = gdn_mfma(qv.x, bv.x, acc_q);
+                acc_q = gdn_mfma(qv.y, bv.y, acc_q);
+                acc_q = gdn_mfma(qv.z, bv.z, acc_q);
+                acc_q = gdn_mfma(qv.w, bv.w, acc_q);
+            }
         }
 #pragma unroll
         for (int v = 0; v < 4; ++v) {
@@ -193,6 +214,9 @@ gdn_ch_prep(const float * __restrict__ q, const float * __restrict__ k,
                 A_lds[t * AP + s] = (in && s < t) ? bet[t] * acc[v] * expf(glog[t] - glog[s]) : 0.0f;
             } else {
                 M_out[cb * (GDN_CH_C * GDN_CH_C) + t * GDN_CH_C + s] = (in && s <= t) ? scale * acc[v] * expf(glog[t] - glog[s]) : 0.0f;
+            }
+            if constexpr (PREFILL_W32S) {
+                M_out[cb * (GDN_CH_C * GDN_CH_C) + t * GDN_CH_C + s] = (in && s <= t) ? scale * acc_q[v] * expf(glog[t] - glog[s]) : 0.0f;
             }
         }
     }
@@ -227,7 +251,7 @@ gdn_ch_prep(const float * __restrict__ q, const float * __restrict__ k,
 // grid (H, n_seqs, S_v / (16*NCT)), block 256 (4 waves). Wave w owns chunk rows 16w..16w+15 in the chunk GEMMs and
 // state rows [S_v/4 * w, S_v/4 * (w+1)) in the state update. The state slice lives in registers (MFMA accumulators)
 // and is mirrored to LDS once per chunk as the B operand of K S0 / Q S0.
-template <int S_v, int NCT, typename state_t>
+template <int S_v, int NCT, typename state_t, bool PREFILL_W32S = false>
 __global__ void __launch_bounds__(256)
 gdn_ch_scan(const float * __restrict__ q, const float * __restrict__ k, const float * __restrict__ v,
             const float * __restrict__ beta,
@@ -245,7 +269,8 @@ gdn_ch_scan(const float * __restrict__ q, const float * __restrict__ k, const fl
     static_assert(S_v == 64 || S_v == 128, "gdn_ch_scan: S_v must be 64 or 128");
     __shared__ float S_lds[S_v * NCP];
     __shared__ float X_lds[GDN_CH_C * NCP];
-    __shared__ float V_lds[GDN_CH_C * NCP];
+    __shared__ float V_storage[PREFILL_W32S ? 1 : GDN_CH_C * NCP];
+    float * V_lds = PREFILL_W32S ? S_lds : V_storage;
     __shared__ float gam[GDN_CH_C];
     __shared__ float dec[GDN_CH_C];
     __shared__ float bet[GDN_CH_C];
@@ -319,7 +344,7 @@ gdn_ch_scan(const float * __restrict__ q, const float * __restrict__ k, const fl
                 ks[ct] = gdn_zero4();
                 qs[ct] = gdn_zero4();
             }
-#pragma unroll
+#pragma unroll PREFILL_W32S ? 1 : S_v / 16
             for (int p = 0; p < S_v / 16; ++p) {
                 const int i0 = 16 * p + 4 * lk;
                 const float4 kv4 = va ? *(const float4 *) (krow + i0) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -426,7 +451,7 @@ gdn_ch_scan(const float * __restrict__ q, const float * __restrict__ k, const fl
                 for (int ct = 0; ct < NCT; ++ct) {
                     Sacc[r][ct] *= gL;
                 }
-#pragma unroll
+#pragma unroll PREFILL_W32S ? 1 : 16
                 for (int s0 = 0; s0 < GDN_CH_C; s0 += 4) {
                     const int s = s0 + lk;
                     const float a = s < L ? kb[(int64_t) s * sq2 + ia] * dec[s] : 0.0f;
@@ -438,7 +463,11 @@ gdn_ch_scan(const float * __restrict__ q, const float * __restrict__ k, const fl
             }
         }
 
-        // S_lds was last read in step A (two barriers ago): refresh it for the next chunk.
+        if constexpr (PREFILL_W32S) {
+            // All waves must finish reading Delta before its storage becomes the next state.
+            __syncthreads();
+        }
+        // S_lds was last read in step A; refresh it for the next chunk.
         const int slot = (int) (n_tokens - 1 - (t0 + L - 1));
         const bool snap = Kt > 0 && slot >= 0 && slot < Kt;
 #pragma unroll
@@ -460,7 +489,9 @@ gdn_ch_scan(const float * __restrict__ q, const float * __restrict__ k, const fl
                 }
             }
         }
-        __syncthreads();
+        if constexpr (!PREFILL_W32S) {
+            __syncthreads();
+        }
     }
 
     if (Kt == 0) {
@@ -485,7 +516,7 @@ gdn_ch_scan(const float * __restrict__ q, const float * __restrict__ k, const fl
 #endif // defined(AMD_MFMA_AVAILABLE)
 }
 
-template <int S_v, int NCT, typename state_t>
+template <int S_v, int NCT, typename state_t, bool PREFILL_W32S = false>
 static void gdn_ch_launch(ggml_backend_cuda_context & ctx,
         const float * q_d, const float * k_d, const float * v_d, const float * g_d, const float * b_d,
         const state_t * s_d, state_t * dst_d, state_t * state_d,
@@ -503,10 +534,10 @@ static void gdn_ch_launch(ggml_backend_cuda_context & ctx,
     float * M_d = T_d + (size_t) n_seqs * H * n_chunks * GDN_CH_C * GDN_CH_C;
     float * G_d = M_d + (size_t) n_seqs * H * n_chunks * GDN_CH_C * GDN_CH_C;
 
-    gdn_ch_prep<S_v><<<dim3(n_chunks, H, n_seqs), dim3(256), 0, stream>>>(
+    gdn_ch_prep<S_v, PREFILL_W32S><<<dim3(n_chunks, H, n_seqs), dim3(256), 0, stream>>>(
         q_d, k_d, g_d, b_d, T_d, M_d, G_d, H, n_chunks, Nm, nmc, sq1, sq2, sq3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale);
     CUDA_CHECK(cudaGetLastError());
-    gdn_ch_scan<S_v, NCT, state_t><<<dim3(H, n_seqs, S_v / (16 * NCT)), dim3(256), 0, stream>>>(
+    gdn_ch_scan<S_v, NCT, state_t, PREFILL_W32S><<<dim3(H, n_seqs, S_v / (16 * NCT)), dim3(256), 0, stream>>>(
         q_d, k_d, v_d, b_d, T_d, M_d, G_d, s_d, dst_d, state_d, H, n_tokens, n_chunks, Nm, nmc, Kt,
         sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride);
     CUDA_CHECK(cudaGetLastError());
@@ -546,7 +577,9 @@ static bool gdn_chunked_try(ggml_backend_cuda_context & ctx, const ggml_tensor *
     const bool  nc32        = gdn_chunked_nc() == 32;
 #define GDN_CH_ARGS ctx, q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs, Kt, \
         sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride
-    if (S_v == 128) {
+    if (S_v == 128 && gdn_prefill_w32s()) {
+        if (nc32) { gdn_ch_launch<128, 2, state_t, true>(GDN_CH_ARGS); } else { gdn_ch_launch<128, 1, state_t, true>(GDN_CH_ARGS); }
+    } else if (S_v == 128) {
         if (nc32) { gdn_ch_launch<128, 2, state_t>(GDN_CH_ARGS); } else { gdn_ch_launch<128, 1, state_t>(GDN_CH_ARGS); }
     } else {
         if (nc32) { gdn_ch_launch<64, 2, state_t>(GDN_CH_ARGS); } else { gdn_ch_launch<64, 1, state_t>(GDN_CH_ARGS); }

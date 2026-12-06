@@ -187,6 +187,23 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
         // follow the recurrent pattern for creating the ubatch splits
         std::vector<llama_ubatch> ubatches;
 
+        // Pack single-token streams only when recurrent snapshot rows can be moved safely.
+        const bool packed_decode = !embd_all && !get_mem_recr()->rs_replay &&
+            !get_mem_recr()->needs_sequential_rs_split(balloc) && [&] {
+            const auto & batch = balloc.get_batch();
+            if (!batch.token || batch.embd || batch.parent || (uint32_t) batch.n_tokens > n_ubatch) {
+                return false;
+            }
+            llama_seq_id previous = -1;
+            for (int32_t i = 0; i < batch.n_tokens; ++i) {
+                if (batch.n_seq_id[i] != 1 || batch.seq_id[i][0] <= previous) {
+                    return false;
+                }
+                previous = batch.seq_id[i][0];
+            }
+            return true;
+        }();
+
         while (true) {
             llama_ubatch ubatch;
 
@@ -203,7 +220,7 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
                 const uint32_t n_rs_seq = get_mem_recr()->n_rs_seq;
 
                 ubatch = balloc.// rollback snapshots are per-row: a non-sequential split reorders cells and breaks them (C8-NP4-GARBAGE)
-                split_equal(n_ubatch, !unified || n_rs_seq > 0, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+                split_equal(n_ubatch, !packed_decode && (!unified || n_rs_seq > 0), n_rs_seq > 0 ? n_rs_seq + 1 : 0);
             }
 
             if (ubatch.n_tokens == 0) {
@@ -444,7 +461,7 @@ static std::vector<uint32_t> llama_memory_hybrid_idx_ns(const llama_kv_cache::sl
     res.reserve(sinfos.size());
 
     for (const auto & sinfo : sinfos) {
-        res.push_back(sinfo.s1 - sinfo.s0 + 1);
+        res.push_back(sinfo.n_stream());
     }
 
     return res;
@@ -496,10 +513,10 @@ bool llama_memory_hybrid_idx_context::next() {
             }
             auto & vs = st->state.at(it.first);
             for (size_t s = 0; s < pl.dense_ns.size(); ++s) {
-                vs.at(pl.s0 + s).commit_dense(pl.dense_ns[s], (llama_pos) pl.dense_ns[s] - 1);
+                vs.at(pl.streams.at(s)).commit_dense(pl.dense_ns[s], (llama_pos) pl.dense_ns[s] - 1);
             }
             for (size_t s = 0; s < pl.blk_cells.size(); ++s) {
-                vs.at(pl.s0 + s).commit(pl.blk_cells[s].data(), pl.filled[s].data(), pl.n_blocks, pl.min_pos[s]);
+                vs.at(pl.streams.at(s)).commit(pl.blk_cells[s].data(), pl.filled[s].data(), pl.n_blocks, pl.min_pos[s]);
             }
         }
     }
@@ -556,7 +573,7 @@ std::vector<uint32_t> llama_memory_hybrid_idx_context::qsa_dense_ns(const llama_
     for (uint32_t s = 0; s < ns; ++s) {
         if (ub.n_seq_id[s] != 1 || ub.pos[s] < 0) { return {}; }
         const auto seq = ub.seq_id[s][0];
-        if (get_idx()->get_s0() + s != mem->get_mem_idx()->get_seq_stream(seq)) { return {}; }
+        if (get_idx()->get_stream(s) != mem->get_mem_idx()->get_seq_stream(seq)) { return {}; }
         const uint32_t n = get_idx()->get_cells(seq).qsa_dense_prefix(seq);
         if (!n || n > get_idx()->get_n_kv() || ub.pos[s] != (llama_pos) n - 1) { return {}; }
         counts.push_back(n);
@@ -593,12 +610,17 @@ const llama_memory_hybrid_idx_context::idxk_plan & llama_memory_hybrid_idx_conte
     const uint32_t ns       = get_n_stream();
 
     const auto & vs = st->state.at(ratio);
-    if (n_blocks == 0 || s0 + ns > vs.size()) {
+    if (n_blocks == 0 || ns == 0) {
         return pl;
     }
 
     pl.n_blocks = n_blocks;
     pl.s0       = s0;
+    for (uint32_t s = 0; s < ns; ++s) {
+        const uint32_t stream = kvc->get_stream(s);
+        if (stream >= vs.size()) { return pl; }
+        pl.streams.push_back(stream);
+    }
 
     if (!idxk_batch) {
         // the reservation graph: recompute everything, the worst case, and commit nothing
@@ -615,7 +637,7 @@ const llama_memory_hybrid_idx_context::idxk_plan & llama_memory_hybrid_idx_conte
     if (auto counts = qsa_dense_ns(ub); !counts.empty()) {
         uint32_t reuse = UINT32_MAX;
         for (uint32_t s = 0; s < ns; ++s) {
-            const auto & v = vs[s0 + s];
+            const auto & v = vs[pl.streams[s]];
             reuse = std::min(reuse, v.dense ? std::min(v.n_valid, counts[s]/r) : 0);
         }
         pl.dense_ns = std::move(counts);
@@ -635,7 +657,7 @@ const llama_memory_hybrid_idx_context::idxk_plan & llama_memory_hybrid_idx_conte
     for (uint32_t s = 0; s < ns; ++s) {
         // the same stream -> cells resolution set_input_qsa uses
         const llama_seq_id seq = ub.seq_id[s*n_tps][0];
-        if (kvc->get_s0() + s != mem->get_mem_idx()->get_seq_stream(seq)) {
+        if (kvc->get_stream(s) != mem->get_mem_idx()->get_seq_stream(seq)) {
             return pl;
         }
         for (uint32_t ii = 0; ii < n_tps; ++ii) {
@@ -651,7 +673,7 @@ const llama_memory_hybrid_idx_context::idxk_plan & llama_memory_hybrid_idx_conte
         if (!llama_qsa_idxk_map(r, n_blocks, cell_pos.data(), n_kv, pl.blk_cells[s].data(), pl.filled[s].data())) {
             return pl;   // a position past the block window
         }
-        n_reuse = std::min(n_reuse, vs[s0 + s].n_reusable(pl.blk_cells[s].data(), pl.filled[s].data(), n_blocks));
+        n_reuse = std::min(n_reuse, vs[pl.streams[s]].n_reusable(pl.blk_cells[s].data(), pl.filled[s].data(), n_blocks));
     }
 
     // 64 blocks of slack: the split moves once every 64*ratio tokens, so most decode steps reuse the graph
@@ -748,7 +770,7 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
     std::vector<uint64_t> revisions;
     for (int64_t s = 0; eligible && s < n_ns; ++s) {
         const auto id = seqs[s*n_tps];
-        eligible = get_idx()->get_s0() + s == mem->get_mem_idx()->get_seq_stream(id);
+        eligible = get_idx()->get_stream(s) == mem->get_mem_idx()->get_seq_stream(id);
         const auto & cells = get_idx()->get_cells(id);
         const auto n = cells.qsa_append_prefix();
         eligible = eligible && n && n <= (uint32_t) n_kv;

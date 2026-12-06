@@ -1859,6 +1859,28 @@ uint32_t llama_kv_cache::get_n_kv_pos_gather(const slot_info & sinfo, const llam
 }
 
 ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
+    if (sinfo.n_stream() != sinfo.s1 - sinfo.s0 + 1) {
+        ggml_tensor * selected = nullptr;
+        for (size_t first = 0; first < sinfo.n_stream();) {
+            size_t end = first + 1;
+            while (end < sinfo.n_stream() && sinfo.strm[end] == sinfo.strm[end - 1] + 1) {
+                ++end;
+            }
+            slot_info run = sinfo;
+            run.s0 = sinfo.strm[first];
+            run.s1 = sinfo.strm[end - 1];
+            run.strm.assign(sinfo.strm.begin() + first, sinfo.strm.begin() + end);
+            run.idxs.assign(sinfo.idxs.begin() + first, sinfo.idxs.begin() + end);
+            ggml_tensor * part = get_k(ctx, il, n_kv, run);
+            if (ggml_is_quantized(part->type) && !ggml_is_contiguous(part)) {
+                part = ggml_cont(ctx, part);
+            }
+            selected = selected ? ggml_concat(ctx, selected, part, 3) : part;
+            first = end;
+        }
+        return selected;
+    }
+
     const int32_t ikv = map_layer_ids.at(il);
 
     auto * k = layers[ikv].k;
@@ -1892,6 +1914,28 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 }
 
 ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
+    if (sinfo.n_stream() != sinfo.s1 - sinfo.s0 + 1) {
+        ggml_tensor * selected = nullptr;
+        for (size_t first = 0; first < sinfo.n_stream();) {
+            size_t end = first + 1;
+            while (end < sinfo.n_stream() && sinfo.strm[end] == sinfo.strm[end - 1] + 1) {
+                ++end;
+            }
+            slot_info run = sinfo;
+            run.s0 = sinfo.strm[first];
+            run.s1 = sinfo.strm[end - 1];
+            run.strm.assign(sinfo.strm.begin() + first, sinfo.strm.begin() + end);
+            run.idxs.assign(sinfo.idxs.begin() + first, sinfo.idxs.begin() + end);
+            ggml_tensor * part = get_v(ctx, il, n_kv, run);
+            if (ggml_is_quantized(part->type) && !ggml_is_contiguous(part)) {
+                part = ggml_cont(ctx, part);
+            }
+            selected = selected ? ggml_concat(ctx, selected, part, 3) : part;
+            first = end;
+        }
+        return selected;
+    }
+
     const int32_t ikv = map_layer_ids.at(il);
 
     auto * v = layers[ikv].v;

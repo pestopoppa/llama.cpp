@@ -82,6 +82,601 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
     }
 }
 
+// ====================================================================================================
+// Wave 32W (GGML_HIP_MMQ_PREFILL_W32W, default ON, =0 restores the base dispatch): gfx90a Q8_0 MUL_MAT_ID prefill.
+//
+// mul_mat_q<Q8_0, 64, false> re-tests the packed-layout flag (stride < 0) before each of its 8 row loads, so the loads
+// cannot be batched: every K step pays ~11 dependent memory round trips while the MFMA units idle. Its static Stream-K
+// split also covers the padded (32 tiles/expert) grid, so one workgroup per CU gets whatever its experts happen to hold.
+// w32w_mul_mat_q8_0_moe computes the same tiles with
+//   - all loads of a K step batched, and issued one step ahead (also across tiles) behind the MFMA work,
+//   - a split over the active tiles only, weighted by their active 16-column groups, rows innermost (L2 reuse of x and y),
+//   - inactive 16-column groups skipped, and no fixup pass.
+// Results are bit-identical to base + fixup: same per-element order, same fused / unfused accumulation, and tiles that
+// the base grid splits along K are summed in the same two parts.
+// ====================================================================================================
+
+static bool ggml_cuda_mmq_w32w_enabled() {
+#if defined(GGML_USE_HIP)
+    static const bool on = [] {
+        const char * e = getenv("GGML_HIP_MMQ_PREFILL_W32W");
+        return e == nullptr || e[0] == '\0' || atoi(e) != 0;
+    }();
+    return on;
+#else
+    return false;
+#endif // defined(GGML_USE_HIP)
+}
+
+#if defined(GGML_USE_HIP)
+
+static constexpr int W32W_I           = 128;
+static constexpr int W32W_J           = 64;
+static constexpr int W32W_NTHREADS    = 512;
+static constexpr int W32W_GROUP       = 16;                                                        // columns per MFMA tile
+static constexpr int W32W_FULL_COST   = 1 + W32W_J/W32W_GROUP;                                     // fixed + 4 column groups
+static constexpr int W32W_MAX_EXPERTS = W32W_NTHREADS - 1;
+static constexpr int W32W_X_STRIDE    = ggml_cuda_mmq_get_sram_stride(GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_0); // 76
+static constexpr int W32W_BLOCKS_ITER = 256/QK8_0;
+static constexpr int W32W_Y_INTS      = sizeof(block_q8_1_mmq)/sizeof(int);                        // 36
+
+struct alignas(16) w32w_shared {
+    int tile_x[W32W_I*W32W_X_STRIDE]; // per row: 64 ints of quants, 8 float scales, padding
+    int tile_y[W32W_J*W32W_Y_INTS];
+    int ids   [W32W_J];
+    int bounds[W32W_NTHREADS];
+    int cost  [W32W_NTHREADS];        // exclusive prefix sum of the per-expert cost (one row tile)
+    int start;
+};
+static_assert(sizeof(w32w_shared) <= 64*1024, "w32w_shared does not fit into the LDS");
+static_assert(W32W_X_STRIDE % 4 == 0 && W32W_Y_INTS == 36, "unexpected tile layout");
+
+#if defined(__gfx90a__)
+
+// Cost of one row tile of an expert with n columns; tile jt costs 1 + its number of active 16-column groups.
+static __device__ __forceinline__ int w32w_expert_cost(const int n) {
+    const int r = n % W32W_J;
+    return (n/W32W_J)*W32W_FULL_COST + (r > 0 ? 1 + (r + W32W_GROUP - 1)/W32W_GROUP : 0);
+}
+
+// First K block of the second part if the base Stream-K grid splits this tile along K, 0 otherwise.
+// Requires ntiles >= nblocks, i.e. at most one split per tile.
+static __device__ __forceinline__ uint32_t w32w_base_split(
+        const uint32_t tile, const uint32_t ntiles, const uint32_t nblocks, const uint32_t nk) {
+    const uint32_t b     = ((tile + 1)*nblocks - 1)/ntiles; // last base block that starts before the end of this tile
+    const uint32_t bound = b*(ntiles*nk/nblocks) + b*(ntiles*nk % nblocks)/nblocks;
+    const uint32_t first = tile*nk;
+    return bound > first ? (bound - first) & ~uint32_t(W32W_BLOCKS_ITER - 1) : 0;
+}
+
+typedef int   w32w_i4 __attribute__((ext_vector_type(4)));
+typedef float w32w_f4 __attribute__((ext_vector_type(4)));
+typedef int   w32w_i2 __attribute__((ext_vector_type(2)));
+typedef w32w_i4 w32w_i4_a2 __attribute__((aligned(2)));
+typedef w32w_i4 w32w_i4_a4 __attribute__((aligned(4)));
+typedef w32w_f4 w32w_f4_a4 __attribute__((aligned(4)));
+
+struct w32w_cursor {
+    int e, jt, it, kb;  // expert, column tile, row tile, K block
+    int col_low, ncols; // of the expert
+    int weight;         // start of the tile in cost space
+};
+
+static __device__ __forceinline__ int w32w_ngroups(const w32w_cursor & c) {
+    return min(W32W_J, c.ncols - c.jt*W32W_J + W32W_GROUP - 1)/W32W_GROUP;
+}
+
+static __device__ __forceinline__ int w32w_uniform(const int v) {
+    return __builtin_amdgcn_readfirstlane(v);
+}
+
+static __device__ __forceinline__ void w32w_load_expert(w32w_cursor & c, const w32w_shared & s) {
+    c.col_low = w32w_uniform(s.bounds[c.e]);
+    c.ncols   = w32w_uniform(s.bounds[c.e + 1]) - c.col_low;
+}
+
+// Next active tile, rows innermost; returns false once the tile would start at or after weight_stop.
+static __device__ __forceinline__ bool w32w_advance_tile(
+        w32w_cursor & c, const w32w_shared & s, const int nty, const int n_experts, const int weight_stop) {
+    c.kb      = 0;
+    c.weight += 1 + w32w_ngroups(c);
+    if (c.weight >= weight_stop) {
+        return false;
+    }
+    if (++c.it < nty) {
+        return true;
+    }
+    c.it = 0;
+    if (++c.jt*W32W_J < c.ncols) {
+        return true;
+    }
+    c.jt = 0;
+    do {
+        if (++c.e >= n_experts) {
+            return false;
+        }
+        w32w_load_expert(c, s);
+    } while (c.ncols <= 0);
+    return true;
+}
+
+// Values of one K step that are in flight between global memory and the LDS.
+struct w32w_regs_x {
+    w32w_i4  qs[W32W_I/32];
+    uint16_t d [W32W_I/64];
+    int      id;
+};
+struct w32w_regs_y {
+    w32w_i4 v[2];
+};
+
+static __device__ __forceinline__ void w32w_fetch_x(
+        w32w_regs_x & r, const char * __restrict__ x, const int32_t * __restrict__ ids_dst,
+        const w32w_cursor & c, const int stride_row, const int64_t stride_expert) {
+    const int lane = threadIdx.x;
+    const int wave = threadIdx.y;
+    const char * base = x + (c.e*stride_expert + int64_t(c.it)*W32W_I*stride_row + c.kb)*int64_t(sizeof(block_q8_0));
+
+    const uint32_t row_bytes = stride_row*sizeof(block_q8_0);
+    const uint32_t off_qs = (wave*4 + lane/16)*row_bytes + ((lane % 16)/2)*sizeof(block_q8_0) + sizeof(ggml_half) + (lane % 2)*16;
+    const uint32_t off_d  = (wave*8 + lane/ 8)*row_bytes +  (lane %  8)   *sizeof(block_q8_0);
+#pragma unroll
+    for (int n = 0; n < W32W_I/32; ++n) {
+        r.qs[n] = *(const w32w_i4_a2 *) (base + n*32*int64_t(row_bytes) + off_qs);
+    }
+#pragma unroll
+    for (int n = 0; n < W32W_I/64; ++n) {
+        r.d[n] = *(const uint16_t *) (base + n*64*int64_t(row_bytes) + off_d);
+    }
+    r.id = ids_dst[c.col_low + c.jt*W32W_J + lane]; // ids_dst is padded by J - 1
+}
+
+static __device__ __forceinline__ void w32w_fetch_y(
+        w32w_regs_y & r, const int * __restrict__ y, const w32w_cursor & c, const int half, const int ncols_y) {
+    const int tid = threadIdx.y*64 + threadIdx.x;
+    const int * base = y + (int64_t(ncols_y)*(c.kb/4 + half) + c.col_low + c.jt*W32W_J)*W32W_Y_INTS;
+    // 64 columns * 144 bytes = 576 * 16 bytes, the last 64 are read redundantly by all waves
+    r.v[0] = *(const w32w_i4_a4 *) (base + uint32_t(4*tid));
+    r.v[1] = *(const w32w_i4_a4 *) (base + W32W_NTHREADS*4 + uint32_t(4*threadIdx.x));
+}
+
+static __device__ __forceinline__ void w32w_store_x(const w32w_regs_x & r, w32w_shared & s) {
+    const int lane = threadIdx.x;
+    const int wave = threadIdx.y;
+#pragma unroll
+    for (int n = 0; n < W32W_I/32; ++n) {
+        *(w32w_i4 *) (s.tile_x + (n*32 + wave*4 + lane/16)*W32W_X_STRIDE + (lane % 16)*4) = r.qs[n];
+    }
+#pragma unroll
+    for (int n = 0; n < W32W_I/64; ++n) {
+        ((float *) s.tile_x)[(n*64 + wave*8 + lane/8)*W32W_X_STRIDE + 2*MMQ_TILE_NE_K + lane % 8] =
+            __half2float(*(const half *) &r.d[n]);
+    }
+    if (wave == 0) {
+        s.ids[lane] = r.id;
+    }
+}
+
+static __device__ __forceinline__ void w32w_store_y(const w32w_regs_y & r, w32w_shared & s) {
+    const int tid = threadIdx.y*64 + threadIdx.x;
+    *(w32w_i4 *) (s.tile_y + 4*tid) = r.v[0];
+    if (threadIdx.y == 0) {
+        *(w32w_i4 *) (s.tile_y + W32W_NTHREADS*4 + 4*tid) = r.v[1];
+    }
+}
+
+// sum += (C*dA)*dB, fused or not. The base kernel fuses all accumulators but the last pair of columns 48..63.
+static __device__ __forceinline__ float w32w_accumulate(const float sum, const float CdA, const float dB, const bool fused) {
+#pragma clang fp contract(off)
+    if (fused) {
+        return __builtin_fmaf(CdA, dB, sum);
+    }
+    const float tmp = CdA*dB;
+    return sum + tmp;
+}
+
+struct w32w_tile_a {
+    w32w_i2 qs[MMQ_TILE_NE_K/8];
+    w32w_f4 d [4];
+};
+
+// One wave computes 16 rows x 16 columns over 128 of the 256 values of a K step.
+template <int group>
+static __device__ __forceinline__ void w32w_vec_dot_group(const w32w_shared & s, const w32w_tile_a & A, w32w_f4 & sum) {
+    constexpr int nk = MMQ_TILE_NE_K/8; // Q8_0 blocks in 128 values
+    const int * yr = s.tile_y + (group*W32W_GROUP + threadIdx.x % 16)*W32W_Y_INTS;
+    const w32w_f4 dB = *(const w32w_f4 *) yr;
+    w32w_i2 B[nk];
+    w32w_i4 C[nk];
+#pragma unroll
+    for (int k = 0; k < nk; ++k) {
+        B[k] = *(const w32w_i2 *) (yr + 4 + 8*k + 2*(threadIdx.x/16));
+    }
+#pragma unroll
+    for (int k = 0; k < nk; ++k) {
+        C[k] = __builtin_amdgcn_mfma_i32_16x16x16i8(A.qs[k].x, B[k].x, w32w_i4{0, 0, 0, 0}, 0, 0, 0);
+    }
+#pragma unroll
+    for (int k = 0; k < nk; ++k) {
+        C[k] = __builtin_amdgcn_mfma_i32_16x16x16i8(A.qs[k].y, B[k].y, C[k], 0, 0, 0);
+    }
+#pragma unroll
+    for (int k = 0; k < nk; ++k) {
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            sum[l] = w32w_accumulate(sum[l], float(C[k][l])*A.d[l][k], dB[k], /*fused =*/ group < 3 || l < 2);
+        }
+    }
+}
+
+static __device__ __forceinline__ void w32w_vec_dot(const w32w_shared & s, w32w_f4 (&sum)[W32W_J/W32W_GROUP], const int half, const int ngroups) {
+    const int col4 = threadIdx.x/16;
+    const int i0   = threadIdx.y*16;
+
+    w32w_tile_a A;
+#pragma unroll
+    for (int k = 0; k < MMQ_TILE_NE_K/8; ++k) {
+        A.qs[k] = *(const w32w_i2 *) (s.tile_x + (i0 + threadIdx.x % 16)*W32W_X_STRIDE + half*MMQ_TILE_NE_K + 2*col4 + 8*k);
+    }
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        A.d[l] = *(const w32w_f4 *) (s.tile_x + (i0 + 4*col4 + l)*W32W_X_STRIDE + 2*MMQ_TILE_NE_K + 4*half);
+    }
+
+    w32w_vec_dot_group<0>(s, A, sum[0]);
+    if (ngroups > 1) {
+        w32w_vec_dot_group<1>(s, A, sum[1]);
+        if (ngroups > 2) {
+            w32w_vec_dot_group<2>(s, A, sum[2]);
+            if (ngroups > 3) {
+                w32w_vec_dot_group<3>(s, A, sum[3]);
+            }
+        }
+    }
+}
+#endif // defined(__gfx90a__)
+
+__launch_bounds__(W32W_NTHREADS, 1)
+static __global__ void w32w_mul_mat_q8_0_moe(
+        const char * __restrict__ x, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
+        const int32_t * __restrict__ expert_bounds, float * __restrict__ dst,
+        const int nk, const int nty, const int ntx, const int n_experts,
+        const int stride_row_x, const int64_t stride_expert_x, const int ncols_y, const int stride_col_dst) {
+#if defined(__gfx90a__)
+    __shared__ w32w_shared s;
+
+    const int lane = threadIdx.x;
+    const int tid  = threadIdx.y*64 + lane;
+
+    // Exclusive prefix sum of the expert costs, cost[n_experts] is the total.
+    {
+        const int low = expert_bounds[min(tid, n_experts)];
+        s.bounds[tid] = low;
+        __syncthreads();
+        int v = tid > 0 && tid <= n_experts ? w32w_expert_cost(low - s.bounds[max(tid, 1) - 1]) : 0;
+        s.cost[tid] = v;
+        __syncthreads();
+        for (int offset = 1; offset <= n_experts; offset *= 2) {
+            const int lower = s.cost[max(tid - offset, 0)];
+            v += tid >= offset ? lower : 0;
+            __syncthreads();
+            s.cost[tid] = v;
+            __syncthreads();
+        }
+    }
+
+    // This block owns the tiles that start in [weight_start, weight_stop).
+    const int total        = w32w_uniform(s.cost[n_experts])*nty;
+    const int weight_start = int(int64_t(total)* blockIdx.x     /gridDim.x);
+    const int weight_stop  = int(int64_t(total)*(blockIdx.x + 1)/gridDim.x);
+    if (weight_start >= weight_stop) {
+        return;
+    }
+    if (tid < n_experts && s.cost[tid]*nty <= weight_start && weight_start < s.cost[min(tid + 1, n_experts)]*nty) {
+        s.start = tid;
+    }
+    __syncthreads();
+
+    w32w_cursor cur;
+    cur.e = w32w_uniform(s.start);
+    w32w_load_expert(cur, s);
+    {
+        const int rel  = weight_start - w32w_uniform(s.cost[cur.e])*nty;
+        cur.kb     = 0;
+        cur.jt     = min(rel/(W32W_FULL_COST*nty), (cur.ncols - 1)/W32W_J);
+        const int rel_jt = rel - cur.jt*W32W_FULL_COST*nty;
+        const int cost   = 1 + w32w_ngroups(cur);
+        cur.it     = rel_jt/cost;
+        cur.weight = weight_start - rel_jt + cur.it*cost;
+        if (cur.weight < weight_start && !w32w_advance_tile(cur, s, nty, n_experts, weight_stop)) {
+            return;
+        }
+    }
+
+    const uint32_t ntiles = uint32_t(nty)*n_experts*ntx;
+
+    w32w_regs_x rx;
+    w32w_regs_y ry;
+    w32w_fetch_x(rx, x, ids_dst, cur, stride_row_x, stride_expert_x);
+    w32w_fetch_y(ry, y, cur, 0, ncols_y);
+
+    const w32w_f4 zero = {0.0f, 0.0f, 0.0f, 0.0f};
+    w32w_f4 sum  [W32W_J/W32W_GROUP] = {zero, zero, zero, zero};
+    w32w_f4 first[W32W_J/W32W_GROUP] = {zero, zero, zero, zero}; // first part of a tile that is split in the base grid
+    int split = w32w_uniform(w32w_base_split((cur.it*n_experts + cur.e)*ntx + cur.jt, ntiles, gridDim.x, nk));
+
+    bool more = true;
+    while (more) {
+        const int ngroups = w32w_ngroups(cur);
+
+        if (split > 0 && cur.kb == split) {
+#pragma unroll
+            for (int g = 0; g < W32W_J/W32W_GROUP; ++g) {
+                first[g] = sum[g];
+                sum  [g] = zero;
+            }
+        }
+
+        w32w_store_x(rx, s);
+        w32w_store_y(ry, s);
+        w32w_fetch_y(ry, y, cur, 1, ncols_y);
+        __syncthreads();
+        w32w_vec_dot(s, sum, 0, ngroups);
+        __syncthreads();
+        w32w_store_y(ry, s);
+
+        // Start loading the next step, the data arrives while the second half is being computed.
+        w32w_cursor next = cur;
+        next.kb += W32W_BLOCKS_ITER;
+        const bool tile_done = next.kb >= nk;
+        if (tile_done) {
+            more = w32w_advance_tile(next, s, nty, n_experts, weight_stop);
+        }
+        if (more) {
+            w32w_fetch_x(rx, x, ids_dst, next, stride_row_x, stride_expert_x);
+            w32w_fetch_y(ry, y, next, 0, ncols_y);
+        }
+        __syncthreads();
+        w32w_vec_dot(s, sum, 1, ngroups);
+
+        if (tile_done) {
+            float * dst_tile = dst + cur.it*W32W_I + threadIdx.y*16 + (lane/16)*4;
+            const int ncols  = cur.ncols - cur.jt*W32W_J;
+#pragma unroll
+            for (int g = 0; g < W32W_J/W32W_GROUP; ++g) {
+                const int j = g*W32W_GROUP + lane % 16;
+                if (j < ncols) {
+                    *(w32w_f4_a4 *) (dst_tile + int64_t(s.ids[j])*stride_col_dst) = split > 0 ? sum[g] + (zero + first[g]) : sum[g];
+                }
+                sum[g] = zero;
+            }
+            if (more) {
+                split = w32w_uniform(w32w_base_split((next.it*n_experts + next.e)*ntx + next.jt, ntiles, gridDim.x, nk));
+            }
+        }
+        cur = next;
+        __syncthreads();
+    }
+#else
+    GGML_UNUSED_VARS(x, y, ids_dst, expert_bounds, dst, nk, nty, ntx, n_experts, stride_row_x, stride_expert_x, ncols_y, stride_col_dst);
+    NO_DEVICE_CODE;
+#endif // defined(__gfx90a__)
+}
+
+// Replacement for mm_ids_helper: one block per expert walks all ids, 8 tokens and one memory round trip at a time.
+// Here a block handles 32 experts: ids -> one bit per (expert, token) -> popcount prefix -> every id looks up its own row.
+// Outputs are identical to ggml_cuda_launch_mm_ids_helper for ids that are unique within a token.
+static constexpr int W32W_IDS_NTHREADS   = 256;
+static constexpr int W32W_IDS_EXPERTS    = 32;
+static constexpr int W32W_IDS_SEGMENTS   = W32W_IDS_NTHREADS/W32W_IDS_EXPERTS;
+static constexpr int W32W_IDS_MAX_TOKENS = 4096;
+static constexpr int W32W_IDS_BATCH      = 8; // int4 loads in flight per thread
+
+struct w32w_ids_word {
+    uint32_t mask; // tokens [32*w, 32*w + 32) that use the expert
+    uint32_t row;  // compact row of the first of them
+};
+
+struct w32w_ids_shared {
+    w32w_ids_word words[W32W_IDS_EXPERTS][W32W_IDS_MAX_TOKENS/32];
+    uint32_t      nseg [W32W_IDS_EXPERTS][W32W_IDS_SEGMENTS];
+    uint32_t      nexp [W32W_IDS_EXPERTS];
+    uint32_t      nlower;
+};
+
+template <int n_expert_used>
+__launch_bounds__(W32W_IDS_NTHREADS, 1)
+static __global__ void w32w_mm_ids(
+        const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, int32_t * __restrict__ expert_bounds,
+        const int n_experts, const int n_tokens, const int nchannels_y, const int si1, const int sis1, const bool write_inverse) {
+    constexpr int quads_per_token = n_expert_used/4;
+    static_assert(n_expert_used % 4 == 0, "bad n_expert_used");
+
+    __shared__ w32w_ids_shared s;
+
+    const int tid    = threadIdx.x;
+    const int e_low  = blockIdx.x*W32W_IDS_EXPERTS;
+    const int e_high = min(e_low + W32W_IDS_EXPERTS, n_experts);
+    const int nwords = (n_tokens + 31)/32;
+    const int nquads = n_tokens*quads_per_token;
+
+    const int e_local = tid % W32W_IDS_EXPERTS;
+    const int segment = tid / W32W_IDS_EXPERTS;
+
+    for (int w = segment; w < nwords; w += W32W_IDS_SEGMENTS) {
+        s.words[e_local][w].mask = 0;
+    }
+    if (tid == 0) {
+        s.nlower = 0;
+    }
+    __syncthreads();
+
+    // The index is clamped instead of skipping the load, branches would serialize the loads.
+    auto load_batch = [&](const int q0, int4 (&batch)[W32W_IDS_BATCH]) {
+#pragma unroll
+        for (int n = 0; n < W32W_IDS_BATCH; ++n) {
+            const int q = min(q0 + n*W32W_IDS_NTHREADS, nquads - 1);
+            const int32_t * p = ids + int64_t(q/quads_per_token)*si1 + 4*(q % quads_per_token);
+            __builtin_memcpy(&batch[n], __builtin_assume_aligned(p, 4), sizeof(int4));
+        }
+    };
+
+    uint32_t nlower = 0;
+    for (int q0 = tid; q0 < nquads; q0 += W32W_IDS_BATCH*W32W_IDS_NTHREADS) {
+        int4 batch[W32W_IDS_BATCH];
+        load_batch(q0, batch);
+#pragma unroll
+        for (int n = 0; n < W32W_IDS_BATCH; ++n) {
+            const int q = q0 + n*W32W_IDS_NTHREADS;
+            const int it = q/quads_per_token;
+            const int e4[4] = {batch[n].x, batch[n].y, batch[n].z, batch[n].w};
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                nlower += q < nquads && e4[l] < e_low;
+                if (q < nquads && e4[l] >= e_low && e4[l] < e_high) {
+                    atomicOr(&s.words[e4[l] - e_low][it/32].mask, 1u << (it % 32));
+                }
+            }
+        }
+    }
+    atomicAdd(&s.nlower, nlower);
+    __syncthreads();
+
+    // Compact row of each word = ids with a lower expert + tokens of this expert in lower words.
+    const int seg_words = (nwords + W32W_IDS_SEGMENTS - 1)/W32W_IDS_SEGMENTS;
+    const int w_low     = min( segment     *seg_words, nwords);
+    const int w_high    = min((segment + 1)*seg_words, nwords);
+    uint32_t n = 0;
+    for (int w = w_low; w < w_high; ++w) {
+        n += __popc(s.words[e_local][w].mask);
+    }
+    s.nseg[e_local][segment] = n;
+    __syncthreads();
+
+    uint32_t row = 0;
+    uint32_t n_expert = 0;
+#pragma unroll
+    for (int i = 0; i < W32W_IDS_SEGMENTS; ++i) {
+        const uint32_t ni = s.nseg[e_local][i];
+        n_expert += ni;
+        row      += i < segment ? ni : 0;
+    }
+    if (segment == 0) {
+        s.nexp[e_local] = n_expert;
+    }
+    __syncthreads();
+
+    uint32_t expert_start = s.nlower;
+#pragma unroll
+    for (int i = 0; i < W32W_IDS_EXPERTS; ++i) {
+        const uint32_t ni = s.nexp[i];
+        expert_start += i < e_local ? ni : 0;
+    }
+    row += expert_start;
+    for (int w = w_low; w < w_high; ++w) {
+        s.words[e_local][w].row = row;
+        row += __popc(s.words[e_local][w].mask);
+    }
+    if (segment == 0 && e_low + e_local < n_experts) {
+        expert_bounds[e_low + e_local] = expert_start;
+        if (e_low + e_local == n_experts - 1) {
+            expert_bounds[n_experts] = expert_start + n_expert;
+        }
+    }
+    __syncthreads();
+
+    for (int q0 = tid; q0 < nquads; q0 += W32W_IDS_BATCH*W32W_IDS_NTHREADS) {
+        int4 batch[W32W_IDS_BATCH];
+        load_batch(q0, batch);
+#pragma unroll
+        for (int n = 0; n < W32W_IDS_BATCH; ++n) {
+            const int q = q0 + n*W32W_IDS_NTHREADS;
+            const int it   = q/quads_per_token;
+            const int slot = 4*(q % quads_per_token);
+            const int e4[4] = {batch[n].x, batch[n].y, batch[n].z, batch[n].w};
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                if (q >= nquads || e4[l] < e_low || e4[l] >= e_high) {
+                    continue;
+                }
+                const w32w_ids_word word = s.words[e4[l] - e_low][it/32];
+                const int i = word.row + __popc(word.mask & ((1u << (it % 32)) - 1));
+                const int iex_used = slot + l;
+                ids_dst[i] = it*n_expert_used + iex_used;
+                // ids_src1 holds the forward map, or the inverse map (token slot -> compact row) for quant dedup
+                if (write_inverse) {
+                    ids_src1[it*n_expert_used + iex_used] = i;
+                } else {
+                    ids_src1[i] = it*sis1 + iex_used % nchannels_y;
+                }
+            }
+        }
+    }
+}
+
+static bool w32w_device_ok() {
+    const ggml_cuda_device_info::cuda_device_info & dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
+    return ggml_cuda_mmq_w32w_enabled() && dev.cc == GGML_CUDA_CC_CDNA2 && dev.warp_size == 64;
+}
+
+static bool w32w_launch_mm_ids(
+        const int32_t * ids, int32_t * ids_src1, int32_t * ids_dst, int32_t * expert_bounds,
+        const int64_t n_experts, const int64_t n_tokens, const int64_t n_expert_used, const int64_t nchannels_y,
+        const int si1, const int sis1, const bool write_inverse, cudaStream_t stream) {
+    // For few tokens the per-expert blocks of mm_ids_helper are done after a handful of iterations.
+    if (!w32w_device_ok() || n_tokens < 128 || n_tokens > W32W_IDS_MAX_TOKENS) {
+        return false;
+    }
+    const dim3 block_nums((n_experts + W32W_IDS_EXPERTS - 1)/W32W_IDS_EXPERTS, 1, 1);
+    const dim3 block_dims(W32W_IDS_NTHREADS, 1, 1);
+    switch (n_expert_used) {
+        case  4:
+            w32w_mm_ids< 4><<<block_nums, block_dims, 0, stream>>>(
+                ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, nchannels_y, si1, sis1, write_inverse);
+            return true;
+        case  8:
+            w32w_mm_ids< 8><<<block_nums, block_dims, 0, stream>>>(
+                ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, nchannels_y, si1, sis1, write_inverse);
+            return true;
+        case 16:
+            w32w_mm_ids<16><<<block_nums, block_dims, 0, stream>>>(
+                ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, nchannels_y, si1, sis1, write_inverse);
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool w32w_launch_mul_mat_q(const mmq_args & args, cudaStream_t stream) {
+    if (!w32w_device_ok() || args.type_x != GGML_TYPE_Q8_0 || args.ids_dst == nullptr || args.J_best != W32W_J ||
+            ggml_mmid_tile_dispatch_detail::mmid_cdna2_tiled_sk_enabled()) {
+        return false;
+    }
+    if (args.nrows_x % W32W_I != 0 || args.ncols_x % (W32W_BLOCKS_ITER*QK8_0) != 0 || args.stride_row_x <= 0 ||
+            args.nchannels_x != args.nchannels_y || args.nchannels_x > W32W_MAX_EXPERTS || args.nsamples_x != 1 || args.nsamples_y != 1) {
+        return false;
+    }
+    const int64_t nblocks = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm; // same grid as the base Stream-K launch
+    const int64_t nk      = args.ncols_x/QK8_0;
+    const int64_t nty     = args.nrows_x/W32W_I;
+    const int64_t ntx     = (args.ncols_max + W32W_J - 1)/W32W_J;
+    const int64_t ntiles  = nty*ntx*args.nchannels_y;
+    const int64_t max_row_offset = W32W_I*args.stride_row_x*(int64_t) sizeof(block_q8_0);
+    if (ntiles < nblocks || ntiles*nk >= (1 << 30) || (ntiles + 1)*nblocks >= INT_MAX || max_row_offset >= INT_MAX ||
+            nty*W32W_FULL_COST*(args.ncols_dst/W32W_GROUP + 2*args.nchannels_y) >= INT_MAX) {
+        return false;
+    }
+    const dim3 block_nums(nblocks, 1, 1);
+    const dim3 block_dims(64, W32W_NTHREADS/64, 1);
+    w32w_mul_mat_q8_0_moe<<<block_nums, block_dims, 0, stream>>>(
+        args.x, args.y, args.ids_dst, args.expert_bounds, args.dst, nk, nty, ntx, args.nchannels_y,
+        args.stride_row_x, args.stride_channel_x, args.ncols_y, args.nrows_dst);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+#endif // defined(GGML_USE_HIP)
+
 bool ggml_cuda_mmq_scratch_enabled() {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_MMQ_SCRATCH_REUSE");
@@ -396,6 +991,10 @@ void ggml_cuda_mul_mat_q(
             const int si1  = ids->nb[1] / ggml_element_size(ids);
             const int sis1 = nb12 / nb11;
 
+#if defined(GGML_USE_HIP)
+            if (!w32w_launch_mm_ids((const int32_t *) ids->data, ids_src1_ptr, ids_dst_ptr, expert_bounds_ptr,
+                    ne02, ne12, n_expert_used, ne11, si1, sis1, /*write_inverse =*/ dedup_bcast, stream))
+#endif // defined(GGML_USE_HIP)
             ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1_ptr, ids_dst_ptr, expert_bounds_ptr,
                 ne02, ne12, n_expert_used, ne11, si1, sis1, /*write_inverse =*/ dedup_bcast, stream);
             CUDA_CHECK(cudaGetLastError());
@@ -450,6 +1049,11 @@ void ggml_cuda_mul_mat_q(
         ne03, ne13, s03, s13, s3,
         ne12, J_best};
 
+#if defined(GGML_USE_HIP)
+    if (w32w_launch_mul_mat_q(args, stream)) {
+        return;
+    }
+#endif // defined(GGML_USE_HIP)
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream);
 }
 

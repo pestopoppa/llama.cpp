@@ -774,6 +774,7 @@ public:
 
     // [TAG_QSA_IDXK_CACHE] first stream of the current ubatch (get_k/get_v view streams [s0, s1])
     uint32_t get_s0() const { return sinfos.empty() ? 0 : sinfos[i_cur].s0; }
+    uint32_t get_stream(uint32_t s) const { return sinfos.empty() ? s : sinfos[i_cur].strm.at(s); }
 
 private:
     llama_memory_status status;

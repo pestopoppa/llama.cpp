@@ -205,6 +205,170 @@ static __global__ void rms_norm_f32(const float * x,
     }
 }
 
+#if defined(GGML_USE_HIP)
+template <int block_size, bool do_multiply, bool cols_1536 = false>
+static __global__ void __launch_bounds__(block_size)
+rms_norm_w32v_f32(
+        const float * x, float * dst, const int ncols,
+        const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample,
+        const float eps, const float * mul,
+        const int64_t mul_stride_row, const int64_t mul_stride_channel, const int64_t mul_stride_sample,
+        const uint3 mul_ncols, const uint3 mul_nrows, const uint3 mul_nchannels, const uint3 mul_nsamples) {
+#if defined(__gfx90a__)
+    const int tid = threadIdx.x;
+    const int row = blockIdx.x;
+    const int channel = blockIdx.y;
+    const int sample = blockIdx.z;
+    x += sample*stride_sample + channel*stride_channel + row*stride_row;
+    dst += ((int64_t(sample)*gridDim.y + channel)*gridDim.x + row)*ncols;
+    if constexpr (do_multiply) {
+        mul += fastmodulo(sample, mul_nsamples)*mul_stride_sample +
+               fastmodulo(channel, mul_nchannels)*mul_stride_channel +
+               fastmodulo(row, mul_nrows)*mul_stride_row;
+    }
+
+    constexpr int nvec = cols_1536 ? 2 : 4;
+    float4 values[nvec];
+    float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float tmp;
+    __shared__ float partials[32];
+#pragma unroll
+    for (int i = 0; i < nvec; ++i) {
+        const int col = 4*(tid + i*block_size);
+        values[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (col < ncols) {
+            values[i] = reinterpret_cast<const float4 *>(x)[tid + i*block_size];
+        }
+        if constexpr (cols_1536) {
+            float sq = 0.0f;
+            sq = fmaf(values[i].x, values[i].x, sq);
+            sq = fmaf(values[i].y, values[i].y, sq);
+            sq = fmaf(values[i].z, values[i].z, sq);
+            sq = fmaf(values[i].w, values[i].w, sq);
+            sq = warp_reduce_sum(sq);
+            if ((tid % WARP_SIZE) == 0 && col < ncols) {
+                partials[tid/WARP_SIZE + i*(block_size/WARP_SIZE)] = sq;
+            }
+        } else {
+            if (col < ncols) {
+                sum.x = fmaf(values[i].x, values[i].x, sum.x);
+                sum.y = fmaf(values[i].y, values[i].y, sum.y);
+                sum.z = fmaf(values[i].z, values[i].z, sum.z);
+                sum.w = fmaf(values[i].w, values[i].w, sum.w);
+            }
+        }
+    }
+
+    if constexpr (!cols_1536) {
+        // Four adjacent base threads become one thread; retain their reduction tree.
+        tmp = (sum.x + sum.y) + (sum.z + sum.w);
+        tmp = warp_reduce_sum<8>(tmp);
+        if constexpr (block_size == 64) {
+            const float p = __shfl(tmp, (tid & 7)*8, 64);
+            tmp = warp_reduce_sum((tid % WARP_SIZE) < 8 ? p : 0.0f);
+        } else {
+            if ((tid & 7) == 0) {
+                partials[tid/8] = tmp;
+            }
+        }
+    }
+    if constexpr (block_size > 64) {
+        __syncthreads();
+        const int lane = tid % WARP_SIZE;
+        if constexpr (cols_1536) {
+            tmp = lane < 12 ? partials[lane] : 0.0f;
+        } else {
+            tmp = partials[lane];
+        }
+        tmp = warp_reduce_sum(tmp);
+    }
+    const float mean = tmp / ncols;
+    const float scale = rsqrtf(mean + eps);
+#pragma unroll
+    for (int i = 0; i < nvec; ++i) {
+        const int col = 4*(tid + i*block_size);
+        if (col < ncols) {
+            float4 v = values[i];
+            v.x = scale * v.x;
+            v.y = scale * v.y;
+            v.z = scale * v.z;
+            v.w = scale * v.w;
+            if constexpr (do_multiply) {
+                const int mc = fastmodulo(col, mul_ncols);
+                const float4 w = mul_ncols.z == 1 ? make_float4(mul[0], mul[0], mul[0], mul[0]) :
+                    *reinterpret_cast<const float4 *>(mul + mc);
+                v.x *= w.x;
+                v.y *= w.y;
+                v.z *= w.z;
+                v.w *= w.w;
+            }
+            reinterpret_cast<float4 *>(dst)[tid + i*block_size] = v;
+        }
+    }
+#else
+    GGML_UNUSED_VARS(x, dst, ncols, stride_row, stride_channel, stride_sample, eps, mul,
+                    mul_stride_row, mul_stride_channel, mul_stride_sample,
+                    mul_ncols, mul_nrows, mul_nchannels, mul_nsamples);
+    NO_DEVICE_CODE;
+#endif
+}
+
+static bool rms_norm_w32v_layout(const float * p, int64_t sr, int64_t sc, int64_t ss,
+                                  int64_t nr, int64_t nc, int64_t ns) {
+    return (reinterpret_cast<uintptr_t>(p) % 16) == 0 &&
+           (nr == 1 || sr % 4 == 0) && (nc == 1 || sc % 4 == 0) && (ns == 1 || ss % 4 == 0);
+}
+
+template <bool do_multiply>
+static bool rms_norm_w32v_cuda(
+        const float * x, float * dst, int ncols, int nrows, int nchannels, int nsamples,
+        int64_t stride_row, int64_t stride_channel, int64_t stride_sample, float eps, cudaStream_t stream,
+        const float * mul = nullptr, int64_t mul_stride_row = 0, int64_t mul_stride_channel = 0,
+        int64_t mul_stride_sample = 0, uint32_t mul_ncols = 1, uint32_t mul_nrows = 1,
+        uint32_t mul_nchannels = 1, uint32_t mul_nsamples = 1) {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_HIP_RMSNORM_W32V");
+        return value == nullptr || std::strcmp(value, "0") != 0;
+    }();
+    if (!enabled || ncols < 4 || ncols > 4096 || ncols % 4 != 0 ||
+        nrows < 1 || nchannels < 1 || nsamples < 1 ||
+        reinterpret_cast<uintptr_t>(dst) % 16 != 0 ||
+        !rms_norm_w32v_layout(x, stride_row, stride_channel, stride_sample, nrows, nchannels, nsamples)) {
+        return false;
+    }
+    if constexpr (do_multiply) {
+        if (mul == nullptr || mul_ncols == 0 || (mul_ncols != 1 && mul_ncols % 4 != 0) ||
+            mul_nrows == 0 || mul_nchannels == 0 || mul_nsamples == 0 ||
+            !rms_norm_w32v_layout(mul, mul_stride_row, mul_stride_channel, mul_stride_sample,
+                                   mul_nrows, mul_nchannels, mul_nsamples)) {
+            return false;
+        }
+    }
+    if (!GGML_CUDA_CC_IS_CDNA2(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+        return false;
+    }
+    const dim3 grid(nrows, nchannels, nsamples);
+    const uint3 mc = init_fastdiv_values(mul_ncols);
+    const uint3 mr = init_fastdiv_values(mul_nrows);
+    const uint3 mh = init_fastdiv_values(mul_nchannels);
+    const uint3 ms = init_fastdiv_values(mul_nsamples);
+    if (ncols < 1024) {
+        rms_norm_w32v_f32<64, do_multiply><<<grid, 64, 0, stream>>>(
+            x, dst, ncols, stride_row, stride_channel, stride_sample, eps,
+            mul, mul_stride_row, mul_stride_channel, mul_stride_sample, mc, mr, mh, ms);
+    } else if (ncols == 1536) {
+        rms_norm_w32v_f32<256, do_multiply, true><<<grid, 256, 0, stream>>>(
+            x, dst, ncols, stride_row, stride_channel, stride_sample, eps,
+            mul, mul_stride_row, mul_stride_channel, mul_stride_sample, mc, mr, mh, ms);
+    } else {
+        rms_norm_w32v_f32<256, do_multiply><<<grid, 256, 0, stream>>>(
+            x, dst, ncols, stride_row, stride_channel, stride_sample, eps,
+            mul, mul_stride_row, mul_stride_channel, mul_stride_sample, mc, mr, mh, ms);
+    }
+    return true;
+}
+#endif
+
 template <int block_size>
 static __global__ void rms_norm_back_f32(
         const float * grad, const float * xf, float * dst, const int ncols, const float eps) {
@@ -355,6 +519,12 @@ static void group_norm_f32_cuda(
 static void rms_norm_f32_cuda(
         const float * x, float * dst, const int ncols, const int nrows, const int nchannels, const int nsamples,
         const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample, const float eps, cudaStream_t stream) {
+#if defined(GGML_USE_HIP)
+    if (rms_norm_w32v_cuda<false>(x, dst, ncols, nrows, nchannels, nsamples,
+            stride_row, stride_channel, stride_sample, eps, stream)) {
+        return;
+    }
+#endif
     const dim3 blocks_num(nrows, nchannels, nsamples);
     if (ncols == 1536) {
         const dim3 block_dims(384, 1, 1);
@@ -414,6 +584,14 @@ static void rms_norm_mul_f32_cuda(const float *  x,
         rms_norm_f32_cuda(x, dst, ncols, nrows, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, stream);
         return;
     }
+#if defined(GGML_USE_HIP)
+    if (add == nullptr && rms_norm_w32v_cuda<true>(x, dst, ncols, nrows, nchannels, nsamples,
+            stride_row, stride_channel, stride_sample, eps, stream, mul,
+            mul_stride_row, mul_stride_channel, mul_stride_sample,
+            mul_ncols, mul_nrows, mul_nchannels, mul_nsamples)) {
+        return;
+    }
+#endif
     if (add == nullptr) {
         const uint3 mul_ncols_packed     = init_fastdiv_values(mul_ncols);
         const uint3 mul_nrows_packed     = init_fastdiv_values(mul_nrows);

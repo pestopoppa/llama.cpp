@@ -220,6 +220,7 @@ public:
         uint32_t c        = 0;
         uint32_t n_blocks = 0;
         uint32_t s0       = 0;
+        std::vector<uint32_t> streams;
         int32_t  n_written = 0;      // layers whose rows the executed graph writes (set_input)
         std::vector<std::vector<int32_t>> blk_cells;   // [ns][r*n_blocks]
         std::vector<std::vector<int32_t>> filled;      // [ns][n_blocks]

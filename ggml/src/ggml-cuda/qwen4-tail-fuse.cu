@@ -5,6 +5,7 @@
 
 #include "convert.cuh"
 #include "ggml-backend.h"
+#include "plan-index.h"
 
 #include <algorithm>
 #include <atomic>
@@ -195,12 +196,25 @@ using ggml_hc_plan_detail::overlaps;
 using ggml_hc_plan_detail::root_of;
 
 struct q4t_ctx {
-    const ggml_cgraph *                          graph = nullptr;
-    std::unordered_map<const ggml_tensor *, int> uses;   // consumers in this split (self-references excluded)
-    std::unordered_map<const ggml_tensor *, int> pos;
-    std::unordered_set<const ggml_tensor *>      hc_busy;
+    const ggml_cgraph *       graph = nullptr;
+    const ggml_cuda_hc_plan * hc    = nullptr;                           // nodes owned by earlier planners
+    const std::unordered_set<const ggml_tensor *> * claimed = nullptr;
     bool strict = true;   // false: graph_optimize (global use counts may be unknown; result only extends lifetimes)
     int  mask   = 0xF;
+    mutable bool indexed = false;
+
+    // Wave 32B-2: flat index of this split, built only once a node passes the structural pre-checks
+    const ggml_plan_index & ix() const {
+        ggml_plan_index & x = ggml_plan_index::scratch();
+        if (!indexed) {
+            x.build(graph, /*with_edges=*/false);
+            indexed = true;
+        }
+        return x;
+    }
+    bool busy(const ggml_tensor * t) const {
+        return (claimed && claimed->count(t)) || (hc && (hc->skip.count(t) || hc->anchors.count(t)));
+    }
 };
 
 bool f32c(const ggml_tensor * t) { return t && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t); }
@@ -211,9 +225,9 @@ bool self_ref(const ggml_tensor * t) {
 
 // elidable: a node of this split, not an output, not claimed by hc, with exactly k consumers here and in the whole graph
 bool inner_k(const q4t_ctx & c, const ggml_tensor * t, int k) {
-    if (!t || !c.pos.count(t) || (t->flags & GGML_TENSOR_FLAG_OUTPUT) || c.hc_busy.count(t)) return false;
-    const auto it = c.uses.find(t);
-    if (it == c.uses.end() || it->second != k) return false;
+    if (!t || (t->flags & GGML_TENSOR_FLAG_OUTPUT)) return false;
+    const ggml_plan_index::info * e = c.ix().get(t);
+    if (!e || e->uses - e->self_uses != k || c.busy(t)) return false;  // self references excluded
     const int g = global_uses(c.graph, t);
     if (g < 0) return !c.strict;
     // ggml_cast sets src[1] = itself; tolerate that self-reference in the global count
@@ -237,9 +251,12 @@ const ggml_tensor * cont_of_view(const q4t_ctx & c, const ggml_tensor * t) {
 
 // ---- Q4T_QSA_POOL, anchor = SCALE
 bool try_qsa_pool(const q4t_ctx & c, const ggml_tensor * sc, ggml_cuda_q4t_plan & plan) {
-    if (!(c.mask & Q4T_QSA_POOL) || !sc || sc->op != GGML_OP_SCALE || !f32c(sc) || c.hc_busy.count(sc)) return false;
-    std::vector<const ggml_tensor *> chain, views;
+    if (!(c.mask & Q4T_QSA_POOL) || !sc || sc->op != GGML_OP_SCALE || !f32c(sc)) return false;
     const ggml_tensor * x = sc->src[0];
+    // cheap structural pre-check (implied by the walk below): the outermost ADD takes a CONT(VIEW) slice
+    if (!x || x->op != GGML_OP_ADD || !x->src[1] || x->src[1]->op != GGML_OP_CONT || !x->src[1]->src[0] ||
+        x->src[1]->src[0]->op != GGML_OP_VIEW || c.busy(sc)) return false;
+    std::vector<const ggml_tensor *> chain, views;
     while (x && x->op == GGML_OP_ADD) {
         if (!inner(c, x) || !f32c(x) || views.size() >= Q4T_MAX_TAPS) return false;
         const ggml_tensor * v = cont_of_view(c, x->src[1]);
@@ -272,7 +289,7 @@ bool try_qsa_pool(const q4t_ctx & c, const ggml_tensor * sc, ggml_cuda_q4t_plan 
 
 // ---- Q4T_PLE_GATE, anchor = SIGMOID
 bool try_ple_gate(const q4t_ctx & c, const ggml_tensor * sg, ggml_cuda_q4t_plan & plan) {
-    if (!(c.mask & Q4T_PLE_GATE) || !is_unary(sg, GGML_UNARY_OP_SIGMOID) || !f32c(sg) || c.hc_busy.count(sg)) return false;
+    if (!(c.mask & Q4T_PLE_GATE) || !is_unary(sg, GGML_UNARY_OP_SIGMOID) || !f32c(sg) || c.busy(sg)) return false;
     const ggml_tensor * m = sg->src[0];
     if (!m || m->op != GGML_OP_MUL || !inner(c, m) || !f32c(m)) return false;
     const ggml_tensor * sn = m->src[0];   // unfused order: mul(sgn(s), mag)
@@ -301,7 +318,7 @@ bool try_ple_gate(const q4t_ctx & c, const ggml_tensor * sg, ggml_cuda_q4t_plan 
 
 // ---- Q4T_PLE_GATED, anchor = MUL(REPEAT(value [E,1,T]), gate [1,H,T])
 bool try_ple_gated(const q4t_ctx & c, const ggml_tensor * ml, ggml_cuda_q4t_plan & plan) {
-    if (!(c.mask & Q4T_PLE_GATED) || !ml || ml->op != GGML_OP_MUL || !f32c(ml) || c.hc_busy.count(ml)) return false;
+    if (!(c.mask & Q4T_PLE_GATED) || !ml || ml->op != GGML_OP_MUL || !f32c(ml) || c.busy(ml)) return false;
     const ggml_tensor * rp = ml->src[0];
     const ggml_tensor * g  = ml->src[1];
     if (!rp || rp->op != GGML_OP_REPEAT || !inner(c, rp) || !f32c(rp) || !ggml_are_same_shape(rp, ml)) return false;
@@ -335,13 +352,13 @@ bool conv_weight_tap(const q4t_ctx & c, const ggml_tensor * t, std::vector<const
     if (v->type != GGML_TYPE_F32 && v->type != GGML_TYPE_F16 && v->type != GGML_TYPE_BF16) return false;
     // the weight must be a resident device tensor with no producer in this graph
     const ggml_tensor * w = root_of(v);
-    if (c.pos.count(w) || !w->buffer || ggml_backend_buffer_is_host(w->buffer)) return false;
+    if (c.ix().pos(w) >= 0 || !w->buffer || ggml_backend_buffer_is_host(w->buffer)) return false;
     wview = v;
     return true;
 }
 
 bool try_ple_conv_tail(const q4t_ctx & c, const ggml_tensor * out, ggml_cuda_q4t_plan & plan) {
-    if (!(c.mask & Q4T_PLE_CONV_TAIL) || !out || out->op != GGML_OP_ADD || !f32c(out) || c.hc_busy.count(out)) return false;
+    if (!(c.mask & Q4T_PLE_CONV_TAIL) || !out || out->op != GGML_OP_ADD || !f32c(out) || c.busy(out)) return false;
     const ggml_tensor * hidden = out->src[0];
     const ggml_tensor * ia     = out->src[1];
     if (!ia || ia->op != GGML_OP_ADD || !inner(c, ia) || !f32c(ia) || !f32c(hidden)) return false;
@@ -414,14 +431,15 @@ void anchor_inputs(const ggml_cuda_q4t_anchor & an, std::vector<const ggml_tenso
 
 // rule 2 (hc-fuse-plan.h anchor_safe, generalized to N inputs)
 bool anchor_safe(const q4t_ctx & c, const ggml_cuda_q4t_plan & plan, const ggml_tensor * dst, const ggml_cuda_q4t_anchor & an) {
-    const auto ia = c.pos.find(dst);
-    const auto ic = plan.chains.find(dst);
-    if (ia == c.pos.end() || ic == plan.chains.end() || !dst->data) return false;
-    int chain_start = ia->second;
+    const ggml_plan_index & ix = c.ix();
+    const int  apos = ix.pos(dst);
+    const auto ic   = plan.chains.find(dst);
+    if (apos < 0 || ic == plan.chains.end() || !dst->data) return false;
+    int chain_start = apos;
     for (const ggml_tensor * t : ic->second) {
-        const auto ip = c.pos.find(t);
-        if (ip == c.pos.end()) return false;
-        chain_start = std::min(chain_start, ip->second);
+        const int p = ix.pos(t);
+        if (p < 0) return false;
+        chain_start = std::min(chain_start, p);
     }
     std::vector<const ggml_tensor *> ins;
     anchor_inputs(an, ins);
@@ -431,9 +449,8 @@ bool anchor_safe(const q4t_ctx & c, const ggml_cuda_q4t_plan & plan, const ggml_
             return false;
         }
         const ggml_tensor * r  = root_of(x);
-        const auto          ip = c.pos.find(r);
-        const int           i0 = std::max(chain_start + 1, ip == c.pos.end() ? 0 : ip->second + 1);
-        for (int i = i0; i < ia->second; ++i) {
+        const int           i0 = std::max(chain_start + 1, ix.pos(r) + 1);  // pos -1: no producer in this split
+        for (int i = i0; i < apos; ++i) {
             const ggml_tensor * w = c.graph->nodes[i];
             if (w == r || is_noop(w) || plan.skip.count(w) || !w->data) continue;
             if (overlaps(w, x)) return false;
@@ -467,31 +484,30 @@ void ggml_cuda_q4_tail_fuse_plan(const ggml_cgraph * cgraph, const ggml_cuda_hc_
         return;
     }
     q4t_ctx c;
-    c.graph  = cgraph;
-    c.strict = check_addresses;
-    c.mask   = q4t_kind_mask();
-    if (hc) {
-        for (const ggml_tensor * t : hc->skip) c.hc_busy.insert(t);
-        for (const auto & kv : hc->anchors) c.hc_busy.insert(kv.first);
-    }
-    if (claimed) {
-        c.hc_busy.insert(claimed->begin(), claimed->end());
-    }
-    c.pos.reserve((size_t) cgraph->n_nodes * 2);
-    c.uses.reserve((size_t) cgraph->n_nodes * 2);
+    c.graph   = cgraph;
+    c.hc      = hc;
+    c.claimed = claimed;
+    c.strict  = check_addresses;
+    c.mask    = q4t_kind_mask();
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * n = cgraph->nodes[i];
-        c.pos[n] = i;
-        for (int j = 0; j < GGML_MAX_SRC; ++j) {
-            if (n->src[j] && n->src[j] != n) c.uses[n->src[j]]++;
+        switch (n->op) {  // each kind has exactly one anchor op
+            case GGML_OP_SCALE: if (!(c.mask & Q4T_QSA_POOL))      continue; break;
+            case GGML_OP_UNARY: if (!(c.mask & Q4T_PLE_GATE))      continue; break;
+            case GGML_OP_MUL:   if (!(c.mask & Q4T_PLE_GATED))     continue; break;
+            case GGML_OP_ADD:   if (!(c.mask & Q4T_PLE_CONV_TAIL)) continue; break;
+            default: continue;
         }
-    }
-    for (int i = 0; i < cgraph->n_nodes; ++i) {
-        const ggml_tensor * n = cgraph->nodes[i];
         if (plan.skip.count(n) || plan.anchors.count(n)) continue;
-        if (!try_qsa_pool(c, n, plan) && !try_ple_gate(c, n, plan) && !try_ple_gated(c, n, plan)) {
-            try_ple_conv_tail(c, n, plan);
+        switch (n->op) {
+            case GGML_OP_SCALE: try_qsa_pool(c, n, plan);      break;
+            case GGML_OP_UNARY: try_ple_gate(c, n, plan);      break;
+            case GGML_OP_MUL:   try_ple_gated(c, n, plan);     break;
+            default:            try_ple_conv_tail(c, n, plan); break;
         }
+    }
+    if (plan.anchors.empty()) {
+        return;
     }
     // a node must never be both an anchor and elided; if it ever happens, fuse nothing
     for (const auto & kv : plan.anchors) {
@@ -510,7 +526,7 @@ void ggml_cuda_q4_tail_fuse_plan(const ggml_cgraph * cgraph, const ggml_cuda_hc_
         std::vector<const ggml_tensor *> order;
         order.reserve(plan.anchors.size());
         for (const auto & kv : plan.anchors) order.push_back(kv.first);
-        std::sort(order.begin(), order.end(), [&](const ggml_tensor * x, const ggml_tensor * y) { return c.pos[x] < c.pos[y]; });
+        std::sort(order.begin(), order.end(), [&](const ggml_tensor * x, const ggml_tensor * y) { return c.ix().pos(x) < c.ix().pos(y); });
         for (const ggml_tensor * dst : order) {
             if (anchor_safe(c, plan, dst, plan.anchors.at(dst))) continue;
             for (const ggml_tensor * t : plan.chains[dst]) plan.skip.erase(t);

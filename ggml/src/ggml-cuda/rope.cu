@@ -1040,3 +1040,313 @@ bool ggml_cuda_op_rms_norm_mul_rope_multi_256(
     return false;
 #endif
 }
+
+#if defined(GGML_USE_HIP)
+// WAVE 32I: one wave64 per (head, token). Every stage is the arithmetic of the kernel it replaces:
+//   k_rms_norm_mul_rope_multi_256<64> -> [fwht_cuda<256>] -> k_set_rows / k_set_rows_quant_q8_0_w32
+// w32i_f32_seam stands where the F32 intermediate used to be stored and reloaded: it keeps the compiler from contracting
+// or narrowing across the old kernel boundary, so each stage rounds exactly as it did in its own kernel.
+struct w32i_dst {
+    char *          data;
+    const int64_t * rows;
+    int64_t         nb_row;   // bytes between cache rows
+    int64_t         nb_head;  // bytes between heads inside the cache
+};
+
+struct w32i_args {
+    const float *   x;
+    const float *   w;
+    const int32_t * pos;
+    const float *   v;        // V source (F32), HAS_V only
+    int64_t         s01, s02; // x strides: head, token (elements)
+    int64_t         v_s_head, v_s_tok;
+    w32i_dst        k_dst;
+    w32i_dst        v_dst;
+    int             ne02;
+    float           eps;
+    float           freq_scale, ext_factor, attn_factor, theta_scale;
+    float           fwht_scale;
+    rope_corr_dims  corr_dims;
+    mrope_sections  sections;
+    bool            is_imrope;
+};
+
+static __device__ __forceinline__ float w32i_f32_seam(float v) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("" : "+v"(v));
+#endif
+    return v;
+}
+
+// 64 consecutive elements (one per lane) starting at element 64*seg of the head
+template <bool Q8>
+static __device__ __forceinline__ void w32i_store(char * head, const int seg, const int lane, const float v) {
+    if constexpr (Q8) {
+        // as k_set_rows_quant_q8_0_w32
+        const int sub = lane & 31;
+        float amax = fabsf(v);
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            amax = fmaxf(amax, __shfl_xor(amax, offset, 32));
+        }
+        const float d  = amax / ((1 << 7) - 1);
+        const float id = d != 0.0f ? 1.0f / d : 0.0f;
+        block_q8_0 * blk = (block_q8_0 *) head + 2 * seg + (lane >> 5);
+        if (sub == 0) {
+            blk->d = d;
+        }
+        blk->qs[sub] = (int8_t) roundf(v * id);
+    } else {
+        ((half *) head)[64 * seg + lane] = ggml_cuda_cast<half>(v);
+    }
+}
+
+template <bool Q8, bool FWHT, bool HAS_V>
+static __global__ void __launch_bounds__(64, 8)
+k_norm_rope_set_rows_w32i(const w32i_args a) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+    const int i1   = (int) blockIdx.x;
+    const int i2   = (int) blockIdx.y;
+    const int lane = (int) threadIdx.x;
+
+    const float * x_row = a.x + (int64_t) i1 * a.s01 + (int64_t) i2 * a.s02;
+
+    float r[4];
+    r[0] = x_row[lane +   0];
+    r[1] = x_row[lane +  64];
+    r[2] = x_row[lane + 128];
+    r[3] = x_row[lane + 192];
+
+    const float sq0 = warp_reduce_sum<64, false>(r[0] * r[0]);
+    const float sq1 = warp_reduce_sum<64, false>(r[1] * r[1]);
+    const float sq2 = warp_reduce_sum<64, false>(r[2] * r[2]);
+    const float sq3 = warp_reduce_sum<64, false>(r[3] * r[3]);
+    const float sq  = (sq0 + sq1) + (sq2 + sq3);
+    const float scale = rsqrtf(sq / 256.0f + a.eps);
+
+    r[0] = r[0] * scale * a.w[lane +   0];
+    r[1] = r[1] * scale * a.w[lane +  64];
+    r[2] = r[2] * scale * a.w[lane + 128];
+    r[3] = r[3] * scale * a.w[lane + 192];
+
+    {
+        const int i0 = 2 * (lane & 31);
+        float c, s;
+        rope_multi_cos_sin_f32(i0, i2, a.ne02, a.pos, a.freq_scale, a.ext_factor, a.attn_factor,
+                               a.corr_dims, a.theta_scale, a.sections, a.is_imrope, c, s);
+        const float v0 = r[0];
+        const float vp = __shfl_xor(v0, 32, 64);
+        r[0] = (lane < 32) ? (v0 * c - vp * s) : (vp * s + v0 * c);
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        r[j] = w32i_f32_seam(r[j]);
+    }
+
+    if constexpr (FWHT) {
+        // as fwht_cuda<256>
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            r[j] = r[j] * a.fwht_scale;
+        }
+#pragma unroll
+        for (int h = 1; h < 64; h *= 2) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float val  = r[j];
+                const float val2 = __shfl_xor(val, h, 64);
+                r[j] = (lane & h) == 0 ? val + val2 : val2 - val;
+            }
+        }
+#pragma unroll
+        for (int step = 1; step < 4; step *= 2) {
+#pragma unroll
+            for (int j = 0; j < 4; j += 2 * step) {
+#pragma unroll
+                for (int k = 0; k < step; ++k) {
+                    const float p = r[j + k];
+                    const float q = r[j + k + step];
+                    r[j + k]        = p + q;
+                    r[j + k + step] = p - q;
+                }
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            r[j] = w32i_f32_seam(r[j]);
+        }
+    }
+
+    char * k_head = a.k_dst.data + a.k_dst.rows[i2] * a.k_dst.nb_row + (int64_t) i1 * a.k_dst.nb_head;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        w32i_store<Q8>(k_head, j, lane, r[j]);
+    }
+
+    if constexpr (HAS_V) {
+        const float * v_row  = a.v + (int64_t) i1 * a.v_s_head + (int64_t) i2 * a.v_s_tok;
+        char *        v_head = a.v_dst.data + a.v_dst.rows[i2] * a.v_dst.nb_row + (int64_t) i1 * a.v_dst.nb_head;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            w32i_store<Q8>(v_head, j, lane, v_row[64 * j + lane]);
+        }
+    }
+#else
+    GGML_UNUSED(a);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// Map a SET_ROWS of [256, n_head, n_tokens] F32 data to per-(head, token) strides. Accepts both KV layouts of
+// llama_kv_cache::cpy_k / cpy_v: merged rows [256*n_head, n_tokens] and head-major [256, n_tokens, n_head].
+static bool w32i_map_set_rows(const ggml_tensor * sr, const int64_t n_head, const int64_t n_tok,
+                              w32i_dst & dst, int64_t & s_head, int64_t & s_tok) {
+    const ggml_tensor * src = sr->src[0];
+    const ggml_tensor * idx = sr->src[1];
+    if (sr->type != GGML_TYPE_F16 && sr->type != GGML_TYPE_Q8_0) {
+        return false;
+    }
+    if (src->type != GGML_TYPE_F32 || src->nb[0] != sizeof(float) || src->ne[1] != n_tok || src->ne[3] != 1 ||
+        src->nb[1] % sizeof(float) != 0 || src->nb[2] % sizeof(float) != 0 ||
+        idx->type != GGML_TYPE_I64 || idx->nb[0] != sizeof(int64_t) || idx->ne[0] != n_tok || ggml_nrows(idx) != 1 ||
+        sr->nb[0] != ggml_type_size(sr->type) || sr->ne[0] != src->ne[0]) {
+        return false;
+    }
+    dst.data   = (char *) sr->data;
+    dst.rows   = (const int64_t *) idx->data;
+    dst.nb_row = (int64_t) sr->nb[1];
+    s_tok      = (int64_t) (src->nb[1] / sizeof(float));
+    if (src->ne[0] == 256 * n_head && src->ne[2] == 1) {
+        dst.nb_head = (int64_t) ggml_row_size(sr->type, 256);
+        s_head      = 256;
+        return true;
+    }
+    if (src->ne[0] == 256 && src->ne[2] == n_head) {
+        dst.nb_head = (int64_t) sr->nb[2];
+        s_head      = (int64_t) (src->nb[2] / sizeof(float));
+        return true;
+    }
+    return false;
+}
+
+template <bool Q8, bool FWHT>
+static void w32i_launch(const w32i_args & a, const bool has_v, const dim3 grid, cudaStream_t stream) {
+    const dim3 block(64, 1, 1);
+    if (has_v) {
+        k_norm_rope_set_rows_w32i<Q8, FWHT, true ><<<grid, block, 0, stream>>>(a);
+    } else {
+        k_norm_rope_set_rows_w32i<Q8, FWHT, false><<<grid, block, 0, stream>>>(a);
+    }
+}
+#endif // GGML_USE_HIP
+
+bool ggml_cuda_op_norm_rope_set_rows_w32i(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * rms_norm_node,
+        const ggml_tensor * mul_node,
+        const ggml_tensor * rope_node,
+        const ggml_tensor * fwht_node,
+        ggml_tensor *       set_rows_k,
+        ggml_tensor *       set_rows_v) {
+#if defined(GGML_USE_HIP)
+    if (!GGML_CUDA_CC_IS_CDNA2(ggml_cuda_info().devices[ctx.device].cc)) {
+        return false;
+    }
+    const ggml_tensor * x     = rms_norm_node->src[0];
+    const ggml_tensor * w     = (mul_node->src[0] == rms_norm_node) ? mul_node->src[1] : mul_node->src[0];
+    const ggml_tensor * pos_t = rope_node->src[1];
+    if (rope_node->src[2] != nullptr || x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 ||
+        rope_node->type != GGML_TYPE_F32 || pos_t->type != GGML_TYPE_I32) {
+        return false;
+    }
+    if (x->ne[0] != 256 || x->ne[3] != 1 || ggml_is_empty(x) || !ggml_are_same_shape(x, rope_node) ||
+        !ggml_is_contiguous(rope_node) || w->ne[0] != 256 || ggml_nrows(w) != 1 || !ggml_is_contiguous(w) ||
+        x->nb[0] != sizeof(float) || x->nb[1] % sizeof(float) != 0 || x->nb[2] % sizeof(float) != 0) {
+        return false;
+    }
+    const int64_t n_head = x->ne[1];
+    const int64_t n_tok  = x->ne[2];
+
+    w32i_args a = {};
+    memcpy(&a.eps, rms_norm_node->op_params, sizeof(float));
+    if (!(a.eps >= 0.0f)) {
+        return false;
+    }
+
+    const int32_t * op         = (const int32_t *) rope_node->op_params;
+    const int       n_dims     = op[1];
+    const int       mode       = op[2];
+    const int       n_ctx_orig = op[4];
+    if (!(mode & GGML_ROPE_TYPE_MROPE) || mode == GGML_ROPE_TYPE_VISION || n_dims != 64) {
+        return false;
+    }
+    float freq_base, beta_fast, beta_slow;
+    memcpy(&freq_base,     op +  5, sizeof(float));
+    memcpy(&a.freq_scale,  op +  6, sizeof(float));
+    memcpy(&a.ext_factor,  op +  7, sizeof(float));
+    memcpy(&a.attn_factor, op +  8, sizeof(float));
+    memcpy(&beta_fast,     op +  9, sizeof(float));
+    memcpy(&beta_slow,     op + 10, sizeof(float));
+    memcpy(&a.sections.v,  op + 11, sizeof(int) * 4);
+    if (a.sections.v[0] + a.sections.v[1] + a.sections.v[2] + a.sections.v[3] <= 0) {
+        return false;
+    }
+    ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, a.corr_dims.v);
+    a.theta_scale = powf(freq_base, -2.0f / n_dims);
+    a.is_imrope   = mode == GGML_ROPE_TYPE_IMROPE;
+
+    if (fwht_node != nullptr) {
+        // one 256-point transform per head, i.e. per workgroup
+        if (fwht_node->type != GGML_TYPE_F32 || fwht_node->ne[0] != 256 || !ggml_is_contiguous(fwht_node) ||
+            ggml_nelements(fwht_node) != ggml_nelements(rope_node) || !ggml_is_contiguous(fwht_node->src[1]) ||
+            fwht_node->src[1]->ne[0] != 256 || fwht_node->src[1]->data != rope_node->data) {
+            return false;
+        }
+        a.fwht_scale = 1 / sqrtf(256);
+    }
+
+    // the K source must be exactly the (elided) rope / fwht output, seen as [256, n_head, n_tokens]
+    const void * k_mem = fwht_node != nullptr ? fwht_node->data : rope_node->data;
+    int64_t s_head = 0;
+    int64_t s_tok  = 0;
+    if (set_rows_k->src[0]->data != k_mem || !w32i_map_set_rows(set_rows_k, n_head, n_tok, a.k_dst, s_head, s_tok) ||
+        s_head != 256 || s_tok != 256 * n_head) {
+        return false;
+    }
+    if (set_rows_v != nullptr) {
+        if (set_rows_v->type != set_rows_k->type ||
+            !w32i_map_set_rows(set_rows_v, n_head, n_tok, a.v_dst, a.v_s_head, a.v_s_tok)) {
+            return false;
+        }
+        a.v = (const float *) set_rows_v->src[0]->data;
+    }
+
+    a.x    = (const float *) x->data;
+    a.w    = (const float *) w->data;
+    a.pos  = (const int32_t *) pos_t->data;
+    a.s01  = (int64_t) (x->nb[1] / sizeof(float));
+    a.s02  = (int64_t) (x->nb[2] / sizeof(float));
+    a.ne02 = (int) n_tok;
+
+    const dim3   grid((unsigned) n_head, (unsigned) n_tok, 1);
+    cudaStream_t stream = ctx.stream();
+    const bool   has_v  = set_rows_v != nullptr;
+    if (set_rows_k->type == GGML_TYPE_Q8_0) {
+        if (fwht_node != nullptr) {
+            w32i_launch<true, true>(a, has_v, grid, stream);
+        } else {
+            w32i_launch<true, false>(a, has_v, grid, stream);
+        }
+    } else {
+        if (fwht_node != nullptr) {
+            return false;   // the KV cache only rotates when it is quantized
+        }
+        w32i_launch<false, false>(a, has_v, grid, stream);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+#else
+    GGML_UNUSED_VARS(ctx, rms_norm_node, mul_node, rope_node, fwht_node, set_rows_k, set_rows_v);
+    return false;
+#endif
+}

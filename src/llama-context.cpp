@@ -393,6 +393,13 @@ llama_context::llama_context(
         if (graph_reuse_disable) {
             LLAMA_LOG_WARN("%s: graph reuse disabled\n", __func__);
         }
+
+        // GGML_CUDA_GRAPH_OPT keeps one stream plan per backend, so it cannot serve two live graphs
+        const char * LLAMA_MTP_GRAPH_CACHE_W32K = getenv("LLAMA_MTP_GRAPH_CACHE_W32K");
+        const char * GGML_CUDA_GRAPH_OPT        = getenv("GGML_CUDA_GRAPH_OPT");
+        mtp_graph_cache = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !graph_reuse_disable &&
+            (!LLAMA_MTP_GRAPH_CACHE_W32K || atoi(LLAMA_MTP_GRAPH_CACHE_W32K) != 0) &&
+            (!GGML_CUDA_GRAPH_OPT        || atoi(GGML_CUDA_GRAPH_OPT)        == 0);
     }
 
     // ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
@@ -765,6 +772,9 @@ void llama_context::sched_reserve() {
     gf_res_prev.reset(new llm_graph_result(max_nodes));
     gf_res_reserve.reset(new llm_graph_result(max_nodes));
 
+    gf_res_catchup.reset();
+    sched_catchup.reset();
+
     sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, cparams.pipeline_parallel, cparams.op_offload));
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
 
@@ -981,7 +991,7 @@ bool llama_context::memory_update(bool optimize) {
         // reset the previous graph result to make sure that it won't be reused
         // TODO: change the mctx->apply() to return information if a graph reserve is needed
         //       reset the graph result only if the memory module did reset the scheduler
-        gf_res_prev->reset();
+        graph_cache_reset();
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -1536,12 +1546,8 @@ bool llama_context::mtp_zerocopy_init(llama_context & draft) {
     draft.cparams.dflash_dev_inject_n_tokens = draft.cparams.n_batch;
     synchronize();
     draft.synchronize();
-    if (gf_res_prev) {
-        gf_res_prev->reset();
-    }
-    if (draft.gf_res_prev) {
-        draft.gf_res_prev->reset();
-    }
+    graph_cache_reset();
+    draft.graph_cache_reset();
     sched_need_reserve = draft.sched_need_reserve = true;
     return true;
 }
@@ -1565,9 +1571,7 @@ void llama_context::set_dflash_dev_select(bool enable) {
         return;
     }
     cparams.dflash_dev_select = enable;
-    if (gf_res_prev) {
-        gf_res_prev->reset();
-    }
+    graph_cache_reset();
 }
 
 bool llama_context::set_ink2_dev_ring(bool enable, uint32_t ring_rows) {
@@ -1578,9 +1582,7 @@ bool llama_context::set_ink2_dev_ring(bool enable, uint32_t ring_rows) {
         cparams.ink2_dev_ring_read_n     = 0;
         ink2_ring_buf.reset();
         ink2_ring_ctx.reset();
-        if (gf_res_prev) {
-            gf_res_prev->reset();
-        }
+        graph_cache_reset();
         return true;
     }
     if (model.arch != LLM_ARCH_DFLASH || !model.hparams.inkling2_dspark) {
@@ -1620,9 +1622,7 @@ bool llama_context::set_ink2_dev_ring(bool enable, uint32_t ring_rows) {
     cparams.ink2_dev_ring_rows       = (int32_t) ring_rows;
     cparams.ink2_dev_ring_read_slots = nullptr;
     cparams.ink2_dev_ring_read_n     = 0;
-    if (gf_res_prev) {
-        gf_res_prev->reset();
-    }
+    graph_cache_reset();
     LLAMA_LOG_INFO("%s: Inkling2 DSpark dev_ring on: %s buffer [%lld, %lld] (%.3f MiB, n_seq_max=%u, ring_rows=%u) [DF2-SINGLE-SYNC-RING-1]\n",
             __func__, ggml_backend_name(backend), (long long) model.hparams.n_embd, (long long) total_rows,
             ggml_backend_buffer_get_size(ink2_ring_buf.get()) / 1048576.0,
@@ -1662,6 +1662,11 @@ void llama_context::set_warmup(bool value) {
 
     // warmups are usually with small batches, so no need to reserve
     //sched_need_reserve = true;
+
+    // the warmup graph uses all experts, and the reuse check does not compare cparams.warmup
+    if (gf_res_catchup) {
+        gf_res_catchup->reset();
+    }
 }
 
 bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
@@ -1778,6 +1783,43 @@ bool llama_context::set_adapter_cvec(
     sched_need_reserve = true;
 
     return res;
+}
+
+void llama_context::graph_cache_reset() {
+    if (gf_res_prev) {
+        gf_res_prev->reset();
+    }
+    if (gf_res_catchup) {
+        gf_res_catchup->reset();
+    }
+}
+
+void llama_context::mtp_catchup_swap() {
+    std::swap(sched,       sched_catchup);
+    std::swap(gf_res_prev, gf_res_catchup);
+}
+
+bool llama_context::mtp_catchup_begin(const llama_ubatch & ubatch) {
+    // a draft step reads every row it decodes, a catch-up at most the last one of each sequence
+    // larger ubatches (the prompt) stay on the main scheduler, which is reserved for them
+    if (!mtp_graph_cache || ubatch.n_tokens > mtp_catchup_max_tokens || n_outputs >= ubatch.n_tokens ||
+            cparams.pipeline_parallel || moe_cache || mmap_eviction_enabled) {
+        return false;
+    }
+
+    if (!sched_catchup) {
+        const size_t max_nodes = graph_max_nodes(mtp_catchup_max_tokens);
+
+        gf_res_catchup.reset(new llm_graph_result(max_nodes));
+        sched_catchup.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, false, cparams.op_offload));
+        ggml_backend_sched_set_copy_callback(sched_catchup.get(), sched_copy_experts, this);
+
+        LLAMA_LOG_INFO("%s: separate graph slot for the MTP catch-up (LLAMA_MTP_GRAPH_CACHE_W32K=0 disables)\n", __func__);
+    }
+
+    mtp_catchup_swap();
+
+    return true;
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
@@ -2227,9 +2269,7 @@ int llama_context::encode(const llama_batch & batch_inp) {
         cparams.dflash_dev_inject_n_tokens = n_tokens;
         if (cparams.dflash_dev_inject_offset != 0) {
             cparams.dflash_dev_inject_offset = 0;
-            if (gf_res_prev) {
-                gf_res_prev->reset();
-            }
+            graph_cache_reset();
         }
     }
 
@@ -2715,11 +2755,19 @@ int llama_context::decode(const llama_batch & batch_inp) {
             GGML_ASSERT(slice_ok && "dflash_dev_inject ubatch slice exceeds encoded device buffer");
             if (cparams.dflash_dev_inject_offset != row_off) {
                 cparams.dflash_dev_inject_offset = row_off;
-                if (gf_res_prev) {
-                    gf_res_prev->reset();
-                }
+                graph_cache_reset();
             }
         }
+
+        // the outputs are read through `sched` too, so the pair stays active until the end of this iteration
+        struct catchup_guard {
+            llama_context * ctx;
+            ~catchup_guard() {
+                if (ctx) {
+                    ctx->mtp_catchup_swap();
+                }
+            }
+        } catchup_guard = { mtp_catchup_begin(ubatch) ? this : nullptr };
 
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
@@ -2932,9 +2980,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
     if (cparams.dflash_dev_inject_offset != 0) {
         cparams.dflash_dev_inject_offset = 0;
-        if (gf_res_prev) {
-            gf_res_prev->reset();
-        }
+        graph_cache_reset();
     }
 
     // set to total number of outputs in the batch, for use in llama_get_logits_ith
@@ -3336,7 +3382,7 @@ ggml_cgraph * llama_context::graph_reserve(
     ggml_backend_sched_reset(sched.get());
 
     // when the scheduler is reset, we cannot reuse the old graph, so we reset the previous graph result to prevent that
-    gf_res_prev->reset();
+    graph_cache_reset();
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this

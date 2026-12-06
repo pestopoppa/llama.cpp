@@ -2938,7 +2938,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     bool    is_mem_shared = false;   // gemma4
     bool    chain_heads   = false;   // derived in the ctor: n_mtp_layers > 1 && !is_mem_shared
     bool    zerocopy_h    = false;
-    bool    qwen4        = false;
+    bool    catchup_output = false;  // qwen4exp without the KV-only graph: the catch-up needs one output row
     std::vector<int32_t> verify_h_indices;
 
     // Per-sequence cross-batch carryover: pair (h_p, x_{p+1}) at MTP pos p+1.
@@ -3029,7 +3029,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         char arch[64] = {};
         llama_model_meta_val_str(llama_get_model(ctx_dft), "general.architecture", arch, sizeof(arch));
-        qwen4 = std::strcmp(arch, "qwen4exp") == 0;
+        // Wave 32G: only the K/V of the catch-up is used. With no output row the graph stops after the K/V store, so it
+        // skips the dense attention, the MoE and the LM head. LLAMA_MTP_KV_ONLY_CATCHUP=0 (parsed as in
+        // llm_graph_context::mtp_kv_only_catchup_enabled) builds the full graph, which qwen4exp runs with one output.
+        const char * env_kv_only = std::getenv("LLAMA_MTP_KV_ONLY_CATCHUP");
+        const bool   kv_only     = !env_kv_only || env_kv_only[0] == '\0' || std::atoi(env_kv_only) != 0;
+        catchup_output = std::strcmp(arch, "qwen4exp") == 0 && !kv_only;
         const char * env = std::getenv("LLAMA_MTP_ZEROCOPY_H");
         if ((!env || std::strcmp(env, "0") != 0) && n_seq == 1 && !chain_heads && !is_mem_shared) {
             zerocopy_h = llama_mtp_zerocopy_init(ctx_tgt, ctx_dft);
@@ -3118,6 +3123,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
         if (!is_mem_shared) {
             if (zerocopy_h) {
+                // a previous catch-up without outputs may still be reading the device rows written below
+                llama_synchronize(ctx_dft);
                 common_batch_clear(batch);
                 int32_t prev_row = -1;
                 for (int k = 0; k < n_tokens; ++k) {
@@ -3133,7 +3140,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 common_speculative_mtp_pack_catchup(batch, batch_in, n_embd,
                         llama_get_embeddings_nextn(ctx_tgt), pending_h);
             }
-            if (qwen4 && batch.n_tokens > 0) {
+            if (catchup_output && batch.n_tokens > 0) {
                 batch.logits[batch.n_tokens - 1] = true;
             }
 
@@ -3228,6 +3235,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             common_batch_add(batch, dp.id_last, dp.n_past, { seq_id }, true);
             if (zerocopy_h) {
+                // the catch-up of process() has no outputs, so nothing has waited for it yet: it reads the row
+                // overwritten here, and the copy runs on another stream
+                llama_synchronize(ctx_dft);
                 llama_mtp_copy_h(ctx_dft, batch.n_tokens - 1, params.ctx_tgt, -1);
             } else {
                 std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd, pending_h[seq_id].data(), row_bytes);

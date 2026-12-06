@@ -822,7 +822,7 @@ public:
         // [TAG_QSA_IDXK_CACHE] the cached/recomputed split is graph topology
         const auto & plan = mctx->get_idxk_plan(ratio);
         res &= plan.on == idxk_on;
-        res &= !idxk_on || (plan.c == idxk_c && plan.s0 == idxk_s0);   // the store views bake in c and s0
+        res &= !idxk_on || (plan.c == idxk_c && plan.streams == idxk_streams);   // the store views bake in c and the streams
         const int64_t n_pb = idxk_on ? n_blocks - (int64_t) idxk_c : n_blocks;
 
         res &= k_idxs->ne[0]    == params.ubatch.n_tokens;
@@ -853,7 +853,7 @@ public:
     // [TAG_QSA_IDXK_CACHE] blocks [0, idxk_c) read from the persistent rows, blk_pos holds [idxk_c, n_blocks)
     bool     idxk_on     = false;
     uint32_t idxk_c      = 0;
-    uint32_t idxk_s0     = 0;
+    std::vector<uint32_t> idxk_streams;
     int32_t  idxk_layers = 0;
 };
 
@@ -924,7 +924,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
 
         qsa->idxk_on = idxk_plan.on;
         qsa->idxk_c  = (uint32_t) idxk_c;
-        qsa->idxk_s0 = idxk_plan.s0;
+        qsa->idxk_streams = idxk_plan.streams;
 
         inp = qsa.get();
         res->add_input(std::move(qsa));
@@ -993,18 +993,37 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
     if (inp->idxk_on) {
         // [TAG_QSA_IDXK_CACHE] write the fresh rows back, then score against rows [0, n_blocks) of the store.
         // the copy is expanded first, so it runs before every reader, as with cpy_k and get_k above
-        const uint32_t s0 = idxk_plan.s0;
-        ggml_tensor * dst = ggml_view_3d(ctx0, idxk_rows, idx_dim, n_rc, n_stream,
-                idxk_rows->nb[1], idxk_rows->nb[2], idxk_c*idxk_rows->nb[1] + s0*idxk_rows->nb[2]);
-        ggml_build_forward_expand(gf, ggml_cpy(ctx0, pooled, dst));
+        const bool contiguous = idxk_plan.streams.back() - idxk_plan.streams.front() + 1 == (uint32_t) n_stream;
+        if (contiguous) {
+            ggml_tensor * dst = ggml_view_3d(ctx0, idxk_rows, idx_dim, n_rc, n_stream,
+                    idxk_rows->nb[1], idxk_rows->nb[2],
+                    idxk_c*idxk_rows->nb[1] + idxk_plan.streams.front()*idxk_rows->nb[2]);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, pooled, dst));
+        } else {
+            for (int64_t s = 0; s < n_stream; ++s) {
+                ggml_tensor * src = ggml_view_2d(ctx0, pooled, idx_dim, n_rc, pooled->nb[1], s*pooled->nb[2]);
+                ggml_tensor * dst = ggml_view_2d(ctx0, idxk_rows, idx_dim, n_rc, idxk_rows->nb[1],
+                        idxk_c*idxk_rows->nb[1] + idxk_plan.streams[s]*idxk_rows->nb[2]);
+                ggml_build_forward_expand(gf, ggml_cpy(ctx0, src, dst));
+            }
+        }
         inp->idxk_layers++;
 
         if (short_skip) {
             return nullptr;
         }
 
-        pooled = ggml_view_3d(ctx0, idxk_rows, idx_dim, n_blocks, n_stream,
-                idxk_rows->nb[1], idxk_rows->nb[2], s0*idxk_rows->nb[2]);
+        if (contiguous) {
+            pooled = ggml_view_3d(ctx0, idxk_rows, idx_dim, n_blocks, n_stream,
+                    idxk_rows->nb[1], idxk_rows->nb[2], idxk_plan.streams.front()*idxk_rows->nb[2]);
+        } else {
+            pooled = nullptr;
+            for (uint32_t stream : idxk_plan.streams) {
+                ggml_tensor * part = ggml_view_3d(ctx0, idxk_rows, idx_dim, n_blocks, 1,
+                        idxk_rows->nb[1], idxk_rows->nb[2], stream*idxk_rows->nb[2]);
+                pooled = pooled ? ggml_concat(ctx0, pooled, part, 2) : part;
+            }
+        }
         // a strided src0 can steer mul_mat onto another kernel; keep the dense layout of the full recompute
         if (!ggml_is_contiguous(pooled)) {
             pooled = ggml_cont(ctx0, pooled);

@@ -536,6 +536,10 @@ static __global__ void flash_attn_ext_f16(
 #endif // defined(FLASH_ATTN_AVAILABLE) && (defined(GGML_HIP_ROCWMMA_FATTN) && defined(GGML_USE_WMMA_FATTN))
 }
 
+#if defined(GGML_USE_HIP)
+#include "fattn-wmma-w32t.cuh"
+#endif // defined(GGML_USE_HIP)
+
 constexpr int get_max_power_of_2(int x) {
     return x % 2 == 0 ? 2*get_max_power_of_2(x/2) : 1;
 }
@@ -583,6 +587,51 @@ void ggml_cuda_flash_attn_ext_wmma_f16_case(ggml_backend_cuda_context & ctx, ggm
     launch_fattn<D, cols_per_block, 1>(ctx, dst, fattn_kernel, nwarps, 0, FATTN_KQ_STRIDE, true, true, false, warp_size);
 }
 
+#if defined(GGML_USE_HIP)
+// WAVE 32T (GGML_HIP_FATTN_PREFILL_W32T, default 1, 0 = base kernel): GQA-packed D=256 prefill on gfx90a, see
+// fattn-wmma-w32t.cuh. Returns false if the op has to run on the base kernel.
+static bool ggml_cuda_flash_attn_ext_wmma_w32t(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_HIP_FATTN_PREFILL_W32T");
+        return e == nullptr || atoi(e) != 0;
+    }();
+
+    const ggml_tensor * Q     = dst->src[0];
+    const ggml_tensor * K     = dst->src[1];
+    const ggml_tensor * mask  = dst->src[3];
+    const ggml_tensor * sinks = dst->src[4];
+
+    const auto & dev = ggml_cuda_info().devices[ctx.device];
+
+    float max_bias;
+    float logit_softcap;
+    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+
+    if (!enabled || dev.cc != GGML_CUDA_CC_CDNA2 || Q->ne[0] != W32T_D || Q->ne[1] < W32T_MIN_NQ ||
+            (Q->ne[2] / K->ne[2]) % W32T_NCOLS2 != 0 || !mask || mask->ne[2] != 1 || sinks || max_bias != 0.0f ||
+            logit_softcap != 0.0f || Q->nb[1] % 16 != 0 || Q->nb[2] % 16 != 0 || Q->nb[3] % 16 != 0 ||
+            mask->nb[1] % 8 != 0 || mask->nb[3] % 8 != 0) {
+        return false;
+    }
+
+    // The KV split decides how the partial results are rounded. Use the split of the base kernel to get the same bits:
+    constexpr int base_cols   = 16;
+    constexpr int base_nwarps = 4;
+    const fattn_kernel_t base_kernel =
+        flash_attn_ext_f16<W32T_D, base_cols, base_nwarps, get_VKQ_stride(W32T_D, base_nwarps, 16), float, false>;
+    int base_blocks_per_sm = 1;
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&base_blocks_per_sm, base_kernel, dev.warp_size*base_nwarps, 0));
+    const int base_ntiles     = (Q->ne[1] + base_cols - 1)/base_cols * Q->ne[2]*Q->ne[3];
+    const int ntiles_KV       = (K->ne[1] + FATTN_KQ_STRIDE - 1)/FATTN_KQ_STRIDE;
+    const int parallel_blocks = ggml_cuda_fattn_parallel_blocks(base_ntiles, ntiles_KV, base_blocks_per_sm, dev.nsm);
+
+    launch_fattn<W32T_D, W32T_NCOLS1, W32T_NCOLS2>(ctx, dst, flash_attn_ext_f16_w32t, W32T_NWAVES, 0, FATTN_KQ_STRIDE,
+        true, true, false, dev.warp_size, true, parallel_blocks);
+    return true;
+}
+#endif // defined(GGML_USE_HIP)
+
 void ggml_cuda_flash_attn_ext_wmma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * KQV = dst;
     const ggml_tensor * Q   = dst->src[0];
@@ -604,6 +653,11 @@ void ggml_cuda_flash_attn_ext_wmma_f16(ggml_backend_cuda_context & ctx, ggml_ten
 #endif // defined(GGML_USE_HIP)
 
     if (prec != GGML_PREC_DEFAULT) {
+#if defined(GGML_USE_HIP)
+        if (ggml_cuda_flash_attn_ext_wmma_w32t(ctx, dst)) {
+            return;
+        }
+#endif // defined(GGML_USE_HIP)
         if (Q->ne[1] <= 32 || Q->ne[0] > 128) {
             constexpr int cols_per_block = 16;
             switch (Q->ne[0]) {

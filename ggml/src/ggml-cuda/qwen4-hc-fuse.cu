@@ -2117,6 +2117,11 @@ static void q4hc_run_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst, con
                     return;
                 }
             }
+#if defined(GGML_USE_HIP) && GGML_HIP_Q4_HC_BATCH_W31C
+            if (can && an.T >= 2 && q4hc_batch_w31c(ctx, an, dst, cdst, can)) {  // Wave32O: combine + down in one launch
+                return;
+            }
+#endif
             if (can) {  // fused path not taken: run the deferred combine now
                 q4hc_run_combine(ctx, cdst, *can);
                 can = nullptr;
@@ -2257,6 +2262,9 @@ static const ggml_cuda_q4hc_opts & q4hc_opts() {
         const int t = q4hc_env_int("GGML_HIP_Q4_HC_FUSE_MAX_T", 8);
         o.max_t    = t < 1 ? 1 : (t > 8 ? 8 : t);
         o.fold     = q4hc_wave9d() && o.mix && o.combine;
+#if defined(GGML_USE_HIP) && GGML_HIP_Q4_HC_BATCH_W31C
+        o.fold_max_t = q4hc_w32o_cmix() ? 8 : 1;
+#endif
         return o;
     }();
     return opts;
@@ -2268,7 +2276,8 @@ int ggml_cuda_q4hc_mode_sig() {
            ((q4hc_wave3a() ? 1 : 0) << 11) | ((o.wave3b ? 1 : 0) << 12) |
            ((q4hc_wave6a() ? 1 : 0) << 13) | ((q4hc_wave8a() ? 1 : 0) << 14) |
            ((q4hc_opts().fold ? 1 : 0) << 15) | ((q4hc_wave10a() ? 1 : 0) << 16) | ((q4hc_wave12b() ? 1 : 0) << 17) |
-           ((q4hc_w17d() ? 1 : 0) << 18) | ((q4hc_wave18c() ? 1 : 0) << 19) | ((q4hc_w19d() ? 1 : 0) << 20);
+           ((q4hc_w17d() ? 1 : 0) << 18) | ((q4hc_wave18c() ? 1 : 0) << 19) | ((q4hc_w19d() ? 1 : 0) << 20) |
+           ((o.fold_max_t > 1 ? 1 : 0) << 21);
 }
 
 void ggml_cuda_q4hc_add_alloc_deps(ggml_cgraph * cgraph, void (*add_alloc_dep)(void *, ggml_tensor *, ggml_tensor *),
