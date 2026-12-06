@@ -12462,7 +12462,7 @@ static void ggml_flash_attn_ext_reduce_partials(
     // Each thread reduces a subset of (query head, query row) pairs. Row r of the partials buffer is
     // iq2 = r / neq1, iq1 = r % neq1 (the write_partials order of _one_chunk). neq1 == 1 is the
     // single-row decode path; neq1 > 1 only under GGML_CPU_FA_SPLIT_KV=1 (AKX-ALL-24). The merge walks
-    // chunks 0..n_chunks-1 in a fixed order, so for a fixed nth the result is deterministic.
+    // chunks 0..n_chunks-1 in a fixed order; with fixed chunks the result does not depend on nth.
     const int64_t neq1   = q->ne[1];
     const int64_t n_rows = n_q_heads * neq1;
     for (int64_t q_row = ith; q_row < n_rows; q_row += nth) {
@@ -14109,36 +14109,66 @@ static void ggml_compute_forward_flash_attn_ext_f16(
             kv_end   = hi;
         }
 
-        const int64_t kv_active  = kv_end - kv_start;
-        const int64_t chunk_size = kv_active > 0 ? (kv_active + nth - 1) / nth : 0;
+        // CPU-FA-SPLITKV-NTH-INVARIANT-1: with fixed chunks (default), n_chunks and chunk_size are a function of
+        // (kv_start, kv_end) and the process-wide cap only, never of nth, so the output bytes do not depend on
+        // the thread count. GGML_CPU_FA_SPLIT_KV_FIXED_CHUNKS: "0" = legacy one chunk per thread, an integer
+        // in [2, 192] = chunk count cap, anything else = 192. The cap must not exceed the 192 partials per row
+        // reserved in ggml_graph_plan (ggml-cpu.c).
+        static const int64_t fa_fixed_chunks = []() -> int64_t {
+            const char * e = getenv("GGML_CPU_FA_SPLIT_KV_FIXED_CHUNKS");
+            if (e != nullptr && strcmp(e, "0") == 0) {
+                return 0;
+            }
+            const int n = e != nullptr ? atoi(e) : 0;
+            return n >= 2 && n <= 192 ? n : 192;
+        }();
+
+        const int64_t kv_active = kv_end - kv_start;
+
+        int64_t chunk_size = 0;
+        int64_t n_chunks   = nth;
+        if (fa_fixed_chunks > 0) {
+            // at least 64 cells, a multiple of 32, at most fa_fixed_chunks chunks
+            chunk_size = std::max<int64_t>(64, GGML_PAD((kv_active + fa_fixed_chunks - 1) / fa_fixed_chunks, 32));
+            n_chunks   = (kv_active + chunk_size - 1) / chunk_size;
+        } else if (kv_active > 0) {
+            chunk_size = (kv_active + nth - 1) / nth;
+        }
 
         // Partials buffer layout: [q_row][kv_chunk][M, S, VKQ], q_row = iq2*neq1 + iq1
         const int64_t n_q_rows      = neq2 * neq1;
         const int64_t partial_size  = 2 + DV;
         float *       partials_base = (float *) params->wdata + nth * (DK + 2*DV + CACHE_LINE_SIZE_F32);
 
-        const int64_t ic_start = kv_start + ith * chunk_size;
-        const int64_t ic_end   = std::min(ic_start + chunk_size, kv_end);
+        const int64_t partial_stride = n_chunks * partial_size;
 
-        const int64_t partial_stride = nth * partial_size;
-        float *       chunk_partials = partials_base + ith * partial_size;
+        // contiguous chunk range per thread (legacy mode: exactly chunk ith)
+        const int64_t c0 = n_chunks *  ith      / nth;
+        const int64_t c1 = n_chunks * (ith + 1) / nth;
 
-        if (chunk_size > 0 && ic_start < kv_end) {
-            for (int64_t q_row = 0; q_row < n_q_rows; q_row++) {
-                ggml_compute_forward_flash_attn_ext_f16_one_chunk(
-                    params, dst, q_row, q_row + 1, ic_start, ic_end,
-                    chunk_partials, partial_stride);
-            }
-        } else {
-            for (int64_t q_row = 0; q_row < n_q_rows; q_row++) {
-                float * q_partials = chunk_partials + q_row * partial_stride;
-                q_partials[0] = -INFINITY;  // M
-                q_partials[1] = 0.0f;       // S
+        for (int64_t c = c0; c < c1; ++c) {
+            const int64_t ic_start = kv_start + c * chunk_size;
+            const int64_t ic_end   = std::min(ic_start + chunk_size, kv_end);
+
+            float * chunk_partials = partials_base + c * partial_size;
+
+            if (chunk_size > 0 && ic_start < kv_end) {
+                for (int64_t q_row = 0; q_row < n_q_rows; q_row++) {
+                    ggml_compute_forward_flash_attn_ext_f16_one_chunk(
+                        params, dst, q_row, q_row + 1, ic_start, ic_end,
+                        chunk_partials, partial_stride);
+                }
+            } else {
+                for (int64_t q_row = 0; q_row < n_q_rows; q_row++) {
+                    float * q_partials = chunk_partials + q_row * partial_stride;
+                    q_partials[0] = -INFINITY;  // M
+                    q_partials[1] = 0.0f;       // S
+                }
             }
         }
 
         ggml_barrier(params->threadpool);
-        ggml_flash_attn_ext_reduce_partials(params, dst, nth, chunk_size);
+        ggml_flash_attn_ext_reduce_partials(params, dst, n_chunks, chunk_size);
     } else {
 
         // total rows in q

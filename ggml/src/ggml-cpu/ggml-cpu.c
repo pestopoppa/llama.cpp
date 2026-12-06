@@ -4716,7 +4716,7 @@ struct ggml_cplan ggml_graph_plan(
                         // Per-thread: Q_q + KQ + mask + VKQ32 + V32 + K_f32 + padding
                         size_t prefill  = sizeof(float)*(GGML_FA_TILE_Q*DK + 2*GGML_FA_TILE_Q*GGML_FA_TILE_KV + GGML_FA_TILE_Q*DV + GGML_FA_TILE_KV*DV + GGML_FA_TILE_KV*DK)*n_tasks;
 
-                        // Decode path: n_kv_chunks = n_tasks (one chunk per thread)
+                        // Decode path: up to 192 fixed KV chunks (CPU-FA-SPLITKV-NTH-INVARIANT-1), or n_tasks in legacy mode
                         // Per-thread: VKQ accmulator (DV), partial M, partial S + intra-thread scratch for V, Q and VKQ
                         // AKX-ALL-24: under GGML_CPU_FA_SPLIT_KV=1 the split path also takes verify batches of up to
                         // GGML_CPU_FA_SPLIT_KV_MAX_N rows, one partial per (head, row, chunk); sized unconditionally.
@@ -4724,8 +4724,8 @@ struct ggml_cplan ggml_graph_plan(
                         const int64_t neq3   = node->src[0]->ne[3];
                         const int64_t nq_tot = neq1 * neq3;
                         const int64_t nrows  = neq2 * ((nq_tot >= 1 && nq_tot <= GGML_CPU_FA_SPLIT_KV_MAX_N) ? nq_tot : 1);
-                        size_t n_chunks = n_tasks;
-                        size_t decode   = sizeof(float)*(nrows*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
+                        size_t n_chunks = MAX(n_tasks, 192);
+                        size_t decode   = sizeof(float)*(nrows*n_chunks*(2+DV) + n_tasks*(DK + 2*DV + CACHE_LINE_SIZE_F32));
 
                         size_t fa_work = MAX(prefill, decode);
 #if defined(GGML_IQK_FLASH_ATTENTION)
