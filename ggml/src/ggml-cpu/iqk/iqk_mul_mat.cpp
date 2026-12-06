@@ -195,7 +195,7 @@ static inline long iqk_prefetch_nta_distance() {
     long value = d.load(std::memory_order_relaxed);
     if (value < 0) {
         const char * s = getenv("GGML_IQK_PREFETCH_NTA");
-        long v = s ? atol(s) : 1;
+        long v = s ? atol(s) : 0;
         value = v > 0 ? v : 0;
         d.store(value, std::memory_order_relaxed);
     }
@@ -1588,7 +1588,7 @@ static inline bool iqk_mxfp4_fused_hybrid_two_pass(long Ny) {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * s = getenv("GGML_IQK_MXFP4_FUSED_HYBRID");
-        v = (s == nullptr || strcmp(s, "0") != 0) ? 1 : 0;
+        v = (s != nullptr && strcmp(s, "0") != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v != 0 && (Ny == 1 || Ny == 3 || Ny == 4 || Ny == 5);

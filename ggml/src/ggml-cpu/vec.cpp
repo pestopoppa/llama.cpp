@@ -20,6 +20,11 @@ static void ggml_vec_dot_f16_4(int n, float * GGML_RESTRICT s, size_t bs,
     GGML_F16_VEC sum[4][GGML_F16_ARR] = {};
     const int np = n & ~(GGML_F16_STEP - 1);
     for (int i = 0; i < np; i += GGML_F16_STEP) {
+        if (i + 128 < n) {
+            for (int r = 0; r < 4; ++r) {
+                _mm_prefetch((const char *) (x[r] + i + 128), _MM_HINT_T0);
+            }
+        }
         for (int j = 0; j < GGML_F16_ARR; ++j) {
             const ggml_fp16_t * p = y + i + j * GGML_F16_EPR;
             const GGML_F16_VEC ay = GGML_F16_VEC_LOAD(p, 0);

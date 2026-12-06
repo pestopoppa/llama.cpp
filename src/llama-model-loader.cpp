@@ -2357,6 +2357,15 @@ struct llama_par_read_ctx {
 };
 
 #ifndef _WIN32
+static bool llama_nommap_fadvise_dontneed() {
+#if defined(__linux__)
+    static const bool on = [] { const char * e = getenv("LLAMA_NOMMAP_FADVISE_DONTNEED"); return !(e && strcmp(e, "0") == 0); }();
+    return on;
+#else
+    return false;
+#endif
+}
+
 static void llama_par_read_worker(int ith, int nth, void * user_data) {
     auto & c = *(llama_par_read_ctx *) user_data;
     GGML_UNUSED(nth);
@@ -2404,6 +2413,11 @@ static void llama_par_read_worker(int ith, int nth, void * user_data) {
         if (done < ch.len) {
             break;
         }
+#if defined(__linux__)
+        if (llama_nommap_fadvise_dontneed()) {
+            posix_fadvise(fd, (off_t) ch.file_offs, (off_t) ch.len, POSIX_FADV_DONTNEED);
+        }
+#endif
 
         const size_t total = c.bytes.fetch_add(ch.len, std::memory_order_relaxed) + ch.len;
 
@@ -2706,6 +2720,11 @@ bool llama_model_loader::load_all_data(
                 if (!is_preloaded) {
                     file->seek(weight->offs, SEEK_SET);
                     file->read_raw(cur->data, n_size);
+#if defined(__linux__)
+                    if (llama_nommap_fadvise_dontneed()) {
+                        posix_fadvise(file->file_id(), (off_t) weight->offs, (off_t) n_size, POSIX_FADV_DONTNEED);
+                    }
+#endif
                 }
                 if (check_tensors) {
                     validation_result.emplace_back(std::async(std::launch::async, [cur, n_size] {
