@@ -542,7 +542,8 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
     ggml_tensor * tok_embd   = ggml_get_rows(ctx0, tok_embd_w, inp->tokens);
     cb(tok_embd, "mtp_tok_embd", il);
 
-    ggml_tensor * h_state = ggml_reshape_3d(ctx0, inp->h, n_embd, hc, n_tokens);
+    ggml_tensor * h_in = inp->h;
+    ggml_tensor * h_state = ggml_reshape_3d(ctx0, h_in, n_embd, hc, n_tokens);
     cb(h_state, "mtp_h_state", il);
 
     res->add_input(std::move(inp));
@@ -551,8 +552,8 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
 
     auto * inp_attn = build_attn_inp_kv();
 
-    ggml_tensor * h_norm = ggml_rms_norm(ctx0, h_state, hparams.f_norm_rms_eps);
-    h_norm = ggml_reshape_2d(ctx0, h_norm, hc_dim, n_tokens);
+    // PR #33778 (0a069810): one RMS over the full hc*n_embd trunk residual before stream split
+    ggml_tensor * h_norm = ggml_rms_norm(ctx0, h_in, hparams.f_norm_rms_eps);
     h_norm = ggml_mul(ctx0, h_norm, layer.nextn.hnorm);
     h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
     cb(h_norm, "mtp_hnorm", il);
