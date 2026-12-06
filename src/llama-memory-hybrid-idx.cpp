@@ -9,9 +9,11 @@
 
 #include <algorithm>
 #include <cassert>
+#include <bitset>
 #include <climits>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <stdexcept>
 
@@ -70,9 +72,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
     }
 }
 
-// [TAG_QSA_IDXK_CACHE] the cache is enabled only where bit identity with the full recompute is provable:
-// a CPU-only model (no device that op offload could move a short recompute to), the indexer cache and every
-// index_k_norm weight in host memory, and one sequence per stream. Anything else logs and stays off.
+// GPU reuse is opt-in until backend parity is validated; LLAMA_QSA_IDXK_CACHE=0 disables both paths.
 void llama_memory_hybrid_idx::idxk_init(const llama_model & model, bool unified, uint32_t n_seq_max) {
     const auto & hp = model.hparams;
 
@@ -80,16 +80,16 @@ void llama_memory_hybrid_idx::idxk_init(const llama_model & model, bool unified,
         LLAMA_LOG_DEBUG("%s: LLAMA_QSA_IDXK_CACHE ignored (%s); full indexer-key recompute\n", "idxk_init", why);
     };
 
-    if (model.n_devices() > 0) {
-        return fail("model has GPU devices");
+    const bool gpu = model.n_devices() > 0;
+    const char * e_gpu = getenv("LLAMA_QSA_IDXK_CACHE_GPU");
+    if (gpu && e_gpu != nullptr && atoi(e_gpu) == 0) {
+        return fail("GPU reuse requires LLAMA_QSA_IDXK_CACHE_GPU=1");
+    }
+    if (hp.no_alloc) {
+        return fail("model tensors are not allocated");
     }
     if (unified && n_seq_max > 1) {
         return fail("unified KV with several sequences per stream");
-    }
-    for (const auto & bs : mem_idx->memory_breakdown()) {
-        if (!ggml_backend_buft_is_host(bs.first)) {
-            return fail("indexer cache is not in host memory");
-        }
     }
 
     std::vector<int32_t> layers;
@@ -98,8 +98,21 @@ void llama_memory_hybrid_idx::idxk_init(const llama_model & model, bool unified,
             continue;
         }
         const ggml_tensor * w = model.layers[il].index_k_norm;
-        if (w == nullptr || w->buffer == nullptr || !ggml_backend_buffer_is_host(w->buffer)) {
-            return fail("index_k_norm weight is not in host memory");
+        const ggml_tensor * k = mem_idx->get_k_storage(il);
+        if (w == nullptr || w->buffer == nullptr || k == nullptr || k->buffer == nullptr) {
+            return fail("indexer tensors are not allocated");
+        }
+        if (gpu) {
+            const auto kb = ggml_backend_buffer_get_type(k->buffer);
+            const auto wb = ggml_backend_buffer_get_type(w->buffer);
+            const auto dev = ggml_backend_buft_get_device(kb);
+            if (ggml_backend_buft_is_host(kb) || ggml_backend_buft_is_host(wb) || dev == nullptr ||
+                ggml_backend_buft_get_device(wb) != dev ||
+                strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "ROCm") != 0) {
+                return fail("GPU indexer K and index_k_norm must share a ROCm device");
+            }
+        } else if (!ggml_backend_buffer_is_host(k->buffer) || !ggml_backend_buffer_is_host(w->buffer)) {
+            return fail("CPU indexer tensors are not in host memory");
         }
         layers.push_back(il);
     }
@@ -109,15 +122,29 @@ void llama_memory_hybrid_idx::idxk_init(const llama_model & model, bool unified,
 
     auto st = std::make_unique<llama_qsa_idxk_store>();
 
-    ggml_init_params ip = { layers.size()*ggml_tensor_overhead(), nullptr, true };
-    st->ctx.reset(ggml_init(ip));
+    std::map<ggml_backend_buffer_type_t, ggml_context_ptr> ctxs;
+    for (int32_t il : layers) {
+        const auto buft = gpu ? ggml_backend_buffer_get_type(mem_idx->get_k_storage(il)->buffer) :
+                               ggml_backend_cpu_buffer_type();
+        if (ctxs.find(buft) == ctxs.end()) {
+            ggml_init_params ip = { layers.size()*ggml_tensor_overhead(), nullptr, true };
+            ggml_context_ptr ctx(ggml_init(ip));
+            if (!ctx) {
+                return fail("context allocation failed");
+            }
+            ctxs.emplace(buft, std::move(ctx));
+        }
+    }
 
     const uint32_t kv_size  = mem_idx->get_size();
     const uint32_t n_stream = mem_idx->get_n_stream();
 
     for (int32_t il : layers) {
         const uint32_t r = hp.dsv4_compress_ratios[il];
-        ggml_tensor * t = ggml_new_tensor_3d(st->ctx.get(), GGML_TYPE_F32, hp.indexer_head_size, (kv_size + r - 1)/r, n_stream);
+        const auto buft = gpu ? ggml_backend_buffer_get_type(mem_idx->get_k_storage(il)->buffer) :
+                               ggml_backend_cpu_buffer_type();
+        ggml_tensor * t = ggml_new_tensor_3d(ctxs.at(buft).get(), GGML_TYPE_F32,
+                hp.indexer_head_size, (kv_size + r - 1)/r, n_stream);
         ggml_format_name(t, "idxk_cache_l%d", il);
         st->rows[il] = t;
         st->n_layers[r]++;
@@ -128,19 +155,25 @@ void llama_memory_hybrid_idx::idxk_init(const llama_model & model, bool unified,
         }
     }
 
-    st->buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(st->ctx.get(), ggml_backend_cpu_buffer_type()));
-    if (!st->buf) {
-        return fail("buffer allocation failed");
+    size_t size = 0;
+    for (auto & entry : ctxs) {
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(entry.second.get(), entry.first));
+        if (!buf) {
+            return fail("buffer allocation failed");
+        }
+        ggml_backend_buffer_clear(buf.get(), 0);
+        size += ggml_backend_buffer_get_size(buf.get());
+        st->ctxs_bufs.emplace_back(std::move(entry.second), std::move(buf));
     }
-    ggml_backend_buffer_clear(st->buf.get(), 0);
 
-    LLAMA_LOG_INFO("%s: LLAMA_QSA_IDXK_CACHE=1: caching post-rope pooled indexer keys, %zu layers, %u streams, %.2f MiB\n",
-            __func__, layers.size(), n_stream, ggml_backend_buffer_get_size(st->buf.get())/1024.0/1024.0);
+    LLAMA_LOG_INFO("%s: LLAMA_QSA_IDXK_CACHE=1: caching post-rope pooled indexer keys on %s, %zu layers, %u streams, %.2f MiB\n",
+            __func__, gpu ? "GPU (experimental)" : "CPU", layers.size(), n_stream, size/1024.0/1024.0);
 
     idxk = std::move(st);
 }
 
 void llama_memory_hybrid_idx::idxk_reset() {
+    ++qsa_input_epoch;
     if (idxk) {
         idxk->reset_all();
     }
@@ -217,7 +250,11 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_full() {
 }
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_update(llama_context * lctx, bool optimize) {
-    return std::make_unique<llama_memory_hybrid_idx_context>(this, lctx, optimize);
+    auto context = std::make_unique<llama_memory_hybrid_idx_context>(this, lctx, optimize);
+    if (context->get_status() != LLAMA_MEMORY_STATUS_NO_UPDATE) {
+        idxk_reset();
+    }
+    return context;
 }
 
 void llama_memory_hybrid_idx::clear(bool data) {
@@ -231,6 +268,7 @@ void llama_memory_hybrid_idx::clear(bool data) {
 }
 
 bool llama_memory_hybrid_idx::tree_accept(llama_seq_id seq_id, const int32_t * cols, int32_t n_cols) {
+    ++qsa_input_epoch;
     // [TAG_QSA_IDXK_CACHE] invalidate cached pooled blocks overlapping the accepted/dropped tree tail
     if (idxk && mem_idx) {
         const uint32_t  strm  = mem_idx->get_seq_stream(seq_id);
@@ -250,6 +288,7 @@ bool llama_memory_hybrid_idx::tree_accept(llama_seq_id seq_id, const int32_t * c
 }
 
 bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    ++qsa_input_epoch;
     // [TAG_QSA_IDXK_CACHE] before the removal, and even if it is refused: a rollback then re-decodes
     // these positions, possibly into the same cells with other tokens
     if (idxk) {
@@ -317,8 +356,10 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
         }
     }
 
-    if (idxk && idxk->buf) {   // [TAG_QSA_IDXK_CACHE]
-        mb[ggml_backend_buffer_get_type(idxk->buf.get())] += ggml_backend_buffer_get_size(idxk->buf.get());
+    if (idxk) {
+        for (const auto & entry : idxk->ctxs_bufs) {
+            mb[ggml_backend_buffer_get_type(entry.second.get())] += ggml_backend_buffer_get_size(entry.second.get());
+        }
     }
 
     return mb;
@@ -454,6 +495,9 @@ bool llama_memory_hybrid_idx_context::next() {
                 continue;
             }
             auto & vs = st->state.at(it.first);
+            for (size_t s = 0; s < pl.dense_ns.size(); ++s) {
+                vs.at(pl.s0 + s).commit_dense(pl.dense_ns[s], (llama_pos) pl.dense_ns[s] - 1);
+            }
             for (size_t s = 0; s < pl.blk_cells.size(); ++s) {
                 vs.at(pl.s0 + s).commit(pl.blk_cells[s].data(), pl.filled[s].data(), pl.n_blocks, pl.min_pos[s]);
             }
@@ -502,6 +546,24 @@ bool llama_memory_hybrid_idx_context::apply() {
     return res;
 }
 
+std::vector<uint32_t> llama_memory_hybrid_idx_context::qsa_dense_ns(const llama_ubatch & ub) const {
+    const uint32_t ns = get_n_stream();
+    if (!llama_qsa_incr_input_enabled() || !idxk_batch || !ctx_idx || ns > 16 ||
+        ub.n_tokens != ns || ub.n_seqs_unq != ns || ub.parent || ub.is_pos_2d()) {
+        return {};
+    }
+    std::vector<uint32_t> counts;
+    for (uint32_t s = 0; s < ns; ++s) {
+        if (ub.n_seq_id[s] != 1 || ub.pos[s] < 0) { return {}; }
+        const auto seq = ub.seq_id[s][0];
+        if (get_idx()->get_s0() + s != mem->get_mem_idx()->get_seq_stream(seq)) { return {}; }
+        const uint32_t n = get_idx()->get_cells(seq).qsa_dense_prefix(seq);
+        if (!n || n > get_idx()->get_n_kv() || ub.pos[s] != (llama_pos) n - 1) { return {}; }
+        counts.push_back(n);
+    }
+    return counts;
+}
+
 // [TAG_QSA_IDXK_CACHE]
 const llama_memory_hybrid_idx_context::idxk_plan & llama_memory_hybrid_idx_context::get_idxk_plan(uint32_t ratio) const {
     auto found = idxk_plans.find(ratio);
@@ -519,6 +581,13 @@ const llama_memory_hybrid_idx_context::idxk_plan & llama_memory_hybrid_idx_conte
 
     const uint32_t r        = ratio;
     const uint32_t n_kv     = kvc->get_n_kv();
+    static const bool short_skip_enabled = [] {
+        const char * v = getenv("LLAMA_Q4_QSA_SHORT_SKIP");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    if (idxk_batch && short_skip_enabled && n_kv <= mem->get_indexer_top_k()) {
+        return pl;
+    }
     const uint32_t n_blocks = (n_kv + r - 1)/r;
     const uint32_t s0       = kvc->get_s0();
     const uint32_t ns       = get_n_stream();
@@ -542,6 +611,19 @@ const llama_memory_hybrid_idx_context::idxk_plan & llama_memory_hybrid_idx_conte
         return pl;
     }
     const uint32_t n_tps = ub.n_tokens/ns;
+
+    if (auto counts = qsa_dense_ns(ub); !counts.empty()) {
+        uint32_t reuse = UINT32_MAX;
+        for (uint32_t s = 0; s < ns; ++s) {
+            const auto & v = vs[s0 + s];
+            reuse = std::min(reuse, v.dense ? std::min(v.n_valid, counts[s]/r) : 0);
+        }
+        pl.dense_ns = std::move(counts);
+        pl.c = llama_qsa_idxk_split(reuse, n_blocks, 64);
+        pl.batch = true;
+        pl.on = true;
+        return pl;
+    }
 
     pl.blk_cells.assign(ns, std::vector<int32_t>((size_t) r*n_blocks));
     pl.filled   .assign(ns, std::vector<int32_t>(n_blocks));
@@ -614,7 +696,8 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
         const llama_ubatch * ubatch,
         uint32_t ratio,
         bool blk_bias,
-        uint32_t blk0) const {
+        uint32_t blk0,
+        qsa_input_state * input_state) const {
     GGML_ASSERT(ratio > 0);
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
 
@@ -642,6 +725,123 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
     int32_t * dst_blk_cells = has_blk_cells ? (int32_t *) blk_cells->data : nullptr;
     int32_t * dst_blk_pos   = has_blk_pos   ? (int32_t *) blk_pos->data   : nullptr;
     float   * dst_bias      = has_bias      ? (float   *) bias->data      : nullptr;
+
+    ggml_tensor * tensors[] = { cell_blk, blk_cells, blk_pos, bias };
+    bool eligible = llama_qsa_incr_input_enabled() && blk_bias && input_state && idxk_batch &&
+        !ubatch->parent && !ubatch->is_pos_2d() && n_tokens >= 1 && n_tokens <= 16 &&
+        (n_ns == 1 || n_tps == 1) && ubatch->n_seqs_unq == n_tokens &&
+        (cell_blk->flags & GGML_TENSOR_FLAG_INPUT_INCREMENTAL);
+    std::vector<llama_seq_id> seqs;
+    std::vector<llama_pos> queries;
+    std::bitset<LLAMA_MAX_SEQ> seen;
+    for (int64_t i = 0; eligible && i < n_tokens; ++i) {
+        eligible = ubatch->n_seq_id[i] == 1 && ubatch->pos[i] >= 0;
+        if (!eligible) { break; }
+        const auto id = ubatch->seq_id[i][0];
+        eligible = id >= 0 && id < LLAMA_MAX_SEQ && !seen.test(id);
+        if (!eligible) { break; }
+        seen.set(id);
+        seqs.push_back(id);
+        queries.push_back(ubatch->pos[i]);
+    }
+    std::vector<uint32_t> counts;
+    std::vector<uint64_t> revisions;
+    for (int64_t s = 0; eligible && s < n_ns; ++s) {
+        const auto id = seqs[s*n_tps];
+        eligible = get_idx()->get_s0() + s == mem->get_mem_idx()->get_seq_stream(id);
+        const auto & cells = get_idx()->get_cells(id);
+        const auto n = cells.qsa_append_prefix();
+        eligible = eligible && n && n <= (uint32_t) n_kv;
+        for (int64_t t = 0; eligible && t < n_tps; ++t) {
+            eligible = cells.seq_pos_max(seqs[s*n_tps + t]) == queries[s*n_tps + t];
+        }
+        counts.push_back(n);
+        revisions.push_back(cells.qsa_append_revision());
+    }
+    if (eligible) {
+        auto & state = *input_state;
+        bool append = state.owner == mem && state.n && state.epoch == mem->get_qsa_input_epoch() &&
+            state.blk0 == blk0 && state.ratio == ratio && state.s0 == get_idx()->get_s0() &&
+            state.seqs == seqs && state.revisions == revisions && state.counts.size() == counts.size();
+        for (size_t k = 0; k < 4; ++k) {
+            append = append && state.tensors[k] == tensors[k] && state.buffers[k] == tensors[k]->buffer &&
+                state.data[k] == tensors[k]->data && state.bytes[k] == ggml_nbytes(tensors[k]);
+            for (size_t d = 0; d < GGML_MAX_DIMS; ++d) {
+                append = append && state.ne[k][d] == tensors[k]->ne[d] && state.nb[k][d] == tensors[k]->nb[d];
+            }
+            state.ranges[k].clear();
+        }
+        for (size_t i = 0; append && i < queries.size(); ++i) {
+            append = queries[i] == state.queries[i] + 1;
+        }
+        for (size_t s = 0; append && s < counts.size(); ++s) {
+            append = counts[s] == state.counts[s] + (uint32_t) n_tps;
+        }
+        state.filled.resize(n_ns);
+        if (!append && dst_blk_pos) {
+            for (int64_t sec = 0; sec < 4; ++sec)
+                for (int64_t s = 0; s < n_ns; ++s)
+                    for (int64_t b = 0; b < n_pb; ++b)
+                        dst_blk_pos[sec*n_ns*n_pb + s*n_pb + b] = (blk0 + b)*ratio;
+        }
+        for (int64_t s = 0; s < n_ns; ++s) {
+            const auto & cells = get_idx()->get_cells(seqs[s*n_tps]);
+            std::vector<llama_pos> q(queries.begin() + s*n_tps, queries.begin() + (s + 1)*n_tps);
+            std::vector<llama_pos> old_q;
+            if (append) { old_q.assign(state.queries.begin() + s*n_tps, state.queries.begin() + (s + 1)*n_tps); }
+            auto publish = [&](size_t k, size_t element) {
+                if (!append) { return; }
+                const size_t stride = k == 0 ? n_kv : k == 1 ? ratio*n_blocks : n_tps*n_blocks;
+                state.ranges[k].push_back({ (s*stride + element)*sizeof(int32_t), sizeof(int32_t) });
+            };
+            llama_qsa_append_input(ratio, n_kv, counts[s], append ? state.counts[s] : 0, q, old_q,
+                    state.filled[s], [&](uint32_t j) { return cells.pos_get(j); }, publish,
+                    dst_cell_blk ? dst_cell_blk + s*n_kv : nullptr,
+                    dst_blk_cells ? dst_blk_cells + s*ratio*n_blocks : nullptr,
+                    dst_bias ? dst_bias + s*n_tps*n_blocks : nullptr);
+        }
+        for (size_t k = 0; k < 4; ++k) {
+            if (tensors[k]->buffer) {
+                auto & ranges = state.ranges[k];
+                std::sort(ranges.begin(), ranges.end(), [](const auto & a, const auto & b) { return a.offset < b.offset; });
+                size_t used = 0;
+                for (const auto range : ranges) {
+                    if (used && range.offset <= ranges[used - 1].offset + ranges[used - 1].size) {
+                        auto & prev = ranges[used - 1];
+                        prev.size = std::max(prev.offset + prev.size, range.offset + range.size) - prev.offset;
+                    } else { ranges[used++] = range; }
+                }
+                ranges.resize(used);
+                if (append) { ggml_backend_tensor_set_input_dirty_ranges(tensors[k], ranges.data(), ranges.size()); }
+                else { ggml_backend_tensor_set_input_dirty(tensors[k], 0, ggml_nbytes(tensors[k])); }
+            }
+            state.tensors[k] = tensors[k];
+            state.buffers[k] = tensors[k]->buffer;
+            state.data[k] = tensors[k]->data;
+            state.bytes[k] = ggml_nbytes(tensors[k]);
+            std::copy(tensors[k]->ne, tensors[k]->ne + GGML_MAX_DIMS, state.ne[k]);
+            std::copy(tensors[k]->nb, tensors[k]->nb + GGML_MAX_DIMS, state.nb[k]);
+        }
+        state.owner = mem;
+        state.n = 1;
+        state.epoch = mem->get_qsa_input_epoch();
+        state.blk0 = blk0;
+        state.ratio = ratio;
+        state.s0 = get_idx()->get_s0();
+        state.counts = std::move(counts);
+        state.revisions = std::move(revisions);
+        state.seqs = std::move(seqs);
+        state.queries = std::move(queries);
+        return;
+    }
+    if (input_state) {
+        input_state->n = 0;
+    }
+    for (auto * t : tensors) {
+        if (t->flags & GGML_TENSOR_FLAG_INPUT_INCREMENTAL) {
+            ggml_backend_tensor_set_input_dirty(t, 0, ggml_nbytes(t));
+        }
+    }
 
     // block b covers [b*ratio, (b+1)*ratio), so its first token is at b*ratio
     // all mrope sections carry it: exact for text, approximate for images

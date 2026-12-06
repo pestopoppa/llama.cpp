@@ -322,6 +322,17 @@ extern "C" {
     // `graph` is the compute graph of the split
     typedef bool (*ggml_backend_sched_copy_callback)(ggml_backend_t backend, const struct ggml_tensor * src, struct ggml_tensor * dst, struct ggml_cgraph * graph, void * user_data);
 
+    // Publish one input update. Bytes outside the range must be unchanged since the previous call.
+    // Call before graph allocation to retain scheduler copies. size == 0 publishes no changed bytes.
+    // Restricted to contiguous, non-view NONE inputs; op_params are reserved for this metadata.
+    GGML_API void ggml_backend_tensor_set_input_dirty(struct ggml_tensor * tensor, size_t offset, size_t size);
+
+    struct ggml_backend_input_range { size_t offset; size_t size; };
+    // ranges must remain alive and unchanged until the input is consumed or republished.
+    GGML_API void ggml_backend_tensor_set_input_dirty_ranges(struct ggml_tensor * tensor,
+            const struct ggml_backend_input_range * ranges, size_t count);
+
+
     // Initialize a backend scheduler, backends with low index are given priority over backends with high index
     GGML_API ggml_backend_sched_t ggml_backend_sched_new(ggml_backend_t * backends, ggml_backend_buffer_type_t * bufts, int n_backends, size_t graph_size, bool parallel, bool op_offload);
     GGML_API void                 ggml_backend_sched_free(ggml_backend_sched_t sched);

@@ -22,13 +22,16 @@ static llama_token lookup(const std::unordered_map<uint64_t, llama_token> & hist
 
 int main() {
     std::mt19937 rng(1234);
-    int n_cases = 0, n_lookups = 0;
+    int n_cases = 0, n_lookups = 0, n_probe_ok = 0, n_probe_lookups = 0;
     for (int iter = 0; iter < 3000; ++iter) {
         const uint32_t n_stream = 1 + rng() % 3;
         const uint32_t size     = 8 + rng() % 400;
         const int      n_seq    = 1 + rng() % 4;
         std::vector<llama_kv_cells> cells(n_stream);
         std::vector<llama_pos> next(n_seq, 0);
+        // Wave 31F: the hint ring apply_ubatch() keeps; some hints are deliberately stale / wrong
+        std::vector<llama_kv_prev_hint_ring> hints(LLAMA_MAX_SEQ);
+        const bool exact_hints = rng() % 2 == 0;
         for (uint32_t s = 0; s < n_stream; ++s) {
             cells[s].resize(size);
             std::vector<uint32_t> order(size);
@@ -46,6 +49,15 @@ int main() {
                 e.tok = (llama_token) (rng() % 50000);
                 cells[s].ext_set(i, e);
                 cells[s].seq_add(i, sq);
+                if (exact_hints || rng() % 4 != 0) {
+                    llama_kv_prev_hint_set(hints, sq, p, s, i);
+                } else if (rng() % 2) {
+                    llama_kv_prev_hint_set(hints, sq, p, rng() % (n_stream + 1), rng() % (size + 2)); // wrong cell/stream
+                }
+                if (rng() % 25 == 0) {
+                    cells[s].rm(i); // evicted after its hint was recorded
+                    continue;
+                }
                 if (rng() % 15 == 0) {
                     const llama_seq_id o = rng() % n_seq;
                     if (!cells[s].seq_has(i, o)) cells[s].seq_add(i, o);            // shared cell
@@ -74,10 +86,27 @@ int main() {
         for (auto & t : toks) for (uint32_t d = 1; d <= n; ++d) if (t.second - (llama_pos) d >= 0) needed.insert(llama_kv_prev_key(t.first, t.second - d));
         llama_kv_prev_collect(cells, n_stream, seqs, w0, p_max, &needed, h_fast, b_fast);
 
+        std::unordered_map<uint64_t, llama_token> h_probe;
+        std::vector<std::pair<llama_seq_id, llama_pos>> needed_v;
+        for (auto & t : toks) for (uint32_t d = 1; d <= n; ++d) if (t.second - (llama_pos) d >= 0) needed_v.emplace_back(t.first, t.second - d);
+        const bool probed = llama_kv_prev_probe(cells, n_stream, hints, needed_v, h_probe);
+        n_probe_ok += probed;
+        std::array<std::pair<llama_pos, llama_token>, LLAMA_MAX_SEQ> b_none;
+        b_none.fill({ -1, LLAMA_TOKEN_NULL });
+
         for (auto & t : toks) {
             for (uint32_t d = 1; d <= n; ++d) {
                 const llama_pos p = t.second - (llama_pos) d;
                 if (p < 0) continue;
+                if (probed) {
+                    const llama_token a = lookup(h_ref, b_ref, t.first, p, w0);
+                    const llama_token c = lookup(h_probe, b_none, t.first, p, w0);
+                    ++n_probe_lookups;
+                    if (a != c || h_probe.find(llama_kv_prev_key(t.first, p)) == h_probe.end()) {
+                        fprintf(stderr, "PROBE MISMATCH iter %d seq %d pos %d: ref %d probe %d\n", iter, t.first, p, a, c);
+                        return 1;
+                    }
+                }
                 const llama_token a = lookup(h_ref, b_ref, t.first, p, w0);
                 const llama_token b = lookup(h_fast, b_fast, t.first, p, w0);
                 ++n_lookups;
@@ -89,6 +118,11 @@ int main() {
         }
         ++n_cases;
     }
-    printf("test-kv-prev-tokens: %d cases, %d lookups identical\n", n_cases, n_lookups);
+    printf("test-kv-prev-tokens: %d cases, %d lookups identical; probe resolved %d cases, %d lookups identical\n",
+           n_cases, n_lookups, n_probe_ok, n_probe_lookups);
+    if (n_probe_ok == 0) {
+        fprintf(stderr, "probe never resolved a case\n");
+        return 1;
+    }
     return 0;
 }

@@ -10,6 +10,8 @@ typedef to_t_cuda_t<float> to_fp32_cuda_t;
 typedef to_t_cuda_t<half> to_fp16_cuda_t;
 typedef to_t_cuda_t<nv_bfloat16> to_bf16_cuda_t;
 
+bool ggml_cuda_bf16_seam_w29d_enabled();
+
 to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type);
 
 to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type);

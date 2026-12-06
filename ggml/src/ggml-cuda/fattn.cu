@@ -763,6 +763,17 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_ex(const int device, co
         return BEST_FATTN_KERNEL_MMA_F16;
     }
 
+    // Opt-in D=256 prefill MFMA selection ahead of rocWMMA.
+    static const bool prefer_d256_prefill_mfma = [] {
+        const char * e = getenv("GGML_HIP_FA_D256_PREFILL_MFMA");
+        return e && atoi(e) != 0;
+    }();
+    if (prefer_d256_prefill_mfma && amd_mfma_available(cc) && Q->ne[0] == 256 && V->ne[0] == 256 &&
+            K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 && gqa_opt_applies &&
+            Q->ne[1] >= 16 && Q->ne[1] * gqa_ratio_eff > 64) {
+        return BEST_FATTN_KERNEL_MMA_F16;
+    }
+
     // Use the WMMA kernel if possible (deprecated WMMA kernel has no per-head 4D mask path):
     if (allow_wmma && (!mask || mask->ne[2] == 1) && ggml_cuda_should_use_wmma_fattn(cc) && K->ne[1] % FATTN_KQ_STRIDE == 0 && Q->ne[0] != 40 && Q->ne[0] != 72 && Q->ne[0] != 192 && Q->ne[0] != 320 && Q->ne[0] != 512 && Q->ne[0] != 576) {
         if (can_use_vector_kernel && Q->ne[1] <= 2) {

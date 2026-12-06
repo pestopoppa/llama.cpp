@@ -162,6 +162,7 @@ public:
     ggml_tensor * embd   = nullptr; // F32 [n_embd, n_batch]
     ggml_tensor * h      = nullptr; // F32 [n_embd, n_batch]
 
+    bool device_h = false;
     const int64_t n_embd = 0;
 };
 
@@ -302,6 +303,9 @@ public:
     // and shared across layers which use build_rs
     ggml_tensor * s_copy_main;   // I32 [n_seqs]
     ggml_tensor * s_copy_extra;  // I32 [n_rs - n_seqs]
+
+    bool copy_identity = false;
+    bool can_inplace_batch(const llama_memory_recurrent_context * mctx, int64_t n_seqs) const;
 
     // rs_replay: the ubatch first replays the kept pending tokens of the last ubatch (none is a no-op)
     bool          has_rep  = false;
@@ -1433,7 +1437,8 @@ struct llm_graph_context {
                uint32_t   rs_head,
                uint32_t   rs_size,
                 int32_t   rs_zero,
-            const llm_graph_get_rows_fn & get_state_rows = ggml_get_rows) const;
+            const llm_graph_get_rows_fn & get_state_rows = ggml_get_rows,
+                     bool copy_identity = false) const;
 
     llm_graph_input_rs * build_rs_inp() const;
 

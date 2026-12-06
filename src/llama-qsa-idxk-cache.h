@@ -1,6 +1,6 @@
 #pragma once
 
-// [TAG_QSA_IDXK_CACHE] LLAMA_QSA_IDXK_CACHE=1 (default off): keep the qwen4exp QSA indexer's pooled,
+// [TAG_QSA_IDXK_CACHE] LLAMA_QSA_IDXK_CACHE=1 (default on for CPU; GPU also requires LLAMA_QSA_IDXK_CACHE_GPU=1): keep the qwen4exp QSA indexer's pooled,
 // normed and roped block keys across decode steps, so a step pools+norms+ropes only the blocks that
 // are new or changed instead of all n_blocks.
 //
@@ -9,6 +9,7 @@
 // before it and also saves the rope. The cached row is only ever produced by the same graph ops the
 // full recompute runs (get_rows -> slice sum -> scale -> rms_norm*w -> rope), all of which are row
 // independent on the CPU backend, so a row computed from identical inputs is bit-identical.
+// GPU reuse uses the same graph with device-resident rows; backend parity must be verified separately.
 //
 // The only job of this header is the identical-inputs guarantee. A block's row depends on the raw
 // indexer keys of its ratio cells and on its index. Validity rule, per (ratio, stream):
@@ -26,6 +27,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <cmath>
 #include <vector>
 
 // map cells to blocks exactly as llama_memory_hybrid_idx_context::set_input_qsa does
@@ -55,14 +58,123 @@ static inline bool llama_qsa_idxk_map(uint32_t r, uint32_t n_blocks, const llama
     return ok;
 }
 
+static inline bool llama_qsa_incr_input_enabled() {
+    static const bool enabled = [] {
+        const char * e = std::getenv("LLAMA_QSA_INCR_INPUT");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return enabled;
+}
+
+// Canonical layouts have complete blocks [0, n/r) and one possible partial block.
+static inline float llama_qsa_dense_bias(uint32_t b, uint32_t n, uint32_t r) {
+    return b >= n/r ? 1e9f : 0.0f;
+}
+
+static inline void llama_qsa_dense_input(uint32_t r, uint32_t n_kv, uint32_t n, uint32_t blk0,
+        uint32_t n_pb, bool append, int32_t * dst_cell_blk, int32_t * dst_blk_cells,
+        int32_t * dst_blk_pos, float * dst_bias) {
+    const uint32_t n_blocks = (n_kv + r - 1)/r;
+    const uint32_t j = n - 1;
+    const uint32_t b = j/r;
+    if (dst_cell_blk) {
+        if (!append) {
+            for (uint32_t c = 0; c < n_kv; ++c) {
+                dst_cell_blk[c] = c < n ? c/r : 0;
+            }
+        } else {
+            dst_cell_blk[j] = b;
+        }
+    }
+    if (dst_blk_cells) {
+        if (!append) {
+            for (uint32_t c = 0; c < r*n_blocks; ++c) {
+                dst_blk_cells[c] = c < n ? c : 0;
+            }
+        } else {
+            dst_blk_cells[j] = j;
+        }
+    }
+    if (dst_blk_pos && !append) {
+        for (uint32_t sec = 0; sec < 4; ++sec) {
+            for (uint32_t c = 0; c < n_pb; ++c) {
+                dst_blk_pos[sec*n_pb + c] = (int32_t) ((blk0 + c)*r);
+            }
+        }
+    }
+    if (dst_bias) {
+        if (!append) {
+            for (uint32_t c = 0; c < (uint32_t) n_blocks; ++c) {
+                dst_bias[c] = llama_qsa_dense_bias(c, n, r);
+            }
+        } else if (n % r == 0) {
+            dst_bias[b] = 0.0f;
+        }
+    }
+}
+
+// The reference gather uses the last physical cell at each repeated position.
+// publish(k, element) records an updated I32/F32 element in input k.
+template<typename Position, typename Publish>
+static void llama_qsa_append_input(uint32_t r, uint32_t nk, uint32_t n, uint32_t old_n,
+        const std::vector<llama_pos> & queries, const std::vector<llama_pos> & old_queries,
+        std::vector<int32_t> & filled, Position position, Publish publish,
+        int32_t * cb, int32_t * bc, float * bias) {
+    const uint32_t nb = (nk + r - 1)/r;
+    const bool append = old_n != 0;
+    if (!append) {
+        filled.assign(nb, 0);
+        if (cb) { std::fill(cb, cb + nk, 0); }
+        if (bc) { std::fill(bc, bc + r*nb, 0); }
+    }
+    for (uint32_t j = old_n; j < n; ++j) {
+        const uint32_t pos = position(j), b = pos/r;
+        ++filled[b];
+        if (cb) { cb[j] = b; publish(0, j); }
+        if (bc) { bc[pos] = j; publish(1, pos); }
+    }
+    if (!bias) { return; }
+    for (size_t t = 0; t < queries.size(); ++t) {
+        const uint32_t tail = (queries[t] + 1)/r;
+        auto write = [&](uint32_t b) {
+            bias[t*nb + b] = b >= tail ? 1e9f : (filled[b] < (int32_t) r ? -INFINITY : 0.0f);
+            publish(3, t*nb + b);
+        };
+        if (!append) {
+            for (uint32_t b = 0; b < nb; ++b) { write(b); }
+        } else {
+            for (uint32_t b = (old_queries[t] + 1)/r; b < tail; ++b) { write(b); }
+            // Each query sequence already covers every position below its old tail.
+            // Appends cannot change the bias of those complete blocks.
+        }
+    }
+}
+
 struct llama_qsa_idxk_validity {
+    bool dense = false;
     uint32_t r       = 0;
     uint32_t n_valid = 0;            // blocks [0, n_valid) hold a valid cached row
     std::vector<int32_t> cells;      // [r*n_valid] the cell of every slot when the row was cached
 
     void reset() {
+        dense = false;
         n_valid = 0;
         cells.clear();
+    }
+
+    // Switch to the canonical map without rescanning or copying its unchanged prefix.
+    void commit_dense(uint32_t n, llama_pos ub_min_pos) {
+        const uint32_t keep = ub_min_pos < 0 ? 0 : std::min(n/r, (uint32_t) ub_min_pos/r);
+        if (!dense) {
+            cells.clear();
+        }
+        dense = true;
+        const size_t old = cells.size();
+        cells.resize((size_t) keep*r);
+        for (size_t j = old; j < cells.size(); ++j) {
+            cells[j] = (int32_t) j;
+        }
+        n_valid = keep;
     }
 
     // a ubatch or a seq_rm writes/removes positions >= p_min: drop every block whose last position >= p_min
@@ -106,6 +218,7 @@ struct llama_qsa_idxk_validity {
     // the step computed successfully: rows [0, c) were valid and reused, rows [c, n_blocks) were just
     // recomputed from the current cells and written, so every cacheable leading block is now valid
     void commit(const int32_t * blk_cells, const int32_t * filled, uint32_t n_blocks, llama_pos ub_min_pos) {
+        dense = false;
         n_valid = n_cacheable(r, filled, n_blocks, ub_min_pos);
         cells.assign(blk_cells, blk_cells + (size_t) r*n_valid);
     }

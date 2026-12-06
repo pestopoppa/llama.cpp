@@ -177,6 +177,81 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
     }
 }
 
+// Wave 29G (GGML_HIP_CONCAT_FAST_W29G, default on; =0 disables): LDS-tiled dim-0 concat for the GDN conv input
+// concat(conv_states [K-1, C, S], transpose(qkv [C, T, S]), 0). There src1->nb[1] == sizeof(T) while
+// src1->nb[0] == C*sizeof(T), so concat_non_cont (one block per dst row, lanes along i0) issues one 4-byte load per
+// lane at a stride of C*4 bytes: every lane hits its own cache line and the copy runs at ~50-100 GB/s. Here each
+// block owns a 64 (i0) x 64 (i1) dst tile: the load phase maps lanes to i1 (coalesced src1 reads), the store phase
+// maps lanes to i0 (coalesced dst writes), with a padded LDS tile in between. Pure copy: bit-identical by construction.
+#define W29G_TILE 64
+#define W29G_ROWS (CUDA_CONCAT_BLOCK_SIZE / W29G_TILE)
+
+template <typename T>
+static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
+    concat_dim0_tiled_w29g(
+        const char * __restrict__ src0, const char * __restrict__ src1, char * __restrict__ dst,
+        const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
+        const uint64_t nb00, const uint64_t nb01, const uint64_t nb02, const uint64_t nb03,
+        const uint64_t nb10, const uint64_t nb11, const uint64_t nb12, const uint64_t nb13,
+        const int64_t ne0, const int64_t ne1, const int64_t ne2,
+        const uint64_t nb0, const uint64_t nb1, const uint64_t nb2, const uint64_t nb3) {
+    __shared__ T tile[W29G_TILE][W29G_TILE + 1];
+
+    const int64_t i0b = (int64_t) blockIdx.x * W29G_TILE;
+    const int64_t i1b = (int64_t) blockIdx.y * W29G_TILE;
+    const int64_t i2  = (int64_t) blockIdx.z % ne2;
+    const int64_t i3  = (int64_t) blockIdx.z / ne2;
+
+    const int tx = threadIdx.x % W29G_TILE;
+    const int ty = threadIdx.x / W29G_TILE;
+
+    ggml_cuda_pdl_sync();
+
+    // load: lanes along i1
+    {
+        const int64_t i1 = i1b + tx;
+        if (i1 < ne1) {
+            const bool in0_12 = i1 < ne01 && i2 < ne02 && i3 < ne03;
+            const char * s0 = src0 + i3*nb03 + i2*nb02 + i1*nb01;
+            const char * s1 = src1 + i3*nb13 + i2*nb12 + i1*nb11;
+#pragma unroll 4
+            for (int r = ty; r < W29G_TILE; r += W29G_ROWS) {
+                const int64_t i0 = i0b + r;
+                if (i0 < ne0) {
+                    const T * x = (i0 < ne00 && in0_12) ? (const T *)(s0 + i0*nb00)
+                                                       : (const T *)(s1 + (i0 - ne00)*nb10);
+                    tile[r][tx] = *x;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    // store: lanes along i0
+    {
+        const int64_t i0 = i0b + tx;
+        if (i0 < ne0) {
+            char * d = dst + i3*nb3 + i2*nb2 + i0*nb0;
+#pragma unroll 4
+            for (int r = ty; r < W29G_TILE; r += W29G_ROWS) {
+                const int64_t i1 = i1b + r;
+                if (i1 < ne1) {
+                    *(T *)(d + i1*nb1) = tile[tx][r];
+                }
+            }
+        }
+    }
+}
+
+static bool w29g_concat_fast_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_HIP_CONCAT_FAST_W29G");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
+static std::atomic<uint64_t> g_w29g_concat_fast_n_calls{0};
+
 static std::atomic<uint64_t> g_ak_concat_flat_n_calls{0};
 
 uint64_t ggml_cuda_ak_concat_flat_n_calls() {
@@ -213,6 +288,27 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
         CUDA_CHECK(cudaMemcpyAsync((char *) dst->data + size0, src1->data, size1, cudaMemcpyDeviceToDevice, stream));
     } else {
         GGML_ASSERT(!ggml_is_quantized(src0->type));
+
+        // Wave 29G: transposed (i1-contiguous) src1 in a dim-0 concat -> LDS-tiled transpose-copy
+        if (dim == 0 && sizeof(T) <= 4 && w29g_concat_fast_enabled() && src1->nb[1] == sizeof(T) && src1->nb[0] != sizeof(T) &&
+                dst->ne[0] >= 32 && dst->ne[1] >= 32 &&
+                (dst->ne[1] + W29G_TILE - 1)/W29G_TILE <= 65535 && dst->ne[2]*dst->ne[3] <= 65535) {
+            const dim3 grid((unsigned) ((dst->ne[0] + W29G_TILE - 1)/W29G_TILE),
+                            (unsigned) ((dst->ne[1] + W29G_TILE - 1)/W29G_TILE),
+                            (unsigned) (dst->ne[2]*dst->ne[3]));
+            concat_dim0_tiled_w29g<T><<<grid, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(
+                (const char *) src0->data, (const char *) src1->data, (char *) dst->data,
+                src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
+                src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
+                src1->nb[0], src1->nb[1], src1->nb[2], src1->nb[3],
+                dst->ne[0], dst->ne[1], dst->ne[2],
+                dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3]);
+            if (g_w29g_concat_fast_n_calls.fetch_add(1) == 0) {
+                GGML_LOG_INFO("ggml_cuda_concat: Wave 29G tiled dim-0 concat path ran (dst %lld x %lld x %lld x %lld)\n",
+                              (long long) dst->ne[0], (long long) dst->ne[1], (long long) dst->ne[2], (long long) dst->ne[3]);
+            }
+            return;
+        }
 
         if (ak_concat_flat_enabled() && dst->ne[0] < CUDA_CONCAT_BLOCK_SIZE/2) {
             const int64_t n    = ggml_nelements(dst);

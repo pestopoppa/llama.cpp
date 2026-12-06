@@ -672,3 +672,152 @@ bool ggml_cuda_op_fwht_set_rows_q8_0(
     return false;
 #endif
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// WAVE 26B: multi-tensor SET_ROWS (K + V [+ indexer K] of one layer in one launch, GGML_HIP_SET_ROWS_PAIR).
+// Each blockIdx.y runs the exact k_set_rows<src_t, idx_t, dst_t> element mapping for its own tensor, so the
+// written bytes are identical to N separate launches (bit-exact, no reordering of any arithmetic).
+struct set_rows_multi_args {
+    const void * src0;
+    const void * src1;
+    void       * dst;
+    int64_t ne_total;
+    int64_t s01, s02, s03;
+    int64_t s10, s11, s12;
+    int64_t s1, s2, s3;
+    uint3   ne00, ne01, ne02, ne11_fd, ne12_fd;
+};
+
+struct set_rows_multi_pack {
+    set_rows_multi_args t[GGML_CUDA_SET_ROWS_MULTI_MAX];
+};
+
+template <typename src_t, typename idx_t, typename dst_t>
+static __global__ void k_set_rows_multi(const set_rows_multi_pack pack) {
+    const set_rows_multi_args & a = pack.t[blockIdx.y];
+    const int64_t i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x;
+
+    if (i >= a.ne_total) {
+        return;
+    }
+
+    uint32_t tmp = (uint32_t) i;
+    uint2    div_mod;
+
+    div_mod           = fast_div_modulo(tmp, a.ne00);
+    const int64_t i00 = div_mod.y;
+    tmp               = div_mod.x;
+
+    div_mod           = fast_div_modulo(tmp, a.ne01);
+    const int64_t i01 = div_mod.y;
+    tmp               = div_mod.x;
+
+    div_mod           = fast_div_modulo(tmp, a.ne02);
+    const int64_t i02 = div_mod.y;
+    const int64_t i03 = div_mod.x;
+
+    const int64_t i12 = fastmodulo((uint32_t) i03, a.ne12_fd);
+    const int64_t i11 = fastmodulo((uint32_t) i02, a.ne11_fd);
+    const int64_t i10 = i01;
+
+    const src_t * src0 = (const src_t *) a.src0;
+    const idx_t * src1 = (const idx_t *) a.src1;
+    dst_t       * dst  = (dst_t       *) a.dst;
+
+    ggml_cuda_pdl_sync();
+    const int64_t dst_row = *(src1 + i10*a.s10 + i11*a.s11 + i12*a.s12);
+    ggml_cuda_pdl_lc();
+
+    const src_t * src0_row = src0 + i01*a.s01 + i02*a.s02 + i03*a.s03;
+    dst_t * dst_row_ptr    = dst + dst_row*a.s1 + i02*a.s2 + i03*a.s3;
+
+    dst_row_ptr[i00] = ggml_cuda_cast<dst_t>(src0_row[i00]);
+}
+
+static bool set_rows_multi_one_ok(const ggml_tensor * t) {
+    if (t == nullptr || t->op != GGML_OP_SET_ROWS) {
+        return false;
+    }
+    const ggml_tensor * s0 = t->src[0];
+    const ggml_tensor * s1 = t->src[1];
+    if (s0 == nullptr || s1 == nullptr || s0->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (s1->type != GGML_TYPE_I64 && s1->type != GGML_TYPE_I32) {
+        return false;
+    }
+    if (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_BF16) {
+        return false;
+    }
+    const int64_t ne_total = ggml_nelements(s0);
+    // same preconditions as the single-launch path (it skips the launch for empty shapes)
+    return ne_total > 0 && ne_total <= INT32_MAX && s0->ne[0] > 0 && s0->ne[1] > 0 && s0->ne[2] > 0 &&
+           s1->ne[1] > 0 && s1->ne[2] > 0;
+}
+
+bool ggml_cuda_set_rows_multi_supported(const ggml_tensor * a, const ggml_tensor * b) {
+    return set_rows_multi_one_ok(a) && set_rows_multi_one_ok(b) &&
+           a->type == b->type && a->src[1]->type == b->src[1]->type;
+}
+
+template <typename idx_t, typename dst_t>
+static void set_rows_multi_launch(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, int n) {
+    set_rows_multi_pack pack = {};
+    int64_t max_total = 0;
+    for (int k = 0; k < n; ++k) {
+        const ggml_tensor * dst  = dsts[k];
+        const ggml_tensor * src0 = dst->src[0];
+        const ggml_tensor * src1 = dst->src[1];
+        set_rows_multi_args & a = pack.t[k];
+        a.src0     = src0->data;
+        a.src1     = src1->data;
+        a.dst      = dst->data;
+        a.ne_total = ggml_nelements(src0);
+        a.s01 = src0->nb[1]/sizeof(float);
+        a.s02 = src0->nb[2]/sizeof(float);
+        a.s03 = src0->nb[3]/sizeof(float);
+        a.s10 = src1->nb[0]/sizeof(idx_t);
+        a.s11 = src1->nb[1]/sizeof(idx_t);
+        a.s12 = src1->nb[2]/sizeof(idx_t);
+        a.s1  = dst->nb[1]/sizeof(dst_t);
+        a.s2  = dst->nb[2]/sizeof(dst_t);
+        a.s3  = dst->nb[3]/sizeof(dst_t);
+        a.ne00    = init_fastdiv_values((uint32_t) src0->ne[0]);
+        a.ne01    = init_fastdiv_values((uint32_t) src0->ne[1]);
+        a.ne02    = init_fastdiv_values((uint32_t) src0->ne[2]);
+        a.ne11_fd = init_fastdiv_values((uint32_t) src1->ne[1]);
+        a.ne12_fd = init_fastdiv_values((uint32_t) src1->ne[2]);
+        max_total = std::max(max_total, a.ne_total);
+    }
+    const dim3 block_size(CUDA_SET_ROWS_BLOCK_SIZE);
+    const dim3 grid_size((unsigned) ((max_total + CUDA_SET_ROWS_BLOCK_SIZE - 1) / CUDA_SET_ROWS_BLOCK_SIZE), (unsigned) n);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_size, block_size, 0, ctx.stream());
+    ggml_cuda_kernel_launch(k_set_rows_multi<float, idx_t, dst_t>, launch_params, pack);
+}
+
+template <typename idx_t>
+static void set_rows_multi_dispatch_dst(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, int n) {
+    switch (dsts[0]->type) {
+        case GGML_TYPE_F32:  set_rows_multi_launch<idx_t, float>      (ctx, dsts, n); break;
+        case GGML_TYPE_F16:  set_rows_multi_launch<idx_t, half>       (ctx, dsts, n); break;
+        case GGML_TYPE_BF16: set_rows_multi_launch<idx_t, nv_bfloat16>(ctx, dsts, n); break;
+        default: GGML_ABORT("unsupported");
+    }
+}
+
+bool ggml_cuda_op_set_rows_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, int n) {
+    if (n < 2 || n > GGML_CUDA_SET_ROWS_MULTI_MAX) {
+        return false;
+    }
+    for (int k = 1; k < n; ++k) {
+        if (!ggml_cuda_set_rows_multi_supported(dsts[0], dsts[k])) {
+            return false;
+        }
+    }
+    if (dsts[0]->src[1]->type == GGML_TYPE_I64) {
+        set_rows_multi_dispatch_dst<int64_t>(ctx, dsts, n);
+    } else {
+        set_rows_multi_dispatch_dst<int32_t>(ctx, dsts, n);
+    }
+    return true;
+}

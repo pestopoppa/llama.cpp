@@ -2063,6 +2063,10 @@ static bool q4hc_launch_mix17(const ggml_cuda_q4hc_anchor & an, ggml_tensor * ds
     }
 }
 
+#if defined(GGML_USE_HIP)
+#include "qwen4-hc-batch-w31c.cuh"
+#endif
+
 // GGML_HIP_Q4_COMBINE_MIX_FUSE default 1: fold a plain T == 1 combine into the mix that reads its output (Wave9D).
 // 0 = the Wave8A launches exactly. Part of ggml_cuda_q4hc_mode_sig (it changes the plan / launch count).
 static bool q4hc_wave9d() {
@@ -2121,6 +2125,11 @@ static void q4hc_run_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst, con
                 CUDA_CHECK(cudaGetLastError());
                 return;
             }
+#if defined(GGML_USE_HIP) && GGML_HIP_Q4_HC_BATCH_W31C
+            if (an.T >= 2 && an.T <= 8 && q4hc_batch_w31c(ctx, an, dst)) {
+                return;
+            }
+#endif
             if (q4hc_w17d() && an.T >= 2 && q4hc_launch_mix17(an, dst, stream)) {  // Wave17D
                 CUDA_CHECK(cudaGetLastError());
                 return;
@@ -2154,7 +2163,12 @@ static void q4hc_run_combine(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
             an.res->nb[1] / sizeof(float), an.res->nb[2] / sizeof(float),                                           \
             (const char *) an.inj->data, an.inj->nb[1], (float *) dst->data,                                        \
             (int) an.E, (int) an.H, an.has_s1, an.s1, an.b1, an.s2, an.b2
-            if (k <= 8) {
+            // WAVE 30B (GGML_HIP_Q4_W30B_COMBINE, default 1): all loads before the gate barrier (bit-identical);
+            // 0 = Wave 7C w7<8> exactly. Read once per process.
+            static const bool w30b = q4hc_env_int("GGML_HIP_Q4_W30B_COMBINE", 1) != 0;
+            if (k <= 8 && w30b) {
+                k_q4_moe_shexp_hc_combine_w30<8><<<grid, 256, 0, ctx.stream()>>>(Q4W7C_ARGS);
+            } else if (k <= 8) {
                 k_q4_moe_shexp_hc_combine_w7<8><<<grid, 256, 0, ctx.stream()>>>(Q4W7C_ARGS);
             } else {
                 k_q4_moe_shexp_hc_combine_w7<16><<<grid, 256, 0, ctx.stream()>>>(Q4W7C_ARGS);

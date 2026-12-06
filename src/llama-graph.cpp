@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #ifdef GGML_CPU_PROF
 #include <cstdlib>
 #include <cstdio>
@@ -116,7 +117,7 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
     // TODO: extend llama_ubatch to differentiate between token embeddings and hidden states
     //       for now, we assume that the hidden state is always provided as an embedding
     //       ref: https://github.com/ggml-org/llama.cpp/pull/23643
-    if (ubatch->embd) {
+    if (ubatch->embd && !device_h) {
         GGML_ASSERT(n_embd == h->ne[0]);
 
         ggml_backend_tensor_set(h, ubatch->embd, 0, n_tokens*n_embd*ggml_element_size(h));
@@ -387,6 +388,7 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
     const int64_t n_rs = mctx->get_n_rs();
 
     if (s_copy) {
+        GGML_ASSERT(!copy_identity || mctx->s_copy_is_identity(ubatch->n_seqs));
         GGML_ASSERT(ggml_backend_buffer_is_host(s_copy->buffer));
         int32_t * data = (int32_t *) s_copy->data;
 
@@ -425,6 +427,18 @@ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mc
     }
 }
 
+bool llm_graph_input_rs::can_inplace_batch(const llama_memory_recurrent_context * mctx, int64_t n_seqs) const {
+#if defined(GGML_USE_HIP)
+    const char * e = std::getenv("GGML_HIP_GDN_INPLACE_BATCH_W31J");
+    return (e == nullptr || std::atoi(e) != 0) && !mctx->get_rs_replay() && n_seqs >= 2 && n_seqs <= 8 &&
+        mctx->s_copy_is_identity((uint32_t) n_seqs);
+#else
+    GGML_UNUSED(mctx);
+    GGML_UNUSED(n_seqs);
+    return false;
+#endif
+}
+
 bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
     const auto * mctx = static_cast<const llama_memory_recurrent_context *>(params.mctx);
 
@@ -439,6 +453,7 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
 
     res &= head == mctx->get_head();
     res &= rs_z == mctx->get_rs_z();
+    res &= copy_identity == can_inplace_batch(mctx, params.ubatch.n_seqs);
 
     return res;
 }
@@ -1471,6 +1486,7 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
     if (inp_rs->s_copy) {
+        GGML_ASSERT(!inp_rs->copy_identity || mctx->get_recr()->s_copy_is_identity(ubatch->n_seqs));
         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
         int32_t * data = (int32_t *) inp_rs->s_copy->data;
 
@@ -1504,6 +1520,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    res &= inp_rs->copy_identity == inp_rs->can_inplace_batch(mctx->get_recr(), params.ubatch.n_seqs);
 
     return res;
 }
@@ -1519,6 +1536,7 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
     if (inp_rs->s_copy) {
+        GGML_ASSERT(!inp_rs->copy_identity || mctx->get_recr()->s_copy_is_identity(ubatch->n_seqs));
         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
         int32_t * data = (int32_t *) inp_rs->s_copy->data;
 
@@ -1549,6 +1567,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    res &= inp_rs->copy_identity == inp_rs->can_inplace_batch(mctx->get_recr(), params.ubatch.n_seqs);
 
     return res;
 }
@@ -1595,6 +1614,7 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
     if (inp_rs->s_copy) {
+        GGML_ASSERT(!inp_rs->copy_identity || mctx->get_recr()->s_copy_is_identity(ubatch->n_seqs));
         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
         int32_t * data = (int32_t *) inp_rs->s_copy->data;
 
@@ -1639,6 +1659,7 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    res &= inp_rs->copy_identity == inp_rs->can_inplace_batch(mctx->get_recr(), params.ubatch.n_seqs);
 
     return res;
 }
@@ -4356,7 +4377,8 @@ ggml_tensor * llm_graph_context::build_rs(
            uint32_t   rs_head,
            uint32_t   rs_size,
             int32_t   rs_zero,
-        const llm_graph_get_rows_fn & get_state_rows) const {
+        const llm_graph_get_rows_fn & get_state_rows,
+                 bool copy_identity) const {
 
     GGML_UNUSED(rs_size);
     ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
@@ -4377,6 +4399,9 @@ ggml_tensor * llm_graph_context::build_rs(
     // NOTE: assuming the copy destinations are ALL contained between rs_head and rs_head + n_rs
     // {state_size, rs_size} -> {state_size, n_seqs}
     ggml_tensor * output_states = get_state_rows(ctx0, states, state_copy_main);
+    if (copy_identity && output_states->op == GGML_OP_GET_ROWS) {
+        ggml_get_rows_set_identity(output_states, rs_head);
+    }
     ggml_build_forward_expand(gf, output_states);
 
     // copy extra states which won't be changed further (between n_seqs and n_rs)
@@ -4407,6 +4432,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
     inp->s_copy_main  = ggml_view_1d(ctx0, inp->s_copy, n_seqs, 0);
     inp->s_copy_extra = ggml_view_1d(ctx0, inp->s_copy, n_rs - n_seqs, n_seqs * inp->s_copy->nb[0]);
 
+    inp->copy_identity = inp->can_inplace_batch(mctx_cur, n_seqs);
     inp->head = mctx_cur->get_head();
     inp->rs_z = mctx_cur->get_rs_z();
 
@@ -4456,7 +4482,7 @@ ggml_tensor * llm_graph_context::build_rs(
 
     return build_rs(s, inp->s_copy_main, inp->s_copy_extra, state_size, n_seqs,
                     kv_state->get_n_rs(), kv_state->get_head(), kv_state->get_size(), kv_state->get_rs_z(),
-                    get_state_rows);
+                    get_state_rows, inp->copy_identity);
 }
 
 void llm_graph_context::build_conv_state_store(

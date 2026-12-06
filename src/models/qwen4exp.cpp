@@ -554,8 +554,14 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
     inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hc_dim, n_tokens);
     ggml_set_input(inp->embd);
 
-    inp->h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hc_dim, n_tokens);
-    ggml_set_input(inp->h);
+    inp->device_h = cparams.dflash_dev_inject != nullptr;
+    if (inp->device_h) {
+        inp->h = ggml_view_2d(ctx0, cparams.dflash_dev_inject, hc_dim, n_tokens,
+                hc_dim * sizeof(float), cparams.dflash_dev_inject_offset * hc_dim * sizeof(float));
+    } else {
+        inp->h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hc_dim, n_tokens);
+        ggml_set_input(inp->h);
+    }
     ggml_set_name(inp->h, "mtp_h_input");
 
     ggml_tensor * tok_embd_w = layer.nextn.embed_tokens ? layer.nextn.embed_tokens : model.tok_embd;
@@ -788,7 +794,7 @@ public:
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         if (cell_blk->buffer != nullptr || blk_cells->buffer != nullptr ||
             blk_pos->buffer != nullptr || bias->buffer != nullptr) {
-            mctx->set_input_qsa(cell_blk, blk_cells, blk_pos, bias, ubatch, ratio, blk_bias, idxk_on ? idxk_c : 0);
+            mctx->set_input_qsa(cell_blk, blk_cells, blk_pos, bias, ubatch, ratio, blk_bias, idxk_on ? idxk_c : 0, &input_state);
         }
 
         // [TAG_QSA_IDXK_CACHE] this graph writes rows [idxk_c, n_blocks) of idxk_layers layers
@@ -837,6 +843,7 @@ public:
     ggml_tensor * blk_pos   = nullptr;   // I32 [4*n_blocks*n_stream]
     ggml_tensor * bias      = nullptr;   // F32 [n_blocks or n_kv, n_tokens/n_stream, n_stream]
 
+    llama_memory_hybrid_idx_context::qsa_input_state input_state;
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t ratio;
 
@@ -907,6 +914,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         ggml_set_input(qsa->blk_cells);
         ggml_set_input(qsa->blk_pos);
         ggml_set_input(qsa->bias);
+        if (llama_qsa_incr_input_enabled() && blk_bias && n_tokens >= 1 && n_tokens <= 16 &&
+            (n_stream == 1 || n_tokens == n_stream) &&
+            !ubatch.parent && !ubatch.is_pos_2d()) {
+            for (auto * t : { qsa->cell_blk, qsa->blk_cells, qsa->blk_pos, qsa->bias }) {
+                ggml_backend_tensor_set_input_dirty(t, 0, ggml_nbytes(t));
+            }
+        }
 
         qsa->idxk_on = idxk_plan.on;
         qsa->idxk_c  = (uint32_t) idxk_c;

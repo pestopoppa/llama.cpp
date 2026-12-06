@@ -1448,6 +1448,43 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             }
         }
 
+        if (!buft && tn.tensor == LLM_TENSOR_PER_LAYER_TOKEN_EMBD && t_meta->type == GGML_TYPE_IQ4_NL) {
+            const char * ple_gpu_env = getenv("LLAMA_PLE_GPU");
+            const bool allow_ple_gpu = !ple_gpu_env || strcmp(ple_gpu_env, "0") != 0;
+            if (allow_ple_gpu) {
+                size_t total_model_bytes = 0;
+                for (const auto & kv : weights_map) {
+                    if (kv.second.tensor) {
+                        total_model_bytes += ggml_nbytes(kv.second.tensor);
+                    }
+                }
+                constexpr size_t kv_headroom_bytes = 8ull * 1024 * 1024 * 1024;
+                if (buft_list_output) {
+                    for (const auto & cur : *buft_list_output) {
+                        ggml_backend_dev_t cur_dev = cur.first;
+                        ggml_backend_buffer_type_t cand = cur.second;
+                        if (ggml_backend_buft_is_host(cand) || !weight_buft_supported(hparams, t_meta, op, cand, cur_dev)) {
+                            continue;
+                        }
+                        if (cur_dev) {
+                            size_t free_mem = 0, total_mem = 0;
+                            ggml_backend_dev_memory(cur_dev, &free_mem, &total_mem);
+                            if (free_mem >= total_model_bytes + kv_headroom_bytes) {
+                                buft = cand;
+                                LLAMA_LOG_INFO("llama_model_loader: auto-offloading %s (%zu MiB IQ4_NL) to %s (free VRAM %zu MiB >= model %zu MiB + 8192 MiB)\n",
+                                        tn.str().c_str(), ggml_nbytes(t_meta) / 1024 / 1024,
+                                        ggml_backend_buft_name(buft), free_mem / 1024 / 1024, total_model_bytes / 1024 / 1024);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!buft) {
+                buft = select_weight_buft(hparams, t_meta, op, buft_list_cpu);
+            }
+        }
+
         if (!buft) {
             buft = select_weight_buft(hparams, t_meta, op, buft_list);
             if (!buft) {
@@ -1533,18 +1570,6 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return NULL;
     }
 
-    if ((flags & TENSOR_READ_LAZY) && use_mmap && tensor_read_lazy != LLAMA_TENSOR_READ_LAZY_OFF) {
-        // in auto mode, small tensors are cheap enough to keep resident
-        constexpr size_t auto_lazy_min_size = 4ull * 1024 * 1024 * 1024;
-        if (tensor_read_lazy == LLAMA_TENSOR_READ_LAZY_ON || ggml_nbytes(cur) > auto_lazy_min_size) {
-            const auto & w = require_weight(tn.str().c_str());
-            lazy_tensor_ranges[w.idx].emplace_back(w.offs, w.offs + ggml_nbytes(cur));
-
-            LLAMA_LOG_INFO("%s: tensor %s (size = %zu MiB) lazy read enabled\n",
-                    __func__, tn.str().c_str(), ggml_nbytes(cur)/1024/1024);
-        }
-    }
-
     ggml_tensor t_meta = *cur;
     if (flags & TENSOR_ALLOW_RESHAPE) {
         for (size_t dim = 0; dim < GGML_MAX_DIMS; dim++) {
@@ -1564,6 +1589,18 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
     if (buft == nullptr) {
         return nullptr;
+    }
+
+    if ((flags & TENSOR_READ_LAZY) && use_mmap && ggml_backend_buft_is_host(buft) && tensor_read_lazy != LLAMA_TENSOR_READ_LAZY_OFF) {
+        // in auto mode, small tensors are cheap enough to keep resident
+        constexpr size_t auto_lazy_min_size = 4ull * 1024 * 1024 * 1024;
+        if (tensor_read_lazy == LLAMA_TENSOR_READ_LAZY_ON || ggml_nbytes(cur) > auto_lazy_min_size) {
+            const auto & w = require_weight(tn.str().c_str());
+            lazy_tensor_ranges[w.idx].emplace_back(w.offs, w.offs + ggml_nbytes(cur));
+
+            LLAMA_LOG_INFO("%s: tensor %s (size = %zu MiB) lazy read enabled\n",
+                    __func__, tn.str().c_str(), ggml_nbytes(cur)/1024/1024);
+        }
     }
 
     ggml_context * ctx = ctx_for_buft(buft);

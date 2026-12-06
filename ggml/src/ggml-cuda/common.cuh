@@ -1512,6 +1512,9 @@ struct ggml_backend_cuda_context {
     float *    gdn_sublayer_rms_ss          = nullptr;
     size_t     gdn_sublayer_rms_ss_cap      = 0;
 
+    // Graph-local HC producers: false until rocBLAS actually writes packed BF16 into the F32 allocation.
+    std::unordered_map<const ggml_tensor *, bool> hc_bf16_seams;
+
     // C8-5-H20: persistent f16 copy of the last cuBLAS src1 (activation) so consecutive GEMMs that
     // share one input (gate/up, q/k/v, GDN in-projections) convert it once. GGML_HIP_H20_REUSE=0 disables.
     void *              h20_src1_buf   = nullptr;

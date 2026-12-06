@@ -141,6 +141,8 @@ struct llama_context {
     void set_rowexact   (bool enabled);
     void set_embeddings_nextn(bool value, bool masked);
     bool set_dflash_dev_inject(bool enable);
+    bool mtp_zerocopy_init(llama_context & draft);
+    void mtp_copy_h(int32_t dst_row, llama_context & src, int32_t src_row);
     bool get_dflash_dev_inject() const { return cparams.dflash_dev_inject != nullptr; }
     void set_dflash_dev_select(bool enable);
     bool get_dflash_dev_select() const { return cparams.dflash_dev_select; }
@@ -464,6 +466,11 @@ private:
     // Q8-SERVED-DEV-INJECT-1 persistent encoder-output buffer (see cparams.dflash_dev_inject)
     ggml_context_ptr        dev_inject_ctx;
     ggml_backend_buffer_ptr dev_inject_buf;
+
+    ggml_context_ptr        mtp_h_ctx;
+    ggml_backend_buffer_ptr mtp_h_buf;
+    ggml_tensor *          mtp_h = nullptr; // [n_embd_out, n_batch + 1], final row is carryover
+    int64_t                mtp_h_rows = 0;
 
     // DF2-SINGLE-SYNC-RING-1 persistent device f_rnn ring for Inkling-2 DSpark (see cparams.ink2_dev_ring)
     ggml_context_ptr        ink2_ring_ctx;

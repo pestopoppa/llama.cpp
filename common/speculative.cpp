@@ -3076,6 +3076,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t n_mtp_layers  = 1;
     bool    is_mem_shared = false;   // gemma4
     bool    chain_heads   = false;   // derived in the ctor: n_mtp_layers > 1 && !is_mem_shared
+    bool    zerocopy_h    = false;
+    bool    qwen4        = false;
+    std::vector<int32_t> verify_h_indices;
 
     // Per-sequence cross-batch carryover: pair (h_p, x_{p+1}) at MTP pos p+1.
     // The last h-row of one process() call needs the first token of the NEXT
@@ -3163,6 +3166,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
+        char arch[64] = {};
+        llama_model_meta_val_str(llama_get_model(ctx_dft), "general.architecture", arch, sizeof(arch));
+        qwen4 = std::strcmp(arch, "qwen4exp") == 0;
+        const char * env = std::getenv("LLAMA_MTP_ZEROCOPY_H");
+        if ((!env || std::strcmp(env, "0") != 0) && n_seq == 1 && !chain_heads && !is_mem_shared) {
+            zerocopy_h = llama_mtp_zerocopy_init(ctx_tgt, ctx_dft);
+        }
+        SPC_INF("MTP zero-copy hidden handoff: %s\n", zerocopy_h ? "on" : "off");
+
         pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
 
         i_last.assign(n_seq, -1);
@@ -3244,8 +3256,25 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
         if (!is_mem_shared) {
-            common_speculative_mtp_pack_catchup(batch, batch_in, n_embd,
-                    llama_get_embeddings_nextn(ctx_tgt), pending_h);
+            if (zerocopy_h) {
+                common_batch_clear(batch);
+                int32_t prev_row = -1;
+                for (int k = 0; k < n_tokens; ++k) {
+                    if (batch_in.seq_id[k][0] != 0) {
+                        continue;
+                    }
+                    common_batch_add(batch, batch_in.token[k], batch_in.pos[k], { 0 }, false);
+                    llama_mtp_copy_h(ctx_dft, batch.n_tokens - 1, ctx_tgt,
+                            batch_in.pos[k] == 0 ? -2 : prev_row);
+                    prev_row = k;
+                }
+            } else {
+                common_speculative_mtp_pack_catchup(batch, batch_in, n_embd,
+                        llama_get_embeddings_nextn(ctx_tgt), pending_h);
+            }
+            if (qwen4 && batch.n_tokens > 0) {
+                batch.logits[batch.n_tokens - 1] = true;
+            }
 
             auto * mem_dft = llama_get_memory(ctx_dft);
 
@@ -3292,6 +3321,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
             const int32_t n_rows = (int32_t) rows.size();
             verify_h_rows[seq_id] = n_rows;
+            if (zerocopy_h) {
+                verify_h_indices = rows;
+                llama_mtp_copy_h(ctx_tgt, -1, ctx_tgt, rows.back());
+                continue;
+            }
             verify_h[seq_id].resize((size_t) n_rows * n_embd);
 
             for (int32_t i = 0; i < n_rows; ++i) {
@@ -3332,7 +3366,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             common_sampler_reset(smpls[seq_id].get());
 
             common_batch_add(batch, dp.id_last, dp.n_past, { seq_id }, true);
-            std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd, pending_h[seq_id].data(), row_bytes);
+            if (zerocopy_h) {
+                llama_mtp_copy_h(ctx_dft, batch.n_tokens - 1, params.ctx_tgt, -1);
+            } else {
+                std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd, pending_h[seq_id].data(), row_bytes);
+            }
 
             i_last[seq_id] = batch.n_tokens - 1;
 
@@ -3379,7 +3417,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 auto * smpl = smpls[seq_id].get();
 
                 common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
-                const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
+                const float * h_row = zerocopy_h ? nullptr : llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
 
                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
 
@@ -3447,7 +3485,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd, h_row, row_bytes);
                 } else {
                     common_batch_add(batch, id, dp.n_past + i + 1, { seq_id }, true);
-                    std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd, h_row, row_bytes);
+                    if (zerocopy_h) {
+                        llama_mtp_copy_h(ctx_dft, batch.n_tokens - 1, ctx_dft, 0);
+                    } else {
+                        std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd, h_row, row_bytes);
+                    }
                 }
 
                 i_last[seq_id] = batch.n_tokens - 1;
@@ -3524,6 +3566,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
+        if (zerocopy_h) {
+            llama_mtp_copy_h(params.ctx_tgt, -1, params.ctx_tgt, verify_h_indices.at(i_h));
+            return;
+        }
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
         std::memcpy(pending_h[seq_id].data(), verify_h[seq_id].data() + (size_t) i_h * n_embd, row_bytes);
     }

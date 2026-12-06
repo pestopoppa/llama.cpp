@@ -232,6 +232,22 @@ inline bool anchor_safe(const hc_ctx & c, const ggml_cuda_hc_plan & plan, const 
 
 } // namespace ggml_hc_plan_detail
 
+// Only private, local GEMM results may use packed BF16 inside their F32 allocation.
+inline bool ggml_hc_bf16_seam_eligible(const ggml_cgraph * graph, const ggml_tensor * u) {
+    using namespace ggml_hc_plan_detail;
+    if (!u || u->op != GGML_OP_MUL_MAT || !f32c(u) || u->view_src ||
+        (u->flags & GGML_TENSOR_FLAG_OUTPUT) || !(u->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+        global_uses(graph, u) != 1 || !u->src[0] || !u->src[1] ||
+        u->src[0]->type != GGML_TYPE_BF16 || u->op_params[0] == GGML_PREC_F32 ||
+        overlaps(u, u->src[0]) || overlaps(u, u->src[1])) {
+        return false;
+    }
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        if (graph->nodes[i] == u) return true;
+    }
+    return false;
+}
+
 // Build the hc fusion plan for one graph evaluation. `cgraph` may be a view of a larger graph (a scheduler split).
 // claimed: nodes already owned by an earlier planner (S1-Q4-FUSE Track A); any hc chain touching one is dropped
 // BEFORE the rule-2 fixed point, so the address checks see those nodes as running writers.

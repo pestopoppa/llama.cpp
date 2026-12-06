@@ -74,3 +74,55 @@ inline void llama_kv_prev_collect(
         }
     }
 }
+
+// Wave 31F: O(n_tokens * n) direct probe, no cell walk at all.
+// apply_ubatch() records, per seq, the cell it wrote each position to in a small ring indexed by pos (the "hint").
+// A hint is trusted only if the hinted cell is used, holds exactly (seq_id, pos) and (seq_id, pos) occurs in exactly one cell
+// across all streams (seq_pos counts). Such a cell is then THE only cell the reference walk would collect for that key, so the
+// token it yields is identical to the reference (duplicates / stale hints / evicted cells -> the probe fails -> walk fallback).
+// On success hist holds every needed key, so the lookup never reaches `below` or any other hist entry.
+struct llama_kv_prev_hint {
+    llama_pos pos  = -1;
+    uint32_t  strm = 0;
+    uint32_t  idx  = 0;
+};
+
+static constexpr uint32_t LLAMA_KV_PREV_HINT_N = 16; // power of 2, >= the largest n-gram history (n) worth probing
+
+using llama_kv_prev_hint_ring = std::array<llama_kv_prev_hint, LLAMA_KV_PREV_HINT_N>;
+
+inline void llama_kv_prev_hint_set(std::vector<llama_kv_prev_hint_ring> & hints, llama_seq_id seq_id, llama_pos pos, uint32_t strm, uint32_t idx) {
+    if (seq_id < 0 || (size_t) seq_id >= hints.size() || pos < 0) {
+        return;
+    }
+    hints[seq_id][(uint32_t) pos & (LLAMA_KV_PREV_HINT_N - 1)] = { pos, strm, idx };
+}
+
+// returns true iff every (seq_id, pos) in `needed` was resolved; hist then holds exactly those keys
+inline bool llama_kv_prev_probe(
+        const std::vector<llama_kv_cells> & v_cells,
+        uint32_t n_stream,
+        const std::vector<llama_kv_prev_hint_ring> & hints,
+        const std::vector<std::pair<llama_seq_id, llama_pos>> & needed,
+        std::unordered_map<uint64_t, llama_token> & hist) {
+    for (const auto & [seq_id, p] : needed) {
+        if (seq_id < 0 || (size_t) seq_id >= hints.size() || p < 0) {
+            return false;
+        }
+        const llama_kv_prev_hint & h = hints[seq_id][(uint32_t) p & (LLAMA_KV_PREV_HINT_N - 1)];
+        if (h.pos != p || h.strm >= n_stream) {
+            return false;
+        }
+        const llama_kv_cells & cells = v_cells[h.strm];
+        if (h.idx >= cells.size() || cells.is_empty(h.idx) || cells.pos_get(h.idx) != p || !cells.seq_has(h.idx, seq_id)) {
+            return false;
+        }
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            if (v_cells[s].seq_pos_count(seq_id, p) != (s == h.strm ? 1 : 0)) {
+                return false;
+            }
+        }
+        hist[llama_kv_prev_key(seq_id, p)] = cells.ext_get(h.idx).tok;
+    }
+    return true;
+}

@@ -1790,6 +1790,7 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
                 cells.ext_set(idx, ext);
             }
 
+            const uint32_t strm = sinfo.strm[s]; // note: the loop below shadows s
             for (int32_t s = 0; s < ubatch.n_seq_id[i]; s++) {
                 const auto seq_id = ubatch.seq_id[i][s];
                 if (kv_seq_rm_fast_enabled()) {
@@ -1804,6 +1805,7 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
                     }
                 }
                 cells.seq_add(idx, seq_id);
+                llama_kv_prev_hint_set(prev_hints, seq_id, ubatch.pos[i], strm, idx);
             }
         }
     }
@@ -3512,7 +3514,37 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
         return (e == nullptr || e[0] == 0) ? true : (atoi(e) != 0);
     }();
 
-    if (prev_fast && ubatch.token) {
+    // Wave 31F (default ON, LLAMA_KV_PREV_PROBE=0 disables): validated O(n_tokens*n) direct probe of the cells apply_ubatch()
+    // recorded, before any walk. The reverse walk below is still O(n_kv) whenever the newest predecessors are not in the
+    // highest cells (np>1 unified cache: a slot whose prompt landed in a low hole; ring wrap), see llama_kv_prev_probe().
+    static const bool prev_probe = [] {
+        const char * e = getenv("LLAMA_KV_PREV_PROBE");
+        return (e == nullptr || e[0] == 0) ? true : (atoi(e) != 0);
+    }();
+
+    bool probed = false;
+    if (prev_fast && prev_probe && ubatch.token && n <= LLAMA_KV_PREV_HINT_N) {
+        std::vector<std::pair<llama_seq_id, llama_pos>> needed_v;
+        needed_v.reserve((size_t) n_tokens*n);
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            for (uint32_t d = 1; d <= n; ++d) {
+                const llama_pos p = ubatch.pos[i] - (llama_pos) d;
+                if (p >= 0) {
+                    needed_v.emplace_back(ubatch.seq_id[i][0], p);
+                }
+            }
+        }
+        const auto & hints = other ? other->prev_hints : prev_hints; // [TAG_KV_CACHE_SHARE_CELLS]: the owner records
+        probed = llama_kv_prev_probe(v_cells, n_stream, hints, needed_v, hist);
+        if (!probed) {
+            hist.clear();
+        }
+    }
+
+    if (probed) {
+        // hist holds every key the lookup asks for; `below` stays unused
+        below.fill({ -1, LLAMA_TOKEN_NULL });
+    } else if (prev_fast && ubatch.token) {
         std::unordered_set<uint64_t> needed;
         for (uint32_t i = 0; i < n_tokens; ++i) {
             for (uint32_t d = 1; d <= n; ++d) {

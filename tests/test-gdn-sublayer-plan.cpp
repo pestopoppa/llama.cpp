@@ -6,6 +6,8 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
+#include "../src/llama-memory-recurrent.h"
+#include "../src/llama-model.h"
 
 #include "../ggml/src/ggml-cuda/gdn-sublayer-plan.h"
 
@@ -16,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <numeric>
 #include <vector>
 
 namespace {
@@ -214,8 +217,8 @@ static built_graph build_qwen35_sublayer(const sublayer_case & cfg) {
 // Scalar CPU mirror of gdn_sublayer_cuda using ONLY the anchor descriptor extracted by the planner
 static void run_scalar_mirror(const ggml_cuda_gdn_sublayer_anchor & an) {
     const int64_t S = an.S_v, H_k = an.H_k, H_v = an.H_v, C = an.C, T = an.T, B = an.B;
-    const int64_t st_s1 = (int64_t) (an.conv_st->nb[1] / sizeof(float));
-    const int64_t st_s2 = (int64_t) (an.conv_st->nb[2] / sizeof(float));
+    const int64_t st_s1 = an.conv_idx ? 3 : (int64_t) (an.conv_st->nb[1] / sizeof(float));
+    const int64_t st_s2 = (int64_t) (an.conv_st->nb[an.conv_idx ? 1 : 2] / sizeof(float));
     const int64_t qkv_s0 = (int64_t) (an.qkv_t->nb[0] / sizeof(float));
     const int64_t qkv_s1 = (int64_t) (an.qkv_t->nb[1] / sizeof(float));
     const int64_t qkv_s2 = (int64_t) (an.qkv_t->nb[2] / sizeof(float));
@@ -240,7 +243,7 @@ static void run_scalar_mirror(const ggml_cuda_gdn_sublayer_anchor & an) {
     for (int64_t b = 0; b < B; ++b) {
         for (int64_t ch = 0; ch < C; ++ch) {
             for (int j = 0; j < 3; ++j) {
-                hi_copy[(b * C + ch) * 3 + j] = conv_st[b * st_s2 + ch * st_s1 + j];
+                hi_copy[(b * C + ch) * 3 + j] = conv_st[(an.conv_idx ? ((const int32_t *) an.conv_idx->data)[b] : b) * st_s2 + ch * st_s1 + j];
             }
         }
     }
@@ -276,7 +279,10 @@ static void run_scalar_mirror(const ggml_cuda_gdn_sublayer_anchor & an) {
         for (int64_t hv = 0; hv < H_v; ++hv) {
             const int64_t hk = hv % H_k;
             const int64_t sh = (b * H_v + hv) * S * S;
-            std::vector<float> state(st_in + sh, st_in + sh + S * S);
+            const int64_t read_row = an.state_idx ? ((const int32_t *) an.state_idx->data)[b] : b;
+            const int64_t read_stride = an.state_idx ? an.state_in->nb[1] / sizeof(float) : H_v * S * S;
+            const int64_t read_head = read_row * read_stride + hv * S * S;
+            std::vector<float> state(st_in + read_head, st_in + read_head + S * S);
 
             for (int64_t t = 0; t < T; ++t) {
                 std::vector<float> q(S), k(S), v(S);
@@ -316,7 +322,8 @@ static void run_scalar_mirror(const ggml_cuda_gdn_sublayer_anchor & an) {
                 const float rsc = 1.0f / std::sqrt(oss / (float) S + an.eps_rms);
                 const int64_t row = (b * T + t) * H_v + hv;
                 for (int64_t c = 0; c < S; ++c) {
-                    dst[row * S + c] = f32_silu(z_in[row * z_s1 + c]) * (rsc * o[c] * norm_w[c]);
+                    const float z = z_in[row * z_s1 + c];
+                    dst[row * S + c] = (an.z_sigmoid ? f32_sigmoid(z) : f32_silu(z)) * (rsc * o[c] * norm_w[c]);
                 }
 
                 const int slot = (int) (T - 1 - t);
@@ -542,8 +549,11 @@ static bool test_hazards() {
 // states_extra CPY writes into the state cache between GET_ROWS and anchor.
 static bool test_read_getrows_elision() {
     auto run_gr_case = [](const char * name, int64_t B, int K_state, int K_conv,
-                          bool with_extra_write, bool expect_conv_elided, bool expect_state_elided) -> bool {
-        const int64_t S_v = 64, H_k = 2, H_v = 4, T = 4;
+                          bool with_extra_write, bool expect_conv_elided, bool expect_state_elided,
+                          bool promise = false, int64_t head = 0, int64_t tokens = 4,
+                          int index_shift = 0, bool extra_overlap = false,
+                          ggml_type state_type = GGML_TYPE_F32, bool sigmoid_z = false) -> bool {
+        const int64_t S_v = 64, H_k = 2, H_v = 4, T = tokens;
         const int64_t d_conv = 4, nk = 3;
         const int64_t C = 2 * H_k * S_v + H_v * S_v;
         const int64_t D = S_v * S_v * H_v;
@@ -563,7 +573,7 @@ static bool test_read_getrows_elision() {
         ggml_tensor * a          = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H_v);
         ggml_tensor * norm_w     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, S_v);
         ggml_tensor * conv_cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nk * C, mem_size * K_conv);
-        ggml_tensor * ssm_cache  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, mem_size * K_state);
+        ggml_tensor * ssm_cache  = ggml_new_tensor_2d(ctx, state_type, D, mem_size * K_state);
         ggml_tensor * s_copy     = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, B + 1);
         ggml_tensor * s_copy_m   = ggml_view_1d(ctx, s_copy, B, 0);
         ggml_tensor * s_copy_e   = ggml_view_1d(ctx, s_copy, 1, (size_t) B * sizeof(int32_t));
@@ -579,10 +589,11 @@ static bool test_read_getrows_elision() {
         // Read-side GET_ROWS exactly as build_rs() constructs them
         ggml_tensor * conv_2d = ggml_reshape_2d(ctx, conv_cache, nk * C, conv_cache->ne[1]);
         ggml_tensor * conv_gr = ggml_get_rows(ctx, conv_2d, s_copy_m);
+        if (promise) ggml_get_rows_set_identity(conv_gr, head + index_shift);
         ggml_build_forward_expand(gf, conv_gr);
         if (with_extra_write) {
             ggml_tensor * extra = ggml_get_rows(ctx, conv_2d, s_copy_e);
-            ggml_tensor * edst  = ggml_view_2d(ctx, conv_cache, nk * C, 1, conv_cache->nb[1], (size_t) (B + 1) * conv_cache->nb[1]);
+            ggml_tensor * edst  = ggml_view_2d(ctx, conv_cache, nk * C, 1, conv_cache->nb[1], (size_t) (extra_overlap ? head : head + B) * conv_cache->nb[1]);
             ggml_build_forward_expand(gf, ggml_cpy(ctx, extra, edst));
         }
         ggml_tensor * conv_st = ggml_reshape_3d(ctx, conv_gr, nk, C, B);
@@ -595,12 +606,13 @@ static bool test_read_getrows_elision() {
             ggml_tensor * last = ggml_view_3d(ctx, conv_in, nk, C, B,
                     conv_in->nb[1], conv_in->nb[2], ggml_row_size(GGML_TYPE_F32, s_idx));
             ggml_tensor * upd = ggml_view_2d(ctx, conv_cache, nk * C, B,
-                    conv_cache->nb[1], (size_t) (s_slot * mem_size) * conv_row_sz);
+                    conv_cache->nb[1], (size_t) (s_slot * mem_size + head) * conv_row_sz);
             ggml_build_forward_expand(gf, ggml_cpy(ctx, last, upd));
         }
 
         ggml_tensor * ssm_2d   = ggml_reshape_2d(ctx, ssm_cache, D, ssm_cache->ne[1]);
-        ggml_tensor * state_gr = ggml_get_rows(ctx, ssm_2d, s_copy_m);
+        ggml_tensor * state_gr = ggml_get_rows_keep_type(ctx, ssm_2d, s_copy_m);
+        if (promise) ggml_get_rows_set_identity(state_gr, head + index_shift);
         ggml_build_forward_expand(gf, state_gr);
         ggml_tensor * state_in = ggml_reshape_4d(ctx, state_gr, S_v, S_v, H_v, B);
 
@@ -612,25 +624,30 @@ static bool test_read_getrows_elision() {
 
         ggml_tensor * gdn_out = ggml_gated_delta_net(ctx, q_conv, k_conv, v_conv, gate, beta_sig, state_in, K_state);
         ggml_tensor * output  = ggml_view_4d(ctx, gdn_out, S_v, H_v, T, B,
-                ggml_row_size(GGML_TYPE_F32, S_v), ggml_row_size(GGML_TYPE_F32, S_v * H_v), ggml_row_size(GGML_TYPE_F32, S_v * H_v * T), 0);
-        const size_t out_bytes = ggml_row_size(GGML_TYPE_F32, S_v * H_v * T * B);
+                ggml_row_size(state_type, S_v), ggml_row_size(state_type, S_v * H_v), ggml_row_size(state_type, S_v * H_v * T), 0);
+        const size_t out_bytes = ggml_row_size(state_type, S_v * H_v * T * B);
         const int64_t n_written = std::min<int64_t>(T, K_state);
         ggml_tensor * sv = (K_state > 1)
-            ? ggml_view_3d(ctx, gdn_out, D, B, n_written, ggml_row_size(GGML_TYPE_F32, D), ggml_row_size(GGML_TYPE_F32, D * B), out_bytes)
-            : ggml_view_2d(ctx, gdn_out, D, B, ggml_row_size(GGML_TYPE_F32, D), out_bytes);
+            ? ggml_view_3d(ctx, gdn_out, D, B, n_written, ggml_row_size(state_type, D), ggml_row_size(state_type, D * B), out_bytes)
+            : ggml_view_2d(ctx, gdn_out, D, B, ggml_row_size(state_type, D), out_bytes);
         ggml_tensor * sd = (K_state > 1)
-            ? ggml_view_3d(ctx, ssm_cache, D, B, n_written, ssm_cache->nb[1], (size_t) mem_size * ssm_cache->nb[1], 0)
-            : ggml_view_2d(ctx, ssm_cache, D, B, ssm_cache->nb[1], 0);
+            ? ggml_view_3d(ctx, ssm_cache, D, B, n_written, ssm_cache->nb[1], (size_t) mem_size * ssm_cache->nb[1], (size_t) head * ssm_cache->nb[1])
+            : ggml_view_2d(ctx, ssm_cache, D, B, ssm_cache->nb[1], (size_t) head * ssm_cache->nb[1]);
         ggml_build_forward_expand(gf, ggml_cpy(ctx, sv, sd));
 
+        if (state_type != GGML_TYPE_F32) output = ggml_cast(ctx, output, GGML_TYPE_F32);
         ggml_tensor * rms    = ggml_rms_norm(ctx, output, 1e-6f);
         ggml_tensor * nw     = ggml_mul(ctx, rms, norm_w);
         ggml_tensor * z_4d   = ggml_reshape_4d(ctx, z_in, S_v, H_v, T, B);
-        ggml_tensor * anchor = ggml_mul(ctx, nw, ggml_silu(ctx, z_4d));
+        ggml_tensor * anchor = ggml_mul(ctx, nw, sigmoid_z ? ggml_sigmoid(ctx, z_4d) : ggml_silu(ctx, z_4d));
         ggml_build_forward_expand(gf, anchor);
 
         ggml_backend_t cpu = ggml_backend_cpu_init();
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
+
+        auto * ids = (int32_t *) s_copy->data;
+        for (int64_t i = 0; i < B; ++i) ids[i] = head + index_shift + i;
+        ids[B] = 0;
 
         ggml_cuda_gdn_sublayer_plan plan;
         ggml_gdn_sublayer_plan_build(gf, plan, /*check_addresses=*/true);
@@ -640,6 +657,50 @@ static bool test_read_getrows_elision() {
             const auto & an = plan.anchors.at(anchor);
             const bool got_conv  = (an.conv_idx != nullptr && plan.skip.count(conv_gr) == 1);
             const bool got_state = (an.state_idx != nullptr && plan.skip.count(state_gr) == 1);
+            if (B > 1 && got_conv && got_state && state_type == GGML_TYPE_F32) {
+                std::mt19937 rng(31 + (unsigned) B * 17 + (unsigned) T);
+                std::uniform_real_distribution<float> dist(-0.2f, 0.2f);
+                for (int i = 0; i < gf->n_leafs; ++i) {
+                    ggml_tensor * leaf = gf->leafs[i];
+                    if (leaf->type == GGML_TYPE_F32) {
+                        for (int64_t j = 0; j < ggml_nelements(leaf); ++j) ((float *) leaf->data)[j] = dist(rng);
+                    }
+                }
+                auto snapshot = [](const ggml_tensor * t) {
+                    const auto * p = (const unsigned char *) t->data;
+                    return std::vector<unsigned char>(p, p + ggml_nbytes(t));
+                };
+                const auto initial_conv = snapshot(conv_cache);
+                const auto initial_state = snapshot(ssm_cache);
+                ggml_backend_graph_compute(cpu, gf);
+                auto restore = [&] {
+                    std::memcpy(conv_cache->data, initial_conv.data(), initial_conv.size());
+                    std::memcpy(ssm_cache->data, initial_state.data(), initial_state.size());
+                };
+                restore();
+                // CPU conv forwarding may leave the elided GET_ROWS storage uninitialized.
+                for (int64_t b = 0; b < B; ++b) {
+                    std::memcpy((char *) conv_gr->data + b * conv_gr->nb[1],
+                                (char *) conv_cache->data + ids[b] * conv_cache->nb[1], conv_gr->nb[1]);
+                    std::memcpy((char *) state_gr->data + b * state_gr->nb[1],
+                                (char *) ssm_cache->data + ids[b] * ssm_cache->nb[1], state_gr->nb[1]);
+                }
+                auto gathered = an;
+                gathered.conv_st = an.conv_st_orig;
+                gathered.conv_idx = nullptr;
+                gathered.state_in = an.state_in_orig;
+                gathered.state_idx = nullptr;
+                run_scalar_mirror(gathered);
+                const auto ref_out = snapshot(anchor);
+                const auto ref_conv = snapshot(conv_cache);
+                const auto ref_state = snapshot(ssm_cache);
+                restore();
+                run_scalar_mirror(an);
+                if (ref_out != snapshot(anchor) || ref_conv != snapshot(conv_cache) || ref_state != snapshot(ssm_cache)) {
+                    fprintf(stderr, "FAIL [%s]: indexed/gathered scalar outputs differ bitwise\n", name);
+                    ok = false;
+                }
+            }
             if (got_conv != expect_conv_elided || got_state != expect_state_elided) {
                 fprintf(stderr, "FAIL [%s]: got_conv=%d (exp %d) got_state=%d (exp %d)\n",
                         name, got_conv, expect_conv_elided, got_state, expect_state_elided);
@@ -664,12 +725,120 @@ static bool test_read_getrows_elision() {
     ok &= run_gr_case("W21A B1_K4_elide_both",       1, 4, 4, false, true,  true);
     ok &= run_gr_case("W21A B2_no_elide_safe",       2, 1, 1, false, false, false);
     ok &= run_gr_case("W21A B1_extra_write_rollback",1, 1, 1, true,  false, true);
+    for (int64_t B = 2; B <= 8; ++B) {
+        for (int64_t T : {1, 2}) {
+            for (int K : {1, 4}) {
+                ok &= run_gr_case("W31J_identity", B, K, K, false, true, true, true, 1, T);
+                ok &= run_gr_case("W31J_identity_extra_disjoint", B, K, K, true, true, true, true, 1, T);
+                ok &= run_gr_case("W31J_unproven", B, K, K, false, false, false, false, 1, T);
+                ok &= run_gr_case("W31J_shifted_cross_alias", B, K, K, false, false, false, true, 0, T, 1);
+                ok &= run_gr_case("W31J_extra_overwrites_read", B, K, K, true, false, true, true, 1, T, 0, true);
+                ok &= run_gr_case("W31J_identity_BF16", B, K, K, false, true, true, true, 1, T, 0, false, GGML_TYPE_BF16);
+                if (B * T <= 8) {
+                    ok &= run_gr_case("W31J_sigmoid_z", B, K, K, false, true, true, true, 1, T, 0, false, GGML_TYPE_F32, true);
+                }
+            }
+        }
+        setenv("GGML_HIP_GDN_INPLACE_BATCH_W31J", "0", 1);
+        ok &= run_gr_case("W31J_disabled", B, 1, 1, false, false, false, true, 1, 1);
+        unsetenv("GGML_HIP_GDN_INPLACE_BATCH_W31J");
+    }
     return ok;
+}
+
+static bool test_inplace_host_contract() {
+    std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_QWEN35, llama_model_default_params()));
+    model->hparams = {};
+    llama_memory_recurrent mem(*model, GGML_TYPE_F32, GGML_TYPE_F32, false, 32, 32, 3, false, {});
+    mem.head = 3;
+    llama_memory_recurrent_context mctx(&mem, std::vector<llama_ubatch>{});
+    llama_memory_recurrent_context full(&mem);
+    ggml_tensor copy{}, main{}, extra{};
+    llm_graph_input_rs input(&mctx);
+    input.s_copy = &copy;
+    input.s_copy_main = &main;
+    input.s_copy_extra = &extra;
+    input.head = mem.head;
+    input.rs_z = mem.rs_z;
+    llm_graph_params params{};
+    params.mctx = &mctx;
+    size_t permutations = 0;
+    auto require = [](bool cond, const char * label) {
+        if (!cond) fprintf(stderr, "FAIL [W31J_host_%s]\n", label);
+        return cond;
+    };
+    for (uint32_t B = 1; B <= 8; ++B) {
+        mem.n = B;
+        copy.ne[0] = main.ne[0] = B;
+        extra.ne[0] = 0;
+        params.ubatch.n_seqs = B;
+        for (uint32_t b = 0; b < B; ++b) {
+            mem.cells[mem.head + b].src0 = mem.head + b;
+            mem.cells[mem.head + b].seq_id = { (llama_seq_id) b };
+        }
+#if defined(GGML_USE_HIP)
+        const bool eligible = B >= 2;
+#else
+        const bool eligible = false;
+#endif
+        input.copy_identity = eligible;
+        if (!require(mctx.s_copy_is_identity(B) && !full.s_copy_is_identity(B), "identity")) return false;
+        if (!require(input.can_inplace_batch(&mctx, B) == eligible && input.can_reuse(params), "reuse")) return false;
+        std::vector<uint32_t> perm(B);
+        std::iota(perm.begin(), perm.end(), 0);
+        do {
+            for (uint32_t b = 0; b < B; ++b) mem.cells[mem.head + b].src0 = mem.head + perm[b];
+            const bool identity = std::is_sorted(perm.begin(), perm.end());
+            if (!require(mctx.s_copy_is_identity(B) == identity, "permutation")) return false;
+            if (!require(input.can_reuse(params) == (!eligible || identity), "permutation_reuse")) return false;
+            ++permutations;
+        } while (std::next_permutation(perm.begin(), perm.end()));
+        for (uint32_t b = 0; b < B; ++b) mem.cells[mem.head + b].src0 = mem.head + b;
+        for (uint32_t b = 0; b < B; ++b) {
+            mem.rs_idx[b] = 1;
+            if (!require(!mctx.s_copy_is_identity(B) && mem.rs_idx[b] == 1, "rollback_nonmutating")) return false;
+            if (!require(input.can_reuse(params) == !eligible, "rollback_reuse")) return false;
+            if (!require(mctx.s_copy(b) == (int32_t) (mem.size + mem.head + b) && mem.rs_idx[b] == 0, "rollback_consumed")) return false;
+            for (uint32_t j = 0; j < B; ++j) {
+                if (j == b) continue;
+                mem.cells[mem.head + b].src0 = mem.head + j;
+                if (!require(!mctx.s_copy_is_identity(B) && input.can_reuse(params) == !eligible, "fork")) return false;
+            }
+            mem.cells[mem.head + b].src0 = mem.head + b;
+        }
+        mem.cells[mem.head].src0 = 0;
+        if (!require(!mctx.s_copy_is_identity(B), "disjoint_conservative")) return false;
+        mem.cells[mem.head].src0 = mem.head;
+        mem.cells[mem.head].seq_id.insert(31);
+        mem.rs_idx[31] = 1;
+        if (!require(!mctx.s_copy_is_identity(B), "shared_rollback")) return false;
+        mem.rs_idx[31] = 0;
+        mem.cells[mem.head].seq_id.erase(31);
+        mem.rs_replay = true;
+        if (!require(!input.can_inplace_batch(&mctx, B), "replay_excluded")) return false;
+        mem.rs_replay = false;
+        setenv("GGML_HIP_GDN_INPLACE_BATCH_W31J", "0", 1);
+        if (!require(!input.can_inplace_batch(&mctx, B) && input.can_reuse(params) == !eligible, "disable_reuse")) return false;
+        unsetenv("GGML_HIP_GDN_INPLACE_BATCH_W31J");
+        input.copy_identity = false;
+        if (!require(input.can_reuse(params) == !eligible, "upgrade_rebuild")) return false;
+        for (bool unified : {false, true}) {
+            params.cparams.kv_unified = unified;
+            input.copy_identity = eligible;
+            if (!require(input.can_reuse(params), "kv_unified")) return false;
+        }
+    }
+    if (!require(!mctx.s_copy_is_identity(0) && !mctx.s_copy_is_identity(33), "bounds")) return false;
+    printf("PASS [W31J_host_contract]: %zu permutations, B=1..8, forks, rollback, replay, graph reuse, kv_unified\n", permutations);
+    return true;
 }
 
 } // namespace
 
 int main() {
+    unsetenv("GGML_HIP_GDN_INPLACE_BATCH_W31J");
+    setenv("GGML_HIP_GDN_ELIDE_GETROWS", "1", 1);
+    setenv("GGML_HIP_GDN_ELIDE_BATCH", "1", 1);
     bool ok = true;
 
     // 1. Qwen3.8-27B decode (S_v=128, H_k=16, H_v=48, T=1, K=1) — compact H_k=4, H_v=12 for fast scalar mirror,
@@ -725,6 +894,7 @@ int main() {
     // 7. Hazards + Wave 21A read-side GET_ROWS elision
     ok &= test_hazards();
     ok &= test_read_getrows_elision();
+    ok &= test_inplace_host_contract();
 
     if (!ok) {
         fprintf(stderr, "test-gdn-sublayer-plan: FAILED\n");
