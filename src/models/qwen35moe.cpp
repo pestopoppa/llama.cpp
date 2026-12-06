@@ -1,5 +1,37 @@
 #include "models.h"
 #include "llama-memory-recurrent.h"
+#include "ggml-backend.h"
+
+#include <cmath>
+#include <cstring>
+#include <mutex>
+#include <cstdlib>
+
+// LLAMA_MTP_DRAFT_VOCAB_TOP=<K> (default 0 = off): the MTP draft head scores only token ids [0, K) through a zero-copy
+// view of the first K head rows, with -inf elsewhere. Ignored when the file-based LLAMA_MTP_DRAFT_VOCAB is set.
+// Returns 0 when off, or when a row view of head_w would be invalid (repacked/AMX layout, EXL3 side tensors).
+static int64_t mtp_draft_vocab_top(const ggml_tensor * head_w) {
+    const char * file = getenv("LLAMA_MTP_DRAFT_VOCAB");
+    const char * top  = getenv("LLAMA_MTP_DRAFT_VOCAB_TOP");
+    if ((file && *file) || !top) {
+        return 0;
+    }
+    char * end = nullptr;
+    const long long K = strtoll(top, &end, 10);
+    if (end == top || *end != '\0' || K <= 0 || K >= head_w->ne[1]) {
+        return 0;
+    }
+    const char * bn = head_w->buffer ? ggml_backend_buft_name(ggml_backend_buffer_get_type(head_w->buffer)) : "";
+    if (head_w->extra || ggml_type_is_exl3(head_w->type) || strstr(bn, "REPACK") || strstr(bn, "AMX")) {
+        return 0;
+    }
+    static std::once_flag once;
+    std::call_once(once, [&] {
+        fprintf(stderr, "[mtp-vocab-top] INFO: LLAMA_MTP_DRAFT_VOCAB_TOP ACTIVE: zero-copy K %lld of vocab %lld (0 MB extra RAM)\n",
+                K, (long long) head_w->ne[1]);
+    });
+    return K;
+}
 
 void llama_model_qwen35moe::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        hparams.n_ff_exp, false);
@@ -777,7 +809,19 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llama_model & model, const llm
     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
     ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
     GGML_ASSERT(head_w && "QWEN35MOE MTP: missing LM head (nextn.shared_head_head or model.output)");
-    cur = build_lora_mm(head_w, cur, head_s);
+    const int64_t top_k = mtp_draft_vocab_top(head_w);
+    if (top_k > 0) {
+        ggml_tensor * head_sub = ggml_view_2d(ctx0, head_w, head_w->ne[0], top_k, head_w->nb[1], 0);
+        ggml_tensor * sub_s = head_s && head_s->ne[0] == head_w->ne[1] ? ggml_view_1d(ctx0, head_s, top_k, 0) : head_s;
+        ggml_tensor * lc = build_lora_mm(head_sub, cur, sub_s);
+        // the tail is taken from zero padding so that 0*x - inf is well defined
+        const int64_t n_rest = head_w->ne[1] - top_k;
+        ggml_tensor * pad  = ggml_pad(ctx0, lc, (int) n_rest, 0, 0, 0);
+        ggml_tensor * tail = ggml_cont(ctx0, ggml_view_2d(ctx0, pad, n_rest, pad->ne[1], pad->nb[1], top_k * pad->nb[0]));
+        cur = ggml_concat(ctx0, lc, ggml_scale_bias(ctx0, tail, 0.0f, -INFINITY), 0);
+    } else {
+        cur = build_lora_mm(head_w, cur, head_s);
+    }
     cb(cur, "result_output", -1);
 
     res->t_logits = cur;

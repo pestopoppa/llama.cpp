@@ -6,10 +6,41 @@
 #include "llama-mtp-svd-ops.h"
 #include "llama-mtp-vocab.h"
 #include "llama-mtp-vocab-ops.h"
+#include "ggml-backend.h"
+
+#include <cmath>
+#include <cstring>
+#include <mutex>
 
 #include <algorithm>
 #include <cinttypes>
 #include <cstdlib>
+
+// LLAMA_MTP_DRAFT_VOCAB_TOP=<K> (default 0 = off): the MTP draft head scores only token ids [0, K) through a zero-copy
+// view of the first K head rows, with -inf elsewhere. Ignored when the file-based LLAMA_MTP_DRAFT_VOCAB is set.
+// Returns 0 when off, or when a row view of head_w would be invalid (repacked/AMX layout, EXL3 side tensors).
+static int64_t mtp_draft_vocab_top(const ggml_tensor * head_w) {
+    const char * file = getenv("LLAMA_MTP_DRAFT_VOCAB");
+    const char * top  = getenv("LLAMA_MTP_DRAFT_VOCAB_TOP");
+    if ((file && *file) || !top) {
+        return 0;
+    }
+    char * end = nullptr;
+    const long long K = strtoll(top, &end, 10);
+    if (end == top || *end != '\0' || K <= 0 || K >= head_w->ne[1]) {
+        return 0;
+    }
+    const char * bn = head_w->buffer ? ggml_backend_buft_name(ggml_backend_buffer_get_type(head_w->buffer)) : "";
+    if (head_w->extra || ggml_type_is_exl3(head_w->type) || strstr(bn, "REPACK") || strstr(bn, "AMX")) {
+        return 0;
+    }
+    static std::once_flag once;
+    std::call_once(once, [&] {
+        fprintf(stderr, "[mtp-vocab-top] INFO: LLAMA_MTP_DRAFT_VOCAB_TOP ACTIVE: zero-copy K %lld of vocab %lld (0 MB extra RAM)\n",
+                K, (long long) head_w->ne[1]);
+    });
+    return K;
+}
 
 void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        hparams.n_ff_exp, false);
@@ -690,10 +721,20 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
     // Q38FN-GEMV2 DRAFTVOCAB: LLAMA_MTP_DRAFT_VOCAB=<id list> scores only a fixed top-K token subset (exact logits on
     // those rows, -inf elsewhere). Draft graph only; verify keeps the full head, so the greedy stream is unchanged.
     const llama_mtp_vocab * dvoc = (!svd && head_s == nullptr) ? llama_mtp_vocab_get(head_w) : nullptr;
+    const int64_t top_k = (!svd && !dvoc) ? mtp_draft_vocab_top(head_w) : 0;
     if (svd) {
         cur = mtp_svd::build_head(ctx0, head_w, cur, svd->v, svd->a, svd->C);
     } else if (dvoc) {
         cur = mtp_vocab::build_head(ctx0, dvoc->w_sub, dvoc->idx, cur, head_w->ne[1]);
+    } else if (top_k > 0) {
+        ggml_tensor * head_sub = ggml_view_2d(ctx0, head_w, head_w->ne[0], top_k, head_w->nb[1], 0);
+        ggml_tensor * sub_s = head_s && head_s->ne[0] == head_w->ne[1] ? ggml_view_1d(ctx0, head_s, top_k, 0) : head_s;
+        ggml_tensor * lc = build_lora_mm(head_sub, cur, sub_s);
+        // the tail is taken from zero padding so that 0*x - inf is well defined
+        const int64_t n_rest = head_w->ne[1] - top_k;
+        ggml_tensor * pad  = ggml_pad(ctx0, lc, (int) n_rest, 0, 0, 0);
+        ggml_tensor * tail = ggml_cont(ctx0, ggml_view_2d(ctx0, pad, n_rest, pad->ne[1], pad->nb[1], top_k * pad->nb[0]));
+        cur = ggml_concat(ctx0, lc, ggml_scale_bias(ctx0, tail, 0.0f, -INFINITY), 0);
     } else {
         cur = build_lora_mm(head_w, cur, head_s);
     }
