@@ -13395,6 +13395,13 @@ static bool ggml_cpu_try_flash_attn_ext_sparse_topk(
 }
 
 #if defined(__AVX512F__) && defined(__F16C__)
+// true if k and v are the same tensor or two headers describing the same data with the same layout
+static bool kv_alias_same(const ggml_tensor * k, const ggml_tensor * v) {
+    return k == v || (k->data == v->data && k->type == v->type &&
+        k->ne[0] == v->ne[0] && k->ne[1] == v->ne[1] && k->ne[2] == v->ne[2] && k->ne[3] == v->ne[3] &&
+        k->nb[0] == v->nb[0] && k->nb[1] == v->nb[1] && k->nb[2] == v->nb[2] && k->nb[3] == v->nb[3]);
+}
+
 // DS41F #35h: AVX-512 8-head-grouped MQA/GQA-8+ FlashAttention for F16 KV, DK=512, DV=512.
 // Shares each F16 K load + cvtph across 8 query heads and each F16 V load + cvtph across 8 query heads
 // (16 ZMM accumulators per 32-dim strip, zero spills), scans the shared mask once per 8 heads,
@@ -13446,7 +13453,7 @@ static bool ggml_cpu_try_flash_attn_ext_mqa512_f16(
     }
     if (k1 != nullptr) {
         const int64_t nt_tot = q->ne[1] * q->ne[3];
-        if (k != v || k1->type != k->type || k1->ne[0] != 512 || k1->ne[1] <= 0 ||
+        if (!kv_alias_same(k, v) || k1->type != k->type || k1->ne[0] != 512 || k1->ne[1] <= 0 ||
             k1->ne[2] != k->ne[2] || k1->ne[3] != nt_tot || k1->nb[0] != k->nb[0] ||
             m1->type != GGML_TYPE_F16 || m1->nb[0] != sizeof(ggml_fp16_t) ||
             m1->ne[0] < k1->ne[1] || m1->ne[1] != nt_tot) {
