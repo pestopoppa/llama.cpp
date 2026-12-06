@@ -3053,6 +3053,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         const int32_t N = (int32_t) prompt.size();
+
+        // draft-vocab context rows are shared by all sequences: only a single sequence may reset them
+        if (n_seq == 1) {
+            llama_mtp_vocab_reset_ctx(prompt.data(), N);
+        } else if (N > 0) {
+            const int32_t n_tail = std::min<int32_t>(N, 512);
+            llama_mtp_vocab_add_ctx(prompt.data(), 1);
+            llama_mtp_vocab_add_ctx(prompt.data() + N - n_tail, n_tail);
+        }
+
         if (N <= 0) {
             return;
         }
@@ -3191,6 +3201,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             n_drafting++;
             drafting[seq_id] = true;
             common_sampler_reset(smpls[seq_id].get());
+            llama_mtp_vocab_add_ctx(&dp.id_last, 1);
 
             common_batch_add(batch, dp.id_last, dp.n_past, { seq_id }, true);
             std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd, pending_h[seq_id].data(), row_bytes);
