@@ -905,6 +905,32 @@ static bool iqk_skinny_repack_reuse_enabled() {
     return value != 0;
 }
 
+// GGML_IQK_Q8_0_ZMM_VERIFY_OPT (default ON, =0 disables): balanced row split for short-batch
+// (Ny = 2..8) Q8_0 in the skinny branch, where 16-row tiles leave threads idle (Nx=320 at 48T:
+// 20 busy). Only for the K-paired kernels, whose per-row arithmetic does not depend on the slice;
+// the legacy 16-row kernel (GGML_IQK_Q8_0_ZMM_ROWS / _4ROW selection) does, so it is left alone.
+static bool iqk_q8_0_zmm_verify_balance(int typeA, int typeB, long Ny) {
+#ifdef HAVE_FANCY_SIMD
+    static const bool on = []() {
+        const char * v = std::getenv("GGML_IQK_Q8_0_ZMM_VERIFY_OPT");
+        if (v != nullptr && v[0] != '\0' && std::atoi(v) == 0) return false;
+        // mirrors the kernel selection in iqk_set_kernels_legacy_quants()
+        const char * r = std::getenv("GGML_IQK_Q8_0_ZMM_ROWS");
+        if (r != nullptr && r[0] != '\0') {
+            const int m = std::atoi(r);
+            return m == 1 || m == 2 || m == 4;
+        }
+        const char * s = std::getenv("GGML_IQK_Q8_0_ZMM_4ROW");
+        return s == nullptr || s[0] == '\0' || std::atoi(s) != 0;
+    }();
+    return on && typeA == GGML_TYPE_Q8_0 && typeB == GGML_TYPE_Q8_2_X4_H &&
+        Ny >= 2 && Ny <= 8 && iqk_q8_0_zmm_enabled();
+#else
+    (void) typeA; (void) typeB; (void) Ny;
+    return false;
+#endif
+}
+
 static bool iqk_mul_mat_impl(long Nx, long Ny, long ne00,
         int typeA, const void * A, long strideA,
         int typeB, const void * B, long strideB,
@@ -929,7 +955,7 @@ static bool iqk_mul_mat_impl(long Nx, long Ny, long ne00,
         // ON: for a single y-tile (Ny <= 16) give every thread one contiguous, balanced run of
         // whole kernel-row units. Same kernel, same rows, rows accumulate independently ->
         // bit-identical output; only the row->thread assignment changes.
-        if (Ny <= 16 && iqk_skinny_balance_enabled()) {
+        if ((Ny <= 16 && iqk_skinny_balance_enabled()) || iqk_q8_0_zmm_verify_balance(typeA, typeB, Ny)) {
             const int num_rows = MulMat::num_rows(ggml_type(typeA));
             if (num_rows > 0 && Nx % num_rows == 0) {
                 const long units = Nx / num_rows;
