@@ -8262,7 +8262,8 @@ static bool ggml_cpu_bcast_sigmoid_mul_add_enabled(void) {
     int v = atomic_load_explicit(&cached, memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_BCAST_SIGMOID_MUL_ADD_FUSE");
-        v = e == NULL || strcmp(e, "0") != 0;
+        // Default OFF (=1 opts in): Chain #138 bisect showed Qwen3.6 SHA drift (-7.3%).
+        v = e != NULL && strcmp(e, "0") != 0 && e[0] != '\0';
         atomic_store_explicit(&cached, v, memory_order_relaxed);
     }
     return v != 0;
