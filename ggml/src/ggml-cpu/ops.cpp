@@ -18141,6 +18141,10 @@ static bool ggml_cpu_try_flash_attn_ext_mqa512_f16(
         const char * e = getenv("GGML_FA_MQA512");
         return (e == nullptr || *e == '\0') ? true : (atoi(e) != 0);
     }();
+    static const bool prefill_enabled = []() {
+        const char * e = getenv("GGML_FA_MQA512_PREFILL");
+        return (e == nullptr || *e == '\0') ? true : (atoi(e) != 0);
+    }();
     if (!enabled || params->use_ref) {
         return false;
     }
@@ -18174,7 +18178,8 @@ static bool ggml_cpu_try_flash_attn_ext_mqa512_f16(
     if (q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || (!is_f16 && !is_q8)) {
         return false;
     }
-    if (k->ne[0] != 512 || v->ne[0] != 512 || k->ne[1] <= 0 || q->ne[1] < 1 || q->ne[1] > 32) {
+    if (k->ne[0] != 512 || v->ne[0] != 512 || k->ne[1] <= 0 || q->ne[1] < 1 ||
+            (!prefill_enabled && q->ne[1] > 32)) {
         return false;
     }
     if (q->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float) ||
@@ -18239,7 +18244,7 @@ static bool ggml_cpu_try_flash_attn_ext_mqa512_f16(
     const int64_t n1    = k1 ? k1->ne[1] : 0;
     const int64_t n_tot = nek1 + n1;
     int64_t n_splits = 1;
-    if (n_groups < nth && n_tot >= 256) {
+    if (neq1 <= 32 && n_groups < nth && n_tot >= 256) {
         // Use ceil(nth / n_groups) so nt = 2..11 on 48T/96T engages all cores (fallback to floor if scratch is tight)
         // OPT-7 (default OFF): GGML_CPU_FA_KV_SPLIT64=1 allows 64-row KV splits (cap 32) instead of 128 (cap 16)
         // so sparse decode/verify (n_tot = 128 + 512 = 640) fills 48T/96T: nt=1 -> 6 splits @48T, 10 @96T.
@@ -18786,7 +18791,11 @@ static bool ggml_cpu_try_flash_attn_ext_mqa512_f16(
     if (n_splits == 1) {
         const int64_t g0 = (n_groups * ith) / nth;
         const int64_t g1 = (n_groups * (ith + 1)) / nth;
-        for (int64_t g = g0; g < g1; ++g) {
+        // Mix short and long causal prefixes while head groups share KV in cache.
+        const int64_t g_start = neq1 > 1 ? ith : g0;
+        const int64_t g_end   = neq1 > 1 ? n_groups : g1;
+        const int64_t g_step  = neq1 > 1 ? nth : 1;
+        for (int64_t g = g_start; g < g_end; g += g_step) {
             run_group_range(g, 0, 1, acc, M, S);
             const int64_t iq3 = g / (neq1 * ng_head);
             const int64_t rem = g - iq3 * neq1 * ng_head;
