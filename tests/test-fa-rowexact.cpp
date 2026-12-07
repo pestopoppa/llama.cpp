@@ -206,6 +206,51 @@ static void nan_fill(ggml_tensor * t) {
 
 static bool g_stale_control = false; // --stale-control: candidates are NaN-filled and never computed
 
+// CPU-FA-SPLITKV-NTH-INVARIANT-1: the forced split-KV path must give the same bytes at nth 1, 24, 48, 96
+// (and an odd 7). Returns 0 PASS, 1 FAIL, 2 setup error.
+static int run_nth_case(ggml_type type_kv, int64_t n_kv, int64_t nq) {
+    const size_t mem = 2*ggml_row_size(type_kv, D) * n_kv * NH_KV + (size_t) 64 * D * NH_Q * nq * sizeof(float) +
+                       (size_t) 64 * 1024 * 1024;
+    ggml_init_params ip = { mem, nullptr, false };
+    ggml_context * ctx = ggml_init(ip);
+    if (!ctx) { fprintf(stderr, "ggml_init(%zu) failed\n", mem); return 2; }
+
+    ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, nq, NH_Q, 1);
+    ggml_tensor * k = ggml_new_tensor_4d(ctx, type_kv, D, n_kv, NH_KV, 1);
+    ggml_tensor * v = ggml_new_tensor_4d(ctx, type_kv, D, n_kv, NH_KV, 1);
+    ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, nq, 1, 1);
+    for (int64_t i = 0; i < ggml_nelements(q); ++i) { ((float *) q->data)[i] = rnd(-1.0f, 1.0f); }
+    fill_kv(k, n_kv);
+    fill_kv(v, n_kv);
+    for (int64_t r = 0; r < nq; ++r) {
+        ggml_fp16_t * row = (ggml_fp16_t *) ((char *) m->data + r*m->nb[1]);
+        for (int64_t j = 0; j < n_kv; ++j) {
+            row[j] = ggml_fp32_to_fp16(j <= n_kv - nq + r ? rnd(-1.0f, 1.0f) : -INFINITY);
+        }
+    }
+
+    std::vector<uint8_t> first;
+    int rc = 0;
+    for (int nth : { 1, 7, 24, 48, 96 }) {
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f / sqrtf((float) D), 0.0f, 0.0f);
+        ggml_flash_attn_ext_set_prec(out, GGML_PREC_F32);
+        ggml_flash_attn_ext_set_split_kv(out, 1); // force the split path (skips iqk / mqa512)
+        nan_fill(out);
+        if (!compute(ctx, out, nth, false)) { ggml_free(ctx); return 2; }
+        const uint8_t * p = (const uint8_t *) out->data;
+        bool finite = true;
+        for (int64_t i = 0; i < ggml_nelements(out); ++i) { finite = finite && std::isfinite(((const float *) out->data)[i]); }
+        if (first.empty()) { first.assign(p, p + ggml_nbytes(out)); }
+        const bool same = memcmp(first.data(), p, first.size()) == 0;
+        printf("RESULT nth_invariance type=%s n_kv=%lld N=%lld nth=%d same_as_nth1=%d finite=%d verdict=%s\n",
+               ggml_type_name(type_kv), (long long) n_kv, (long long) nq, nth, (int) same, (int) finite,
+               same && finite ? "PASS" : "FAIL");
+        if (!same || !finite) { rc = 1; }
+    }
+    ggml_free(ctx);
+    return rc;
+}
+
 // returns 0 PASS, 1 FAIL, 2 setup error
 static int run_case(ggml_type type_kv, int64_t n_kv, const std::string & mkind, int n_threads, double tol) {
     const size_t kv_bytes = ggml_row_size(type_kv, D) * n_kv * NH_KV;
@@ -452,6 +497,18 @@ int main(int argc, char ** argv) {
     printf("\n");
 
     int rc = 0;
+    // the split path takes f16 K/V only here; it must be bitwise independent of the thread count
+    const char * fixed = getenv("GGML_CPU_FA_SPLIT_KV_FIXED_CHUNKS");
+    if (!(fixed && strcmp(fixed, "0") == 0)) {
+        for (int64_t kv : { 2048, 32768 }) {
+            for (int64_t nq : { 1, 4 }) {
+                const int r = run_nth_case(GGML_TYPE_F16, kv, nq);
+                if (r == 2) { return 2; }
+                rc |= r;
+            }
+        }
+        g_state = 0x9E3779B97F4A7C15ull; // keep the cases below on their usual inputs
+    }
     for (const char * tname : { "f16", "q8_0" }) {
         if (types.find(tname) == std::string::npos) { continue; }
         const ggml_type t = std::string(tname) == "f16" ? GGML_TYPE_F16 : GGML_TYPE_Q8_0;
