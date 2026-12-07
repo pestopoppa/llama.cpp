@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
+#include <new>
 #include <csignal>
 #include <execinfo.h>
 #include <unistd.h>
@@ -961,6 +962,7 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
     if (ids->ne[1] > 1 && iqk_moe_compact_active_enabled() &&
             params->wsize >= (size_t)(wc - base) + (size_t) (n_as + 1) * sizeof(int32_t)) {
         active_experts = (int32_t *) wc;
+        wc += (((size_t) (n_as + 1) * sizeof(int32_t) + 63u) & ~(size_t) 63u);
     }
 
     // 1) quantize src1, row layout [i12*ne11 + i11]
@@ -1148,8 +1150,18 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
         }
     }
 
+    const int64_t slab_max_ntok = (tA == GGML_TYPE_MXFP4 || tA == GGML_TYPE_NVFP4) ? 32 : 8;
+    const char * dyn_env = getenv("GGML_IQK_MMID_PREFILL_DYN");
+    const bool dyn_requested = ids->ne[1] > slab_max_ntok &&
+        (dyn_env == nullptr || atoi(dyn_env) != 0) &&
+        (size_t) (wc - base) <= params->wsize &&
+        params->wsize - (size_t) (wc - base) >= sizeof(std::atomic<int64_t>) &&
+        (uintptr_t) wc % alignof(std::atomic<int64_t>) == 0;
+    auto * dyn_cursor = reinterpret_cast<std::atomic<int64_t> *>(wc);
+
     // v6 stride = n_ids*ids->ne[1]
     if (ith == 0) {
+        if (dyn_requested) new (dyn_cursor) std::atomic<int64_t>(0);
         memset(matrix_row_counts, 0, n_as * sizeof(int64_t));
         for (int64_t iid1 = 0; iid1 < ids->ne[1]; ++iid1) {
             for (int64_t id = 0; id < n_ids; ++id) {
@@ -1179,7 +1191,44 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
     const int n_iter = active_experts ? (int) active_experts[0] : n_as;
     auto expert_at = [act_list](int k) -> int { return act_list ? (int) act_list[k] : k; };
 
-    const int64_t slab_max_ntok = (tA == GGML_TYPE_MXFP4 || tA == GGML_TYPE_NVFP4) ? 32 : 8;
+    if (dyn_requested) {
+        const int64_t gran = iqk_mul_mat_moe_row_granularity(tA);
+        bool dyn_ok = gran > 0 && ne01 > 0 && ne01 % gran == 0;
+        for (int k = 0; dyn_ok && k < n_iter; ++k) {
+            const int cur_a = expert_at(k);
+            const int64_t count = matrix_row_counts[cur_a];
+            if (!count) continue;
+            const char * A = (const char *) src0->data + (size_t) cur_a * src0->nb[2];
+            const iqk_mmid * rmap = matrix_rows + (size_t) cur_a * n_ids * ids->ne[1];
+            dyn_ok = iqk_mul_mat_moe(ne01, count, ne10, (int) ne11,
+                    tA, A, src0->nb[1], activation_type, qact, act_row,
+                    (float *) dst->data, dst->nb[1], dst->nb[2], rmap, mmid_rowexact, 1, 1);
+        }
+        if (dyn_ok) {
+            // Keep the full token batch: repacking and kernel batching depend on its size.
+            const int64_t tile_gran = ((64 + gran - 1) / gran) * gran;
+            const int64_t tile = std::max<int64_t>(tile_gran, (ne01 / 4 / tile_gran) * tile_gran);
+            const int64_t tiles = (ne01 + tile - 1) / tile;
+            for (;;) {
+                const int64_t work = dyn_cursor->fetch_add(1, std::memory_order_relaxed);
+                if (work >= (int64_t) n_iter * tiles) break;
+                const int cur_a = expert_at((int) (work / tiles));
+                const int64_t count = matrix_row_counts[cur_a];
+                if (!count) continue;
+                const int64_t row = (work % tiles) * tile;
+                const int64_t rows = std::min(tile, ne01 - row);
+                const char * A = (const char *) src0->data + (size_t) cur_a * src0->nb[2] + row * src0->nb[1];
+                const iqk_mmid * rmap = matrix_rows + (size_t) cur_a * n_ids * ids->ne[1];
+                if (!iqk_mul_mat_moe(rows, count, ne10, (int) ne11,
+                        tA, A, src0->nb[1], activation_type, qact, act_row,
+                        (float *) dst->data + row, dst->nb[1], dst->nb[2], rmap, mmid_rowexact, 0, 1)) {
+                    return false;
+                }
+            }
+            iqk_q8_0_count(ith, tA, ids->ne[1]);
+            return true;
+        }
+    }
     bool slab_ok = iqk_mmid_slab_enabled() && ids->ne[1] >= 2 && ids->ne[1] <= slab_max_ntok;
     const int64_t base_gran = slab_ok ? iqk_mul_mat_moe_row_granularity(tA) : 1;
     const int64_t slab_gran = (slab_ok && tA == GGML_TYPE_Q8_0 && iqk_q8_0_zmm_enabled() && ne01 % 16 == 0)
