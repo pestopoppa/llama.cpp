@@ -10579,7 +10579,8 @@ static int ggml_cpu_try_fuse_ops(
                 perm_n->ne[2] == src->ne[2] && perm_n->ne[3] == src->ne[3] &&
                 perm_n->nb[0] == src->nb[1] && perm_n->nb[1] == src->nb[0] &&
                 sum_n->ne[0] == 1 && sum_n->ne[1] == src->ne[0] &&
-                sum_n->ne[2] == src->ne[2] && sum_n->ne[3] == src->ne[3]) {
+                sum_n->ne[2] == src->ne[2] && sum_n->ne[3] == src->ne[3] &&
+                !ggml_cpu_mm_ranges_overlap(sum_n, src)) {
             const int64_t B  = src->ne[0];
             const int64_t H  = src->ne[1];
             const int64_t TS = src->ne[2] * src->ne[3];
