@@ -35,7 +35,8 @@ static llama_tokens oracle(const llama_tokens & h, int32_t cap, size_t & length,
     if (length < 2 || cap <= 0) {
         return {};
     }
-    const size_t count = std::min<size_t>(cap, h.size() - end - 1);
+    const size_t width = length < 8 ? std::min<size_t>(cap, 2*length) : (size_t) cap;
+    const size_t count = std::min(width, h.size() - end - 1);
     return llama_tokens(h.begin() + end + 1, h.begin() + end + 1 + count);
 }
 
@@ -53,7 +54,69 @@ static void compare(common_speculative_suffix_v5 & cursor, const llama_tokens & 
     }
 }
 
+static void set_min_match(const char * value) {
+#ifdef _WIN32
+    _putenv_s("LLAMA_SPEC_SUFFIX_MIN_MATCH", value ? value : "");
+#else
+    if (value) {
+        setenv("LLAMA_SPEC_SUFFIX_MIN_MATCH", value, 1);
+    } else {
+        unsetenv("LLAMA_SPEC_SUFFIX_MIN_MATCH");
+    }
+#endif
+}
+
+// Draft through the production path, which applies the configured minimum match.
+static llama_tokens production_draft(const llama_tokens & h, int32_t n_max = 32) {
+    common_params_speculative params;
+    params.types = { COMMON_SPECULATIVE_TYPE_SUFFIX_V5 };
+    params.draft.n_max = n_max;
+    common_speculative_ptr spec(common_speculative_init(params, 1));
+    llama_tokens prompt(h.begin(), h.end() - 1);
+    llama_tokens result;
+    auto & dp = common_speculative_get_draft_params(spec.get(), 0);
+    dp.prompt = &prompt;
+    dp.id_last = h.back();
+    dp.n_past = (llama_pos) prompt.size();
+    dp.n_max = -1;
+    dp.result = &result;
+    dp.drafting = true;
+    common_speculative_draft(spec.get());
+    return result;
+}
+
+static void test_min_match_and_width() {
+    const std::string filler = "0123456789ABCDEFGHIJKLMNOPQRSTUV";
+    // history whose longest repeated suffix is exactly the first n letters of "abcdefghij"
+    auto repeat = [&](size_t n) {
+        const std::string key = std::string("abcdefghij").substr(0, n);
+        return tokens("<" + key + filler + ">" + key);
+    };
+
+    set_min_match(nullptr);
+    for (size_t n = 2; n <= 10; ++n) {
+        const size_t width = n < 4 ? 0 : n < 8 ? 2*n : 32;
+        check(production_draft(repeat(n)) == tokens(filler.substr(0, width)), "default minimum and width by match length");
+    }
+    check(production_draft(repeat(7), 5) == tokens(filler.substr(0, 5)), "n_max bounds a short match");
+
+    for (const char * value : { "2", "3" }) {
+        set_min_match(value);
+        const size_t n = (size_t) std::atoi(value);
+        check(production_draft(repeat(n)) == tokens(filler.substr(0, 2*n)), "env lowers minimum");
+    }
+    set_min_match("6");
+    check(production_draft(repeat(5)).empty(), "env raises minimum");
+    for (const char * value : { "1", "0", "-3", "2x", "" }) {
+        set_min_match(value);
+        check(production_draft(repeat(3)).empty(), "invalid env keeps default");
+    }
+    set_min_match(nullptr);
+}
+
 int main() {
+    test_min_match_and_width();
+
     common_speculative_suffix_v5 cursor;
     llama_tokens result;
     cursor.draft(16, result);
@@ -117,7 +180,7 @@ int main() {
     common_speculative_ptr spec(common_speculative_init(params, 2));
     check(spec != nullptr, "model-free init");
     check(!common_speculative_need_embd(spec.get()) && !common_speculative_need_embd_nextn(spec.get()), "no target embedding changes");
-    auto prompt = tokens("abXabY");
+    auto prompt = tokens("abcdXabcdYab");
     llama_tokens other_prompt = tokens("unique");
     llama_tokens other_result;
     auto & dp = common_speculative_get_draft_params(spec.get(), 0);
@@ -134,8 +197,8 @@ int main() {
     other.n_past = (llama_pos) other_prompt.size();
     other.result = &other_result;
     common_speculative_begin(spec.get(), 0, prompt);
-    prompt.push_back('a');
-    dp.id_last = 'b';
+    prompt.push_back('c');
+    dp.id_last = 'd';
     result.clear();
     dp.drafting = other.drafting = true;
     common_speculative_draft(spec.get());
@@ -143,8 +206,7 @@ int main() {
     check(dists.empty(), "no stale proposal distributions");
     check(other_result.empty(), "sequence isolation");
     common_speculative_accept(spec.get(), 0, 0);
-    prompt = tokens("abXabZ");
-    prompt.push_back('a');
+    prompt = tokens("abcdXabcdZabc");
     result.clear();
     dp.drafting = true;
     common_speculative_draft(spec.get());
@@ -153,7 +215,7 @@ int main() {
     dp.n_max = -1;
     dp.drafting = true;
     common_speculative_draft(spec.get());
-    check(result == tokens("Zab"), "default per-call budget");
+    check(result == tokens("Zabcd"), "default per-call budget");
     common_speculative_accept(spec.get(), 0, 1);
     result.clear();
     dp.n_max = 0;

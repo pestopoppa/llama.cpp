@@ -3687,17 +3687,35 @@ void common_speculative_suffix_v5::draft(int32_t n_max, llama_tokens & result, s
         return;
     }
     const size_t start = match_pos + 1;
-    const size_t count = std::min<size_t>((size_t) n_max, history.size() - start);
+    // Short matches are weak evidence: draft at most twice the matched length.
+    const size_t cap = match_len < 8 ? std::min<size_t>((size_t) n_max, 2*match_len) : (size_t) n_max;
+    const size_t count = std::min(cap, history.size() - start);
     result.insert(result.end(), history.begin() + start, history.begin() + start + count);
+}
+
+// Default 4 avoids drafting on common token pairs in novel text.
+// LLAMA_SPEC_SUFFIX_MIN_MATCH overrides it; values that are not integers >= 2 are ignored.
+static size_t common_speculative_suffix_v5_min_match() {
+    const char * env = std::getenv("LLAMA_SPEC_SUFFIX_MIN_MATCH");
+    if (env) {
+        char * end = nullptr;
+        const long value = std::strtol(env, &end, 10);
+        if (end != env && *end == '\0' && value >= 2) {
+            return (size_t) value;
+        }
+    }
+    return 4;
 }
 
 struct common_speculative_impl_suffix_v5 : public common_speculative_impl {
     int32_t n_max;
+    size_t min_match;
     std::vector<common_speculative_suffix_v5> cursors;
 
     common_speculative_impl_suffix_v5(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_SUFFIX_V5, n_seq)
         , n_max(params.draft.n_max)
+        , min_match(common_speculative_suffix_v5_min_match())
         , cursors(n_seq) {}
 
     void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
@@ -3715,7 +3733,7 @@ struct common_speculative_impl_suffix_v5 : public common_speculative_impl {
                 continue;
             }
             cursors[i].sync(*dp.prompt, dp.id_last);
-            cursors[i].draft(dp.n_max >= 0 ? std::min(n_max, dp.n_max) : n_max, *dp.result);
+            cursors[i].draft(dp.n_max >= 0 ? std::min(n_max, dp.n_max) : n_max, *dp.result, min_match);
             if (dp.dists) {
                 dp.dists->clear();
             }
