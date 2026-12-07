@@ -26333,6 +26333,98 @@ static void router_smalln_dispatch(
 }
 #endif
 
+#if defined(__AVX512F__)
+// DS41F pp512 hc_mixes: narrow-M, large-N, long-K F16 x F32. Each thread owns a range of src1 columns
+// and runs MR x NR tiles over L2-sized K blocks. A dot's 16 lanes are accumulated in k order whatever
+// the tile shape or thread count, so the output does not depend on nth.
+static bool ggml_cpu_f16_narrow_pp_enabled() {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CPU_F16_NARROW_PP");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return enabled;
+}
+
+template <int MR, int NR>
+static inline void mul_mat_f16_f32_avx512_tile(
+        const ggml_fp16_t * w, const float * x, __m512 * acc_mem, int64_t ne00, int64_t acc_stride,
+        int64_t k0, int64_t k1) {
+    __m512 acc[MR][NR];
+    for (int i = 0; i < MR; ++i) {
+        for (int j = 0; j < NR; ++j) {
+            acc[i][j] = _mm512_load_ps((const float *) (acc_mem + i * acc_stride + j));
+        }
+    }
+    for (int64_t k = k0; k < k1; k += 16) {
+        __m512 vw[MR];
+        for (int i = 0; i < MR; ++i) {
+            vw[i] = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (w + i * ne00 + k)));
+        }
+        for (int j = 0; j < NR; ++j) {
+            const __m512 vx = _mm512_loadu_ps(x + j * ne00 + k);
+            for (int i = 0; i < MR; ++i) {
+                acc[i][j] = _mm512_fmadd_ps(vw[i], vx, acc[i][j]);
+            }
+        }
+    }
+    for (int i = 0; i < MR; ++i) {
+        for (int j = 0; j < NR; ++j) {
+            _mm512_store_ps((float *) (acc_mem + i * acc_stride + j), acc[i][j]);
+        }
+    }
+}
+
+template <int MR, int NR = 6>
+static inline void mul_mat_f16_f32_avx512_cols(
+        int64_t nc, const ggml_fp16_t * w, const float * x, __m512 * acc, int64_t ne00, int64_t acc_stride,
+        int64_t k0, int64_t k1) {
+    int64_t j = 0;
+    for (; j + NR <= nc; j += NR) {
+        mul_mat_f16_f32_avx512_tile<MR, NR>(w, x + j * ne00, acc + j, ne00, acc_stride, k0, k1);
+    }
+    if constexpr (NR > 1) {
+        if (j < nc) {
+            mul_mat_f16_f32_avx512_cols<MR, NR - 1>(nc - j, w, x + j * ne00, acc + j, ne00, acc_stride, k0, k1);
+        }
+    }
+}
+
+static void mul_mat_f16_f32_avx512_narrow(
+        const ggml_fp16_t * w, const float * x, float * y, int64_t ne00, int64_t ne01, size_t dst_stride,
+        int64_t c0, int64_t c1) {
+    constexpr int64_t MAX_M = 32;
+    constexpr int64_t NB    = 12;   // columns per accumulator block
+    constexpr int64_t KB    = 2048; // elements per K block
+    __m512 acc[MAX_M * NB];
+
+    for (int64_t cb = c0; cb < c1; cb += NB) {
+        const int64_t nc = MIN(NB, c1 - cb);
+        for (int64_t i = 0; i < ne01 * NB; ++i) {
+            acc[i] = _mm512_setzero_ps();
+        }
+        for (int64_t k0 = 0; k0 < ne00; k0 += KB) {
+            const int64_t k1 = MIN(k0 + KB, ne00);
+            const float * xc = x + cb * ne00;
+            int64_t r = 0;
+            for (; r + 4 <= ne01; r += 4) {
+                mul_mat_f16_f32_avx512_cols<4>(nc, w + r * ne00, xc, acc + r * NB, ne00, NB, k0, k1);
+            }
+            switch (ne01 - r) {
+                case 3: mul_mat_f16_f32_avx512_cols<3>(nc, w + r * ne00, xc, acc + r * NB, ne00, NB, k0, k1); break;
+                case 2: mul_mat_f16_f32_avx512_cols<2>(nc, w + r * ne00, xc, acc + r * NB, ne00, NB, k0, k1); break;
+                case 1: mul_mat_f16_f32_avx512_cols<1>(nc, w + r * ne00, xc, acc + r * NB, ne00, NB, k0, k1); break;
+                default: break;
+            }
+        }
+        for (int64_t r = 0; r < ne01; ++r) {
+            for (int64_t j = 0; j < nc; ++j) {
+                y[(size_t) (cb + j) * dst_stride + r] = _mm512_reduce_add_ps(acc[r * NB + j]);
+            }
+        }
+    }
+}
+#endif
+
 extern "C" bool ggml_cpu_try_mul_mat_float_avx512(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
 #if defined(__AVX512F__)
     const struct ggml_tensor * src0 = dst->src[0];
@@ -26350,13 +26442,24 @@ extern "C" bool ggml_cpu_try_mul_mat_float_avx512(const struct ggml_compute_para
     const int64_t ne00 = src0->ne[0];
     const int64_t ne01 = src0->ne[1];
     const int64_t ne11 = src1->ne[1];
-    if (ne00 <= 0 || ne01 <= 0 || ne11 <= 0 || (ne00 & 15) != 0 || ne11 > 32) {
+    if (ne00 <= 0 || ne01 <= 0 || ne11 <= 0 || (ne00 & 15) != 0) {
         return false;
     }
 
     const int ith = params->ith;
     const int nth = params->nth;
     const size_t dst_stride = dst->nb[1] / sizeof(float);
+
+    // Case 0: narrow-M large-N F16 x F32 (DS41F hc_mixes pp512), split over src1 columns.
+    if (src0->type == GGML_TYPE_F16 && ne01 <= 32 && ne11 >= 64 && ne00 >= 4096 && ggml_cpu_f16_narrow_pp_enabled()) {
+        mul_mat_f16_f32_avx512_narrow((const ggml_fp16_t *) src0->data, (const float *) src1->data,
+                (float *) dst->data, ne00, ne01, dst_stride,
+                (ne11 * ith) / nth, (ne11 * (ith + 1)) / nth);
+        return true;
+    }
+    if (ne11 > 32) {
+        return false;
+    }
 
     // Case 1: F32 x F32 multi-column shared weight streaming (Q38FN QSA indexer ne11=4/20, DS41F routers).
     if (src0->type == GGML_TYPE_F32 && ne11 >= 2) {
