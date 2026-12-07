@@ -1152,8 +1152,11 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
 
     const int64_t slab_max_ntok = (tA == GGML_TYPE_MXFP4 || tA == GGML_TYPE_NVFP4) ? 32 : 8;
     const char * dyn_env = getenv("GGML_IQK_MMID_PREFILL_DYN");
-    const bool dyn_requested = ids->ne[1] > slab_max_ntok &&
-        (dyn_env == nullptr || atoi(dyn_env) != 0) &&
+    const char * verify_dyn_env = getenv("GGML_IQK_MMID_VERIFY_DYN");
+    const bool verify_dyn = tA == GGML_TYPE_Q8_0 && ids->ne[1] >= 2 && ids->ne[1] <= slab_max_ntok &&
+        verify_dyn_env != nullptr && atoi(verify_dyn_env) != 0;
+    const bool dyn_requested = ((ids->ne[1] > slab_max_ntok &&
+        (dyn_env == nullptr || atoi(dyn_env) != 0)) || verify_dyn) &&
         (size_t) (wc - base) <= params->wsize &&
         params->wsize - (size_t) (wc - base) >= sizeof(std::atomic<int64_t>) &&
         (uintptr_t) wc % alignof(std::atomic<int64_t>) == 0;
@@ -1205,6 +1208,13 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
     if (dyn_requested) {
         const int64_t gran = iqk_mul_mat_moe_row_granularity(tA);
         bool dyn_ok = gran > 0 && ne01 > 0 && ne01 % gran == 0;
+        int n_active_dyn = 0;
+        if (active_experts) {
+            n_active_dyn = active_experts[0];
+        } else {
+            for (int cur_a = 0; cur_a < n_as; ++cur_a) n_active_dyn += matrix_row_counts[cur_a] > 0;
+        }
+        if (verify_dyn && (n_active_dyn < 8 || !dyn_order)) dyn_ok = false;
         for (int k = 0; dyn_ok && k < n_iter; ++k) {
             const int cur_a = expert_at(k);
             const int64_t count = matrix_row_counts[cur_a];
@@ -1219,7 +1229,7 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
             // Keep the full token batch: repacking and kernel batching depend on its size.
             const int64_t tile_gran = ((64 + gran - 1) / gran) * gran;
             const int64_t tile = std::max<int64_t>(tile_gran,
-                    (std::min<int64_t>(256, ne01 / 4) / tile_gran) * tile_gran);
+                    (std::min<int64_t>(verify_dyn ? 128 : 256, ne01 / 4) / tile_gran) * tile_gran);
             const int64_t tiles = (ne01 + tile - 1) / tile;
             int n_work_experts = n_iter;
             if (dyn_order) {
@@ -1302,7 +1312,8 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
     // when the row-exact MTP verify path runs a Q4_K/Q5_K MoE, split the slab units across threads in proportion to
     // each expert's row count instead of equally per active expert. Same row slices, kernels and reduction order,
     // only the thread->slice assignment changes. Every other case keeps the champion's equal-units partition.
-    const bool slab_weighted = slab_ok && (
+    // Short Q8_0 batches stream each weight row once, regardless of token count.
+    const bool slab_weighted = slab_ok && !(tA == GGML_TYPE_Q8_0 && max_cne1 <= 4) && (
         (mmid_rowexact && (tA == GGML_TYPE_Q4_K || tA == GGML_TYPE_Q5_K) && max_cne1 <= ggml_cpu_rowexact_n()) ||
         (iqk_slab_weighted_all_enabled() && ids->ne[1] > 1)
     );
