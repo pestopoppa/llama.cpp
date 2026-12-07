@@ -14,6 +14,7 @@
 #if defined IQK_IMPLEMENT && defined GGML_IQK_FLASH_ATTENTION
 
 #include <cstring>
+#include <cstdlib>
 #include <type_traits>
 #include <vector>
 
@@ -1005,6 +1006,44 @@ struct FlashQKV {
             }
         }
 #ifdef __AVX512F__
+        if constexpr (D == 512 && q_step >= 32 && q_step % 8 == 0 && std::is_same_v<VHelper, HelperQ80>) {
+            const char * e = std::getenv("GGML_IQK_FA_PP_OPT");
+            if (e == nullptr || std::atoi(e) != 0) {
+                // Keep eight rows in registers for the full slab, preserving KV FMA order.
+                for (int i = 0; i < D/F16::block_size; i += 2) {
+                    F16::Data values[k_step][2];
+                    for (int l = 0; l < k_step; ++l) {
+#ifdef __F16C__
+                        const auto b = (const block_q8_0 *)vh.lblock(l) + i/2;
+                        const auto d = F16::set1(_cvtsh_ss(b->d));
+                        values[l][0] = _mm512_mul_ps(d, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)b->qs))));
+                        values[l][1] = _mm512_mul_ps(d, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(b->qs+16)))));
+#else
+                        vh.load(l, i, values[l][0], values[l][1]);
+#endif
+                    }
+                    for (int j = 0; j < q_step; j += 8) {
+                        F16::Data acc[8][2];
+                        for (int r = 0; r < 8; ++r) {
+                            acc[r][0] = F16::load(qkv_cache + D*(j+r) + F16::block_size*i);
+                            acc[r][1] = F16::load(qkv_cache + D*(j+r) + F16::block_size*(i+1));
+                        }
+                        for (int l = 0; l < k_step; ++l) {
+                            for (int r = 0; r < 8; ++r) {
+                                auto p = F16::set1(fms.cache[k_step*(j+r) + l]);
+                                acc[r][0] = F16::fmadd(acc[r][0], values[l][0], p);
+                                acc[r][1] = F16::fmadd(acc[r][1], values[l][1], p);
+                            }
+                        }
+                        for (int r = 0; r < 8; ++r) {
+                            F16::store(qkv_cache + D*(j+r) + F16::block_size*i, acc[r][0]);
+                            F16::store(qkv_cache + D*(j+r) + F16::block_size*(i+1), acc[r][1]);
+                        }
+                    }
+                }
+                return;
+            }
+        }
         if constexpr ((D/F16::block_size)%4 == 0) {
             F16::Data v[16];
             F16::Data vs[4];

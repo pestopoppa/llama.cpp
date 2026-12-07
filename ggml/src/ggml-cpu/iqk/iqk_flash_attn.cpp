@@ -59,6 +59,11 @@ extern "C" unsigned long long iqk_fa_multi_stream_n_calls(void) {
 #include <unordered_set>
 
 namespace {
+inline bool iqk_fa_pp_opt_enabled() {
+    const char * e = std::getenv("GGML_IQK_FA_PP_OPT");
+    return e == nullptr || std::atoi(e) != 0;
+}
+
 inline uint32_t simple_gcd(uint32_t a, uint32_t b) {
     while (a != b) {
         if (a > b) a -= b;
@@ -538,6 +543,31 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi_ms(int type_q, int type_mask, flo
             }
             float norm = S > 0 ? 1/S : 1;
             for (int i = 0; i < Dv; ++i) Racc[i] *= norm;
+        }
+        return true;
+    }
+
+    if (Dk == 512 && Dv == 512 && neq1 >= 32 && neq1 % 32 == 0 &&
+        nek1 >= 512 && int_type_k_in == GGML_TYPE_Q8_0 && int_type_v == GGML_TYPE_Q8_0 &&
+        mask && (neq2*neq3) % nth != 0 && iqk_fa_pp_opt_enabled()) {
+        constexpr int tile_q = 32;
+        const int ntiles = neq1/tile_q;
+        const int64_t nheads = int64_t(neq2)*neq3;
+        // Rotate early/late tile pairs across heads, retaining KV locality and each row's reduction.
+        for (int64_t task = ith; task < nheads*ntiles; task += nth) {
+            const int64_t head = task/ntiles;
+            const int tile = (task % ntiles + head) % ntiles;
+            const int iq1 = tile_q*(tile % 2 == 0 ? tile/2 : ntiles - 1 - tile/2);
+            const int64_t iq2 = head % neq2;
+            const int64_t iq3 = head/neq2;
+            if (!iqk_flash_attn_impl(int_type_k, int_type_v,
+                    Dk, Dv, tile_q, nek1, stride_q, stride_k, stride_v, stride_m, ne1*nb1/sizeof(float),
+                    (const float *)((const char *)q + iq2*nbq2 + iq3*nbq3 + int64_t(iq1)*stride_q),
+                    (const char *)k + iq2/rk2*nbk2 + iq3/rk3*nbk3,
+                    (const char *)v + iq2/rv2*nbv2 + iq3/rv3*nbv3,
+                    (const char *)mask + iq3*mask_nb3 + int64_t(iq1)*stride_m,
+                    sinks ? (const float *)sinks + iq2 : nullptr, 1, scale, softcap,
+                    (float *)((char *)qkv + (iq3*ne2*ne1 + iq2 + iq1*ne1)*nb1), nullptr, nullptr)) return false;
         }
         return true;
     }
