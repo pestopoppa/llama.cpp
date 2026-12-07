@@ -19,8 +19,18 @@
 //
 // KPF-DASC recurrent checkpoint compression (host-only, opt-in)
 //
+// K5: never compress running GDN state. LLAMA_RS_CKPT_COMP is OFF unless explicitly set to bf16|int8 for an offline
+// audit, and even then only the resting plane (rollback slot 0, rows [0, size)) may be quantized. Rows read from a
+// speculative rollback slot (rs_idx > 0: pending seq_rm / tree_accept, or seq_snap_begin) are stored as raw F32.
+//
+// With compression on, each S row is framed as { magic, n_bytes, payload }:
+//   LLAMA_RS_CKPT_MAGIC     - payload is a llama_rs_ckpt_compress_f32 blob
+//   LLAMA_RS_CKPT_MAGIC_RAW - payload is the uncompressed F32 row
+// With compression off there is no framing.
+//
 
 static constexpr uint32_t LLAMA_RS_CKPT_MAGIC = 0x434B5054u; // "CKPT"
+static constexpr uint32_t LLAMA_RS_CKPT_MAGIC_RAW = 0x434B5052u; // "CKPR"
 static constexpr size_t   LLAMA_RS_CKPT_HDR   = 20;
 
 llama_rs_ckpt_comp_mode llama_rs_ckpt_comp_from_env() {
@@ -1371,7 +1381,17 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
                 for (const auto & range : cell_ranges) {
                     for (uint32_t cell = range.first; cell < range.second; ++cell) {
                         const float * src = (const float *) ((const uint8_t *) s_l[il]->data + (size_t) cell * s_size_row);
-                        GGML_ASSERT(llama_rs_ckpt_compress_f32(src, n_floats / row_len, row_len, comp, blob));
+                        // K5: row = rs_idx * size + cell, so row >= size is a speculative rollback slot: never quantize it.
+                        // Fail safe: a row the codec rejects (e.g. non-finite values with int8) is stored raw as well.
+                        const bool is_rollback = cell >= size;
+                        if (is_rollback || !llama_rs_ckpt_compress_f32(src, n_floats / row_len, row_len, comp, blob)) {
+                            const uint32_t magic     = LLAMA_RS_CKPT_MAGIC_RAW;
+                            const uint32_t raw_bytes = (uint32_t) s_size_row;
+                            io.write(&magic,     sizeof(magic));
+                            io.write(&raw_bytes, sizeof(raw_bytes));
+                            io.write_tensor(s_l[il], (size_t) cell * s_size_row, s_size_row);
+                            continue;
+                        }
                         const uint32_t magic      = LLAMA_RS_CKPT_MAGIC;
                         const uint32_t blob_bytes = (uint32_t) blob.size();
                         io.write(&magic,      sizeof(magic));
@@ -1650,6 +1670,14 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
                     uint32_t magic = 0, blob_bytes = 0;
                     io.read(&magic,      sizeof(magic));
                     io.read(&blob_bytes, sizeof(blob_bytes));
+                    if (magic == LLAMA_RS_CKPT_MAGIC_RAW) { // K5: rollback-slot row, stored uncompressed
+                        if (blob_bytes != s_size_row) {
+                            LLAMA_LOG_ERROR("%s: bad raw s checkpoint row (%u bytes instead of %zu, layer %d)\n", __func__, blob_bytes, s_size_row, il);
+                            return false;
+                        }
+                        io.read_tensor(s_l[il], (size_t) (head + cell) * s_size_row, s_size_row);
+                        continue;
+                    }
                     if (magic != LLAMA_RS_CKPT_MAGIC || blob_bytes < LLAMA_RS_CKPT_HDR || blob_bytes > max_bytes) {
                         LLAMA_LOG_ERROR("%s: bad compressed s checkpoint (magic %08x, %u bytes, layer %d)\n", __func__, magic, blob_bytes, il);
                         return false;

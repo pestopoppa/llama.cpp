@@ -769,6 +769,7 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     # KPF-DASC-INT8-CKPT-SMOKE: opt-in BF16/INT8 + DASC sparse GDN recurrent checkpoint compression
     llama_build_and_test(test-kpf-dasc-int8-ckpt.cpp)
     target_include_directories(test-kpf-dasc-int8-ckpt PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    llama_build_and_test(test-gdn-k5-rollback-guard.cpp) # K5: rollback slots are never quantized by LLAMA_RS_CKPT_COMP
     # K27: x86 AVX-512 VNNI Q8_0_4x8 repack GEMV/GEMM correctness & microbench
     llama_build_and_test(test-k27-x86-q8-repack.cpp)
     target_include_directories(test-k27-x86-q8-repack PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cpu)
