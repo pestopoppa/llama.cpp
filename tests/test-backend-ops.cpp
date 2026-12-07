@@ -16682,10 +16682,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n : { 2, 32 }) {
         test_cases.emplace_back(new test_mul_mat_id_served_shape_cpu_tight(GGML_TYPE_IQ3_XXS, GGML_TYPE_F32, 16, 4, false, 256, n, 1024, 1e-7));
     }
-    // Q6_K: Ny < 64 is the direct kernel (exact to accumulation noise, tight bound); Ny >= 64 is
+    // Q6_K: Ny < 64 is the direct kernel on Q8_2_X4 activations (per-32 scales), while the use_ref
+    // oracle quantizes activations to Q8_K (per-256), so the two differ by activation rounding
+    // (NMSE ~2.7e-5; each is ~1.5e-5 from exact FP32) and the CPU bound is 1e-4. Ny >= 64 is
     // the iqk Q6_K -> Q8_0_R8 requantization (per-32 8-bit rescale, a declared bounded
     // approximation of <= 0.5/127 of each 32-block max), held to the default MUL_MAT bound.
-    test_cases.emplace_back(new test_mul_mat_served_shape_cpu_tight(GGML_TYPE_Q6_K, GGML_TYPE_F32, 256, 63, 1024, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, 1e-7));
+    test_cases.emplace_back(new test_mul_mat_served_shape_cpu_tight(GGML_TYPE_Q6_K, GGML_TYPE_F32, 256, 63, 1024, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, 1e-4));
     for (int64_t n : { 64, 256 }) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 256, n, 1024, {1, 1}, {1, 1}));
     }
