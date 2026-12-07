@@ -728,24 +728,30 @@ struct server_slot {
 #ifdef LLAMA_LB7_PROBES
         const int64_t lb7p_t2 = ggml_time_us();
 #endif
-        llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        // the buffers are not zero-filled, an incomplete state must not stay in the cache
+        bool ok = llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.resize_for_overwrite(cur_size_tgt), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE) == cur_size_tgt;
 #ifdef LLAMA_LB7_PROBES
         const int64_t lb7p_t3 = ggml_time_us();
 #endif
-        if (ctx_dft) {
-            llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        if (ok && ctx_dft) {
+            ok = llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.resize_for_overwrite(cur_size_dft), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) == cur_size_dft;
         }
 #ifdef LLAMA_LB7_PROBES
         // UFH14-LB7.1 probe: one line per completed save (idle-slot save or LRU victim save). tgt_us / dft_us wrap
         // the target / draft llama_state_seq_get_data call; the io_write line printed inside each call splits it.
         const int64_t lb7p_t4 = ggml_time_us();
-        SRV_INF("lb7p: save slot=%d n_tok=%d t0_us=%lld bytes_tgt=%zu bytes_dft=%zu size_us=%lld alloc_us=%lld tgt_us=%lld dft_us=%lld ok=1\n",
+        SRV_INF("lb7p: save slot=%d n_tok=%d t0_us=%lld bytes_tgt=%zu bytes_dft=%zu size_us=%lld alloc_us=%lld tgt_us=%lld dft_us=%lld ok=%d\n",
                 id, (int) prompt.tokens.size(), (long long) lb7p_t0, cur_size_tgt, cur_size_dft,
                 (long long) (lb7p_t1 - lb7p_t0), (long long) (lb7p_t2 - lb7p_t1),
-                (long long) (lb7p_t3 - lb7p_t2), (long long) (lb7p_t4 - lb7p_t3));
+                (long long) (lb7p_t3 - lb7p_t2), (long long) (lb7p_t4 - lb7p_t3), (int) ok);
 #endif
 
-        return true;
+        if (!ok) {
+            SLT_ERR(*this, "%s", "failed to save the complete prompt state, dropping the prompt cache entry\n");
+            prompt_cache.erase(cur);
+        }
+
+        return ok;
     }
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens) {
@@ -4236,12 +4242,21 @@ private:
         return n == 0 || ckpt_read(ifs, buf.data(), n, n_read);
     }
 
+    static bool ckpt_read_buf(std::ifstream & ifs, common_state_data & buf, size_t n_avail, size_t & n_read) {
+        uint64_t n = 0;
+        if (!ckpt_read(ifs, &n, sizeof(n), n_read) || n > n_avail - n_read) {
+            return false;
+        }
+        return n == 0 || ckpt_read(ifs, buf.resize_for_overwrite(n), n, n_read);
+    }
+
     static void ckpt_write(std::ofstream & ofs, const void * src, size_t size, size_t & n_written) {
         ofs.write((const char *) src, size);
         n_written += size;
     }
 
-    static void ckpt_write_buf(std::ofstream & ofs, const std::vector<uint8_t> & buf, size_t & n_written) {
+    template <typename T> // std::vector<uint8_t> or common_state_data
+    static void ckpt_write_buf(std::ofstream & ofs, const T & buf, size_t & n_written) {
         const uint64_t n = buf.size();
         ckpt_write(ofs, &n, sizeof(n), n_written);
         if (n > 0) {
@@ -4371,11 +4386,14 @@ private:
     // returns false if the draft state could not be written completely
     bool save_slot_draft(const std::string & filepath, const server_slot & slot, size_t & n_written) const {
         n_written = 0;
-        std::vector<uint8_t> data_dft;
+        common_state_data    data_dft;
         std::vector<uint8_t> data_spec;
         if (ctx_dft != nullptr) {
-            data_dft.resize(llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE));
-            llama_state_seq_get_data_ext(ctx_dft, data_dft.data(), data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+            const size_t n = llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+            if (llama_state_seq_get_data_ext(ctx_dft, data_dft.resize_for_overwrite(n), n, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) != n) {
+                SLT_WRN(slot, "failed to get the draft state for '%s'\n", filepath.c_str());
+                return false;
+            }
         }
         common_speculative_get_state(spec.get(), slot.id, data_spec);
         if (data_dft.empty() && data_spec.empty()) {
@@ -4419,7 +4437,7 @@ private:
         if (!ckpt_read(ifs, &magic, sizeof(magic), n_read) || magic != SLOT_DRAFT_MAGIC) {
             return 0;
         }
-        std::vector<uint8_t> data_dft;
+        common_state_data    data_dft;
         std::vector<uint8_t> data_spec;
         if (!ckpt_read(ifs, &version, sizeof(version), n_read) || version != SLOT_DRAFT_VERSION ||
             !ckpt_read_buf(ifs, data_dft,  n_avail, n_read) ||

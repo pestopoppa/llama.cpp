@@ -724,8 +724,8 @@ struct server_prompt {
 };
 
 struct server_prompt_data {
-    std::vector<uint8_t> main;
-    std::vector<uint8_t> drft;
+    common_state_data main;
+    common_state_data drft;
 
     size_t size() const {
         return main.size() + drft.size();
@@ -736,15 +736,8 @@ struct server_prompt_cache_state {
     server_prompt prompt;
     server_prompt_data data;
 
-    size_t size() const {
-        size_t res = data.size();
-
-        for (const auto & ckpt : prompt.checkpoints) {
-            res += ckpt.size();
-        }
-
-        return res;
-    }
+    // bytes held by this entry, including the buffers it shares with other entries
+    size_t size() const;
 };
 
 struct server_prompt_cache {
@@ -764,11 +757,15 @@ struct server_prompt_cache {
     // PFXC-A2: copy-load threshold (absolute LCP tokens) for entries rejected by the f_keep >= 0.25 rule, 0 = off
     int32_t copy_min_lcp = 0;
 
+    // bytes held by the cache: a buffer shared by several entries is counted once
     size_t size() const;
 
     size_t n_tokens() const;
 
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
+
+    // drop an entry returned by alloc(), e.g. because its state could not be written completely
+    void erase(const server_prompt_cache_state * state);
 
     bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_main, llama_context * ctx_drft, int32_t id_slot);
 

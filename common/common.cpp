@@ -2177,6 +2177,44 @@ bool common_prompt_batch_decode(
     return true;
 }
 
+common_state_data::common_state_data(const std::vector<uint8_t> & src) {
+    if (!src.empty()) {
+        memcpy(resize_for_overwrite(src.size()), src.data(), src.size());
+    }
+}
+
+uint8_t * common_state_data::resize_for_overwrite(size_t n_new) {
+    if (shared() || n_new > cap) {
+        // the contents are not preserved, so release the old buffer first
+        buf.reset();
+        n   = 0;
+        cap = 0;
+
+        buf.reset(new uint8_t[n_new]); // default-initialized, i.e. no zero-fill
+        cap = n_new;
+    }
+    n = n_new;
+
+    return buf.get();
+}
+
+void common_state_data::truncate(size_t n_new) {
+    GGML_ASSERT(n_new <= n && !shared());
+    n = n_new;
+}
+
+void common_state_data::clear() {
+    if (shared()) {
+        buf.reset();
+        cap = 0;
+    }
+    n = 0;
+}
+
+bool operator==(const common_state_data & a, const common_state_data & b) {
+    return a.size() == b.size() && (a.data() == b.data() || a.empty() || memcmp(a.data(), b.data(), a.size()) == 0);
+}
+
 size_t common_prompt_checkpoint::size() const {
     return data_tgt.size() + data_dft.size() + data_spec.size();
 }
@@ -2220,20 +2258,19 @@ bool common_spec_reuse_checkpoint_buf() {
     return v == 1;
 }
 
-static void common_ckpt_save(std::vector<uint8_t> & buf, llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    if (common_spec_reuse_checkpoint_buf() && !buf.empty()) {
-        const size_t n = llama_state_seq_get_data_ext(ctx, buf.data(), buf.size(), seq_id, flags);
-        if (n > 0 && n <= buf.size()) {
-            buf.resize(n);
+static void common_ckpt_save(common_state_data & buf, llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if (common_spec_reuse_checkpoint_buf() && !buf.empty() && !buf.shared()) {
+        const size_t n_max = buf.size();
+        const size_t n = llama_state_seq_get_data_ext(ctx, buf.resize_for_overwrite(n_max), n_max, seq_id, flags);
+        if (n > 0 && n <= n_max) {
+            buf.truncate(n);
             return;
         }
     }
 
     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
 
-    buf.resize(ckpt_size);
-
-    const size_t n = llama_state_seq_get_data_ext(ctx, buf.data(), ckpt_size, seq_id, flags);
+    const size_t n = llama_state_seq_get_data_ext(ctx, buf.resize_for_overwrite(ckpt_size), ckpt_size, seq_id, flags);
     if (n != ckpt_size) {
         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
     }
