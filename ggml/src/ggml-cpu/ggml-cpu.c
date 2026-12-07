@@ -1753,7 +1753,7 @@ static bool ggml_cpu_f32_ksplit_shape(const struct ggml_tensor * dst, int nth) {
     const struct ggml_tensor * src1 = dst->src[1];
     return enabled && nth >= 8 &&
         src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
-        src0->ne[0] >= 2048 && src0->ne[1] <= 16 && src1->ne[1] <= 8 &&
+        src0->ne[0] >= 2048 && src0->ne[1] <= 16 && src0->ne[0] * src0->ne[1] >= 16384 && src1->ne[1] <= 8 &&
         src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
         ggml_is_contiguous(src0) && ggml_is_contiguous(src1);
 #else
