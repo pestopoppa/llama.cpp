@@ -1738,8 +1738,8 @@ long long ggml_cpu_router_bf16_count(void) {
 }
 
 // Narrow-M large-K F32 x F32 MUL_MAT: split K over the whole team instead of the (few) rows.
-// GGML_CPU_F32_KSPLIT_MM, default ON, =0 disables. Each (row, col) dot has its own accumulator
-// and the same order for any ne01/ne11, so batched columns stay bit-equal to ne11 == 1 (rowexact).
+// GGML_CPU_F32_KSPLIT_MM, default OFF (=1 enables). Adds a team barrier that regresses Q38FN tg64
+// (-3%) and shifts greedy SHAs on hc_inject [10240,4] without net 3-node pp4 gain.
 #define GGML_CPU_F32_KSPLIT_SLOT 128 // floats per thread: 16 rows * 8 cols
 
 static bool ggml_cpu_f32_ksplit_shape(const struct ggml_tensor * dst, int nth) {
@@ -1747,7 +1747,7 @@ static bool ggml_cpu_f32_ksplit_shape(const struct ggml_tensor * dst, int nth) {
     static int enabled = -1;
     if (enabled < 0) {
         const char * e = getenv("GGML_CPU_F32_KSPLIT_MM");
-        enabled = (e == NULL || atoi(e) != 0) ? 1 : 0;
+        enabled = (e != NULL && atoi(e) != 0) ? 1 : 0;
     }
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
