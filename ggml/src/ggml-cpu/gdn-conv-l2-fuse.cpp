@@ -8,6 +8,7 @@
 #include "ggml-cpu.h"
 #include "ggml.h"
 #include "vec.h"
+#include "ops.h"
 
 #include <atomic>
 #include <cmath>
@@ -43,6 +44,7 @@ struct gdn_fuse_plan {
     int64_t qk;       // (Hq+Hk)*D
     int64_t nvc;      // V chunks per (t,s)
     float eps_q, eps_k;
+    bool staged;
 };
 
 static bool ranges_overlap(const ggml_tensor * a, const ggml_tensor * b) {
@@ -68,7 +70,7 @@ static bool gdn_fuse_match(
     for (const ggml_tensor * t : {conv, silu, lq, lk}) {
         if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) return false;
     }
-    // conv/silu/views must be fully consumed here: their full data is never produced
+    // Only normalized Q/K and the SILU V tail are guaranteed to be produced.
     for (const ggml_tensor * t : {conv, silu, vq, vk}) {
         if (t->flags & GGML_TENSOR_FLAG_OUTPUT) return false;
     }
@@ -101,9 +103,16 @@ static bool gdn_fuse_match(
     if (!(p.eps_q >= 0.0f) || !(p.eps_k >= 0.0f)) return false;
     p.nvc = (p.nr - p.qk + CHUNK - 1)/CHUNK;
 
-    // outputs must not alias the conv input (allocator may reuse a dead sx buffer)
+    // The allocator can reuse the dead conv input for the normalization outputs.
+    p.staged = false;
     for (const ggml_tensor * o : {silu, lq, lk}) {
-        if (!o->data || ranges_overlap(o, sx) || ranges_overlap(o, w)) return false;
+        if (!o->data || ranges_overlap(o, w)) return false;
+        p.staged = p.staged || ranges_overlap(o, sx);
+    }
+    if (p.staged) {
+        if (!conv->data || ranges_overlap(conv, sx) || ranges_overlap(conv, w) ||
+            ranges_overlap(conv, lq) || ranges_overlap(conv, lk)) return false;
+        if (ranges_overlap(conv, silu) && conv->data != silu->data) return false;
     }
 
     // O(1) use-count verified above: conv(1)==silu, vq(1)==lq, vk(1)==lk.
@@ -125,6 +134,11 @@ static bool gdn_fuse_match(
 }
 
 static inline void conv_range(const gdn_fuse_plan & p, int64_t s, int64_t t, int64_t ch0, int64_t n, float * out) {
+    if (p.staged) {
+        const float * src = (const float *) p.conv->data + (s*p.T + t)*p.nr + ch0;
+        memcpy(out, src, n*sizeof(float));
+        return;
+    }
     const ggml_tensor * sx = p.conv->src[0]; const ggml_tensor * w = p.conv->src[1];
     const float * sp = (const float *) ((const char *) sx->data + s*sx->nb[2] + ch0*sx->nb[1]) + t;
     const float * cp = (const float *) ((const char *) w->data + ch0*w->nb[1]);
@@ -255,7 +269,13 @@ static void conv_range_t4(const gdn_fuse_plan & p, int64_t s, int64_t t, int64_t
 }
 #endif
 
-static void gdn_fuse_run(const gdn_fuse_plan & p, int ith, int nth) {
+static void gdn_fuse_run(const gdn_fuse_plan & p, const ggml_compute_params * params) {
+    const int ith = params->ith, nth = params->nth;
+    if (p.staged) {
+        ggml_compute_forward_ssm_conv(params, const_cast<ggml_tensor *>(p.conv));
+        // All input reads must finish before the normalization outputs reuse its storage.
+        ggml_barrier(params->threadpool);
+    }
     const int64_t H = p.Hq + p.Hk;
     const int64_t per = H + p.nvc;
     bool tiled = false;
@@ -267,7 +287,7 @@ static void gdn_fuse_run(const gdn_fuse_plan & p, int ith, int nth) {
         t4 = (e == nullptr || strcmp(e, "0") != 0);
         t4_flag.store(t4, std::memory_order_relaxed);
     }
-    tiled = p.nc == 4 && p.T >= 4 && t4;
+    tiled = !p.staged && p.nc == 4 && p.T >= 4 && t4;
 #endif
     const int64_t blocks = tiled ? (p.T + 3)/4 : p.T;
     const int64_t total = p.S*blocks*per;
@@ -349,6 +369,6 @@ extern "C" int ggml_cpu_try_fuse_gdn_conv_l2(
                 (long long) p.nr, (long long) p.T, (long long) p.S, (long long) p.D,
                 (long long) p.Hq, (long long) p.Hk, (long long) p.nc);
     }
-    gdn_fuse_run(p, params->ith, params->nth);
+    gdn_fuse_run(p, params);
     return 5;
 }
