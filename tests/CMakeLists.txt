@@ -179,6 +179,7 @@ endif ()
 
 llama_build_and_test(test-dflash-dev-select.cpp)
 llama_build_and_test(test-ngram-simple-index.cpp)
+llama_build_and_test(test-spec-suffix-v5.cpp)
 llama_build_and_test(test-i8gemm-asm-dispatch.cpp) # Wave 32A AITER i8gemm: BpreShuffle map, selector, kernargs (no GPU)
 llama_build(test-multiseq-ubatch.cpp)
 llama_build(test-recurrent-state-rollback.cpp get-model.cpp)

@@ -3,6 +3,8 @@
 #include "llama.h"
 #include "common.h"
 
+#include <unordered_map>
+
 struct common_speculative;
 
 struct common_speculative_token_dist {
@@ -174,3 +176,29 @@ private:
 using common_speculative_init_result_ptr = std::unique_ptr<common_speculative_init_result>;
 
 common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt);
+
+// Exact longest repeated suffix; end is an inclusive position in history.
+// Synchronization checks the supplied history and rebuilds after edits or truncation.
+struct common_speculative_suffix_v5 {
+    void reset();
+    void sync(const llama_tokens & prompt, llama_token last);
+    void draft(int32_t n_max, llama_tokens & result, size_t min_match = 2) const;
+
+    size_t match_length() const { return match_len; }
+    size_t match_end() const { return match_pos; }
+
+private:
+    struct state {
+        size_t len = 0;
+        int32_t link = -1;
+        size_t end = 0;
+        std::unordered_map<llama_token, int32_t> next;
+    };
+    void append(llama_token token);
+
+    llama_tokens history;
+    std::vector<state> states;
+    int32_t tail = 0;
+    size_t match_len = 0;
+    size_t match_pos = 0;
+};

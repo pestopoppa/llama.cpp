@@ -41,6 +41,7 @@
 static constexpr uint32_t SPEC_TREE_MAX_SEQS = 32;
 
 const std::map<std::string, common_speculative_type> common_speculative_type_from_name_map = {
+    {"suffix-v5",     COMMON_SPECULATIVE_TYPE_SUFFIX_V5},
     {"none",          COMMON_SPECULATIVE_TYPE_NONE},
     {"draft-simple",  COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE},
     {"draft-eagle3",  COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3},
@@ -3604,6 +3605,124 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 };
 
+void common_speculative_suffix_v5::reset() {
+    history.clear();
+    states.clear();
+    states.emplace_back();
+    tail = 0;
+    match_len = 0;
+    match_pos = 0;
+}
+
+void common_speculative_suffix_v5::append(llama_token token) {
+    const size_t pos = history.size();
+    const int32_t cur = (int32_t) states.size();
+    states.emplace_back();
+    states[cur].len = states[tail].len + 1;
+    states[cur].end = pos;
+    int32_t p = tail;
+    while (p >= 0 && states[p].next.count(token) == 0) {
+        states[p].next[token] = cur;
+        p = states[p].link;
+    }
+    if (p < 0) {
+        states[cur].link = 0;
+    } else {
+        const int32_t q = states[p].next.at(token);
+        if (states[p].len + 1 == states[q].len) {
+            states[cur].link = q;
+        } else {
+            const int32_t clone = (int32_t) states.size();
+            // Copy before emplacing: growth can invalidate references into states.
+            state copy = states[q];
+            copy.len = states[p].len + 1;
+            states.push_back(std::move(copy));
+            while (p >= 0) {
+                auto it = states[p].next.find(token);
+                if (it == states[p].next.end() || it->second != q) {
+                    break;
+                }
+                it->second = clone;
+                p = states[p].link;
+            }
+            states[q].link = states[cur].link = clone;
+        }
+    }
+    // The suffix link is the longest suffix with an earlier occurrence.
+    const int32_t suffix = states[cur].link;
+    match_len = states[suffix].len;
+    match_pos = states[suffix].end;
+    // Capture the previous occurrence before marking the current suffixes.
+    // Updating end positions costs O(number of suffix links), separately from drafting.
+    for (p = suffix; p > 0; p = states[p].link) {
+        states[p].end = pos;
+    }
+    tail = cur;
+    history.push_back(token);
+}
+
+void common_speculative_suffix_v5::sync(const llama_tokens & prompt, llama_token last) {
+    const size_t size = prompt.size() + 1;
+    if (states.empty()) {
+        reset();
+    }
+    const size_t common = std::min(history.size(), prompt.size());
+    const bool prefix = history.size() <= size &&
+        std::equal(history.begin(), history.begin() + common, prompt.begin()) &&
+        (history.size() <= prompt.size() || history.back() == last);
+    if (!prefix) {
+        reset();
+    }
+    while (history.size() < prompt.size()) {
+        append(prompt[history.size()]);
+    }
+    if (history.size() < size) {
+        append(last);
+    }
+}
+
+void common_speculative_suffix_v5::draft(int32_t n_max, llama_tokens & result, size_t min_match) const {
+    result.clear();
+    if (n_max <= 0 || match_len < std::max<size_t>(2, min_match)) {
+        return;
+    }
+    const size_t start = match_pos + 1;
+    const size_t count = std::min<size_t>((size_t) n_max, history.size() - start);
+    result.insert(result.end(), history.begin() + start, history.begin() + start + count);
+}
+
+struct common_speculative_impl_suffix_v5 : public common_speculative_impl {
+    int32_t n_max;
+    std::vector<common_speculative_suffix_v5> cursors;
+
+    common_speculative_impl_suffix_v5(const common_params_speculative & params, uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_SUFFIX_V5, n_seq)
+        , n_max(params.draft.n_max)
+        , cursors(n_seq) {}
+
+    void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
+        cursors[seq_id].reset();
+    }
+
+    bool process(const llama_batch & /*batch*/) override { return true; }
+    bool need_embd() const override { return false; }
+    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {}
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        for (size_t i = 0; i < dparams.size(); ++i) {
+            auto & dp = dparams[i];
+            if (!dp.drafting) {
+                continue;
+            }
+            cursors[i].sync(*dp.prompt, dp.id_last);
+            cursors[i].draft(dp.n_max >= 0 ? std::min(n_max, dp.n_max) : n_max, *dp.result);
+            if (dp.dists) {
+                dp.dists->clear();
+            }
+        }
+    }
+};
+
 // state of self-speculation (simple implementation, not ngram-map)
 struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     common_params_speculative_ngram_map params;
@@ -4112,6 +4231,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:     return "draft-mtp";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:  return "draft-dflash";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:  return "draft-dspark";
+        case COMMON_SPECULATIVE_TYPE_SUFFIX_V5:     return "suffix-v5";
         case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:  return "ngram-simple";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:   return "ngram-map-k";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V: return "ngram-map-k4v";
@@ -4162,6 +4282,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
 
     for (const auto type : spec->types) {
         switch (type) {
+            case COMMON_SPECULATIVE_TYPE_SUFFIX_V5:
             case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
             case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
@@ -4420,10 +4541,13 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         bool has_ngram_mod     = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_NGRAM_MOD));
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 12);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
+        if (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_SUFFIX_V5)) {
+            configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_SUFFIX_V5, params));
+        }
         if (has_ngram_simple) {
             // This implementation can guess a lot of tokens without any draft model.
             configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE, params));
@@ -4465,6 +4589,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
 
     for (const common_speculative_config & config : configs) {
         switch (config.type) {
+            case COMMON_SPECULATIVE_TYPE_SUFFIX_V5: {
+                impls.push_back(std::make_unique<common_speculative_impl_suffix_v5>(config.params, n_seq));
+                break;
+            }
             case COMMON_SPECULATIVE_TYPE_NONE:
                 break;
             case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE: {
