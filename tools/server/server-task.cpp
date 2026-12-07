@@ -1944,7 +1944,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 #ifdef LLAMA_LB7_PROBES
     // UFH14-LB7.1 probe: one line per load. scan_us = LCP scan over the cached entries; tgt_us / dft_us wrap the
     // target / draft llama_state_seq_set_data call (the io_read line printed inside each call splits it);
-    // free_tgt_us / free_dft_us = releasing each restored host copy (they run in this order: scan, tgt, free_tgt, dft, free_dft).
+    // free_tgt_us / free_dft_us = releasing each restored host copy (they run in this order: scan, tgt, dft, free_tgt, free_dft).
     const int64_t lb7p_t0      = ggml_time_us();
     const size_t  lb7p_n_states = states.size();
     int64_t lb7p_t_scan = 0, lb7p_tgt_us = 0, lb7p_dft_us = 0, lb7p_free_tgt_us = 0, lb7p_free_dft_us = 0;
@@ -2037,13 +2037,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 return false;
             }
 
-            if (!copy_load) {
-                data.clear();
-                data.shrink_to_fit();
-            }
-#ifdef LLAMA_LB7_PROBES
-            lb7p_free_tgt_us = ggml_time_us() - lb7p_tb;
-#endif
+            // keep the buffer until the draft is restored too: if that fails, the entry stays in the cache and must remain
+            // loadable (an emptied buffer would "restore" 0 of 0 bytes on the next attempt and pass as a success)
         }
 
         {
@@ -2070,20 +2065,26 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
                     return false;
                 }
-
-                if (!copy_load) {
-                    data.clear();
-                    data.shrink_to_fit();
-                }
-#ifdef LLAMA_LB7_PROBES
-                lb7p_free_dft_us = ggml_time_us() - lb7p_tb;
-#endif
             }
         }
 
         if (copy_load) {
             prompt = it_best->prompt.clone();
         } else {
+            // both contexts are restored - release the host copies
+#ifdef LLAMA_LB7_PROBES
+            const int64_t lb7p_tc = ggml_time_us();
+#endif
+            std::vector<uint8_t>().swap(it_best->data.main);
+#ifdef LLAMA_LB7_PROBES
+            const int64_t lb7p_td = ggml_time_us();
+            lb7p_free_tgt_us = lb7p_td - lb7p_tc;
+#endif
+            std::vector<uint8_t>().swap(it_best->data.drft);
+#ifdef LLAMA_LB7_PROBES
+            lb7p_free_dft_us = ggml_time_us() - lb7p_td;
+#endif
+
             prompt = std::move(it_best->prompt);
 
             states.erase(it_best);
