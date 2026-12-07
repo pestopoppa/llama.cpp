@@ -781,6 +781,14 @@ struct server_slot {
 
     common_sampler_ptr smpl;
 
+    // HARNESS-PHASE-SAMPLER-SEAM-1: the sampler's temperature at the start of this decode round. An accept can switch
+    // the phase mid-round, but the round's verify mode (serial / batched / greedy) must not change under it.
+    float temp_round = 0.0f;
+
+    float sampling_temp() const {
+        return common_sampler_phase_enabled(smpl.get()) ? temp_round : task->params.sampling.temp;
+    }
+
     llama_token sampled; // in speculative mode, this is the last accepted token
 
     // stats
@@ -903,13 +911,26 @@ struct server_slot {
 
         int n_text = 0;
 
+        const bool phase = common_sampler_phase_enabled(smpl.get());
+        llama_tokens phase_prompt;
+
         for (int i = 0; i < (int) prompt.tokens.size(); i++) {
             const llama_token id = prompt.tokens[i];
+
+            if (phase) {
+                phase_prompt.push_back(id);
+            }
 
             if (id != LLAMA_TOKEN_NULL) {
                 common_sampler_accept(smpl.get(), id, false);
                 n_text++;
             }
+        }
+
+        if (phase) {
+            common_sampler_phase_init(smpl.get(), phase_prompt);
+            SLT_DBG(*this, "phase sampler: in_think = %d, temp = %.3f\n",
+                    common_sampler_phase_in_think(smpl.get()), (double) common_sampler_get_temp(smpl.get()));
         }
 
         SLT_TRC(*this, "init sampler, took %0.2f ms, tokens: text = %d, total = %d\n",
@@ -1192,6 +1213,13 @@ struct server_slot {
             timings.tree_rrs_rounds  = n_tree_rrs_rounds;
             timings.tree_rrs_noq     = n_tree_rrs_noq;
             timings.tree_rrs_alt     = n_tree_rrs_alt;
+        }
+
+        if (common_sampler_phase_enabled(smpl.get())) {
+            timings.phase_enabled     = true;
+            timings.phase_in_think    = common_sampler_phase_in_think(smpl.get());
+            timings.phase_transitions = common_sampler_phase_n_transitions(smpl.get());
+            timings.phase_temperature = common_sampler_get_temp(smpl.get());
         }
 
         if (fork_enabled) {
@@ -5418,12 +5446,12 @@ private:
 
         // INF-70 E2a: LLAMA_SPEC_EXACT=serial opens the serial path to every drafter at temp 0. It never
         // decodes a rejected token, so it needs no rollback and works on every seq_rm type.
-        if (spec_exact == SPEC_EXACT_SERIAL && slot.task->params.sampling.temp <= 0.0f) {
+        if (spec_exact == SPEC_EXACT_SERIAL && slot.sampling_temp() <= 0.0f) {
             return true;
         }
 
         if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
-                slot.task->params.sampling.temp > 0.0f) {
+                slot.sampling_temp() > 0.0f) {
             return false;
         }
 
@@ -5545,6 +5573,10 @@ private:
                 return;
             }
 
+            if (slot.smpl) {
+                slot.temp_round = common_sampler_get_temp(slot.smpl.get());
+            }
+
             // check if we can batch this slot with the previous one
             if (!slot_batched) {
                 slot_batched = &slot;
@@ -5599,7 +5631,7 @@ private:
                             /* .result   = */ &slot.spec_draft,
                             /* .dists    = */ &slot.spec_dists,
                             /* .result_p = */ spec_conf_budget > 0 ? &slot.spec_draft_p : nullptr,
-                            /* .temperature = */ slot.task->params.sampling.temp,
+                            /* .temperature = */ slot.sampling_temp(),
                             /* .seed     = */ common_sampler_get_seed(slot.smpl.get()),
                         };
 
@@ -6476,7 +6508,7 @@ private:
             const char * e = getenv("LLAMA_DEVICE_ACCEPT");
             return e == nullptr || e[0] != '0';   // C17: default ON (=0 disables)
         }();
-        return (zos2.greedy_fast || dev_accept) && slot.task->params.sampling.temp <= 0.0f &&
+        return (zos2.greedy_fast || dev_accept) && slot.sampling_temp() <= 0.0f &&
                slot.task->params.sampling.n_probs == 0 && !common_spec_pit_diag_enabled();
     }
 
@@ -6506,7 +6538,7 @@ private:
                     &n_zos2_gf_fast, &n_zos2_gf_fallback);
         }
 
-        return can_rollback && slot.task->params.sampling.temp > 0.0f &&
+        return can_rollback && slot.sampling_temp() > 0.0f &&
                     slot.spec_dists.size() == slot.spec_draft.size()
             ? common_sampler_sample_and_accept_n(
                     slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft, slot.spec_dists,
@@ -6575,13 +6607,17 @@ private:
         if (cfg == 0 || (slot.spec_tree_seq0 < 0 && !slot.spec_tree_batch) || !slot.task) {
             return 0;
         }
+        // HARNESS-PHASE-SAMPLER-SEAM-1: the tree walk cannot stop at a phase switch
+        if (common_sampler_phase_enabled(slot.smpl.get())) {
+            return 0;
+        }
         // [AK-DTREE-2] the batch accept commits the greedy path, so constrained sampling stays on the chain
         if (slot.spec_tree_batch && !slot.task->params.sampling.grammar.grammar.empty()) {
             return 0;
         }
         // SPEC-DTREE-DICE V2: LLAMA_DTREE_SAMPLED=1 lifts the T > 0 guard (spec_tree_resolve walks the target's own
         // samples through the tree; grammar stays excluded above, probabilities / exact modes stay excluded here)
-        const bool t_ok = slot.task->params.sampling.temp <= 0.0f || common_dtree_sampled_enabled();
+        const bool t_ok = slot.sampling_temp() <= 0.0f || common_dtree_sampled_enabled();
         if (!t_ok || slot.task->params.sampling.n_probs > 0 ||
             spec_exact != SPEC_EXACT_OFF || use_serial_speculative_verify(slot) ||
             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
@@ -6652,7 +6688,7 @@ private:
                 // DTREE-DEVICE-TREE-ACCEPT: device picks only for a provably greedy sampler (else host scan, unchanged)
                 dev_ok = common_sampler_device_greedy_eligible(slot.smpl.get());
                 int32_t best_by_arm[common_dtree_auto::N_ARMS] = { 0, 0, 0 };
-                if (slot.task->params.sampling.temp > 0.0f && common_dtree_sampled_enabled()) {
+                if (slot.sampling_temp() > 0.0f && common_dtree_sampled_enabled()) {
                     // SPEC-DTREE-DICE V2: replay the accept pass on a clone of the slot's sampler (same RNG state, or
                     // the (seed, position) keyed draw with --rng-poskey), so the winner chosen here is exactly the path
                     // the unchanged accept pass below walks with the real sampler: it draws the same samples on the
@@ -7103,6 +7139,12 @@ private:
                 break;
             }
 
+            // phase switch: the remaining draft was proposed for the old phase (the first sample, taken by
+            // post_decode, is also this sampler's last accepted token at i == 0)
+            if (common_sampler_phase_switched(slot.smpl.get())) {
+                break;
+            }
+
             // The sampled token matched draft[i]. Decode it alone to obtain the
             // logits for the next verification step with vanilla reduction order.
             serial_batch.clear();
@@ -7540,7 +7582,7 @@ private:
                         slot.spec_tree_rrs_dists.clear();
                         slot.smpl = std::move(slot.spec_tree_rrs_smpl);
                     } else {
-                    accepted = can_rollback && slot.task->params.sampling.temp > 0.0f &&
+                    accepted = can_rollback && slot.sampling_temp() > 0.0f &&
                                     slot.spec_dists.size() == slot.spec_draft.size()
                         ? common_sampler_sample_and_accept_n(
                                 slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft, slot.spec_dists,
@@ -8036,6 +8078,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     meta->slot_n_ctx,
                     meta->logit_bias_eog,
                     data);
+            common_params_sampling_phase_from_json(task.params.sampling, data, llama_vocab_n_tokens(ctx_server.vocab));
 
             task.params.message_spans = task.tokens.find_message_spans(delimiters);
 

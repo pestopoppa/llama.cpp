@@ -4,6 +4,8 @@
 
 #include "common.h"
 
+#include "nlohmann/json_fwd.hpp"
+
 #include <string>
 #include <vector>
 
@@ -46,6 +48,33 @@ void common_sampler_free(struct common_sampler * gsmpl);
 void                    common_sampler_accept(struct common_sampler * gsmpl, llama_token token, bool is_generated);
 void                    common_sampler_reset (struct common_sampler * gsmpl);
 struct common_sampler * common_sampler_clone (struct common_sampler * gsmpl);
+
+// HARNESS-PHASE-SAMPLER-SEAM-1: think / answer phase temperatures (common_params_sampling::has_phase_temperature()).
+//
+// The phase is part of the sampler state, so clones, checkpoint restores and replays carry it. common_sampler_accept
+// steps it on every generated token; the functions that verify a draft stop right after a token that switches the
+// phase, so no later row is sampled into the result and the RNG / penalties / grammar never see a discarded token.
+// Not applied by common_sampler_tree_accept: callers must not use it with phase temperatures.
+
+// read thinking_temperature, answer_temperature, think_open_token_ids, think_close_token_ids and prompt_in_think from
+// a request body; absent / null fields keep their value. Throws std::invalid_argument on a malformed field.
+void common_params_sampling_phase_from_json(struct common_params_sampling & params, const nlohmann::ordered_json & data, int32_t n_vocab);
+
+// set the initial phase from the prompt (or params.prompt_in_think) and apply its temperature; no-op when disabled
+void common_sampler_phase_init(struct common_sampler * gsmpl, const llama_tokens & prompt);
+
+// advance the phase over one generated token; true when the token switched it (called by common_sampler_accept)
+bool common_sampler_phase_step(struct common_sampler * gsmpl, llama_token token);
+
+bool    common_sampler_phase_enabled      (const struct common_sampler * gsmpl);
+bool    common_sampler_phase_in_think     (const struct common_sampler * gsmpl);
+bool    common_sampler_phase_switched     (const struct common_sampler * gsmpl); // by the last accepted token
+int32_t common_sampler_phase_n_transitions(const struct common_sampler * gsmpl);
+
+// live temperature. Setting it keeps all other sampler state, and needs a sampler created with phase temperatures
+// and a temperature stage in its chain (returns false otherwise)
+float common_sampler_get_temp(const struct common_sampler * gsmpl);
+bool  common_sampler_set_temp(struct common_sampler * gsmpl, float temp);
 
 // arguments can be nullptr to skip printing
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl);
