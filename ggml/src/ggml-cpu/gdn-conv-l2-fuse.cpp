@@ -405,7 +405,8 @@ extern "C" void ggml_cpu_gdn_conv_2src_setup(ggml_cgraph * g, int enable) {
         return;
     }
     const char * env = getenv("GGML_CPU_GDN_CONV_2SRC");
-    if (!gdn_fuse_enabled() || (env && env[0] && atoi(env) == 0)) return;
+    // Default OFF (=1 opts in): Chain #138 bisect showed multi-slot rollback SHA drift on Qwen4/Q38FN MTP.
+    if (!gdn_fuse_enabled() || !env || !env[0] || atoi(env) == 0) return;
 
     static thread_local std::vector<gdn_2src_cand> cands;
     cands.clear();
