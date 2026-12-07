@@ -133,6 +133,196 @@ static bool gdn_fuse_match(
     return true;
 }
 
+static constexpr int GDN_CONV_2SRC = 1 << 23; // graph-compute lifetime, SSM_CONV anchor
+
+struct gdn_2src_plan {
+    ggml_tensor * concat = nullptr, * tail = nullptr, * cont = nullptr, * copy = nullptr;
+    const ggml_tensor * old = nullptr, * cur = nullptr;
+    const char * state = nullptr;
+};
+
+static bool gdn_2src_match(const ggml_cgraph * g, int n, const gdn_fuse_plan & p, gdn_2src_plan & a) {
+    a.concat = const_cast<ggml_tensor *>(p.conv->src[0]);
+    const auto * c = a.concat;
+    if (p.S != 1 || p.nc != 4 || p.T < 1 || p.T > 4 || c->op != GGML_OP_CONCAT ||
+        ggml_get_op_params_i32(c, 0) != 0 || !ggml_is_contiguous(c) ||
+        (c->flags & GGML_TENSOR_FLAG_OUTPUT)) return false;
+    a.old = c->src[0]; a.cur = c->src[1];
+    if (!a.old || !a.cur || a.old->type != GGML_TYPE_F32 || a.cur->type != GGML_TYPE_F32 ||
+        !a.old->data || !a.cur->data || !ggml_is_contiguous(a.old) ||
+        a.old->ne[0] != 3 || a.old->ne[1] != p.nr || a.old->ne[2] != 1 || a.old->ne[3] != 1 ||
+        a.cur->ne[0] != p.T || a.cur->ne[1] != p.nr || a.cur->ne[2] != 1 || a.cur->ne[3] != 1 ||
+        a.cur->nb[0] % sizeof(float) || a.cur->nb[1] % sizeof(float)) return false;
+    a.state = (const char *) a.old->data;
+    const auto * rows = a.old->view_src;
+    if (c->flags & GGML_CPU_TFLAG_CONV_FWD) {
+        if (!rows || rows->op != GGML_OP_GET_ROWS || !rows->src[0] || !rows->src[1] ||
+            !rows->src[1]->data || rows->src[1]->type != GGML_TYPE_I32) return false;
+        const auto * cache = rows->src[0];
+        const int32_t idx = *(const int32_t *) rows->src[1]->data;
+        if (idx < 0 || idx >= cache->ne[1] || cache->ne[0] != 3*p.nr || !cache->data) return false;
+        a.state = (const char *) cache->data + idx*cache->nb[1];
+    }
+    if (rows && rows->op == GGML_OP_GET_ROWS) {
+        const auto * index = rows->src[1];
+        if (!index || index->op != GGML_OP_NONE || !index->data) return false;
+        for (int i = 0; i < n; ++i) {
+            const auto * x = g->nodes[i];
+            if (!ggml_op_is_empty(x->op) && x->data && ranges_overlap(x, index)) return false;
+        }
+    }
+    int start = -1, cont_pos = -1, copy_pos = -1;
+    // Enumerate all edges, including metadata aliases, rather than relying on a local window.
+    for (int i = 0; i < g->n_nodes; ++i) {
+        auto * x = g->nodes[i];
+        if (x == c) start = i;
+        for (auto * src : x->src) if (src == c && x != p.conv) {
+            if (a.tail || x->op != GGML_OP_VIEW || x->view_src != c ||
+                x->view_offs != p.T*sizeof(float) || x->ne[0] != 3 || x->ne[1] != p.nr ||
+                x->ne[2] != 1 || x->ne[3] != 1 || x->nb[0] != sizeof(float) ||
+                x->nb[1] != c->nb[1] || (x->flags & GGML_TENSOR_FLAG_OUTPUT)) return false;
+            a.tail = x;
+        }
+        if (x->view_src == c && x != a.tail) return false;
+    }
+    if (start < 0 || start >= n || ggml_node_get_use_count(g, start) != (a.tail ? 2 : 1)) return false;
+    if (a.tail) {
+        for (int i = start + 1; i < g->n_nodes; ++i) {
+            auto * x = g->nodes[i];
+            if (x == a.tail && ggml_node_get_use_count(g, i) != 1) return false;
+            for (auto * src : x->src) if (src == a.tail) {
+                if (a.cont || x->op != GGML_OP_CONT || x->src[0] != a.tail ||
+                    !ggml_is_contiguous(x) || (x->flags & GGML_TENSOR_FLAG_OUTPUT)) return false;
+                a.cont = x; cont_pos = i;
+            }
+        }
+        if (!a.cont) return false;
+        for (int i = start + 1; i < g->n_nodes; ++i) {
+            auto * x = g->nodes[i];
+            if (x == a.cont && ggml_node_get_use_count(g, i) != 1) return false;
+            for (auto * src : x->src) if (src == a.cont) {
+                if (a.copy || x->op != GGML_OP_CPY || x->src[0] != a.cont || !x->src[1] ||
+                    x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) ||
+                    ggml_nelements(x) != 3*p.nr || i >= n) return false;
+                a.copy = x; copy_pos = i;
+            }
+        }
+        if (!a.copy || a.copy->data != a.copy->src[1]->data) return false;
+        // A gathered input must write back to the exact cache row it read.
+        if (rows && rows->op == GGML_OP_GET_ROWS) {
+            const auto * cache = rows->src[0];
+            if (!cache || cache->type != GGML_TYPE_F32 || cache->nb[0] != sizeof(float) ||
+                cache->ne[0] != 3*p.nr || !rows->src[1] || !rows->src[1]->data ||
+                rows->src[1]->type != GGML_TYPE_I32 || ggml_nelements(rows->src[1]) != 1) return false;
+            const int32_t idx = *(const int32_t *) rows->src[1]->data;
+            if (idx < 0 || idx >= cache->ne[1] ||
+                a.copy->data != (char *) cache->data + idx*cache->nb[1]) return false;
+        } else if (a.copy->data != a.old->data) return false;
+    }
+    ggml_tensor state = *a.old;
+    state.data = const_cast<char *>(a.state);
+    const auto * w = p.conv->src[1];
+    if (ranges_overlap(&state, a.cur) || ranges_overlap(w, &state) ||
+        (a.copy && (ranges_overlap(a.copy, a.cur) || ranges_overlap(a.copy, w)))) return false;
+    for (const auto * o : {p.conv, p.silu, p.lq, p.lk}) {
+        if (!o->data || ranges_overlap(o, &state) || ranges_overlap(o, a.old) ||
+            ranges_overlap(o, a.cur) || (a.copy && ranges_overlap(o, a.copy))) return false;
+    }
+    if (ranges_overlap(p.conv, c) || ranges_overlap(p.conv, p.conv->src[1]) ||
+        ranges_overlap(p.conv, p.lq) || ranges_overlap(p.conv, p.lk) ||
+        (ranges_overlap(p.conv, p.silu) && p.conv->data != p.silu->data)) return false;
+    // Storage reused by later outputs is valid; older aliases cannot read an elided buffer.
+    for (int i = start + 1; i < g->n_nodes; ++i) {
+        const auto * x = g->nodes[i];
+        for (const auto * src : x->src) {
+            if (!src || !src->data || src == c || src == a.tail || src == a.cont) continue;
+            if (!ranges_overlap(src, c) && (!a.cont || !ranges_overlap(src, a.cont))) continue;
+            const auto * root = src->view_src ? src->view_src : src;
+            const int boundary = a.cont && ranges_overlap(src, a.cont) ? cont_pos : start;
+            int produced = -1;
+            for (int j = i - 1; j > boundary; --j) if (g->nodes[j] == root) { produced = j; break; }
+            if (produced < 0) return false;
+        }
+    }
+    for (int i = start + 1; i < n; ++i) {
+        const auto * x = g->nodes[i];
+        if (x == a.tail || x == a.cont || x == a.copy || ggml_op_is_empty(x->op)) continue;
+        if (x->data && (ranges_overlap(x, &state) || ranges_overlap(x, a.old) ||
+                       ranges_overlap(x, a.cur) || (a.copy && ranges_overlap(x, a.copy)))) return false;
+        for (const auto * src : x->src) {
+            if (src && src->data && (ranges_overlap(src, c) ||
+                (copy_pos >= 0 && i > copy_pos && ranges_overlap(src, a.copy)))) return false;
+        }
+    }
+    return true;
+}
+
+extern "C" void ggml_cpu_gdn_conv_2src_setup(ggml_cgraph * g, int enable) {
+    const char * env = getenv("GGML_CPU_GDN_CONV_2SRC");
+    if (enable && (!gdn_fuse_enabled() || (env && env[0] && atoi(env) == 0))) return;
+    for (int n = 0; n + 5 < g->n_nodes; ++n) {
+        if (g->nodes[n]->op != GGML_OP_SSM_CONV ||
+            (!enable && !(g->nodes[n]->flags & GDN_CONV_2SRC))) continue;
+        gdn_fuse_plan p;
+        gdn_2src_plan a;
+        if (!gdn_fuse_match(g, n, ggml_node_get_use_count(g, n), ggml_node_get_use_count(g, n+1),
+                ggml_node_get_use_count(g, n+2), ggml_node_get_use_count(g, n+4), p) || p.D > 512 ||
+                !gdn_2src_match(g, n, p, a)) continue;
+        if (!enable && !(a.concat->flags & GGML_CPU_TFLAG_CONV_SKIP)) continue;
+        if (enable) {
+            bool busy = false;
+            for (int j = n; j <= n + 5; ++j) {
+                busy |= (g->nodes[j]->flags & (GGML_CPU_TFLAG_CONV_SKIP |
+                    GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR)) != 0;
+            }
+            for (const auto * x : {a.concat, a.cont, a.copy}) if (x) {
+                busy |= (x->flags & (GGML_CPU_TFLAG_CONV_SKIP |
+                    GGML_CPU_TFLAG_HC_SKIP | GGML_CPU_TFLAG_HC_ANCHOR)) != 0;
+            }
+            if (busy) continue;
+        }
+        if (enable) g->nodes[n]->flags |= GDN_CONV_2SRC;
+        else g->nodes[n]->flags &= ~GDN_CONV_2SRC;
+        for (auto * x : {a.concat, a.cont, a.copy}) if (x) {
+            if (enable) x->flags |= GGML_CPU_TFLAG_CONV_SKIP;
+            else x->flags &= ~GGML_CPU_TFLAG_CONV_SKIP;
+        }
+    }
+}
+
+static void gdn_2src_run(const gdn_fuse_plan & p, const gdn_2src_plan & a, const ggml_compute_params * params) {
+    const int64_t dr = (p.nr + params->nth - 1)/params->nth;
+    const int64_t first = dr*params->ith, last = std::min(first + dr, p.nr);
+    for (int64_t ch = first; ch < last; ++ch) {
+        float row[7];
+        memcpy(row, a.state + ch*3*sizeof(float), 3*sizeof(float));
+        for (int t = 0; t < p.T; ++t) {
+            row[3+t] = *(const float *) ((const char *) a.cur->data + ch*a.cur->nb[1] + t*a.cur->nb[0]);
+        }
+        const float * w = (const float *) ((const char *) p.conv->src[1]->data + ch*p.conv->src[1]->nb[1]);
+        for (int t = 0; t < p.T; ++t) {
+            float v = 0.0f;
+#if defined(__AVX512F__)
+            if (ch - first < (last - first)/16*16) {
+                v = row[t]*w[0];
+                for (int k = 1; k < 4; ++k) v = fmaf(row[t+k], w[k], v);
+            } else
+#endif
+            {
+                // Match the unfused scalar remainder without contraction.
+                for (int k = 0; k < 4; ++k) {
+                    volatile float product = row[t+k]*w[k];
+                    v += product;
+                }
+            }
+            ((float *) p.conv->data)[t*p.nr + ch] = v;
+        }
+        // All old columns of this channel are local before the in-place tail write.
+        if (a.copy) memcpy((char *) a.copy->data + ch*3*sizeof(float), row + p.T, 3*sizeof(float));
+    }
+    ggml_barrier(params->threadpool);
+}
+
 static inline void conv_range(const gdn_fuse_plan & p, int64_t s, int64_t t, int64_t ch0, int64_t n, float * out) {
     if (p.staged) {
         const float * src = (const float *) p.conv->data + (s*p.T + t)*p.nr + ch0;
@@ -269,9 +459,9 @@ static void conv_range_t4(const gdn_fuse_plan & p, int64_t s, int64_t t, int64_t
 }
 #endif
 
-static void gdn_fuse_run(const gdn_fuse_plan & p, const ggml_compute_params * params) {
+static void gdn_fuse_run(const gdn_fuse_plan & p, const ggml_compute_params * params, bool ready = false) {
     const int ith = params->ith, nth = params->nth;
-    if (p.staged) {
+    if (p.staged && !ready) {
         ggml_compute_forward_ssm_conv(params, const_cast<ggml_tensor *>(p.conv));
         // All input reads must finish before the normalization outputs reuse its storage.
         ggml_barrier(params->threadpool);
@@ -369,6 +559,26 @@ extern "C" int ggml_cpu_try_fuse_gdn_conv_l2(
                 (long long) p.nr, (long long) p.T, (long long) p.S, (long long) p.D,
                 (long long) p.Hq, (long long) p.Hk, (long long) p.nc);
     }
-    gdn_fuse_run(p, params);
+    const bool two = (p.conv->flags & GDN_CONV_2SRC) != 0;
+    if (two) {
+        // Setup already validated every consumer and alias before marking CONCAT.
+        gdn_2src_plan a;
+        a.concat = const_cast<ggml_tensor *>(p.conv->src[0]);
+        a.old = a.concat->src[0]; a.cur = a.concat->src[1];
+        a.state = (const char *) a.old->data;
+        if (a.concat->flags & GGML_CPU_TFLAG_CONV_FWD) {
+            const auto * rows = a.old->view_src;
+            const auto * cache = rows->src[0];
+            a.state = (const char *) cache->data + *(const int32_t *) rows->src[1]->data*cache->nb[1];
+        }
+        for (int i = node_n - 1; i >= 0 && cgraph->nodes[i] != a.concat; --i) {
+            auto * x = cgraph->nodes[i];
+            if (x->op == GGML_OP_CPY && x->src[0] && x->src[0]->op == GGML_OP_CONT &&
+                x->src[0]->src[0] && x->src[0]->src[0]->src[0] == a.concat) a.copy = x;
+        }
+        gdn_2src_run(p, a, params);
+        p.staged = true;
+    }
+    gdn_fuse_run(p, params, two);
     return 5;
 }
