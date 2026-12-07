@@ -542,6 +542,7 @@ llama_build_and_test(test-conv-state-fwd.cpp) # AK-CPU-CONV-STATE-FWD: GGML_CONV
 llama_build_and_test(test-moe-wsum-fold.cpp) # AK-CPU-MOE-WSUM-FOLD: GGML_MOE_WSUM_FOLD=1 bit-identical vs =0
 llama_build_and_test(test-router-bf16.cpp) # AK-CPU-ROUTER-BF16: GGML_ROUTER_BF16=1 bit-identical vs =0
 llama_build_and_test(test-cpu-hc-fuse.cpp) # C25-CPU-HC-FUSE: GGML_CPU_HC_FUSE=1 all 4 HC seam patterns vs stock
+llama_build_and_test(test-hc-fuse-cpu.cpp) # qwen4exp old + merged down_inject/2D-gamma HC seam topologies
 llama_build_and_test(test-p2-sum-rows-mt.cpp) # CPU-SUMROWS-MT-AVX512-1: GGML_CPU_SUM_ROWS_MT=1 parity across short/med/large/non-contig shapes
 llama_build_and_test(test-gdn-fused.cpp)
 # [AKX-ALL-31.NATIVE] native producer of AK_NUMERICS_V1 receipts (run by the AKX row, not by ctest)

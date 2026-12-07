@@ -1,8 +1,9 @@
 // [C25-CPU-HC-FUSE] CPU port of the qwen4exp hyper-connection seam fusions (AK-ASM-H13b).
 // Reuses the host-only C7R-hardened fixed-point planner in ../ggml-cuda/hc-fuse-plan.h and
 // executes all 4 seam patterns (COMBINE, MIX_TAIL, RMS_GAMMA, SCALE_SILU) in parallel on CPU,
-// eliding ~672-960 intermediate ops & threadpool barriers per Q38FN step. Default OFF
-// (opt-in via GGML_CPU_HC_FUSE=1).
+// eliding intermediate ops & threadpool barriers per Q38FN step. Default ON
+// (GGML_CPU_HC_FUSE=0 disables). Handles both the split-weight qwen4exp graph and the merged
+// hc_*_down_inject (#31028) / 2D [n_embd, hc] norm gamma graph.
 
 #include "ggml-cpu-impl.h"
 #include "ggml-cpu.h"
@@ -97,6 +98,12 @@ struct ggml_cpu_hc_entry {
     std::vector<AnchorSlot>          ht;
     size_t                           ht_mask   = 0;
 
+    // per-chunk partial sums of the K-split RMS_GAMMA (written, barrier, read within one node)
+    static constexpr int             MAX_PARTIALS = 1024;
+    mutable double                   partials[MAX_PARTIALS];
+    // staging for a MIX_TAIL whose dst reuses the memory of its own input
+    mutable std::vector<float>       scratch;
+
     bool matches(const ggml_cgraph * g, uint64_t th) const {
         return valid && cgraph == g && nodes_ptr == g->nodes &&
                n_nodes == g->n_nodes && n_leafs == g->n_leafs && topo_hash == th;
@@ -144,6 +151,9 @@ struct ggml_cpu_hc_entry {
             const int32_t idx = (int32_t) anchors.size();
             anchor_nodes.push_back(node);
             anchors.push_back(kv.second);
+            if (kv.second.kind == HC_FUSE_MIX_TAIL && scratch.size() < (size_t) ggml_nelements(node)) {
+                scratch.resize((size_t) ggml_nelements(node));
+            }
             size_t slot = (((uint64_t) (uintptr_t) node * 0x9e3779b97f4a7c15ULL) >> 32) & ht_mask;
             while (ht[slot].key != nullptr) {
                 slot = (slot + 1) & ht_mask;
@@ -324,20 +334,27 @@ struct hc_fast_planner {
                     if (!s2 || s2->op != GGML_OP_SCALE || !inner(g, s2, i_s2)) continue;
                     const ggml_tensor * sg = s2->src[0];
                     if (!is_unary(sg, GGML_UNARY_OP_SIGMOID) || !inner(g, sg, i_sg)) continue;
+                    // optional inner SCALE: absent when the inject rows come pre-scaled (merged down_inject),
+                    // then sg reads them directly (possibly a strided VIEW, which stays in the graph)
                     const ggml_tensor * s1 = sg->src[0];
-                    if (!s1 || s1->op != GGML_OP_SCALE || !inner(g, s1, i_s1)) continue;
-                    const ggml_tensor * inj = s1->src[0];
+                    if (!s1) continue;
+                    const bool has_s1 = s1->op == GGML_OP_SCALE && inner(g, s1, i_s1);
+                    const ggml_tensor * inj = has_s1 ? s1->src[0] : s1;
                     const ggml_tensor * bo  = rep->src[0];
                     const int64_t E = n->ne[0], H = n->ne[1], T = n->ne[2];
-                    if (n->ne[3] != 1 || !f32c(inj) || !f32c(bo) || !f32c(s1) || !f32c(sg) || !f32c(s2)) continue;
+                    if (n->ne[3] != 1 || !inj || inj->type != GGML_TYPE_F32 || inj->nb[0] != sizeof(float)) continue;
+                    if (!ggml_is_contiguous(inj) && (inj->ne[1] != T || inj->ne[2] != 1 || inj->ne[3] != 1)) continue;
+                    if (!f32c(bo) || (has_s1 && !f32c(s1)) || !f32c(sg) || !f32c(s2)) continue;
                     if (ggml_nelements(inj) != H * T || ggml_nelements(bo) != E * T || bo->ne[0] != E || inj->ne[0] != H) continue;
                     if (wr->ne[0] != 1 || wr->ne[1] != H || wr->ne[2] != T || !ggml_are_same_shape(rep, n)) continue;
                     ggml_cuda_hc_anchor an{HC_FUSE_COMBINE};
                     an.a = res; an.b = bo; an.c = inj;
-                    scale_params(s1, an.s1, an.b1);
+                    if (has_s1) {
+                        scale_params(s1, an.s1, an.b1);
+                    }
                     scale_params(s2, an.s2, an.b2);
                     const int ch[6] = { i_m, i_rep, i_wr, i_s2, i_sg, i_s1 };
-                    add_anchor(i, an, ch, 6);
+                    add_anchor(i, an, ch, has_s1 ? 6 : 5);
                     matched = true;
                 }
                 if (matched) continue;
@@ -375,6 +392,20 @@ struct hc_fast_planner {
                     const ggml_tensor * rs  = n->src[ri];
                     const ggml_tensor * gam = n->src[1 - ri];
                     int i_rs = -1, i_rms = -1;
+                    // MUL(RMS_NORM(x)[E,H,T], gamma[E,H])
+                    if (rs && rs->op == GGML_OP_RMS_NORM) {
+                        const ggml_tensor * rms = rs;
+                        if (!inner(g, rms, i_rms) || !f32c(rms) || !f32c(rms->src[0]) || !f32c(gam)) continue;
+                        if (rms->ne[3] != 1 || !ggml_are_same_shape(rms, n) || !ggml_are_same_shape(rms->src[0], n)) continue;
+                        if (gam->ne[0] != n->ne[0] || gam->ne[1] != n->ne[1] || gam->ne[2] != 1 || gam->ne[3] != 1) continue;
+                        ggml_cuda_hc_anchor an{HC_FUSE_RMS_GAMMA};
+                        an.b = gam; an.c = rms;
+                        const int ch[1] = { i_rms };
+                        add_anchor(i, an, ch, 1);
+                        matched = true;
+                        continue;
+                    }
+                    // MUL(RESHAPE(RMS_NORM(x)), gamma[hc*E])
                     if (!is_reshape(rs) || !inner(g, rs, i_rs) || !ggml_is_contiguous(rs)) continue;
                     const ggml_tensor * rms = rs->src[0];
                     if (!rms || rms->op != GGML_OP_RMS_NORM || !inner(g, rms, i_rms) || !f32c(rms) || !f32c(rms->src[0])) continue;
@@ -401,6 +432,13 @@ struct hc_fast_planner {
                     scale_params(s, an.s1, an.b1);
                     const int ch[1] = { i_s };
                     add_anchor(i, an, ch, 1);
+                } else if (s && s->op == GGML_OP_VIEW && s->view_src && s->view_src->op == GGML_OP_SCALE &&
+                           s->type == GGML_TYPE_F32 && s->nb[0] == sizeof(float) && ggml_are_same_shape(s, n) &&
+                           n->ne[2] == 1 && n->ne[3] == 1) {
+                    // merged down_inject: the SCALE also feeds *inject, so it must run; SILU only, nothing elided
+                    ggml_cuda_hc_anchor an{HC_FUSE_SCALE_SILU};
+                    an.a = s;
+                    add_anchor(i, an, nullptr, 0);
                 }
             }
         }
@@ -425,7 +463,8 @@ struct hc_fast_planner {
             for (const ggml_tensor * x : ins) {
                 if (!x) continue;
                 if (!x->data) return false;
-                if (overlaps(dst, x) && !(x == same_index_ok && dst->data == x->data && ggml_nbytes(dst) == ggml_nbytes(x))) {
+                // MIX_TAIL may overlap dst: the kernel then stages all reads before the first write to dst
+                if (an.kind != HC_FUSE_MIX_TAIL && overlaps(dst, x) && !(x == same_index_ok && dst->data == x->data && ggml_nbytes(dst) == ggml_nbytes(x))) {
                     return false;
                 }
                 const ggml_tensor * r = root_of(x);
@@ -588,6 +627,9 @@ void ggml_cpu_hc_fuse_run(
             const float * inj = (const float *) an.c->data;
             float       * out = (float *)       dst->data;
 
+            const bool   inj_cont = ggml_is_contiguous(an.c);
+            const size_t inj_nb1  = an.c->nb[1];
+
             int64_t pos = i0;
             while (pos < i1) {
                 const int64_t th  = pos / E;
@@ -595,11 +637,13 @@ void ggml_cpu_hc_fuse_run(
                 const int64_t len = std::min<int64_t>(E - e0, i1 - pos);
                 const int64_t t   = th / H;
 
+                const float * inj_p = inj_cont ? inj + th
+                    : (const float *) ((const char *) inj + t * inj_nb1) + (th - t * H);
                 float u = 0.0f;
                 if (an.b1 != 0.0f) {
-                    ggml_vec_mad1_f32(1, &u, &inj[th], an.s1, an.b1);
+                    ggml_vec_mad1_f32(1, &u, inj_p, an.s1, an.b1);
                 } else {
-                    u = inj[th] * an.s1;
+                    u = *inj_p * an.s1;
                 }
                 const float sg = 1.0f / (1.0f + expf(-u));
                 float w = 0.0f;
@@ -641,8 +685,9 @@ void ggml_cpu_hc_fuse_run(
 
             const float * xn  = (const float *) an.a->data;
             const float * u   = (const float *) an.b->data;
-            float       * out = (float *)       dst->data;
-            const float   hf  = (float) H;
+            const bool    staged = ggml_hc_plan_detail::overlaps(dst, an.a) || ggml_hc_plan_detail::overlaps(dst, an.b);
+            float       * out    = staged ? entry->scratch.data() : (float *) dst->data;
+            const float   hf     = (float) H;
 
             constexpr int64_t TILE = 256;
             alignas(64) float acc[TILE];
@@ -701,6 +746,10 @@ void ggml_cpu_hc_fuse_run(
                 }
                 pos += len;
             }
+            if (staged) {
+                ggml_barrier(params->threadpool);
+                memcpy((float *) dst->data + i0, out + i0, (size_t) (i1 - i0) * sizeof(float));
+            }
         } break;
 
         case HC_FUSE_RMS_GAMMA: {
@@ -719,22 +768,22 @@ void ggml_cpu_hc_fuse_run(
             float       * out = (float *)       dst->data;
 
 #if defined(__AVX512F__)
-            // K-split small-row-count RMS_GAMMA (e.g. T=1 -> nr=4 across 48/96T) with AVX-512 FP64 reduction.
-            if (!params->use_ref && nr > 0 && nr <= 16 && nth >= 2 * nr && E >= 1024 &&
-                    params->wdata != nullptr && params->wsize >= (size_t) nth * sizeof(double)) {
-                const int64_t k_splits = nth / nr;
-                const int64_t n_active = nr * k_splits;
-                double * partials = (double *) params->wdata;
-                if (ith < n_active) {
-                    const int64_t r  = ith / k_splits;
-                    const int64_t ks = ith % k_splits;
-                    const float * xr = x + r * E;
-                    const int64_t k0 = (E * ks) / k_splits;
-                    const int64_t k1 = (E * (ks + 1)) / k_splits;
+            // Fewer rows than threads (e.g. T=1 -> nr=4 on 48T): split every row into k_splits chunks.
+            const int64_t k_splits = nr > 0 ? (nth + nr - 1) / nr : 1;
+            const int64_t n_tasks  = nr * k_splits;
+            if (!params->use_ref && nr > 0 && nr < nth && E >= 1024 && n_tasks <= ggml_cpu_hc_entry::MAX_PARTIALS) {
+                double * partials = entry->partials;
+                const int64_t j0 = (n_tasks * ith) / nth;
+                const int64_t j1 = (n_tasks * (ith + 1)) / nth;
+                // 16-float aligned chunk bounds
+                auto bound = [&](int64_t ks) { return ks == k_splits ? E : ((E * ks) / k_splits) & ~(int64_t) 15; };
+                for (int64_t task = j0; task < j1; ++task) {
+                    const float * xr = x + (task / k_splits) * E;
+                    const int64_t k1 = bound(task % k_splits + 1);
 
                     __m512d vsum0 = _mm512_setzero_pd();
                     __m512d vsum1 = _mm512_setzero_pd();
-                    int64_t k = k0;
+                    int64_t k = bound(task % k_splits);
                     for (; k + 15 < k1; k += 16) {
                         const __m512d d0 = _mm512_cvtps_pd(_mm256_loadu_ps(xr + k));
                         const __m512d d1 = _mm512_cvtps_pd(_mm256_loadu_ps(xr + k + 8));
@@ -745,28 +794,25 @@ void ggml_cpu_hc_fuse_run(
                     for (; k < k1; ++k) {
                         sum_local += (double) xr[k] * (double) xr[k];
                     }
-                    partials[ith] = sum_local;
+                    partials[task] = sum_local;
                 }
                 ggml_barrier(params->threadpool);
-                if (ith < n_active) {
-                    const int64_t r  = ith / k_splits;
-                    const int64_t ks = ith % k_splits;
-                    const int64_t h  = r % H;
+                for (int64_t task = j0; task < j1; ++task) {
+                    const int64_t r  = task / k_splits;
                     const float * xr = x   + r * E;
-                    const float * gr = gam + h * E;
+                    const float * gr = gam + (r % H) * E;
                     float       * yr = out + r * E;
 
                     double sum = 0.0;
-                    for (int64_t s = 0; s < k_splits; ++s) {
-                        sum += partials[r * k_splits + s];
+                    for (int64_t k = 0; k < k_splits; ++k) {
+                        sum += partials[r * k_splits + k];
                     }
                     const float mean  = (float) (sum / E);
                     const float scale = 1.0f / sqrtf(mean + eps);
                     const __m512 vscale = _mm512_set1_ps(scale);
 
-                    const int64_t k0 = (E * ks) / k_splits;
-                    const int64_t k1 = (E * (ks + 1)) / k_splits;
-                    int64_t k = k0;
+                    const int64_t k1 = bound(task % k_splits + 1);
+                    int64_t k = bound(task % k_splits);
                     for (; k + 15 < k1; k += 16) {
                         const __m512 vx = _mm512_loadu_ps(xr + k);
                         const __m512 vg = _mm512_loadu_ps(gr + k);
@@ -860,12 +906,17 @@ void ggml_cpu_hc_fuse_run(
 
             constexpr int64_t TILE = 256;
             alignas(64) float tmp[TILE];
-            for (int64_t pos = i0; pos < i1; pos += TILE) {
-                const int64_t len = std::min<int64_t>(TILE, i1 - pos);
+            // x may be a strided VIEW [ne0, T]: never let a tile cross a row then
+            const bool    x_cont = ggml_is_contiguous(an.a);
+            const int64_t ne0    = x_cont ? N : an.a->ne[0];
+            for (int64_t pos = i0, len = 0; pos < i1; pos += len) {
+                const int64_t row = pos / ne0;
+                len = std::min<int64_t>({ TILE, i1 - pos, ne0 - (pos - row * ne0) });
+                const float * x_p = x_cont ? x + pos
+                    : (const float *) ((const char *) x + row * an.a->nb[1]) + (pos - row * ne0);
                 if (an.b1 != 0.0f) {
-                    ggml_vec_mad1_f32((int) len, tmp, x + pos, an.s1, an.b1);
+                    ggml_vec_mad1_f32((int) len, tmp, x_p, an.s1, an.b1);
                 } else {
-                    const float * x_p = x + pos;
                     int64_t j = 0;
 #if defined(__AVX512F__)
                     if (!params->use_ref) {
