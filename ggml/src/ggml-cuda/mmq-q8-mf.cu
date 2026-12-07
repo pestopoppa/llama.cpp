@@ -2377,8 +2377,8 @@ q8mf6_mul_mat(const char * __restrict__ W, const uint32_t wbytes, const char * _
 // Deterministic sibling of q8mf6_mul_mat (preserves q8mf6_mul_mat mangled name & atomic A/B fallback).
 static __device__ __forceinline__ int q8mf_quant32(float x, float & d);
 
-template <int P, int AUX, int INLINE_CNT = 0>
-static __global__ void __launch_bounds__(Q8MF_NT, INLINE_CNT > 4 ? 3 : 4)
+template <int P, int AUX, int INLINE_CNT = 0, bool NOSK = false>
+static __global__ void __launch_bounds__(Q8MF_NT, !NOSK && INLINE_CNT > 4 ? 3 : 4)
 q8mf6_mul_mat_det(const char * __restrict__ W, const uint32_t wbytes, const char * __restrict__ act, const uint32_t abytes,
                   const int S, const int U, const int G, const int M, float * __restrict__ out, const int64_t out_s1,
                   float * __restrict__ part, uint32_t * __restrict__ tickets,
@@ -2389,8 +2389,8 @@ q8mf6_mul_mat_det(const char * __restrict__ W, const uint32_t wbytes, const char
     const int lane = tid & 63;
     const int w    = __builtin_amdgcn_readfirstlane(tid >> 6);
     const int g    = blockIdx.x;
-    const int u0   = (int) (((int64_t) g * U) / G);
-    const int u1   = (int) (((int64_t) (g + 1) * U) / G);
+    const int u0   = NOSK ? g * S : (int) (((int64_t) g * U) / G);
+    const int u1   = NOSK ? (g + 1) * S : (int) (((int64_t) (g + 1) * U) / G);
 
     constexpr uint32_t OOB = 0x80000000u;
     const uint32_t vb2 = tid < 32 ? (uint32_t) ((tid + 512) * 16) : OOB;
@@ -2405,7 +2405,7 @@ q8mf6_mul_mat_det(const char * __restrict__ W, const uint32_t wbytes, const char
     const q8mf_v4i arsrc = q8mf_make_rsrc(act, abytes);
 
     struct regs { q8mf_v4i w[3]; q8mf_v4i a[2]; float x[INLINE_CNT > 0 ? INLINE_CNT : 1]; };
-    int ui = u0, iht = u0 / S, iks = u0 - (u0 / S) * S;
+    int ui = u0, iht = NOSK ? g : u0 / S, iks = NOSK ? 0 : u0 - (u0 / S) * S;
     auto issue_next = [&](regs & R) {
         const bool live = ui < u1;
         const uint32_t sw = live ? ((uint32_t) ((iht >> 1) * S + iks) * Q8MF_WSTAGE + (uint32_t) (iht & 1) * Q8MF6_HB) : wbytes;
@@ -2484,12 +2484,22 @@ q8mf6_mul_mat_det(const char * __restrict__ W, const uint32_t wbytes, const char
             acc[1] += (float) s[1] * (dw * da.y);
             acc[2] += (float) s[2] * (dw * da.z);
             acc[3] += (float) s[3] * (dw * da.w);
+            if constexpr (NOSK && INLINE_CNT > 4) {
+                asm volatile("" : "+v"(acc[0]), "+v"(acc[1]), "+v"(acc[2]), "+v"(acc[3]));
+                __builtin_amdgcn_sched_barrier(0);
+            }
         }
     };
 
-    int cht = u0 / S, cks = u0 - (u0 / S) * S;
+    int cht = NOSK ? g : u0 / S, cks = NOSK ? 0 : u0 - (u0 / S) * S;
+    // Preserve Stream-K rounding boundaries inside the owning CTA.
+    const int first = NOSK ? q8mf3_owner(u0, U, G) : 0;
+    const int last  = NOSK ? q8mf3_owner(u1 - 1, U, G) : 0;
+    int owner = first;
+    int end = NOSK ? min(u1, q8mf3_u0(owner + 1, U, G)) : u1;
+    float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     auto end_of_unit = [&](const int uc) {
-        if (cks == S - 1 || uc == u1 - 1) {   // uniform
+        if (NOSK ? uc == end - 1 : (cks == S - 1 || uc == u1 - 1)) {   // uniform
             float * rf = (float *) red;
             if (kh == 1) {
 #pragma unroll
@@ -2501,7 +2511,20 @@ q8mf6_mul_mat_det(const char * __restrict__ W, const uint32_t wbytes, const char
             if (kh == 0) {
                 const int  ts   = cht * S;
                 const bool full = ts >= u0 && ts + S <= u1;
-                if (full) {
+                if constexpr (NOSK) {
+#pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        const float v = acc[r] + rf[(rg * 4 + r) * 64 + lane];
+                        if (first == last || (last == first + 1 && owner == first)) {
+                            sum[r] = v;
+                        } else {
+                            sum[r] += v;
+                        }
+                        if (uc == u1 - 1 && c0 + r < M) {
+                            out[(int64_t) (c0 + r) * out_s1 + g * 32 + 16 * rg + j] = sum[r];
+                        }
+                    }
+                } else if (full) {
                     const int row = cht * 32 + 16 * rg + j;
 #pragma unroll
                     for (int r = 0; r < 4; ++r) {
@@ -2521,6 +2544,10 @@ q8mf6_mul_mat_det(const char * __restrict__ W, const uint32_t wbytes, const char
                         }
                     }
                 }
+            }
+            if constexpr (NOSK) {
+                ++owner;
+                end = min(u1, q8mf3_u0(owner + 1, U, G));
             }
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
@@ -2551,10 +2578,20 @@ q8mf6_mul_mat_det(const char * __restrict__ W, const uint32_t wbytes, const char
 #pragma unroll
         for (int jj = 0; jj < P; ++jj) {
             commit(R[jj]);
+            if constexpr (NOSK && INLINE_CNT > 0) {
+                __builtin_amdgcn_sched_barrier(0);
+            }
             issue_next(R[jj]);
             Q8MF_LDS_BARRIER();
             if (u + jj < u1) {
+                if constexpr (NOSK) {
+                    __builtin_amdgcn_sched_barrier(0);
+                }
                 compute();
+                if constexpr (NOSK) {
+                    asm volatile("" : "+v"(acc[0]), "+v"(acc[1]), "+v"(acc[2]), "+v"(acc[3]));
+                    __builtin_amdgcn_sched_barrier(0);
+                }
                 end_of_unit(u + jj);
             }
             Q8MF_LDS_BARRIER();
@@ -2562,7 +2599,9 @@ q8mf6_mul_mat_det(const char * __restrict__ W, const uint32_t wbytes, const char
         u += P;
     } while (u < u1);
 
-    q8mf6_det_epilogue<Q8MF_MAXM>(red, part, tickets, nullptr, out, out_s1, u0, u1, S, U, G, M, tid);
+    if constexpr (!NOSK) {
+        q8mf6_det_epilogue<Q8MF_MAXM>(red, part, tickets, nullptr, out, out_s1, u0, u1, S, U, G, M, tid);
+    }
 #else
     GGML_UNUSED(W); GGML_UNUSED(wbytes); GGML_UNUSED(act); GGML_UNUSED(abytes); GGML_UNUSED(S); GGML_UNUSED(U);
     GGML_UNUSED(src1); GGML_UNUSED(s1); GGML_UNUSED(G); GGML_UNUSED(M); GGML_UNUSED(out); GGML_UNUSED(out_s1); GGML_UNUSED(part); GGML_UNUSED(tickets);
@@ -5203,8 +5242,13 @@ static void ggml_cuda_mul_mat_q8_mf6(ggml_backend_cuda_context & ctx, const ggml
         auto it = ctx.ak_tf3_consumer_act.find(dst);
         tf3_pre = it != ctx.ak_tf3_consumer_act.end() && ctx.ak_tf3_act_ready.count(it->second) && it->second->data != nullptr;
     }
+    static const bool preq_batch_w32nv2 = q8mf_env_int("GGML_HIP_Q8MF6_PREQ_BATCH_W32NV2", 1) != 0;
+    static const bool nosk_mfma_w32nv2 = q8mf_env_int("GGML_HIP_Q8MF6_NOSK_MFMA_W32NV2", 0) != 0;
+    static const int nosk_min_ht_w32nv2 = std::max(1, q8mf_env_int("GGML_HIP_Q8MF6_NOSK_MFMA_W32NV2_MIN_HT", 128));
+    const bool nosk_mt_ok = nosk_mfma_w32nv2 && cfg.det && M >= 2 && M <= 8 &&
+        n_ht >= nosk_min_ht_w32nv2 && cfg.wg == 0 && !cfg.poison && !cfg.tamper && src1_gate == nullptr;
     const bool batch_inline = batch && cfg.det && !tf3_pre && q8mf6_inline_on() &&
-        src1_gate == nullptr && !cfg.poison && !cfg.tamper;
+        !preq_batch_w32nv2 && src1_gate == nullptr && !cfg.poison && !cfg.tamper;
     const int inline_cnt = M <= 2 ? 2 : (M <= 4 ? 4 : 8);
     const bool inline_ok    = cfg.det && !tf3_pre && q8mf6_inline_on() && !m32 && M == 1;
     const bool direct_m1_ok = inline_ok && q8mf6_direct_m1_on() && ggml_nbytes(src0) < 0x7fff0000ull;
@@ -5337,6 +5381,23 @@ static void ggml_cuda_mul_mat_q8_mf6(ggml_backend_cuda_context & ctx, const ggml
     }
     const char *   W      = (const char *) src0->data;
     const uint32_t wbytes = (uint32_t) ggml_nbytes(src0);
+    if (nosk_mt_ok) {
+#define Q8MF6_NOSK(C, AA) q8mf6_mul_mat_det<2, AA, C, true><<<n_ht, Q8MF_NT, 0, stream>>>( \
+            W, wbytes, act_ptr, (uint32_t) abytes, S, U, G, M, d, dst_s1, nullptr, nullptr, \
+            (const float *) src1->data, s1)
+#define Q8MF6_NOSK_CASE(C) case C: if (cfg.slc) { Q8MF6_NOSK(C, 2); } else { Q8MF6_NOSK(C, 0); } break
+        if (batch_inline) {
+            switch (inline_cnt) {
+                Q8MF6_NOSK_CASE(2); Q8MF6_NOSK_CASE(4); Q8MF6_NOSK_CASE(8);
+            }
+        } else {
+            if (cfg.slc) { Q8MF6_NOSK(0, 2); } else { Q8MF6_NOSK(0, 0); }
+        }
+#undef Q8MF6_NOSK_CASE
+#undef Q8MF6_NOSK
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     if (cfg.det) {
         const size_t part_elems = inline_ok ? (size_t) G * 2 * 32
                                             : (size_t) G * 2 * (r64_m32_ok ? 2 : 1) * (m32 ? 2 : 1) * Q8MF_MAXM * 32;

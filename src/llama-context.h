@@ -457,7 +457,20 @@ private:
     int32_t                           n_graph_cache_hits = 0;
     int32_t                           n_graph_cache_miss = 0;
 
-    // reset gf_res_prev and drop all cached graphs
+    // Wave 32K: an MTP draft context alternates two small graphs, the catch-up and the draft step. Each shape keeps its
+    // own graph and scheduler, so neither evicts the other and both can be reused (and captured as HIP graphs).
+    // Created on first use, swapped with sched/gf_res_prev while a catch-up ubatch is processed.
+    // env: LLAMA_MTP_GRAPH_CACHE_W32K (default on, 0 disables)
+    static constexpr uint32_t mtp_catchup_max_tokens = 8;
+
+    bool                   mtp_graph_cache = false;
+    ggml_backend_sched_ptr sched_catchup;
+    llm_graph_result_ptr   gf_res_catchup;
+
+    bool mtp_catchup_begin(const llama_ubatch & ubatch); // true if the catch-up pair is now active
+    void mtp_catchup_swap();
+
+    // drop the cached graphs, so that the next ubatch rebuilds them
     void graph_cache_reset();
 
     // host buffer for the model output (logits and embeddings)

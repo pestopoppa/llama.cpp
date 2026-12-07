@@ -9,10 +9,11 @@
 //   + ADD(alpha, dt) + SOFTPLUS + MUL(a)        [gate -> exp(g)]
 //   + SIGMOID(beta)                             [beta]
 //   + GATED_DELTA_NET (+ state snapshot scatter)[single-pass S^T k + S^T q, strict __fmul_rn/__fmaf_rn]
-//   + RMS_NORM + MUL(ssm_norm) + SILU(z) + MUL  [in-LDS for CTAS=1; deterministic last-WG atomicInc for CTAS=2]
+//   + RMS_NORM + MUL(ssm_norm) + SILU(z) + MUL  [in-LDS for CTAS=1; deterministic last-WG atomicInc otherwise]
 //
 // Default ON on HIP; GGML_HIP_GDN_SUBLAYER=0 disables (read dynamically per call).
-// Optional CTAS override: GGML_HIP_GDN_SUBLAYER_CTAS=1|2 (default auto: CTAS=2 when S_v==128 && H_v*B<=64 else 1).
+// W32H defaults on for CDNA2; GGML_HIP_GDN_W32H=0 restores the original kernel and CTAS heuristic.
+// Optional CTAS override: GGML_HIP_GDN_SUBLAYER_CTAS=1|2|4 (4 requires W32H).
 
 #include "gdn-sublayer.cuh"
 #include "mmq-q8-m1.cuh"
@@ -258,7 +259,7 @@ static __device__ __forceinline__ void gdn_sl_preq_emit(const gdn_sublayer_param
 
 // -----------------------------------------------------------------------------
 // Fused 10-op GDN decode/verify sub-layer kernel (gfx90a wave64, 0 spills)
-//   grid  = (H_v, B, CTAS), where CTAS = S_v / ((256 / 8) * C) in {1, 2}
+//   grid  = (H_v, B, CTAS), where CTAS = S_v / ((256 / 8) * C) in {1, 2, 4}
 //   block = (256, 1, 1)
 // -----------------------------------------------------------------------------
 
@@ -272,7 +273,7 @@ gdn_sublayer_cuda(const gdn_sublayer_params<state_t> p) {
     constexpr int TPB  = GDN_SL_THREADS; // 256
     constexpr int LPC  = GDN_SL_LPC;     // 8
     constexpr int CPB  = (TPB / LPC) * C;
-    constexpr int CTAS = S_v / CPB;      // 1 or 2
+    constexpr int CTAS = S_v / CPB;      // 1, 2 or 4
     constexpr int RPL  = S_v / LPC;      // 16 (S_v=128) or 8 (S_v=64)
     constexpr int NCH  = RPL / 4;        // 4 or 2
     constexpr int CH   = SINGLE ? 1 : GDN_SL_CH;      // 8
@@ -281,7 +282,7 @@ gdn_sublayer_cuda(const gdn_sublayer_params<state_t> p) {
     constexpr int WPG  = S_v / WARP;     // 2 (S_v=128) or 1 (S_v=64) on gfx90a
 
     static_assert(S_v == 128 || S_v == 64, "S_v must be 64 or 128");
-    static_assert(CTAS == 1 || CTAS == 2, "CTAS must be 1 or 2");
+    static_assert(CTAS == 1 || CTAS == 2 || CTAS == 4, "CTAS must be 1, 2 or 4");
     static_assert(RPL % 4 == 0, "S_v must be a multiple of 4 * LPC");
 
     __shared__ float q_s[CH][S_v];
@@ -732,6 +733,13 @@ gdn_sublayer_cuda(const gdn_sublayer_params<state_t> p) {
                     }
                 }
             }
+        } else if constexpr (CTAS == 4) {
+            if (tid < CPB) {
+                for (int tt = 0; tt < nc; ++tt) {
+                    const int64_t row = ((int64_t) sequence * n_tokens + (t0 + tt)) * p.H_v + h_idx;
+                    gdn_sl_agent_store_f32(&p.dst[row * S_v + col0 + tid], o_s[tt][tid]);
+                }
+            }
         } else {
             // CTAS == 2 (S_v == 128, CPB == 64): write 64-col raw outputs & ss_half via agent-scope glc stores
             static_assert(CPB == 64, "CTAS == 2 expects CPB == 64");
@@ -775,6 +783,52 @@ gdn_sublayer_cuda(const gdn_sublayer_params<state_t> p) {
 #pragma unroll
             for (int c = 0; c < NCH; ++c) {
                 gdn_sl_st4<state_t, false>(state_out + cc * S_v + c * 4 * LPC + 4 * lane, s + cc * RPL + 4 * c);
+            }
+        }
+    }
+
+    if constexpr (CTAS == 4) {
+        gdn_sl_fence_release();
+        __syncthreads();
+        if (tid == 0) {
+            const uint32_t tk = atomicInc(p.rms_counts + (int64_t) sequence * p.H_v + h_idx, CTAS - 1u);
+            s_flag = (tk == CTAS - 1u) ? 1 : 0;
+        }
+        __syncthreads();
+        if (s_flag) {
+            gdn_sl_fence_acquire();
+            constexpr int NGRP = TPB / S_v;
+            const int grp = tid / S_v;
+            const int cidx = tid % S_v;
+            const float w_c = p.norm_w[cidx];
+            for (int t0 = 0; t0 < n_tokens; t0 += CH) {
+                const int nc = (n_tokens - t0) < CH ? (n_tokens - t0) : CH;
+                for (int tt = grp; tt < nc; tt += NGRP) {
+                    const int64_t row = ((int64_t) sequence * n_tokens + t0 + tt) * p.H_v + h_idx;
+                    const float ov = gdn_sl_agent_load_f32(&p.dst[row * S_v + cidx]);
+                    // Preserve the two 64-lane trees used by CTAS == 2.
+                    const float ws = warp_reduce_sum<WARP, true>(__fmul_rn(ov, ov));
+                    if (wl == 0) {
+                        red_s[tt][wv % WPG] = ws;
+                    }
+                }
+                __syncthreads();
+                for (int tt = grp; tt < nc; tt += NGRP) {
+                    const float rsc = rsqrtf((red_s[tt][0] + red_s[tt][1]) / (float) S_v + p.eps_rms);
+                    const int64_t row = ((int64_t) sequence * n_tokens + t0 + tt) * p.H_v + h_idx;
+                    const float ov = gdn_sl_agent_load_f32(&p.dst[row * S_v + cidx]);
+                    const float zc = p.z_in[(int64_t) sequence * p.z_s3 + (int64_t) (t0 + tt) * p.z_s2 +
+                                           (int64_t) h_idx * p.z_s1 + cidx];
+                    const float nv = __fmul_rn(__fmul_rn(rsc, ov), w_c);
+                    const float yv = __fmul_rn(p.z_sigmoid ? gdn_sl_sigmoid(zc) : gdn_sl_silu(zc), nv);
+                    p.dst[row * S_v + cidx] = yv;
+                    if (p.preq_aq != nullptr) {
+                        gdn_sl_preq_emit(p, yv, row * S_v + cidx);
+                    }
+                }
+                if (t0 + CH < n_tokens) {
+                    __syncthreads();
+                }
             }
         }
     }
@@ -1001,7 +1055,29 @@ static void gdn_sublayer_launch_typed(ggml_backend_cuda_context & ctx, const ggm
     }();
 
     if (an.S_v == 128) {
-        if (ctas == 2) {
+        if (ctas == 4) {
+            if (keep_rs) {
+                if (single) {
+                    if (hoist) {
+                        gdn_sublayer_cuda<128, true, state_t, 1, true, true, true><<<grid, block, 0, stream>>>(p);
+                    } else {
+                        gdn_sublayer_cuda<128, true, state_t, 1, true, true><<<grid, block, 0, stream>>>(p);
+                    }
+                } else {
+                    gdn_sublayer_cuda<128, true, state_t, 1, true><<<grid, block, 0, stream>>>(p);
+                }
+            } else {
+                if (single) {
+                    if (hoist) {
+                        gdn_sublayer_cuda<128, false, state_t, 1, false, true, true><<<grid, block, 0, stream>>>(p);
+                    } else {
+                        gdn_sublayer_cuda<128, false, state_t, 1, false, true><<<grid, block, 0, stream>>>(p);
+                    }
+                } else {
+                    gdn_sublayer_cuda<128, false, state_t, 1, false><<<grid, block, 0, stream>>>(p);
+                }
+            }
+        } else if (ctas == 2) {
             if (keep_rs) {
                 if (single) {
                     if (hoist) {
@@ -1080,15 +1156,21 @@ void ggml_cuda_gdn_sublayer_run(ggml_backend_cuda_context & ctx, const ggml_cuda
     GGML_ASSERT((size_t) an.B * (size_t) an.H_k <= ctx.gdn_sublayer_conv_counts_cap);
     GGML_ASSERT((size_t) an.B * (size_t) an.H_v <= ctx.gdn_sublayer_rms_counts_cap);
 
+    bool w32h = false;
+#if defined(GGML_USE_HIP)
+    const char * we = getenv("GGML_HIP_GDN_W32H");
+    w32h = GGML_CUDA_CC_IS_CDNA2(ggml_cuda_info().devices[ctx.device].cc) &&
+           (we == nullptr || atoi(we) != 0);
+#endif
     int ctas = 1;
     if (an.S_v == 128) {
         const char * ce = getenv("GGML_HIP_GDN_SUBLAYER_CTAS");
-        if (ce != nullptr && (ce[0] == '1' || ce[0] == '2')) {
+        if (ce != nullptr && (ce[0] == '1' || ce[0] == '2' || (w32h && ce[0] == '4'))) {
             ctas = ce[0] - '0';
         } else {
-            // C=2 means CTAS=2; C=4 means CTAS=1 (not four CTAs).
-            // Fill MI210 104 CUs at np=1 (48*2 = 96 WGs = 92% fill); avoid peer traffic at np>=2 (>=96 WGs at CTAS=1)
-            ctas = (an.H_v * an.B <= 64) ? 2 : 1;
+            // C=1/2/4 means CTAS=4/2/1. Increase parallelism for small CDNA2 grids.
+            const int64_t heads = an.H_v * an.B;
+            ctas = (w32h && heads <= 256) ? ((heads <= 64) ? 4 : 2) : ((heads <= 64) ? 2 : 1);
         }
     }
 

@@ -275,6 +275,89 @@ static __global__ void ssm_conv_long_token_fast_f32(const float * __restrict__ s
     }
 }
 
+#if defined(GGML_USE_HIP)
+// Input rows are contiguous in time; pad LDS to reduce channel-stride bank conflicts.
+template <bool apply_silu>
+__launch_bounds__(128)
+static __global__ void ssm_conv_prefill_w32y_f32(const float * __restrict__ src0, const float * __restrict__ src1,
+                                               const float * __restrict__ bias, float * __restrict__ dst,
+                                               const int64_t x_s1, const int64_t x_s2, const int64_t w_s1,
+                                               const int64_t y_s1, const int64_t y_s2, const int64_t n_t) {
+    constexpr int channels = 32;
+    constexpr int tokens = 32;
+    constexpr int pitch = 41;
+    __shared__ float tile[channels * pitch];
+    const int tid = threadIdx.x;
+    const int load_c = tid / 4;
+    const int load_v = tid % 4;
+    const int64_t t0 = (int64_t) blockIdx.x * tokens;
+    const int64_t c0 = (int64_t) blockIdx.y * channels;
+    const int valid = (int) min((int64_t) tokens, n_t - t0) + 3;
+    const float * row = src0 + (int64_t) blockIdx.z * x_s2 + (c0 + load_c) * x_s1 + t0;
+    const int shift = ((uintptr_t) row & 15) / sizeof(float);
+
+    // Only complete, aligned vectors use float4; row heads and tails stay in bounds.
+    for (int v = load_v * 4; v < 40; v += 16) {
+        const int i = v - shift;
+        float4 x;
+        if (i >= 0 && i + 3 < valid) {
+            // Preserve a single vector transaction across the scalar boundary path.
+            typedef float vector4 __attribute__((ext_vector_type(4)));
+            const vector4 v4 = *(const volatile vector4 *) (row + i);
+            x = make_float4(v4[0], v4[1], v4[2], v4[3]);
+        } else {
+            x.x = i     >= 0 && i     < valid ? row[i    ] : 0.0f;
+            x.y = i + 1 >= 0 && i + 1 < valid ? row[i + 1] : 0.0f;
+            x.z = i + 2 >= 0 && i + 2 < valid ? row[i + 2] : 0.0f;
+            x.w = i + 3 >= 0 && i + 3 < valid ? row[i + 3] : 0.0f;
+        }
+        tile[load_c * pitch + v    ] = x.x;
+        tile[load_c * pitch + v + 1] = x.y;
+        tile[load_c * pitch + v + 2] = x.z;
+        tile[load_c * pitch + v + 3] = x.w;
+    }
+    __syncthreads();
+
+    const int c = tid % channels;
+    const int t = (tid / channels) * 8;
+    const float * xr = src0 + (int64_t) blockIdx.z * x_s2 + (c0 + c) * x_s1 + t0;
+    const int offset = ((uintptr_t) xr & 15) / sizeof(float);
+    const float * window = tile + c * pitch + offset + t;
+    const float4 w = *(const float4 *) (src1 + (c0 + c) * w_s1);
+    const float b = bias != nullptr ? bias[c0 + c] : 0.0f;
+    float x0 = window[0];
+    float x1 = window[1];
+    float x2 = window[2];
+    for (int i = 0; i < 8 && t0 + t + i < n_t; ++i) {
+        const float x3 = window[i + 3];
+        float sumf;
+        {
+#pragma clang fp contract(off)
+            // Match the base kernel's non-unit output-stride arithmetic.
+            sumf = 0.0f;
+            sumf += x0 * w.x;
+            sumf += x1 * w.y;
+            sumf += x2 * w.z;
+            sumf += x3 * w.w;
+        }
+        sumf += b;
+        dst[(int64_t) blockIdx.z * y_s2 + (t0 + t + i) * y_s1 + c0 + c] =
+            apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
+        x0 = x1;
+        x1 = x2;
+        x2 = x3;
+    }
+}
+
+static bool ggml_cuda_ssm_conv_w32y_enabled() {
+    static const bool on = []() {
+        const char * e = getenv("GGML_HIP_SSM_CONV_W32Y");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+#endif
+
 static bool ggml_cuda_ssm_conv_fast_w29i_enabled() {
     static const bool on = []() {
         const char * e = getenv("GGML_HIP_SSM_CONV_FAST_W29I");   // default ON; =0 -> original long-token kernel
@@ -472,6 +555,21 @@ static void ssm_conv_f32_cuda(const float * src0, const float * src1, const floa
                                                                         src0_nb2, src1_nb1, dst, dst_nb0, dst_nb1, dst_nb2, n_t);
         } else {
             const int64_t split_n_t = 32;
+#if defined(GGML_USE_HIP)
+            if (kNC == 4 && ggml_cuda_ssm_conv_w32y_enabled() && nr / 32 <= 65535 &&
+                src0_nb0 == sizeof(float) && src0_nb1 >= (n_t + 3) * (int64_t) sizeof(float) &&
+                src0_nb1 % sizeof(float) == 0 && src0_nb2 % sizeof(float) == 0 &&
+                src1_nb1 >= 4 * (int) sizeof(float) && src1_nb1 % 16 == 0 && ((uintptr_t) src1 & 15) == 0 &&
+                dst_nb0 == sizeof(float) && dst_nb1 >= nr * (int64_t) sizeof(float) &&
+                dst_nb1 % sizeof(float) == 0 && dst_nb2 % sizeof(float) == 0 &&
+                (n_t + split_n_t - 1) / split_n_t <= INT_MAX && n_s <= 65535) {
+                const dim3 blocks((unsigned) ((n_t + split_n_t - 1) / split_n_t), nr / 32, n_s);
+                ssm_conv_prefill_w32y_f32<apply_silu><<<blocks, threads, 0, stream>>>(
+                    src0, src1, bias, dst, src0_nb1 / sizeof(float), src0_nb2 / sizeof(float),
+                    src1_nb1 / sizeof(float), dst_nb1 / sizeof(float), dst_nb2 / sizeof(float), n_t);
+                return;
+            }
+#endif
             if (ggml_cuda_ssm_conv_fast_w29i_enabled() && (n_t + split_n_t - 1) / split_n_t <= INT_MAX && n_s <= 65535) {
                 const dim3 fblocks((unsigned) ((n_t + split_n_t - 1) / split_n_t), (nr + threads - 1) / threads, n_s);
                 ssm_conv_long_token_fast_f32<apply_silu, threads, kNC, split_n_t><<<fblocks, threads, 0, stream>>>(

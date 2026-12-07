@@ -267,6 +267,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-fa-split-kv-override.cpp)
     llama_build_and_test(test-fold-guard-h12.cpp) # FOLD-GUARD-H12: FA op_params[5] n_seq slot move + H12 fusion guard
     llama_build_and_test(test-qsa-idxk-cache.cpp)
+    llama_build_and_test(test-mixed-slot-graph-reuse.cpp)
+    target_include_directories(test-mixed-slot-graph-reuse PRIVATE ${CMAKE_SOURCE_DIR}/src)
     llama_build_and_test(test-topk-exact.cpp)
     llama_build_and_test(test-fa-sparse-topk.cpp)
     llama_build_and_test(test-kld-ear.cpp)

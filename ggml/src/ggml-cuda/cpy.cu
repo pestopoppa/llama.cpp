@@ -393,6 +393,94 @@ static void ggml_cpy_f32_iq4_nl_cuda(
         (cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13);
 }
 
+// W32B1-CPY-BEGIN
+// Same-type quantized copies between strided tensors, e.g. packing the K/V cells of streams {0, 1} out of
+// [n_embd_head, n_head_kv, kv_size, n_stream]. Moves raw blocks, never decodes them.
+// A run is w units of T that are contiguous in both tensors. Each workgroup handles up to 1024 units of one run.
+#define W32B1_BLOCK 256
+#define W32B1_UNITS 4
+
+template <typename T>
+static __global__ void __launch_bounds__(W32B1_BLOCK) k_cpy_same_type_blocks_w32b1(
+        const char * __restrict__ src, char * __restrict__ dst, const int64_t w, const int groups_per_run,
+        const int ne1, const int ne2,
+        const int64_t sb1, const int64_t sb2, const int64_t sb3,
+        const int64_t db1, const int64_t db2, const int64_t db3) {
+    const int run = (int) blockIdx.x / groups_per_run;
+    const int grp = (int) blockIdx.x - run * groups_per_run;
+    const int i23 = run / ne1;
+    const int i1  = run - i23 * ne1;
+    const int i3  = i23 / ne2;
+    const int i2  = i23 - i3 * ne2;
+
+    const T * x = (const T *) (src + i1*sb1 + i2*sb2 + i3*sb3);
+    T       * y = (T *)       (dst + i1*db1 + i2*db2 + i3*db3);
+
+    int64_t i = (int64_t) grp * (W32B1_BLOCK * W32B1_UNITS) + threadIdx.x;
+#pragma unroll
+    for (int j = 0; j < W32B1_UNITS; ++j, i += W32B1_BLOCK) {
+        if (i < w) {
+            y[i] = x[i];
+        }
+    }
+}
+
+// returns false (and launches nothing) when the copy is not a same-type copy of whole quantized rows
+static bool ggml_cuda_cpy_same_type_blocks_w32b1(const ggml_tensor * src0, const ggml_tensor * src1, cudaStream_t stream) {
+    const size_t ts = ggml_type_size(src0->type);
+    if (src0->type != src1->type || !ggml_is_quantized(src0->type) || src0->nb[0] != ts || src1->nb[0] != ts ||
+            !ggml_are_same_shape(src0, src1)) {
+        return false;
+    }
+    if (ggml_nelements(src0) == 0) {
+        return true;
+    }
+
+    // merge every dim that continues the run in both tensors, and drop dims of size 1
+    int64_t run = ggml_row_size(src0->type, src0->ne[0]);
+    int64_t ne[3] = { 1, 1, 1 };
+    int64_t sb[3] = { 0, 0, 0 };
+    int64_t db[3] = { 0, 0, 0 };
+    int     nd    = 0;
+    for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+        if (src0->ne[d] == 1) {
+            continue;
+        }
+        if (nd == 0 && (int64_t) src0->nb[d] == run && (int64_t) src1->nb[d] == run) {
+            run *= src0->ne[d];
+            continue;
+        }
+        ne[nd] = src0->ne[d];
+        sb[nd] = src0->nb[d];
+        db[nd] = src1->nb[d];
+        nd++;
+    }
+
+    // widest unit that divides the run, every stride and both addresses
+    const uint64_t bits = (uint64_t) (uintptr_t) src0->data | (uint64_t) (uintptr_t) src1->data | (uint64_t) run |
+        (uint64_t) (sb[0] | sb[1] | sb[2] | db[0] | db[1] | db[2]);
+    const int64_t unit = (bits & 15u) == 0 ? 16 : (bits & 3u) == 0 ? 4 : (bits & 1u) == 0 ? 2 : 1;
+
+    const int64_t w      = run / unit;
+    const int64_t groups = (w + W32B1_BLOCK*W32B1_UNITS - 1) / (W32B1_BLOCK*W32B1_UNITS);
+    // the global work size of one dimension has to fit in 32 bits
+    GGML_ASSERT(groups * ne[0] * ne[1] * ne[2] <= INT_MAX / W32B1_BLOCK);
+
+    const ggml_cuda_kernel_launch_params params(dim3((unsigned) (groups * ne[0] * ne[1] * ne[2])), W32B1_BLOCK, 0, stream);
+    auto launch = [&](auto kernel) {
+        ggml_cuda_kernel_launch(kernel, params, (const char *) src0->data, (char *) src1->data, w, (int) groups,
+            (int) ne[0], (int) ne[1], sb[0], sb[1], sb[2], db[0], db[1], db[2]);
+    };
+    switch (unit) {
+        case 16: launch(k_cpy_same_type_blocks_w32b1<uint4>);    break;
+        case 4:  launch(k_cpy_same_type_blocks_w32b1<uint32_t>); break;
+        case 2:  launch(k_cpy_same_type_blocks_w32b1<uint16_t>); break;
+        default: launch(k_cpy_same_type_blocks_w32b1<uint8_t>);  break;
+    }
+    return true;
+}
+// W32B1-CPY-END
+
 // check if a same-type copy reduces to a 2D strided copy (height rows of width
 // contiguous bytes), so it can use cudaMemcpy2DAsync instead of the scalar kernel
 static bool ggml_cuda_cpy_as_memcpy_2d(const ggml_tensor * src0, const ggml_tensor * src1,
@@ -400,6 +488,11 @@ static bool ggml_cuda_cpy_as_memcpy_2d(const ggml_tensor * src0, const ggml_tens
     // require matching shape: a reshaped copy maps elements by flat order, which the
     // prefix walk below does not handle
     if (src0->type != src1->type || !ggml_are_same_shape(src0, src1)) {
+        return false;
+    }
+
+    // the walk below counts elements, not blocks: for a quantized type it would overstate the row by the block size
+    if (ggml_is_quantized(src0->type)) {
         return false;
     }
 
@@ -613,6 +706,8 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
             ggml_cpy_scalar_cuda<int32_t, float>
                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
         }
+    } else if (ggml_cuda_cpy_same_type_blocks_w32b1(src0, src1, main_stream)) {
+        // launched
     } else {
         GGML_ABORT("%s: unsupported type combination (%s to %s)\n", __func__,
                 ggml_type_name(src0->type), ggml_type_name(src1->type));

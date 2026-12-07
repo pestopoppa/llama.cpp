@@ -16,6 +16,9 @@
 
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "ggml-impl.h"
+
+#include <cstdlib>
 
 #include <climits>
 #include <cmath>
@@ -371,4 +374,73 @@ static inline ggml_qsa_h12_plan_result ggml_qsa_h12_assert_fused(
                    res.why ? res.why : "unknown");
     }
     return res;
+}
+
+static inline bool ggml_qsa_sigmoid_w32f_enabled() {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_HIP_QSA_SIGMOID_W32F");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return enabled;
+}
+
+// Match the W28F gate tail without extending any input lifetime past its original use.
+static inline int ggml_qsa_sigmoid_match(const ggml_cgraph * graph, int i) {
+    if (i < 0 || i + 4 >= graph->n_nodes) return 0;
+    const ggml_tensor * fa = graph->nodes[i];
+    int n = 5;
+    if (graph->nodes[i + 2]->op == GGML_OP_VIEW) n = 6;
+    if (i + n > graph->n_nodes) return 0;
+    const int idxs[] = { i, i + 1, i + n - 3, i + n - 2, i + n - 1 };
+    const ggml_op ops[] = { GGML_OP_FLASH_ATTN_EXT, GGML_OP_RESHAPE, GGML_OP_CONT, GGML_OP_UNARY, GGML_OP_MUL };
+    const int output = i + n - 1;
+    if (!ggml_can_fuse_subgraph_ext(graph, idxs, 5, ops, &output, 1)) return 0;
+    const ggml_tensor * resh  = graph->nodes[i + 1];
+    const ggml_tensor * cont  = graph->nodes[i + n - 3];
+    const ggml_tensor * unary = graph->nodes[i + n - 2];
+    const ggml_tensor * mul   = graph->nodes[output];
+    const ggml_tensor * gate  = cont->src[0];
+    if (!fa->src[0] || !fa->src[5] || !fa->src[6] || !gate ||
+            resh->src[0] != fa || unary->src[0] != cont ||
+            ggml_get_unary_op(unary) != GGML_UNARY_OP_SIGMOID ||
+            !((mul->src[0] == resh && mul->src[1] == unary) ||
+              (mul->src[1] == resh && mul->src[0] == unary)) ||
+            (n == 6 && gate != graph->nodes[i + 2])) return 0;
+    if (fa->type != GGML_TYPE_F32 || gate->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(fa) || !ggml_is_contiguous(mul) ||
+            gate->nb[0] != sizeof(float) || gate->ne[3] != 1 ||
+            gate->nb[1] % sizeof(float) || gate->nb[2] % sizeof(float) ||
+            gate->ne[0] != fa->ne[0] || gate->ne[1] != fa->ne[1] ||
+            gate->ne[2] != fa->ne[2]*fa->ne[3] ||
+            ggml_nelements(mul) != ggml_nelements(fa) || ggml_nelements(gate) != ggml_nelements(fa) ||
+            !gate->data || !mul->data || (uintptr_t) mul->data % 16) return 0;
+
+    // Include view_src edges and the optional gate VIEW in the external-consumer guard.
+    for (int j = 0; j < graph->n_nodes; ++j) {
+        const ggml_tensor * user = graph->nodes[j];
+        if (j >= i && j < i + n) continue;
+        for (int k = i; k < output; ++k) {
+            const ggml_tensor * t = graph->nodes[k];
+            if (t->flags & GGML_TENSOR_FLAG_OUTPUT) return 0;
+            if (user->view_src == t) return 0;
+            for (const ggml_tensor * src : user->src) if (src == t) return 0;
+        }
+    }
+    if (n == 6 && (gate->flags & GGML_TENSOR_FLAG_OUTPUT)) return 0;
+
+    const auto disjoint = [mul](const ggml_tensor * src) {
+        if (!src || !src->data) return src == nullptr;
+        const uintptr_t a = (uintptr_t) mul->data, b = (uintptr_t) src->data;
+        return a + ggml_nbytes(mul) <= b || b + ggml_nbytes(src) <= a;
+    };
+    if (!disjoint(gate)) return 0;
+    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+        if (s != 3 && !disjoint(fa->src[s])) return 0; // sparse FA never reads the dense mask
+    }
+
+    // The gate VIEW may follow FA, but its storage producer must already have executed.
+    const ggml_tensor * ready = gate;
+    while (ready && (ready->op == GGML_OP_VIEW || ready->op == GGML_OP_RESHAPE)) ready = ready->src[0];
+    for (int j = i; j < graph->n_nodes; ++j) if (graph->nodes[j] == ready) return 0;
+    return n;
 }

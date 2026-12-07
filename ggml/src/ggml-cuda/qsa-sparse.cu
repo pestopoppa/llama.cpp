@@ -14,6 +14,7 @@
 
 #include "qsa-sparse.cuh"
 #include "qsa-sparse-plan.h"
+#include "fattn.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -97,12 +98,28 @@ static bool qsa_strict_guard() {
 // ---------------------------------------------------------------------------------------------
 // kernels
 
+struct qsa_sigmoid_params {
+    const float * gate;
+    int64_t s1, s2;
+    int n_head;
+};
+
+static __device__ __forceinline__ void qsa_sigmoid_apply(float4 & o, const qsa_sigmoid_params & p,
+                                                        int64_t row, int d) {
+    const float * gate = p.gate + (row % p.n_head)*p.s1 + (row / p.n_head)*p.s2 + d;
+    o.x *= 1.0f / (1.0f + expf(-gate[0]));
+    o.y *= 1.0f / (1.0f + expf(-gate[1]));
+    o.z *= 1.0f / (1.0f + expf(-gate[2]));
+    o.w *= 1.0f / (1.0f + expf(-gate[3]));
+}
+
 struct qsa_params {
     const char * q;      // F32 [D, n_tps, n_head, n_stream]
     const char * k;      // [D, n_kv, n_head_kv, n_stream]
     const char * v;
     const char * mask;   // F16
     const char * top_k;  // I32
+    qsa_sigmoid_params sigmoid;
     float      * dst;    // F32 [D, n_head, n_tps, n_stream]
     float      * part_o; // F32 [n_split][rows][D]
     float2     * part_ml;// [n_split][rows]
@@ -400,7 +417,7 @@ static __device__ __forceinline__ int qsa_w25d_qdim(const int sub, const int i) 
     }
 }
 
-template <int D, int G, ggml_type type>
+template <int D, int G, ggml_type type, bool sigmoid = false>
 static __global__ void __launch_bounds__(D, 2) k_qsa_sparse_attn_w25d(const qsa_params p) {
     constexpr int WS    = ggml_cuda_get_physical_warp_size();
     constexpr int NW    = D/WS;
@@ -632,6 +649,7 @@ static __global__ void __launch_bounds__(D, 2) k_qsa_sparse_attn_w25d(const qsa_
         if (p.n_split == 1) {
             const float inv = L[gi] > 0.0f ? 1.0f/L[gi] : 0.0f;
             o.x *= inv; o.y *= inv; o.z *= inv; o.w *= inv;
+            if constexpr (sigmoid) qsa_sigmoid_apply(o, p.sigmoid, row, lane*VPL);
             *(float4 *) (p.dst + row*D + lane*VPL) = o;
         } else {
             *(float4 *) (p.part_o + (split*n_rows + row)*D + lane*VPL) = o;
@@ -644,9 +662,10 @@ static __global__ void __launch_bounds__(D, 2) k_qsa_sparse_attn_w25d(const qsa_
 }
 
 // grid (n_rows, D/CD), 256 threads = NG split groups x NQ float4 dims
-template <int D>
+template <int D, bool sigmoid = false>
 static __global__ void __launch_bounds__(256, 1) k_qsa_sparse_combine_w25d(
-        const float * part_o, const float2 * part_ml, float * dst, const int n_split, const int64_t n_rows) {
+        const float * part_o, const float2 * part_ml, float * dst, const int n_split, const int64_t n_rows,
+        const qsa_sigmoid_params sig = {}) {
     constexpr int WS = ggml_cuda_get_physical_warp_size();
     constexpr int NT = 256;
     constexpr int CD = 64;
@@ -708,6 +727,7 @@ static __global__ void __launch_bounds__(256, 1) k_qsa_sparse_combine_w25d(
         }
         const float inv = Ls > 0.0f ? 1.0f/Ls : 0.0f;
         r.x *= inv; r.y *= inv; r.z *= inv; r.w *= inv;
+        if constexpr (sigmoid) qsa_sigmoid_apply(r, sig, row, d0 + 4*t);
         *(float4 *) (dst + row*D + d0 + 4*t) = r;
     }
 }
@@ -770,7 +790,7 @@ static __device__ __forceinline__ float qsa_w29b_xor(const float v) {
     return __int_as_float(r);
 }
 
-template <int D, int G, ggml_type type>
+template <int D, int G, ggml_type type, bool sigmoid = false>
 // G <= 8 fits 168 VGPRs (3 waves/SIMD) spill-free; G = 12 needs 230 (2 waves/SIMD)
 static __global__ void __launch_bounds__(D, G <= 8 ? 3 : 2) k_qsa_sparse_attn_w29b(const qsa_params p) {
     constexpr int WS    = ggml_cuda_get_physical_warp_size();
@@ -1101,6 +1121,7 @@ static __global__ void __launch_bounds__(D, G <= 8 ? 3 : 2) k_qsa_sparse_attn_w2
         if (p.n_split == 1) {
             const float inv = L[gi] > 0.0f ? 1.0f/L[gi] : 0.0f;
             o.x *= inv; o.y *= inv; o.z *= inv; o.w *= inv;
+            if constexpr (sigmoid) qsa_sigmoid_apply(o, p.sigmoid, row, lane*VPL);
             *(float4 *) (p.dst + row*D + lane*VPL) = o;
         } else {
             *(float4 *) (p.part_o + (split*n_rows + row)*D + lane*VPL) = o;
@@ -1111,6 +1132,10 @@ static __global__ void __launch_bounds__(D, G <= 8 ? 3 : 2) k_qsa_sparse_attn_w2
     }
     } // WS == 64
 }
+
+#if defined(GGML_USE_HIP)
+#include "qsa-sparse-w32x.cuh"
+#endif
 
 // ---------------------------------------------------------------------------------------------
 // host
@@ -1164,18 +1189,40 @@ static void qsa_launch(ggml_backend_cuda_context & ctx, qsa_params p, const int 
         p.part_ml = part_ml.get();
     }
 
+#if defined(GGML_USE_HIP)
+    if (w29b && qsa_w32x_try<D, G, type>(ctx, p)) {
+        return;
+    }
+#endif
+
     const dim3 grid(p.n_tps, p.n_head_kv, p.n_stream*n_split);
     // G = 16 keeps 128 q floats per lane in VGPRs and spills (~90 VGPRs): stays on the W23C kernel
     if constexpr (G <= 12) {
         if (w25d) {
-            if (w29b) {
+            ggml_cuda_fa_sigmoid_epi & epi = g_fa_sigmoid_epi;
+            const bool sigmoid = p.sigmoid.gate != nullptr;
+            if (sigmoid) {
+                p.dst = epi.out;
+                ctx.q8_m1_preq_invalidate_if_overlap(p.dst, n_rows*D*sizeof(float));
+                epi.consumed = true;
+            }
+            if (w29b && sigmoid && n_split == 1) {
+                k_qsa_sparse_attn_w29b<D, G, type, true><<<grid, D, 0, stream>>>(p);
+            } else if (w29b) {
                 k_qsa_sparse_attn_w29b<D, G, type><<<grid, D, 0, stream>>>(p);
+            } else if (sigmoid && n_split == 1) {
+                k_qsa_sparse_attn_w25d<D, G, type, true><<<grid, D, 0, stream>>>(p);
             } else {
                 k_qsa_sparse_attn_w25d<D, G, type><<<grid, D, 0, stream>>>(p);
             }
             if (n_split > 1) {
                 const dim3 grid_c(n_rows, D/64);
-                k_qsa_sparse_combine_w25d<D><<<grid_c, 256, 0, stream>>>(p.part_o, p.part_ml, p.dst, n_split, n_rows);
+                if (sigmoid) {
+                    k_qsa_sparse_combine_w25d<D, true><<<grid_c, 256, 0, stream>>>(
+                        p.part_o, p.part_ml, p.dst, n_split, n_rows, p.sigmoid);
+                } else {
+                    k_qsa_sparse_combine_w25d<D><<<grid_c, 256, 0, stream>>>(p.part_o, p.part_ml, p.dst, n_split, n_rows);
+                }
             }
             return;
         }
@@ -1264,6 +1311,25 @@ bool ggml_cuda_qsa_sparse_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     p.nbv1 = v->nb[1];    p.nbv2 = v->nb[2];    p.nbv3 = v->nb[3];
     p.nbm1 = mask->nb[1]; p.nbm3 = mask->nb[3];
     p.nbt1 = tk->nb[1];   p.nbt2 = tk->nb[2];
+
+#if defined(GGML_USE_HIP)
+    const ggml_cuda_fa_sigmoid_epi & epi = g_fa_sigmoid_epi;
+    if (ggml_qsa_sigmoid_w32f_enabled() && epi.fa == dst && !epi.consumed && epi.gate && epi.out &&
+            epi.ne0 == D && epi.ne1 == n_head && epi.ne2 == n_tps*n_stream &&
+            epi.s1 >= D && epi.s2 >= D && (uintptr_t) epi.out % 16 == 0) {
+        const uintptr_t lo = (uintptr_t) epi.out, hi = lo + ggml_nbytes(dst);
+        const auto disjoint = [lo, hi](const void * data, size_t size) {
+            const uintptr_t begin = (uintptr_t) data;
+            return hi <= begin || begin + size <= lo;
+        };
+        const size_t gate_bytes = sizeof(float)*(D + (n_head - 1)*epi.s1 + (n_tps*n_stream - 1)*epi.s2);
+        if (disjoint(epi.gate, gate_bytes) && disjoint(q->data, ggml_nbytes(q)) &&
+                disjoint(k->data, ggml_nbytes(k)) && disjoint(v->data, ggml_nbytes(v)) &&
+                disjoint(tk->data, ggml_nbytes(tk)) && disjoint(mask->data, ggml_nbytes(mask))) {
+            p.sigmoid = { epi.gate, epi.s1, epi.s2, (int) n_head };
+        }
+    }
+#endif
 
     const int G        = (int) (n_head/n_head_kv);
     const int n_chunks = (int) ((width + D - 1)/D);

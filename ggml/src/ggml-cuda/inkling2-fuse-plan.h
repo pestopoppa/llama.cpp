@@ -23,6 +23,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "../ggml-impl.h"
+#include "plan-index.h"
 
 #include <algorithm>
 #include <array>
@@ -178,11 +179,92 @@ struct ggml_cuda_ink2_plan {
 
 namespace ggml_ink2_plan_detail {
 
+// Wave 32B-2: the planner context is the flat ggml_plan_index, built on first use: on graphs without Inkling-2
+// patterns (every qwen4exp graph) the matchers reject on op codes alone and nothing is ever hashed. The three adaptors
+// keep the find() / end() / at() / count() vocabulary the matchers are written in.
 struct plan_ctx {
-    const ggml_cgraph *                          graph = nullptr;
-    std::unordered_map<const ggml_tensor *, int> local_uses;
-    std::unordered_map<const ggml_tensor *, int> pos;
-    std::unordered_map<const ggml_tensor *, std::vector<const ggml_tensor *>> consumers;
+    const ggml_cgraph * graph = nullptr;
+    mutable bool        indexed = false;
+
+    explicit plan_ctx(const ggml_cgraph * g) : graph(g), pos{ this }, consumers{ this } {}
+    plan_ctx(const plan_ctx &) = delete;
+    plan_ctx & operator=(const plan_ctx &) = delete;
+
+    ggml_plan_index & ix() const {
+        ggml_plan_index & x = ggml_plan_index::scratch();
+        if (!indexed) {
+            x.build(graph, /*with_edges=*/true);
+            indexed = true;
+        }
+        return x;
+    }
+
+    template <typename V> struct result {
+        bool ok;
+        V    second;
+        const result * operator->() const { return this; }
+        bool operator==(const result & o) const { return ok == o.ok; }  // only ever compared with end()
+        bool operator!=(const result & o) const { return ok != o.ok; }
+    };
+
+    // consumers of a tensor inside this split, in graph order, one entry per src reference, self references excluded
+    struct user_list {
+        const ggml_plan_index * ix;
+        int head;
+        int n;
+        struct iterator {
+            const ggml_plan_index * ix;
+            int k;
+            const ggml_tensor * operator*() const { return ix->graph->nodes[ix->edges[k].node]; }
+            iterator & operator++() { k = ix->edges[k].next; return *this; }
+            bool operator!=(const iterator & o) const { return k != o.k; }
+        };
+        iterator begin() const { return { ix, head }; }
+        iterator end()   const { return { ix, -1 }; }
+        size_t   size()  const { return (size_t) n; }
+        const ggml_tensor * front() const { return *begin(); }
+    };
+
+    struct pos_map {
+        const plan_ctx * c;
+        result<int> find(const ggml_tensor * t) const { const int p = c->ix().pos(t); return { p >= 0, p }; }
+        result<int> end() const { return { false, -1 }; }
+        size_t count(const ggml_tensor * t) const { return c->ix().pos(t) >= 0; }
+        int at(const ggml_tensor * t) const {
+            const int p = c->ix().pos(t);
+            GGML_ASSERT(p >= 0);
+            return p;
+        }
+    } pos;
+
+    struct consumer_map {
+        const plan_ctx * c;
+        result<user_list> find(const ggml_tensor * t) const {
+            const ggml_plan_index &       x = c->ix();
+            const ggml_plan_index::info * e = x.get(t);
+            if (!e || e->head < 0) return end();
+            return { true, { &x, e->head, e->uses - e->self_uses } };
+        }
+        result<user_list> end() const { return { false, { nullptr, -1, 0 } }; }
+    } consumers;
+};
+
+// nodes already owned by an anchor (info::mark bit 0); empty until the first commit, which implies a built index
+struct claim_set {
+    const plan_ctx & ctx;
+    bool any = false;
+    size_t count(const ggml_tensor * t) const {
+        if (!any) return 0;
+        const ggml_plan_index::info * e = ctx.ix().get(t);
+        return e && (e->mark & 1);
+    }
+    void insert(const ggml_tensor * t) {
+        ggml_plan_index & x = ctx.ix();
+        const int p = x.pos(t);
+        GGML_ASSERT(p >= 0);  // verify_chain_closed: anchors and elided nodes are nodes of this split
+        x.infos[p].mark |= 1;
+        any = true;
+    }
 };
 
 inline int global_uses(const ggml_cgraph * g, const ggml_tensor * t) {
@@ -227,45 +309,52 @@ inline bool verify_chain_closed(
         const plan_ctx & ctx,
         const std::vector<const ggml_tensor *> & internal,
         const std::vector<const ggml_tensor *> & all_chain,
-        const std::unordered_set<const ggml_tensor *> & claimed) {
-    std::unordered_set<const ggml_tensor *> all_set;
-    all_set.reserve(all_chain.size() * 2);
+        const claim_set & claimed) {
+    ggml_plan_index & ix = ctx.ix();
     for (const ggml_tensor * n : all_chain) {
-        if (!n || !ctx.pos.count(n) || claimed.count(n)) {
+        if (!n || ix.pos(n) < 0 || claimed.count(n)) {
             return false;
         }
-        all_set.insert(n);
     }
 
-    std::unordered_map<const ggml_tensor *, int> in_chain_uses;
-    in_chain_uses.reserve(all_chain.size() * 2);
-    for (const ggml_tensor * n : all_set) {
+    // info::count = src references from the (distinct) chain nodes, info::mark bit 1 = chain node already counted.
+    // Both are reset before returning. `internal` is a subset of `all_chain`, so only nodes need counting.
+    for (const ggml_tensor * n : all_chain) {
+        ggml_plan_index::info & e = ix.infos[ix.pos(n)];
+        if (e.mark & 2) {
+            continue;
+        }
+        e.mark |= 2;
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
-            if (n->src[s] != nullptr) {
-                in_chain_uses[n->src[s]]++;
+            const int p = n->src[s] != nullptr ? ix.pos(n->src[s]) : -1;
+            if (p >= 0) {
+                ix.infos[p].count++;
             }
         }
     }
-
-    std::unordered_set<const ggml_tensor *> checked;
+    bool ok = true;
     for (const ggml_tensor * v : internal) {
-        if (!checked.insert(v).second) {
-            continue;
-        }
         if ((v->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
-            return false;
+            ok = false;
+            break;
         }
         const int gu = global_uses(ctx.graph, v);
-        if (gu < 0) {
-            return false;
-        }
-        auto it = in_chain_uses.find(v);
-        const int icu = (it != in_chain_uses.end()) ? it->second : 0;
-        if (icu != gu) {
-            return false;
+        const ggml_plan_index::info * e = ix.get(v);
+        if (gu < 0 || (e ? e->count : 0) != gu) {
+            ok = false;
+            break;
         }
     }
-    return true;
+    for (const ggml_tensor * n : all_chain) {
+        ix.infos[ix.pos(n)].mark &= ~2;
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            const int p = n->src[s] != nullptr ? ix.pos(n->src[s]) : -1;
+            if (p >= 0) {
+                ix.infos[p].count = 0;
+            }
+        }
+    }
+    return ok;
 }
 
 inline bool is_gallocr_managed_keep_live(const ggml_tensor * p) {
@@ -405,7 +494,7 @@ inline bool is_noop_node(const ggml_tensor * n) {
 // ====================================================================================================
 inline bool try_match_situ(
         const plan_ctx & ctx, ggml_tensor * mul_final,
-        const std::unordered_set<const ggml_tensor *> & claimed,
+        const claim_set & claimed,
         ggml_cuda_ink2_anchor & out) {
     if (mul_final->op != GGML_OP_MUL || !f32c(mul_final) || mul_final->ne[3] != 1) {
         return false;
@@ -524,7 +613,7 @@ struct clip_match_raw {
 
 inline bool match_clip_core(
         const plan_ctx & ctx, ggml_tensor * mul_out,
-        const std::unordered_set<const ggml_tensor *> & claimed,
+        const claim_set & claimed,
         clip_match_raw & cm) {
     if (mul_out->op != GGML_OP_MUL || !f32c(mul_out) || mul_out->ne[3] != 1) {
         return false;
@@ -603,7 +692,7 @@ inline bool match_clip_core(
     // Optional trailing * tau: tau is [1, 1, T, 1] F32 contiguous
     auto cit = ctx.consumers.find(mul_out);
     if (cit != ctx.consumers.end() && cit->second.size() == 1) {
-        const ggml_tensor * u = cit->second[0];
+        const ggml_tensor * u = cit->second.front();
         if (u && u->op == GGML_OP_MUL && f32c(u) && ggml_are_same_shape(u, mul_out) && !claimed.count(u)) {
             const ggml_tensor * other = (u->src[0] == mul_out) ? u->src[1] : (u->src[1] == mul_out ? u->src[0] : nullptr);
             if (other && f32c(other) && other->ne[0] == 1 && other->ne[1] == 1 &&
@@ -625,7 +714,7 @@ inline bool match_clip_core(
 
 inline bool try_match_clip(
         const plan_ctx & ctx, ggml_tensor * mul_out,
-        const std::unordered_set<const ggml_tensor *> & claimed,
+        const claim_set & claimed,
         ggml_cuda_ink2_anchor & out) {
     clip_match_raw cm;
     if (!match_clip_core(ctx, mul_out, claimed, cm)) {
@@ -653,7 +742,7 @@ inline bool try_match_clip(
 // ====================================================================================================
 inline bool try_match_rel_bias_fa_mask(
         const plan_ctx & ctx, ggml_tensor * fa_mask,
-        const std::unordered_set<const ggml_tensor *> & claimed,
+        const claim_set & claimed,
         ggml_cuda_ink2_anchor & out) {
     const bool is_unchunked = is_cast_op(fa_mask);
     const bool is_chunked   = (fa_mask != nullptr && fa_mask->op == GGML_OP_SET_ROWS);
@@ -728,6 +817,11 @@ inline bool try_match_rel_bias_fa_mask(
     } else {
         // Chunked SET_ROWS loop (src/models/inkling2.cpp:453-479 when n_tps > 32):
         // Match ONLY on the final SET_ROWS node (no downstream SET_ROWS consumes it on src[2]).
+        // (The loop below requires ADD / VIEW operands on it; checking that first keeps plain F16 KV SET_ROWS index-free.)
+        if (!fa_mask->src[0] || fa_mask->src[0]->op != GGML_OP_ADD || !fa_mask->src[1] ||
+            fa_mask->src[1]->op != GGML_OP_VIEW) {
+            return false;
+        }
         auto cit = ctx.consumers.find(fa_mask);
         if (cit != ctx.consumers.end()) {
             for (const ggml_tensor * cons : cit->second) {
@@ -1028,7 +1122,7 @@ inline bool try_match_rel_bias_fa_mask(
 // ====================================================================================================
 inline bool try_match_convolve(
         const plan_ctx & ctx, ggml_tensor * scale_n,
-        const std::unordered_set<const ggml_tensor *> & claimed,
+        const claim_set & claimed,
         ggml_cuda_ink2_anchor & out) {
     // scale_n = ggml_scale(ctx0, ggml_add(ctx0, cur, conv_out), inv_sqrt)
     if (scale_n->op != GGML_OP_SCALE || !f32c(scale_n) || ggml_get_op_params_f32(scale_n, 1) != 0.0f) {
@@ -1213,7 +1307,7 @@ inline bool try_match_convolve(
             if (uit == ctx.consumers.end() || uit->second.size() != 1) {
                 continue;
             }
-            const ggml_tensor * cpy = uit->second[0];
+            const ggml_tensor * cpy = uit->second.front();
             if (!cpy || cpy->op != GGML_OP_CPY || cpy->src[0] != u || cpy->src[1] == cpy) {
                 continue;
             }
@@ -1334,7 +1428,7 @@ inline bool try_match_convolve(
         if (pit == ctx.consumers.end() || pit->second.size() != 1) {
             return false;
         }
-        const ggml_tensor * v2d = pit->second[0];
+        const ggml_tensor * v2d = pit->second.front();
         if (!v2d || v2d->op != GGML_OP_VIEW || v2d->ne[0] != C || v2d->ne[1] != (int64_t) nt * ns ||
             v2d->ne[2] != 1 || v2d->ne[3] != 1 || v2d->view_offs != 0) {
             return false;
@@ -1343,7 +1437,7 @@ inline bool try_match_convolve(
         if (vit == ctx.consumers.end() || vit->second.size() != 1) {
             return false;
         }
-        const ggml_tensor * sr = vit->second[0];
+        const ggml_tensor * sr = vit->second.front();
         if (!sr || sr->op != GGML_OP_SET_ROWS || sr->src[0] != v2d || !sr->src[1] ||
             (sr->type != GGML_TYPE_F16 && sr->type != GGML_TYPE_F32) ||
             (sr->src[1]->type != GGML_TYPE_I64 && sr->src[1]->type != GGML_TYPE_I32) ||
@@ -1371,7 +1465,7 @@ inline bool try_match_convolve(
 
     auto sit = ctx.consumers.find(scale_n);
     if (sit != ctx.consumers.end() && sit->second.size() == 1) {
-        const ggml_tensor * u = sit->second[0];
+        const ggml_tensor * u = sit->second.front();
         // Post-A: ADD(residual, scale_n)
         if (u && u->op == GGML_OP_ADD && f32c(u) && ggml_are_same_shape(u, scale_n) && !claimed.count(u)) {
             const ggml_tensor * res = (u->src[0] == scale_n) ? u->src[1] : (u->src[1] == scale_n ? u->src[0] : nullptr);
@@ -1395,9 +1489,9 @@ inline bool try_match_convolve(
             auto rit = ctx.consumers.find(u);
             if (rit != ctx.consumers.end()) {
                 // Check Post-C: RMS_NORM(u, eps)
-                if (rit->second.size() == 1 && rit->second[0] && rit->second[0]->op == GGML_OP_RMS_NORM &&
-                    f32c(rit->second[0]) && !claimed.count(rit->second[0])) {
-                    ggml_tensor * rn = const_cast<ggml_tensor *>(rit->second[0]);
+                if (rit->second.size() == 1 && rit->second.front() && rit->second.front()->op == GGML_OP_RMS_NORM &&
+                    f32c(rit->second.front()) && !claimed.count(rit->second.front())) {
+                    ggml_tensor * rn = const_cast<ggml_tensor *>(rit->second.front());
                     std::vector<const ggml_tensor *> ext_int = out.elided;
                     ext_int.push_back(scale_n);
                     ext_int.push_back(u);
@@ -1464,7 +1558,7 @@ inline bool try_match_convolve(
 // ====================================================================================================
 inline bool try_match_mix(
         const plan_ctx & ctx, ggml_tensor * mm2,
-        const std::unordered_set<const ggml_tensor *> & claimed,
+        const claim_set & claimed,
         ggml_cuda_ink2_anchor & out) {
     // mm2 = MUL_MAT(CONT(TRANSPOSE(states_norm)), SOFT_MAX(MUL_MAT(states_norm, queries)))
     if (mm2->op != GGML_OP_MUL_MAT || !f32c(mm2) || mm2->ne[3] != 1) {
@@ -1585,7 +1679,7 @@ inline bool try_match_mix(
         if (c1 == ctx.consumers.end() || c1->second.size() != 1) {
             return false;
         }
-        const ggml_tensor * next = c1->second[0];
+        const ggml_tensor * next = c1->second.front();
         if (next && next->op == GGML_OP_CONT) {
             add_int.push_back(next);
             cur_n = next;
@@ -1593,7 +1687,7 @@ inline bool try_match_mix(
             if (c1 == ctx.consumers.end() || c1->second.size() != 1) {
                 return false;
             }
-            next = c1->second[0];
+            next = c1->second.front();
         }
         if (!next || next->op != GGML_OP_RMS_NORM || !f32c(next) || claimed.count(next)) {
             return false;
@@ -1603,7 +1697,7 @@ inline bool try_match_mix(
         if (c2 == ctx.consumers.end() || c2->second.size() != 1) {
             return false;
         }
-        const ggml_tensor * mul = c2->second[0];
+        const ggml_tensor * mul = c2->second.front();
         if (!mul || mul->op != GGML_OP_MUL || !f32c(mul) || claimed.count(mul) ||
             mul->ne[0] != E || mul->ne[1] != T || mul->ne[2] != 1 || mul->ne[3] != 1) {
             return false;
@@ -1621,7 +1715,7 @@ inline bool try_match_mix(
 
     auto mit = ctx.consumers.find(mm2);
     if (Q == 1 && mit != ctx.consumers.end() && mit->second.size() == 1) {
-        const ggml_tensor * v = mit->second[0];
+        const ggml_tensor * v = mit->second.front();
         if (v && is_reshape_or_view(v) && ggml_is_contiguous(v) &&
             v->ne[0] == E && v->ne[1] == T && v->ne[2] == 1 && v->ne[3] == 1 &&
             (v->op == GGML_OP_RESHAPE || v->view_offs == 0)) {
@@ -1741,7 +1835,7 @@ inline bool try_match_mix(
 // ====================================================================================================
 inline bool try_match_control(
         const plan_ctx & ctx, ggml_tensor * add_out,
-        const std::unordered_set<const ggml_tensor *> & claimed,
+        const claim_set & claimed,
         ggml_cuda_ink2_anchor & out) {
     // add_out = ADD(SUB(cur, MUL(TANH(MUL_MAT(w_forget, gate)), cur)),
     //               MUL(TANH(MUL_MAT(w_gain, gate)), msg))
@@ -2136,45 +2230,45 @@ inline void ggml_ink2_fuse_plan_build(const ggml_cgraph * cgraph, ggml_cuda_ink2
         return;
     }
 
-    // Zero-allocation fast-skip when no Inkling-2 anchor op exists in the graph
-    // (avoids per-graph hash-map heap churn on pure MUL_MAT_ID / non-Ink2 graphs).
-    bool has_candidate = false;
+    // One op-code pass buckets the possible anchors (ascending node order); every later pass visits only its bucket.
+    static thread_local std::vector<int> c_conv, c_mask, c_main, c_clip, c_rms;
+    for (auto * v : { &c_conv, &c_mask, &c_main, &c_clip, &c_rms }) v->clear();
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * n = cgraph->nodes[i];
         if (!n) continue;
-        const ggml_op op = n->op;
-        if (op == GGML_OP_SCALE || op == GGML_OP_CPY || op == GGML_OP_MUL ||
-            op == GGML_OP_MUL_MAT || op == GGML_OP_ADD) {
-            has_candidate = true;
-            break;
+        // the operand op checks repeat the first rejects of the matching try_match_* function
+        const ggml_tensor * s0 = n->src[0];
+        const ggml_tensor * s1 = n->src[1];
+        switch (n->op) {
+            case GGML_OP_SCALE:
+                if (s0 && s0->op == GGML_OP_ADD) c_conv.push_back(i);
+                break;
+            case GGML_OP_CPY:
+                if (is_cast_op(n)) c_mask.push_back(i);
+                break;
+            case GGML_OP_SET_ROWS:
+                c_mask.push_back(i);
+                break;
+            case GGML_OP_MUL:
+                if (s0 && s0->op == GGML_OP_MUL)   c_main.push_back(i);  // SITU
+                if (s1 && s1->op == GGML_OP_CLAMP) c_clip.push_back(i);  // CLIP
+                break;
+            case GGML_OP_MUL_MAT:
+                if (s0 && s1 && s0->op == GGML_OP_CONT && s1->op == GGML_OP_SOFT_MAX) c_main.push_back(i);  // MIX
+                break;
+            case GGML_OP_ADD:
+                if (s0 && s1 && s0->op == GGML_OP_SUB && s1->op == GGML_OP_MUL) c_main.push_back(i);  // CONTROL
+                break;
+            case GGML_OP_RMS_NORM:
+                c_rms.push_back(i);
+                break;
+            default:
+                break;
         }
     }
-    if (!has_candidate) {
-        return;
-    }
 
-    plan_ctx ctx;
-    ctx.graph = cgraph;
-    ctx.pos.reserve(cgraph->n_nodes * 2);
-    ctx.local_uses.reserve(cgraph->n_nodes * 2);
-    ctx.consumers.reserve(cgraph->n_nodes * 2);
-
-    for (int i = 0; i < cgraph->n_nodes; ++i) {
-        const ggml_tensor * n = cgraph->nodes[i];
-        if (!n) continue;
-        ctx.pos[n] = i;
-        for (int s = 0; s < GGML_MAX_SRC; ++s) {
-            if (n->src[s] != nullptr) {
-                ctx.local_uses[n->src[s]]++;
-                if (n->src[s] != n) {
-                    ctx.consumers[n->src[s]].push_back(n);
-                }
-            }
-        }
-    }
-
-    std::unordered_set<const ggml_tensor *> claimed;
-    claimed.reserve(cgraph->n_nodes);
+    plan_ctx  ctx(cgraph);
+    claim_set claimed{ ctx };
 
     auto commit_anchor = [&](ggml_cuda_ink2_anchor & an) {
         finalize_anchor_positions(ctx, an);
@@ -2188,39 +2282,32 @@ inline void ggml_ink2_fuse_plan_build(const ggml_cgraph * cgraph, ggml_cuda_ink2
 
     // Pass 1: Match primary patterns in priority order (CONVOLVE first so it can absorb k_clip/v_norm/res_add;
     // then REL_BIAS_FA_MASK; then SITU, MIX, CONTROL; then remaining CLIPs!)
-    for (int i = 0; i < cgraph->n_nodes; ++i) {
+    // (the matchers write `an` only when they succeed, and commit_anchor moves it out)
+    ggml_cuda_ink2_anchor an;
+    for (const int i : c_conv) {
         ggml_tensor * n = cgraph->nodes[i];
-        if (!n || claimed.count(n)) continue;
-        ggml_cuda_ink2_anchor an;
-        if (n->op == GGML_OP_SCALE && try_match_convolve(ctx, n, claimed, an)) {
+        if (!claimed.count(n) && try_match_convolve(ctx, n, claimed, an)) {
             commit_anchor(an);
         }
     }
-    for (int i = 0; i < cgraph->n_nodes; ++i) {
+    for (const int i : c_mask) {
         ggml_tensor * n = cgraph->nodes[i];
-        if (!n || claimed.count(n)) continue;
-        ggml_cuda_ink2_anchor an;
-        if ((is_cast_op(n) || n->op == GGML_OP_SET_ROWS) && try_match_rel_bias_fa_mask(ctx, n, claimed, an)) {
+        if (!claimed.count(n) && try_match_rel_bias_fa_mask(ctx, n, claimed, an)) {
             commit_anchor(an);
         }
     }
-    for (int i = 0; i < cgraph->n_nodes; ++i) {
+    for (const int i : c_main) {
         ggml_tensor * n = cgraph->nodes[i];
-        if (!n || claimed.count(n)) continue;
-        ggml_cuda_ink2_anchor an;
-        if (n->op == GGML_OP_MUL && try_match_situ(ctx, n, claimed, an)) {
-            commit_anchor(an);
-        } else if (n->op == GGML_OP_MUL_MAT && try_match_mix(ctx, n, claimed, an)) {
-            commit_anchor(an);
-        } else if (n->op == GGML_OP_ADD && try_match_control(ctx, n, claimed, an)) {
+        if (claimed.count(n)) continue;
+        if (n->op == GGML_OP_MUL     ? try_match_situ(ctx, n, claimed, an) :
+            n->op == GGML_OP_MUL_MAT ? try_match_mix(ctx, n, claimed, an) :
+                                       try_match_control(ctx, n, claimed, an)) {
             commit_anchor(an);
         }
     }
-    for (int i = 0; i < cgraph->n_nodes; ++i) {
+    for (const int i : c_clip) {
         ggml_tensor * n = cgraph->nodes[i];
-        if (!n || claimed.count(n)) continue;
-        ggml_cuda_ink2_anchor an;
-        if (n->op == GGML_OP_MUL && try_match_clip(ctx, n, claimed, an)) {
+        if (!claimed.count(n) && try_match_clip(ctx, n, claimed, an)) {
             commit_anchor(an);
         }
     }
@@ -2275,8 +2362,9 @@ inline void ggml_ink2_fuse_plan_build(const ggml_cgraph * cgraph, ggml_cuda_ink2
     // Pass 3: Batch 3 independent consecutive INK2_FUSE_CONTROL anchors (Q/K/V loop controllers) into INK2_FUSE_CONTROL_3X
     {
         std::vector<ggml_tensor *> ctrl_anchors;
-        for (int i = 0; i < cgraph->n_nodes; ++i) {
+        for (const int i : c_main) {  // a CONTROL anchor is its ADD
             ggml_tensor * n = cgraph->nodes[i];
+            if (n->op != GGML_OP_ADD) continue;
             auto it = plan.anchors.find(n);
             if (it != plan.anchors.end() && it->second.kind == INK2_FUSE_CONTROL) {
                 ctrl_anchors.push_back(n);
@@ -2354,7 +2442,9 @@ inline void ggml_ink2_fuse_plan_build(const ggml_cgraph * cgraph, ggml_cuda_ink2
 
     // Pass 4: Batch 3 consecutive independent RMS_NORM+MUL(gamma) pairs (after looped Q/K/V controls) -> INK2_FUSE_RMS_NORM_3X
     {
-        for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
+        int next = 0;  // first node not consumed by the previous match
+        for (const int i : c_rms) {
+            if (i < next || i + 5 >= cgraph->n_nodes) continue;
             ggml_tensor * r0 = cgraph->nodes[i + 0];
             ggml_tensor * m0 = cgraph->nodes[i + 1];
             ggml_tensor * r1 = cgraph->nodes[i + 2];
@@ -2362,11 +2452,11 @@ inline void ggml_ink2_fuse_plan_build(const ggml_cgraph * cgraph, ggml_cuda_ink2
             ggml_tensor * r2 = cgraph->nodes[i + 4];
             ggml_tensor * m2 = cgraph->nodes[i + 5];
             if (!r0 || !m0 || !r1 || !m1 || !r2 || !m2) continue;
-            if (claimed.count(r0) || claimed.count(m0) || claimed.count(r1) ||
-                claimed.count(m1) || claimed.count(r2) || claimed.count(m2)) continue;
             if (r0->op != GGML_OP_RMS_NORM || m0->op != GGML_OP_MUL ||
                 r1->op != GGML_OP_RMS_NORM || m1->op != GGML_OP_MUL ||
                 r2->op != GGML_OP_RMS_NORM || m2->op != GGML_OP_MUL) continue;
+            if (claimed.count(r0) || claimed.count(m0) || claimed.count(r1) ||
+                claimed.count(m1) || claimed.count(r2) || claimed.count(m2)) continue;
             auto get_gamma = [](const ggml_tensor * rn, const ggml_tensor * mul) -> const ggml_tensor * {
                 if (!f32c(rn) || !f32c(mul) || !ggml_are_same_shape(rn, mul) || rn->ne[2] != 1 || rn->ne[3] != 1) return nullptr;
                 const ggml_tensor * g = (mul->src[0] == rn) ? mul->src[1] : (mul->src[1] == rn ? mul->src[0] : nullptr);
@@ -2403,7 +2493,7 @@ inline void ggml_ink2_fuse_plan_build(const ggml_cgraph * cgraph, ggml_cuda_ink2
                 add_unique_keep_live(an.keep_live, an.rn3_gamma[j]);
             }
             commit_anchor(an);
-            i += 5;
+            next = i + 6;
         }
     }
 
@@ -2449,7 +2539,7 @@ inline void ggml_ink2_fuse_plan_build(const ggml_cgraph * cgraph, ggml_cuda_ink2
             // gr -> reshape_3d (history) -> views (past_v) -> fused convolves
             auto gcit = ctx.consumers.find(gr);
             if (gcit == ctx.consumers.end() || gcit->second.size() != 1) continue;
-            const ggml_tensor * hist = gcit->second[0];
+            const ggml_tensor * hist = gcit->second.front();
             if (!hist || hist->op != GGML_OP_RESHAPE || global_uses(cgraph, gr) != 1) continue;
             auto hcit = ctx.consumers.find(hist);
             if (hcit == ctx.consumers.end()) continue;

@@ -16,6 +16,8 @@
 //
 // Env:
 //   GGML_HIP_TOPK_ASM=0       disable the fast path at run time (default: enabled when compiled in)
+//   GGML_HIP_TOPK_FUSED_W32Q=0  run asm + topk_asm_unique_ids for every row count (default: up to 32 rows of
+//                             128 / 256 experts run k_topk_moe_fused_w32q, same arithmetic, one launch)
 //   GGML_HIP_TOPK_ASM_LOG=1   log every fast-path call (default: one line at first use, one per new reject reason)
 //
 // Graph capture: hipModuleLaunchKernel is captured and replayed correctly on ROCm 6.2 (AK-ASM-T0). Code objects are
@@ -217,6 +219,227 @@ static __global__ void topk_asm_unique_ids(const int32_t * src, const int64_t sr
     }
 }
 
+// Wave 32Q: asm topksoftmax + topk_asm_unique_ids in one launch, one wave64 per row, registers only.
+//
+// The outputs must be the asm's bits, so this repeats the asm's arithmetic. topk_moe_wave64 (and Wave 31E) round
+// differently: they subtract the row max, call expf, divide, and keep denormals.
+//   - e = v_exp_f32(x * 0x3fb8aa3b): no max subtraction, no expf range reduction;
+//   - row sum: lane l adds experts l, l + 64, ... in that order, then an ascending 1, 2, 4, ..., 32 tree;
+//   - p = e * v_rcp_f32(sum), w = p * v_rcp_f32(p_0 + p_1 + ...) added in rank order: raw rcp, not a division;
+//   - MODE as in the .co descriptor: f32 denormals flushed, IEEE and DX10_CLAMP off (HIP kernels start with all on).
+// All f32 arithmetic is inline asm on bit patterns, so compiler flags cannot contract, reorder or canonicalize it.
+// Rank order is (p desc, expert asc); a picked expert becomes +0, also as in the asm. While the round max is > 0 every
+// pick is therefore new. Otherwise (p underflow, NaN row) the asm repeats ids, and the cold branch applies the
+// topk_asm_unique_ids rule.
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx90a__)
+// DPP reads need 2 wait states after the VALU write. The last lane ends up with the reduction of all 64 lanes.
+#define TOPK_W32Q_REDUCE(op, t, src)                                                  \
+    "s_nop 1\n\t" op " " t ", " src ", " src " quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\n\t" \
+    "s_nop 1\n\t" op " " t ", " t ", " t " quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf\n\t"     \
+    "s_nop 1\n\t" op " " t ", " t ", " t " row_shr:4 row_mask:0xf bank_mask:0xf\n\t"               \
+    "s_nop 1\n\t" op " " t ", " t ", " t " row_shr:8 row_mask:0xf bank_mask:0xf\n\t"               \
+    "s_nop 1\n\t" op " " t ", " t ", " t " row_bcast:15 row_mask:0xf bank_mask:0xf\n\t"            \
+    "s_nop 1\n\t" op " " t ", " t ", " t " row_bcast:31 row_mask:0xf bank_mask:0xf\n\t"            \
+    "s_nop 0\n\t"
+
+static __device__ __forceinline__ uint32_t topk_w32q_exp(uint32_t x) {
+    asm volatile("v_mul_f32_e32 %0, 0x3fb8aa3b, %0\n\tv_exp_f32_e32 %0, %0\n\ts_nop 0" : "+v"(x));
+    return x;
+}
+
+static __device__ __forceinline__ uint32_t topk_w32q_add(uint32_t a, const uint32_t b) {
+    asm volatile("v_add_f32_e32 %0, %0, %1" : "+v"(a) : "v"(b));
+    return a;
+}
+
+static __device__ __forceinline__ uint32_t topk_w32q_mul(uint32_t a, const uint32_t b) {
+    asm volatile("v_mul_f32_e32 %0, %0, %1" : "+v"(a) : "v"(b));
+    return a;
+}
+
+static __device__ __forceinline__ uint32_t topk_w32q_rcp(const uint32_t a) {
+    uint32_t r;
+    asm volatile("v_rcp_f32_e32 %0, %1\n\ts_nop 0" : "=v"(r) : "v"(a));
+    return r;
+}
+
+// SALU pick: s_ff1 gives -1 for an empty mask, so the unsigned min is the lowest matching expert, or ~0 without a match
+// (then no register is cleared and the id is n_expert - 1, as in the asm).
+#define TOPK_W32Q_FF1(eq, base) "s_ff1_i32_b64 %[t], " eq "\n\ts_or_b32 %[t], %[t], " base "\n\ts_min_u32 %[e], %[e], %[t]\n\t"
+#define TOPK_W32Q_CLEAR(p, i)                                                                  \
+    "s_cmp_eq_u32 %[t], " i "\n\ts_cselect_b64 %[c], %[bit], 0\n\t"                            \
+    "v_cndmask_b32_e64 " p ", " p ", 0, %[c]\n\t"
+
+#endif
+
+template <int n_expert, int k>
+__launch_bounds__(64, 1)
+static __global__ void k_topk_moe_fused_w32q(const uint32_t * logits, uint32_t * weights, int32_t * ids,
+                                             const int renormalize) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx90a__)
+    static_assert(n_expert == 128 || n_expert == 256, "2 or 4 experts per lane");
+    static_assert(k <= 8, "k <= 8");
+    constexpr int EPT = n_expert / 64;
+
+    const int row  = (int) blockIdx.x;
+    const int lane = (int) threadIdx.x;
+    logits  += (int64_t) n_expert * row;
+    weights += (int64_t) k * row;
+    ids     += (int64_t) n_expert * row;
+
+    // the whole row is in registers before anything is written: for one row the outputs may overlap the logits
+    uint32_t p[EPT];
+#pragma unroll
+    for (int i = 0; i < EPT; ++i) {
+        p[i] = logits[i * 64 + lane];
+    }
+
+    // MODE[9:4] = IEEE 0, DX10_CLAMP 0, denorm_16_64 3, denorm_32 0. No compiler-generated f32 op follows.
+    asm volatile("s_setreg_imm32_b32 hwreg(HW_REG_MODE, 4, 6), 0xc\n\ts_nop 1");
+
+#pragma unroll
+    for (int i = 0; i < EPT; ++i) {
+        p[i] = topk_w32q_exp(p[i]);
+    }
+    uint32_t part = 0;
+#pragma unroll
+    for (int i = 0; i < EPT; ++i) {
+        part = topk_w32q_add(part, p[i]);
+    }
+    uint32_t sum;
+    uint32_t tmp;
+    asm volatile(TOPK_W32Q_REDUCE("v_add_f32_dpp", "%1", "%2") "v_readlane_b32 %0, %1, 63"
+                 : "=s"(sum), "=&v"(tmp) : "v"(part));
+    const uint32_t inv = topk_w32q_rcp(sum);
+#pragma unroll
+    for (int i = 0; i < EPT; ++i) {
+        p[i] = topk_w32q_mul(p[i], inv);
+    }
+
+    uint32_t w      = 0;   // lane r = p of rank r
+    uint32_t out_id = 0;   // lane r = expert of rank r
+    uint32_t w_sum  = 0;
+    uint32_t m      = 0;   // max of the current round, the same in every lane
+#pragma unroll
+    for (int r = 0; r < k; ++r) {
+        uint32_t h;
+        if constexpr (EPT == 4) {
+            asm volatile("v_max_f32_e32 %0, %1, %2\n\tv_max3_f32 %0, %0, %3, %4"
+                         : "=&v"(h) : "v"(p[0]), "v"(p[1]), "v"(p[2]), "v"(p[3]));
+        } else {
+            asm volatile("v_max_f32_e32 %0, %1, %2" : "=v"(h) : "v"(p[0]), "v"(p[1]));
+        }
+        uint32_t e, t;
+        uint64_t c, bit;
+        asm volatile(TOPK_W32Q_REDUCE("v_max_f32_dpp", "%[v]", "%[h]")
+                     "v_readlane_b32 %[m], %[v], 63\n\t"
+                     "v_add_f32_e32 %[ws], %[m], %[ws]\n\t"
+                     "v_writelane_b32 %[w], %[m], %[r]"
+                     : [m] "=&s"(m), [v] "=&v"(tmp), [ws] "+&v"(w_sum), [w] "+&v"(w)
+                     : [h] "v"(h), [r] "n"(r));
+        if constexpr (EPT == 4) {
+            uint64_t c1, c2;
+            asm volatile("v_cmp_eq_f32_e64 %[c], %[m], %[p0]\n\t"
+                         "v_cmp_eq_f32_e64 %[c1], %[m], %[p1]\n\t"
+                         "v_cmp_eq_f32_e64 %[c2], %[m], %[p2]\n\t"
+                         "v_cmp_eq_f32_e64 %[bit], %[m], %[p3]\n\t"
+                         "s_ff1_i32_b64 %[e], %[c]\n\t"
+                         TOPK_W32Q_FF1("%[c1]", "64") TOPK_W32Q_FF1("%[c2]", "0x80") TOPK_W32Q_FF1("%[bit]", "0xc0")
+                         "s_lshl_b64 %[bit], 1, %[e]\n\t"
+                         "s_lshr_b32 %[t], %[e], 6\n\t"
+                         TOPK_W32Q_CLEAR("%[p0]", "0") TOPK_W32Q_CLEAR("%[p1]", "1")
+                         TOPK_W32Q_CLEAR("%[p2]", "2") TOPK_W32Q_CLEAR("%[p3]", "3")
+                         "s_min_u32 %[e], %[e], 0xff\n\t"
+                         "v_writelane_b32 %[id], %[e], %[r]"
+                         : [p0] "+&v"(p[0]), [p1] "+&v"(p[1]), [p2] "+&v"(p[2]), [p3] "+&v"(p[3]), [id] "+&v"(out_id),
+                           [e] "=&s"(e), [t] "=&s"(t), [c] "=&s"(c), [c1] "=&s"(c1), [c2] "=&s"(c2), [bit] "=&s"(bit)
+                         : [m] "s"(m), [r] "n"(r) : "scc");
+        } else {
+            asm volatile("v_cmp_eq_f32_e64 %[c], %[m], %[p0]\n\t"
+                         "v_cmp_eq_f32_e64 %[bit], %[m], %[p1]\n\t"
+                         "s_ff1_i32_b64 %[e], %[c]\n\t"
+                         TOPK_W32Q_FF1("%[bit]", "64")
+                         "s_lshl_b64 %[bit], 1, %[e]\n\t"
+                         "s_lshr_b32 %[t], %[e], 6\n\t"
+                         TOPK_W32Q_CLEAR("%[p0]", "0") TOPK_W32Q_CLEAR("%[p1]", "1")
+                         "s_min_u32 %[e], %[e], 0x7f\n\t"
+                         "v_writelane_b32 %[id], %[e], %[r]"
+                         : [p0] "+&v"(p[0]), [p1] "+&v"(p[1]), [id] "+&v"(out_id),
+                           [e] "=&s"(e), [t] "=&s"(t), [c] "=&s"(c), [bit] "=&s"(bit)
+                         : [m] "s"(m), [r] "n"(r) : "scc");
+        }
+    }
+
+    // The round maxima never increase, so a last one in (0, +inf] means k distinct picks.
+    if (__builtin_expect(__builtin_amdgcn_readfirstlane(m) - 1u >= 0x7f800000u, 0)) {
+        uint32_t id[k];
+        uint32_t keep = 0;
+        uint32_t used = 0;  // at most 8 ids are in use, so the free ones needed are all below 16
+#pragma unroll
+        for (int j = 0; j < k; ++j) {
+            id[j] = __builtin_amdgcn_readlane(out_id, j);
+            bool first = true;
+#pragma unroll
+            for (int i = 0; i < j; ++i) {
+                first = first && id[i] != id[j];
+            }
+            if (first) {
+                keep |= 1u << j;
+                used |= id[j] < 32 ? 1u << id[j] : 0u;
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < k; ++j) {
+            if (!((keep >> j) & 1u)) {
+                id[j] = __builtin_ctz(~used);
+                used |= used + 1u;
+            }
+            out_id = lane == j ? id[j] : out_id;
+        }
+    }
+
+    if (renormalize) {
+        w = topk_w32q_mul(w, topk_w32q_rcp(w_sum));
+    }
+    if (lane < k) {
+        ids[lane]     = (int32_t) out_id;
+        weights[lane] = w;
+    }
+#else
+    GGML_UNUSED_VARS(logits, weights, ids, renormalize);
+    NO_DEVICE_CODE;
+#endif
+}
+
+static bool topk_fused_w32q_enabled() {
+    static const bool v = topk_asm_env_flag("GGML_HIP_TOPK_FUSED_W32Q", true);
+    return v;
+}
+
+// Returns false, with nothing enqueued, for a shape it does not cover.
+static bool topk_fused_w32q_launch(const ggml_tensor * logits, ggml_tensor * weights, ggml_tensor * ids,
+                                   const int n_expert, const int k, const int n_rows, const bool renormalize,
+                                   cudaStream_t stream) {
+    constexpr int MAX_ROWS = 32;
+    if (!topk_fused_w32q_enabled() || n_rows > MAX_ROWS) {
+        return false;
+    }
+#define TOPK_W32Q_CASE(E, K)                                                                                     \
+    if (n_expert == E && k == K) {                                                                               \
+        k_topk_moe_fused_w32q<E, K><<<(unsigned) n_rows, 64, 0, stream>>>(                                       \
+            (const uint32_t *) logits->data, (uint32_t *) weights->data, (int32_t *) ids->data, renormalize);    \
+        CUDA_CHECK(cudaGetLastError());                                                                          \
+        return true;                                                                                             \
+    }
+    TOPK_W32Q_CASE(256, 8)
+    TOPK_W32Q_CASE(256, 6)
+    TOPK_W32Q_CASE(128, 8)
+    TOPK_W32Q_CASE(128, 6)
+    TOPK_W32Q_CASE(128, 4)
+#undef TOPK_W32Q_CASE
+    return false;
+}
+
 bool ggml_cuda_topk_moe_asm_gfx90a_try(ggml_backend_cuda_context & ctx,
                                        const ggml_tensor *         logits,
                                        ggml_tensor *               weights,
@@ -268,6 +491,17 @@ bool ggml_cuda_topk_moe_asm_gfx90a_try(ggml_backend_cuda_context & ctx,
     }
     TOPK_ASM_REQUIRE(topk_asm_load(device), "code objects failed to load");
 #undef TOPK_ASM_REQUIRE
+
+    // After the code-object load on purpose: a later large batch may be the first one inside a graph capture, where the
+    // modules can no longer be loaded and it would fall back to a kernel with different rounding.
+    if (topk_fused_w32q_launch(logits, weights, ids, (int) n_expert, k, (int) n_rows, clamp != nullptr, stream)) {
+        const uint64_t n = g_topk_asm_n_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n == 1 || topk_asm_log_all()) {
+            GGML_LOG_INFO("ggml_cuda_topk_asm: k_topk_moe_fused_w32q ran (call %llu) n_expert=%d k=%d rows=%d norm=%d\n",
+                          (unsigned long long) n, (int) n_expert, k, (int) n_rows, clamp != nullptr ? 1 : 0);
+        }
+        return true;
+    }
 
     // one row: write ids in place (the stride is never applied); more rows: ids via scratch + strided copy
     ggml_cuda_pool_alloc<int32_t> ids_tmp(ctx.pool());

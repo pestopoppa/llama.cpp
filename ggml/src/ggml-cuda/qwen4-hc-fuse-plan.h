@@ -35,6 +35,7 @@
 #include "ggml.h"
 #include "../ggml-impl.h"
 #include "hc-fuse-plan.h"
+#include "plan-index.h"
 #include "qwen4-wave3b-plan.h"
 
 #include <algorithm>
@@ -76,10 +77,10 @@ struct ggml_cuda_q4hc_anchor {
 };
 
 struct ggml_cuda_q4hc_plan {
-    std::unordered_map<const ggml_tensor *, ggml_cuda_q4hc_kind>             skip;      // elided node -> the kind of its chain
-    std::unordered_map<const ggml_tensor *, ggml_cuda_q4hc_anchor>            anchors;
-    std::unordered_map<const ggml_tensor *, std::vector<const ggml_tensor *>> chains;    // anchor -> its elided nodes
-    std::unordered_map<const ggml_tensor *, std::vector<const ggml_tensor *>> scratch;   // anchor -> elided nodes whose memory it writes
+    ggml_plan_map<ggml_cuda_q4hc_kind>   skip;      // elided node -> the kind of its chain
+    ggml_plan_map<ggml_cuda_q4hc_anchor> anchors;
+    ggml_plan_map<ggml_plan_vec>         chains;    // anchor -> its elided nodes
+    ggml_plan_map<ggml_plan_vec>         scratch;   // anchor -> elided nodes whose memory it writes
     int n_unsafe = 0;
     int n_mix = 0, n_combine = 0;
     int n_fold = 0;
@@ -93,6 +94,7 @@ struct ggml_cuda_q4hc_opts {
     bool    allow_q8 = true;
     int64_t max_t    = 8;
     bool    fold     = false;  // Wave9D
+    int64_t fold_max_t = 1;    // Wave32O: largest T whose plain combine may be folded (k_q4hc_batch_cdown_w32o)
 };
 
 namespace ggml_q4hc_detail {
@@ -104,26 +106,35 @@ using ggml_hc_plan_detail::is_unary;
 using ggml_hc_plan_detail::overlaps;
 using ggml_hc_plan_detail::root_of;
 
+// Wave 32B-2: positions and use counts come from the flat ggml_plan_index; `skip` mirrors
+// plan.skip by node position so the window scans do not hash.
 struct q4_ctx {
-    const ggml_cgraph *                                                    graph = nullptr;
-    std::unordered_map<const ggml_tensor *, int>                           uses;       // uses inside this split
-    std::unordered_map<const ggml_tensor *, int>                           pos;        // node index inside this split
-    std::unordered_map<const ggml_tensor *, std::vector<const ggml_tensor *>> users;   // consumers inside this split
-    // Wave 31F: view_src -> the split nodes that are views of it. match_mix used to scan ALL of c.pos per merged anchor
-    // (O(n_mix * n_nodes), 8.9% self of host time at np=4); this index visits exactly the same nodes.
-    std::unordered_map<const ggml_tensor *, std::vector<const ggml_tensor *>> views;
-    ggml_cuda_q4hc_opts                                                    opts;
+    const ggml_cgraph *    graph = nullptr;
+    ggml_plan_index &      ix;
+    std::vector<uint8_t> & skip;
+    ggml_cuda_q4hc_opts    opts;
+
+    int pos(const ggml_tensor * t) const {
+        const int p = ix.pos(t);
+        GGML_ASSERT(p >= 0);
+        return p;
+    }
 };
 
 // elidable with exactly n consumers, all of them in this split
 inline bool inner_n(const q4_ctx & c, const ggml_tensor * t, int n) {
-    if (!t || !c.pos.count(t) || (t->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+    if (!t || (t->flags & GGML_TENSOR_FLAG_OUTPUT)) {
         return false;
     }
-    const auto it = c.uses.find(t);
-    return it != c.uses.end() && it->second == n && global_uses(c.graph, t) == n;
+    const ggml_plan_index::info * e = c.ix.get(t);
+    return e && e->uses == n && global_uses(c.graph, t) == n;
 }
 inline bool inner1(const q4_ctx & c, const ggml_tensor * t) { return inner_n(c, t, 1); }
+
+inline void elide(const q4_ctx & c, ggml_cuda_q4hc_plan & plan, const ggml_tensor * t, ggml_cuda_q4hc_kind kind) {
+    plan.skip[t]      = kind;
+    c.skip[c.pos(t)]  = 1;
+}
 
 inline bool aligned16(const void * p) { return ((uintptr_t) p & 15) == 0; }
 
@@ -214,24 +225,16 @@ inline bool match_mix(const q4_ctx & c, const ggml_tensor * mean, ggml_cuda_q4hc
     if (sc->nb[1] % sizeof(float) != 0) return false;
 
     // rule 2: merged -- every other consumer of the down_inject SCALE (the hc_inject VIEW / its get_rows) runs after the anchor
-    const int apos = c.pos.at(mean);
+    // srcs precede their readers, so every offending reader (of sc, or of a view of sc other than lov) sits between sc and
+    // the anchor; a VIEW of sc is not a reader itself
     if (merged) {
-        const auto iu = c.users.find(sc);
-        if (iu != c.users.end()) {
-            for (const ggml_tensor * u : iu->second) {
-                if (u == lov || u->view_src == sc) continue;  // views: their readers are checked below
-                if (c.pos.at(u) <= apos) return false;
-            }
-        }
-        // views of the SCALE (the hc_inject VIEW) are consumers of sc too; their own readers must also come later
-        const auto iv = c.views.find(sc);
-        if (iv != c.views.end()) for (const ggml_tensor * v : iv->second) {
-            if (v != lov) {
-                const auto ivu = c.users.find(v);
-                if (ivu == c.users.end()) continue;
-                for (const ggml_tensor * u : ivu->second) {
-                    if (c.pos.at(u) <= apos) return false;
-                }
+        const int apos = c.pos(mean);
+        for (int i = c.pos(sc) + 1; i <= apos; ++i) {
+            const ggml_tensor * u = c.graph->nodes[i];
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                const ggml_tensor * s = u->src[j];
+                if (!s || s == lov) continue;
+                if (s == sc ? u->view_src != sc : s->view_src == sc) return false;
             }
         }
     }
@@ -244,19 +247,18 @@ inline bool match_mix(const q4_ctx & c, const ggml_tensor * mean, ggml_cuda_q4hc
     an.E = E; an.H = H; an.T = T; an.R = R; an.Rout = Rout;
     an.merged = merged;
     // lo/xn pointers are bound after address checks (bind_mix_scratch)
-    std::vector<const ggml_tensor *> chain = { rms, nm, xn, dn, sc, silu, up, sig, g, rg };
-    if (lov) chain.push_back(lov);
     plan.anchors[mean] = an;
-    plan.chains[mean]  = chain;
-    for (const ggml_tensor * t : chain) plan.skip[t] = Q4HC_MIX;
+    auto & chain = plan.chains[mean];
+    if (lov) chain = { rms, nm, xn, dn, sc, silu, up, sig, g, rg, lov };
+    else     chain = { rms, nm, xn, dn, sc, silu, up, sig, g, rg };
+    for (const ggml_tensor * t : chain) elide(c, plan, t, Q4HC_MIX);
     // scratch candidates, in preference order. lo: merged -> the SCALE itself (mandatory); xn: any [D,T] f32 intermediate
-    std::vector<const ggml_tensor *> scr;
+    auto & scr = plan.scratch[mean];
     if (merged) {
         scr = { sc, /*lo*/ nm, up, sig, g /*xn*/ };
     } else {
         scr = { sc, dn, silu /*lo*/, nm, up, sig, g /*xn*/ };
     }
-    plan.scratch[mean] = scr;
     plan.n_mix++;
     return true;
 }
@@ -299,11 +301,11 @@ inline bool match_combine(const q4_ctx & c, const ggml_tensor * add, ggml_cuda_q
     an.s2 = ggml_get_op_params_f32(s2, 0);
     an.b2 = ggml_get_op_params_f32(s2, 1);
     an.E = E; an.H = H; an.T = T;
-    std::vector<const ggml_tensor *> chain = { m, rep, wr, s2, sg };
-    if (s1) chain.push_back(s1);
     plan.anchors[add] = an;
-    plan.chains[add]  = chain;
-    for (const ggml_tensor * t : chain) plan.skip[t] = Q4HC_COMBINE;
+    auto & chain = plan.chains[add];
+    if (s1) chain = { m, rep, wr, s2, sg, s1 };
+    else    chain = { m, rep, wr, s2, sg };
+    for (const ggml_tensor * t : chain) elide(c, plan, t, Q4HC_COMBINE);
     plan.n_combine++;
     return true;
 }
@@ -332,8 +334,8 @@ inline bool match_wave2b(const q4_ctx & c, const ggml_tensor * dst, ggml_cuda_q4
         if (!f32c(t) || t->ne[0] != an.E || t->ne[1] != an.T || ggml_nelements(t) != an.E * an.T ||
             (t->data && !aligned16(t->data))) return false;
     }
-    std::vector<const ggml_tensor *> extra = {bo, add, mul, sig, mm};
-    std::vector<const ggml_tensor *> views;
+    ggml_plan_vec extra = {bo, add, mul, sig, mm};
+    ggml_plan_vec views;
     while (red && red->op == GGML_OP_ADD) {
         if (!inner1(c, red) || !f32c(red) || ggml_nelements(red) != an.E * an.T || views.size() >= 14) return false;
         extra.push_back(red); views.push_back(red->src[1]); red = red->src[0];
@@ -372,7 +374,7 @@ inline bool match_wave2b(const q4_ctx & c, const ggml_tensor * dst, ggml_cuda_q4
     ia->second = an;
     auto & chain = plan.chains.at(dst);
     chain.insert(chain.end(), extra.begin(), extra.end());
-    for (const ggml_tensor * t : extra) plan.skip[t] = Q4HC_COMBINE;
+    for (const ggml_tensor * t : extra) elide(c, plan, t, Q4HC_COMBINE);
     return true;
 }
 
@@ -382,52 +384,52 @@ inline bool ovl(region a, region b) { return a.p < b.p + b.n && b.p < a.p + a.n;
 inline region reg(const ggml_tensor * t) { return { (const char *) t->data, ggml_nbytes(t) }; }
 
 inline int chain_start(const q4_ctx & c, const ggml_cuda_q4hc_plan & plan, const ggml_tensor * dst) {
-    int s = c.pos.at(dst);
-    for (const ggml_tensor * t : plan.chains.at(dst)) s = std::min(s, c.pos.at(t));
+    int s = c.pos(dst);
+    for (const ggml_tensor * t : plan.chains.at(dst)) s = std::min(s, c.pos(t));
     return s;
 }
 
 // a node that still runs (not elided by this plan, not a no-op) between chain start and anchor writes `r`?
-inline bool clobbered(const q4_ctx & c, const ggml_cuda_q4hc_plan & plan, int i0, int i1, region r, const ggml_tensor * except_root) {
+inline bool clobbered(const q4_ctx & c, int i0, int i1, region r, const ggml_tensor * except_root) {
     for (int i = i0; i < i1; ++i) {
+        if (c.skip[i]) continue;
         const ggml_tensor * w = c.graph->nodes[i];
-        if (w == except_root || is_noop(w) || plan.skip.count(w) || !w->data) continue;
+        if (w == except_root || is_noop(w) || !w->data) continue;
         if (ovl(reg(w), r)) return true;
     }
     return false;
 }
 
-inline bool input_safe(const q4_ctx & c, const ggml_cuda_q4hc_plan & plan, int cs, int apos, const ggml_tensor * x) {
+inline bool input_safe(const q4_ctx & c, int cs, int apos, const ggml_tensor * x) {
     if (!x->data) return false;
     const ggml_tensor * r  = root_of(x);
-    const auto          ip = c.pos.find(r);
-    const int           i0 = std::max(cs + 1, ip == c.pos.end() ? 0 : ip->second + 1);
-    return !clobbered(c, plan, i0, apos, reg(x), r);
+    const int           i0 = std::max(cs + 1, c.ix.pos(r) + 1);  // pos -1: no producer in this split
+    return !clobbered(c, i0, apos, reg(x), r);
 }
 
 // bind lo / xn scratch for a MIX anchor; false -> anchor must be dropped
 inline bool bind_mix(const q4_ctx & c, const ggml_cuda_q4hc_plan & plan, const ggml_tensor * dst, ggml_cuda_q4hc_anchor & an) {
     if (!dst->data) return false;
-    const int apos = c.pos.at(dst);
+    const int apos = c.pos(dst);
     const int cs   = chain_start(c, plan, dst);
     const region rd = reg(dst), rx = reg(an.x), rgam = reg(an.gamma);
     if (ovl(rd, rx) || ovl(rd, rgam)) return false;
-    if (!input_safe(c, plan, cs, apos, an.x) || !input_safe(c, plan, cs, apos, an.gamma)) return false;
-    const std::vector<const ggml_tensor *> & scr = plan.scratch.at(dst);
+    if (!input_safe(c, cs, apos, an.x) || !input_safe(c, cs, apos, an.gamma)) return false;
+    const ggml_plan_vec & scr = plan.scratch.at(dst);
     const size_t lo_bytes = (size_t) an.Rout * an.T * sizeof(float);
     const size_t xn_bytes = (size_t) an.E * an.H * an.T * sizeof(float);
     const bool   merged   = an.merged;
     auto usable = [&](const ggml_tensor * t, size_t need, region avoid) -> bool {
         if (!t->data || ggml_nbytes(t) < need || !aligned16(t->data)) return false;
         const region r{ (const char *) t->data, need };
-        return !ovl(r, rd) && !ovl(r, rx) && !ovl(r, rgam) && !ovl(r, avoid) && !clobbered(c, plan, cs + 1, apos, r, nullptr);
+        return !ovl(r, rd) && !ovl(r, rx) && !ovl(r, rgam) && !ovl(r, avoid) && !clobbered(c, cs + 1, apos, r, nullptr);
     };
     const ggml_tensor * lo_t = nullptr;
     size_t ilo = 0;
     if (merged) {
         lo_t = scr[0];  // the SCALE: its rows hold [lo | inject], row stride nb[1]
         const region r{ (const char *) lo_t->data, ggml_nbytes(lo_t) };
-        if (!lo_t->data || ovl(r, rd) || ovl(r, rx) || ovl(r, rgam) || clobbered(c, plan, cs + 1, apos, r, nullptr)) return false;
+        if (!lo_t->data || ovl(r, rd) || ovl(r, rx) || ovl(r, rgam) || clobbered(c, cs + 1, apos, r, nullptr)) return false;
         an.lo    = lo_t->data;
         an.lo_ld = (int64_t) (lo_t->nb[1] / sizeof(float));
         ilo      = 1;
@@ -452,7 +454,7 @@ inline bool bind_mix(const q4_ctx & c, const ggml_cuda_q4hc_plan & plan, const g
 
 inline bool combine_safe(const q4_ctx & c, const ggml_cuda_q4hc_plan & plan, const ggml_tensor * dst, const ggml_cuda_q4hc_anchor & an) {
     if (!dst->data) return false;
-    const int apos = c.pos.at(dst);
+    const int apos = c.pos(dst);
     const int cs   = chain_start(c, plan, dst);
     const region rd = reg(dst);
     for (const ggml_tensor * x : { an.res, an.experts ? nullptr : an.bo, an.inj, an.experts,
@@ -461,7 +463,7 @@ inline bool combine_safe(const q4_ctx & c, const ggml_cuda_q4hc_plan & plan, con
         if (!x->data) return false;
         const bool alias_ok = x == an.res && same_alias(dst, x);
         if (ovl(rd, reg(x)) && !alias_ok) return false;
-        if (!input_safe(c, plan, cs, apos, x)) return false;
+        if (!input_safe(c, cs, apos, x)) return false;
     }
     return true;
 }
@@ -476,6 +478,8 @@ inline bool combine_safe(const q4_ctx & c, const ggml_cuda_q4hc_plan & plan, con
 //   F2 (addresses) res / bo / inj do not overlap any memory M writes while other blocks may still read them: the mix
 //      dst, lo (merged: the whole down_inject SCALE), xn. (x == C dst vs lo / xn / dst is bind_mix's rx check;
 //      C dst vs bo / inj and the exact-alias res rule are combine_safe's.)
+//   F3 T > 1 (Wave32O: k_q4hc_batch_cdown_w32o stores C's dst while other blocks still read res): res does not overlap
+//      C's dst at all. The allocation deps keep res alive to M, so gallocr does not place C in res' buffer.
 // Consumers of C's dst after M (next combine's residual, layer_inp, h_nextn) see the value M stored.
 // check_addresses=false (graph_optimize): F1 only, so ggml_cuda_q4hc_add_alloc_deps keeps res / bo / inj alive to M.
 inline void fold_combines(const q4_ctx & c, ggml_cuda_q4hc_plan & plan, bool check_addresses) {
@@ -484,23 +488,23 @@ inline void fold_combines(const q4_ctx & c, ggml_cuda_q4hc_plan & plan, bool che
     for (auto & kv : plan.anchors) {
         const ggml_tensor *     m  = kv.first;
         ggml_cuda_q4hc_anchor & an = kv.second;
-        if (an.kind != Q4HC_MIX || an.T != 1 || an.R != 256) continue;
+        if (an.kind != Q4HC_MIX || an.T > std::max<int64_t>(1, c.opts.fold_max_t) || an.R != 256) continue;
         auto ic = plan.anchors.find(an.x);
         if (ic == plan.anchors.end() || ic->second.kind != Q4HC_COMBINE || ic->second.folded) continue;
         const ggml_cuda_q4hc_anchor & cn = ic->second;
         const ggml_tensor * cd = ic->first;
-        if (cn.experts || cn.T != 1 || cn.E != an.E || cn.H != an.H || !ggml_is_contiguous(cd)) continue;
+        if (cn.experts || cn.T != an.T || cn.E != an.E || cn.H != an.H || !ggml_is_contiguous(cd)) continue;
         if (cn.inj->nb[0] != sizeof(float)) continue;
-        const int cpos = c.pos.at(cd), mpos = c.pos.at(m);
+        const int cpos = c.pos(cd), mpos = c.pos(m);
         if (cpos >= mpos) continue;
         bool ok = true;  // F1
         for (int i = cpos + 1; i < mpos && ok; ++i) {
-            const ggml_tensor * n = c.graph->nodes[i];
-            ok = plan.skip.count(n) || is_noop(n);
+            ok = c.skip[i] || is_noop(c.graph->nodes[i]);
         }
         if (!ok) continue;
         if (check_addresses) {  // F2
             if (!an.lo || !an.xn || !m->data) continue;
+            if (an.T > 1 && (!cn.res->data || ovl(reg(cn.res), reg(cd)))) continue;  // F3
             const size_t lo_n = (size_t) (an.lo_ld * (an.T - 1) + (an.merged ? an.lo_ld : an.Rout)) * sizeof(float);
             const region w[3] = { reg(m), { (const char *) an.lo, lo_n },
                                   { (const char *) an.xn, (size_t) (an.E * an.H * an.T) * sizeof(float) } };
@@ -529,33 +533,25 @@ inline void ggml_cuda_q4hc_plan_build(const ggml_cgraph * cgraph, const ggml_cud
     for (int i = 0; i < cgraph->n_nodes && !any; ++i) any = cgraph->nodes[i]->op == GGML_OP_MEAN_D1;
     if (!any) return;
 
-    q4_ctx c;
-    c.graph = cgraph;
-    c.opts  = opts;
-    c.pos.reserve((size_t) cgraph->n_nodes * 2);
-    c.uses.reserve((size_t) cgraph->n_nodes * 2);
-    c.users.reserve((size_t) cgraph->n_nodes * 2);
+    static thread_local std::vector<uint8_t> skip;
+    static thread_local std::vector<int>     order;  // anchor positions, ascending
+    skip.assign((size_t) cgraph->n_nodes, 0);
+    order.clear();
+    q4_ctx c{ cgraph, ggml_plan_index::scratch(), skip, opts };
+    c.ix.build(cgraph, /*with_edges=*/false);
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * n = cgraph->nodes[i];
-        c.pos[n] = i;
-        if (n->view_src) c.views[n->view_src].push_back(n);
-        for (int j = 0; j < GGML_MAX_SRC; ++j) {
-            if (n->src[j]) { c.uses[n->src[j]]++; c.users[n->src[j]].push_back(n); }
-        }
-    }
-    for (int i = 0; i < cgraph->n_nodes; ++i) {
-        const ggml_tensor * n = cgraph->nodes[i];
-        if (plan.skip.count(n)) continue;
-        if (!(c.opts.mix && match_mix(c, n, plan)) && c.opts.combine) {
-            match_combine(c, n, plan);
+        if ((n->op != GGML_OP_MEAN_D1 && n->op != GGML_OP_ADD) || skip[i]) continue;  // the only anchor ops
+        if (n->op == GGML_OP_MEAN_D1 ? c.opts.mix && match_mix(c, n, plan) : c.opts.combine && match_combine(c, n, plan)) {
+            order.push_back(i);
         }
     }
     if (c.opts.wave2b) {
-        for (int i = 0; i < cgraph->n_nodes; ++i) match_wave2b(c, cgraph->nodes[i], plan);
+        for (const int i : order) match_wave2b(c, cgraph->nodes[i], plan);
     }
     // a node must never be both an anchor and elided; if it ever happens, fuse nothing
-    for (const auto & kv : plan.anchors) {
-        if (plan.skip.count(kv.first)) {
+    for (const int i : order) {
+        if (skip[i]) {
             plan.skip.clear(); plan.anchors.clear(); plan.chains.clear(); plan.scratch.clear();
             return;
         }
@@ -567,15 +563,13 @@ inline void ggml_cuda_q4hc_plan_build(const ggml_cgraph * cgraph, const ggml_cud
     // rules 3-5 to a fixed point
     for (bool changed = true; changed;) {
         changed = false;
-        std::vector<const ggml_tensor *> order;
-        order.reserve(plan.anchors.size());
-        for (const auto & kv : plan.anchors) order.push_back(kv.first);
-        std::sort(order.begin(), order.end(), [&](const ggml_tensor * a, const ggml_tensor * b) { return c.pos[a] < c.pos[b]; });
-        for (const ggml_tensor * dst : order) {
+        size_t n_kept = 0;
+        for (const int i : order) {
+            const ggml_tensor * dst = cgraph->nodes[i];
             ggml_cuda_q4hc_anchor & an = plan.anchors.at(dst);
             const bool ok = an.kind == Q4HC_MIX ? bind_mix(c, plan, dst, an) : combine_safe(c, plan, dst, an);
-            if (ok) continue;
-            for (const ggml_tensor * t : plan.chains[dst]) plan.skip.erase(t);
+            if (ok) { order[n_kept++] = i; continue; }
+            for (const ggml_tensor * t : plan.chains[dst]) { plan.skip.erase(t); skip[c.pos(t)] = 0; }
             plan.chains.erase(dst);
             plan.scratch.erase(dst);
             if (an.kind == Q4HC_MIX) plan.n_mix--; else plan.n_combine--;
@@ -583,6 +577,7 @@ inline void ggml_cuda_q4hc_plan_build(const ggml_cgraph * cgraph, const ggml_cud
             plan.n_unsafe++;
             changed = true;
         }
+        order.resize(n_kept);
     }
     fold_combines(c, plan, true);
 }

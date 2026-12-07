@@ -1,6 +1,12 @@
 #include "binbcast.cuh"
 #include <cstdint>
 #include <utility>
+#include <cstring>
+#include <type_traits>
+
+#ifndef GGML_HIP_BINBCAST_W32Z
+#define GGML_HIP_BINBCAST_W32Z 1
+#endif
 
 template<typename T, size_t>
 using type_for_index = T;
@@ -25,6 +31,93 @@ static __device__ __forceinline__ float op_mul(const float a, const float b) {
 static __device__ __forceinline__ float op_div(const float a, const float b) {
     return a / b;
 }
+
+#if defined(GGML_USE_HIP) && GGML_HIP_BINBCAST_W32Z
+// Modes: elementwise, scalar, row vector, row scalar.
+template <float (*bin_op)(const float, const float), int mode>
+static __global__ void k_bin_bcast_w32z(const float4 * src0, const float * src1, float4 * dst,
+                                      const uint32_t n4, const uint3 ne04, const uint3 ne1,
+                                      const uint3 ne2, const uint3 ne11, const uint3 ne12,
+                                      const uint3 ne13, const size_t s11, const size_t s12,
+                                      const size_t s13) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) {
+        return;
+    }
+    float4 b;
+    if constexpr (mode == 0) {
+        b = ((const float4 *) src1)[i];
+    } else if constexpr (mode == 1) {
+        b = make_float4(src1[0], src1[0], src1[0], src1[0]);
+    } else {
+        const uint32_t row = fastdiv(i, ne04);
+        const uint32_t i3 = fastdiv(fastdiv(row, ne1), ne2);
+        const uint32_t i2 = fastmodulo(fastdiv(row, ne1), ne2);
+        const uint32_t i1 = fastmodulo(row, ne1);
+        const size_t offset = size_t(fastmodulo(i1, ne11)) * s11 +
+                              size_t(fastmodulo(i2, ne12)) * s12 +
+                              size_t(fastmodulo(i3, ne13)) * s13;
+        if constexpr (mode == 2) {
+            b = ((const float4 *) (src1 + offset))[i - row * ne04.z];
+        } else {
+            const float v = src1[offset];
+            b = make_float4(v, v, v, v);
+        }
+    }
+    const float4 a = src0[i];
+    dst[i] = make_float4(bin_op(a.x, b.x), bin_op(a.y, b.y), bin_op(a.z, b.z), bin_op(a.w, b.w));
+}
+
+template <float (*bin_op)(const float, const float)>
+static bool launch_bin_bcast_w32z(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+                                 const float * a, const float * b, float * d, cudaStream_t stream) {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_HIP_BINBCAST_W32Z");
+        return value == nullptr || std::strcmp(value, "0") != 0;
+    }();
+    if (!enabled || !a || !ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) ||
+        !ggml_is_contiguous(dst) || (dst->ne[0] & 3) != 0 ||
+        (((uintptr_t) a | (uintptr_t) d) & 15) != 0 ||
+        (src1->ne[0] != 1 && src1->ne[0] != dst->ne[0]) ||
+        (src1->ne[0] != 1 && ((uintptr_t) b & 15) != 0)) {
+        return false;
+    }
+    const int64_t n4 = ggml_nelements(dst) / 4;
+    constexpr uint32_t threads = 256;
+    if (n4 == 0 || n4 > INT32_MAX) {
+        return false;
+    }
+    for (int j = 0; j < 4; ++j) {
+        if (src0->ne[j] != dst->ne[j] || dst->ne[j] > INT32_MAX ||
+            src1->ne[j] <= 0 || dst->ne[j] % src1->ne[j] != 0) {
+            return false;
+        }
+    }
+    const uint3 ne04 = init_fastdiv_values(dst->ne[0] / 4);
+    const uint3 ne1  = init_fastdiv_values(dst->ne[1]);
+    const uint3 ne2  = init_fastdiv_values(dst->ne[2]);
+    const uint3 ne11 = init_fastdiv_values(src1->ne[1]);
+    const uint3 ne12 = init_fastdiv_values(src1->ne[2]);
+    const uint3 ne13 = init_fastdiv_values(src1->ne[3]);
+    const size_t s11 = src1->nb[1] / sizeof(float);
+    const size_t s12 = src1->nb[2] / sizeof(float);
+    const size_t s13 = src1->nb[3] / sizeof(float);
+    const dim3 blocks((n4 + threads - 1) / threads);
+    const int mode = ggml_are_same_shape(src1, dst) ? 0 : ggml_nelements(src1) == 1 ? 1 :
+                     src1->ne[0] == dst->ne[0] ? 2 : 3;
+#define LAUNCH_W32Z(M) \
+    k_bin_bcast_w32z<bin_op, M><<<blocks, threads, 0, stream>>>( \
+        (const float4 *) a, b, (float4 *) d, n4, ne04, ne1, ne2, ne11, ne12, ne13, s11, s12, s13)
+    switch (mode) {
+        case 0: LAUNCH_W32Z(0); break;
+        case 1: LAUNCH_W32Z(1); break;
+        case 2: LAUNCH_W32Z(2); break;
+        case 3: LAUNCH_W32Z(3); break;
+    }
+#undef LAUNCH_W32Z
+    return true;
+}
+#endif
 
 template <float (*bin_op)(const float, const float),
           typename src0_t,
@@ -168,6 +261,14 @@ template <float (*bin_op)(const float, const float), typename src0_t, typename s
 static void launch_bin_bcast_pack(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
                                   const src0_t * src0_dd, const src1_t * src1_dd, dst_t * dst_dd,
                                   cudaStream_t stream, std::index_sequence<I...>) {
+#if defined(GGML_USE_HIP) && GGML_HIP_BINBCAST_W32Z
+    if constexpr (std::is_same_v<src0_t, float> && std::is_same_v<src1_t, float> &&
+                  std::is_same_v<dst_t, float> && sizeof...(I) == 1) {
+        if (launch_bin_bcast_w32z<bin_op>(src0, src1, dst, src0_dd, src1_dd, dst_dd, stream)) {
+            return;
+        }
+    }
+#endif
     GGML_TENSOR_BINARY_OP_LOCALS
 
     int nr0 = ne10 / ne0;
