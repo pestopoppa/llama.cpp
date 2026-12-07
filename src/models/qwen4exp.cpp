@@ -311,6 +311,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
         lo = ggml_silu(ctx0, lo);
     } else {
         lo = build_lora_mm(w_down, xn);
+        if (inject) {
+            // Schedule hc_inject right after hc_down while xn is hot in L1/L2 (enabling sibling quant reuse)
+            // and before the block body so its tiny [hc, nt] output cannot alias block_out and block HC_FUSE_COMBINE.
+            *inject = build_lora_mm(w_inject, xn);
+            cb(*inject, "hc_inject", il);
+            ggml_build_forward_expand(gf, *inject);
+        }
         lo = ggml_silu(ctx0, ggml_scale(ctx0, lo, 1.0f / (float) hc));
     }
     ggml_tensor * gate = ggml_sigmoid(ctx0, build_lora_mm(w_up, lo));
@@ -324,11 +331,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
     ggml_tensor * mixed = ggml_mean_d1(ctx0, gated);
     mixed = ggml_reshape_2d(ctx0, mixed, n_embd, nt);
     cb(mixed, "hc_mixed", il);
-
-    if (inject && !w_down_inject) {
-        *inject = build_lora_mm(w_inject, xn);
-        cb(*inject, "hc_inject", il);
-    }
 
     return mixed;
 }
