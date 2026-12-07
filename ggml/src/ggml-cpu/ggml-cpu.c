@@ -5457,7 +5457,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads, bool use_r
             } break;
         case GGML_OP_CLAMP:
             {
-                n_tasks = 1; //TODO
+                // both kernels (f32 row+col split, f16 row stride) partition by ith/nth
+                n_tasks = ggml_nelements(node) >= 8192 ? n_threads : 1;
             } break;
         case GGML_OP_SOFT_MAX:
             {
