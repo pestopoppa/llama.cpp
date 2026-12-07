@@ -403,6 +403,24 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         FIXTURES_REQUIRED generate-models
     )
 
+    # PFXC-SAVE-2 (upstream #32758): a failed draft restore must leave the --cache-ram entry loadable
+    llama_build(test-server-prompt-cache-restore.cpp)
+    target_include_directories(test-server-prompt-cache-restore PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-server-prompt-cache-restore PRIVATE server-context)
+    llama_test(
+        test-server-prompt-cache-restore
+        LABEL main
+        ARGS -m "${MODEL_DIR}/qwen3-dense.gguf"
+    )
+    set_tests_properties(test-server-prompt-cache-restore PROPERTIES
+        FIXTURES_REQUIRED generate-models
+    )
+
+    # PFXC-SAVE-2 (upstream #30137): shared checkpoint buffers, no zero-fill, --cache-ram accounting
+    llama_build_and_test(test-server-prompt-cache-sharing.cpp)
+    target_include_directories(test-server-prompt-cache-sharing PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-server-prompt-cache-sharing PRIVATE server-context)
+
     # chunk-KV reuse (P1): f32 K/V caches so the shift exactness gates are not confounded by re-quantisation
     llama_build(test-chunk-kv.cpp)
     target_include_directories(test-chunk-kv PRIVATE ${PROJECT_SOURCE_DIR}/src)

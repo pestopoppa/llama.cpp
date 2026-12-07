@@ -1831,14 +1831,50 @@ json server_task_result_apply_lora::to_json() {
 //
 // server_prompt_cache
 //
-size_t server_prompt_cache::size() const {
-    size_t res = 0;
 
-    for (const auto & state : states) {
-        res += state.size();
+// sums up state bytes, counting each reference-counted buffer once
+struct server_state_bytes {
+    size_t total = 0;
+
+    void add(const common_state_data & data) {
+        if (!data.empty() && seen.insert(data.data()).second) {
+            total += data.size();
+        }
     }
 
-    return res;
+    void add(const std::list<common_prompt_checkpoint> & checkpoints) {
+        for (const auto & ckpt : checkpoints) {
+            add(ckpt.data_tgt);
+            add(ckpt.data_dft);
+            total += ckpt.data_spec.size(); // not shared, each copy of the checkpoint has its own
+        }
+    }
+
+    void add(const server_prompt_cache_state & state) {
+        add(state.data.main);
+        add(state.data.drft);
+        add(state.prompt.checkpoints);
+    }
+
+private:
+    std::unordered_set<const uint8_t *> seen;
+};
+
+size_t server_prompt_cache_state::size() const {
+    server_state_bytes bytes;
+    bytes.add(*this);
+
+    return bytes.total;
+}
+
+size_t server_prompt_cache::size() const {
+    server_state_bytes bytes;
+
+    for (const auto & state : states) {
+        bytes.add(state);
+    }
+
+    return bytes.total;
 }
 
 size_t server_prompt_cache::n_tokens() const {
@@ -1849,6 +1885,10 @@ size_t server_prompt_cache::n_tokens() const {
     }
 
     return res;
+}
+
+void server_prompt_cache::erase(const server_prompt_cache_state * state) {
+    states.remove_if([&](const server_prompt_cache_state & cur) { return &cur == state; });
 }
 
 server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
@@ -1863,12 +1903,11 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     }
 
     // calculate checkpoints size to see if it will fit with the prompt
-    size_t checkpoints_size = 0;
-    for (const auto & ckpt : prompt.checkpoints) {
-        checkpoints_size += ckpt.size();
-    }
+    server_state_bytes bytes_new;
+    bytes_new.total = state_size_tgt + state_size_dft;
+    bytes_new.add(prompt.checkpoints);
 
-    const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
+    const size_t state_size_new = bytes_new.total;
 
     // skip over-limit entries to avoid disturbing the cache
     if (limit_size > 0 && state_size_new > limit_size) {
@@ -1891,8 +1930,17 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     }
 
     if (limit_size > 0) {
-        // make room before allocating the new vectors to avoid breaching the limit
-        while (!states.empty() && size() + state_size_new > limit_size) {
+        // the cache size with the new entry added: checkpoints that it shares with the cached entries take no extra memory
+        const auto size_with_new = [&]() {
+            server_state_bytes bytes = bytes_new;
+            for (const auto & state : states) {
+                bytes.add(state);
+            }
+            return bytes.total;
+        };
+
+        // make room before allocating the new buffers to avoid breaching the limit
+        while (!states.empty() && size_with_new() > limit_size) {
             SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
                     states.front().size() / (1024.0 * 1024.0));
 
@@ -1900,13 +1948,13 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         }
     }
 
-    std::vector<uint8_t> state_data_tgt;
-    std::vector<uint8_t> state_data_dft;
+    common_state_data state_data_tgt;
+    common_state_data state_data_dft;
 
     // check if we can allocate enough memory for the new state
     try {
-        state_data_tgt.resize(state_size_tgt);
-        state_data_dft.resize(state_size_dft);
+        state_data_tgt.resize_for_overwrite(state_size_tgt);
+        state_data_dft.resize_for_overwrite(state_size_dft);
     } catch (const std::bad_alloc & e) {
         SRV_ERR("failed to allocate memory for prompt cache state: %s\n", e.what());
 
@@ -1967,7 +2015,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 #ifdef LLAMA_LB7_PROBES
     // UFH14-LB7.1 probe: one line per load. scan_us = LCP scan over the cached entries; tgt_us / dft_us wrap the
     // target / draft llama_state_seq_set_data call (the io_read line printed inside each call splits it);
-    // free_tgt_us / free_dft_us = releasing each restored host copy (they run in this order: scan, tgt, free_tgt, dft, free_dft).
+    // free_tgt_us / free_dft_us = releasing each restored host copy (they run in this order: scan, tgt, dft, free_tgt, free_dft).
     const int64_t lb7p_t0      = ggml_time_us();
     const size_t  lb7p_n_states = states.size();
     int64_t lb7p_t_scan = 0, lb7p_tgt_us = 0, lb7p_dft_us = 0, lb7p_free_tgt_us = 0, lb7p_free_dft_us = 0;
@@ -2060,13 +2108,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 return false;
             }
 
-            if (!copy_load) {
-                data.clear();
-                data.shrink_to_fit();
-            }
-#ifdef LLAMA_LB7_PROBES
-            lb7p_free_tgt_us = ggml_time_us() - lb7p_tb;
-#endif
+            // keep the buffer until the draft is restored too: if that fails, the entry stays in the cache and must remain
+            // loadable (an emptied buffer would "restore" 0 of 0 bytes on the next attempt and pass as a success)
         }
 
         {
@@ -2093,20 +2136,26 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
                     return false;
                 }
-
-                if (!copy_load) {
-                    data.clear();
-                    data.shrink_to_fit();
-                }
-#ifdef LLAMA_LB7_PROBES
-                lb7p_free_dft_us = ggml_time_us() - lb7p_tb;
-#endif
             }
         }
 
         if (copy_load) {
             prompt = it_best->prompt.clone();
         } else {
+            // both contexts are restored - release the host copies
+#ifdef LLAMA_LB7_PROBES
+            const int64_t lb7p_tc = ggml_time_us();
+#endif
+            it_best->data.main = {};
+#ifdef LLAMA_LB7_PROBES
+            const int64_t lb7p_td = ggml_time_us();
+            lb7p_free_tgt_us = lb7p_td - lb7p_tc;
+#endif
+            it_best->data.drft = {};
+#ifdef LLAMA_LB7_PROBES
+            lb7p_free_dft_us = ggml_time_us() - lb7p_td;
+#endif
+
             prompt = std::move(it_best->prompt);
 
             states.erase(it_best);

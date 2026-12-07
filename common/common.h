@@ -7,6 +7,7 @@
 #include "ggml-opt.h"
 #include "ggml.h"
 
+#include <memory>
 #include <set>
 #include <sstream>
 #include <string>
@@ -1193,6 +1194,62 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char *);
 // OPT-202: env LLAMA_SPEC_REUSE_CHECKPOINT_BUF=1 (default off)
 bool common_spec_reuse_checkpoint_buf();
 
+// Host copy of a sequence state, as filled by llama_state_seq_get_data_ext() (upstream #30137).
+//  - copies share one reference-counted buffer: cloning a checkpoint or a prompt does not copy the state
+//  - the bytes are read-only; the only way to write is resize_for_overwrite(), which never hands out a buffer that
+//    another holder can see
+//  - new buffers are not zero-filled: the caller must fill all size() bytes, or truncate() to what was filled
+struct common_state_data {
+    common_state_data() = default;
+    common_state_data(const std::vector<uint8_t> & src); // deep copy
+
+    common_state_data(const common_state_data & other) = default;
+    common_state_data & operator=(const common_state_data & other) = default;
+
+    // the moved-from object is empty
+    common_state_data(common_state_data && other) noexcept { swap(other); }
+    common_state_data & operator=(common_state_data && other) noexcept {
+        common_state_data tmp(std::move(other));
+        swap(tmp);
+        return *this;
+    }
+
+    const uint8_t * data() const { return buf.get(); }
+
+    size_t size()  const { return n; }
+    bool   empty() const { return n == 0; }
+
+    const uint8_t & operator[](size_t i) const { return buf.get()[i]; }
+
+    // true if another object holds the same buffer
+    bool shared() const { return buf.use_count() > 1; }
+
+    // a private buffer of n_new bytes with unspecified contents; the current allocation is reused if it is large enough
+    // and not shared. May throw std::bad_alloc, which leaves the object empty.
+    uint8_t * resize_for_overwrite(size_t n_new);
+
+    // shrink to the first n_new bytes, without reallocating; the buffer must not be shared
+    void truncate(size_t n_new);
+
+    // like std::vector, keeps the allocation for reuse (unless it is shared)
+    void clear();
+
+    void swap(common_state_data & other) noexcept {
+        buf.swap(other.buf);
+        std::swap(n,   other.n);
+        std::swap(cap, other.cap);
+    }
+
+private:
+    std::shared_ptr<uint8_t[]> buf;
+
+    size_t n   = 0;
+    size_t cap = 0;
+};
+
+// compares the contents
+bool operator==(const common_state_data & a, const common_state_data & b);
+
 struct common_prompt_checkpoint {
     int64_t n_tokens;
 
@@ -1202,8 +1259,9 @@ struct common_prompt_checkpoint {
     llama_pos pos_min;
     llama_pos pos_max;
 
-    std::vector<uint8_t> data_tgt;
-    std::vector<uint8_t> data_dft;
+    // shared between the copies of a checkpoint; the other fields (e.g. pinned) belong to each copy
+    common_state_data data_tgt;
+    common_state_data data_dft;
 
     // (optional) speculative-decoding implementation state stashed with the checkpoint
     // (e.g. eagle3's deferred-boundary g_embd row)
