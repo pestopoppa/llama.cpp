@@ -164,7 +164,9 @@ int main() {
             const double diff = max_diff(ref, fus);
             const double e_ref = err_f64(ref), e_fus = err_f64(fus);
             const bool fused = !fus.norm_written;
-            ok = ok && ref.norm_written && fused == (pp && s.pp_shape) && diff <= 1e-5 && e_fus <= e_ref + 1e-5;
+            const bool acc_ok = fused ? (e_fus <= 1e-5 && e_fus <= e_ref + 1e-5 && (e_ref > 1e-5 || diff <= 1e-5))
+                                      : (diff <= 1e-5 && e_fus <= e_ref + 1e-5);
+            ok = ok && ref.norm_written && fused == (pp && s.pp_shape) && acc_ok;
             printf("%6d %3d %5d %4s %3d  %9.3f %9.3f %6.2fx  %9.2e %9.2e %9.2e  %d %s\n",
                     (int) s.K, (int) s.N, (int) s.M, ggml_type_name(s.type), nth, ref.ms, fus.ms, ref.ms / fus.ms,
                     diff, e_ref, e_fus, fused, ok ? "OK" : "FAIL");
