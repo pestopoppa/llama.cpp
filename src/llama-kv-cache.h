@@ -399,6 +399,9 @@ public:
 
     uint32_t get_n_kv(const slot_info & sinfo) const;
 
+    // Upper bound for the K/V cont and concat tensors of a non-contiguous slot.
+    size_t get_slot_pack_scratch_size(const slot_info & sinfo) const;
+
     // active cell count when position p lives in physical cell p; 0 for any non-contiguous layout
     uint32_t get_n_kv_pos_contiguous(const slot_info & sinfo, const llama_ubatch & ubatch) const;
 

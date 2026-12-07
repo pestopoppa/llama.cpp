@@ -19,6 +19,8 @@
 #include <vector>
 
 struct llama_model;
+struct ssa_request; // ggml-cuda/spec-sample-accept.cuh
+struct ssa_result;
 class llama_batch_allocr;
 class llama_moe_cache;
 
@@ -99,6 +101,10 @@ struct llama_context {
     float * get_logits_ith(int32_t i);
     const float * get_logits_ith_ro(int32_t i); // OPT-262
     llama_token get_argmax_ith(int32_t i);
+
+    // LLAMA_DEVICE_SAMPLED_ACCEPT: sampled verify of the output rows idxs[0 .. rq.n_rows) on the device that holds the
+    // deferred logits. Fills rq.row / rq.n_vocab. false: not decided, the logits are still available to the host path
+    bool spec_sample_accept(const int32_t * idxs, ssa_request & rq, ssa_result & res);
     int64_t n_lazy_skipped() const { return n_logits_lazy_skip; }
     int64_t n_lazy_flushed() const { return n_logits_lazy_flush; }
     int64_t n_lazy_rows() const { return n_logits_lazy_rows; }
@@ -404,6 +410,9 @@ private:
     int64_t        n_logits_lazy_flush = 0;
     int64_t        n_logits_lazy_discard_rows = 0;
     int64_t        n_logits_borrow     = 0; // OPT-262
+    int64_t        n_spec_smpl_device  = 0; // LLAMA_DEVICE_SAMPLED_ACCEPT: verify rounds decided on the device
+    int64_t        n_spec_smpl_no_lazy = 0; //   rounds without deferred device logits (host path)
+    int64_t        n_spec_smpl_undec   = 0; //   rounds the device could not decide exactly (host path)
 
     void logits_lazy_flush();
     void logits_lazy_discard(); // OPT-195: drop unread rows when a new decode/encode invalidates them
@@ -542,3 +551,6 @@ private:
     // KVQ-KMEAN-DUMP-HOOK-1: null unless LLAMA_DUMP_POST_ROPE_KQ_DIR is set and non-empty.
     std::unique_ptr<llama_kvq_dump> kvq_dump;
 };
+
+// LLAMA_DEVICE_SAMPLED_ACCEPT, called by common/sampling.cpp (which declares it itself: this is not public API)
+LLAMA_API bool llama_spec_sample_accept(llama_context * ctx, const int32_t * idxs, ssa_request * rq, ssa_result * res);

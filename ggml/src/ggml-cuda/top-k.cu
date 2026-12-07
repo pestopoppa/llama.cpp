@@ -1,5 +1,7 @@
 #include "argsort.cuh"
 #include "top-k.cuh"
+#include "qsa-indexer-fuse.cuh"
+#include "qsa-indexer-fuse-plan.h"
 
 #ifdef GGML_CUDA_USE_CUB
 #    include <cub/cub.cuh>
@@ -1125,6 +1127,291 @@ static void top_k_prefill_w29e_cuda(ggml_cuda_pool & pool, const float * src, in
     }
     CUDA_CHECK(cudaGetLastError());
 }
+
+// ---------------------------------------------------------------------------------------------
+// WAVE 34C (GGML_HIP_QSA_W34C, default 0): W29E for block-expanded QSA scores, where the r = 4 cells of a block are
+// adjacent and score the same. W29E reads all ncols scores three times; here they are read once and reduced to one
+// key per quad of cells, and the later passes scan the quad keys (a quarter of the bytes, steps and barriers).
+//   =1  TOP_K node only: quads come from the expanded scores
+//   =2  =1, and where WAVE 33X expand is followed by its TOP_K, quads come straight from block score + mask, so the
+//       [n_kv, n_tps] expanded scores are never written (ggml_cuda_top_k_w34c_fused)
+//
+// The output is the W29E sequence, not just the same set: the attention sums in top-k order, so order is numerics.
+// Every histogram holds the same per-cell counts as in W29E (a quad adds 4), hence the same threshold, whole_bucket and
+// tie count, and the ordered collection emits the same cells in the same order. Keep the 12/10/10 split: whole_bucket,
+// and with it the position of the cutoff cells, depends on the width of the first digit.
+// A quad whose cells differ is stored as TOPK_W34C_MIXED and its cells are read again. A uniform quad with that very
+// key takes the same route, so no key value is reserved.
+
+static constexpr uint32_t TOPK_W34C_MIXED = 0;
+
+typedef uint32_t top_k_w34c_u4 __attribute__((vector_size(16), aligned(4), may_alias));
+
+static __device__ __forceinline__ bool top_k_w34c_same(const top_k_w34c_u4 v) {
+    return ((v[0] ^ v[1]) | (v[0] ^ v[2]) | (v[0] ^ v[3])) == 0;
+}
+
+// quad(): key of the first cell of quad q; uniform = all four cells have it. cell(): key of any one cell.
+struct top_k_w34c_dense {
+    const float * x;
+    int           ncols;
+
+    __device__ __forceinline__ top_k_w34c_dense row(const int u) const {
+        return { x + (size_t) u*ncols, ncols };
+    }
+    __device__ __forceinline__ uint32_t quad(const int q, bool & uniform) const {
+        const top_k_w34c_u4 v = *(const top_k_w34c_u4 *) (x + 4*(size_t) q);
+        uniform = top_k_w34c_same(v);
+        return top_k_radix_key(__uint_as_float(v[0]));
+    }
+    __device__ __forceinline__ uint32_t cell(const int c) const {
+        return top_k_radix_key(x[c]);
+    }
+};
+
+struct top_k_w34c_blocks {
+    const float *   z;      // [B, T, S] block scores
+    const int32_t * cells;  // [ncols, S]
+    const float *   mask;   // [ncols, T, S]
+    int             B, T, ncols;
+
+    __device__ __forceinline__ top_k_w34c_blocks row(const int u) const {
+        return { z + (size_t) u*B, cells + (size_t) (u/T)*ncols, mask + (size_t) u*ncols, B, T, ncols };
+    }
+    __device__ __forceinline__ uint32_t quad(const int q, bool & uniform) const {
+        const top_k_w34c_u4 b = *(const top_k_w34c_u4 *) (cells + 4*(size_t) q);
+        const top_k_w34c_u4 m = *(const top_k_w34c_u4 *) (mask  + 4*(size_t) q);
+        uniform = top_k_w34c_same(b) && top_k_w34c_same(m);
+        return top_k_radix_key(z[b[0]] + __uint_as_float(m[0]));
+    }
+    __device__ __forceinline__ uint32_t cell(const int c) const {
+        return top_k_radix_key(z[cells[c]] + mask[c]);
+    }
+};
+
+// top_k_w25c_hist_add with a weight
+static __device__ __forceinline__ void top_k_w34c_hist_add(int * hist, const int bin, const int weight) {
+    constexpr int WS = ggml_cuda_get_physical_warp_size();
+    const unsigned long long valid = __ballot(bin >= 0);
+    if (valid == 0) {
+        return;
+    }
+    const int leader = __ffsll(valid) - 1;
+    const int first = __shfl(bin, leader, WS);
+    const unsigned long long same = __ballot(bin == first);
+    if ((int) (threadIdx.x % WS) == leader) {
+        atomicAdd(hist + first, __popcll(same)*weight);
+    }
+    if (bin >= 0 && bin != first) {
+        atomicAdd(hist + bin, weight);
+    }
+}
+
+// one workgroup per row; quads: [ncols/4] scratch per row; ncols % 16 == 0
+template <typename SRC>
+static __global__ void __launch_bounds__(256) k_top_k_w34c(
+        const SRC src, int * __restrict__ dst, uint32_t * __restrict__ quads, const int ncols, const int k) {
+    constexpr int NT = 256;
+    constexpr int WS = ggml_cuda_get_physical_warp_size();
+    constexpr int NW = NT / WS;
+    __shared__ int hist[4096];
+    __shared__ int waves[2*NW];
+    __shared__ uint32_t prefix;
+    __shared__ int remaining;
+    const int t    = threadIdx.x;
+    const int lane = t % WS;
+    const int wave = t / WS;
+    const int nq   = ncols / 4;
+    const SRC x    = src.row(blockIdx.x);
+    int      * y   = dst   + (size_t) blockIdx.x * k;
+    uint32_t * qk  = quads + (size_t) blockIdx.x * nq;
+    if (t == 0) {
+        prefix = 0;
+        remaining = k;
+    }
+    for (int b = t; b < 4096; b += NT) {
+        hist[b] = 0;
+    }
+    __syncthreads();
+
+    for (int base = 0; base < nq; base += 4 * NT) {
+        uint32_t key[4];
+        bool uniform[4];
+        // issue all loads before the first use
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int q = base + j * NT + t;
+            key[j] = 0;
+            uniform[j] = true;
+            if (q < nq) {
+                key[j] = x.quad(q, uniform[j]);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int q = base + j * NT + t;
+            const bool mixed = !uniform[j];
+            if (__ballot(mixed) != 0) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    top_k_w34c_hist_add(hist, mixed ? (int) (x.cell(4 * q + c) >> 20) : -1, 1);
+                }
+            }
+            top_k_w34c_hist_add(hist, q < nq && !mixed ? (int) (key[j] >> 20) : -1, 4);
+            if (q < nq) {
+                qk[q] = mixed ? TOPK_W34C_MIXED : key[j];
+            }
+        }
+    }
+    __syncthreads();
+    top_k_w29e_threshold<20, 12>(hist, waves, prefix, remaining);
+    const bool whole_bucket = hist[prefix >> 20] == remaining;
+
+    if (!whole_bucket) {
+        for (int shift = 10; shift >= 0; shift -= 10) {
+            __syncthreads();
+            for (int b = t; b < 1024; b += NT) {
+                hist[b] = 0;
+            }
+            __syncthreads();
+            const uint32_t selected = prefix;
+            const uint32_t mask = shift == 10 ? 0xfff00000u : 0xfffffc00u;
+            for (int base = 0; base < nq; base += 4 * NT) {
+                const int q = base + 4 * t;
+                top_k_w34c_u4 key = { 0, 0, 0, 0 };
+                if (q < nq) {
+                    key = *(const top_k_w34c_u4 *) (qk + q);
+                }
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const bool mixed = q < nq && key[j] == TOPK_W34C_MIXED;
+                    if (__ballot(mixed) != 0) {
+#pragma unroll
+                        for (int c = 0; c < 4; ++c) {
+                            const uint32_t ck = mixed ? x.cell(4 * (q + j) + c) : 0;
+                            top_k_w34c_hist_add(hist, mixed && (ck & mask) == selected ? (int) ((ck >> shift) & 1023) : -1, 1);
+                        }
+                    }
+                    const bool take = q < nq && !mixed && (key[j] & mask) == selected;
+                    top_k_w34c_hist_add(hist, take ? (int) ((key[j] >> shift) & 1023) : -1, 4);
+                }
+            }
+            __syncthreads();
+            if (shift == 10) {
+                top_k_w29e_threshold<10, 10>(hist, waves, prefix, remaining);
+            } else {
+                top_k_w29e_threshold<0, 10>(hist, waves, prefix, remaining);
+            }
+        }
+    }
+
+    const uint32_t threshold = prefix;
+    const int ties = whole_bucket ? 0 : remaining;
+    int gt_cursor = 0;
+    int eq_cursor = 0;
+    int side = 0;
+    // Ordered block scans, as in W29E: 16 cells per thread and step, bit c of gt/eq = cell 4*q + c
+    for (int base = 0; base < nq; base += 4 * NT, side ^= NW) {
+        const int q = base + 4 * t;
+        unsigned gt = 0;
+        unsigned eq = 0;
+        if (q < nq) {
+            const top_k_w34c_u4 key = *(const top_k_w34c_u4 *) (qk + q);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (key[j] != TOPK_W34C_MIXED) {
+                    gt |= (key[j] >  threshold ? 15u : 0u) << (4 * j);
+                    eq |= (key[j] == threshold ? 15u : 0u) << (4 * j);
+                } else {
+#pragma unroll
+                    for (int c = 4 * j; c < 4 * j + 4; ++c) {
+                        const uint32_t ck = x.cell(4 * q + c);
+                        gt |= (ck >  threshold ? 1u : 0u) << c;
+                        eq |= (ck == threshold ? 1u : 0u) << c;
+                    }
+                }
+            }
+            if (whole_bucket) {
+                gt |= eq;
+                eq = 0;
+            }
+        }
+        const unsigned count = (unsigned) __popcll(gt) | ((unsigned) __popcll(eq) << 16);
+        unsigned scan = count;
+#pragma unroll
+        for (int off = 1; off < WS; off *= 2) {
+            const unsigned other = __shfl_up(scan, off, WS);
+            if (lane >= off) {
+                scan += other;
+            }
+        }
+        // Two sides: a wave still reading this step's totals cannot see the next step's, so one barrier per step is enough.
+        if (lane == WS - 1) {
+            waves[side + wave] = (int) scan;
+        }
+        __syncthreads();
+        unsigned before = scan - count;
+        unsigned total = 0;
+#pragma unroll
+        for (int w = 0; w < NW; ++w) {
+            const unsigned n = (unsigned) waves[side + w];
+            if (w < wave) {
+                before += n;
+            }
+            total += n;
+        }
+        int gt_at = gt_cursor + (int) (before & 65535u);
+        int eq_at = eq_cursor + (int) (before >> 16);
+        for (; gt != 0; gt &= gt - 1) {
+            y[gt_at++] = 4 * q + __ffsll((unsigned long long) gt) - 1;
+        }
+        for (; eq != 0 && eq_at < ties; eq &= eq - 1) {
+            y[k - ties + eq_at++] = 4 * q + __ffsll((unsigned long long) eq) - 1;
+        }
+        gt_cursor += (int) (total & 65535u);
+        eq_cursor += (int) (total >> 16);
+    }
+}
+
+int ggml_cuda_top_k_w34c_mode() {
+    static const int mode = [] {
+        const char * s = getenv("GGML_HIP_QSA_W34C");
+        return top_k_prefill_w29e_enabled() ? (s != nullptr ? atoi(s) : 2) : 0; // Wave 34C: default ON mode=2 (=0 disables)
+    }();
+    return mode;
+}
+
+// expanded = ADD(CONT(PERMUTE(GET_ROWS(block scores, cells))), mask): other score rows have no equal quads to exploit
+static bool top_k_w34c_is_expanded(const ggml_tensor * t) {
+    for (const ggml_op op : { GGML_OP_ADD, GGML_OP_CONT, GGML_OP_PERMUTE }) {
+        if (t == nullptr || t->op != op) {
+            return false;
+        }
+        t = t->src[0];
+    }
+    return t != nullptr && t->op == GGML_OP_GET_ROWS;
+}
+
+static void top_k_w34c_cuda(ggml_cuda_pool & pool, const float * src, int * dst,
+                            const int ncols, const int64_t nrows, const int k, cudaStream_t stream) {
+    // a quarter of the W29E scratch per row, so four times the rows for the same pool size
+    const int64_t batch = std::min(nrows, (int64_t) 1024);
+    ggml_cuda_pool_alloc<uint32_t> quads(pool, (size_t) batch * (ncols / 4));
+    for (int64_t row = 0; row < nrows; row += batch) {
+        const int rows = (int) std::min(batch, nrows - row);
+        const top_k_w34c_dense x = { src + row * ncols, ncols };
+        k_top_k_w34c<top_k_w34c_dense><<<rows, 256, 0, stream>>>(x, dst + row * k, quads.get(), ncols, k);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ggml_cuda_top_k_w34c_fused(const ggml_qsa_idxfuse_plan & p, cudaStream_t stream) {
+    const top_k_w34c_blocks x = { p.scratch, (const int32_t *) p.cells->data, (const float *) p.mask->data,
+                                  (int) p.B, (int) p.T, (int) p.L };
+    const int rows = (int) (p.T * p.S);
+    k_top_k_w34c<top_k_w34c_blocks><<<rows, 256, 0, stream>>>(x, (int *) p.topk->data, p.quads, (int) p.L, (int) p.topk->ne[0]);
+    CUDA_CHECK(cudaGetLastError());
+}
 #endif
 
 static void top_k_cand_exact_cuda(ggml_cuda_pool & pool, const float * src, int * dst,
@@ -1221,6 +1508,10 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 #if defined(GGML_USE_HIP)
     if (nrows > 32 && ncols >= 4096 && ncols <= INT32_MAX - 4 && k > 0 && k <= 4096 && k <= ncols &&
         top_k_prefill_w29e_enabled()) {
+        if (ggml_cuda_top_k_w34c_mode() >= 1 && ncols % 16 == 0 && top_k_w34c_is_expanded(src0)) {
+            top_k_w34c_cuda(pool, src0_d, dst_d, (int) ncols, nrows, (int) k, stream);
+            return;
+        }
         top_k_prefill_w29e_cuda(pool, src0_d, dst_d, (int) ncols, nrows, (int) k, stream);
         return;
     }

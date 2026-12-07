@@ -430,6 +430,22 @@ static ggml_type tensor_type_fallback(quantize_state_impl & qs, const ggml_tenso
     return return_type;
 }
 
+static ggml_type qwen4_control_tensor_type(llm_arch arch, const std::string & name, ggml_type new_type, ggml_type source_type) {
+    if (arch != LLM_ARCH_QWEN4EXP) {
+        return new_type;
+    }
+    if (name.find("ssm_beta") != std::string::npos || name.find("ssm_alpha") != std::string::npos ||
+        name.find("ple_conv1d") != std::string::npos) {
+        return source_type;
+    }
+    if (name.find("hc_") != std::string::npos && ggml_is_quantized(new_type) &&
+        ggml_type_size(new_type) * ggml_blck_size(GGML_TYPE_Q8_0) <
+        ggml_type_size(GGML_TYPE_Q8_0) * ggml_blck_size(new_type)) {
+        return GGML_TYPE_Q8_0;
+    }
+    return new_type;
+}
+
 // internal standard logic for selecting the target tensor type based on tensor category, ftype, and model arch
 static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type new_type, const ggml_tensor * tensor, llama_ftype ftype, tensor_category category) {
     const std::string name = ggml_get_name(tensor);
@@ -677,7 +693,7 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
         ++qs.i_ffn_up;
     }
 
-    return new_type;
+    return qwen4_control_tensor_type(arch, name, new_type, tensor->type);
 }
 
 // qwen4exp control tensors (llama.cpp PR #33685), applied on top of the standard mixture logic:

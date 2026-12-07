@@ -2377,7 +2377,7 @@ q8mf6_mul_mat(const char * __restrict__ W, const uint32_t wbytes, const char * _
 // Deterministic sibling of q8mf6_mul_mat (preserves q8mf6_mul_mat mangled name & atomic A/B fallback).
 static __device__ __forceinline__ int q8mf_quant32(float x, float & d);
 
-template <int P, int AUX, int INLINE_CNT = 0, bool NOSK = false>
+template <int P, int AUX, int INLINE_CNT = 0, bool NOSK = false, bool BOUNDED = false>
 static __global__ void __launch_bounds__(Q8MF_NT, !NOSK && INLINE_CNT > 4 ? 3 : 4)
 q8mf6_mul_mat_det(const char * __restrict__ W, const uint32_t wbytes, const char * __restrict__ act, const uint32_t abytes,
                   const int S, const int U, const int G, const int M, float * __restrict__ out, const int64_t out_s1,
@@ -2407,6 +2407,11 @@ q8mf6_mul_mat_det(const char * __restrict__ W, const uint32_t wbytes, const char
     struct regs { q8mf_v4i w[3]; q8mf_v4i a[2]; float x[INLINE_CNT > 0 ? INLINE_CNT : 1]; };
     int ui = u0, iht = NOSK ? g : u0 / S, iks = NOSK ? 0 : u0 - (u0 / S) * S;
     auto issue_next = [&](regs & R) {
+        if constexpr (BOUNDED) {
+            if (ui >= u1) {
+                return;
+            }
+        }
         const bool live = ui < u1;
         const uint32_t sw = live ? ((uint32_t) ((iht >> 1) * S + iks) * Q8MF_WSTAGE + (uint32_t) (iht & 1) * Q8MF6_HB) : wbytes;
         const uint32_t sa = live ? (uint32_t) (iks * Q8MF_A1) : abytes;
@@ -2577,6 +2582,12 @@ q8mf6_mul_mat_det(const char * __restrict__ W, const uint32_t wbytes, const char
     do {
 #pragma unroll
         for (int jj = 0; jj < P; ++jj) {
+            if constexpr (BOUNDED) {
+                // The whole CTA skips padding; no uninitialized stage reaches LDS.
+                if (u + jj >= u1) {
+                    break;
+                }
+            }
             commit(R[jj]);
             if constexpr (NOSK && INLINE_CNT > 0) {
                 __builtin_amdgcn_sched_barrier(0);
@@ -5242,13 +5253,15 @@ static void ggml_cuda_mul_mat_q8_mf6(ggml_backend_cuda_context & ctx, const ggml
         auto it = ctx.ak_tf3_consumer_act.find(dst);
         tf3_pre = it != ctx.ak_tf3_consumer_act.end() && ctx.ak_tf3_act_ready.count(it->second) && it->second->data != nullptr;
     }
+    static const bool w33k_en = q8mf_env_int("GGML_HIP_Q8MF_W33K", 1) != 0; // Wave 33K: default ON (=0 disables)
+    const bool w33k = w33k_en && cfg.det && M >= 2 && M <= Q8MF_MAXM;
     static const bool preq_batch_w32nv2 = q8mf_env_int("GGML_HIP_Q8MF6_PREQ_BATCH_W32NV2", 1) != 0;
     static const bool nosk_mfma_w32nv2 = q8mf_env_int("GGML_HIP_Q8MF6_NOSK_MFMA_W32NV2", 0) != 0;
     static const int nosk_min_ht_w32nv2 = std::max(1, q8mf_env_int("GGML_HIP_Q8MF6_NOSK_MFMA_W32NV2_MIN_HT", 128));
     const bool nosk_mt_ok = nosk_mfma_w32nv2 && cfg.det && M >= 2 && M <= 8 &&
         n_ht >= nosk_min_ht_w32nv2 && cfg.wg == 0 && !cfg.poison && !cfg.tamper && src1_gate == nullptr;
     const bool batch_inline = batch && cfg.det && !tf3_pre && q8mf6_inline_on() &&
-        !preq_batch_w32nv2 && src1_gate == nullptr && !cfg.poison && !cfg.tamper;
+        !w33k && !preq_batch_w32nv2 && src1_gate == nullptr && !cfg.poison && !cfg.tamper;
     const int inline_cnt = M <= 2 ? 2 : (M <= 4 ? 4 : 8);
     const bool inline_ok    = cfg.det && !tf3_pre && q8mf6_inline_on() && !m32 && M == 1;
     const bool direct_m1_ok = inline_ok && q8mf6_direct_m1_on() && ggml_nbytes(src0) < 0x7fff0000ull;
@@ -5407,6 +5420,7 @@ static void ggml_cuda_mul_mat_q8_mf6(ggml_backend_cuda_context & ctx, const ggml
             CUDA_CHECK(cudaMemsetAsync(part.get(), 0xa5, part_elems * sizeof(float), stream));
             CUDA_CHECK(cudaMemsetAsync(d, 0xa5, (size_t) M * dst_s1 * sizeof(float), stream));
         }
+#define Q8MF6_W33K(AA)    q8mf6_mul_mat_det<2, AA, 0, false, true><<<G, Q8MF_NT, 0, stream>>>(W, wbytes, act_ptr, (uint32_t) abytes, S, U, G, M, d, dst_s1, part.get(), tickets)
 #define Q8MF6_DET(AA)     q8mf6_mul_mat_det<2, AA><<<G, Q8MF_NT, 0, stream>>>(W, wbytes, act_ptr, (uint32_t) abytes, S, U, G, M, d, dst_s1, part.get(), tickets)
 #define Q8MF6_M32(AA)     q8mf6_mul_mat_det_m32<AA><<<G, Q8MF_NT, 0, stream>>>(W, wbytes, act_ptr, (uint32_t) abytes, S, U, G, M, d, dst_s1, part.get(), tickets)
 #define Q8MF6_R64_M32(AA) q8mf6_mul_mat_det_r64_m32<AA><<<G, Q8MF_NT, 0, stream>>>(W, wbytes, act_ptr, (uint32_t) abytes, S, U_r64, G, M, d, dst_s1, part.get(), tickets)
@@ -5433,6 +5447,8 @@ static void ggml_cuda_mul_mat_q8_mf6(ggml_backend_cuda_context & ctx, const ggml
             if (cfg.slc) { Q8MF6_R64_M32(2); } else { Q8MF6_R64_M32(0); }
         } else if (m32) {
             if (cfg.slc) { Q8MF6_M32(2); } else { Q8MF6_M32(0); }
+        } else if (w33k) {
+            if (cfg.slc) { Q8MF6_W33K(2); } else { Q8MF6_W33K(0); }
         } else {
             if (cfg.slc) { Q8MF6_DET(2); } else { Q8MF6_DET(0); }
         }
@@ -5441,6 +5457,7 @@ static void ggml_cuda_mul_mat_q8_mf6(ggml_backend_cuda_context & ctx, const ggml
 #undef Q8MF6_R64_M32
 #undef Q8MF6_M32
 #undef Q8MF6_DET
+#undef Q8MF6_W33K
         if (cfg.tamper && N > 0 && M > 0) {
             uint32_t bits = 0;
             CUDA_CHECK(cudaStreamSynchronize(stream));

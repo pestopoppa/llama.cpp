@@ -104,6 +104,88 @@ static __global__ void cpy_scalar_transpose(const char * cx, char * cdst, const 
         nb12, nb13);
 }
 
+#if defined(GGML_USE_HIP)
+template <typename T, int rows>
+static __global__ void __launch_bounds__(32 * (rows < 8 ? rows : 8)) cpy_transpose_w33q(
+        const char * src, char * dst, const ggml_wave9_cpy_getrows_detail::cpy_transpose_w33q_plan p) {
+    // One 32-bit LDS slot per element preserves F16/BF16 bits without packed bank conflicts.
+    // Pitches 40/36/33 give distinct banks for transposed groups of 32 lanes.
+    __shared__ uint32_t tile[rows][32 + 32 / rows];
+    constexpr int block_rows = rows < 8 ? rows : 8;
+    const int bx = (int) blockIdx.x % p.tiles_x;
+    const int plane = (int) blockIdx.x / p.tiles_x;
+    const int by = plane % p.tiles_y;
+    const int matrix = plane / p.tiles_y;
+    const int i2 = matrix % p.ne2;
+    const int i3 = matrix / p.ne2;
+    src += i2 * p.sb2 + i3 * p.sb3;
+    dst += i2 * p.db2 + i3 * p.db3;
+    const int x = bx * 32 + threadIdx.x;
+    const int y = by * rows + threadIdx.y;
+#pragma unroll
+    for (int j = 0; j < rows; j += block_rows) {
+        if (x < p.ne1 && y + j < p.ne0) {
+            T bits;
+            __builtin_memcpy(&bits, src + (y + j) * p.sb0 + x * sizeof(T), sizeof(T));
+            tile[threadIdx.y + j][threadIdx.x] = bits;
+        }
+    }
+    __syncthreads();
+    const int tid = threadIdx.y * 32 + threadIdx.x;
+#pragma unroll
+    for (int j = 0; j < rows * 32; j += 32 * block_rows) {
+        const int r = (tid + j) % rows;
+        const int c = (tid + j) / rows;
+        const int ox = by * rows + r;
+        const int oy = bx * 32 + c;
+        if (ox < p.ne0 && oy < p.ne1) {
+            const T bits = (T) tile[r][c];
+            __builtin_memcpy(dst + oy * p.db1 + ox * sizeof(T), &bits, sizeof(T));
+        }
+    }
+}
+
+static bool ggml_cuda_cpy_transpose_w33q(const ggml_tensor * src, ggml_tensor * dst, cudaStream_t stream) {
+    static const bool enabled = [] {
+        const char * value = getenv("GGML_HIP_CPY_TRANSPOSE_W33Q");
+        return value == nullptr || atoi(value) != 0; // Wave 33Q: default ON (=0 disables)
+    }();
+    if (!enabled || src->type != dst->type ||
+            (src->type != GGML_TYPE_F32 && src->type != GGML_TYPE_F16 &&
+             src->type != GGML_TYPE_BF16 && src->type != GGML_TYPE_I32)) {
+        return false;
+    }
+    ggml_wave9_cpy_getrows_detail::cpy_transpose_w33q_plan p;
+    const size_t elem_sz = ggml_element_size(src);
+    if (!ggml_wave9_cpy_getrows_detail::plan_cpy_transpose_w33q(
+            src->ne, src->nb, dst->ne, dst->nb, elem_sz, ggml_is_contiguous(dst), p)) {
+        return false;
+    }
+    const ggml_cuda_kernel_launch_params params(dim3(p.blocks), dim3(32, p.rows < 8 ? p.rows : 8), 0, stream);
+    auto launch = [&](auto kernel) {
+        ggml_cuda_kernel_launch(kernel, params, (const char *) src->data, (char *) dst->data, p);
+    };
+    if (elem_sz == 2) {
+        if (p.rows == 4) {
+            launch(cpy_transpose_w33q<uint16_t, 4>);
+        } else if (p.rows == 8) {
+            launch(cpy_transpose_w33q<uint16_t, 8>);
+        } else {
+            launch(cpy_transpose_w33q<uint16_t, 32>);
+        }
+    } else {
+        if (p.rows == 4) {
+            launch(cpy_transpose_w33q<uint32_t, 4>);
+        } else if (p.rows == 8) {
+            launch(cpy_transpose_w33q<uint32_t, 8>);
+        } else {
+            launch(cpy_transpose_w33q<uint32_t, 32>);
+        }
+    }
+    return true;
+}
+#endif
+
 static __device__ void cpy_blck_q8_0_f32(const char * cxi, char * cdsti) {
     float * cdstf = (float *)(cdsti);
 
@@ -577,6 +659,10 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
     } else if (ggml_cuda_cpy_as_memcpy_2d(src0, src1, mc_width, mc_height, mc_spitch, mc_dpitch)) {
         CUDA_CHECK(cudaMemcpy2DAsync(src1_ddc, mc_dpitch, src0_ddc, mc_spitch,
                                      mc_width, mc_height, cudaMemcpyDeviceToDevice, main_stream));
+#if defined(GGML_USE_HIP)
+    } else if (ggml_cuda_cpy_transpose_w33q(src0, src1, main_stream)) {
+        // launched
+#endif
     } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32) {
         if (can_be_transposed) {
             ggml_cpy_scalar_cuda<float, float, true>

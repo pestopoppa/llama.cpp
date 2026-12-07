@@ -551,6 +551,25 @@ static __device__ __forceinline__ float warp_reduce_max(float x) {
 
 template<typename T, int width = WARP_SIZE>
 static __device__ __forceinline__ T warp_prefix_inclusive_sum(T x) {
+#if defined(GGML_USE_HIP) && defined(__gfx90a__) && !defined(GGML_HIP_NO_DPP_PREFIX_SUM)
+    if constexpr (std::is_same_v<T, float> && (width == 32 || width == 64)) {
+        union { float f; int i; } v;
+#define GGML_DPP_SCAN(ctrl, rows) \
+        v.f = x; \
+        v.i = __builtin_amdgcn_update_dpp(0, v.i, ctrl, rows, 0xf, true); \
+        x += v.f
+        GGML_DPP_SCAN(0x111, 0xf);
+        GGML_DPP_SCAN(0x112, 0xf);
+        GGML_DPP_SCAN(0x114, 0xf);
+        GGML_DPP_SCAN(0x118, 0xf);
+        GGML_DPP_SCAN(0x142, 0xa);
+        if constexpr (width == 64) {
+            GGML_DPP_SCAN(0x143, 0xc);
+        }
+#undef GGML_DPP_SCAN
+        return x;
+    }
+#endif
     const int lane_id = threadIdx.x % width;
 #pragma unroll
     for (int offset = 1; offset < width; offset <<= 1) {

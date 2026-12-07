@@ -3,6 +3,7 @@
 #include "../src/llama-memory-hybrid-idx.h"
 #include "../src/llama-memory-recurrent.h"
 #include "../src/llama-model-loader.h"
+#include "../src/llama-io.h"
 #include "ggml-cpu.h"
 #include "gguf.h"
 
@@ -336,7 +337,340 @@ static void test_cache_views(fixture & f) {
     std::printf("PASS %u-of-%u K/V byte parity: F32/F16/Q8_0, both V layouts, padded stream strides\n", f.np - 1, f.np);
 }
 
+struct state_bytes : llama_io_write_i {
+    std::vector<uint8_t> bytes;
+    void write(const void * src, size_t size) override {
+        const auto * p = static_cast<const uint8_t *>(src);
+        bytes.insert(bytes.end(), p, p + size);
+    }
+    void write_tensor(ggml_tensor * t, size_t offset, size_t size) override {
+        const size_t start = bytes.size();
+        bytes.resize(start + size);
+        ggml_backend_tensor_get(t, bytes.data() + start, offset, size);
+    }
+    size_t n_bytes() override { return bytes.size(); }
+};
+
+struct hybrid_fixture {
+    llama_model_qwen35 model{llama_model_default_params()};
+    ggml_backend_ptr cpu{ggml_backend_cpu_init()};
+    std::unique_ptr<llama_memory_hybrid> mem;
+    llm_graph_result result{8192};
+    ggml_backend_buffer_ptr buffer;
+    ggml_tensor * q = nullptr;
+    ggml_tensor * k = nullptr;
+    ggml_tensor * v = nullptr;
+    ggml_tensor * gate = nullptr;
+    ggml_tensor * beta = nullptr;
+    ggml_tensor * conv = nullptr;
+    ggml_tensor * gathered = nullptr;
+    ggml_tensor * copy_rows = nullptr;
+    ggml_tensor * write_k = nullptr;
+    ggml_tensor * write_v = nullptr;
+    ggml_tensor * selected_k = nullptr;
+    ggml_tensor * selected_v = nullptr;
+    uint32_t np;
+    unsigned reuses = 0;
+    unsigned identities = 0;
+
+    hybrid_fixture(uint32_t np, ggml_type type, uint32_t rollback, uint32_t kv_size = 1024) : np(np) {
+        ggml_backend_cpu_set_n_threads(cpu.get(), 1);
+        model.arch = LLM_ARCH_QWEN35;
+        auto & hp = model.hparams;
+        hp.n_layer_all = 1;
+        hp.n_embd = 32;
+        hp.n_head_arr.fill(1);
+        hp.n_head_kv_arr.fill(1);
+        hp.n_embd_head_k_full = hp.n_embd_head_v_full = 32;
+        hp.ssm_d_conv = 2;
+        hp.ssm_d_inner = hp.ssm_d_state = 32;
+        hp.ssm_n_group = 1;
+        model.layers.resize(1);
+        gguf_context_ptr meta{gguf_init_empty()};
+        gguf_set_val_str(meta.get(), "general.architecture", "qwen35");
+        gguf_set_val_str(meta.get(), "tokenizer.ggml.model", "none");
+        gguf_set_val_u32(meta.get(), "qwen35.vocab_size", 64);
+        std::vector<std::string> splits;
+        llama_model_loader loader(meta.get(), nullptr, nullptr, "", splits, nullptr,
+                false, false, false, true, false, nullptr, nullptr);
+        model.vocab.load(loader, LLM_KV(LLM_ARCH_QWEN35));
+        mem.reset(new llama_memory_hybrid(model, type, type, false,
+                kv_size, 1024, 0, LLAMA_SWA_TYPE_NONE, GGML_TYPE_F32, GGML_TYPE_F32,
+                np, np, rollback, false, false, false,
+                [](int32_t) { return true; }, [](int32_t) { return true; }));
+        mem->clear(true);
+    }
+
+    llama_memory_context_ptr batch(const std::vector<llama_seq_id> & slots,
+                                  const std::vector<uint32_t> & widths, bool packed,
+                                  uint32_t capacity = 2048, bool embd_all = false,
+                                  bool embeddings = false, bool tree = false) {
+        setenv("LLAMA_HYBRID_MIXED_SLOT_PACK", packed ? "1" : "0", 1);
+        const uint32_t n = std::accumulate(widths.begin(), widths.end(), 0u);
+        llama_batch b = llama_batch_init(n, embeddings ? 32 : 0, 1);
+        std::vector<int32_t> parents(n, -1);
+        if (tree) { b.parent = parents.data(); }
+        for (size_t s = 0; s < slots.size(); ++s) {
+            const llama_pos start = mem->seq_pos_max(slots[s]) + 1;
+            for (uint32_t t = 0; t < widths[s]; ++t) {
+                const int i = b.n_tokens++;
+                if (b.token) { b.token[i] = (slots[s] + start + t) % 61; }
+                if (b.embd) { std::fill_n(b.embd + 32*i, 32, float(slots[s] + t)/64); }
+                b.pos[i] = start + t;
+                b.n_seq_id[i] = 1;
+                b.seq_id[i][0] = slots[s];
+                b.logits[i] = true;
+            }
+        }
+        llama_batch_allocr alloc(1);
+        CHECK(alloc.init(b, model.vocab, nullptr, 32, np, false));
+        auto ctx = mem->init_batch(alloc, capacity, embd_all);
+        llama_batch_free(b);
+        CHECK(ctx->get_status() == LLAMA_MEMORY_STATUS_SUCCESS);
+        return ctx;
+    }
+
+    void compute(llama_memory_hybrid_context * ctx) {
+        const auto & ub = ctx->get_ubatch();
+        const auto * rs = ctx->get_recr();
+        llm_graph_params p{};
+        p.arch = model.arch;
+        p.hparams = model.hparams;
+        p.cparams.n_ctx = 1024*np;
+        p.cparams.n_seq_max = np;
+        p.cparams.n_rs_seq = mem->get_mem_recr()->n_rs_seq;
+        p.cparams.causal_attn = true;
+        p.ubatch = ub;
+        p.mctx = ctx;
+        p.n_outputs = ub.n_tokens;
+        p.res = &result;
+        if (result.can_reuse(p)) {
+            ++reuses;
+        } else {
+            buffer.reset();
+            result.reset();
+            llm_build_delta_net_base g(p);
+            auto * inp = g.build_inp_mem_hybrid();
+            CHECK(!ub.rs_no_inplace || !inp->get_recr()->copy_identity);
+            identities += inp->get_recr()->copy_identity;
+            q = ggml_new_tensor_4d(g.ctx0, GGML_TYPE_F32, 32, 1, ub.n_seq_tokens, ub.n_seqs);
+            k = ggml_dup_tensor(g.ctx0, q);
+            v = ggml_dup_tensor(g.ctx0, q);
+            gate = ggml_new_tensor_4d(g.ctx0, GGML_TYPE_F32, 1, 1, ub.n_seq_tokens, ub.n_seqs);
+            beta = ggml_dup_tensor(g.ctx0, gate);
+            conv = ggml_new_tensor_3d(g.ctx0, GGML_TYPE_F32, 96, ub.n_seq_tokens, ub.n_seqs);
+            auto * state = g.build_rs(inp->get_recr(), rs->get_s_l(0), 1024, ub.n_seqs);
+            gathered = state;
+            ggml_set_output(gathered); // inspect the gather rather than CPU state-forwarding aliases
+            copy_rows = inp->get_recr()->s_copy;
+            state = ggml_reshape_4d(g.ctx0, state, 32, 32, 1, ub.n_seqs);
+            auto * output = g.build_recurrent_attn(inp->get_recr(), rs->get_s_l(0), q, k, v, gate, beta, state, 0);
+            g.build_conv_state(inp->get_recr(), rs->get_r_l(0), conv, 2, 96, 0);
+            write_k = ctx->get_attn()->build_input_k_idxs(g.ctx0, ub);
+            write_v = ctx->get_attn()->build_input_v_idxs(g.ctx0, ub);
+            ggml_build_forward_expand(g.gf, ctx->get_attn()->cpy_k(g.ctx0,
+                        ggml_reshape_3d(g.ctx0, k, 32, 1, ub.n_tokens), write_k, 0));
+            ggml_build_forward_expand(g.gf, ctx->get_attn()->cpy_v(g.ctx0,
+                        ggml_reshape_3d(g.ctx0, v, 32, 1, ub.n_tokens), write_v, 0));
+            ggml_build_forward_expand(g.gf, output);
+            selected_k = ggml_cont(g.ctx0, ctx->get_attn()->get_k(g.ctx0, 0));
+            selected_v = ggml_cont(g.ctx0, ctx->get_attn()->get_v(g.ctx0, 0));
+            ggml_build_forward_expand(g.gf, selected_k);
+            ggml_build_forward_expand(g.gf, selected_v);
+            buffer.reset(ggml_backend_alloc_ctx_tensors(g.ctx0, cpu.get()));
+            CHECK(buffer);
+        }
+        result.set_inputs(&ub);
+        ctx->get_attn()->set_input_k_idxs(write_k, &ub);
+        ctx->get_attn()->set_input_v_idxs(write_v, &ub);
+        for (auto * t : {q, k, v, gate, beta, conv}) {
+            std::vector<float> data(ggml_nelements(t));
+            const size_t channels = data.size()/ub.n_tokens;
+            for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+                for (size_t c = 0; c < channels; ++c) {
+                    const int marker = (17*ub.seq_id[i][0] + 3*ub.pos[i] + c) % 29;
+                    data[i*channels + c] = t == gate ? -0.125f : t == beta ? 0.25f : float(marker - 14)/64;
+                }
+            }
+            ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+        }
+        std::vector<uint8_t> expected(ggml_nbytes(gathered)), actual(expected.size());
+        const size_t row_bytes = rs->get_s_l(0)->nb[1];
+        for (uint32_t s = 0; s < ub.n_seqs; ++s) {
+            int32_t row;
+            ggml_backend_tensor_get(copy_rows, &row, s*sizeof(row), sizeof(row));
+            // A newly allocated sequence reads the row zeroed by build_rs().
+            if (row != rs->get_rs_z()) {
+                ggml_backend_tensor_get(rs->get_s_l(0), expected.data() + s*row_bytes, row*row_bytes, row_bytes);
+            }
+        }
+        CHECK(ggml_backend_graph_compute(cpu.get(), result.get_gf()) == GGML_STATUS_SUCCESS);
+        ggml_backend_tensor_get(gathered, actual.data(), 0, actual.size());
+        CHECK(actual == expected);
+        for (auto * selected : {selected_k, selected_v}) {
+            for (uint32_t s = 0; s < ub.n_seqs; ++s) {
+                CHECK(ctx->get_attn()->get_stream(s) == (uint32_t) ub.seq_id[s*ub.n_seq_tokens][0]);
+                llama_kv_cache::slot_info single{};
+                single.s0 = single.s1 = ctx->get_attn()->get_stream(s);
+                single.strm = {(int32_t) single.s0}; single.idxs = {{0}};
+                auto * cache = mem->get_mem_attn();
+                auto * ref = selected == selected_k ? cache->get_k(result.get_ctx(), 0, ctx->get_attn()->get_n_kv(), single) :
+                                                     cache->get_v(result.get_ctx(), 0, ctx->get_attn()->get_n_kv(), single);
+                CHECK(std::memcmp(static_cast<uint8_t *>(selected->data) + s*selected->nb[3],
+                            ref->data, ggml_nbytes(ref)) == 0);
+            }
+        }
+    }
+
+    unsigned step(const std::vector<llama_seq_id> & slots, uint32_t width, bool packed) {
+        auto owner = batch(slots, std::vector<uint32_t>(slots.size(), width), packed);
+        unsigned count = 0;
+        do {
+            CHECK(owner->apply());
+            auto * ctx = static_cast<llama_memory_hybrid_context *>(owner.get());
+            CHECK(ctx->get_ubatch().rs_no_inplace == (packed && width > 1));
+            if (packed && width > 1) { CHECK(!ctx->get_recr()->s_copy_is_identity(slots.size())); }
+            compute(ctx);
+            ++count;
+        } while (owner->next());
+        return count;
+    }
+
+    void same(hybrid_fixture & other, const std::vector<llama_seq_id> & active, uint32_t width) {
+        for (uint32_t s = 0; s < np; ++s) {
+            state_bytes a, b;
+            mem->state_write(a, s); other.mem->state_write(b, s);
+            if (a.bytes != b.bytes) {
+                size_t i = 0;
+                while (i < std::min(a.bytes.size(), b.bytes.size()) && a.bytes[i] == b.bytes[i]) { ++i; }
+                std::fprintf(stderr, "state mismatch seq=%u pos=%d width=%u offset=%zu sizes=%zu/%zu tails=%d/%d idx=%u/%u\n",
+                        s, mem->seq_pos_max(s), width, i, a.bytes.size(), b.bytes.size(),
+                        mem->get_mem_recr()->cells[s].tail, other.mem->get_mem_recr()->cells[s].tail,
+                        mem->get_mem_recr()->rs_idx[s], other.mem->get_mem_recr()->rs_idx[s]);
+            }
+            CHECK(a.bytes == b.bytes);
+            if (std::find(active.begin(), active.end(), s) == active.end()) { continue; }
+            auto * ra = mem->get_mem_recr(); auto * rb = other.mem->get_mem_recr();
+            for (uint32_t j = 0; j < std::min(width, ra->n_rs_seq + 1); ++j) {
+                for (auto tensors : {std::make_pair(ra->r_l[0], rb->r_l[0]), std::make_pair(ra->s_l[0], rb->s_l[0])}) {
+                    const size_t row = tensors.first->nb[1];
+                    std::vector<uint8_t> x(row), y(row);
+                    ggml_backend_tensor_get(tensors.first, x.data(), (j*np + ra->cells[s].tail)*row, row);
+                    ggml_backend_tensor_get(tensors.second, y.data(), (j*np + rb->cells[s].tail)*row, row);
+                    CHECK(x == y);
+                }
+            }
+        }
+    }
+};
+
+static void test_hybrid_pack_guards() {
+    for (uint32_t np : {4u, 8u}) {
+        hybrid_fixture f(np, GGML_TYPE_F32, 7);
+        for (uint32_t mask = 1; mask < (1u << np); ++mask) {
+            std::vector<llama_seq_id> slots;
+            for (uint32_t s = 0; s < np; ++s) { if (mask & (1u << s)) { slots.push_back(s); } }
+            for (uint32_t width : {1u, 2u, 8u}) {
+                auto ctx = f.batch(slots, std::vector<uint32_t>(slots.size(), width), true);
+                CHECK(ctx->get_ubatch().n_tokens == width*slots.size());
+                const auto * hctx = static_cast<llama_memory_hybrid_context *>(ctx.get());
+                for (uint32_t s = 0; s < slots.size(); ++s) {
+                    CHECK(hctx->get_attn()->get_stream(s) == (uint32_t) slots[s]);
+                }
+                CHECK(!ctx->next());
+            }
+        }
+        auto count_parts = [](llama_memory_context_ptr ctx) {
+            unsigned parts = 1;
+            while (ctx->next()) { ++parts; }
+            return parts;
+        };
+        setenv("GGML_CPU_GDN_STATE_FWD", "1", 1);
+        CHECK(count_parts(f.batch({0, 3}, {2, 2}, true)) == 2);
+        setenv("GGML_CPU_GDN_STATE_FWD", "0", 1);
+        CHECK(count_parts(f.batch({0, 3}, {2, 2}, false)) == 2);
+        CHECK(count_parts(f.batch({0, 3}, {2, 3}, true)) > 1);
+        CHECK(count_parts(f.batch({0, 3}, {8, 8}, true, 9)) == 2);
+        CHECK(count_parts(f.batch({0, 3}, {2, 2}, true, 2048, true)) == 2);
+        CHECK(count_parts(f.batch({0, 3}, {2, 2}, true, 2048, false, true)) == 2);
+        CHECK(count_parts(f.batch({0, 3}, {2, 2}, true, 2048, false, false, true)) == 2);
+        f.mem->get_mem_recr()->rs_replay = true;
+        CHECK(count_parts(f.batch({0, 3}, {2, 2}, true)) == 2);
+        f.mem->get_mem_recr()->rs_replay = false;
+        CHECK(f.step({0, 1, 2, 3}, 2, true) == 1);
+        CHECK(count_parts(f.batch({0, 3}, {2, 2}, true)) == 2);
+        std::puts("PASS hybrid masks/widths and fallback: off, unequal, capacity, embeddings, tree, replay, idle snapshots, CPU forwarding");
+    }
+    hybrid_fixture deep(8, GGML_TYPE_F32, 7, 65536);
+    const std::vector<llama_seq_id> slots{0, 1, 3, 4, 5, 6, 7};
+    auto seed = deep.batch(slots, std::vector<uint32_t>(7, 1), false);
+    do {
+        const auto & ub = seed->get_ubatch();
+        llama_kv_cache::slot_info info{};
+        info.s0 = ub.seq_id[0][0]; info.s1 = ub.seq_id[(ub.n_seqs - 1)*ub.n_seq_tokens][0];
+        for (uint32_t s = 0; s < ub.n_seqs; ++s) {
+            info.strm.push_back(ub.seq_id[s*ub.n_seq_tokens][0]);
+            info.idxs.push_back({65534});
+        }
+        deep.mem->get_mem_attn()->apply_ubatch(info, ub);
+    } while (seed->next());
+    auto guarded = deep.batch(slots, std::vector<uint32_t>(7, 1), true);
+    CHECK(guarded->get_ubatch().n_tokens == 2);
+    CHECK(guarded->next());
+    CHECK(guarded->get_ubatch().n_tokens == 5);
+    CHECK(!guarded->next());
+    std::puts("PASS hybrid seven-live-slot depth gate: 128 MiB scratch limit restores split");
+}
+
+static void test_hybrid_mixed_slot() {
+    for (uint32_t np : {4u, 8u}) {
+        for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+            for (uint32_t rollback : {0u, 7u}) {
+                hybrid_fixture packed(np, type, rollback), split(np, type, rollback);
+                std::vector<llama_seq_id> all(np);
+                std::iota(all.begin(), all.end(), 0);
+                const uint32_t width = rollback + 1;
+                for (const auto & slots : {all, std::vector<llama_seq_id>{0, 1, 3},
+                            std::vector<llama_seq_id>{0, 3}, std::vector<llama_seq_id>{3}, all}) {
+                    CHECK(packed.step(slots, width, true) == 1);
+                    split.step(slots, width, false);
+                    packed.same(split, slots, width);
+                    for (auto s : slots) { packed.mem->seq_clear_rollback(s); split.mem->seq_clear_rollback(s); }
+                }
+                if (rollback) {
+                    const std::vector<llama_seq_id> slots = np == 4 ? std::vector<llama_seq_id>{0, 1, 3} :
+                                                                 std::vector<llama_seq_id>{0, 2, 5, 7};
+                    const unsigned before = packed.reuses;
+                    for (unsigned step = 0; step < 45; ++step) {
+                        CHECK(packed.step(slots, 8, true) == 1);
+                        split.step(slots, 8, false);
+                        packed.same(split, slots, 8);
+                        for (auto s : slots) {
+                            const unsigned back = step % 2 ? (step + s) % 8 : 0;
+                            const auto pos = packed.mem->seq_pos_max(s);
+                            CHECK(packed.mem->seq_rm(s, pos + 1 - back, -1));
+                            CHECK(split.mem->seq_rm(s, pos + 1 - back, -1));
+                        }
+                        packed.same(split, {}, 0);
+                    }
+                    CHECK(packed.reuses - before >= 43);
+#if defined(GGML_USE_HIP)
+                    CHECK(packed.identities == 0);
+                    CHECK(split.identities > 0);
+#endif
+                }
+                std::printf("PASS hybrid np=%u type=%s rollback=%u: drain/resume, KV/R/S bytes, partial accepts\n",
+                        np, ggml_type_name(type), rollback);
+            }
+        }
+    }
+    unsetenv("LLAMA_HYBRID_MIXED_SLOT_PACK");
+}
+
 int main() {
+    setenv("GGML_CPU_GDN_STATE_FWD", "0", 1);
+    test_hybrid_pack_guards();
+    test_hybrid_mixed_slot();
     for (uint32_t np : {4u, 8u}) {
         for (uint32_t rollback : {0u, 2u}) {
             fixture cache(np, true, rollback), full(np, false, rollback);

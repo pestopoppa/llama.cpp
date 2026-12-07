@@ -1149,6 +1149,91 @@ static __global__ void mul_mat_vec_q8_0_prefetch(
 }
 #endif // GGML_USE_HIP
 
+#if defined(GGML_USE_HIP)
+static bool ggml_hip_mmvq_w33s_enabled() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_HIP_MMVQ_W33S");
+        return value == nullptr || atoi(value) != 0; // Wave 33S-v2: default ON (=0 disables)
+    }();
+    return enabled;
+}
+
+// One row per CTA increases the grid for short projections without changing the K partition.
+template <int ncols_dst>
+__launch_bounds__((ncols_dst == 1 ? 8 : 2) * 64, 1)
+static __global__ void mul_mat_vec_q8_0_w33s(
+        const void * vx, const void * vy, float * dst, const uint32_t ncols_x,
+        const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
+        const uint3 channel_ratio, const uint32_t stride_channel_x, const uint32_t stride_channel_y,
+        const uint32_t stride_channel_dst, const uint3 sample_ratio, const uint32_t stride_sample_x,
+        const uint32_t stride_sample_y, const uint32_t stride_sample_dst) {
+    constexpr int nwarps = ncols_dst == 1 ? 8 : 2;
+    constexpr int vdr = ncols_dst == 1 ? 4 : VDR_Q8_0_Q8_1_MMVQ;
+    constexpr int qi = QI8_0;
+    constexpr int blocks_per_iter = vdr * nwarps * 64 / qi;
+    const int tid = 64 * threadIdx.y + threadIdx.x;
+    const int kqs = vdr * (tid % (qi/vdr));
+    const int row = blockIdx.x;
+    ggml_cuda_pdl_sync();
+    const block_q8_0 * x = (const block_q8_0 *) vx +
+        fastdiv(blockIdx.z, sample_ratio) * stride_sample_x +
+        fastdiv(blockIdx.y, channel_ratio) * stride_channel_x + row * stride_row_x;
+    const block_q8_1 * y = (const block_q8_1 *) vy +
+        blockIdx.z * stride_sample_y + blockIdx.y * stride_channel_y;
+    float tmp[ncols_dst] = {};
+    for (int kbx = tid / (qi/vdr); kbx < ncols_x / QK8_0; kbx += blocks_per_iter) {
+        int v[vdr];
+#pragma unroll
+        for (int l = 0; l < vdr; ++l) {
+            v[l] = get_int_b2(x[kbx].qs, kqs + l);
+        }
+        const float dx = x[kbx].d;
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            const block_q8_1 * yb = y + j * stride_col_y + kbx;
+            int u[vdr];
+#pragma unroll
+            for (int l = 0; l < vdr; ++l) {
+                u[l] = get_int_b4(yb->qs, kqs + l);
+            }
+            tmp[j] += vec_dot_q8_0_q8_1_impl<float, vdr>(v, u, dx, __low2half(yb->ds));
+        }
+    }
+
+    __shared__ float partial[nwarps - 1][ncols_dst][64];
+    if (threadIdx.y > 0) {
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            partial[threadIdx.y - 1][j][threadIdx.x] = tmp[j];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) {
+        return;
+    }
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+        for (int l = 0; l < nwarps - 1; ++l) {
+            tmp[j] += partial[l][j][threadIdx.x];
+        }
+#if defined(__gfx90a__)
+        if constexpr (ncols_dst == 1) {
+            // Match the four-row cell's DPP tree and result lane, including FP32 addition order.
+            tmp[j] = reduce_q6_K_wave_gfx90a(tmp[j]);
+        } else
+#endif
+        {
+            tmp[j] = warp_reduce_sum<64>(tmp[j]);
+        }
+        if (threadIdx.x == (ncols_dst == 1 ? 63 : 0)) {
+            dst[blockIdx.z * stride_sample_dst + blockIdx.y * stride_channel_dst +
+                j * stride_col_dst + row] = tmp[j];
+        }
+    }
+}
+#endif // GGML_USE_HIP
+
 template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, int ncols_x_fixed = 0,
           bool gate_only_swiglu = false, bool bias_only = false, bool eight_warp_q8_cdna2 = false>
 __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), ncols_x_fixed == 1536, eight_warp_q8_cdna2)*ggml_cuda_get_physical_warp_size(), 1)
@@ -5179,6 +5264,32 @@ static void mul_mat_vec_q_switch_ncols_dst(
     const bool has_ids = ids != nullptr;
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
+
+#if defined(GGML_USE_HIP)
+    if constexpr (type == GGML_TYPE_Q8_0) {
+        if (!has_ids && !has_fusion && cc == GGML_CUDA_CC_CDNA2 && warp_size == 64 &&
+                nrows_x <= 512 && nrows_x % 4 == 0 && ncols_x <= 2048 && ncols_dst <= 4 &&
+                ggml_hip_mmvq_w33s_enabled() && (ncols_dst != 1 || q8pf_mode() == 0)) {
+            const dim3 block_nums(nrows_x, nchannels_dst, nsamples_dst);
+            const auto launch = [&](auto cols) {
+                constexpr int nc = decltype(cols)::value;
+                const dim3 block_dims(64, nc == 1 ? 8 : 2, 1);
+                const ggml_cuda_kernel_launch_params lp(block_nums, block_dims, 0, stream);
+                ggml_cuda_kernel_launch(mul_mat_vec_q8_0_w33s<nc>, lp,
+                    vx, vy, dst, ncols_x, stride_row_x, stride_col_y, stride_col_dst,
+                    channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                    sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst);
+            };
+            switch (ncols_dst) {
+                case 1: launch(std::integral_constant<int, 1>{}); break;
+                case 2: launch(std::integral_constant<int, 2>{}); break;
+                case 3: launch(std::integral_constant<int, 3>{}); break;
+                case 4: launch(std::integral_constant<int, 4>{}); break;
+            }
+            return;
+        }
+    }
+#endif // GGML_USE_HIP
 
     const auto should_use_small_k = [&](int c_ncols_dst) {
         // When K is small, increase rows_per_block to match nwarps so each warp has more work to do

@@ -1948,6 +1948,44 @@ const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
     return v_cells[seq_to_stream[seq_id]];
 }
 
+size_t llama_kv_cache::get_slot_pack_scratch_size(const slot_info & sinfo) const {
+    if (sinfo.empty() || sinfo.n_stream() == sinfo.s1 - sinfo.s0 + 1) {
+        return 0;
+    }
+
+    uint32_t n_kv = get_n_kv(sinfo);
+    const uint32_t pad = std::max(n_pad, 256u);
+    for (const auto & idxs : sinfo.idxs) {
+        for (uint32_t idx : idxs) {
+            n_kv = std::max(n_kv, std::min(get_size(), GGML_PAD(idx + 1, pad)));
+        }
+    }
+
+    // Count all run copies and intermediate concat outputs, including the final one.
+    size_t stream_copies = sinfo.n_stream();
+    for (size_t first = 0; first < sinfo.n_stream();) {
+        size_t end = first + 1;
+        while (end < sinfo.n_stream() && sinfo.strm[end] == sinfo.strm[end - 1] + 1) {
+            ++end;
+        }
+        if (first > 0) {
+            stream_copies += end;
+        }
+        first = end;
+    }
+
+    size_t row_bytes = 0;
+    for (const auto & layer : layers) {
+        for (const auto * t : {layer.k, layer.v}) {
+            if (t) {
+                row_bytes = std::max(row_bytes, ggml_nbytes(t)/(size_t(get_size())*n_stream));
+            }
+        }
+    }
+    // K and V are live together; take the widest layer rather than summing layers.
+    return 2*row_bytes*n_kv*stream_copies;
+}
+
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     uint32_t result = 0;
 
