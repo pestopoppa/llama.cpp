@@ -23786,9 +23786,328 @@ static bool ggml_compute_forward_gated_delta_net_chunk_avx512(
 }
 #endif
 
+// [GDN-DELTALOG] LLAMA_GDN_DELTALOG=1 (default OFF): deferred-factor rollback for single-sequence speculative verify.
+// Instead of T full S snapshots the op writes the final state once, plus the rank-1 factors of every token
+// (decay_t, k_t, u_t = beta_t*(v_t - S k_t)). The input state stays intact in its slot, and a rollback is the
+// forward replay S <- decay_t*S + u_t k_t^T of the kept tokens, done by the next op with the same float operations
+// as the forward pass, so it is bit-exact (no division by decay_t).
+//
+// op param 5 = row of the control/log area in the recurrent cache tensor (0 = off). llama_memory_recurrent owns the
+// header and rewrites it before every ubatch. Layout (keep in sync with llama_gdn_deltalog_hdr, llama-memory-recurrent.h):
+//   64-byte header | bank 0 | bank 1, bank = [H][cap] entries of { decay, 15 x pad, k[S_v], u[S_v] } floats
+// The factors are read from one bank and written to the other, so a head can be split across threads.
+struct ggml_gdn_deltalog_hdr {
+    int32_t magic;
+    int32_t mode;     // 0: regular op, 1: replay + forward, 2: replay src -> dst only
+    int32_t n_rep;    // logged tokens to replay on the src slot first
+    int32_t src;      // slot of the input state
+    int32_t dst;      // slot of the final state (== src: in place, nothing is logged)
+    int32_t bank_rd;
+    int32_t bank_wr;
+    int32_t cap;      // tokens per bank
+};
+static constexpr int32_t GGML_GDN_DELTALOG_MAGIC = 0x474C4C44;
+
+static bool ggml_compute_forward_gated_delta_net_deltalog(const ggml_compute_params * params, ggml_tensor * dst) {
+    const int32_t log_row = ggml_get_op_params_i32(dst, 5);
+    const ggml_tensor * src_snap = dst->src[7];
+    GGML_ASSERT(ggml_get_op_params_i32(dst, 1) == 0 && ggml_get_op_params_i32(dst, 3) != 0 && src_snap && src_snap->view_src);
+
+    const ggml_tensor * cache = src_snap->view_src;
+    char * log_base = (char *) cache->data + (size_t) log_row * cache->nb[1];
+
+    ggml_gdn_deltalog_hdr hdr;
+    memcpy(&hdr, log_base, sizeof(hdr));
+    if (hdr.magic != GGML_GDN_DELTALOG_MAGIC || hdr.mode == 0) {
+        return false;
+    }
+
+    const ggml_tensor * src_q    = dst->src[0];
+    const ggml_tensor * src_k    = dst->src[1];
+    const ggml_tensor * src_v    = dst->src[2];
+    const ggml_tensor * src_g    = dst->src[3];
+    const ggml_tensor * src_beta = dst->src[4];
+    const ggml_tensor * src_par  = dst->src[6];
+
+    const int64_t S = src_v->ne[0];
+    const int64_t H = src_v->ne[1];
+    const bool    flush   = hdr.mode == 2;
+    const bool    inplace = hdr.src == hdr.dst;
+    const int64_t T = flush ? 0 : src_v->ne[2];
+    const int64_t R = hdr.n_rep;
+
+    GGML_ASSERT(src_v->ne[3] == 1 && src_g->ne[0] == 1);
+    GGML_ASSERT(hdr.src >= 0 && hdr.src < log_row && hdr.dst >= 0 && hdr.dst < log_row);
+    GGML_ASSERT(hdr.cap > 0 && hdr.cap <= 64 && R >= 0 && R <= hdr.cap && T <= hdr.cap);
+    GGML_ASSERT(flush || (inplace ? T == 1 : T > 1));
+    GGML_ASSERT(hdr.bank_rd != hdr.bank_wr);
+    if (src_par != nullptr && !flush) {
+        for (int64_t t = 0; t < T; ++t) {
+            GGML_ASSERT(((const int32_t *) src_par->data)[t] == t - 1 && "deltalog: chain verify only");
+        }
+    }
+
+    ggml_gdn_raw_gates raw(params, dst);
+
+    const int64_t n_entry = 16 + 2*S;
+    const int64_t n_bank  = n_entry*hdr.cap*H;
+    GGML_ASSERT(64 + 2*n_bank*sizeof(float) <= cache->nb[1]);
+    const float * log_rd = (const float *) (log_base + 64) + hdr.bank_rd*n_bank;
+    float       * log_wr = (float       *) (log_base + 64) + hdr.bank_wr*n_bank;
+
+    float * const src_state = (float *) ((char *) cache->data + (size_t) hdr.src*cache->nb[1]);
+    float * const dst_state = (float *) ((char *) cache->data + (size_t) hdr.dst*cache->nb[1]);
+    float * const attn      = (float *) dst->data;
+    const float scale = 1.0f / sqrtf((float) S);
+
+    const auto q_at = [&](int64_t h, int64_t t) {
+        return (const float *) ((const char *) src_q->data + t*src_q->nb[2] + (h % src_q->ne[1])*src_q->nb[1]);
+    };
+    const auto k_at = [&](int64_t h, int64_t t) {
+        return (const float *) ((const char *) src_k->data + t*src_k->nb[2] + (h % src_k->ne[1])*src_k->nb[1]);
+    };
+    const auto v_at = [&](int64_t h, int64_t t) {
+        return (const float *) ((const char *) src_v->data + t*src_v->nb[2] + h*src_v->nb[1]);
+    };
+    const auto gate_beta = [&](int64_t h, int64_t t, float & decay, float & beta) {
+        if (raw.on) {
+            raw.load(h, 0);
+            beta  = raw.beta[t];
+            decay = expf(raw.g[t]);
+        } else {
+            beta    = *(const float *) ((const char *) src_beta->data + t*src_beta->nb[2] + h*src_beta->nb[1]);
+            float g = *(const float *) ((const char *) src_g->data    + t*src_g->nb[2]    + h*src_g->nb[1]);
+            decay   = expf(g);
+        }
+    };
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+#if defined(__AVX512F__)
+    if (S % 16 == 0 && S <= 256) {
+        // every row j of the (transposed) state is independent given k, q and v: split the team over 16-row blocks, and
+        // carry 4 rows through the replay and all T tokens in a stack tile. Same per-row operations and reduction order
+        // as the fused AVX-512 path of one_chunk.
+        const int64_t n_blk = S/16;
+        const int64_t b0 = (H*n_blk* ith     )/nth;
+        const int64_t b1 = (H*n_blk*(ith + 1))/nth;
+
+        const auto hsum4 = [](__m512 a0, __m512 a1, __m512 a2, __m512 a3, float * out) {
+            const __m256 h0 = _mm256_add_ps(_mm512_castps512_ps256(a0), _mm512_extractf32x8_ps(a0, 1));
+            const __m256 h1 = _mm256_add_ps(_mm512_castps512_ps256(a1), _mm512_extractf32x8_ps(a1, 1));
+            const __m256 h2 = _mm256_add_ps(_mm512_castps512_ps256(a2), _mm512_extractf32x8_ps(a2, 1));
+            const __m256 h3 = _mm256_add_ps(_mm512_castps512_ps256(a3), _mm512_extractf32x8_ps(a3, 1));
+            const __m256 q0123 = _mm256_hadd_ps(_mm256_hadd_ps(h0, h1), _mm256_hadd_ps(h2, h3));
+            _mm_storeu_ps(out, _mm_add_ps(_mm256_castps256_ps128(q0123), _mm256_extractf128_ps(q0123, 1)));
+        };
+
+        alignas(64) float tile[4*256];
+        float decay[64];
+        float beta [64];
+        bool used_nt = false;
+
+        for (int64_t b = b0; b < b1; ) {
+            const int64_t h  = b/n_blk;
+            const int64_t be = MIN(b1, (h + 1)*n_blk);
+            const int64_t j0 = (b  - h*n_blk)*16;
+            const int64_t j1 = (be - h*n_blk)*16;
+            b = be;
+
+            const float * rd = log_rd + h*hdr.cap*n_entry;
+            float       * wr = log_wr + h*hdr.cap*n_entry;
+            float       * ss = src_state + h*S*S;
+            float       * sd = dst_state + h*S*S;
+            const bool    nt = !inplace && ((uintptr_t) sd & 63u) == 0;
+            used_nt |= nt;
+
+            for (int64_t t = 0; t < T; ++t) {
+                gate_beta(h, t, decay[t], beta[t]);
+                if (!inplace && j0 == 0) {
+                    wr[t*n_entry] = decay[t];
+                    memcpy(wr + t*n_entry + 16, k_at(h, t), S*sizeof(float));
+                }
+            }
+
+            for (int64_t j = j0; j < j1; j += 4) {
+                const float * cur = ss + j*S;
+
+                if (R > 0 || flush) {
+                    for (int r = 0; r < 4; ++r) {
+                        const float * in = ss + (j + r)*S;
+                        // the state after the kept tokens is the base of the next rollback
+                        float * commit = flush ? sd + (j + r)*S : inplace ? nullptr : ss + (j + r)*S;
+                        for (int64_t i = 0; i < S; i += 16) {
+                            __m512 s = _mm512_loadu_ps(in + i);
+                            for (int64_t t = 0; t < R; ++t) {
+                                const float * e = rd + t*n_entry;
+                                s = _mm512_fmadd_ps(_mm512_loadu_ps(e + 16 + i), _mm512_set1_ps(e[16 + S + j + r]),
+                                        _mm512_mul_ps(s, _mm512_set1_ps(e[0])));
+                            }
+                            _mm512_store_ps(tile + r*S + i, s);
+                            if (commit) {
+                                _mm512_storeu_ps(commit + i, s);
+                            }
+                        }
+                    }
+                    cur = tile;
+                }
+
+                for (int64_t t = 0; t < T; ++t) {
+                    const float * k = k_at(h, t);
+                    const float * q = q_at(h, t);
+                    const float * v = v_at(h, t);
+                    const __m512 vdecay = _mm512_set1_ps(decay[t]);
+
+                    const float * s0 = cur;
+                    const float * s1 = cur +   S;
+                    const float * s2 = cur + 2*S;
+                    const float * s3 = cur + 3*S;
+
+                    __m512 a0 = _mm512_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
+                    for (int64_t i = 0; i < S; i += 16) {
+                        const __m512 vk = _mm512_loadu_ps(k + i);
+                        a0 = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_loadu_ps(s0 + i), vdecay), vk, a0);
+                        a1 = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_loadu_ps(s1 + i), vdecay), vk, a1);
+                        a2 = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_loadu_ps(s2 + i), vdecay), vk, a2);
+                        a3 = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_loadu_ps(s3 + i), vdecay), vk, a3);
+                    }
+                    float sum[4];
+                    float u[4];
+                    hsum4(a0, a1, a2, a3, sum);
+                    for (int r = 0; r < 4; ++r) {
+                        u[r] = (v[j + r] - sum[r])*beta[t];
+                    }
+                    if (!inplace) {
+                        memcpy(wr + t*n_entry + 16 + S + j, u, sizeof(u));
+                    }
+
+                    const __m512 d0 = _mm512_set1_ps(u[0]);
+                    const __m512 d1 = _mm512_set1_ps(u[1]);
+                    const __m512 d2 = _mm512_set1_ps(u[2]);
+                    const __m512 d3 = _mm512_set1_ps(u[3]);
+
+                    const bool last = t == T - 1;
+                    float * o = last ? sd + j*S : tile;
+                    const auto update = [&](auto store) {
+                        a0 = a1 = a2 = a3 = _mm512_setzero_ps();
+                        for (int64_t i = 0; i < S; i += 16) {
+                            const __m512 vk = _mm512_loadu_ps(k + i);
+                            const __m512 vq = _mm512_loadu_ps(q + i);
+                            const __m512 n0 = _mm512_fmadd_ps(vk, d0, _mm512_mul_ps(_mm512_loadu_ps(s0 + i), vdecay));
+                            const __m512 n1 = _mm512_fmadd_ps(vk, d1, _mm512_mul_ps(_mm512_loadu_ps(s1 + i), vdecay));
+                            const __m512 n2 = _mm512_fmadd_ps(vk, d2, _mm512_mul_ps(_mm512_loadu_ps(s2 + i), vdecay));
+                            const __m512 n3 = _mm512_fmadd_ps(vk, d3, _mm512_mul_ps(_mm512_loadu_ps(s3 + i), vdecay));
+                            store(o       + i, n0);
+                            store(o +   S + i, n1);
+                            store(o + 2*S + i, n2);
+                            store(o + 3*S + i, n3);
+                            a0 = _mm512_fmadd_ps(n0, vq, a0);
+                            a1 = _mm512_fmadd_ps(n1, vq, a1);
+                            a2 = _mm512_fmadd_ps(n2, vq, a2);
+                            a3 = _mm512_fmadd_ps(n3, vq, a3);
+                        }
+                    };
+                    if (last && nt) {
+                        update([](float * p, __m512 x) { _mm512_stream_ps(p, x); });
+                    } else {
+                        update([](float * p, __m512 x) { _mm512_storeu_ps(p, x); });
+                    }
+                    hsum4(a0, a1, a2, a3, sum);
+                    float * out = attn + (t*H + h)*S + j;
+                    for (int r = 0; r < 4; ++r) {
+                        out[r] = sum[r]*scale;
+                    }
+                    cur = tile;
+                }
+            }
+        }
+        if (used_nt) {
+            _mm_sfence();
+        }
+        return true;
+    }
+#endif
+
+    // generic path: the vector helpers of one_chunk, so that the state matches its snapshots
+    const auto rank1 = [S](float * s, const float * k, const float * u) {
+        for (int64_t j = 0; j < S; ++j) {
+#if defined(__AVX512F__)
+            ggml_vec_mad_f32_dual_store_avx512(S, s + j*S, s + j*S, k, u[j]);
+#else
+            ggml_vec_mad_f32(S, s + j*S, k, u[j]);
+#endif
+        }
+    };
+    const auto dots = [S](float * out, const float * s, const float * x) {
+        int64_t j = 0;
+#if defined(__AVX512F__)
+        for (; j + 3 < S; j += 4) {
+            ggml_vec_dot_f32_4_avx512(S, out + j, s + j*S, S, x);
+        }
+#endif
+        for (; j < S; ++j) {
+            ggml_vec_dot_f32(S, out + j, 0, s + j*S, 0, x, 0, 1);
+        }
+    };
+
+    const int64_t K = ggml_get_op_params_i32(dst, 0);
+    float * u_tmp = (float *) params->wdata + ith*(S + (K > 1 ? S*S : 0)) + CACHE_LINE_SIZE_F32;
+
+    for (int64_t h = (H*ith)/nth; h < (H*(ith + 1))/nth; ++h) {
+        const float * rd = log_rd + h*hdr.cap*n_entry;
+        float       * wr = log_wr + h*hdr.cap*n_entry;
+        float       * ss = src_state + h*S*S;
+        float       * sd = dst_state + h*S*S;
+
+        if (flush && !inplace) {
+            memcpy(sd, ss, S*S*sizeof(float));
+        }
+        float * base = flush ? sd : ss;
+        for (int64_t t = 0; t < R; ++t) {
+            const float * e = rd + t*n_entry;
+            ggml_vec_scale_f32(S*S, base, e[0]);
+            rank1(base, e + 16, e + 16 + S);
+        }
+        if (!flush && !inplace) {
+            memcpy(sd, ss, S*S*sizeof(float));
+        }
+        for (int64_t t = 0; t < T; ++t) {
+            const float * k = k_at(h, t);
+            const float * v = v_at(h, t);
+            float * u = inplace ? u_tmp : wr + t*n_entry + 16 + S;
+            float decay;
+            float beta;
+            gate_beta(h, t, decay, beta);
+
+            ggml_vec_scale_f32(S*S, sd, decay);
+            dots(u, sd, k);
+            for (int64_t j = 0; j < S; ++j) {
+                u[j] = (v[j] - u[j])*beta;
+            }
+            rank1(sd, k, u);
+            if (!inplace) {
+                wr[t*n_entry] = decay;
+                memcpy(wr + t*n_entry + 16, k, S*sizeof(float));
+            }
+
+            float * out = attn + (t*H + h)*S;
+            dots(out, sd, q_at(h, t));
+            for (int64_t j = 0; j < S; ++j) {
+                out[j] *= scale;
+            }
+        }
+    }
+    return true;
+}
+
 static void ggml_compute_forward_gated_delta_net_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
+
+    if (ggml_get_op_params_i32(dst, 5) > 0 && ggml_compute_forward_gated_delta_net_deltalog(params, dst)) {
+        return;
+    }
 
 #if defined(__AVX512F__)
     if (ggml_compute_forward_gated_delta_net_colshard_avx512(params, dst)) {

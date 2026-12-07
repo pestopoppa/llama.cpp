@@ -889,8 +889,11 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         llama_gdn_snap_inplace_for_layer(ssm_states_all)) {
         // [Q38FN-GDN-SNAP] the op itself fills dst; expanding gdn_out keeps it in the graph like the cpy did
         ggml_gated_delta_net_set_snap_dst(gdn_out, dst);
+        // [GDN-DELTALOG] the memory tells the op through the header in this row which slots to read and write (0 = off)
+        gdn_out->op_params[5] = (int32_t) mctx_cur->get_deltalog_row();
         ggml_build_forward_expand(gf, gdn_out);
     } else {
+        GGML_ASSERT(mctx_cur->get_deltalog_row() == 0 && "[GDN-DELTALOG] needs in-place snapshots");
         ggml_build_forward_expand(gf, ggml_cpy(ctx0, src, dst));
     }
 
