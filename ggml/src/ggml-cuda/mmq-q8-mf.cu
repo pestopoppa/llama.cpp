@@ -1800,7 +1800,39 @@ static int q8mf_batch_ne2(const ggml_tensor * w, const ggml_tensor * x, const gg
     return (int) x->ne[2];
 }
 
+// Flatten only shared-weight, dense [K,T,B] inputs. Keep the packed weight layout unchanged.
+static int q8mf_flatten_3d(const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * dst) {
+    static const bool enabled = q8mf_env_int("GGML_HIP_MF6_FLATTEN_3D", 0) == 1;
+    const q8mf_cfg & cfg = q8mf_get_cfg();
+    if (!enabled || cfg.variant != 6 || !cfg.det || cfg.tamper ||
+            w->type != GGML_TYPE_Q8_0 || x->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+            !ggml_cuda_q8ip_is_stage(w) || ggml_cuda_q8pc_is_packed(w) || !ggml_is_contiguous(w) ||
+            w->ne[0] <= 0 || w->ne[0] > INT_MAX || w->ne[1] <= 0 || w->ne[1] > INT_MAX ||
+            w->ne[0] % 256 != 0 || w->ne[1] % Q8MF_RT != 0 ||
+            w->ne[2] != 1 || w->ne[3] != 1 || x->ne[3] != 1 || dst->ne[3] != 1 ||
+            x->ne[0] != w->ne[0] || dst->ne[0] != w->ne[1] ||
+            x->ne[1] <= 1 || x->ne[2] <= 1 || x->ne[1] > INT_MAX / x->ne[2] ||
+            dst->ne[1] != x->ne[1] || dst->ne[2] != x->ne[2] ||
+            x->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float) ||
+            x->nb[1] != (size_t) x->ne[0] * sizeof(float) ||
+            dst->nb[1] != (size_t) dst->ne[0] * sizeof(float) ||
+            (size_t) x->ne[1] > SIZE_MAX / x->nb[1] ||
+            (size_t) dst->ne[1] > SIZE_MAX / dst->nb[1] ||
+            x->nb[2] != (size_t) x->ne[1] * x->nb[1] ||
+            dst->nb[2] != (size_t) dst->ne[1] * dst->nb[1] ||
+            (size_t) x->ne[2] > SIZE_MAX / x->nb[2] ||
+            (size_t) dst->ne[2] > SIZE_MAX / dst->nb[2] ||
+            ((uintptr_t) w->data & 15u) != 0 || ((uintptr_t) x->data & 15u) != 0 ||
+            ((uintptr_t) dst->data & 3u) != 0) {
+        return 0;
+    }
+    return (int) (x->ne[1] * x->ne[2]);
+}
+
 bool ggml_cuda_q8ip_mf_handles(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    if (q8mf_flatten_3d(src0, src1, dst)) {
+        return true;
+    }
     size_t xs = 0, ds = 0;
     if (q8mf_batch_ne2(src0, src1, dst, xs, ds) &&
             q8mf_get_cfg().variant == 6 && q8mf_get_cfg().det &&
@@ -5222,7 +5254,7 @@ bool ggml_cuda_q8mf_bf16_w16b_try(ggml_backend_cuda_context & ctx, ggml_tensor *
 }
 
 static void ggml_cuda_mul_mat_q8_mf6(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
-                                     const ggml_tensor * src1_gate = nullptr) {
+                                     const ggml_tensor * src1_gate = nullptr, bool flattened = false) {
     const q8mf_cfg & cfg = q8mf_get_cfg();
     size_t batch_xs = 0, batch_ds = 0;
     const int batch = q8mf_batch_ne2(src0, src1, dst, batch_xs, batch_ds);
@@ -5249,7 +5281,7 @@ static void ggml_cuda_mul_mat_q8_mf6(ggml_backend_cuda_context & ctx, const ggml
     const int     ncu    = ggml_cuda_info().devices[ctx.device].nsm;
     GGML_ASSERT(M >= 1 && M <= (m32 ? 2 * Q8MF_MAXM : Q8MF_MAXM) && (!m32 || cfg.det) && nblk % Q8MF_KS == 0 && N % Q8MF_RT == 0);
     bool tf3_pre = false;   // TF3 pre-quantized act available for this consumer -> keep the pre-pass-based kernel
-    if (!m32 && src1_gate == nullptr && !ctx.ak_tf3_act_ready.empty()) {
+    if (!flattened && !m32 && src1_gate == nullptr && !ctx.ak_tf3_act_ready.empty()) {
         auto it = ctx.ak_tf3_consumer_act.find(dst);
         tf3_pre = it != ctx.ak_tf3_consumer_act.end() && ctx.ak_tf3_act_ready.count(it->second) && it->second->data != nullptr;
     }
@@ -5265,7 +5297,7 @@ static void ggml_cuda_mul_mat_q8_mf6(ggml_backend_cuda_context & ctx, const ggml
     const int inline_cnt = M <= 2 ? 2 : (M <= 4 ? 4 : 8);
     const bool inline_ok    = cfg.det && !tf3_pre && q8mf6_inline_on() && !m32 && M == 1;
     const bool direct_m1_ok = inline_ok && q8mf6_direct_m1_on() && ggml_nbytes(src0) < 0x7fff0000ull;
-    const bool nosk_m1_ok   = direct_m1_ok && src1_gate == nullptr && q8mf6_nosk_m1_on() &&
+    const bool nosk_m1_ok   = !flattened && direct_m1_ok && src1_gate == nullptr && q8mf6_nosk_m1_on() &&
                               N >= q8mf6_nosk_min_n() && (((uintptr_t) src1->data) & 15u) == 0 && cfg.wg == 0;
     static const bool r64_m32_en = q8mf_env_int("GGML_HIP_Q8_MF6_R64_M32", 1) != 0;
     const bool r64_m32_ok = cfg.det && !inline_ok && m32 && cfg.wg == 0 && r64_m32_en && U_r64 >= 6 * ncu;
@@ -5353,7 +5385,7 @@ static void ggml_cuda_mul_mat_q8_mf6(ggml_backend_cuda_context & ctx, const ggml
     float * d = (float *) dst->data;
     char * pre_act = nullptr;
     bool   dst_zeroed = false;
-    if (!m32 && src1_gate == nullptr && !ctx.ak_tf3_act_ready.empty()) {
+    if (!flattened && !m32 && src1_gate == nullptr && !ctx.ak_tf3_act_ready.empty()) {
         auto it = ctx.ak_tf3_consumer_act.find(dst);
         if (it != ctx.ak_tf3_consumer_act.end() && ctx.ak_tf3_act_ready.count(it->second) && it->second->data != nullptr) {
             pre_act    = (char *) it->second->data;
@@ -7521,6 +7553,24 @@ bool ggml_cuda_q8ip_mmq_handles(const ggml_tensor * src0, const ggml_tensor * sr
 
 void ggml_cuda_mul_mat_q8_mf(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     const q8mf_cfg & cfg0 = q8mf_get_cfg();
+    const int flat_m = q8mf_flatten_3d(src0, src1, dst);
+    if (flat_m != 0) {
+        const int max_m = q8mf_max_m(src0);
+        for (int64_t first = 0; first < flat_m; first += max_m) {
+            const int count = (int) std::min<int64_t>(max_m, flat_m - first);
+            ggml_tensor x = *src1;
+            ggml_tensor y = *dst;
+            x.data = (char *) src1->data + (size_t) first * src1->nb[1];
+            y.data = (char *) dst->data + (size_t) first * dst->nb[1];
+            x.ne[1] = y.ne[1] = count;
+            x.ne[2] = y.ne[2] = 1;
+            x.nb[2] = x.nb[3] = (size_t) count * x.nb[1];
+            y.nb[2] = y.nb[3] = (size_t) count * y.nb[1];
+            // Pool allocations and ticket resets stay ordered on the capture stream.
+            ggml_cuda_mul_mat_q8_mf6(ctx, src0, &x, &y, nullptr, true);
+        }
+        return;
+    }
     if (ggml_cuda_q8pc_is_packed(src0)) {   // AK-ASM-I8GEMM-PERCHANNEL-GEMV: I8PC layout, n 1..16 (mf_handles)
         ggml_cuda_mul_mat_q8_pc(ctx, src0, src1, dst);
         return;

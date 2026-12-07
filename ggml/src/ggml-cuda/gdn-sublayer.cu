@@ -285,6 +285,7 @@ gdn_sublayer_cuda(const gdn_sublayer_params<state_t> p) {
     static_assert(CTAS == 1 || CTAS == 2 || CTAS == 4, "CTAS must be 1, 2 or 4");
     static_assert(RPL % 4 == 0, "S_v must be a multiple of 4 * LPC");
 
+    // Staging is per sequence (blockIdx.y): CH-wide tiles and TMAX-wide gates, independent of B*T.
     __shared__ float q_s[CH][S_v];
     __shared__ float k_s[CH][S_v];
     __shared__ float v_s[CH][CPB];
@@ -977,7 +978,7 @@ static void gdn_sublayer_launch_typed(ggml_backend_cuda_context & ctx, const ggm
     p.beta_s1           = 1;
     p.beta_s2           = an.H_v;
     p.beta_s3           = an.H_v * an.T;
-    if (an.z_sigmoid && ggml_q4_wave3b_enabled()) {
+    if (an.z_sigmoid) {
         p.alpha_s1 = an.alpha->nb[1] / sizeof(float);
         p.alpha_s2 = an.alpha->nb[2] / sizeof(float);
         p.beta_s1  = an.beta->nb[1] / sizeof(float);

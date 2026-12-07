@@ -2076,10 +2076,61 @@ static bool q4hc_wave9d() {
 
 static void q4hc_run_combine(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_q4hc_anchor & an);
 
+#if defined(GGML_USE_HIP) && GGML_HIP_Q4_HC_BATCH_W31C
+// Wave35B (GGML_HIP_Q4_HC_SLICE_T32=1): a BF16 mix with 9 <= T <= 32 as balanced W31C slices of <= 8 tokens.
+// Slices are independent: the planner proved over all T tokens that x / gamma (and res / bo / inj of a folded combine)
+// do not overlap anything the mix writes (dst, lo, xn; for the fold also the combine dst), so an early slice never
+// clobbers an input of a later one. The `part` scratch is per launch (<= 8 tokens, from the pool) and may be reused by the
+// next slice: all launches go to the same in-order stream, which HIP-graph capture records as a linear chain.
+static void q4hc_run_mix_sliced(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_q4hc_anchor & an,
+                                ggml_tensor * cdst, const ggml_cuda_q4hc_anchor * can) {
+    GGML_ASSERT(an.T <= GGML_Q4HC_SLICE_MAX_T && an.w_down->type == GGML_TYPE_BF16 && an.w_up->type == GGML_TYPE_BF16);
+    q4w32o_cmb_args whole;  // overlap check over all T tokens: a per-slice check would miss cross-slice overlap
+    if (can && !q4w32o_make_cmb(an, cdst, *can, whole)) {
+        q4hc_run_combine(ctx, cdst, *can);
+        can = nullptr;
+    }
+    const int64_t ns = ggml_q4hc_slice_count(an.T);
+    for (int64_t i = 0; i < ns; ++i) {
+        int64_t t0, n;
+        ggml_q4hc_slice_range(an.T, i, t0, n);
+        ggml_cuda_q4hc_mix_slice s(an, dst, can, t0, n);
+        const bool ok = q4hc_batch_w31c(ctx, s.an, &s.dst, can ? &s.x : nullptr, can ? &s.can : nullptr);
+        GGML_ASSERT(ok && "q4hc slice: planner accepted a mix q4hc_batch_w31c rejects");
+    }
+}
+#endif
+
+// Wave35B mix slices need the W31C launch path on every device: there is no other fused kernel for T > 8, and the plan
+// options are per process. A lowered GGML_HIP_Q4_HC_FUSE_MAX_T also disables them (no hole between max_t and 9).
+static bool q4hc_mix_slice_available(const ggml_cuda_q4hc_opts & o) {
+#if defined(GGML_USE_HIP) && GGML_HIP_Q4_HC_BATCH_W31C
+    if (!o.mix || o.max_t != GGML_Q4HC_SLICE_NT || !q4hc_batch_w31c_enabled() || !q4hc_onepass() || !q4hc_wave6a()) {
+        return false;
+    }
+    const auto & info = ggml_cuda_info();
+    for (int i = 0; i < info.device_count; ++i) {
+        if (info.devices[i].cc != GGML_CUDA_CC_CDNA2 || info.devices[i].warp_size != 64) {
+            return false;
+        }
+    }
+    return info.device_count > 0;
+#else
+    GGML_UNUSED(o);
+    return false;
+#endif
+}
+
 // cdst / can: the folded combine (its dst is an.x), or nullptr. If the fused k_q4hc_cmix8 cannot run for this anchor,
 // the combine is launched here first (the planner proved its inputs are still intact at this point), then the mix.
 static void q4hc_run_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_q4hc_anchor & an,
                          ggml_tensor * cdst = nullptr, const ggml_cuda_q4hc_anchor * can = nullptr) {
+#if defined(GGML_USE_HIP) && GGML_HIP_Q4_HC_BATCH_W31C
+    if (an.T > GGML_Q4HC_SLICE_NT) {  // Wave35B
+        q4hc_run_mix_sliced(ctx, dst, an, cdst, can);
+        return;
+    }
+#endif
     cudaStream_t stream = ctx.stream();
     const bool   w3     = q4hc_wave3a();
     int32_t *    aq     = nullptr;
@@ -2265,6 +2316,15 @@ static const ggml_cuda_q4hc_opts & q4hc_opts() {
 #if defined(GGML_USE_HIP) && GGML_HIP_Q4_HC_BATCH_W31C
         o.fold_max_t = q4hc_w32o_cmix() ? 8 : 1;
 #endif
+        if (ggml_q4hc_slice_t32_enabled()) {  // Wave35B
+            o.moe_max_t = GGML_Q4HC_SLICE_MAX_T;
+            if (q4hc_mix_slice_available(o)) {
+                o.mix_slice_t = GGML_Q4HC_SLICE_MAX_T;
+                if (o.fold_max_t > 1) {
+                    o.fold_max_t = GGML_Q4HC_SLICE_MAX_T;
+                }
+            }
+        }
         return o;
     }();
     return opts;
@@ -2277,7 +2337,7 @@ int ggml_cuda_q4hc_mode_sig() {
            ((q4hc_wave6a() ? 1 : 0) << 13) | ((q4hc_wave8a() ? 1 : 0) << 14) |
            ((q4hc_opts().fold ? 1 : 0) << 15) | ((q4hc_wave10a() ? 1 : 0) << 16) | ((q4hc_wave12b() ? 1 : 0) << 17) |
            ((q4hc_w17d() ? 1 : 0) << 18) | ((q4hc_wave18c() ? 1 : 0) << 19) | ((q4hc_w19d() ? 1 : 0) << 20) |
-           ((o.fold_max_t > 1 ? 1 : 0) << 21);
+           ((o.fold_max_t > 1 ? 1 : 0) << 21) | ((o.mix_slice_t > 0 ? 1 : 0) << 22) | ((o.moe_max_t > 8 ? 1 : 0) << 23);
 }
 
 void ggml_cuda_q4hc_add_alloc_deps(ggml_cgraph * cgraph, void (*add_alloc_dep)(void *, ggml_tensor *, ggml_tensor *),

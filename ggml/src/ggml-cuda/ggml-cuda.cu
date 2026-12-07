@@ -4844,6 +4844,10 @@ static bool ggml_cuda_shexp9_chain(const ggml_cgraph * g, int i, ggml_op op,
     auto a = g->nodes[i + 1];
     auto h = g->nodes[i + 2];
     auto d = g->nodes[i + 3];
+    // Wave 35C: T > 1 only with GGML_HIP_MOE_SHEXP_T. Routed src1 is [2048, 1, T], shared src1 is [2048, T].
+    const bool    id = op == GGML_OP_MUL_MAT_ID;
+    const int64_t T  = u->op == op && u->src[1] ? u->src[1]->ne[id ? 2 : 1] : 0;
+    if (T != 1 && !ggml_cuda_q8_moe_shexp_t_supported(T)) { return false; }
     if (u->op != op || a->op != op || h->op != GGML_OP_GLU || d->op != op ||
             ggml_get_glu_op(h) != GGML_GLU_OP_SWIGLU || !((h->src[0] == a && h->src[1] == u) || (h->src[0] == u && h->src[1] == a)) ||
             d->src[1] != h || u->src[1] != a->src[1] ||
@@ -4852,13 +4856,15 @@ static bool ggml_cuda_shexp9_chain(const ggml_cgraph * g, int i, ggml_op op,
             d->src[0]->op != GGML_OP_NONE ||
             u->src[0]->type != GGML_TYPE_Q8_0 || a->src[0]->type != GGML_TYPE_Q8_0 ||
             d->src[0]->type != GGML_TYPE_Q8_0 || u->ne[0] != 512 || d->ne[0] != 2048 ||
-            u->src[1]->ne[0] != 2048 || u->src[1]->ne[1] != 1 || u->src[1]->ne[2] != 1 || u->ne[2] != 1 ||
+            u->src[1]->ne[0] != 2048 || u->src[1]->ne[id ? 1 : 2] != 1 || u->ne[2] != (id ? T : 1) ||
             !ggml_is_contiguous(u->src[0]) || !ggml_is_contiguous(a->src[0]) ||
             !ggml_is_contiguous(d->src[0])) { return false; }
     if (op == GGML_OP_MUL_MAT_ID) {
         if (u->ne[1] != 8 || u->src[1]->ne[1] != 1 || !u->src[2] ||
                 u->src[2] != a->src[2] || u->src[2] != d->src[2]) { return false; }
-    } else if (ggml_nelements(u) != 512 || ggml_nelements(d) != 2048) { return false; }
+        if (T > 1 && (u->src[0]->ne[2] != 256 || u->src[1]->ne[3] != 1 || u->src[2]->ne[0] != 8 ||
+                u->src[2]->ne[1] != T || d->ne[1] != 8 || d->ne[2] != T)) { return false; }
+    } else if (ggml_nelements(u) != 512 * T || ggml_nelements(d) != 2048 * T) { return false; }
     // u, a, h may only be referenced by h (i+2) and d (i+3).
     for (int k = 0; k < 3; ++k) {
         auto t = g->nodes[i + k];
@@ -4868,6 +4874,24 @@ static bool ggml_cuda_shexp9_chain(const ggml_cgraph * g, int i, ggml_op op,
         for (auto src : d->src) { local += src == t; }
         auto it = nuse.find(t);
         if ((it == nuse.end() ? 0 : it->second) != local) { return false; }
+    }
+    return true;
+}
+
+// Wave 35C: the shared chain h..h+3 may move next to the routed chain r..r+3 only if its inputs are computed before r
+// and no node it crosses writes in place to one of them.
+static bool ggml_cuda_shexp_t_can_move(const ggml_cgraph * g, int h, int r) {
+    auto root = [](const ggml_tensor * t) {
+        while (t->view_src) { t = t->view_src; }
+        return t;
+    };
+    const ggml_tensor * in[4] = { g->nodes[h]->src[0], g->nodes[h+1]->src[0], g->nodes[h+3]->src[0], g->nodes[h]->src[1] };
+    for (int j = std::min(h, r); j < std::max(h, r); ++j) {
+        const ggml_tensor * t = g->nodes[j];
+        const bool writes = t->view_src && !ggml_cuda_is_view_or_noop(t);
+        for (const ggml_tensor * s : in) {
+            if ((j >= r && t == s) || (writes && root(t) == root(s))) { return false; }
+        }
     }
     return true;
 }
@@ -4908,6 +4932,8 @@ static void ggml_cuda_shexp9_order(ggml_cgraph * g, ggml_backend_graph_optimize_
         auto it = shared_by_base.find(base(g->nodes[r]->src[1]));
         if (it == shared_by_base.end() || it->second < 0) { continue; }
         const int h = it->second;
+        const int64_t T = g->nodes[r]->src[1]->ne[2];
+        if (g->nodes[h]->src[1]->ne[1] != T || (T > 1 && !ggml_cuda_shexp_t_can_move(g, h, r))) { continue; }
         pair_t p = {{g->nodes[h+2]->src[1], g->nodes[h+2]->src[0], g->nodes[h+2], g->nodes[h+3]},
             g->nodes[r+2]->src[1], g->nodes[r+2]->src[0], g->nodes[r+2]};
         auto fu = first_use.find(p.s[3]);
@@ -4944,6 +4970,10 @@ static void ggml_cuda_shexp9_order(ggml_cgraph * g, ggml_backend_graph_optimize_
         params->add_alloc_dep(params->user_data, p.ru->src[1], p.rg);
         params->add_alloc_dep(params->user_data, p.s[2], p.s[3]);
         params->add_alloc_dep(params->user_data, p.rg, p.s[3]);
+        if (p.ru->src[1]->ne[2] > 1) {
+            // the fused down reads ids while writing s[3]
+            params->add_alloc_dep(params->user_data, p.ru->src[2], p.s[3]);
+        }
     }
 }
 #endif
@@ -5154,7 +5184,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 ggml_get_glu_op(cgraph->nodes[i+2]) == GGML_GLU_OP_SWIGLU &&
                 ggml_get_glu_op(cgraph->nodes[i+5]) == GGML_GLU_OP_SWIGLU &&
                 ggml_cuda_check_fusion_memory_ranges(cgraph, i, 6, outputs_up, 2) &&
-                ggml_cuda_q8_moe_shexp9_try(*cuda_ctx, cgraph->nodes[i+5], cgraph->nodes[i+2], true)) {
+                (ggml_cuda_q8_moe_shexp9_try(*cuda_ctx, cgraph->nodes[i+5], cgraph->nodes[i+2], true) ||
+                 ggml_cuda_q8_moe_shexp_t_try(*cuda_ctx, cgraph->nodes[i+5], cgraph->nodes[i+2], true))) {
             return 5;
         }
         if (i >= 6 && i + 1 < cgraph->n_nodes &&
@@ -5162,7 +5193,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 cgraph->nodes[i+1]->src[1] == cgraph->nodes[i-4] &&
                 ggml_can_fuse_subgraph(cgraph, i, 2, ops_down, outputs_down, 2) &&
                 ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, outputs_down, 2) &&
-                ggml_cuda_q8_moe_shexp9_try(*cuda_ctx, cgraph->nodes[i], cgraph->nodes[i+1], false)) {
+                (ggml_cuda_q8_moe_shexp9_try(*cuda_ctx, cgraph->nodes[i], cgraph->nodes[i+1], false) ||
+                 ggml_cuda_q8_moe_shexp_t_try(*cuda_ctx, cgraph->nodes[i], cgraph->nodes[i+1], false))) {
             return 1;
         }
     }

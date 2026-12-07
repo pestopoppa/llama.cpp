@@ -27,6 +27,7 @@
 //   5. rule 3/4 run to a fixed point, since dropping an anchor un-elides its chain (whose nodes then write memory).
 // Shape/type gates (anything else runs unfused, i.e. falls through to H13b and the stock kernels):
 //   x f32 [E,H,T] nb0==4, 1 <= T <= GGML_HIP_Q4_HC_FUSE_MAX_T (default 8), E % 1024 == 0, H*E <= 8192, H | 64,
+//   (Wave35B, GGML_HIP_Q4_HC_SLICE_T32=1: BF16 mixes of the W31C shape and the MoE combine up to T = 32)
 //   gamma f32 contiguous with E*H elements, weights F32/F16/BF16/Q8_0 (Q8_0 can be excluded: GGML_HIP_Q4_HC_FUSE_Q8=0),
 //   low rank R % 256 == 0 && R <= 512, all vector rows 16-byte aligned.
 // The un-merged mix WITH an inject (separate hc_*_inject MUL_MAT reading xn) is deliberately not matched (xn would have
@@ -39,6 +40,7 @@
 #include "qwen4-wave3b-plan.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -95,6 +97,65 @@ struct ggml_cuda_q4hc_opts {
     int64_t max_t    = 8;
     bool    fold     = false;  // Wave9D
     int64_t fold_max_t = 1;    // Wave32O: largest T whose plain combine may be folded (k_q4hc_batch_cdown_w32o)
+    int64_t mix_slice_t = 0;   // Wave35B: largest T of a BF16 mix run as token slices <= 8 (0: max_t is the limit)
+    int64_t moe_max_t   = 8;   // Wave35B: largest T of the MoE + shexp combine (wave3b on)
+};
+
+// ------------------------------------------------------------------------------------------------- Wave35B slices
+// GGML_HIP_Q4_HC_SLICE_T32 (default 0): T = 9..32. A BF16 mix runs the W31C kernels once per balanced token slice of at
+// most 8 tokens; the MoE combine takes T from its grid and needs no slicing. Q8_0 mixes keep T <= max_t.
+#define GGML_Q4HC_SLICE_NT    8
+#define GGML_Q4HC_SLICE_MAX_T 32
+
+inline bool ggml_q4hc_slice_t32_enabled() {
+    const char * v = std::getenv("GGML_HIP_Q4_HC_SLICE_T32");
+    return v != nullptr && std::atoi(v) != 0;
+}
+
+inline int64_t ggml_q4hc_slice_count(int64_t T) { return (T + GGML_Q4HC_SLICE_NT - 1) / GGML_Q4HC_SLICE_NT; }
+
+// slice i covers tokens [t0, t0 + n): sizes differ by at most 1, largest first (so T >= 9 gives 4 <= n <= 8)
+inline void ggml_q4hc_slice_range(int64_t T, int64_t i, int64_t & t0, int64_t & n) {
+    const int64_t ns = ggml_q4hc_slice_count(T), q = T / ns, r = T % ns;
+    t0 = i * q + std::min(i, r);
+    n  = q + (i < r ? 1 : 0);
+}
+
+// Tokens [t0, t0 + n) of a MIX anchor (and of the COMBINE folded into it) as a self-contained anchor. Only host tensor
+// headers are copied: strides are kept, data moves by whole tokens. gamma and the weights have no token dimension.
+// The anchors point into this object, so it is not copyable.
+struct ggml_cuda_q4hc_mix_slice {
+    ggml_tensor           x, dst, res, bo, inj;
+    ggml_cuda_q4hc_anchor an, can;  // can.kind == Q4HC_COMBINE only if a folded combine was given; its dst is &x
+
+    ggml_cuda_q4hc_mix_slice(const ggml_cuda_q4hc_anchor & mix, const ggml_tensor * mix_dst,
+                             const ggml_cuda_q4hc_anchor * cmb, int64_t t0, int64_t n) : an(mix), can(cmb ? *cmb : mix) {
+        view(x, mix.x, 2, t0, n);
+        view(dst, mix_dst, 2, t0, n);
+        an.x    = &x;
+        an.T    = n;
+        an.lo   = (float *) mix.lo + t0 * mix.lo_ld;
+        an.xn   = (float *) mix.xn + t0 * mix.E * mix.H;
+        an.fold = nullptr;
+        if (cmb) {
+            view(res, cmb->res, 2, t0, n);
+            view(bo, cmb->bo, 2, t0, n);
+            view(inj, cmb->inj, 1, t0, n);
+            can.res = &res;
+            can.bo  = &bo;
+            can.inj = &inj;
+            can.T   = n;
+        }
+    }
+    ggml_cuda_q4hc_mix_slice(const ggml_cuda_q4hc_mix_slice &) = delete;
+    ggml_cuda_q4hc_mix_slice & operator=(const ggml_cuda_q4hc_mix_slice &) = delete;
+
+private:
+    static void view(ggml_tensor & v, const ggml_tensor * t, int dim, int64_t t0, int64_t n) {
+        v         = *t;
+        v.ne[dim] = n;
+        v.data    = (char *) t->data + t0 * t->nb[dim];
+    }
 };
 
 namespace ggml_q4hc_detail {
@@ -160,6 +221,15 @@ inline bool same_alias(const ggml_tensor * a, const ggml_tensor * b) {
     return a->data == b->data && ggml_nbytes(a) == ggml_nbytes(b) && a->nb[1] == b->nb[1] && a->nb[2] == b->nb[2];
 }
 
+// Wave35B: the shape contract of q4hc_batch_w31c, BF16 only. T > max_t has no other kernel to fall back to, so everything
+// that function checks per anchor must hold here (weight_ok already pinned dense rows and 16-byte alignment).
+inline bool mix_slice_ok(const q4_ctx & c, const ggml_tensor * w_down, const ggml_tensor * w_up,
+                         int64_t E, int64_t H, int64_t T, int64_t R, int64_t Rout) {
+    return T > GGML_Q4HC_SLICE_NT && T <= std::min<int64_t>(c.opts.mix_slice_t, GGML_Q4HC_SLICE_MAX_T) &&
+           w_down->type == GGML_TYPE_BF16 && w_up->type == GGML_TYPE_BF16 &&
+           E == 2048 && H == 4 && R == 256 && (Rout == 256 || Rout == 260);
+}
+
 // ---------------------------------------------------------------------------------------------------------- MIX
 // anchor: mean = MEAN_D1(RESHAPE(MUL(xn, SIGMOID(MUL_MAT(w_up, SILU(lo))))))
 //   lo  = VIEW(SCALE(MUL_MAT(w_down_inject, xn)), R)  (merged #31028)   or   SCALE(MUL_MAT(w_down, xn))  (un-merged)
@@ -208,7 +278,7 @@ inline bool match_mix(const q4_ctx & c, const ggml_tensor * mean, ggml_cuda_q4hc
     if (!x || x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) || x->ne[3] != 1) return false;
 
     const int64_t E = x->ne[0], H = x->ne[1], T = x->ne[2], D = E * H;
-    if (T < 1 || T > c.opts.max_t || H < 1 || H > 64 || 64 % H != 0 || E % 1024 != 0 || D > 8192) return false;
+    if (T < 1 || T > std::max(c.opts.max_t, c.opts.mix_slice_t) || H < 1 || H > 64 || 64 % H != 0 || E % 1024 != 0 || D > 8192) return false;
     if (x->nb[1] % 16 != 0 || x->nb[2] % 16 != 0 || (x->data && !aligned16(x->data))) return false;
     if (!ggml_are_same_shape(rms, x) || !ggml_are_same_shape(nm, x)) return false;
     if (!f32c(gamma) || ggml_nelements(gamma) != D || gamma->ne[0] != E || (gamma->data && !aligned16(gamma->data))) return false;
@@ -222,6 +292,7 @@ inline bool match_mix(const q4_ctx & c, const ggml_tensor * mean, ggml_cuda_q4hc
     if (R % 256 != 0 || R > 512 || silu->ne[1] != T || dn->ne[0] != Rout || dn->ne[1] != T || sc->ne[1] != T) return false;
     if (merged ? (lov->ne[0] != R || Rout <= R) : (Rout != R)) return false;
     if (!weight_ok(c, w_down, D, Rout) || !weight_ok(c, w_up, R, D)) return false;
+    if (T > c.opts.max_t && !mix_slice_ok(c, w_down, w_up, E, H, T, R, Rout)) return false;
     if (sc->nb[1] % sizeof(float) != 0) return false;
 
     // rule 2: merged -- every other consumer of the down_inject SCALE (the hc_inject VIEW / its get_rows) runs after the anchor
@@ -315,7 +386,7 @@ inline bool match_wave2b(const q4_ctx & c, const ggml_tensor * dst, ggml_cuda_q4
     auto ia = plan.anchors.find(dst);
     if (!c.opts.wave2b || ia == plan.anchors.end() || ia->second.kind != Q4HC_COMBINE) return false;
     auto an = ia->second;
-    if (an.T < 1 || an.T > (c.opts.wave3b ? 8 : 1) || an.E < 256 || an.E > 8192 || an.E % 256 || an.H > 8) return false;
+    if (an.T < 1 || an.T > (c.opts.wave3b ? c.opts.moe_max_t : 1) || an.E < 256 || an.E > 8192 || an.E % 256 || an.H > 8) return false;
     const ggml_tensor * bo = an.bo;
     if (bo->op != GGML_OP_RESHAPE || !inner1(c, bo) || !f32c(bo)) return false;
     const ggml_tensor * add = bo->src[0];

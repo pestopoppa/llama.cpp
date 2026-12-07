@@ -6,8 +6,10 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
+#ifndef GGML_GDN_SUBLAYER_PLAN_ONLY
 #include "../src/llama-memory-recurrent.h"
 #include "../src/llama-model.h"
+#endif
 
 #include "../ggml/src/ggml-cuda/gdn-sublayer-plan.h"
 
@@ -36,6 +38,8 @@ struct sublayer_case {
     int       K_state      = 1;
     int       K_conv       = 1;
     ggml_type state_type   = GGML_TYPE_F32;
+    bool      sigmoid_z    = false;
+    bool      padded_gates = false;
     bool      snap_inplace = false;
     bool      with_intervening = true;
     bool      inplace_conv = false;
@@ -80,13 +84,15 @@ static built_graph build_qwen35_sublayer(const sublayer_case & cfg) {
     g.ctx = ggml_init(ip);
     g.gf  = ggml_new_graph(g.ctx);
 
+    const int64_t pad = cfg.padded_gates ? 4 : 0;
+
     // Leaf inputs (representing weights & cache buffers)
     ggml_tensor * leaf_conv_st = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, nk * C, cfg.B);
     ggml_tensor * leaf_qkv     = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, C, cfg.T * cfg.B);
-    ggml_tensor * leaf_alpha   = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, cfg.H_v, cfg.T * cfg.B);
-    ggml_tensor * leaf_beta    = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, cfg.H_v, cfg.T * cfg.B);
+    ggml_tensor * leaf_alpha   = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, cfg.H_v + pad, cfg.T * cfg.B);
+    ggml_tensor * leaf_beta    = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, cfg.H_v + pad, cfg.T * cfg.B);
     ggml_tensor * leaf_state   = ggml_new_tensor_2d(g.ctx, cfg.state_type, D, cfg.B);
-    ggml_tensor * leaf_z       = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, cfg.S_v * cfg.H_v, cfg.T * cfg.B);
+    ggml_tensor * leaf_z       = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, cfg.S_v * cfg.H_v + pad, cfg.T * cfg.B);
 
     g.conv_w   = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, d_conv, C);
     g.dt       = ggml_new_tensor_1d(g.ctx, GGML_TYPE_F32, cfg.H_v);
@@ -103,11 +109,13 @@ static built_graph build_qwen35_sublayer(const sublayer_case & cfg) {
     ggml_build_forward_expand(g.gf, g.z_in);
 
     g.beta_in = ggml_scale(g.ctx, leaf_beta, 1.0f);
-    ggml_tensor * beta_4d  = ggml_reshape_4d(g.ctx, g.beta_in, 1, cfg.H_v, cfg.T, cfg.B);
+    ggml_tensor * beta_4d  = ggml_view_4d(g.ctx, g.beta_in, 1, cfg.H_v, cfg.T, cfg.B,
+            sizeof(float), g.beta_in->nb[1], g.beta_in->nb[1] * cfg.T, 0);
     ggml_tensor * beta_sig = ggml_sigmoid(g.ctx, beta_4d);
 
     g.alpha_in = ggml_scale(g.ctx, leaf_alpha, 1.0f);
-    ggml_tensor * alpha_3d = ggml_reshape_3d(g.ctx, g.alpha_in, cfg.H_v, cfg.T, cfg.B);
+    ggml_tensor * alpha_3d = ggml_view_3d(g.ctx, g.alpha_in, cfg.H_v, cfg.T, cfg.B,
+            g.alpha_in->nb[1], g.alpha_in->nb[1] * cfg.T, 0);
     ggml_tensor * alpha_b  = ggml_add(g.ctx, alpha_3d, g.dt);
     ggml_tensor * alpha_sp = ggml_softplus(g.ctx, alpha_b);
     ggml_tensor * gate     = ggml_mul(g.ctx, alpha_sp, g.a);
@@ -203,10 +211,11 @@ static built_graph build_qwen35_sublayer(const sublayer_case & cfg) {
         output = ggml_cast(g.ctx, output, GGML_TYPE_F32);
     }
 
-    ggml_tensor * z_4d   = ggml_reshape_4d(g.ctx, g.z_in, cfg.S_v, cfg.H_v, cfg.T, cfg.B);
+    ggml_tensor * z_4d   = ggml_view_4d(g.ctx, g.z_in, cfg.S_v, cfg.H_v, cfg.T, cfg.B,
+            cfg.S_v * sizeof(float), g.z_in->nb[1], g.z_in->nb[1] * cfg.T, 0);
     ggml_tensor * rms    = ggml_rms_norm(g.ctx, output, 1e-6f);
     ggml_tensor * nw     = ggml_mul(g.ctx, rms, g.norm_w);
-    ggml_tensor * sl     = ggml_silu(g.ctx, z_4d);
+    ggml_tensor * sl     = cfg.sigmoid_z ? ggml_sigmoid(g.ctx, z_4d) : ggml_silu(g.ctx, z_4d);
     g.anchor             = ggml_mul(g.ctx, nw, sl);
     ggml_set_output(g.anchor);
     ggml_build_forward_expand(g.gf, g.anchor);
@@ -298,9 +307,10 @@ static void run_scalar_mirror(const ggml_cuda_gdn_sublayer_anchor & an) {
                 const float kr = 1.0f / std::sqrt(std::max(kss, an.eps_k * an.eps_k));
                 for (int64_t i = 0; i < S; ++i) { q[i] *= qr; k[i] *= kr; }
 
-                const int64_t gi = (b * T + t) * H_v + hv;
-                const float eg   = std::exp(f32_softplus(alpha[gi] + dt[hv]) * a[hv]);
-                const float bv   = f32_sigmoid(beta[gi]);
+                const int64_t ai = hv + (t * an.alpha->nb[1] + b * an.alpha->nb[2]) / sizeof(float);
+                const int64_t bi = (hv * an.beta->nb[1] + t * an.beta->nb[2] + b * an.beta->nb[3]) / sizeof(float);
+                const float eg   = std::exp(f32_softplus(alpha[ai] + dt[hv]) * a[hv]);
+                const float bv   = f32_sigmoid(beta[bi]);
 
                 std::vector<float> o(S);
                 float oss = 0.0f;
@@ -322,7 +332,7 @@ static void run_scalar_mirror(const ggml_cuda_gdn_sublayer_anchor & an) {
                 const float rsc = 1.0f / std::sqrt(oss / (float) S + an.eps_rms);
                 const int64_t row = (b * T + t) * H_v + hv;
                 for (int64_t c = 0; c < S; ++c) {
-                    const float z = z_in[row * z_s1 + c];
+                    const float z = z_in[(b * an.z_in->nb[3] + t * an.z_in->nb[2]) / sizeof(float) + hv * z_s1 + c];
                     dst[row * S + c] = (an.z_sigmoid ? f32_sigmoid(z) : f32_silu(z)) * (rsc * o[c] * norm_w[c]);
                 }
 
@@ -743,9 +753,82 @@ static bool test_read_getrows_elision() {
         ok &= run_gr_case("W31J_disabled", B, 1, 1, false, false, false, true, 1, 1);
         unsetenv("GGML_HIP_GDN_INPLACE_BATCH_W31J");
     }
+    setenv("GGML_HIP_GDN_SIGMOID_T32", "1", 1);
+    for (auto bt : {std::array<int, 2>{4, 3}, {8, 3}, {4, 8}}) {
+        ok &= run_gr_case("sigmoid_t32_identity_rollback", bt[0], 16, 16, false, true, true,
+                          true, 1, bt[1], 0, false, GGML_TYPE_F32, true);
+        ok &= run_gr_case("sigmoid_t32_cross_alias_fallback", bt[0], 16, 16, false, false, false,
+                          true, 0, bt[1], 1, false, GGML_TYPE_F32, true);
+    }
+    unsetenv("GGML_HIP_GDN_SIGMOID_T32");
     return ok;
 }
 
+static bool test_sigmoid_t32() {
+    bool ok = true;
+    auto matches = [&](const char * label, const sublayer_case & cfg, bool expected, int fail = 0) {
+        built_graph g = build_qwen35_sublayer(cfg);
+        ggml_backend_t cpu = fail ? ggml_backend_cpu_init() : nullptr;
+        ggml_backend_buffer_t buf = fail ? ggml_backend_alloc_ctx_tensors(g.ctx, cpu) : nullptr;
+        ggml_cuda_gdn_sublayer_plan plan;
+        ggml_gdn_sublayer_plan_build(g.gf, plan, fail != 0);
+        const bool pass = (plan.anchors.count(g.anchor) == (expected ? 1u : 0u)) &&
+                          (!fail || (plan.n_unsafe == 1 && plan.last_fail == fail));
+        printf("%s [%s]: B=%lld T=%lld K=%d expected_match=%d\n", pass ? "PASS" : "FAIL",
+               label, (long long) cfg.B, (long long) cfg.T, cfg.K_state, expected);
+        ok &= pass;
+        if (buf) ggml_backend_buffer_free(buf);
+        if (cpu) ggml_backend_free(cpu);
+        ggml_free(g.ctx);
+    };
+    setenv("GGML_HIP_Q4_REUSE_FUSE", "1", 1);
+    setenv("GGML_HIP_Q4_WAVE3B", "1", 1);
+    for (auto bt : {std::array<int, 2>{4, 3}, {8, 3}, {4, 8}, {2, 16}}) {
+        sublayer_case c;
+        c.S_v = 128; c.H_k = 2; c.H_v = 4;
+        c.B = bt[0]; c.T = bt[1]; c.sigmoid_z = true;
+        unsetenv("GGML_HIP_GDN_SIGMOID_T32");
+        matches("sigmoid_t32_default_off", c, false);
+        setenv("GGML_HIP_GDN_SIGMOID_T32", "0", 1);
+        matches("sigmoid_t32_off", c, false);
+        setenv("GGML_HIP_GDN_SIGMOID_T32", "2", 1);
+        matches("sigmoid_t32_requires_one", c, false);
+        setenv("GGML_HIP_GDN_SIGMOID_T32", "1", 1);
+        ok &= test_case_equivalence("sigmoid_t32", c, 16);
+        c.padded_gates = true;
+        ok &= test_case_equivalence("sigmoid_t32_padded", c, 16);
+        c.inplace_conv = c.inplace_state = true;
+        ok &= test_case_equivalence("sigmoid_t32_alias_K1", c, 16);
+        c.K_state = c.K_conv = 16;
+        matches("sigmoid_t32_unproven_state_alias_rejected", c, false, 37);
+        c.inplace_state = false;
+        ok &= test_case_equivalence("sigmoid_t32_rollback_K16", c, 31);
+        c.snap_inplace = true;
+        ok &= test_case_equivalence("sigmoid_t32_snap_K16", c, 30);
+        c.K_state = 17;
+        matches("sigmoid_t32_K17_rejected", c, false);
+    }
+    sublayer_case c;
+    c.S_v = 64; c.H_k = 2; c.H_v = 4; c.sigmoid_z = true;
+    c.B = 3; c.T = 11;
+    matches("sigmoid_t32_total33_rejected", c, false);
+    c.B = 1; c.T = 17;
+    matches("sigmoid_t32_T17_rejected", c, false);
+    c.B = 9; c.T = 1;
+    matches("sigmoid_t32_B9_rejected", c, false);
+    c.B = 4; c.T = 8;
+    setenv("GGML_HIP_Q4_WAVE3B", "0", 1);
+    matches("sigmoid_t32_wave3b_off", c, false);
+    setenv("GGML_HIP_Q4_WAVE3B", "1", 1);
+    unsetenv("GGML_HIP_GDN_SIGMOID_T32");
+    c.B = 4; c.T = 2;
+    matches("sigmoid_legacy_total8", c, true);
+    c.sigmoid_z = false; c.B = 8; c.T = 16;
+    matches("silu_B8_T16_unchanged", c, true);
+    return ok;
+}
+
+#ifndef GGML_GDN_SUBLAYER_PLAN_ONLY
 static bool test_inplace_host_contract() {
     std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_QWEN35, llama_model_default_params()));
     model->hparams = {};
@@ -833,6 +916,8 @@ static bool test_inplace_host_contract() {
     return true;
 }
 
+#endif
+
 } // namespace
 
 int main() {
@@ -892,9 +977,12 @@ int main() {
         ok &= test_case_equivalence("27B_dflash2_T8_K8_BF16", c, 24);
     }
     // 7. Hazards + Wave 21A read-side GET_ROWS elision
+    ok &= test_sigmoid_t32();
     ok &= test_hazards();
     ok &= test_read_getrows_elision();
+#ifndef GGML_GDN_SUBLAYER_PLAN_ONLY
     ok &= test_inplace_host_contract();
+#endif
 
     if (!ok) {
         fprintf(stderr, "test-gdn-sublayer-plan: FAILED\n");

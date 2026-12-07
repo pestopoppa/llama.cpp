@@ -84,3 +84,9 @@ bool ggml_cuda_q8_m1_preq_ensure(
 bool ggml_cuda_q8_moe_shexp9_enabled();
 bool ggml_cuda_q8_moe_shexp9_try(ggml_backend_cuda_context & ctx,
     ggml_tensor * routed, ggml_tensor * shared, bool up);
+
+// Wave 35C (GGML_HIP_MOE_SHEXP_T, default 0): same fusion for n_tokens = 2..8 (=1) or 2..32 (=2). Never true for 1 token.
+// The shared output stays ungated: sigmoid(gate) is applied per token by the existing downstream graph nodes.
+bool ggml_cuda_q8_moe_shexp_t_supported(int64_t n_tokens);
+bool ggml_cuda_q8_moe_shexp_t_try(ggml_backend_cuda_context & ctx,
+    ggml_tensor * routed, ggml_tensor * shared, bool up);
