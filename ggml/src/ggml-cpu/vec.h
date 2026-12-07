@@ -76,6 +76,7 @@ void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * 
 #if defined(__AVX512BF16__) && defined(__AVX512F__)
 void ggml_fp32_to_bf16_row_avx512(const float * x, ggml_bf16_t * y, int64_t n);
 void ggml_gemv_bf16_bf16_avx512(int n, int nr, float * s, const void * x, size_t bx, const ggml_bf16_t * y, int rows);
+void ggml_gemm_bf16_bf16_avx512(int n, int nr, int nc, float * s, size_t bs, const void * x, size_t bx, const ggml_bf16_t * y, size_t by);
 #endif
 // AK-CPU-ROUTER-BF16 (GGML_ROUTER_BF16): x is BF16 storage of an F32 tensor whose every value is exactly
 // representable in BF16. Widens x to F32 and runs the SAME accumulation as ggml_vec_dot_f32, so the result

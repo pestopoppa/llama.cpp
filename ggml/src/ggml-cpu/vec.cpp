@@ -418,6 +418,101 @@ void ggml_gemv_bf16_bf16_avx512(int n, int nr, float * s, const void * vx, size_
         ggml_gemv_bf16_bf16_1row_avx512(n, s + r, x + r * bx, bx, y);
     }
 }
+
+#define GGML_BF16_COLS_2(M) M(0) M(1)
+#define GGML_BF16_COLS_3(M) GGML_BF16_COLS_2(M) M(2)
+#define GGML_BF16_COLS_4(M) GGML_BF16_COLS_3(M) M(3)
+#define GGML_BF16_COLS_5(M) GGML_BF16_COLS_4(M) M(4)
+#define GGML_BF16_COLS_6(M) GGML_BF16_COLS_5(M) M(5)
+#define GGML_BF16_COLS_7(M) GGML_BF16_COLS_6(M) M(6)
+#define GGML_BF16_COLS_8(M) GGML_BF16_COLS_7(M) M(7)
+
+#define GGML_BF16_GEMM_INIT(C) \
+    __m512 a##C##0 = _mm512_setzero_ps(), a##C##1 = _mm512_setzero_ps(); \
+    __m512 a##C##2 = _mm512_setzero_ps(), a##C##3 = _mm512_setzero_ps();
+#define GGML_BF16_GEMM_STEP(C) { \
+    const ggml_bf16_t * yc = (const ggml_bf16_t *) (y + C * by) + i; \
+    a##C##0 = _mm512_dpbf16_ps(a##C##0, x0, m512bh(_mm512_loadu_si512(yc))); \
+    a##C##1 = _mm512_dpbf16_ps(a##C##1, x1, m512bh(_mm512_loadu_si512(yc + 32))); \
+    a##C##2 = _mm512_dpbf16_ps(a##C##2, x2, m512bh(_mm512_loadu_si512(yc + 64))); \
+    a##C##3 = _mm512_dpbf16_ps(a##C##3, x3, m512bh(_mm512_loadu_si512(yc + 96))); \
+}
+#define GGML_BF16_GEMM_TAIL(C) \
+    a##C##0 = _mm512_dpbf16_ps(a##C##0, vx, \
+            m512bh(_mm512_loadu_si512((const ggml_bf16_t *) (y + C * by) + i)));
+#define GGML_BF16_GEMM_STORE(C) { \
+    /* Match the GEMV K streams and reduction order. */ \
+    ggml_float sum = (ggml_float) _mm512_reduce_add_ps(_mm512_add_ps( \
+            _mm512_add_ps(a##C##0, a##C##1), _mm512_add_ps(a##C##2, a##C##3))); \
+    const ggml_bf16_t * yc = (const ggml_bf16_t *) (y + C * by); \
+    for (int k = i; k < n; ++k) { \
+        sum += (ggml_float) (GGML_BF16_TO_FP32(xr[k]) * GGML_BF16_TO_FP32(yc[k])); \
+    } \
+    ((float *) ((char *) s + C * bs))[r] = sum; \
+}
+#define GGML_BF16_GEMM_COLS(NC) \
+static void ggml_gemm_bf16_bf16_##NC##col_avx512( \
+        int n, int nr, float * s, size_t bs, const char * x, size_t bx, const char * y, size_t by) { \
+    for (int r = 0; r < nr; ++r) { \
+        const ggml_bf16_t * xr = (const ggml_bf16_t *) (x + r * bx); \
+        GGML_BF16_COLS_##NC(GGML_BF16_GEMM_INIT) \
+        int i = 0; \
+        for (; i + 128 <= n; i += 128) { \
+            if (i + 256 < n) { \
+                _mm_prefetch((const char *) (xr + i + 256), _MM_HINT_T0); \
+            } \
+            const __m512bh x0 = m512bh(_mm512_loadu_si512(xr + i)); \
+            const __m512bh x1 = m512bh(_mm512_loadu_si512(xr + i + 32)); \
+            const __m512bh x2 = m512bh(_mm512_loadu_si512(xr + i + 64)); \
+            const __m512bh x3 = m512bh(_mm512_loadu_si512(xr + i + 96)); \
+            GGML_BF16_COLS_##NC(GGML_BF16_GEMM_STEP) \
+        } \
+        for (; i + 32 <= n; i += 32) { \
+            const __m512bh vx = m512bh(_mm512_loadu_si512(xr + i)); \
+            GGML_BF16_COLS_##NC(GGML_BF16_GEMM_TAIL) \
+        } \
+        GGML_BF16_COLS_##NC(GGML_BF16_GEMM_STORE) \
+    } \
+}
+
+GGML_BF16_GEMM_COLS(2)
+GGML_BF16_GEMM_COLS(3)
+GGML_BF16_GEMM_COLS(4)
+GGML_BF16_GEMM_COLS(5)
+GGML_BF16_GEMM_COLS(6)
+GGML_BF16_GEMM_COLS(7)
+GGML_BF16_GEMM_COLS(8)
+#undef GGML_BF16_GEMM_COLS
+#undef GGML_BF16_GEMM_INIT
+#undef GGML_BF16_GEMM_STEP
+#undef GGML_BF16_GEMM_TAIL
+#undef GGML_BF16_GEMM_STORE
+#undef GGML_BF16_COLS_2
+#undef GGML_BF16_COLS_3
+#undef GGML_BF16_COLS_4
+#undef GGML_BF16_COLS_5
+#undef GGML_BF16_COLS_6
+#undef GGML_BF16_COLS_7
+#undef GGML_BF16_COLS_8
+
+
+void ggml_gemm_bf16_bf16_avx512(int n, int nr, int nc, float * s, size_t bs,
+        const void * x, size_t bx, const ggml_bf16_t * y, size_t by) {
+    switch (nc) {
+#define GGML_BF16_GEMM_CASE(NC) \
+        case NC: ggml_gemm_bf16_bf16_##NC##col_avx512(n, nr, s, bs, (const char *) x, bx, (const char *) y, by); break;
+        GGML_BF16_GEMM_CASE(2)
+        GGML_BF16_GEMM_CASE(3)
+        GGML_BF16_GEMM_CASE(4)
+        GGML_BF16_GEMM_CASE(5)
+        GGML_BF16_GEMM_CASE(6)
+        GGML_BF16_GEMM_CASE(7)
+        GGML_BF16_GEMM_CASE(8)
+#undef GGML_BF16_GEMM_CASE
+        default: GGML_ABORT("unsupported BF16 column count");
+    }
+}
+
 #endif
 
 void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * GGML_RESTRICT x, size_t bx, ggml_bf16_t * GGML_RESTRICT y, size_t by, int nrc) {
