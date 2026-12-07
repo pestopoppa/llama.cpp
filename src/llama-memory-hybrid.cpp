@@ -4,6 +4,9 @@
 #include "llama-model.h"
 #include "llama-context.h"
 
+#include <cstdlib>
+#include <cstring>
+
 //
 // llama_memory_hybrid
 //
@@ -72,8 +75,63 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
 
         // follow the recurrent pattern for creating the ubatch splits
         std::vector<llama_ubatch> ubatches;
+        llama_kv_cache::slot_info_vec_t heads_attn;
 
-        while (true) {
+        const char * pack_env = std::getenv("LLAMA_HYBRID_MIXED_SLOT_PACK");
+        const bool pack = (pack_env == nullptr || std::strcmp(pack_env, "0") != 0) && !embd_all && // Wave 34B/33B: default ON (=0 disables)
+            mem_attn->get_n_stream() > 1 && !mem_recr->rs_replay &&
+            !mem_recr->needs_sequential_rs_split(balloc) && [&] {
+                const char * cpu_fwd = std::getenv("GGML_CPU_GDN_STATE_FWD");
+                if (!cpu_fwd || std::atoi(cpu_fwd) != 0) {
+                    for (const auto * t : mem_recr->s_l) {
+                        // CPU forwarding can alias reordered snapshot destinations.
+                        if (t && ggml_backend_buft_is_host(ggml_backend_buffer_get_type(t->buffer))) {
+                            return false;
+                        }
+                    }
+                }
+                const auto & batch = balloc.get_batch();
+                if (!batch.token || batch.embd || batch.parent || batch.n_tokens <= 0 ||
+                    (uint32_t) batch.n_tokens > n_ubatch) {
+                    return false;
+                }
+                llama_seq_id previous = -1;
+                uint32_t width = 0;
+                uint32_t count = 0;
+                for (int32_t i = 0; i < batch.n_tokens; ++i) {
+                    if (batch.n_seq_id[i] != 1) {
+                        return false;
+                    }
+                    const llama_seq_id seq = batch.seq_id[i][0];
+                    if (seq != previous) {
+                        if (seq <= previous || (width && count != width)) {
+                            return false;
+                        }
+                        if (count) {
+                            width = count;
+                        }
+                        previous = seq;
+                        count = 0;
+                    }
+                    ++count;
+                }
+                return (!width || count == width) && count <= mem_recr->n_rs_seq + 1;
+            }();
+
+        if (pack) {
+            auto ubatch = balloc.split_equal(n_ubatch, false, 0);
+            heads_attn = mem_attn->prepare({ubatch});
+            if (heads_attn.size() == 1 &&
+                mem_attn->get_slot_pack_scratch_size(heads_attn.front()) <= 128u*1024*1024) {
+                ubatch.rs_no_inplace = ubatch.n_seq_tokens > 1;
+                ubatches.push_back(std::move(ubatch));
+            } else {
+                heads_attn.clear();
+                balloc.split_reset();
+            }
+        }
+
+        while (heads_attn.empty()) {
             llama_ubatch ubatch;
 
             if (embd_all) {
@@ -112,7 +170,9 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
         }
 
         // prepare the attention cache
-        auto heads_attn = mem_attn->prepare(ubatches);
+        if (heads_attn.empty()) {
+            heads_attn = mem_attn->prepare(ubatches);
+        }
         if (heads_attn.empty()) {
             LLAMA_LOG_ERROR("%s: failed to prepare attention ubatches\n", __func__);
             return std::make_unique<llama_memory_hybrid_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);

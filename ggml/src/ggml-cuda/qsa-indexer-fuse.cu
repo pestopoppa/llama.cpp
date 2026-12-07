@@ -58,9 +58,22 @@ int ggml_cuda_try_qsa_indexer_fuse(ggml_backend_cuda_context & ctx, const ggml_c
     if (mode <= 0) {
         return 0;
     }
-    const ggml_qsa_idxfuse_plan p = ggml_qsa_idxfuse_match(cgraph, i, mode);
+    ggml_qsa_idxfuse_plan p = ggml_qsa_idxfuse_match(cgraph, i, mode);
     if (p.n_nodes == 0) {
         return 0;
+    }
+    if (ggml_cuda_top_k_w34c_mode() >= 2) {
+        p = ggml_qsa_idxfuse_match_topk(cgraph, i, p);
+    }
+    if (p.topk) {
+        static std::atomic<bool> logged_topk;
+        if (!logged_topk.exchange(true)) {
+            GGML_LOG_INFO("%s: GGML_HIP_QSA_W34C expand+top_k engaged (B=%lld T=%lld S=%lld L=%lld k=%lld)\n", __func__,
+                (long long) p.B, (long long) p.T, (long long) p.S, (long long) p.L, (long long) p.topk->ne[0]);
+        }
+        qsa_idxfuse_reduce(p, p.scratch, ctx.stream());
+        ggml_cuda_top_k_w34c_fused(p, ctx.stream());
+        return p.n_nodes - 1;
     }
 
     // one line per route, so that an A/B arm can show that the fusion fired

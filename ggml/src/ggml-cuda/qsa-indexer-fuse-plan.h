@@ -120,6 +120,9 @@ struct ggml_qsa_idxfuse_plan {
     const ggml_tensor * dst     = nullptr;
     float *             scratch = nullptr;  // staged route: [B,T,S] inside an elided node's buffer; nullptr = direct
     int64_t B = 0, T = 0, S = 0, L = 0;
+    // WAVE 34C: expand + TOP_K. scratch is always set, dst (the expanded scores) is not computed
+    const ggml_tensor * topk    = nullptr;  // I32 [k,T,S]
+    uint32_t *          quads   = nullptr;  // [L/4,T,S] inside the buffer of dst
 };
 
 namespace ggml_qsa_idxfuse_detail {
@@ -249,4 +252,49 @@ static inline ggml_qsa_idxfuse_plan ggml_qsa_idxfuse_match(const ggml_cgraph * g
         }
     }
     return route(p, n) ? p : none;
+}
+
+// WAVE 34C: extends an EXPAND plan by the TOP_K that consumes it. Launch 1 reads x, bias and writes the block scores;
+// launch 2 reads block scores, cells, mask, uses the quad keys as scratch and writes the TOP_K output.
+// Both temporaries live in chain buffers: quad keys in dst, block scores in the 33X scratch or, without one, also in dst.
+// Returns p unchanged if the TOP_K does not match or a buffer is in the way.
+static inline ggml_qsa_idxfuse_plan ggml_qsa_idxfuse_match_topk(const ggml_cgraph * g, const int i, const ggml_qsa_idxfuse_plan & p) {
+    using namespace ggml_qsa_idxfuse_detail;
+    if (!p.expand || p.n_nodes != 13 || i + 14 > g->n_nodes) {
+        return p;
+    }
+    // the rest of the chain was checked with dst as its only output; now dst has to be internal too
+    static const ggml_op ops[] = { GGML_OP_ADD, GGML_OP_TOP_K };
+    const int idxs[] = { i + 12, i + 13 };
+    const ggml_tensor * tk = g->nodes[i + 13];
+    if (!ggml_can_fuse_subgraph_ext(g, idxs, 2, ops, &idxs[1], 1) || tk->src[0] != p.dst) {
+        return p;
+    }
+    const int64_t k = tk->ne[0];
+    // the shapes that W29E serves
+    if (tk->type != GGML_TYPE_I32 || !tk->data || !ggml_is_contiguous(tk) || tk->ne[1] != p.T || tk->ne[2] != p.S || tk->ne[3] != 1 ||
+        p.T*p.S <= 32 || p.L < 4096 || p.L % 16 != 0 || k < 1 || k > 4096 || k > p.L) {
+        return p;
+    }
+    ggml_qsa_idxfuse_plan e = p;
+    const int64_t rows = p.T*p.S;
+    const size_t  nz   = sizeof(float)*p.B*rows;
+    float *       d    = (float *) p.dst->data;
+    if (!e.scratch) {
+        if (p.B + p.L/4 > p.L) {
+            return p;
+        }
+        e.scratch = d;
+        e.quads   = (uint32_t *) (d + p.B*rows);
+    } else {
+        e.quads   = (uint32_t *) d;
+    }
+    const size_t nd = ggml_nbytes(p.dst);
+    if (overlap(d, nd, p.cells) || overlap(d, nd, p.mask) || overlap(d, nd, tk) || overlap(e.scratch, nz, tk) ||
+        overlap(tk->data, ggml_nbytes(tk), p.cells) || overlap(tk->data, ggml_nbytes(tk), p.mask)) {
+        return p;
+    }
+    e.topk    = tk;
+    e.n_nodes = 14;
+    return e;
 }

@@ -1422,6 +1422,25 @@ struct q8moe_shape {
     bool    src1_bcast;
 };
 
+// Wave 34D (GGML_HIP_MOE_W34D, default 0): W33I ballot weight sharing for the concurrent verify widths.
+//   1: T = 9..16, replaces pair compaction + q8_moe_pair_*gemv. Same per-row FP32 order, bit-identical.
+//   2: also T = 17..32, replaces MMQ (J = 32). MMQ sums in a different order, so this is NOT bit-identical to =0.
+#define Q8MOE_W34D_MAX_TOKENS 32
+
+static int q8_moe_w34d_max_tokens() {
+    static const int max_tokens = [] {
+        const int mode = q8m1_env_int("GGML_HIP_MOE_W34D", 2); // Wave 34D: default ON mode=2 (=0 disables)
+        // ggml_cuda_mul_mat_vec_q only accepts fused T > 16 nodes while compact WPR is enabled.
+        return mode <= 0 ? 0 : (mode >= 2 && ggml_cuda_mmid_compact_wpr_enabled() ? Q8MOE_W34D_MAX_TOKENS : 16);
+    }();
+    return max_tokens;
+}
+
+static bool q8_moe_w34d_applies(const q8moe_shape & sh) {
+    return sh.n_tokens > 8 && sh.n_tokens <= q8_moe_w34d_max_tokens() && sh.n_experts == 256 && sh.n_used == 8 &&
+        (sh.fused ? sh.K == 2048 && sh.N == 512 : sh.K == 512 && sh.N == 2048);
+}
+
 static bool q8moe_check(
         const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
         const ggml_cuda_mm_fusion_args_host * fusion, q8moe_shape & sh) {
@@ -1437,7 +1456,7 @@ static bool q8moe_check(
     }
     const int64_t K = src0->ne[0], N = src0->ne[1], E = src0->ne[2];
     const int64_t n_used = ids->ne[0], n_tok = src1->ne[2];
-    if (n_tok < 1 || n_tok > Q8MOE_MAX_TOKENS) {
+    if (n_tok < 1 || n_tok > std::max(Q8MOE_MAX_TOKENS, q8_moe_w34d_max_tokens())) {
         return false;
     }
     if (K < 64 || (K % 64) != 0 || N <= 0 || E <= 0 || E > MMID_COMPACT_MAX_EXPERTS ||
@@ -1483,7 +1502,7 @@ static bool q8moe_check(
     sh.K = K; sh.N = N; sh.n_experts = E; sh.n_used = n_used; sh.n_tokens = n_tok;
     sh.nblk = (int) nblk;
     sh.src1_bcast = (src1->ne[1] == 1);
-    return true;
+    return n_tok <= Q8MOE_MAX_TOKENS || q8_moe_w34d_applies(sh);
 }
 #endif // defined(GGML_USE_HIP)
 
@@ -1506,6 +1525,16 @@ bool ggml_cuda_q8_moe_pair_fusion_eligible(
 static constexpr size_t Q8_M1_PREQ_BYTES = 128u * 1024u;
 static constexpr size_t Q8_MOE_PREQ_COUNTER_BYTES = 9u * 16u * sizeof(unsigned);
 
+// Capacity of the first {aq, ad} region. W34D down needs T * 8 vectors of 32 padded blocks (36 B each): 288 KiB at T = 32.
+static size_t q8_m1_preq_capacity() {
+#if defined(GGML_USE_HIP)
+    if (q8_moe_w34d_max_tokens() > 0) {
+        return Q8MOE_W34D_MAX_TOKENS * 8u * 32u * 36u;
+    }
+#endif
+    return Q8_M1_PREQ_BYTES;
+}
+
 bool ggml_cuda_q8_moe_preq_emit_enabled() {
 #if defined(GGML_USE_HIP)
     static const bool enabled = q8m1_env_int("GGML_HIP_Q8_MOE_PREQ_EMIT", 1) != 0;
@@ -1516,11 +1545,11 @@ bool ggml_cuda_q8_moe_preq_emit_enabled() {
 }
 
 static size_t q8_moe_preq_offset(int nblk, int nvec) {
-    return ggml_cuda_q8_moe_preq_emit_enabled() && nblk == 16 && (nvec == 8 || nvec == 9) ? Q8_M1_PREQ_BYTES : 0;
+    return ggml_cuda_q8_moe_preq_emit_enabled() && nblk == 16 && (nvec == 8 || nvec == 9) ? q8_m1_preq_capacity() : 0;
 }
 
 static size_t q8_moe_preq_alloc_bytes() {
-    return ggml_cuda_q8_moe_preq_emit_enabled() ? 2 * Q8_M1_PREQ_BYTES + Q8_MOE_PREQ_COUNTER_BYTES : Q8_M1_PREQ_BYTES;
+    return ggml_cuda_q8_moe_preq_emit_enabled() ? q8_m1_preq_capacity() + Q8_M1_PREQ_BYTES + Q8_MOE_PREQ_COUNTER_BYTES : q8_m1_preq_capacity();
 }
 
 bool ggml_cuda_q8_m1_preq_enabled() {
@@ -1551,7 +1580,7 @@ void ggml_cuda_q8_m1_preq_prepare(ggml_backend_cuda_context & ctx, const ggml_cg
     }
     CUDA_CHECK(cudaMalloc(&ctx.q8_m1_preq_buf, q8_moe_preq_alloc_bytes()));
     if (ggml_cuda_q8_moe_preq_emit_enabled()) {
-        CUDA_CHECK(cudaMemsetAsync((char *) ctx.q8_m1_preq_buf + 2 * Q8_M1_PREQ_BYTES, 0,
+        CUDA_CHECK(cudaMemsetAsync((char *) ctx.q8_m1_preq_buf + q8_m1_preq_capacity() + Q8_M1_PREQ_BYTES, 0,
             Q8_MOE_PREQ_COUNTER_BYTES, ctx.stream()));
     }
 #else
@@ -1638,15 +1667,62 @@ static __device__ __forceinline__ unsigned long long q8_moe_w33i_matches(
     return __ballot(match);
 }
 
+// W34D: NW ballot words cover T <= NW * 8. All ids are loaded before the first ballot (one memory round trip).
+template <int NW>
+static __device__ __forceinline__ void q8_moe_w34d_matches(
+        const int32_t * ids, uint32_t ids_nb1, int expert, unsigned long long (&m)[NW]) {
+    const int lane = threadIdx.x;
+    int id[NW];
+#pragma unroll
+    for (int w = 0; w < NW; ++w) {
+        const int tok = w * 8 + (lane >> 3);
+        id[w] = -1; // expert is in [0, n_experts)
+        if (tok < (int) gridDim.z) {
+            id[w] = ((const int32_t *) ((const char *) ids + (size_t) tok * ids_nb1))[lane & 7];
+        }
+    }
+#pragma unroll
+    for (int w = 0; w < NW; ++w) {
+        m[w] = __ballot(id[w] == expert);
+    }
+}
+
+// Lowest remaining entry (tok * 8 + slot), or -1. Constant word indices keep the masks in SGPRs.
+template <int NW>
+static __device__ __forceinline__ int q8_moe_w34d_first(const unsigned long long (&m)[NW]) {
+    int entry = -1;
+#pragma unroll
+    for (int w = NW - 1; w >= 0; --w) {
+        entry = m[w] != 0 ? w * 64 + __ffsll(m[w]) - 1 : entry;
+    }
+    return entry;
+}
+
+template <int NW>
+static __device__ __forceinline__ void q8_moe_w34d_pop(unsigned long long (&m)[NW], const int entry) {
+#pragma unroll
+    for (int w = 0; w < NW; ++w) {
+        m[w] = w == (entry >> 6) ? m[w] & (m[w] - 1) : m[w];
+    }
+}
+
 static bool q8_moe_w33i_enabled() {
     static const bool enabled = q8m1_env_int("GGML_HIP_MOE_M1_W33I", 1) != 0; // Wave 33I-v2: default ON (=0 disables)
     return enabled;
 }
 
+// W33I already reuses weights for gate/up and down at T=4..8. GGML_HIP_MOE_M1_W34A (default 0) extends the same
+// kernels to the MTP verify widths T=2..3: 1 = down only, 2 = down and fused gate/up. Requires W33I.
+static int q8_moe_w34a_mode() {
+    static const int mode = q8m1_env_int("GGML_HIP_MOE_M1_W34A", 2); // Wave 34A: default ON mode=2 (=0 disables)
+    return mode;
+}
+
 // 1-wave64 (64-thread), ZERO-LDS, ZERO-BARRIER, ZERO-QUANT Q8_0 MoE MUL_MAT_ID kernel (n_tokens * n_used <= 16).
 // Reads L2-hot pre-quantized {aq, ad} once per K-step and reuses across all NROW (2 or 4) weight rows.
 // W33I retains K=2048 weights across matching vectors in a single wave.
-template <int YT, bool FUSED_SWIGLU, int AUX, bool W18A = false, bool W33I = false>
+// NW > 1 (W34D) widens the W33I ballot to NW * 64 routed vectors.
+template <int YT, bool FUSED_SWIGLU, int AUX, bool W18A = false, bool W33I = false, int NW = 1>
 static __global__ void __launch_bounds__(64, 8)
 q8_moe_m1_w64_preq(const char * __restrict__ W, const char * __restrict__ W_gate,
                    const int nblk_arg, const int nblk_pad, const int N, const uint32_t wbytes, const int n_experts,
@@ -1660,6 +1736,7 @@ q8_moe_m1_w64_preq(const char * __restrict__ W, const char * __restrict__ W_gate
         "q8_moe_m1_w64_preq uses YT=1 for fused SwiGLU (2 rows/wave, 0 spills) and YT=2 for unfused");
     constexpr int NROW = FUSED_SWIGLU ? (2 * YT) : YT;
     static_assert(!W33I || (YT == 1 && FUSED_SWIGLU), "W33I requires fused K=2048 gate/up");
+    static_assert(NW == 1 || W33I, "W34D extends W33I");
     const int nblk = (W18A || W33I) ? 64 : nblk_arg;
 
     const int lane = threadIdx.x;
@@ -1676,7 +1753,13 @@ q8_moe_m1_w64_preq(const char * __restrict__ W, const char * __restrict__ W_gate
 
     const int first = tok * n_used + slot;
     unsigned long long matches = 0;
-    if constexpr (W33I) {
+    [[maybe_unused]] unsigned long long wide[NW];
+    if constexpr (NW > 1) {
+        q8_moe_w34d_matches(ids, ids_nb1, e, wide);
+        if (q8_moe_w34d_first(wide) != first) {
+            return;
+        }
+    } else if constexpr (W33I) {
         matches = q8_moe_w33i_matches(ids, ids_nb1, e);
         if (__ffsll(matches) - 1 != first) {
             return;
@@ -1772,7 +1855,11 @@ q8_moe_m1_w64_preq(const char * __restrict__ W, const char * __restrict__ W_gate
         if constexpr (W33I) {
             tok = entry >> 3;
             slot = entry & 7;
-            matches &= matches - 1;
+            if constexpr (NW > 1) {
+                q8_moe_w34d_pop(wide, entry);
+            } else {
+                matches &= matches - 1;
+            }
             const int v = src1_bcast ? tok : (tok * n_used + slot);
             aq_v = aq + (size_t) v * nblk_pad * 8;
             ad_v = ad + (size_t) v * nblk_pad;
@@ -1862,10 +1949,12 @@ q8_moe_m1_w64_preq(const char * __restrict__ W, const char * __restrict__ W_gate
                 }
             }
         }
-        if constexpr (W33I) {
+        if constexpr (NW > 1) {
+            entry = q8_moe_w34d_first(wide);
+        } else if constexpr (W33I) {
             entry = __ffsll(matches) - 1;
         }
-    } while (W33I && matches != 0);
+    } while (NW > 1 ? entry >= 0 : (W33I && matches != 0));
 #else
     GGML_UNUSED_VARS(W, W_gate, nblk_arg, nblk_pad, N, wbytes, n_experts, aq, ad, src1_bcast,
         ids, n_used, ids_nb1, dst, dst_nb1, dst_nb2, emit_aq, emit_ad, emit_count, W_shared, W_shared_gate, shared_dst);
@@ -1876,7 +1965,8 @@ q8_moe_m1_w64_preq(const char * __restrict__ W, const char * __restrict__ W_gate
 // 1-wave64 (64-thread = 2 half-waves x 4 rows = 8 rows/WG), ZERO-LDS, ZERO-BARRIER, ZERO-QUANT
 // K==512 (nblk==16) unfused Q8_0 MoE `down` kernel reading L2-hot pre-quantized {aq, ad}.
 // W33I reuses loaded weights across matching vectors in a single wave.
-template <int AUX, bool W18A = false, bool W33I = false>
+// NW > 1 (W34D) widens the W33I ballot to NW * 64 routed vectors.
+template <int AUX, bool W18A = false, bool W33I = false, int NW = 1>
 static __global__ void __launch_bounds__(64, 8)
 q8_moe_m1_hw16_w64_preq(const char * __restrict__ W, const int nblk_pad, const int N,
                         const uint32_t wbytes, const int n_experts,
@@ -1886,6 +1976,7 @@ q8_moe_m1_hw16_w64_preq(const char * __restrict__ W, const int nblk_pad, const i
                         const char * W_shared = nullptr, char * shared_dst = nullptr) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
     constexpr int NROW = 4;
+    static_assert(NW == 1 || W33I, "W34D extends W33I");
 
     const int lane  = threadIdx.x;
     const int half  = lane >> 5;
@@ -1902,7 +1993,13 @@ q8_moe_m1_hw16_w64_preq(const char * __restrict__ W, const int nblk_pad, const i
 
     const int first = tok * n_used + slot;
     unsigned long long matches = 0;
-    if constexpr (W33I) {
+    [[maybe_unused]] unsigned long long wide[NW];
+    if constexpr (NW > 1) {
+        q8_moe_w34d_matches(ids, ids_nb1, e, wide);
+        if (q8_moe_w34d_first(wide) != first) {
+            return;
+        }
+    } else if constexpr (W33I) {
         matches = q8_moe_w33i_matches(ids, ids_nb1, e);
         if (__ffsll(matches) - 1 != first) {
             return;
@@ -1971,7 +2068,11 @@ q8_moe_m1_hw16_w64_preq(const char * __restrict__ W, const int nblk_pad, const i
         if constexpr (W33I) {
             tok = entry >> 3;
             slot = entry & 7;
-            matches &= matches - 1;
+            if constexpr (NW > 1) {
+                q8_moe_w34d_pop(wide, entry);
+            } else {
+                matches &= matches - 1;
+            }
             const int v = src1_bcast ? tok : (tok * n_used + slot);
             a = *(const q8m1_int4 *) (aq + ((size_t) v * nblk_pad + bl_l) * 8 + hb * 4);
             da = ad[(size_t) v * nblk_pad + bl_l];
@@ -2002,10 +2103,12 @@ q8_moe_m1_hw16_w64_preq(const char * __restrict__ W, const int nblk_pad, const i
                 }
             }
         }
-        if constexpr (W33I) {
+        if constexpr (NW > 1) {
+            entry = q8_moe_w34d_first(wide);
+        } else if constexpr (W33I) {
             entry = __ffsll(matches) - 1;
         }
-    } while (W33I && matches != 0);
+    } while (NW > 1 ? entry >= 0 : (W33I && matches != 0));
 #else
     GGML_UNUSED_VARS(W, nblk_pad, N, wbytes, n_experts, aq, ad, src1_bcast,
         ids, n_used, ids_nb1, dst, dst_nb1, dst_nb2, W_shared, shared_dst);
@@ -2050,7 +2153,7 @@ bool ggml_cuda_q8_m1_preq_claim(
                 return false;
             }
             if (ggml_cuda_q8_moe_preq_emit_enabled()) {
-                CUDA_CHECK(cudaMemsetAsync((char *) ctx.q8_m1_preq_buf + 2 * Q8_M1_PREQ_BYTES, 0,
+                CUDA_CHECK(cudaMemsetAsync((char *) ctx.q8_m1_preq_buf + q8_m1_preq_capacity() + Q8_M1_PREQ_BYTES, 0,
                     Q8_MOE_PREQ_COUNTER_BYTES, ctx.stream()));
             }
         } else {
@@ -2096,7 +2199,7 @@ bool ggml_cuda_q8_m1_preq_ensure(
     const int nblk_pad = (nblk + 31) & ~31;
     const size_t aq_bytes = ((size_t) n_vecs * (size_t) nblk_pad * 32u + 63u) & ~63u;
     const size_t ad_bytes = (size_t) n_vecs * (size_t) nblk_pad * sizeof(float);
-    if (aq_bytes + ad_bytes > Q8_M1_PREQ_BYTES) {
+    if (aq_bytes + ad_bytes > (q8_moe_preq_offset(nblk, n_vecs) ? Q8_M1_PREQ_BYTES : q8_m1_preq_capacity())) {
         return false;
     }
     const size_t offset = q8_moe_preq_offset(nblk, n_vecs);
@@ -2125,7 +2228,7 @@ bool ggml_cuda_q8_m1_preq_ensure(
                     return false;
                 }
                 if (ggml_cuda_q8_moe_preq_emit_enabled()) {
-                    CUDA_CHECK(cudaMemsetAsync((char *) ctx.q8_m1_preq_buf + 2 * Q8_M1_PREQ_BYTES, 0,
+                    CUDA_CHECK(cudaMemsetAsync((char *) ctx.q8_m1_preq_buf + q8_m1_preq_capacity() + Q8_M1_PREQ_BYTES, 0,
                         Q8_MOE_PREQ_COUNTER_BYTES, stream));
                 }
             } else {
@@ -2204,6 +2307,34 @@ bool ggml_cuda_q8_moe_pair_try(
         }
     }
 
+    // Wave 34D: one WG per (row tile, slot, token); the first route of each expert streams its weights for all its tokens.
+    // If the prequantized activations are unavailable, the pair path below handles the same T <= 32.
+    if (q8_moe_w34d_applies(sh) && (sh.src1_bcast || src1->nb[2] == (size_t) sh.n_used * src1->nb[1])) {
+        const int      n_vecs  = (int) (sh.src1_bcast ? sh.n_tokens : sh.n_tokens * sh.n_used);
+        const uint32_t vstride = (uint32_t) (sh.src1_bcast ? src1->nb[2] : src1->nb[1]);
+        const int32_t * aq = nullptr;
+        const float   * ad = nullptr;
+        int nblk_pad = 0;
+        if (ggml_cuda_q8_m1_preq_ensure(ctx, src1->data, sh.nblk, n_vecs, vstride, &aq, &ad, &nblk_pad, /*allow_launch =*/ true)) {
+            const int bcast_i = sh.src1_bcast ? 1 : 0;
+            const dim3 grid((unsigned) (sh.fused ? N : N / 8), (unsigned) sh.n_used, (unsigned) sh.n_tokens);
+#define Q8MOE_W34D_LAUNCH(NW_) \
+            if (sh.fused) { \
+                q8_moe_m1_w64_preq<1, true, 0, false, true, NW_><<<grid, 64, 0, stream>>>(W, Wg, sh.nblk, nblk_pad, N, wbytes, n_experts, \
+                    aq, ad, bcast_i, (const int32_t *) ids->data, (int) sh.n_used, (uint32_t) ids->nb[1], \
+                    (char *) dst->data, (uint32_t) dst->nb[1], (uint32_t) dst->nb[2], nullptr, nullptr, nullptr); \
+            } else { \
+                q8_moe_m1_hw16_w64_preq<0, false, true, NW_><<<grid, 64, 0, stream>>>(W, nblk_pad, N, wbytes, n_experts, \
+                    aq, ad, bcast_i, (const int32_t *) ids->data, (int) sh.n_used, (uint32_t) ids->nb[1], \
+                    (char *) dst->data, (uint32_t) dst->nb[1], (uint32_t) dst->nb[2]); \
+            }
+            if (sh.n_tokens <= 16) { Q8MOE_W34D_LAUNCH(2) } else { Q8MOE_W34D_LAUNCH(4) }
+#undef Q8MOE_W34D_LAUNCH
+            CUDA_CHECK(cudaGetLastError());
+            return true;
+        }
+    }
+
     // Direct (compaction-free) path when expert reuse is tiny; GGML_HIP_MMID_Q8_DIRECT_MAX overrides the n_tokens cap.
     static const int direct_max_env = [] {
         const char * v = getenv("GGML_HIP_MMID_Q8_DIRECT_MAX");
@@ -2256,7 +2387,8 @@ bool ggml_cuda_q8_moe_pair_try(
             if (ggml_cuda_q8_m1_preq_ensure(ctx, src1->data, sh.nblk, n_vecs, vstride, &aq, &ad, &nblk_pad, allow_launch)) {
                 const bool w33i = q8_moe_w33i_enabled() && qwen4_shape && (sh.fused || hw16) &&
                     sh.n_experts == 256 && sh.n_used == 8 && sh.n_tokens <= 8;
-                const bool w33i_reuse = w33i && sh.n_tokens >= 4;
+                const bool w34a = q8_moe_w34a_mode() >= (sh.fused ? 2 : 1);
+                const bool w33i_reuse = w33i && sh.n_tokens >= (w34a ? 2 : 4);
                 // Low-reuse loads bypass L1; SLC additionally requests non-temporal loads.
                 const dim3 grid_w64((unsigned) gx_w64, (unsigned) sh.n_used, (unsigned) sh.n_tokens);
                 const int bcast_i = sh.src1_bcast ? 1 : 0;
@@ -2286,9 +2418,9 @@ bool ggml_cuda_q8_moe_pair_try(
                     (((uintptr_t) dst->data & 15u) == 0) && dst->nb[1] >= 512 * sizeof(float) &&
                     (dst->nb[1] & 15u) == 0;
                 if (emit) {
-                    emit_aq = (int32_t *) ((char *) ctx.q8_m1_preq_buf + Q8_M1_PREQ_BYTES);
+                    emit_aq = (int32_t *) ((char *) ctx.q8_m1_preq_buf + q8_m1_preq_capacity());
                     emit_ad = (float *) (emit_aq + 8 * 32 * 8);
-                    emit_count = (unsigned *) ((char *) ctx.q8_m1_preq_buf + 2 * Q8_M1_PREQ_BYTES);
+                    emit_count = (unsigned *) ((char *) ctx.q8_m1_preq_buf + q8_m1_preq_capacity() + Q8_M1_PREQ_BYTES);
                 }
 #define Q8MOE_W64_LAUNCH(Y_, F_, A_, P_, I_) \
                 q8_moe_m1_w64_preq<Y_, F_, A_, P_, I_><<<grid_w64, 64, 0, stream>>>(W, Wg, sh.nblk, nblk_pad, N, wbytes, n_experts, \
@@ -2439,9 +2571,9 @@ bool ggml_cuda_q8_moe_shexp9_try(ggml_backend_cuda_context & ctx,
     const bool w33i = q8_moe_w33i_enabled() && sh.n_experts == 256;
     static const bool w18a = q8m1_env_int("GGML_HIP_MOE_W18A", 1) != 0;
     if (up) {
-        int32_t * eq = (int32_t *) ((char *) ctx.q8_m1_preq_buf + Q8_M1_PREQ_BYTES);
+        int32_t * eq = (int32_t *) ((char *) ctx.q8_m1_preq_buf + q8_m1_preq_capacity());
         float * ed = (float *) (eq + 9 * 32 * 8);
-        unsigned * ec = (unsigned *) ((char *) ctx.q8_m1_preq_buf + 2 * Q8_M1_PREQ_BYTES);
+        unsigned * ec = (unsigned *) ((char *) ctx.q8_m1_preq_buf + q8_m1_preq_capacity() + Q8_M1_PREQ_BYTES);
         const dim3 grid(512, 9, 1);
 #define SHEXP9_UP(A, P) \
         q8_moe_m1_w64_preq<1, true, A, P><<<grid, 64, 0, ctx.stream()>>>(W, \

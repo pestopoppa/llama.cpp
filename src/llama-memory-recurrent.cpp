@@ -1835,6 +1835,10 @@ uint32_t llama_memory_recurrent_context::get_rs_rep(int i) const {
 }
 
 bool llama_memory_recurrent_context::s_copy_is_identity(uint32_t n_seqs) const {
+    if (!is_full && !ubatches.empty() && ubatches[i_next].rs_no_inplace) {
+        // Verify rollback indices vary between steps; keep the gather topology fixed.
+        return false;
+    }
     if (is_full || n_seqs == 0 || n_seqs > mem->n || mem->head > mem->size ||
         n_seqs > mem->size - mem->head) {
         return false;
