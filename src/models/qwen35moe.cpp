@@ -854,11 +854,15 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llama_model & model, const llm
         ggml_tensor * head_sub = ggml_view_2d(ctx0, head_w, head_w->ne[0], top_k, head_w->nb[1], 0);
         ggml_tensor * sub_s = head_s && head_s->ne[0] == head_w->ne[1] ? ggml_view_1d(ctx0, head_s, top_k, 0) : head_s;
         ggml_tensor * lc = build_lora_mm(head_sub, cur, sub_s);
-        // the tail is taken from zero padding so that 0*x - inf is well defined
-        const int64_t n_rest = head_w->ne[1] - top_k;
-        ggml_tensor * pad  = ggml_pad(ctx0, lc, (int) n_rest, 0, 0, 0);
-        ggml_tensor * tail = ggml_cont(ctx0, ggml_view_2d(ctx0, pad, n_rest, pad->ne[1], pad->nb[1], top_k * pad->nb[0]));
-        cur = ggml_concat(ctx0, lc, ggml_scale_bias(ctx0, tail, 0.0f, -INFINITY), 0);
+        if (head_w->ne[1] == model.vocab.n_tokens() && llama_mtp_vocab_top_compact_ok(samplers)) {
+            cur = lc; // compact logits, the context materializes the -inf tail on download
+        } else {
+            // the tail is taken from zero padding so that 0*x - inf is well defined
+            const int64_t n_rest = head_w->ne[1] - top_k;
+            ggml_tensor * pad  = ggml_pad(ctx0, lc, (int) n_rest, 0, 0, 0);
+            ggml_tensor * tail = ggml_cont(ctx0, ggml_view_2d(ctx0, pad, n_rest, pad->ne[1], pad->nb[1], top_k * pad->nb[0]));
+            cur = ggml_concat(ctx0, lc, ggml_scale_bias(ctx0, tail, 0.0f, -INFINITY), 0);
+        }
     } else {
         cur = build_lora_mm(head_w, cur, head_s);
     }

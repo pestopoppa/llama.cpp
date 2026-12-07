@@ -1126,7 +1126,7 @@ void llama_context::logits_lazy_flush() {
             }
         }
     } else {
-        ggml_backend_tensor_get_async(b, t, logits.data, 0, n*model.vocab.n_tokens()*sizeof(float));
+        llama_logits_get_rows(b, t, logits.data, n, model.vocab.n_tokens());
         ggml_backend_synchronize(b);
     }
     n_logits_lazy_flush++;
@@ -2561,7 +2561,7 @@ int llama_context::encode(const llama_batch & batch_inp) {
         GGML_ASSERT(backend_res != nullptr);
         GGML_ASSERT(logits.data != nullptr);
 
-        ggml_backend_tensor_get_async(backend_res, t_logits, logits.data, 0, n_tokens*n_vocab*sizeof(float));
+        llama_logits_get_rows(backend_res, t_logits, logits.data, n_tokens, n_vocab);
     }
 
     // extract embeddings
@@ -3111,7 +3111,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
             } else if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                llama_logits_get_rows(backend_res, t_logits, logits_out, n_outputs, n_vocab);
             }
         }
 
