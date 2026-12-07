@@ -23,6 +23,7 @@ bool llama_gdn_snap_inplace_enabled(); // [Q38FN-GDN-SNAP] src/models/delta-net-
 #include "llama-fused-guard.h"
 #include "llama-fast-copy.h"
 #include "llama.h"
+#include "../ggml/src/ggml-cuda/spec-sample-accept.cuh" // ssa_request / ssa_result, no CUDA dependency
 
 #include <cinttypes>
 #include <algorithm>
@@ -675,6 +676,10 @@ llama_context::~llama_context() {
             fprintf(stderr, "llama_verify_borrow_host_logits: borrowed=%lld\n", (long long) n_logits_borrow);
         }
     }
+    if (n_spec_smpl_device + n_spec_smpl_no_lazy + n_spec_smpl_undec > 0) {
+        fprintf(stderr, "llama_device_sampled_accept: rounds device=%lld host_no_deferred_logits=%lld host_undecided=%lld\n",
+                (long long) n_spec_smpl_device, (long long) n_spec_smpl_no_lazy, (long long) n_spec_smpl_undec);
+    }
     if (llama_lazy_verify_argmax_enabled() && n_logits_lazy_skip > 0) {
         fprintf(stderr, "lazy_verify_argmax [OPT-195]: lazy_batches=%lld rows_copied_ith=%lld flushes=%lld rows_discarded=%lld\n",
                 (long long) n_logits_lazy_skip, (long long) n_logits_lazy_rows, (long long) n_logits_lazy_flush,
@@ -1286,6 +1291,45 @@ llama_token llama_context::get_argmax_ith(int32_t i) {
     } catch (const std::exception &) {
         return LLAMA_TOKEN_NULL;
     }
+}
+
+bool llama_context::spec_sample_accept(const int32_t * idxs, ssa_request & rq, ssa_result & res) {
+    output_reorder(); // pending swaps materialize the deferred rows (logits_lazy_t -> nullptr)
+
+    const ggml_tensor * t = logits_lazy_t;
+    if (t == nullptr || t->buffer == nullptr || ggml_backend_buffer_is_host(t->buffer)) {
+        n_spec_smpl_no_lazy++;
+        return false;
+    }
+
+    ggml_backend_dev_t dev = ggml_backend_get_device(logits_lazy_backend);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto * fn = reg ? (ggml_backend_spec_sample_accept_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_spec_sample_accept") : nullptr;
+    if (fn == nullptr) {
+        n_spec_smpl_no_lazy++;
+        return false;
+    }
+
+    rq.n_vocab = model.vocab.n_tokens();
+    try {
+        for (int32_t r = 0; r < rq.n_rows; ++r) {
+            const int64_t j = output_resolve_row(idxs[r]);
+            if (j >= logits_lazy_n) {
+                n_spec_smpl_no_lazy++;
+                return false;
+            }
+            rq.row[r] = (int32_t) j;
+        }
+    } catch (const std::exception &) {
+        return false; // the host path reports the invalid index
+    }
+
+    if (!fn(logits_lazy_backend, t, &rq, &res) || res.status != SSA_OK) {
+        n_spec_smpl_undec++;
+        return false;
+    }
+    n_spec_smpl_device++;
+    return true;
 }
 
 float * llama_context::get_embeddings() {
@@ -5726,6 +5770,12 @@ void llama_device_accept_stats(const llama_context * ctx, int64_t * lazy_skipped
     if (flushed) {
         *flushed = ctx->n_lazy_flushed();
     }
+}
+
+bool llama_spec_sample_accept(llama_context * ctx, const int32_t * idxs, ssa_request * rq, ssa_result * res) {
+    ctx->synchronize();
+
+    return ctx->spec_sample_accept(idxs, *rq, *res);
 }
 
 void llama_sync_stats(const llama_context * ctx, int64_t * sync_executed, int64_t * sync_skipped) {

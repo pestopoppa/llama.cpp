@@ -1625,9 +1625,28 @@ q8_prequant_vecs_f32(const char * __restrict__ src, const uint32_t vec_stride_by
 #endif
 }
 
+// One lane per routed vector; top-8 and T<=8 are checked by the dispatcher.
+static __device__ __forceinline__ unsigned long long q8_moe_w33i_matches(
+        const int32_t * ids, uint32_t ids_nb1, int expert) {
+    const int lane = threadIdx.x;
+    const int tok = lane >> 3;
+    bool match = false;
+    if (tok < (int) gridDim.z) {
+        const int32_t * row = (const int32_t *) ((const char *) ids + (size_t) tok * ids_nb1);
+        match = row[lane & 7] == expert;
+    }
+    return __ballot(match);
+}
+
+static bool q8_moe_w33i_enabled() {
+    static const bool enabled = q8m1_env_int("GGML_HIP_MOE_M1_W33I", 1) != 0; // Wave 33I-v2: default ON (=0 disables)
+    return enabled;
+}
+
 // 1-wave64 (64-thread), ZERO-LDS, ZERO-BARRIER, ZERO-QUANT Q8_0 MoE MUL_MAT_ID kernel (n_tokens * n_used <= 16).
 // Reads L2-hot pre-quantized {aq, ad} once per K-step and reuses across all NROW (2 or 4) weight rows.
-template <int YT, bool FUSED_SWIGLU, int AUX, bool W18A = false>
+// W33I retains K=2048 weights across matching vectors in a single wave.
+template <int YT, bool FUSED_SWIGLU, int AUX, bool W18A = false, bool W33I = false>
 static __global__ void __launch_bounds__(64, 8)
 q8_moe_m1_w64_preq(const char * __restrict__ W, const char * __restrict__ W_gate,
                    const int nblk_arg, const int nblk_pad, const int N, const uint32_t wbytes, const int n_experts,
@@ -1640,18 +1659,28 @@ q8_moe_m1_w64_preq(const char * __restrict__ W, const char * __restrict__ W_gate
     static_assert((YT == 1 && FUSED_SWIGLU) || (YT == 2 && !FUSED_SWIGLU),
         "q8_moe_m1_w64_preq uses YT=1 for fused SwiGLU (2 rows/wave, 0 spills) and YT=2 for unfused");
     constexpr int NROW = FUSED_SWIGLU ? (2 * YT) : YT;
-    const int nblk = W18A ? 64 : nblk_arg;
+    static_assert(!W33I || (YT == 1 && FUSED_SWIGLU), "W33I requires fused K=2048 gate/up");
+    const int nblk = (W18A || W33I) ? 64 : nblk_arg;
 
     const int lane = threadIdx.x;
     const int row0 = (int) blockIdx.x * YT;
-    const int slot = (int) blockIdx.y;
-    const int tok  = (int) blockIdx.z;
+    int slot = (int) blockIdx.y;
+    int tok  = (int) blockIdx.z;
 
     const bool shared = W_shared != nullptr && slot == n_used;
     const int e = shared ? 0 : *(const int32_t *) ((const char *) ids + (uint64_t) (uint32_t) tok * ids_nb1 +
                                       (uint64_t) (uint32_t) slot * sizeof(int32_t));
     if ((uint32_t) e >= (uint32_t) n_experts) {
         return;
+    }
+
+    const int first = tok * n_used + slot;
+    unsigned long long matches = 0;
+    if constexpr (W33I) {
+        matches = q8_moe_w33i_matches(ids, ids_nb1, e);
+        if (__ffsll(matches) - 1 != first) {
+            return;
+        }
     }
 
     const int m     = lane >> 2;
@@ -1695,7 +1724,7 @@ q8_moe_m1_w64_preq(const char * __restrict__ W, const char * __restrict__ W_gate
     };
 
     auto load_step = [&](stage_regs & R, const int k0) __attribute__((always_inline)) {
-        if constexpr (W18A) {
+        if constexpr (W18A && !W33I) {
             const int bl = k0 + bl_l;
             R.a  = *(const q8m1_int4 *) (aq_v + bl * 8 + hb * 4);
             R.da = ad_v[bl];
@@ -1719,8 +1748,8 @@ q8_moe_m1_w64_preq(const char * __restrict__ W, const char * __restrict__ W_gate
 
     auto compute_step = [&](const stage_regs & R, const int k0) __attribute__((always_inline)) {
         const int bl = k0 + bl_l;
-        const q8m1_int4 a  = W18A ? R.a : *(const q8m1_int4 *) (aq_v + bl * 8 + hb * 4);
-        const float     da = W18A ? R.da : ad_v[bl];
+        const q8m1_int4 a  = (W18A && !W33I) ? R.a : *(const q8m1_int4 *) (aq_v + bl * 8 + hb * 4);
+        const float     da = (W18A && !W33I) ? R.da : ad_v[bl];
 #pragma unroll
         for (int r = 0; r < NROW; ++r) {
             q8m1_dot_row(R.w[r], R.w4[r], q, sh, a, da, acc[r]);
@@ -1730,87 +1759,113 @@ q8_moe_m1_w64_preq(const char * __restrict__ W, const char * __restrict__ W_gate
     const int n_steps = (nblk + 31) >> 5;
     stage_regs R[2];
     load_step(R[0], 0);
-    if constexpr (W18A) {
+    if constexpr (W18A && !W33I) {
         __builtin_amdgcn_sched_barrier(0);
     }
 
-    int s = 0;
-    for (; s + 2 < n_steps; s += 2) {
-        load_step(R[1], (s + 1) * 32);
-        __builtin_amdgcn_sched_barrier(0);
-        compute_step(R[0], s * 32);
-        __builtin_amdgcn_sched_barrier(0);
-        load_step(R[0], (s + 2) * 32);
-        __builtin_amdgcn_sched_barrier(0);
-        compute_step(R[1], (s + 1) * 32);
+    if constexpr (W33I) {
+        load_step(R[1], 32);
         __builtin_amdgcn_sched_barrier(0);
     }
-    if (s + 1 < n_steps) {
-        load_step(R[1], (s + 1) * 32);
-        __builtin_amdgcn_sched_barrier(0);
-        compute_step(R[0], s * 32);
-        __builtin_amdgcn_sched_barrier(0);
-        compute_step(R[1], (s + 1) * 32);
-    } else if (s < n_steps) {
-        compute_step(R[0], s * 32);
-    }
-
-    if constexpr (NROW == 4) {
-        q8m1_dpp_reduce4(acc[0], acc[1], acc[2], acc[3]);
-    } else {
-        q8m1_dpp_reduce2(acc[0], acc[1]);
-    }
-
-    if (lane == 63) {
-        float * o = (float *) (shared ? shared_dst : dst + (size_t) ((uint64_t) (uint32_t) tok * dst_nb2 +
-                                               (uint64_t) (uint32_t) slot * dst_nb1));
+    int entry = first;
+    do {
+        if constexpr (W33I) {
+            tok = entry >> 3;
+            slot = entry & 7;
+            matches &= matches - 1;
+            const int v = src1_bcast ? tok : (tok * n_used + slot);
+            aq_v = aq + (size_t) v * nblk_pad * 8;
+            ad_v = ad + (size_t) v * nblk_pad;
 #pragma unroll
-        for (int yi = 0; yi < YT; ++yi) {
-            const int row = row0 + yi;
-            if (row < N) {
-                if constexpr (FUSED_SWIGLU) {
-                    o[row] = acc[yi] * ggml_cuda_op_silu_single(acc[YT + yi]);
-                } else {
-                    o[row] = acc[yi];
-                }
+            for (int r = 0; r < NROW; ++r) {
+                acc[r] = 0.0f;
+            }
+            compute_step(R[0], 0);
+            __builtin_amdgcn_sched_barrier(0);
+            compute_step(R[1], 32);
+        } else {
+            int s = 0;
+            for (; s + 2 < n_steps; s += 2) {
+                load_step(R[1], (s + 1) * 32);
+                __builtin_amdgcn_sched_barrier(0);
+                compute_step(R[0], s * 32);
+                __builtin_amdgcn_sched_barrier(0);
+                load_step(R[0], (s + 2) * 32);
+                __builtin_amdgcn_sched_barrier(0);
+                compute_step(R[1], (s + 1) * 32);
+                __builtin_amdgcn_sched_barrier(0);
+            }
+            if (s + 1 < n_steps) {
+                load_step(R[1], (s + 1) * 32);
+                __builtin_amdgcn_sched_barrier(0);
+                compute_step(R[0], s * 32);
+                __builtin_amdgcn_sched_barrier(0);
+                compute_step(R[1], (s + 1) * 32);
+            } else if (s < n_steps) {
+                compute_step(R[0], s * 32);
             }
         }
-    }
-    if constexpr (FUSED_SWIGLU) {
-        if (emit_aq != nullptr) {
-            const int qb = row0 >> 5;
-            const int cb = slot * 16 + qb;
-            unsigned last = 0;
-            if (lane == 63) {
-                __threadfence();
-                const unsigned ticket = __hip_atomic_fetch_add(emit_count + cb, 1u,
-                    __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
-                last = ticket == 31u;
-            }
-            last = __shfl(last, 63);
-            if (last) {
-                const float * o = (const float *) (shared ? shared_dst : dst + (size_t) slot * dst_nb1);
-                const int i4 = lane & 7;
-                const int off = qb * 32 + i4 * 4;
-                const float4 v = make_float4(
-                    __hip_atomic_load(o + off + 0, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT),
-                    __hip_atomic_load(o + off + 1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT),
-                    __hip_atomic_load(o + off + 2, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT),
-                    __hip_atomic_load(o + off + 3, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT));
-                const int bl = slot * 32 + qb;
-                q8_moe_preq_quantize(v, bl, i4, lane < 8, emit_aq, emit_ad);
-                if (lane < 8) {
-                    emit_aq[(bl + 16) * 8 + i4] = 0;
-                    if (i4 == 0) {
-                        emit_ad[bl + 16] = 0.0f;
+
+        if constexpr (NROW == 4) {
+            q8m1_dpp_reduce4(acc[0], acc[1], acc[2], acc[3]);
+        } else {
+            q8m1_dpp_reduce2(acc[0], acc[1]);
+        }
+
+        if (lane == 63) {
+            float * o = (float *) (shared ? shared_dst : dst + (size_t) ((uint64_t) (uint32_t) tok * dst_nb2 +
+                                                   (uint64_t) (uint32_t) slot * dst_nb1));
+#pragma unroll
+            for (int yi = 0; yi < YT; ++yi) {
+                const int row = row0 + yi;
+                if (row < N) {
+                    if constexpr (FUSED_SWIGLU) {
+                        o[row] = acc[yi] * ggml_cuda_op_silu_single(acc[YT + yi]);
+                    } else {
+                        o[row] = acc[yi];
                     }
                 }
+            }
+        }
+        if constexpr (FUSED_SWIGLU && !W33I) {
+            if (emit_aq != nullptr) {
+                const int qb = row0 >> 5;
+                const int cb = slot * 16 + qb;
+                unsigned last = 0;
                 if (lane == 63) {
-                    __hip_atomic_store(emit_count + cb, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    __threadfence();
+                    const unsigned ticket = __hip_atomic_fetch_add(emit_count + cb, 1u,
+                        __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+                    last = ticket == 31u;
+                }
+                last = __shfl(last, 63);
+                if (last) {
+                    const float * o = (const float *) (shared ? shared_dst : dst + (size_t) slot * dst_nb1);
+                    const int i4 = lane & 7;
+                    const int off = qb * 32 + i4 * 4;
+                    const float4 v = make_float4(
+                        __hip_atomic_load(o + off + 0, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT),
+                        __hip_atomic_load(o + off + 1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT),
+                        __hip_atomic_load(o + off + 2, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT),
+                        __hip_atomic_load(o + off + 3, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT));
+                    const int bl = slot * 32 + qb;
+                    q8_moe_preq_quantize(v, bl, i4, lane < 8, emit_aq, emit_ad);
+                    if (lane < 8) {
+                        emit_aq[(bl + 16) * 8 + i4] = 0;
+                        if (i4 == 0) {
+                            emit_ad[bl + 16] = 0.0f;
+                        }
+                    }
+                    if (lane == 63) {
+                        __hip_atomic_store(emit_count + cb, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    }
                 }
             }
         }
-    }
+        if constexpr (W33I) {
+            entry = __ffsll(matches) - 1;
+        }
+    } while (W33I && matches != 0);
 #else
     GGML_UNUSED_VARS(W, W_gate, nblk_arg, nblk_pad, N, wbytes, n_experts, aq, ad, src1_bcast,
         ids, n_used, ids_nb1, dst, dst_nb1, dst_nb2, emit_aq, emit_ad, emit_count, W_shared, W_shared_gate, shared_dst);
@@ -1820,7 +1875,8 @@ q8_moe_m1_w64_preq(const char * __restrict__ W, const char * __restrict__ W_gate
 
 // 1-wave64 (64-thread = 2 half-waves x 4 rows = 8 rows/WG), ZERO-LDS, ZERO-BARRIER, ZERO-QUANT
 // K==512 (nblk==16) unfused Q8_0 MoE `down` kernel reading L2-hot pre-quantized {aq, ad}.
-template <int AUX, bool W18A = false>
+// W33I reuses loaded weights across matching vectors in a single wave.
+template <int AUX, bool W18A = false, bool W33I = false>
 static __global__ void __launch_bounds__(64, 8)
 q8_moe_m1_hw16_w64_preq(const char * __restrict__ W, const int nblk_pad, const int N,
                         const uint32_t wbytes, const int n_experts,
@@ -1834,14 +1890,23 @@ q8_moe_m1_hw16_w64_preq(const char * __restrict__ W, const int nblk_pad, const i
     const int lane  = threadIdx.x;
     const int half  = lane >> 5;
     const int hlane = lane & 31;
-    const int slot  = (int) blockIdx.y;
-    const int tok   = (int) blockIdx.z;
+    int slot  = (int) blockIdx.y;
+    int tok   = (int) blockIdx.z;
 
     const bool shared = W_shared != nullptr && slot == n_used;
     const int e = shared ? 0 : *(const int32_t *) ((const char *) ids + (uint64_t) (uint32_t) tok * ids_nb1 +
                                       (uint64_t) (uint32_t) slot * sizeof(int32_t));
     if ((uint32_t) e >= (uint32_t) n_experts) {
         return;
+    }
+
+    const int first = tok * n_used + slot;
+    unsigned long long matches = 0;
+    if constexpr (W33I) {
+        matches = q8_moe_w33i_matches(ids, ids_nb1, e);
+        if (__ffsll(matches) - 1 != first) {
+            return;
+        }
     }
 
     const int q      = hlane & 3;
@@ -1886,47 +1951,61 @@ q8_moe_m1_hw16_w64_preq(const char * __restrict__ W, const int nblk_pad, const i
     pair_regs R[2];
     q8m1_int4 a;
     float da;
-    if constexpr (W18A) {
+    if constexpr (W18A && !W33I) {
         a  = *(const q8m1_int4 *) (aq_v + bl_l * 8 + hb * 4);
         da = ad_v[bl_l];
         __builtin_amdgcn_sched_barrier(0);
     }
     load_pair(R[0], 0);
-    if constexpr (W18A) {
+    if constexpr (W18A && !W33I) {
         __builtin_amdgcn_sched_barrier(0);
     }
     load_pair(R[1], 2);
-    if constexpr (!W18A) {
+    if constexpr (!W18A && !W33I) {
         a  = *(const q8m1_int4 *) (aq_v + bl_l * 8 + hb * 4);
         da = ad_v[bl_l];
     }
 
-    float acc[NROW] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    __builtin_amdgcn_sched_barrier(0);
+    int entry = first;
+    do {
+        if constexpr (W33I) {
+            tok = entry >> 3;
+            slot = entry & 7;
+            matches &= matches - 1;
+            const int v = src1_bcast ? tok : (tok * n_used + slot);
+            a = *(const q8m1_int4 *) (aq + ((size_t) v * nblk_pad + bl_l) * 8 + hb * 4);
+            da = ad[(size_t) v * nblk_pad + bl_l];
+        }
+        float acc[NROW] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
-    for (int j = 0; j < 2; ++j) {
-        q8m1_dot_row(R[0].w[j], R[0].w4[j], q, sh, a, da, acc[j]);
-    }
-    __builtin_amdgcn_sched_barrier(0);
+        for (int j = 0; j < 2; ++j) {
+            q8m1_dot_row(R[0].w[j], R[0].w4[j], q, sh, a, da, acc[j]);
+        }
+        __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
-    for (int j = 0; j < 2; ++j) {
-        q8m1_dot_row(R[1].w[j], R[1].w4[j], q, sh, a, da, acc[2 + j]);
-    }
+        for (int j = 0; j < 2; ++j) {
+            q8m1_dot_row(R[1].w[j], R[1].w4[j], q, sh, a, da, acc[2 + j]);
+        }
 
-    q8m1_dpp_reduce2_half32(acc[0], acc[1]);
-    q8m1_dpp_reduce2_half32(acc[2], acc[3]);
+        q8m1_dpp_reduce2_half32(acc[0], acc[1]);
+        q8m1_dpp_reduce2_half32(acc[2], acc[3]);
 
-    if (hlane == 31) {
-        float * o = (float *) (shared ? shared_dst : dst + (size_t) ((uint64_t) (uint32_t) tok * dst_nb2 +
-                                               (uint64_t) (uint32_t) slot * dst_nb1));
+        if (hlane == 31) {
+            float * o = (float *) (shared ? shared_dst : dst + (size_t) ((uint64_t) (uint32_t) tok * dst_nb2 +
+                                                   (uint64_t) (uint32_t) slot * dst_nb1));
 #pragma unroll
-        for (int yi = 0; yi < NROW; ++yi) {
-            const int row = row_base + yi;
-            if (row < N) {
-                o[row] = acc[yi];
+            for (int yi = 0; yi < NROW; ++yi) {
+                const int row = row_base + yi;
+                if (row < N) {
+                    o[row] = acc[yi];
+                }
             }
         }
-    }
+        if constexpr (W33I) {
+            entry = __ffsll(matches) - 1;
+        }
+    } while (W33I && matches != 0);
 #else
     GGML_UNUSED_VARS(W, nblk_pad, N, wbytes, n_experts, aq, ad, src1_bcast,
         ids, n_used, ids_nb1, dst, dst_nb1, dst_nb2, W_shared, shared_dst);
@@ -2175,6 +2254,10 @@ bool ggml_cuda_q8_moe_pair_try(
                 ((sh.fused && sh.K == 2048 && sh.N == 512) || (!sh.fused && sh.K == 512 && sh.N == 2048)));
             const bool allow_launch = wave2b && qwen4_shape && ctx.q8_m1_preq_buf != nullptr;
             if (ggml_cuda_q8_m1_preq_ensure(ctx, src1->data, sh.nblk, n_vecs, vstride, &aq, &ad, &nblk_pad, allow_launch)) {
+                const bool w33i = q8_moe_w33i_enabled() && qwen4_shape && (sh.fused || hw16) &&
+                    sh.n_experts == 256 && sh.n_used == 8 && sh.n_tokens <= 8;
+                const bool w33i_reuse = w33i && sh.n_tokens >= 4;
+                // Low-reuse loads bypass L1; SLC additionally requests non-temporal loads.
                 const dim3 grid_w64((unsigned) gx_w64, (unsigned) sh.n_used, (unsigned) sh.n_tokens);
                 const int bcast_i = sh.src1_bcast ? 1 : 0;
                 // WAVE 19C (GGML_HIP_MOE_T28_W19C, default 1): reuse the compiled Wave 18A early activation
@@ -2183,12 +2266,14 @@ bool ggml_cuda_q8_moe_pair_try(
                 const bool w19c_up = w19c && q4_batch && sh.n_tokens > 1 && sh.fused && sh.nblk == 64 && sh.K == 2048 && N == 512;
                 const bool w19c_dn = w19c && q4_batch && sh.n_tokens > 1 && hw16 && sh.nblk == Q8HW_NBLK && sh.K == 512 && N == 2048;
                 if (hw16) {
-#define Q8MOE_HW_W64_LAUNCH(A_, P_) \
-                    q8_moe_m1_hw16_w64_preq<A_, P_><<<grid_w64, 64, 0, stream>>>(W, nblk_pad, N, wbytes, n_experts, \
+#define Q8MOE_HW_W64_LAUNCH(A_, P_, I_) \
+                    q8_moe_m1_hw16_w64_preq<A_, P_, I_><<<grid_w64, 64, 0, stream>>>(W, nblk_pad, N, wbytes, n_experts, \
                         aq, ad, bcast_i, (const int32_t *) ids->data, (int) sh.n_used, (uint32_t) ids->nb[1], \
                         (char *) dst->data, (uint32_t) dst->nb[1], (uint32_t) dst->nb[2])
-                    if (w19c_dn) { if (slc) { Q8MOE_HW_W64_LAUNCH(2, true);  } else { Q8MOE_HW_W64_LAUNCH(0, true);  } }
-                    else         { if (slc) { Q8MOE_HW_W64_LAUNCH(2, false); } else { Q8MOE_HW_W64_LAUNCH(0, false); } }
+                    if (w33i_reuse) { Q8MOE_HW_W64_LAUNCH(0, false, true); }
+                    else if (w33i) { if (slc) { Q8MOE_HW_W64_LAUNCH(3, true, false); } else { Q8MOE_HW_W64_LAUNCH(1, true, false); } }
+                    else if (w19c_dn) { if (slc) { Q8MOE_HW_W64_LAUNCH(2, true, false); } else { Q8MOE_HW_W64_LAUNCH(0, true, false); } }
+                    else         { if (slc) { Q8MOE_HW_W64_LAUNCH(2, false, false); } else { Q8MOE_HW_W64_LAUNCH(0, false, false); } }
 #undef Q8MOE_HW_W64_LAUNCH
                     CUDA_CHECK(cudaGetLastError());
                     return true;
@@ -2205,13 +2290,15 @@ bool ggml_cuda_q8_moe_pair_try(
                     emit_ad = (float *) (emit_aq + 8 * 32 * 8);
                     emit_count = (unsigned *) ((char *) ctx.q8_m1_preq_buf + 2 * Q8_M1_PREQ_BYTES);
                 }
-#define Q8MOE_W64_LAUNCH(Y_, F_, A_, P_) \
-                q8_moe_m1_w64_preq<Y_, F_, A_, P_><<<grid_w64, 64, 0, stream>>>(W, Wg, sh.nblk, nblk_pad, N, wbytes, n_experts, \
+#define Q8MOE_W64_LAUNCH(Y_, F_, A_, P_, I_) \
+                q8_moe_m1_w64_preq<Y_, F_, A_, P_, I_><<<grid_w64, 64, 0, stream>>>(W, Wg, sh.nblk, nblk_pad, N, wbytes, n_experts, \
                     aq, ad, bcast_i, (const int32_t *) ids->data, (int) sh.n_used, (uint32_t) ids->nb[1], \
                     (char *) dst->data, (uint32_t) dst->nb[1], (uint32_t) dst->nb[2], emit_aq, emit_ad, emit_count)
-                if (sh.fused && w19c_up) { if (slc) { Q8MOE_W64_LAUNCH(1, true, 2, true); } else { Q8MOE_W64_LAUNCH(1, true, 0, true); } }
-                else if (sh.fused) { if (slc) { Q8MOE_W64_LAUNCH(1, true, 2, false); } else { Q8MOE_W64_LAUNCH(1, true, 0, false); } }
-                else          { if (slc) { Q8MOE_W64_LAUNCH(YT, false, 2, false); } else { Q8MOE_W64_LAUNCH(YT, false, 0, false); } }
+                if (w33i_reuse) { Q8MOE_W64_LAUNCH(1, true, 0, false, true); }
+                else if (w33i) { if (slc) { Q8MOE_W64_LAUNCH(1, true, 3, true, false); } else { Q8MOE_W64_LAUNCH(1, true, 1, true, false); } }
+                else if (sh.fused && w19c_up) { if (slc) { Q8MOE_W64_LAUNCH(1, true, 2, true, false); } else { Q8MOE_W64_LAUNCH(1, true, 0, true, false); } }
+                else if (sh.fused) { if (slc) { Q8MOE_W64_LAUNCH(1, true, 2, false, false); } else { Q8MOE_W64_LAUNCH(1, true, 0, false, false); } }
+                else          { if (slc) { Q8MOE_W64_LAUNCH(YT, false, 2, false, false); } else { Q8MOE_W64_LAUNCH(YT, false, 0, false, false); } }
 #undef Q8MOE_W64_LAUNCH
                 CUDA_CHECK(cudaGetLastError());
                 if (emit) {
@@ -2349,6 +2436,7 @@ bool ggml_cuda_q8_moe_shexp9_try(ggml_backend_cuda_context & ctx,
     const int32_t * ids = (const int32_t *) rm->src[2]->data;
     const uint32_t ids_stride = (uint32_t) rm->src[2]->nb[1];
     const int aux = q8m1_get_cfg().slc ? 2 : 0;
+    const bool w33i = q8_moe_w33i_enabled() && sh.n_experts == 256;
     static const bool w18a = q8m1_env_int("GGML_HIP_MOE_W18A", 1) != 0;
     if (up) {
         int32_t * eq = (int32_t *) ((char *) ctx.q8_m1_preq_buf + Q8_M1_PREQ_BYTES);
@@ -2360,7 +2448,9 @@ bool ggml_cuda_q8_moe_shexp9_try(ggml_backend_cuda_context & ctx,
             (const char *) fusion.gate->data, 64, pad, 512, bytes, sh.n_experts, aq, ad, 1, \
             ids, 8, ids_stride, (char *) routed->data, routed->nb[1], routed->nb[2], eq, ed, ec, \
             S, (const char *) shared->src[0]->src[0]->data, (char *) shared->data)
-        if (w18a) {
+        if (w33i) {
+            if (aux) { SHEXP9_UP(3, true); } else { SHEXP9_UP(1, true); }
+        } else if (w18a) {
             if (aux) { SHEXP9_UP(2, true); } else { SHEXP9_UP(0, true); }
         } else {
             if (aux) { SHEXP9_UP(2, false); } else { SHEXP9_UP(0, false); }
@@ -2380,7 +2470,9 @@ bool ggml_cuda_q8_moe_shexp9_try(ggml_backend_cuda_context & ctx,
         q8_moe_m1_hw16_w64_preq<A, P><<<grid, 64, 0, ctx.stream()>>>(W, pad, 2048, bytes, \
             sh.n_experts, aq, ad, 0, ids, 8, ids_stride, (char *) routed->data, \
             routed->nb[1], routed->nb[2], S, (char *) shared->data)
-        if (w18a) {
+        if (w33i) {
+            if (aux) { SHEXP9_DOWN(3, true); } else { SHEXP9_DOWN(1, true); }
+        } else if (w18a) {
             if (aux) { SHEXP9_DOWN(2, true); } else { SHEXP9_DOWN(0, true); }
         } else {
             if (aux) { SHEXP9_DOWN(2, false); } else { SHEXP9_DOWN(0, false); }

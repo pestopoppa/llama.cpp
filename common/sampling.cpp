@@ -10,6 +10,7 @@
 #include "speculative.h"
 
 #include "ggml.h"
+#include "../ggml/src/ggml-cuda/spec-sample-accept.cuh" // ssa_request / ssa_result, no CUDA dependency
 
 #include <algorithm>
 #include <atomic>
@@ -18,10 +19,14 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <unordered_map>
 #include <vector>
 #include "dspark-argmax.h"
+
+// src/llama-context.h
+LLAMA_API bool llama_spec_sample_accept(llama_context * ctx, const int32_t * idxs, ssa_request * rq, ssa_result * res);
 
 // the ring buffer works similarly to std::deque, but with a fixed capacity
 // TODO: deduplicate with llama-impl.h
@@ -138,12 +143,30 @@ struct common_sampler {
     int fast_greedy_block = 0;
     llama_token_data fast_greedy_cur = {};
 
+    // LLAMA_DEVICE_SAMPLED_ACCEPT: copy of the dist sampler's RNG, kept in step with it so that the device verify can
+    // be given the uniforms the chain would draw. Null when the switch is off or this sampler is not eligible.
+    std::unique_ptr<std::mt19937> dist_rng = nullptr;
+
+    struct llama_sampler * dist_sampler() const {
+        return llama_sampler_chain_get(chain, llama_sampler_chain_n(chain) - 1);
+    }
+
+    // call after every llama_sampler_apply(chain, &cur_p)
+    void dist_rng_follow() {
+        if (dist_rng && !params.rng_poskey && cur_p.size > 1) {
+            dist_rng->discard(2); // one uniform_real_distribution<double> draw; a single candidate draws nothing
+        }
+    }
+
     void reset() {
         prev.clear();
         n_accepted = 0;
 
         llama_sampler_reset(chain);
         speculative_rng.seed(speculative_seed);
+        if (dist_rng) {
+            dist_rng->seed(llama_sampler_get_seed(dist_sampler()));
+        }
     }
 
     void set_logits(struct llama_context * ctx, int idx) {
@@ -213,6 +236,9 @@ std::string common_params_sampling::print() const {
 
     return std::string(result);
 }
+
+static bool device_sampled_accept_enabled();
+static bool device_sampled_params_ok(const common_params_sampling & p);
 
 struct common_sampler * common_sampler_init(const struct llama_model * model, struct common_params_sampling & params) {
     const llama_vocab * vocab = llama_model_get_vocab(model);
@@ -482,6 +508,10 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
         }
     }
 
+    if (device_sampled_accept_enabled() && grmr == nullptr && rbudget == nullptr && device_sampled_params_ok(params)) {
+        result->dist_rng = std::make_unique<std::mt19937>(llama_sampler_get_seed(result->dist_sampler()));
+    }
+
     return result;
 }
 
@@ -545,7 +575,7 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
 }
 
 struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
-    return new common_sampler {
+    auto * result = new common_sampler {
         /* .params  = */ gsmpl->params,
         /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
@@ -558,6 +588,10 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .n_accepted       = */ gsmpl->n_accepted,
         /* .fast_topk_k      = */ gsmpl->fast_topk_k,
     };
+    if (gsmpl->dist_rng) {
+        result->dist_rng = std::make_unique<std::mt19937>(*gsmpl->dist_rng);
+    }
+    return result;
 }
 
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl) {
@@ -757,6 +791,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     }
 
     llama_sampler_apply(chain, &cur_p);
+    gsmpl->dist_rng_follow();
 
     id = cur_p.data[cur_p.selected].id;
 
@@ -788,12 +823,248 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     }
 
     llama_sampler_apply(chain, &cur_p);
+    gsmpl->dist_rng_follow();
 
     GGML_ASSERT(cur_p.selected != -1 && "no selected token during sampling - check your sampling configuration");
 
     id = cur_p.data[cur_p.selected].id;
 
     return id;
+}
+
+// LLAMA_DEVICE_SAMPLED_ACCEPT=1 (default OFF): decide sampled verify rounds on the device that holds the logits, see
+// ggml-cuda/spec-sample-accept.cuh. Needs the deferred logits download, i.e. LLAMA_DEVICE_ACCEPT not set to 0.
+static bool device_sampled_accept_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_DEVICE_SAMPLED_ACCEPT");
+        const bool v = e == nullptr || e[0] != '0'; // Wave 33A: default ON (=0 disables)
+        if (v) {
+            fprintf(stderr, "llama_device_sampled_accept: ENABLED (LLAMA_DEVICE_SAMPLED_ACCEPT=1)\n");
+        }
+        return v;
+    }();
+    return on;
+}
+
+static bool device_sampled_is_ban(const llama_logit_bias & lb) {
+    return std::isinf(lb.bias) && lb.bias < 0.0f;
+}
+
+// the sampler ops that run after top-k, in chain order; false: the chain is not [no-ops, top-k, {top-p, min-p, temp}*, dist]
+static bool device_sampled_chain(const common_params_sampling & p, ssa_request & rq) {
+    rq.n_ops = 0;
+    bool has_top_k = false;
+    for (const auto type : p.samplers) {
+        ssa_op_type op;
+        float       val;
+        switch (type) {
+            case COMMON_SAMPLER_TYPE_PENALTIES:
+                if (!(p.penalty_last_n == 0 ||
+                      (p.penalty_repeat == 1.0f && p.penalty_freq == 0.0f && p.penalty_present == 0.0f))) {
+                    return false;
+                }
+                continue;
+            case COMMON_SAMPLER_TYPE_DRY:         if (p.dry_multiplier != 0.0f)     { return false; } continue;
+            case COMMON_SAMPLER_TYPE_TOP_N_SIGMA: if (!(p.top_n_sigma <= 0.0f))     { return false; } continue;
+            case COMMON_SAMPLER_TYPE_TYPICAL_P:   if (!(p.typ_p >= 1.0f))           { return false; } continue;
+            case COMMON_SAMPLER_TYPE_XTC:         if (!(p.xtc_probability <= 0.0f)) { return false; } continue;
+            case COMMON_SAMPLER_TYPE_TOP_K:
+                has_top_k = true;
+                continue;
+            case COMMON_SAMPLER_TYPE_TOP_P:
+                if (p.top_p >= 1.0f) { continue; }
+                op  = SSA_OP_TOP_P;
+                val = p.top_p;
+                break;
+            case COMMON_SAMPLER_TYPE_MIN_P:
+                if (p.min_p <= 0.0f) { continue; }
+                op  = SSA_OP_MIN_P;
+                val = logf(p.min_p);
+                break;
+            case COMMON_SAMPLER_TYPE_TEMPERATURE:
+                op  = SSA_OP_TEMP;
+                val = p.temp;
+                break;
+            default:
+                return false; // INFILL, ADAPTIVE_P, future samplers
+        }
+        if (!has_top_k || !std::isfinite(val) || rq.n_ops == SSA_MAX_OPS) {
+            return false;
+        }
+        rq.op_type[rq.n_ops] = op;
+        rq.op_val [rq.n_ops] = val;
+        rq.n_ops++;
+    }
+    return has_top_k;
+}
+
+static bool device_sampled_params_ok(const common_params_sampling & p) {
+    if (p.mirostat != 0 || p.n_probs != 0 || p.backend_sampling || !(p.temp > 0.0f) || !(p.dynatemp_range <= 0.0f) ||
+        p.top_k < 1 || p.top_k > SSA_MAX_K || p.min_keep < 0 || p.logit_bias.size() > SSA_MAX_BAN) {
+        return false;
+    }
+    for (const auto & lb : p.logit_bias) {
+        if (!device_sampled_is_ban(lb)) {
+            return false;
+        }
+    }
+    ssa_request rq;
+    return device_sampled_chain(p, rq);
+}
+
+// Verify round on the device. dists == nullptr: sample and compare, else rejection sampling. On success `result` holds
+// what common_sampler_sample_and_accept_n returns, every token is accepted and both RNGs are where the host path would
+// have left them; the candidate array is not populated. On false nothing changed and the host path must run.
+static bool device_sampled_accept(
+        struct common_sampler * gsmpl,
+        struct llama_context * ctx,
+        const std::vector<int> & idxs,
+        const llama_tokens & draft,
+        const std::vector<common_speculative_token_dist> * dists,
+        std::vector<llama_token> & result) {
+    static const bool diag_accept = getenv("LLAMA_SPEC_DIAG_ACCEPT") != NULL;
+    if (!gsmpl->dist_rng || idxs.size() > SSA_MAX_ROWS || diag_accept || common_spec_pit_diag_enabled()) {
+        return false;
+    }
+
+    const auto & p = gsmpl->params;
+
+    ssa_request rq; // the q arrays stay uninitialized without dists
+    if (!device_sampled_chain(p, rq)) {
+        return false;
+    }
+
+    llama_synchronize(ctx);
+
+    for (const int idx : idxs) {
+        if (llama_get_sampled_token_ith (ctx, idx) != LLAMA_TOKEN_NULL ||
+            llama_get_sampled_probs_ith (ctx, idx) != nullptr ||
+            llama_get_sampled_logits_ith(ctx, idx) != nullptr) {
+            return false;
+        }
+    }
+
+    const auto tm = gsmpl->tm();
+
+    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+
+    const int32_t n_draft = (int32_t) draft.size();
+
+    rq.n_rows   = n_draft + 1;
+    rq.n_vocab  = 0; // set by the context, as rq.row
+    rq.top_k    = p.top_k;
+    rq.min_keep = p.min_keep;
+    rq.use_q    = dists != nullptr;
+    rq.poskey   = p.rng_poskey;
+    rq.eog_stop = -1;
+    rq.reserved = 0;
+    rq.n_ban    = 0;
+    for (const auto & lb : p.logit_bias) {
+        rq.ban[rq.n_ban++] = lb.token;
+    }
+
+    // Peek the uniforms. The speculative RNG is consumed in row order: one float per row with q(draft) > 0, then, at the
+    // row where the walk stops, possibly one double for the residual sample.
+    std::uniform_real_distribution<double> u01d(0.0, 1.0);
+    std::uniform_real_distribution<float>  u01f(0.0f, 1.0f);
+
+    const uint64_t pos0 = gsmpl->n_accepted;
+
+    if (p.rng_poskey) {
+        const uint32_t seed = llama_sampler_get_seed(gsmpl->dist_sampler());
+        for (int32_t r = 0; r < rq.n_rows; ++r) {
+            rq.u_dist[r] = llama_rng_poskey_u01(seed, pos0 + r, LLAMA_RNG_ROLE_DIST);
+        }
+    } else {
+        std::mt19937 rng = *gsmpl->dist_rng;
+        for (int32_t r = 0; r < rq.n_rows; ++r) {
+            rq.u_dist[r] = u01d(rng);
+        }
+    }
+
+    for (int32_t r = 0; r < n_draft; ++r) {
+        rq.draft[r] = draft[r];
+        if (rq.eog_stop < 0 && r + 1 < n_draft && llama_vocab_is_eog(vocab, draft[r])) {
+            rq.eog_stop = r;
+        }
+    }
+
+    if (dists) {
+        std::mt19937 rng = gsmpl->speculative_rng;
+        for (int32_t r = 0; r < n_draft; ++r) {
+            const auto & q = (*dists)[r];
+            GGML_ASSERT(q.ids.size() == q.probs.size());
+            if (q.ids.size() > SSA_MAX_Q) {
+                return false;
+            }
+            rq.n_q[r]     = (int32_t) q.ids.size();
+            rq.q_draft[r] = 0.0f;
+            for (size_t j = 0; j < q.ids.size(); ++j) {
+                rq.q_id[r][j] = q.ids[j];
+                rq.q_p [r][j] = q.probs[j];
+                if (q.ids[j] == draft[r]) {
+                    rq.q_draft[r] += q.probs[j];
+                }
+            }
+            if (p.rng_poskey) {
+                rq.u_acc[r] = (float) llama_rng_poskey_u01(gsmpl->speculative_seed, pos0 + r, LLAMA_RNG_ROLE_SPEC_ACC);
+                rq.u_res[r] =         llama_rng_poskey_u01(gsmpl->speculative_seed, pos0 + r, LLAMA_RNG_ROLE_SPEC_RES);
+            } else {
+                rq.u_acc[r] = rq.q_draft[r] > 0.0f ? u01f(rng) : 0.0f;
+                std::mt19937 rng_res = rng;
+                rq.u_res[r] = u01d(rng_res);
+            }
+        }
+        rq.n_q[n_draft] = 0;
+    }
+
+    ssa_result res;
+    if (!llama_spec_sample_accept(ctx, idxs.data(), &rq, &res)) {
+        return false;
+    }
+
+    // commit the draws the host path would have made
+    if (!p.rng_poskey) {
+        if (dists) {
+            for (int32_t r = 0; r < std::min(res.n_rows_eval, n_draft); ++r) {
+                if (rq.q_draft[r] > 0.0f) {
+                    u01f(gsmpl->speculative_rng);
+                }
+            }
+            if (res.res_draw) {
+                u01d(gsmpl->speculative_rng);
+            }
+        }
+
+        // The dist sampler's RNG is private: advance it by sampling from 64 equal candidates, which also exposes the top
+        // 6 bits of every draw and so checks that dist_rng still follows it.
+        bool in_step = true;
+        llama_token_data eq[64];
+        for (int32_t i = 0; i < res.n_dist_draws; ++i) {
+            for (int32_t j = 0; j < 64; ++j) {
+                eq[j] = { j, 0.0f, 0.0f };
+            }
+            llama_token_data_array eq_p = { eq, 64, -1, true };
+            llama_sampler_apply(gsmpl->dist_sampler(), &eq_p);
+            const double u = u01d(*gsmpl->dist_rng);
+            in_step = in_step && eq_p.selected == std::max<int64_t>(0, (int64_t) std::ceil(64.0*u) - 1);
+        }
+        if (!in_step) {
+            LOG_WRN("%s: the dist sampler was used outside of common_sampler, device sampled accept is off for this sampler\n", __func__);
+            gsmpl->dist_rng.reset();
+        }
+    }
+
+    result.clear();
+    result.insert(result.end(), draft.begin(), draft.begin() + res.n_accepted);
+    if (res.token >= 0) {
+        result.push_back(res.token);
+    }
+    for (const llama_token id : result) {
+        common_sampler_accept(gsmpl, id, true);
+    }
+
+    return true;
 }
 
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first, std::vector<std::vector<llama_token_data>> * out_dists) {
@@ -804,6 +1075,10 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 
     std::vector<llama_token> result;
     result.reserve(idxs.size());
+
+    if (out_dists == nullptr && device_sampled_accept(gsmpl, ctx, idxs, draft, nullptr, result)) {
+        return result;
+    }
 
     // INF-70 E2a diagnostic only: per verification row, the target's argmax, its top-2 margin,
     // the draft token and the row's role. The bonus row (i == draft.size()) is reported too, so the
@@ -1319,6 +1594,10 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(
 
     std::vector<llama_token> result;
     result.reserve(idxs.size());
+
+    if (out_dists == nullptr && device_sampled_accept(gsmpl, ctx, idxs, draft, &dists, result)) {
+        return result;
+    }
 
     size_t i = 0;
     for (; i < draft.size(); ++i) {

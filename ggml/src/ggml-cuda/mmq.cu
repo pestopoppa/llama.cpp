@@ -6,7 +6,9 @@
 #include "mmq-q8-mf.cuh"
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 static const char mmid_ub_ceil_2_fix_build_marker[] __attribute__((used)) =
     "ggml-cuda: MMID-UB-CEIL-2-FIX CDNA2 tiled-Stream-K + MoE expert MMQ dispatch (GGML_HIP_MMID_TILED_SK, GGML_HIP_MMID_EXPERT_MMQ)";
@@ -463,6 +465,397 @@ static __global__ void w32w_mul_mat_q8_0_moe(
 #endif // defined(__gfx90a__)
 }
 
+// ====================================================================================================
+// Wave 33J (GGML_HIP_MMQ_MOE_W33J, default OFF, =1 replaces w32w_mul_mat_q8_0_moe): same tiles, two workgroups per CU.
+//
+// w32w_mul_mat_q8_0_moe holds 52 KB of LDS and 252 VGPRs, either of which limits a CU to one workgroup (2 waves per SIMD).
+// Its waves also move in lockstep: two barriers per 128 values, all MFMAs of a half step first, all accumulation after.
+//   - K step of 128 values. x is private to a wave, so it only passes through a small LDS window to be transposed, and its
+//     scales are broadcast with DPP. y is double-buffered. 30 KB of LDS and one barrier per step.
+//   - Accumulation of a column group is issued behind the MFMAs of the next one (straight-line code per group count).
+//   - LDS strides of 2 (mod 32) dwords: the 16 lanes that read 8 bytes each from 16 rows / columns hit 32 different banks.
+//   - The first part of a tile that the base grid splits along K waits in dst instead of in 16 VGPRs.
+// Bit-identical to w32w_mul_mat_q8_0_moe: same per-element order, same fused / unfused accumulation, same K splits.
+// ====================================================================================================
+
+static bool ggml_cuda_mmq_moe_w33j_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_HIP_MMQ_MOE_W33J");
+        return e == nullptr || atoi(e) != 0; // Wave 33J: default ON (=0 disables)
+    }();
+    return on;
+}
+
+static constexpr int W33J_WG_PER_CU   = 2;
+static constexpr int W33J_BLOCKS_ITER = MMQ_TILE_NE_K*4/QK8_0; // Q8_0 blocks per K step
+static constexpr int W33J_X_STRIDE    = 16 + 2;                // ints per row: 2 blocks, padding
+static constexpr int W33J_Y_STRIDE    = 32 + 2;                // ints per column: 4 blocks, id, padding
+
+struct alignas(16) w33j_tile_y {
+    float d [W32W_J*4];
+    int   qs[W32W_J*W33J_Y_STRIDE];
+};
+
+struct alignas(16) w33j_shared {
+    w33j_tile_y y[2];
+    union {
+        int x   [W32W_I*W33J_X_STRIDE];
+        int cost[W32W_NTHREADS];       // only used to find the first tile
+    };
+    int bounds[W32W_NTHREADS];
+};
+static_assert(W33J_WG_PER_CU*sizeof(w33j_shared) <= 64*1024, "w33j_shared is too large for the workgroups per CU");
+static_assert(W33J_X_STRIDE % 32 == 18 && W33J_Y_STRIDE % 32 == 2 && W33J_BLOCKS_ITER == 4, "unexpected tile layout");
+
+#if defined(__gfx90a__)
+
+typedef float w33j_f2 __attribute__((ext_vector_type(2)));
+
+// Byte offsets of a thread, computed once. Everything else that depends on the thread is not kept in the main loop: it has
+// to fit into 128 VGPRs.
+struct w33j_offsets {
+    uint32_t x, dx, y, aux;            // global memory
+    uint32_t y_wr, aux_wr, y_rd, d_rd; // w33j_tile_y
+    uint32_t x_wr, x_rd;               // w33j_shared::x
+    int      wave;                     // uniform
+
+    __device__ __forceinline__ w33j_offsets(const int stride_row) {
+        const uint32_t lane = threadIdx.x;
+        const uint32_t tid  = threadIdx.y*64 + lane;
+        const uint32_t row0 = threadIdx.y*16;
+        const uint32_t row_bytes = stride_row*sizeof(block_q8_0);
+        wave   = w32w_uniform(threadIdx.y);
+        x      = (row0 + lane/4)*row_bytes + ((lane % 4)/2)*sizeof(block_q8_0) + sizeof(ggml_half) + (lane % 2)*16;
+        dx     = (row0 + (lane/16)*4 + lane % 4)*row_bytes + ((lane % 16)/4)*sizeof(block_q8_0);
+        y      = 4*((tid/8)*W32W_Y_INTS + 4 + (tid % 8)*4);
+        aux    = 4*(wave < 4 ? (tid/4)*W32W_Y_INTS + tid % 4 : lane);
+        y_wr   = offsetof(w33j_tile_y, qs) + 4*((tid/8)*W33J_Y_STRIDE + (tid % 8)*4);
+        aux_wr = wave < 4 ? offsetof(w33j_tile_y, d) + 4*tid : offsetof(w33j_tile_y, qs) + 4*(lane*W33J_Y_STRIDE + 32);
+        y_rd   = offsetof(w33j_tile_y, qs) + 4*((lane % 16)*W33J_Y_STRIDE + (lane/16)*2);
+        d_rd   = offsetof(w33j_tile_y, d)  + 4*((lane % 16)*4);
+        x_wr   = 4*((row0 + lane/ 4)*W33J_X_STRIDE + (lane % 4)*4);
+        x_rd   = 4*((row0 + lane%16)*W33J_X_STRIDE + (lane/16)*2);
+    }
+};
+
+struct w33j_regs {
+    w32w_i4  x[2]; // 16 rows x 2 blocks each
+    uint16_t dx;
+    w32w_i4  y;
+    int      aux;  // waves 0..3: scales of y, wave 4: ids
+};
+
+struct w33j_tile_a {
+    w32w_i2 qs[W33J_BLOCKS_ITER];
+    w33j_f2 d [W33J_BLOCKS_ITER][2]; // rows {0, 1}, {2, 3} of the 4 rows that a lane accumulates
+};
+
+// Orders the LDS accesses of the lanes of one wave. No instruction: a wave issues its LDS accesses in order.
+static __device__ __forceinline__ void w33j_wave_fence() {
+    __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "wavefront");
+}
+
+// Hides that an offset is constant. Otherwise the uniform part of the address is split up and added to the offset outside
+// of the main loop, which takes more VGPRs than global_load with an SGPR base.
+static __device__ __forceinline__ uint32_t w33j_opaque(uint32_t v) {
+    __asm__ volatile("" : "+v"(v));
+    return v;
+}
+
+static __device__ __forceinline__ void w33j_fetch(
+        w33j_regs & r, const w33j_offsets & o, const char * __restrict__ x, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
+        const w32w_cursor & c, const int stride_row, const int64_t stride_expert, const int ncols_y) {
+    const char * base_x = x + (c.e*stride_expert + int64_t(c.it)*W32W_I*stride_row + c.kb)*int64_t(sizeof(block_q8_0));
+    const uint32_t off_x = w33j_opaque(o.x);
+    r.x[0] = *(const w32w_i4_a2 *) (base_x + off_x);
+    r.x[1] = *(const w32w_i4_a2 *) (base_x + off_x + 2*sizeof(block_q8_0));
+    r.dx   = *(const uint16_t   *) (base_x + w33j_opaque(o.dx));
+
+    const int64_t col = c.col_low + c.jt*W32W_J;
+    const char * base_y = (const char *) (y + (int64_t(ncols_y)*(c.kb/4) + col)*W32W_Y_INTS);
+    r.y = *(const w32w_i4_a4 *) (base_y + w33j_opaque(o.y));
+    if (o.wave <= 4) {
+        const char * base_aux = o.wave < 4 ? base_y : (const char *) (ids_dst + col); // ids_dst is padded by J - 1
+        r.aux = *(const int *) (base_aux + w33j_opaque(o.aux));
+    }
+}
+
+static __device__ __forceinline__ void w33j_store_y(const w33j_regs & r, const w33j_offsets & o, w33j_tile_y & t) {
+    w32w_i2 * qs = (w32w_i2 *) ((char *) &t + o.y_wr);
+    qs[0] = r.y.xy;
+    qs[1] = r.y.zw;
+    if (o.wave <= 4) {
+        *(int *) ((char *) &t + o.aux_wr) = r.aux;
+    }
+}
+
+template <int i>
+static __device__ __forceinline__ float w33j_row_bcast(const float d) {
+    return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(d), 0x150 + i /* row_newbcast:i */, 0xf, 0xf, true));
+}
+
+// 16 contiguous bytes per lane -> 4 bytes of row lane % 16 per lane and MFMA.
+static __device__ __forceinline__ void w33j_transpose_x(const w33j_regs & r, const w33j_offsets & o, w33j_shared & s, w33j_tile_a & A) {
+    w32w_i2       * wr = (w32w_i2       *) ((char *) s.x + o.x_wr);
+    const w32w_i2 * rd = (const w32w_i2 *) ((char *) s.x + o.x_rd);
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+        w33j_wave_fence();
+        wr[0] = r.x[n].xy;
+        wr[1] = r.x[n].zw;
+        w33j_wave_fence();
+        A.qs[2*n + 0] = rd[0];
+        A.qs[2*n + 1] = rd[4];
+    }
+    w33j_wave_fence();
+
+    const float d = __half2float(*(const half *) &r.dx);
+    A.d[0][0] = {w33j_row_bcast< 0>(d), w33j_row_bcast< 1>(d)};
+    A.d[0][1] = {w33j_row_bcast< 2>(d), w33j_row_bcast< 3>(d)};
+    A.d[1][0] = {w33j_row_bcast< 4>(d), w33j_row_bcast< 5>(d)};
+    A.d[1][1] = {w33j_row_bcast< 6>(d), w33j_row_bcast< 7>(d)};
+    A.d[2][0] = {w33j_row_bcast< 8>(d), w33j_row_bcast< 9>(d)};
+    A.d[2][1] = {w33j_row_bcast<10>(d), w33j_row_bcast<11>(d)};
+    A.d[3][0] = {w33j_row_bcast<12>(d), w33j_row_bcast<13>(d)};
+    A.d[3][1] = {w33j_row_bcast<14>(d), w33j_row_bcast<15>(d)};
+}
+
+struct w33j_group {
+    w32w_i2 B[W33J_BLOCKS_ITER];
+    w32w_f4 dB;
+    w32w_i4 C[W33J_BLOCKS_ITER];
+};
+
+static __device__ __forceinline__ void w33j_load_group(const w33j_tile_y & t, const w33j_offsets & o, w33j_group & q, const int g) {
+    const w32w_i2 * qs = (const w32w_i2 *) ((const char *) &t + o.y_rd) + g*(W32W_GROUP*W33J_Y_STRIDE/2);
+#pragma unroll
+    for (int k = 0; k < W33J_BLOCKS_ITER; ++k) {
+        q.B[k] = qs[4*k];
+    }
+    q.dB = ((const w32w_f4 *) ((const char *) &t + o.d_rd))[g*W32W_GROUP];
+}
+
+static __device__ __forceinline__ void w33j_mfma_group(const w33j_tile_a & A, w33j_group & q) {
+#pragma unroll
+    for (int k = 0; k < W33J_BLOCKS_ITER; ++k) {
+        q.C[k] = __builtin_amdgcn_mfma_i32_16x16x16i8(A.qs[k].x, q.B[k].x, w32w_i4{0, 0, 0, 0}, 0, 0, 0);
+    }
+#pragma unroll
+    for (int k = 0; k < W33J_BLOCKS_ITER; ++k) {
+        q.C[k] = __builtin_amdgcn_mfma_i32_16x16x16i8(A.qs[k].y, q.B[k].y, q.C[k], 0, 0, 0);
+    }
+}
+
+// sum += (C*dA)*dB, see w32w_accumulate.
+static __device__ __forceinline__ void w33j_accumulate_group(const w33j_tile_a & A, const w33j_group & q, w33j_f2 (&sum)[2], const int g) {
+#pragma clang fp contract(off)
+#pragma unroll
+    for (int k = 0; k < W33J_BLOCKS_ITER; ++k) {
+        const w33j_f2 dB = {q.dB[k], q.dB[k]};
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const w33j_f2 C   = {float(q.C[k][2*h]), float(q.C[k][2*h + 1])};
+            const w33j_f2 CdA = C*A.d[k][h];
+            if (g < 3 || h == 0) {
+                sum[h] = __builtin_elementwise_fma(CdA, dB, sum[h]);
+            } else {
+                const w33j_f2 tmp = CdA*dB;
+                sum[h] = sum[h] + tmp;
+            }
+        }
+    }
+}
+
+// One wave computes 16 rows x 16*ngroups columns over 128 values.
+template <int ngroups>
+static __device__ __forceinline__ void w33j_vec_dot(const w33j_tile_y & t, const w33j_offsets & o, const w33j_tile_a & A, w33j_f2 (&sum)[ngroups][2]) {
+    w33j_group q[ngroups];
+    w33j_load_group(t, o, q[0], 0);
+#pragma unroll
+    for (int g = 0; g < ngroups; ++g) {
+        __builtin_amdgcn_sched_barrier(0); // limits the groups in flight, all of them do not fit into the VGPRs
+        w33j_mfma_group(A, q[g]);
+        if (g > 0) {
+            w33j_accumulate_group(A, q[g - 1], sum[g - 1], g - 1);
+        }
+        if (g + 1 < ngroups) {
+            w33j_load_group(t, o, q[g + 1], g + 1);
+        }
+    }
+    w33j_accumulate_group(A, q[ngroups - 1], sum[ngroups - 1], ngroups - 1);
+}
+#endif // defined(__gfx90a__)
+
+// HIP passes the second launch bound on as the minimum number of waves per SIMD: 4 are both workgroups, at most 128 VGPRs.
+__launch_bounds__(W32W_NTHREADS, W33J_WG_PER_CU*W32W_NTHREADS/64/4)
+static __global__ void w33j_mul_mat_q8_0_moe(
+        const char * __restrict__ x, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
+        const int32_t * __restrict__ expert_bounds, float * __restrict__ dst,
+        const int nk, const int nty, const int ntx, const int n_experts,
+        const int stride_row_x, const int64_t stride_expert_x, const int ncols_y, const int stride_col_dst, const int nblocks_base) {
+#if defined(__gfx90a__)
+    __shared__ w33j_shared s;
+
+    const int tid = threadIdx.y*64 + threadIdx.x;
+
+    // Exclusive prefix sum of the expert costs, cost[n_experts] is the total.
+    {
+        const int low = expert_bounds[min(tid, n_experts)];
+        s.bounds[tid] = low;
+        __syncthreads();
+        int v = tid > 0 && tid <= n_experts ? w32w_expert_cost(low - s.bounds[max(tid, 1) - 1]) : 0;
+        s.cost[tid] = v;
+        __syncthreads();
+        for (int offset = 1; offset <= n_experts; offset *= 2) {
+            const int lower = s.cost[max(tid - offset, 0)];
+            v += tid >= offset ? lower : 0;
+            __syncthreads();
+            s.cost[tid] = v;
+            __syncthreads();
+        }
+    }
+
+    // This block owns the tiles that start in [weight_start, weight_stop).
+    const int total        = w32w_uniform(s.cost[n_experts])*nty;
+    const int weight_start = int(int64_t(total)* blockIdx.x     /gridDim.x);
+    const int weight_stop  = int(int64_t(total)*(blockIdx.x + 1)/gridDim.x);
+    if (weight_start >= weight_stop) {
+        return;
+    }
+    if (tid < n_experts && s.cost[tid]*nty <= weight_start && weight_start < s.cost[min(tid + 1, n_experts)]*nty) {
+        s.y[0].qs[0] = tid;
+    }
+    __syncthreads();
+
+    w32w_cursor cur;
+    cur.e       = w32w_uniform(s.y[0].qs[0]);
+    cur.kb      = 0;
+    cur.col_low = w32w_uniform(s.bounds[cur.e]);
+    cur.ncols   = w32w_uniform(s.bounds[cur.e + 1]) - cur.col_low;
+    const int rel = weight_start - w32w_uniform(s.cost[cur.e])*nty;
+    __syncthreads(); // cost and the first expert share their memory with the tiles
+
+    // w32w_advance_tile with the bounds of this kernel
+    auto advance_tile = [&](w32w_cursor & c) __attribute__((always_inline)) -> bool {
+        c.kb      = 0;
+        c.weight += 1 + w32w_ngroups(c);
+        if (c.weight >= weight_stop) {
+            return false;
+        }
+        if (++c.it < nty) {
+            return true;
+        }
+        c.it = 0;
+        if (++c.jt*W32W_J < c.ncols) {
+            return true;
+        }
+        c.jt = 0;
+        do {
+            if (++c.e >= n_experts) {
+                return false;
+            }
+            c.col_low = w32w_uniform(s.bounds[c.e]);
+            c.ncols   = w32w_uniform(s.bounds[c.e + 1]) - c.col_low;
+        } while (c.ncols <= 0);
+        return true;
+    };
+
+    {
+        cur.jt     = min(rel/(W32W_FULL_COST*nty), (cur.ncols - 1)/W32W_J);
+        const int rel_jt = rel - cur.jt*W32W_FULL_COST*nty;
+        const int cost   = 1 + w32w_ngroups(cur);
+        cur.it     = rel_jt/cost;
+        cur.weight = weight_start - rel_jt + cur.it*cost;
+        if (cur.weight < weight_start && !advance_tile(cur)) {
+            return;
+        }
+    }
+
+    const uint32_t ntiles = uint32_t(nty)*n_experts*ntx;
+    auto base_split = [&](const w32w_cursor & c) -> int {
+        return w32w_uniform(w32w_base_split((c.it*n_experts + c.e)*ntx + c.jt, ntiles, nblocks_base, nk));
+    };
+
+    const w33j_offsets o(stride_row_x);
+    w33j_regs r;
+    w33j_fetch(r, o, x, y, ids_dst, cur, stride_row_x, stride_expert_x, ncols_y);
+
+    int buf  = 0;
+    int more = 1; // not a bool, the compiler would keep it in a VGPR
+
+    // K blocks [cur.kb, kb_stop) of a tile. Leaves cur at the next part or tile, whose first K step is already being loaded.
+    auto run_part = [&](auto ngroups_const, const int kb_stop, const bool add_first_part) __attribute__((always_inline)) {
+        constexpr int ngroups = decltype(ngroups_const)::value;
+        const w32w_cursor tile = cur;
+
+        w33j_f2 sum[ngroups][2];
+#pragma unroll
+        for (int g = 0; g < ngroups; ++g) {
+            sum[g][0] = {0.0f, 0.0f};
+            sum[g][1] = {0.0f, 0.0f};
+        }
+
+        bool part_done;
+        do {
+            // y[buf] was last read in the step before the previous barrier.
+            w33j_tile_y & tile_y = s.y[buf];
+            w33j_store_y(r, o, tile_y);
+            w33j_tile_a A;
+            w33j_transpose_x(r, o, s, A);
+
+            // Start loading the next step, the data arrives while this one is being computed.
+            cur.kb   += W33J_BLOCKS_ITER;
+            part_done = cur.kb >= kb_stop;
+            if (cur.kb >= nk) {
+                more = advance_tile(cur) ? 1 : 0;
+            }
+            if (more != 0) {
+                w33j_fetch(r, o, x, y, ids_dst, cur, stride_row_x, stride_expert_x, ncols_y);
+            }
+            __syncthreads();
+
+            w33j_vec_dot<ngroups>(tile_y, o, A, sum);
+            buf ^= 1;
+        } while (!part_done);
+
+        uint32_t lane = threadIdx.x;
+        __asm__ volatile("" : "+v"(lane)); // keeps the addresses below out of the main loop
+        const int * ids  = s.y[buf ^ 1].qs + 32;
+        float * dst_tile = dst + tile.it*W32W_I + o.wave*16 + (lane/16)*4;
+        const int ncols  = tile.ncols - tile.jt*W32W_J;
+#pragma unroll
+        for (int g = 0; g < ngroups; ++g) {
+            const int j = g*W32W_GROUP + lane % 16;
+            if (j < ncols) {
+                w32w_f4_a4 * p = (w32w_f4_a4 *) (dst_tile + int64_t(ids[j*W33J_Y_STRIDE])*stride_col_dst);
+                w32w_f4 v = {sum[g][0].x, sum[g][0].y, sum[g][1].x, sum[g][1].y};
+                if (add_first_part) {
+                    const w32w_f4 zero = {0.0f, 0.0f, 0.0f, 0.0f};
+                    v = v + (zero + *p);
+                }
+                *p = v;
+            }
+        }
+    };
+
+    while (more != 0) {
+        // A tile that the base grid splits along K is computed in the same two parts.
+        const int  split   = base_split(cur);
+        const bool second  = split > 0 && cur.kb >= split;
+        const int  kb_stop = split > 0 && !second ? split : nk;
+        switch (w32w_ngroups(cur)) {
+            case 1:  run_part(std::integral_constant<int, 1>{}, kb_stop, second); break;
+            case 2:  run_part(std::integral_constant<int, 2>{}, kb_stop, second); break;
+            case 3:  run_part(std::integral_constant<int, 3>{}, kb_stop, second); break;
+            default: run_part(std::integral_constant<int, 4>{}, kb_stop, second); break;
+        }
+    }
+#else
+    GGML_UNUSED_VARS(x, y, ids_dst, expert_bounds, dst, nk, nty, ntx, n_experts, stride_row_x, stride_expert_x, ncols_y, stride_col_dst, nblocks_base);
+    NO_DEVICE_CODE;
+#endif // defined(__gfx90a__)
+}
+
 // Replacement for mm_ids_helper: one block per expert walks all ids, 8 tokens and one memory round trip at a time.
 // Here a block handles 32 experts: ids -> one bit per (expert, token) -> popcount prefix -> every id looks up its own row.
 // Outputs are identical to ggml_cuda_launch_mm_ids_helper for ids that are unique within a token.
@@ -666,8 +1059,16 @@ static bool w32w_launch_mul_mat_q(const mmq_args & args, cudaStream_t stream) {
             nty*W32W_FULL_COST*(args.ncols_dst/W32W_GROUP + 2*args.nchannels_y) >= INT_MAX) {
         return false;
     }
-    const dim3 block_nums(nblocks, 1, 1);
     const dim3 block_dims(64, W32W_NTHREADS/64, 1);
+    if (ggml_cuda_mmq_moe_w33j_enabled()) {
+        const dim3 block_nums_w33j(W33J_WG_PER_CU*nblocks, 1, 1);
+        w33j_mul_mat_q8_0_moe<<<block_nums_w33j, block_dims, 0, stream>>>(
+            args.x, args.y, args.ids_dst, args.expert_bounds, args.dst, nk, nty, ntx, args.nchannels_y,
+            args.stride_row_x, args.stride_channel_x, args.ncols_y, args.nrows_dst, nblocks);
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+    const dim3 block_nums(nblocks, 1, 1);
     w32w_mul_mat_q8_0_moe<<<block_nums, block_dims, 0, stream>>>(
         args.x, args.y, args.ids_dst, args.expert_bounds, args.dst, nk, nty, ntx, args.nchannels_y,
         args.stride_row_x, args.stride_channel_x, args.ncols_y, args.nrows_dst);

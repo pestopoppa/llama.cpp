@@ -61,6 +61,7 @@
 #include "ggml-cuda/snake.cuh"
 #include "ggml-cuda/softcap.cuh"
 #include "ggml-cuda/softmax.cuh"
+#include "ggml-cuda/spec-sample-accept.cuh"
 #include "ggml-cuda/ssm-conv.cuh"
 #include "ggml-cuda/ssm-scan.cuh"
 #include "ggml-cuda/ak-fused.cuh"
@@ -76,6 +77,7 @@
 #include "ggml-cuda/qwen4-hc-fuse.cuh"    // S1-Q4-FUSE Track A (GGML_HIP_Q4_HC_FUSE)
 #include "ggml-cuda/qwen4-tail-fuse.cuh"  // S1-Q4-FUSE Track C (GGML_HIP_Q4_TAIL_FUSE)
 #include "ggml-cuda/qsa-score-fuse.cuh"   // WAVE 28D (GGML_HIP_QSA_SCORE_FUSE)
+#include "ggml-cuda/qsa-indexer-fuse.cuh" // WAVE 33X (GGML_HIP_QSA_IDXFUSE_W33X)
 #include "ggml-cuda/unary.cuh"
 #include "ggml-cuda/upscale.cuh"
 #include "ggml-cuda/wkv.cuh"
@@ -5923,6 +5925,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+    // WAVE 33X (GGML_HIP_QSA_IDXFUSE_W33X, default OFF): the same chain after the GEMM, for the prefill shapes 28D leaves.
+    if (node->op == GGML_OP_UNARY) {
+        if (const int skip = ggml_cuda_try_qsa_indexer_fuse(*cuda_ctx, cgraph, i)) {
+            return skip;
+        }
+    }
+
 #if defined(GGML_USE_HIP)
     // WAVE 18B-FA (GGML_HIP_FA_SIGMOID_W18B, default 1): FLASH_ATTN_EXT -> RESHAPE -> [VIEW(gate)] -> CONT(gate) ->
     // UNARY(SIGMOID) -> MUL. The D == 256 split-KV combine (launch_fattn, parallel_blocks > 1, CDNA2) writes
@@ -9051,6 +9060,10 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     // UP-FAROWS-HIP C13: FA row-list side channel (ggml_backend_fa_rows_set_t)
     if (strcmp(name, "ggml_backend_fa_rows_set") == 0) {
         return (void *)ggml_cuda_fa_rows_set;
+    }
+    // LLAMA_DEVICE_SAMPLED_ACCEPT: ggml_backend_spec_sample_accept_t
+    if (strcmp(name, "ggml_backend_cuda_spec_sample_accept") == 0) {
+        return (void *)ggml_cuda_spec_sample_accept;
     }
     // HSF-5.P host KV mirror (experimental); only looked up when the mirror is enabled
     if (strcmp(name, "ggml_backend_kv_mirror_get_ops") == 0) {

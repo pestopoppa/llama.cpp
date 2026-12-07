@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 
 namespace ggml_wave9_cpy_getrows_detail {
 
@@ -42,6 +43,69 @@ inline bool cpy_can_be_transposed_strided(
     }
     if (ne02 > 1 && nb00 > nb02) {
         return false;
+    }
+    return true;
+}
+
+struct cpy_transpose_w33q_plan {
+    int ne0, ne1, ne2;
+    int tiles_x, tiles_y, blocks, rows;
+    size_t sb0, sb2, sb3;
+    size_t db1, db2, db3;
+};
+
+inline bool plan_cpy_transpose_w33q(
+        const int64_t * sne, const size_t * snb,
+        const int64_t * dne, const size_t * dnb,
+        const size_t elem_sz, const bool dst_is_contiguous,
+        cpy_transpose_w33q_plan & p) {
+    if ((elem_sz != 2 && elem_sz != 4) || snb[1] != elem_sz) {
+        return false;
+    }
+    for (int d = 0; d < 4; ++d) {
+        if (sne[d] <= 0 || sne[d] > INT32_MAX - 31 || (!dst_is_contiguous && sne[d] != dne[d])) {
+            return false;
+        }
+    }
+    if (snb[0] < (size_t) sne[1] * elem_sz || (!dst_is_contiguous && dnb[0] != elem_sz)) {
+        return false;
+    }
+    p.ne0 = (int) sne[0];
+    p.ne1 = (int) sne[1];
+    p.ne2 = (int) sne[2];
+    p.rows = p.ne0 <= 4 ? 4 : p.ne0 <= 8 ? 8 : 32;
+    p.tiles_x = (p.ne1 + 31) / 32;
+    p.tiles_y = (p.ne0 + p.rows - 1) / p.rows;
+    int64_t blocks = p.tiles_x;
+    for (int64_t n : { (int64_t) p.tiles_y, sne[2], sne[3] }) {
+        if (blocks > (INT32_MAX / 256) / n) {
+            return false;
+        }
+        blocks *= n;
+    }
+    p.blocks = (int) blocks;
+    p.sb0 = snb[0];
+    p.sb2 = snb[2];
+    p.sb3 = snb[3];
+    p.db1 = dst_is_contiguous ? sne[0] * elem_sz : dnb[1];
+    p.db2 = dst_is_contiguous ? sne[1] * p.db1 : dnb[2];
+    p.db3 = dst_is_contiguous ? sne[2] * p.db2 : dnb[3];
+
+    // Reject overlapping destination rows/planes; allow either order of the outer dimensions.
+    size_t span = (size_t) sne[0] * elem_sz;
+    if (p.db1 < span || (uint64_t) (sne[1] - 1) > (SIZE_MAX - span) / p.db1) {
+        return false;
+    }
+    span += (sne[1] - 1) * p.db1;
+    const int first = p.db2 <= p.db3 ? 2 : 3;
+    for (int d : { first, 5 - first }) {
+        const size_t stride = d == 2 ? p.db2 : p.db3;
+        if (sne[d] > 1) {
+            if (stride < span || (uint64_t) (sne[d] - 1) > (SIZE_MAX - span) / stride) {
+                return false;
+            }
+            span += (sne[d] - 1) * stride;
+        }
     }
     return true;
 }
