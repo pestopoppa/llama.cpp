@@ -12,6 +12,7 @@
 #include "ggml-impl.h"
 #include "ggml-cpu-impl.h"
 #include "quants.h"
+#include "vec.h"
 
 #if defined(IQK_IMPLEMENT) && defined(GGML_USE_IQK_MULMAT)
 
@@ -2038,7 +2039,14 @@ extern "C" bool ggml_iqk_try_moe_up_gate_slab(
     // parallel src1 quantization, 1 barrier, weighted flat-slab fused
     // up+gate+clamp+SwiGLU with 8-row expert chunking when cne1 > 8.
     // -----------------------------------------------------------------------
-    if (n_tok < 2 || n_tok > 32) {
+    const bool prefill = tA == GGML_TYPE_MXFP4 && n_tok > 8;
+    if (prefill) {
+        const char * pp = getenv("GGML_IQK_MXFP4_FUSE_UPGATE_PP");
+        if (pp && atoi(pp) == 0) {
+            return false;
+        }
+    }
+    if (n_tok < 2 || (!prefill && n_tok > 32)) {
         return false;
     }
     static const bool iq34_mt_on = []() {
@@ -2079,6 +2087,8 @@ extern "C" bool ggml_iqk_try_moe_up_gate_slab(
     char * qact = local_qact;
     int64_t * matrix_row_counts = local_counts;
     iqk_mmid * matrix_rows = local_rows;
+    std::atomic<int64_t> * dyn_cursor = nullptr;
+    int32_t * dyn_order = nullptr;
     if (!use_local) {
         qact = base;
         char * wc = base + GGML_PAD(qact_bytes, sizeof(int64_t));
@@ -2088,6 +2098,14 @@ extern "C" bool ggml_iqk_try_moe_up_gate_slab(
         wc += (size_t) n_as * (size_t) n_ids * (size_t) n_tok * sizeof(iqk_mmid);
         if (params->wsize < (size_t)(wc - base)) {
             return false;
+        }
+        if (prefill) {
+            if (params->wsize - (size_t) (wc - base) < 64 + (size_t) n_as * sizeof(int32_t) ||
+                    (uintptr_t) wc % alignof(std::atomic<int64_t>) != 0) {
+                return false;
+            }
+            dyn_cursor = reinterpret_cast<std::atomic<int64_t> *>(wc);
+            dyn_order = reinterpret_cast<int32_t *>(wc + 64);
         }
     }
     auto expert_rows = [&](int expert) -> iqk_mmid * {
@@ -2144,12 +2162,26 @@ extern "C" bool ggml_iqk_try_moe_up_gate_slab(
             }
         }
     }
+    if (prefill && ith == 0) {
+        new (dyn_cursor) std::atomic<int64_t>(0);
+        for (int e = 0; e < n_as; ++e) {
+            dyn_order[e] = e;
+        }
+        std::sort(dyn_order, dyn_order + n_as, [&](int32_t a, int32_t b) {
+            return matrix_row_counts[a] > matrix_row_counts[b];
+        });
+    }
     // Publishes qact + matrix_row_counts + matrix_rows AND guarantees all reads of src1/ids
     // finished before any thread writes glu (safe even when dst_aliases_inputs is true).
     if (!use_local) {
         ggml_barrier(params->threadpool);
     }
 
+    const bool pp_rowexact = !params->disable_rowexact && n_tok <= ggml_cpu_rowexact_n();
+    auto pp_repack = [&](int64_t count) {
+        return prefill && !pp_rowexact && iqk_dequant_type(tA, (int) count) != tA &&
+            ne01 % iqk_mul_mat_moe_granularity_ny(tA, count, false) == 0;
+    };
     bool slab_ok = true;
     unsigned checked_counts = 0;
     for (int cur_a = 0; slab_ok && cur_a < n_as; ++cur_a) {
@@ -2158,6 +2190,12 @@ extern "C" bool ggml_iqk_try_moe_up_gate_slab(
         const char * Au = (const char *) Wu->data + (size_t) cur_a * Wu->nb[2];
         const char * Ag = (const char *) Wg->data + (size_t) cur_a * Wg->nb[2];
         const iqk_mmid * rmap = expert_rows(cur_a);
+        if (pp_repack(cne1)) {
+            slab_ok = iqk_mul_mat_moe(ne01, 64, ne10, 1, tA, Au, Wu->nb[1],
+                    activation_type, qact, act_row, (float *) glu->data,
+                    ne01 * sizeof(float), ne01 * sizeof(float), rmap, false, 1, 1);
+            continue;
+        }
         for (int64_t off = 0; slab_ok && off < cne1; off += 8) {
             const int64_t chunk = (cne1 - off) > 8 ? 8 : (cne1 - off);
             if (iqk_dequant_type(tA, (int) chunk) != tA) {
@@ -2193,6 +2231,81 @@ extern "C" bool ggml_iqk_try_moe_up_gate_slab(
                         (size_t) glu->ne[0] * sizeof(float));
             }
         }
+    }
+
+    if (prefill) {
+        const int64_t tile = ((64 + slab_gran - 1) / slab_gran) * slab_gran;
+        const int64_t tiles = (ne01 + tile - 1) / tile;
+        int n_active = 0;
+        while (n_active < n_as && matrix_row_counts[dyn_order[n_active]] > 0) {
+            ++n_active;
+        }
+        constexpr int MAX_C = 64;
+        std::vector<char> packed_qact;
+        alignas(64) float tmp_g[64 * MAX_C], tmp_u[64 * MAX_C];
+        iqk_mmid loc_map[MAX_C];
+        for (int j = 0; j < MAX_C; ++j) {
+            loc_map[j] = iqk_mmid{0, j};
+        }
+        for (;;) {
+            const int64_t work = dyn_cursor->fetch_add(1, std::memory_order_relaxed);
+            if (work >= (int64_t) n_active * tiles) {
+                break;
+            }
+            const int expert = dyn_order[work / tiles];
+            const int64_t row = (work % tiles) * tile;
+            const int64_t rows = std::min(tile, ne01 - row);
+            const char * Au = (const char *) Wu->data + (size_t) expert * Wu->nb[2];
+            const char * Ag = (const char *) Wg->data + (size_t) expert * Wg->nb[2];
+            const iqk_mmid * rmap = expert_rows(expert);
+            if (pp_repack(matrix_row_counts[expert])) {
+                if (packed_qact.empty()) {
+                    packed_qact.resize(MAX_C * act_row);
+                }
+                for (int64_t off = 0; off < matrix_row_counts[expert]; off += MAX_C) {
+                    const int64_t chunk = std::min<int64_t>(MAX_C, matrix_row_counts[expert] - off);
+                    // Keep the large-batch repack kernel even for the final short chunk.
+                    const int64_t ny = std::max<int64_t>(32, chunk);
+                    for (int j = 0; j < ny; ++j) {
+                        const auto & r = rmap[off + std::min<int64_t>(j, chunk - 1)];
+                        memcpy(packed_qact.data() + j * act_row,
+                                qact + r.i2 * nbw2 + (r.i1 % ne11) * nbw1, act_row);
+                    }
+                    if (!iqk_mul_mat_moe(rows, ny, ne10, 1, tA, Ag + row * Wu->nb[1], Wu->nb[1],
+                                activation_type, packed_qact.data(), act_row, tmp_g,
+                                rows * sizeof(float), rows * sizeof(float), loc_map, false, 0, 1) ||
+                        !iqk_mul_mat_moe(rows, ny, ne10, 1, tA, Au + row * Wu->nb[1], Wu->nb[1],
+                                activation_type, packed_qact.data(), act_row, tmp_u,
+                                rows * sizeof(float), rows * sizeof(float), loc_map, false, 0, 1)) {
+                        GGML_ABORT("IQK fused up-gate prefill repack mismatch");
+                    }
+                    for (int j = 0; j < chunk; ++j) {
+                        float * g = tmp_g + j * rows;
+                        float * u = tmp_u + j * rows;
+                        if (limit > 1e-6f) {
+                            for (int k = 0; k < rows; ++k) {
+                                g[k] = std::min(g[k], limit);
+                                u[k] = std::max(-limit, std::min(limit, u[k]));
+                            }
+                        }
+                        float * out = (float *) ((char *) glu->data +
+                                rmap[off + j].i1 * glu->nb[1] + rmap[off + j].i2 * glu->nb[2]) + row;
+                        ggml_vec_swiglu_f32((int) rows, out, g, u);
+                    }
+                }
+                continue;
+            }
+            // The fused kernel keeps both dot products and the epilogue in registers.
+            for (int64_t off = 0; off < matrix_row_counts[expert]; off += 8) {
+                const int64_t chunk = std::min<int64_t>(8, matrix_row_counts[expert] - off);
+                if (!iqk_moe_fused_up_gate_rows(ne01, chunk, ne10, (int) ne11, (int) GGML_UNARY_OP_SILU,
+                        tA, Au, Ag, Wu->nb[1], activation_type, qact, act_row,
+                        (float *) glu->data, glu->nb[1], glu->nb[2], rmap + off, limit, row, rows)) {
+                    GGML_ABORT("IQK fused up-gate prefill preflight mismatch");
+                }
+            }
+        }
+        return true;
     }
 
     const int64_t units_per_expert = ne01 / slab_gran;
