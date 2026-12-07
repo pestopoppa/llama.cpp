@@ -6728,8 +6728,9 @@ struct ggml_tensor * ggml_gated_delta_net_ext(
     GGML_ASSERT(ggml_is_contiguous_rows(q));
     GGML_ASSERT(ggml_is_contiguous_rows(k));
     GGML_ASSERT(ggml_is_contiguous_rows(v));
-    GGML_ASSERT(ggml_is_contiguous(g));
-    GGML_ASSERT(ggml_is_contiguous(beta));
+    // g and beta may be strided in dims 1..3 (views into a merged beta/alpha projection)
+    GGML_ASSERT(ggml_is_contiguous_rows(g)    && g->nb[0]    == sizeof(float));
+    GGML_ASSERT(ggml_is_contiguous_rows(beta) && beta->nb[0] == sizeof(float));
     GGML_ASSERT(ggml_is_contiguous(state));
 
     GGML_ASSERT(q->type == GGML_TYPE_F32);

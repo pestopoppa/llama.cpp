@@ -22140,25 +22140,30 @@ static inline void ggml_vec_mad_f32_dual_store_avx512(
 }
 #endif
 
-// CAFE-5 P6: the unfused baseline gate ADD(alpha, ssm_dt) -> SOFTPLUS -> MUL(ssm_a) does NOT always run
-// libm softplus.  ggml_cpu_try_fuse_ops (Wave 19A GGML_CPU_GDN_GATE_FUSE, default ON) replaces it with
-// ggml_compute_forward_gdn_gate_fused, whose AVX-512 body uses ggml_v_expf + an atanh-series log1p (and
-// GCC contracts max(x,0) + (2z)*p into one vfmadd), ~1 ULP off libm, for the first floor(H/16)*16 heads.
-// The 3-op chain only stays scalar when INF-70 tiny_solo intercepts the ADD (nth>1, <=5 rows, small),
-// i.e. decode/MTP verify (n_tokens<=5) but NOT prefill (n_tokens>5).  Mirror that dispatch exactly.
-// Returns the number of leading heads the baseline computes with the AVX-512 polynomial (0 = all libm).
-static int64_t ggml_compute_forward_gated_delta_net_cafe5_vec_heads(
-        const ggml_compute_params * params, int64_t H, int64_t nrows) {
-#if defined(__AVX512F__)
-    static const int cfg = [] {
+// CAFE-5 raw gates (op param 4 == 1): src[3] holds alpha, src[4] holds the beta logits (both may be strided views,
+// e.g. the two halves of qwen4exp's merged beta_alpha projection), src[8] = ssm_a, src[9] = ssm_dt.
+//
+// Parity with the unfused graph is bit-exact because the same kernels are called, not re-implemented:
+//  - beta: the unfused SIGMOID node is [1, H, T, B], i.e. rows of one element. On x86 both ggml_vec_sigmoid_f32 and
+//    the OPT-105 variant process n == 1 in their scalar tail, so every setting gives 1/(1 + expf(-x)) with libm expf.
+//  - gate: ADD(alpha, ssm_dt) -> SOFTPLUS -> MUL(ssm_a) is either the Wave 19A ggml_compute_forward_gdn_gate_fused
+//    pass or three separate nodes whose SOFTPLUS is ggml_compute_forward_softplus (OPT-139 > OPT-31b > libm).
+
+// true when ggml_cpu_try_fuse_ops would run the unfused gate through ggml_compute_forward_gdn_gate_fused. It needs a
+// contiguous alpha, and the ADD must not be taken by a tiny_solo run first (see ggml_cpu_node_is_solo_impl).
+static bool ggml_gdn_raw_gate_is_fused(const ggml_compute_params * params, const ggml_tensor * alpha) {
+    static const bool fuse = [] {
         const char * e_dis = getenv("GGML_CPU_DISABLE_FUSION");
         const char * e_gf  = getenv("GGML_CPU_GDN_GATE_FUSE");
-        const bool fuse = !(e_dis != NULL && atoi(e_dis) == 1) && (e_gf == NULL || atoi(e_gf) != 0);
-        return fuse ? 1 : 0;
+        return !(e_dis != NULL && atoi(e_dis) == 1) && (e_gf == NULL || atoi(e_gf) != 0);
     }();
     static const bool tiny_solo = [] {
         const char * e = getenv("GGML_TINY_SOLO");
         return (e == NULL || *e == '\0') ? true : (atoi(e) != 0);
+    }();
+    static const bool solo_verify = [] {
+        const char * e = getenv("GGML_CPU_TINY_SOLO_VERIFY");
+        return e == NULL || strcmp(e, "0") != 0;
     }();
     static const int64_t solo_max = [] {
         const char * e = getenv("GGML_TINY_SOLO_MAX");
@@ -22170,53 +22175,115 @@ static int64_t ggml_compute_forward_gated_delta_net_cafe5_vec_heads(
         const long long v = e ? atoll(e) : 0;
         return v > 0 ? (int64_t) v : (int64_t) 4096;
     }();
-    if (!cfg || params->use_ref) {
-        return 0;
+    if (!fuse || params->use_ref || !ggml_is_contiguous(alpha)) {
+        return false;
     }
-    const int64_t nel = H * nrows;
-    const bool add_is_solo = nel == 0 ||
-        (nrows <= 5 && nel <= solo_max && (nrows == 1 || nel <= solo_rows_max));
-    if (tiny_solo && params->nth > 1 && add_is_solo) {
-        return 0;
+    if (tiny_solo && params->nth > 1) {
+        const int64_t nrows = alpha->ne[2] * alpha->ne[3]; // rows of the [H, T, B] ADD node
+        const int64_t nel   = alpha->ne[1] * nrows;
+        const int64_t cap   = nrows == 1 ? solo_max
+            : solo_verify ? std::min(std::max<int64_t>(solo_max, 8192), std::max<int64_t>(solo_rows_max, 8192))
+            : std::min(solo_max, solo_rows_max);
+        if (nrows <= (solo_verify ? 8 : 5) && nel <= cap) {
+            return false;
+        }
     }
-    return (H / 16) * 16;
-#else
-    GGML_UNUSED(params); GGML_UNUSED(H); GGML_UNUSED(nrows);
-    return 0;
-#endif
+    return true;
 }
 
-// Bit-exact replica of one lane of ggml_compute_forward_gdn_gate_fused (vec=true) or its scalar tail /
-// the unfused op_softplus chain (vec=false).  The FMA in the last step is written explicitly to match the
-// contracted vfmadd132ps GCC emits for _mm512_add_ps(max, _mm512_mul_ps(2z, p)) in that kernel.
-static inline float ggml_compute_forward_gated_delta_net_cafe5_gate(float alpha, float dt, float a, bool vec) {
-#if defined(__AVX512F__)
-    if (vec) {
-        const __m512 vzero = _mm512_setzero_ps();
-        const __m512 vtwo  = _mm512_set1_ps(2.0f);
-        const __m512 vabs_mask = _mm512_castsi512_ps(_mm512_set1_epi32(0x7fffffff));
-        const __m512 vneg_zero = _mm512_set1_ps(-0.0f);
-        const __m512 vx    = _mm512_add_ps(_mm512_set1_ps(alpha), _mm512_set1_ps(dt));
-        const __m512 vax   = _mm512_and_ps(vx, vabs_mask);
-        const __m512 vnax  = _mm512_xor_ps(vax, vneg_zero);
-        const __m512 vu    = ggml_v_expf(vnax);
-        const __m512 vz    = _mm512_div_ps(vu, _mm512_add_ps(vtwo, vu));
-        const __m512 vz2   = _mm512_mul_ps(vz, vz);
-        __m512 vp = _mm512_fmadd_ps(vz2, _mm512_set1_ps(1.0f / 11.0f), _mm512_set1_ps(1.0f / 9.0f));
-        vp = _mm512_fmadd_ps(vz2, vp, _mm512_set1_ps(1.0f / 7.0f));
-        vp = _mm512_fmadd_ps(vz2, vp, _mm512_set1_ps(1.0f / 5.0f));
-        vp = _mm512_fmadd_ps(vz2, vp, _mm512_set1_ps(1.0f / 3.0f));
-        vp = _mm512_fmadd_ps(vz2, vp, _mm512_set1_ps(1.0f));
-        const __m512 vsp = _mm512_fmadd_ps(_mm512_add_ps(vz, vz), vp, _mm512_max_ps(vx, vzero));
-        return _mm512_cvtss_f32(_mm512_mul_ps(vsp, _mm512_set1_ps(a)));
-    }
-#else
-    GGML_UNUSED(vec);
-#endif
-    const float x = alpha + dt;
-    const float sp = (x > 20.0f) ? x : logf(1.0f + expf(x));
-    return sp * a;
+static ggml_tensor ggml_gdn_raw_f32_tensor(float * data, int64_t ne0, int64_t ne1) {
+    ggml_tensor t = {};
+    t.type  = GGML_TYPE_F32;
+    t.ne[0] = ne0;
+    t.ne[1] = ne1;
+    t.ne[2] = t.ne[3] = 1;
+    t.nb[0] = sizeof(float);
+    t.nb[1] = ne0 * sizeof(float);
+    t.nb[2] = t.nb[3] = ne1 * t.nb[1];
+    t.data  = data;
+    return t;
 }
+
+// Evaluates the raw gates of one (head, seq) for all tokens, once per head, for every GDN kernel variant.
+struct ggml_gdn_raw_gates {
+    const bool    on;
+    const float * g    = nullptr; // [n_tokens] ssm_a * softplus(alpha + ssm_dt)
+    const float * beta = nullptr; // [n_tokens] sigmoid(beta)
+
+    ggml_gdn_raw_gates(const ggml_compute_params * params, const ggml_tensor * dst)
+        : on(ggml_get_op_params_i32(dst, 4) == 1), params(params), dst(dst),
+          fused(on && ggml_gdn_raw_gate_is_fused(params, dst->src[3])) {}
+
+    void load(int64_t iv1, int64_t iv3) {
+        const ggml_tensor * src_g    = dst->src[3];
+        const ggml_tensor * src_beta = dst->src[4];
+        const int64_t H  = src_g->ne[1];
+        const int64_t T  = src_g->ne[2];
+        const int64_t ir = iv3 * H + iv1;
+        if (!on || ir == cur) {
+            return;
+        }
+        cur = ir;
+
+        const int64_t P = (T + 15) & ~(int64_t) 15;
+        thread_local std::vector<float> scratch;
+        if ((int64_t) scratch.size() < 5*P) {
+            scratch.resize(5*P);
+        }
+        float * x  = scratch.data();
+        float * gv = x  + P;
+        float * bv = gv + P;
+        float * dv = bv + P;
+        float * av = dv + P;
+
+        const char * g_base = (const char *) src_g->data    + iv3 * src_g->nb[3]    + iv1 * src_g->nb[1];
+        const char * b_base = (const char *) src_beta->data + iv3 * src_beta->nb[3] + iv1 * src_beta->nb[1];
+        const float a  = ((const float *) dst->src[8]->data)[iv1];
+        const float dt = ((const float *) dst->src[9]->data)[iv1];
+        for (int64_t t = 0; t < T; ++t) {
+            x[t]  = *(const float *) (g_base + t * src_g->nb[2]);
+            bv[t] = 1.0f / (1.0f + expf(-*(const float *) (b_base + t * src_beta->nb[2])));
+        }
+        std::fill(x + T, x + P, 0.0f);
+
+        // The unfused rows run over the heads: full 16-lane blocks are vectorized, the remaining heads may take a scalar
+        // tail. Reproduce that choice for this head: full vectors over tokens, or rows of one element.
+        const bool    vec = iv1 < (H & ~(int64_t) 15);
+        const int64_t ne0 = vec ? P : 1;
+        const int64_t ne1 = vec ? 1 : T;
+
+        ggml_compute_params p1 = *params;
+        p1.ith = 0;
+        p1.nth = 1;
+
+        ggml_tensor tx = ggml_gdn_raw_f32_tensor(x,  ne0, ne1);
+        ggml_tensor tg = ggml_gdn_raw_f32_tensor(gv, ne0, ne1);
+        if (fused) {
+            std::fill(dv, dv + ne0, dt);
+            std::fill(av, av + ne0, a);
+            const ggml_tensor td = ggml_gdn_raw_f32_tensor(dv, ne0, 1);
+            const ggml_tensor ta = ggml_gdn_raw_f32_tensor(av, ne0, 1);
+            ggml_compute_forward_gdn_gate_fused(&p1, &tx, &td, &ta, &tg);
+        } else {
+            for (int64_t t = 0; t < T; ++t) {
+                x[t] += dt;
+            }
+            tg.src[0] = &tx;
+            ggml_compute_forward_softplus(&p1, &tg);
+            for (int64_t t = 0; t < T; ++t) {
+                gv[t] *= a;
+            }
+        }
+        g    = gv;
+        beta = bv;
+    }
+
+private:
+    const ggml_compute_params * params;
+    const ggml_tensor         * dst;
+    const bool                  fused;
+    int64_t                     cur = -1;
+};
 
 static void ggml_compute_forward_gated_delta_net_one_chunk(
     const ggml_compute_params * params,
@@ -22230,22 +22297,19 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     ggml_tensor * src_g     = dst->src[3];
     ggml_tensor * src_beta  = dst->src[4];
     ggml_tensor * src_state = dst->src[5];
-    const bool raw_gates = ggml_get_op_params_i32(dst, 4) == 1;
-    const float * raw_a = raw_gates ? (const float *) dst->src[8]->data : nullptr;
-    const float * raw_dt = raw_gates ? (const float *) dst->src[9]->data : nullptr;
+    ggml_gdn_raw_gates raw(params, dst);
 
     const int64_t S_v      = src_v->ne[0];
     const int64_t H        = src_v->ne[1];
     const int64_t n_tokens = src_v->ne[2];
     const int64_t n_seqs   = src_v->ne[3];
-    // CAFE-5 P6: heads whose baseline gate went through the AVX-512 gdn_gate_fused polynomial
-    const int64_t cafe5_vh = raw_gates ? ggml_compute_forward_gated_delta_net_cafe5_vec_heads(params, H, n_tokens * n_seqs) : 0;
 
     GGML_ASSERT(ggml_is_contiguous_rows(src_q));
     GGML_ASSERT(ggml_is_contiguous_rows(src_k));
     GGML_ASSERT(ggml_is_contiguous_rows(src_v));
-    GGML_ASSERT(ggml_is_contiguous(src_g));
-    GGML_ASSERT(ggml_is_contiguous(src_beta));
+    // g and beta are indexed with nb[1..3], only the innermost dim has to be dense
+    GGML_ASSERT(ggml_is_contiguous_rows(src_g)    && src_g->nb[0]    == sizeof(float));
+    GGML_ASSERT(ggml_is_contiguous_rows(src_beta) && src_beta->nb[0] == sizeof(float));
     GGML_ASSERT(ggml_is_contiguous(src_state));
 
     GGML_ASSERT(src_g->ne[0] == 1 || src_g->ne[0] == S_v);
@@ -22331,6 +22395,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
 
         const int64_t iq3 = iv3 / rq3;
         const int64_t ik3 = iv3 / rk3;
+        raw.load(iv1, iv3);
 
         // For K=1, write directly to the single output slot (or directly to ssm_states_all when fwd_dst_out != nullptr).
         // For K>1, work in scratch and copy out per-token when the slot is in range.
@@ -22430,11 +22495,8 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
             const float * k_d = (const float *)((const char *)src_k->data + ik3 * nbk3 + t * nbk2 + ik1 * nbk1);
             const float * v_d = (const float *)((const char *)src_v->data + iv3 * nbv3 + t * nbv2 + iv1 * nbv1);
 
-            float beta_val = *(const float *)((const char *)src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
-            if (raw_gates) beta_val = 1.0f / (1.0f + expf(-beta_val));
-            const float * g_d    =  (const float *)((const char *)src_g->data    + iv3 * nbg3 + t * nbg2 + iv1 * nbg1);
-            float fused_g;
-            if (raw_gates) { fused_g = ggml_compute_forward_gated_delta_net_cafe5_gate(g_d[0], raw_dt[iv1], raw_a[iv1], iv1 < cafe5_vh); g_d = &fused_g; }
+            const float beta_val = raw.on ? raw.beta[t] : *(const float *)((const char *)src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
+            const float * g_d    = raw.on ? raw.g + t : (const float *)((const char *)src_g->data    + iv3 * nbg3 + t * nbg2 + iv1 * nbg1);
 
             // state is stored transposed: s_out[j*S_v + i] = S[i][j]
             // so row j of s_out = column j of S (contiguous access)
@@ -22695,16 +22757,12 @@ static bool ggml_compute_forward_gated_delta_net_rowtile_avx512(
     ggml_tensor * src_g     = dst->src[3];
     ggml_tensor * src_beta  = dst->src[4];
     ggml_tensor * src_state = dst->src[5];
-    const bool raw_gates = ggml_get_op_params_i32(dst, 4) == 1;
-    const float * raw_a = raw_gates ? (const float *) dst->src[8]->data : nullptr;
-    const float * raw_dt = raw_gates ? (const float *) dst->src[9]->data : nullptr;
+    ggml_gdn_raw_gates raw(params, dst);
 
     const int64_t S_v      = src_v->ne[0];
     const int64_t H        = src_v->ne[1];
     const int64_t n_tokens = src_v->ne[2];
     const int64_t n_seqs   = src_v->ne[3];
-    // CAFE-5 P6: heads whose baseline gate went through the AVX-512 gdn_gate_fused polynomial
-    const int64_t cafe5_vh = raw_gates ? ggml_compute_forward_gated_delta_net_cafe5_vec_heads(params, H, n_tokens * n_seqs) : 0;
     const int64_t K        = ggml_get_op_params_i32(dst, 0);
     const bool    replay_op = ggml_get_op_params_i32(dst, 1) > 0;
     const bool    kda      = (src_g->ne[0] == S_v);
@@ -22822,6 +22880,7 @@ static bool ggml_compute_forward_gated_delta_net_rowtile_avx512(
         const int64_t ik1 = iv1 % nek1;
         const int64_t iq3 = iv3 / rq3;
         const int64_t ik3 = iv3 / rk3;
+        raw.load(iv1, iv3);
 
         const int64_t tile_start = (sp * n_tiles_per_head) / n_splits;
         const int64_t tile_end   = ((sp + 1) * n_tiles_per_head) / n_splits;
@@ -22846,11 +22905,8 @@ static bool ggml_compute_forward_gated_delta_net_rowtile_avx512(
             const float * q_d = (const float *)((const char *)src_q->data + iq3 * nbq3 + iq1 * nbq1);
             const float * k_d = (const float *)((const char *)src_k->data + ik3 * nbk3 + ik1 * nbk1);
             const float * v_d = (const float *)((const char *)src_v->data + iv3 * nbv3 + iv1 * nbv1);
-            float beta_val = *(const float *)((const char *)src_beta->data + iv3 * nbb3 + iv1 * nbb1);
-            if (raw_gates) beta_val = 1.0f / (1.0f + expf(-beta_val));
-            const float * g_d    =  (const float *)((const char *)src_g->data    + iv3 * nbg3 + iv1 * nbg1);
-            float fused_g;
-            if (raw_gates) { fused_g = ggml_compute_forward_gated_delta_net_cafe5_gate(g_d[0], raw_dt[iv1], raw_a[iv1], iv1 < cafe5_vh); g_d = &fused_g; }
+            const float beta_val = raw.on ? raw.beta[0] : *(const float *)((const char *)src_beta->data + iv3 * nbb3 + iv1 * nbb1);
+            const float * g_d    = raw.on ? raw.g + 0 : (const float *)((const char *)src_g->data    + iv3 * nbg3 + iv1 * nbg1);
             const __m512 vdecay  = _mm512_set1_ps(expf(g_d[0]));
 
             float * dst_state = s_out_k1;
@@ -22957,16 +23013,13 @@ static bool ggml_compute_forward_gated_delta_net_rowtile_avx512(
         }
 
         // Multi-token path (MTP verify n_tokens=2..8 & prefill): blocks of block_rows rows, all tokens per block, in a stack tile.
-        // Precompute the decay and beta gates when n_tokens <= 64 to avoid recomputing across 32 tiles per head.
+        // Precompute the decay gates when n_tokens <= 64 to avoid recomputing across 32 tiles per head.
         float decay_cache[64];
-        float beta_cache[64];
         const bool use_decay_cache = (n_tokens <= 64);
         if (use_decay_cache) {
             for (int64_t t = 0; t < n_tokens; ++t) {
-                const float * g_d = (const float *)((const char *)src_g->data + iv3 * nbg3 + t * nbg2 + iv1 * nbg1);
-                decay_cache[t] = expf(raw_gates ? ggml_compute_forward_gated_delta_net_cafe5_gate(g_d[0], raw_dt[iv1], raw_a[iv1], iv1 < cafe5_vh) : g_d[0]);
-                const float b = *(const float *)((const char *)src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
-                beta_cache[t] = raw_gates ? 1.0f / (1.0f + expf(-b)) : b;
+                const float * g_d = raw.on ? raw.g + t : (const float *)((const char *)src_g->data + iv3 * nbg3 + t * nbg2 + iv1 * nbg1);
+                decay_cache[t] = expf(g_d[0]);
             }
         }
 
@@ -22983,13 +23036,10 @@ static bool ggml_compute_forward_gated_delta_net_rowtile_avx512(
                 const float * q_d = (const float *)((const char *)src_q->data + iq3 * nbq3 + t * nbq2 + iq1 * nbq1);
                 const float * k_d = (const float *)((const char *)src_k->data + ik3 * nbk3 + t * nbk2 + ik1 * nbk1);
                 const float * v_d = (const float *)((const char *)src_v->data + iv3 * nbv3 + t * nbv2 + iv1 * nbv1);
-                float beta_val = use_decay_cache
-                    ? beta_cache[t]
-                    : *(const float *)((const char *)src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
-                if (raw_gates && !use_decay_cache) beta_val = 1.0f / (1.0f + expf(-beta_val));
+                const float beta_val = raw.on ? raw.beta[t] : *(const float *)((const char *)src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
                 const float decay = use_decay_cache
                     ? decay_cache[t]
-                    : expf(raw_gates ? ggml_compute_forward_gated_delta_net_cafe5_gate(*(const float *)((const char *)src_g->data + iv3 * nbg3 + t * nbg2 + iv1 * nbg1), raw_dt[iv1], raw_a[iv1], iv1 < cafe5_vh) : *(const float *)((const char *)src_g->data + iv3 * nbg3 + t * nbg2 + iv1 * nbg1));
+                    : expf(raw.on ? raw.g[t] : *(const float *)((const char *)src_g->data + iv3 * nbg3 + t * nbg2 + iv1 * nbg1));
                 const __m512 vdecay = _mm512_set1_ps(decay);
 
                 const float * sr0 = (t == 0) ? (s_in + (j + 0) * S_v) : tr0;
@@ -23171,6 +23221,7 @@ static bool ggml_compute_forward_gated_delta_net_colshard_avx512(
     ggml_tensor * src_g     = dst->src[3];
     ggml_tensor * src_beta  = dst->src[4];
     ggml_tensor * src_state = dst->src[5];
+    ggml_gdn_raw_gates raw(params, dst);
 
     const int64_t S_v      = src_v->ne[0];
     const int64_t H        = src_v->ne[1];
@@ -23242,6 +23293,7 @@ static bool ggml_compute_forward_gated_delta_net_colshard_avx512(
         const int64_t ik1 = iv1 % nek1;
         const int64_t iq3 = iv3 / rq3;
         const int64_t ik3 = iv3 / rk3;
+        raw.load(iv1, iv3);
         const int64_t jb  = blk * BLK;
 
         const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v;
@@ -23258,8 +23310,8 @@ static bool ggml_compute_forward_gated_delta_net_colshard_avx512(
             const float * q_d = (const float *)((const char *)src_q->data + iq3 * nbq3 + t * nbq2 + iq1 * nbq1);
             const float * k_d = (const float *)((const char *)src_k->data + ik3 * nbk3 + t * nbk2 + ik1 * nbk1);
             const float * v_d = (const float *)((const char *)src_v->data + iv3 * nbv3 + t * nbv2 + iv1 * nbv1);
-            const float beta_val = *(const float *)((const char *)src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
-            const float * g_d    =  (const float *)((const char *)src_g->data    + iv3 * nbg3 + t * nbg2 + iv1 * nbg1);
+            const float beta_val = raw.on ? raw.beta[t] : *(const float *)((const char *)src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
+            const float * g_d    = raw.on ? raw.g + t : (const float *)((const char *)src_g->data    + iv3 * nbg3 + t * nbg2 + iv1 * nbg1);
             const __m512 vdecay  = _mm512_set1_ps(expf(g_d[0]));
             const bool last = (t == n_tokens - 1);
             float * attn_t = attn_head_base + t * (S_v * H);
@@ -23447,6 +23499,7 @@ static bool ggml_compute_forward_gated_delta_net_chunk_avx512(
     ggml_tensor * src_g     = dst->src[3];
     ggml_tensor * src_beta  = dst->src[4];
     ggml_tensor * src_state = dst->src[5];
+    ggml_gdn_raw_gates raw(params, dst);
 
     const int64_t S_v      = src_v->ne[0];
     const int64_t H        = src_v->ne[1];
@@ -23554,6 +23607,7 @@ static bool ggml_compute_forward_gated_delta_net_chunk_avx512(
         const int64_t ik1 = iv1 % nek1;
         const int64_t iq3 = iv3 / rq3;
         const int64_t ik3 = iv3 / rk3;
+        raw.load(iv1, iv3);
         const int64_t jb = 16 * ((sp * n_vec_head) / n_splits);
         const int64_t je = 16 * (((sp + 1) * n_vec_head) / n_splits);
         const int64_t Jw = je - jb;
@@ -23589,16 +23643,16 @@ static bool ggml_compute_forward_gated_delta_net_chunk_avx512(
                 const float * q_d = (const float *)((const char *)src_q->data + iq3 * nbq3 + tt * nbq2 + iq1 * nbq1);
                 memcpy(KQ + t * S,        k_d, S * sizeof(float));
                 memcpy(KQ + (Cc + t) * S, q_d, S * sizeof(float));
-                const float gate = *(const float *)((const char *)src_g->data + iv3 * nbg3 + tt * nbg2 + iv1 * nbg1);
+                const float gate = raw.on ? raw.g[tt] : *(const float *)((const char *)src_g->data + iv3 * nbg3 + tt * nbg2 + iv1 * nbg1);
                 gsum += gate;
                 serial |= !std::isfinite(gate) || gate > 0.0f || gsum < -60.0f;
                 Gc[t] = gsum;
-                Bt[t] = *(const float *)((const char *)src_beta->data + iv3 * nbb3 + tt * nbb2 + iv1 * nbb1);
+                Bt[t] = raw.on ? raw.beta[tt] : *(const float *)((const char *)src_beta->data + iv3 * nbb3 + tt * nbb2 + iv1 * nbb1);
             }
             if (serial) {
                 for (int64_t t = 0; t < Cc; ++t) {
                     const int64_t tt = c0 + t;
-                    const float gate = *(const float *)((const char *)src_g->data + iv3 * nbg3 + tt * nbg2 + iv1 * nbg1);
+                    const float gate = raw.on ? raw.g[tt] : *(const float *)((const char *)src_g->data + iv3 * nbg3 + tt * nbg2 + iv1 * nbg1);
                     const __m512 decay = _mm512_set1_ps(expf(gate));
                     const __m512 beta = _mm512_set1_ps(Bt[t]);
                     const float * v = (const float *)((const char *)src_v->data + iv3 * nbv3 + tt * nbv2 + iv1 * nbv1) + jb;

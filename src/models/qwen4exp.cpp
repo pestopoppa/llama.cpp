@@ -1434,8 +1434,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     }
     cb(beta, "beta", il);
 
+    // CAFE-5 (LLAMA_CAFE5_RAW_GATES, default ON, =0 disables): the CPU GDN op evaluates sigmoid(beta) and
+    // ssm_a * softplus(alpha + ssm_dt) itself. Only the CPU kernel knows raw gates, and the scheduler may offload an op
+    // with host weights (ssm_a, ssm_dt) to any GPU the model was given, so the model must have no GPU device at all.
     const char * cafe5_env = getenv("LLAMA_CAFE5_RAW_GATES");
-    const bool cafe5 = cafe5_env && strcmp(cafe5_env, "1") == 0 && cparams.n_seq_max == 1 &&
+    const bool cafe5 = (cafe5_env == nullptr || strcmp(cafe5_env, "0") != 0) && cparams.n_seq_max == 1 &&
+        model.devices.empty() &&
         !cparams.rs_replay && !ubatch.parent && model.dev_layer(il) &&
         ggml_backend_dev_type(model.dev_layer(il)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
         model.layers[il].ssm_a->type == GGML_TYPE_F32 && model.layers[il].ssm_dt->type == GGML_TYPE_F32 &&
@@ -1462,7 +1466,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
         cb(gate, "gate", il);
     }
 
-    gate = ggml_reshape_4d(ctx0, gate, 1, num_v_heads, n_seq_tokens, n_seqs);
+    // with raw gates, gate is alpha itself: a strided view when beta and alpha come from the merged weight
+    gate = ggml_is_contiguous(gate)
+        ? ggml_reshape_4d(ctx0, gate, 1, num_v_heads, n_seq_tokens, n_seqs)
+        : ggml_view_4d(ctx0, gate, 1, num_v_heads, n_seq_tokens, n_seqs,
+                ggml_element_size(gate), gate->nb[1], gate->nb[2], 0);
 
     ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
     ggml_tensor * ssm_states_all  = mctx_cur->get_s_l(il);
