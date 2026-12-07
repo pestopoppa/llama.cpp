@@ -23,8 +23,14 @@ GGML_BACKEND_API int ggml_cpu_try_fuse_gdn_conv_l2(
         int use_vq,
         int use_vk);
 
-// Single-threaded setup/teardown; GGML_CPU_GDN_CONV_2SRC=0 disables CONCAT/tail elision.
+// Single-threaded setup/teardown of the two-source form: SSM_CONV reads the conv state and the current
+// columns directly and writes up to 8 rollback slots itself, eliding CONCAT and each slot's CONT + CPY.
+// GGML_CPU_GDN_CONV_2SRC=0 disables it; GGML_CPU_GDN_CONV_L2_FUSE_VERBOSE=1 logs the armed count and the
+// first rejection reason (once for an armed graph, once for a graph that armed nothing).
 GGML_BACKEND_API void ggml_cpu_gdn_conv_2src_setup(struct ggml_cgraph * graph, int enable);
+
+// Two-source chains armed so far in this process.
+GGML_BACKEND_API long long ggml_cpu_gdn_conv_2src_count(void);
 
 // Test/runtime override of the env switch (1 on, 0 off, <0 re-read env).
 GGML_BACKEND_API void ggml_cpu_set_gdn_conv_l2_fuse(int on);
