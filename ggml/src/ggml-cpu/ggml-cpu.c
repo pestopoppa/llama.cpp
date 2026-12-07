@@ -8250,6 +8250,101 @@ static int ggml_cpu_try_mmid_down_wsum(const struct ggml_cgraph * g, int n,
 }
 #endif
 
+static atomic_llong ggml_cpu_bcast_sigmoid_mul_add_hits[2];
+
+long long ggml_cpu_bcast_sigmoid_mul_add_count(int add);
+long long ggml_cpu_bcast_sigmoid_mul_add_count(int add) {
+    return atomic_load_explicit(&ggml_cpu_bcast_sigmoid_mul_add_hits[add != 0], memory_order_relaxed);
+}
+
+static bool ggml_cpu_bcast_sigmoid_mul_add_enabled(void) {
+    static atomic_int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_BCAST_SIGMOID_MUL_ADD_FUSE");
+        v = e == NULL || strcmp(e, "0") != 0;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+static bool ggml_cpu_bcast_sigmoid_mul_add_head(const struct ggml_cgraph * g, int n) {
+    const struct ggml_tensor * sig = g->nodes[n];
+    return ggml_cpu_bcast_sigmoid_mul_add_enabled() && n + 1 < g->n_nodes &&
+        sig->op == GGML_OP_UNARY && ggml_get_unary_op(sig) == GGML_UNARY_OP_SIGMOID &&
+        sig->ne[0] == 1 && g->nodes[n + 1]->op == GGML_OP_MUL &&
+        (g->nodes[n + 1]->src[0] == sig || g->nodes[n + 1]->src[1] == sig);
+}
+
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
+static int ggml_cpu_bcast_sigmoid_mul_add(const struct ggml_cgraph * g, int n, const struct ggml_compute_params * p) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    if (p->use_ref || n + 1 >= g->n_nodes || !ggml_cpu_bcast_sigmoid_mul_add_enabled()) return 0;
+    struct ggml_tensor * sig = g->nodes[n];
+    struct ggml_tensor * mul = g->nodes[n + 1];
+    if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || mul->op != GGML_OP_MUL ||
+        !(sig->flags & GGML_TENSOR_FLAG_COMPUTE) || !(mul->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+        (sig->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(g, n) != 1) return 0;
+    const struct ggml_tensor * z = sig->src[0];
+    const struct ggml_tensor * a = mul->src[0] == sig ? mul->src[1] : (mul->src[1] == sig ? mul->src[0] : NULL);
+    if (!ggml_cpu_opt205_f32c(z) || !ggml_cpu_opt205_f32c(sig) || !ggml_cpu_opt205_f32c(a) ||
+        !ggml_cpu_opt205_f32c(mul) || !ggml_are_same_shape(z, sig) || !ggml_are_same_shape(a, mul) ||
+        z->ne[0] != 1 || z->ne[1] < 1 || z->ne[1] > 64 || z->ne[2] != 1 || z->ne[3] != 1 ||
+        a->ne[0] < 1 || a->ne[1] != z->ne[1] || a->ne[2] != 1 || a->ne[3] != 1 ||
+        ggml_cpu_mm_ranges_overlap(sig, z) || ggml_cpu_mm_ranges_overlap(sig, a) ||
+        ggml_cpu_mm_ranges_overlap(sig, mul) || ggml_cpu_mm_ranges_overlap(mul, z) ||
+        !ggml_cpu_opt205_alias_ok(mul, a)) return 0;
+    const struct ggml_tensor * b = NULL;
+    struct ggml_tensor * dst = mul;
+    int skip = 1;
+    if (n + 2 < g->n_nodes && !(mul->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_get_use_count(g, n + 1) == 1) {
+        struct ggml_tensor * add = g->nodes[n + 2];
+        const struct ggml_tensor * candidate = add->src[0] == mul ? add->src[1] : (add->src[1] == mul ? add->src[0] : NULL);
+        if (add->op == GGML_OP_ADD && (add->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+            ggml_cpu_opt205_f32c(candidate) && ggml_cpu_opt205_f32c(add) &&
+            ggml_are_same_shape(candidate, mul) && ggml_are_same_shape(add, mul) &&
+            !ggml_cpu_mm_ranges_overlap(candidate, mul) && !ggml_cpu_mm_ranges_overlap(candidate, sig) &&
+            !ggml_cpu_mm_ranges_overlap(add, sig) && !ggml_cpu_mm_ranges_overlap(add, z) &&
+            ggml_cpu_opt205_alias_ok(add, a) && ggml_cpu_opt205_alias_ok(add, candidate)) {
+            b = candidate; dst = add; skip = 2;
+        }
+    }
+    const int64_t width = a->ne[0], blocks = (width + 63) / 64, total = blocks * z->ne[1];
+    const int64_t per = (total + p->nth - 1) / p->nth;
+    int64_t last_t = -1;
+    float s = 0;
+    for (int64_t k = per * p->ith; k < MIN(total, per * (p->ith + 1)); ++k) {
+        const int64_t t = k / blocks, begin = (k % blocks) * 64, end = MIN(begin + 64, width);
+        if (t != last_t) {
+            s = 1.f / (1.f + expf(-((const float *) z->data)[t]));
+            last_t = t;
+        }
+        const float * ap = (const float *) a->data + t * width;
+        const float * bp = b ? (const float *) b->data + t * width : NULL;
+        float * dp = (float *) dst->data + t * width;
+        int64_t j = begin;
+#if defined(__AVX512F__)
+        const __m512 vs = _mm512_set1_ps(s);
+        for (; j + 16 <= end; j += 16) {
+            const __m512 va = _mm512_loadu_ps(ap + j);
+            __m512 v = mul->src[0] == sig ? _mm512_mul_ps(vs, va) : _mm512_mul_ps(va, vs);
+            if (bp) v = dst->src[0] == mul ? _mm512_add_ps(v, _mm512_loadu_ps(bp + j)) : _mm512_add_ps(_mm512_loadu_ps(bp + j), v);
+            _mm512_storeu_ps(dp + j, v);
+        }
+#endif
+        for (; j < end; ++j) {
+            const float v = mul->src[0] == sig ? s * ap[j] : ap[j] * s;
+            dp[j] = bp ? (dst->src[0] == mul ? v + bp[j] : bp[j] + v) : v;
+        }
+    }
+    if (p->ith == 0) atomic_fetch_add_explicit(&ggml_cpu_bcast_sigmoid_mul_add_hits[skip - 1], 1, memory_order_relaxed);
+    return skip;
+}
+
 static bool ggml_cpu_sigmoid_mul_fuse_enabled(void) {
     static int v = -1;
     if (v < 0) {
@@ -9822,6 +9917,11 @@ static int ggml_cpu_try_fuse_ops(
         }
     }
 
+    if (node->op == GGML_OP_UNARY) {
+        const int skip = ggml_cpu_bcast_sigmoid_mul_add(cgraph, node_n, params);
+        if (skip) return skip;
+    }
+
     // OPT-205: GDN dt ADD->SOFTPLUS->MUL and (broadcast) SIGMOID->MUL, env-gated, never under use_ref
     if (!params->use_ref && node->op == GGML_OP_UNARY && ggml_cpu_opt205_enabled()) {
         if (node->op == GGML_OP_UNARY && ggml_cpu_opt205_sig_match(cgraph, node_n) == 1) {
@@ -11249,7 +11349,8 @@ static void ggml_cpu_dplan_fill(uint8_t * dp, const struct ggml_cgraph * cgraph,
                 ggml_cpu_add3_resid_match(cgraph, i, &(const struct ggml_tensor *){NULL}) != NULL;
             const bool g4_post = node->op == GGML_OP_UNARY && solo_fusion_live &&
                 ggml_cpu_gemma4_post_fuse_enabled() && ggml_cpu_gemma4_post_match(cgraph, i) > 0;
-            if (!ds41 && !add_rms && !opt205 && !add3 && !g4_post && !ggml_cpu_moe_sig_route_head(cgraph, i, use_ref)) {
+            if (!ds41 && !add_rms && !opt205 && !add3 && !g4_post &&
+                !(solo_fusion_live && ggml_cpu_bcast_sigmoid_mul_add_head(cgraph, i)) && !ggml_cpu_moe_sig_route_head(cgraph, i, use_ref)) {
                 f |= GGML_CPU_DP_SOLO_RUN;
             }
         }
@@ -11427,7 +11528,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             // OPT-208: keep a GELU->MUL fusion head out of tiny_solo.
             const bool is_g4_post_head = (node->op == GGML_OP_UNARY && solo_fusion_live &&
                 ggml_cpu_gemma4_post_fuse_enabled() && ggml_cpu_gemma4_post_match(cgraph, node_n) > 0);
-            solo_head = ggml_cpu_tiny_solo && params.nth > 1 && ggml_cpu_loop_node_is_solo(cgraph, node_n, solo_fusion_live, cplan->use_ref) && !is_ds41_route_head && !is_add_rms_head && !is_moe_sig_head && !is_opt205_head && !is_add3_head && !is_g4_post_head;
+            solo_head = ggml_cpu_tiny_solo && params.nth > 1 && ggml_cpu_loop_node_is_solo(cgraph, node_n, solo_fusion_live, cplan->use_ref) && !is_ds41_route_head && !is_add_rms_head && !is_moe_sig_head && !is_opt205_head && !is_add3_head && !is_g4_post_head && !(solo_fusion_live && ggml_cpu_bcast_sigmoid_mul_add_head(cgraph, node_n));
         }
         if (solo_head) {
             ggml_cpu_sib_next(NULL);   // OPT-4: solo run (possibly multi-node, thread 0 only) -> no reuse across it
@@ -11455,6 +11556,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
                 }
                 if (solo_fusion_live && ggml_cpu_opt205_enabled() &&
                     ggml_cpu_opt205_sig_match(cgraph, nx)) {
+                    break;
+                }
+                if (solo_fusion_live && ggml_cpu_bcast_sigmoid_mul_add_head(cgraph, nx)) {
                     break;
                 }
                 if (cgraph->nodes[nx]->op == GGML_OP_UNARY && solo_fusion_live &&
