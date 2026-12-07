@@ -1461,7 +1461,7 @@ static void ggml_compute_forward_mul_mat_one_chunk(
             ne11 <= 8 && ggml_cpu_bf16_zmm_enabled()) {
         const int rows = ne00 <= 256 || (params->nth > 32 && ne00 >= 4096) ? 1 :
             ne00 >= 4096 ? 2 : 4;
-        for (int64_t ir1 = ir1_start; ir1 < ir1_end; ++ir1) {
+        for (int64_t ir1 = ir1_start; ir1 < ir1_end;) {
             const int64_t i13 = ir1 / (ne12 * ne1);
             const int64_t i12 = (ir1 - i13 * ne12 * ne1) / ne1;
             const int64_t i11 = ir1 % ne1;
@@ -1471,8 +1471,15 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                     ? (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size
                     : i11 * nb11 + i12 * nb12 + i13 * nb13);
             float * d = (float *) ((char *) dst->data + i11 * nb1 + i12 * nb2 + i13 * nb3);
-            ggml_gemv_bf16_bf16_avx512(ne00, (int) (ir0_end - ir0_start), d + ir0_start,
-                    x + ir0_start * nb01, nb01, (const ggml_bf16_t *) y, rows);
+            const int nc = (int) MIN(ir1_end - ir1, ne11 - i11);
+            if (nc > 1) {
+                ggml_gemm_bf16_bf16_avx512(ne00, (int) (ir0_end - ir0_start), nc, d + ir0_start, nb1,
+                        x + ir0_start * nb01, nb01, (const ggml_bf16_t *) y, src1_col_stride);
+            } else {
+                ggml_gemv_bf16_bf16_avx512(ne00, (int) (ir0_end - ir0_start), d + ir0_start,
+                        x + ir0_start * nb01, nb01, (const ggml_bf16_t *) y, rows);
+            }
+            ir1 += nc;
         }
         return;
     }
@@ -2014,7 +2021,7 @@ UseGgmlGemm2:;
     const int64_t dr0 = (nr0 + nchunk0 - 1) / nchunk0;
     const int64_t dr1 = (nr1 + nchunk1 - 1) / nchunk1;
 
-    const bool bf16_balanced = src0->type == GGML_TYPE_BF16 && nr1 == 1 &&
+    const bool bf16_balanced = nchunk1 == 1 &&
         nchunk0 == nth && vec_dot_num_rows == 1 && bf16_gemv;
 
     // The first chunk comes from our thread_id, the rest will get auto-assigned.
