@@ -16525,6 +16525,10 @@ static bool ggml_compute_forward_gated_delta_net_rowtile_avx512(
     if (row_tile_mode == 0) {
         return false;
     }
+    static const bool verify_rowtile = []() {
+        const char * s = getenv("GGML_CPU_GDN_VERIFY_ROWTILE");
+        return s == nullptr || atoi(s) != 0;
+    }();
 
     ggml_tensor * src_q     = dst->src[0];
     ggml_tensor * src_k     = dst->src[1];
@@ -16549,9 +16553,15 @@ static bool ggml_compute_forward_gated_delta_net_rowtile_avx512(
     if (kda || replay_op || n_tokens <= 0 || S_v <= 0 || S_v > 256 || (S_v % 16) != 0) {
         return false;
     }
-    // Mode 1 (default): engage on K==1 prefill (n_tokens>=8, +2.5-3.2% L1d win) and K==1 oversubscribed nth>H*n_seqs (96T).
+    // Mode 1 (default), without the verify split: engage on K==1 prefill (n_tokens>=8, +2.5-3.2% L1d win) and K==1 oversubscribed nth>H*n_seqs (96T).
     // Avoid K>1 multi-snapshot verify where j-outer cycles across K distant 3 MiB WC streams; mode=2 forces all.
-    if (row_tile_mode == 1 && (K > 1 || (n_tokens < 8 && params->nth <= H * n_seqs))) {
+    // GGML_CPU_GDN_VERIFY_ROWTILE (default ON, =0 disables): split short batches by rows instead of whole heads.
+    // K==1 only gains where whole heads (or n_splits slabs) leave threads idle; otherwise the t-outer path is faster.
+    const int64_t nr = H * n_seqs;
+    const bool verify = verify_rowtile && row_tile_mode == 1 && !params->use_ref && n_tokens <= 8 && nr > 0 &&
+        (K > 1 ? (n_tokens > 1 || nr % params->nth != 0)
+               : (params->nth > nr && params->nth % nr != 0));
+    if (!verify && row_tile_mode == 1 && (K > 1 || (n_tokens < 8 && params->nth <= H * n_seqs))) {
         return false;
     }
 
@@ -16594,7 +16604,6 @@ static bool ggml_compute_forward_gated_delta_net_rowtile_avx512(
         ggml_cpu_gdn_fwd_lookup(params, dst, &fwd_R_in, &fwd_dst_out);
     }
 
-    const int64_t nr = H * n_seqs;
     const int64_t n_tiles_per_head = S_v / 4;
     const int nth = params->nth;
     const int ith = params->ith;
@@ -16608,11 +16617,31 @@ static bool ggml_compute_forward_gated_delta_net_rowtile_avx512(
 
     const int64_t total_tasks = nr * n_splits;
     const int64_t dt = (total_tasks + nth - 1) / nth;
-    const int64_t t0 = dt * ith;
-    const int64_t t1 = MIN(t0 + dt, total_tasks);
+    int64_t t0 = dt * ith;
+    int64_t t1 = MIN(t0 + dt, total_tasks);
+
+    // Verify: rows are independent across all tokens, so give every thread an equal contiguous range of the
+    // nr * S_v rows (8-row units), crossing head boundaries. E.g. H=32 on 48T: 80..88 rows each, instead of
+    // 128 rows on 32 threads and nothing on the other 16.
+    int64_t row0 = 0;
+    int64_t row1 = 0;
+    if (verify) {
+        const int64_t n_units = nr * S_v / 8;
+        row0 = n_units * ith / nth * 8;
+        row1 = n_units * (ith + 1) / nth * 8;
+        n_splits = 1;
+        t0 = row0 / S_v;
+        t1 = (row1 + S_v - 1) / S_v;
+        if (row0 == row1) {
+            return true;
+        }
+    }
+    // Rows carried through all tokens before moving on. 4 rows is best for K == 1, but with K > 1 it hops between
+    // the snapshot slots every 2 KiB, which slows the non-temporal stores down.
+    const int64_t block_rows = (verify && K > 1) ? 64 : 4;
 
     bool used_nt = false;
-    alignas(64) float tile[4 * 256];
+    alignas(64) float tile[64 * 256];
 
     for (int64_t task = t0; task < t1; ++task) {
         const int64_t ir = task / n_splits;
@@ -16627,8 +16656,8 @@ static bool ggml_compute_forward_gated_delta_net_rowtile_avx512(
 
         const int64_t tile_start = (sp * n_tiles_per_head) / n_splits;
         const int64_t tile_end   = ((sp + 1) * n_tiles_per_head) / n_splits;
-        const int64_t j0 = tile_start * 4;
-        const int64_t j1 = tile_end * 4;
+        const int64_t j0 = verify ? MAX(row0 - ir * S_v, (int64_t) 0) : tile_start * 4;
+        const int64_t j1 = verify ? MIN(row1 - ir * S_v, S_v)         : tile_end * 4;
 
         const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v;
         if (fwd_R_in != nullptr) {
@@ -16758,29 +16787,37 @@ static bool ggml_compute_forward_gated_delta_net_rowtile_avx512(
             continue;
         }
 
-        // Multi-token path (MTP verify n_tokens=2..8 & prefill): j-outer, t-inner in a 2 KiB L1d stack tile!
-        // Precompute expf(g_d(t)[0]) when n_tokens <= 64 to avoid recomputing across 32 tiles per head.
+        // Multi-token path (MTP verify n_tokens=2..8 & prefill): blocks of block_rows rows, all tokens per block, in a stack tile.
+        // Precompute the decay and beta gates when n_tokens <= 64 to avoid recomputing across 32 tiles per head.
         float decay_cache[64];
+        float beta_cache[64];
         const bool use_decay_cache = (n_tokens <= 64);
         if (use_decay_cache) {
             for (int64_t t = 0; t < n_tokens; ++t) {
                 const float * g_d = (const float *)((const char *)src_g->data + iv3 * nbg3 + t * nbg2 + iv1 * nbg1);
                 decay_cache[t] = expf(raw_gates ? ggml_compute_forward_gated_delta_net_cafe5_gate(g_d[0], raw_dt[iv1], raw_a[iv1], iv1 < cafe5_vh) : g_d[0]);
+                const float b = *(const float *)((const char *)src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
+                beta_cache[t] = raw_gates ? 1.0f / (1.0f + expf(-b)) : b;
             }
         }
 
-        for (int64_t j = j0; j < j1; j += 4) {
-            float * tr0 = tile + 0 * S_v;
-            float * tr1 = tile + 1 * S_v;
-            float * tr2 = tile + 2 * S_v;
-            float * tr3 = tile + 3 * S_v;
+        for (int64_t jb = j0; jb < j1; jb += block_rows) {
+            const int64_t jb1 = MIN(jb + block_rows, j1);
 
-            for (int64_t t = 0; t < n_tokens; ++t) {
+            for (int64_t t = 0; t < n_tokens; ++t)
+            for (int64_t j = jb; j < jb1; j += 4) {
+                float * tr0 = tile + (j - jb + 0) * S_v;
+                float * tr1 = tile + (j - jb + 1) * S_v;
+                float * tr2 = tile + (j - jb + 2) * S_v;
+                float * tr3 = tile + (j - jb + 3) * S_v;
+
                 const float * q_d = (const float *)((const char *)src_q->data + iq3 * nbq3 + t * nbq2 + iq1 * nbq1);
                 const float * k_d = (const float *)((const char *)src_k->data + ik3 * nbk3 + t * nbk2 + ik1 * nbk1);
                 const float * v_d = (const float *)((const char *)src_v->data + iv3 * nbv3 + t * nbv2 + iv1 * nbv1);
-                float beta_val = *(const float *)((const char *)src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
-                if (raw_gates) beta_val = 1.0f / (1.0f + expf(-beta_val));
+                float beta_val = use_decay_cache
+                    ? beta_cache[t]
+                    : *(const float *)((const char *)src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
+                if (raw_gates && !use_decay_cache) beta_val = 1.0f / (1.0f + expf(-beta_val));
                 const float decay = use_decay_cache
                     ? decay_cache[t]
                     : expf(raw_gates ? ggml_compute_forward_gated_delta_net_cafe5_gate(*(const float *)((const char *)src_g->data + iv3 * nbg3 + t * nbg2 + iv1 * nbg1), raw_dt[iv1], raw_a[iv1], iv1 < cafe5_vh) : *(const float *)((const char *)src_g->data + iv3 * nbg3 + t * nbg2 + iv1 * nbg1));
