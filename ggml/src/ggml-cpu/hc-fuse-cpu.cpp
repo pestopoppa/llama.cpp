@@ -23,6 +23,7 @@
 static std::atomic<int>       g_cpu_hc_fuse_flag{-1};
 static std::atomic<long long> g_cpu_hc_fuse_hits{0};
 static std::atomic<long long> g_cpu_hc_fuse_barriers{0}; // node-internal barriers taken
+static std::atomic<int>       g_cpu_hc_fuse_last_skips{0};
 static std::atomic<long long> g_cpu_hc_fuse_unsafe{0};   // anchors dropped by rule 2, summed per graph compute
 
 extern "C" void ggml_cpu_set_hc_fuse(int on) {
@@ -42,6 +43,23 @@ static bool ggml_cpu_hc_fuse_enabled(void) {
     return v != 0;
 }
 
+// merged down_inject: SCALE [E,T] -> VIEW [V<E,T] -> SILU, with SCALE elided and recomputed at the SILU anchor
+static std::atomic<int> g_cpu_hc_fuse_merged_flag{-1};
+
+extern "C" void ggml_cpu_set_hc_fuse_merged_scale_silu(int on) {
+    g_cpu_hc_fuse_merged_flag.store(on ? 1 : 0, std::memory_order_relaxed);
+}
+
+static bool ggml_cpu_hc_fuse_merged_enabled(void) {
+    int v = g_cpu_hc_fuse_merged_flag.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char * e = getenv("GGML_CPU_HC_FUSE_MERGED_SCALE_SILU");
+        v = (e == nullptr || e[0] == 0) ? 1 : (atoi(e) != 0);
+        g_cpu_hc_fuse_merged_flag.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
 extern "C" long long ggml_cpu_hc_fuse_count(void) {
     return g_cpu_hc_fuse_hits.load(std::memory_order_relaxed);
 }
@@ -49,6 +67,10 @@ extern "C" long long ggml_cpu_hc_fuse_count(void) {
 // test hooks
 extern "C" long long ggml_cpu_hc_fuse_barrier_count(void) {
     return g_cpu_hc_fuse_barriers.load(std::memory_order_relaxed);
+}
+
+extern "C" int ggml_cpu_hc_fuse_last_skip_count(void) {
+    return g_cpu_hc_fuse_last_skips.load(std::memory_order_relaxed);
 }
 
 extern "C" long long ggml_cpu_hc_fuse_unsafe_count(void) {
@@ -293,6 +315,7 @@ struct hc_fast_planner {
     uint32_t                                           gen      = 0;
     std::vector<int>                                   uses;
     std::vector<uint8_t>                               skip;
+    std::vector<const ggml_tensor *>                   side; // second output written by the anchor at this node
     std::vector<FastAnchor>                            f_anchors;
     std::vector<int>                                   out_skips;
     std::vector<std::pair<int, ggml_cuda_hc_anchor>>   out_anchors;
@@ -317,7 +340,33 @@ struct hc_fast_planner {
         return true;
     }
 
-    void build(const ggml_cgraph * g, bool rms_enabled, int & n_unsafe_out) {
+    // SILU(VIEW(SCALE(x), 0)): may the SCALE be deferred to the SILU node?
+    bool merged_scale_ok(const ggml_cgraph * g, int i_silu, const ggml_tensor * v, int & i_s) const {
+        using namespace ggml_hc_plan_detail;
+        const ggml_tensor * dst = g->nodes[i_silu];
+        const ggml_tensor * s   = v->view_src;
+        const ggml_tensor * x   = s->src[0];
+        float scale, bias;
+        scale_params(s, scale, bias);
+        i_s = find_pos(s);
+        if (i_s < 0 || i_s >= i_silu || skip[i_s] || bias != 0.0f) return false;
+        if (v->src[0] != s || v->view_offs != 0 || s->view_src || !f32c(s) || !f32c(x) || !ggml_are_same_shape(x, s)) return false;
+        if (v->ne[0] >= s->ne[0] || v->ne[1] != s->ne[1] || v->nb[1] != s->nb[1] || s->ne[2] != 1 || s->ne[3] != 1) return false;
+        if (!dst->data || !s->data || !x->data || v->data != s->data) return false;
+        if (overlaps(dst, s) || overlaps(dst, x) || (s->data != x->data && overlaps(s, x))) return false;
+        for (int j = i_s + 1; j < i_silu; ++j) {
+            const ggml_tensor * w = g->nodes[j];
+            if (is_noop(w)) continue;
+            if (w->data && (overlaps(w, s) || overlaps(w, x))) return false;
+            for (int k = 0; k < GGML_MAX_SRC; ++k) {
+                const ggml_tensor * r = w->src[k];
+                if (r && r->data && overlaps(r, s)) return false;
+            }
+        }
+        return true;
+    }
+
+    void build(const ggml_cgraph * g, bool rms_enabled, bool merged_enabled, int & n_unsafe_out) {
         using namespace ggml_hc_plan_detail;
         out_skips.clear();
         out_anchors.clear();
@@ -350,6 +399,7 @@ struct hc_fast_planner {
 
         uses.assign((size_t) nn, 0);
         skip.assign((size_t) nn, 0);
+        side.assign((size_t) nn, nullptr);
         f_anchors.clear();
 
         for (int i = 0; i < nn; ++i) {
@@ -508,10 +558,22 @@ struct hc_fast_planner {
                 } else if (s && s->op == GGML_OP_VIEW && s->view_src && s->view_src->op == GGML_OP_SCALE &&
                            s->type == GGML_TYPE_F32 && s->nb[0] == sizeof(float) && ggml_are_same_shape(s, n) &&
                            n->ne[2] == 1 && n->ne[3] == 1) {
-                    // merged down_inject: the SCALE also feeds *inject, so it must run; SILU only, nothing elided
+                    // merged down_inject: the SCALE also feeds *inject
                     ggml_cuda_hc_anchor an{HC_FUSE_SCALE_SILU};
-                    an.a = s;
-                    add_anchor(i, an, nullptr, 0);
+                    int i_sc = -1;
+                    if (merged_enabled && merged_scale_ok(g, i, s, i_sc)) {
+                        // elide SCALE; the anchor writes all of its rows (an.c) besides SILU's dst
+                        an.a = s->view_src->src[0];
+                        an.c = s->view_src;
+                        scale_params(s->view_src, an.s1, an.b1);
+                        side[i] = s->view_src;
+                        const int ch[1] = { i_sc };
+                        add_anchor(i, an, ch, 1);
+                    } else {
+                        // SCALE runs on its own; SILU only, nothing elided
+                        an.a = s;
+                        add_anchor(i, an, nullptr, 0);
+                    }
                 }
             }
         }
@@ -529,7 +591,8 @@ struct hc_fast_planner {
             const ggml_tensor * dst = g->nodes[fa.dst_idx];
             if (!dst->data) return false;
             const ggml_cuda_hc_anchor & an = fa.an;
-            const ggml_tensor * ins[3] = { an.a, an.b, an.kind == HC_FUSE_RMS_GAMMA ? an.c->src[0] : an.c };
+            const ggml_tensor * ins[3] = { an.a, an.b, 
+                an.kind == HC_FUSE_RMS_GAMMA ? an.c->src[0] : an.kind == HC_FUSE_SCALE_SILU ? nullptr /* an.c is an output */ : an.c };
             const ggml_tensor * same_index_ok =
                 an.kind == HC_FUSE_SCALE_SILU ? an.a :
                 an.kind == HC_FUSE_RMS_GAMMA  ? an.c->src[0] : nullptr;
@@ -549,6 +612,7 @@ struct hc_fast_planner {
                 const int i0 = std::max(fa.chain_start + 1, ip < 0 ? 0 : ip + 1);
                 for (int i = i0; i < fa.dst_idx; ++i) {
                     if (skip[i]) continue;
+                    if (side[i] && side[i] != r && overlaps(side[i], x)) return false;
                     const ggml_tensor * w = g->nodes[i];
                     if (w == r || is_noop(w) || !w->data) continue;
                     if (overlaps(w, x)) {
@@ -572,6 +636,7 @@ struct hc_fast_planner {
                     skip[fa.chain[k]] = 0;
                 }
                 fa.alive = false;
+                side[fa.dst_idx] = nullptr;
                 n_unsafe_out++;
                 changed = true;
             }
@@ -615,7 +680,8 @@ extern "C" void ggml_cpu_hc_fuse_setup(void ** plan_slot, struct ggml_cgraph * g
     std::lock_guard<std::mutex> lock(g_hc_cache_mu);
     auto * cache = &g_hc_cache;
 
-    const uint64_t th = hc_graph_topology_hash(g);
+    const bool     merged = ggml_cpu_hc_fuse_merged_enabled();
+    const uint64_t th     = hc_hash_mix(hc_graph_topology_hash(g), merged);
     int hit_idx = -1;
     for (int i = 0; i < ggml_cpu_hc_cache::MAX_ENTRIES; ++i) {
         if (cache->entries[i].matches(g, th)) {
@@ -637,12 +703,13 @@ extern "C" void ggml_cpu_hc_fuse_setup(void ** plan_slot, struct ggml_cgraph * g
         }
         hit_idx = victim;
         int n_unsafe = 0;
-        cache->planner.build(g, /*rms_enabled=*/true, n_unsafe);
+        cache->planner.build(g, /*rms_enabled=*/true, merged, n_unsafe);
         cache->entries[hit_idx].build_from_fast(g, th, n_unsafe, cache->planner.out_skips, cache->planner.out_anchors);
     }
     cache->last_use[hit_idx] = ++cache->tick;
     ggml_cpu_hc_entry * entry = &cache->entries[hit_idx];
     g_cpu_hc_fuse_unsafe.fetch_add(entry->n_unsafe, std::memory_order_relaxed);
+    g_cpu_hc_fuse_last_skips.store((int) entry->skip_nodes.size(), std::memory_order_relaxed);
     if (entry->anchor_nodes.empty()) {
         return;
     }
@@ -1029,6 +1096,35 @@ void ggml_cpu_hc_fuse_run(
         } break;
 
         case HC_FUSE_SCALE_SILU: {
+            if (an.c != nullptr) {
+                // merged: SCALE [E, T] into its own buffer, then SILU of the [V, T] prefix into dst.
+                // Work unit = one 16-float block of one row: threads read back only what they wrote, and the
+                // SIMD/tail split is the same as for the unfused per-row kernels.
+                const int64_t E     = an.c->ne[0];
+                const int64_t V     = dst->ne[0];
+                const int64_t T     = dst->ne[1];
+                const int64_t nblk  = (E + 15) / 16;
+                const int64_t units = nblk * T;
+                const bool    solo  = E * T <= 1024;
+                const int64_t u0    = solo ? 0                     : (units * ith) / nth;
+                const int64_t u1    = solo ? (ith == 0 ? units : 0) : (units * (ith + 1)) / nth;
+                for (int64_t u = u0; u < u1; ++u) {
+                    const int64_t row = u / nblk;
+                    const int64_t k   = (u % nblk) * 16;
+                    const int     len = (int) std::min<int64_t>(16, E - k);
+                    const float * x_p = (const float *) ((const char *) an.a->data + row * an.a->nb[1]) + k;
+                    float       * s_p = (float *) ((char *) an.c->data + row * an.c->nb[1]) + k;
+                    if (s_p != x_p) {
+                        memcpy(s_p, x_p, (size_t) len * sizeof(float));
+                    }
+                    ggml_vec_scale_f32(len, s_p, an.s1);
+                    if (k < V) {
+                        ggml_vec_silu_f32((int) std::min<int64_t>(len, V - k),
+                                (float *) ((char *) dst->data + row * dst->nb[1]) + k, s_p);
+                    }
+                }
+                break;
+            }
             const int64_t N  = ggml_nelements(dst);
             int64_t i0, i1;
             if (N <= 1024) {

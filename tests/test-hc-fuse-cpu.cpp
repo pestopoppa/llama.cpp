@@ -18,6 +18,9 @@
 extern "C" long long ggml_cpu_hc_fuse_barrier_count(void);
 extern "C" long long ggml_cpu_hc_fuse_unsafe_count(void);
 
+extern "C" void ggml_cpu_set_hc_fuse_merged_scale_silu(int on);
+extern "C" int  ggml_cpu_hc_fuse_last_skip_count(void);
+
 static const int64_t H    = 4;
 static const int64_t N_LO = 64;
 
@@ -305,8 +308,122 @@ static float max_diff(const std::vector<float> & a, const std::vector<float> & b
     return err;
 }
 
+// merged SCALE [260,T] -> VIEW [256,T] -> SILU: bit compare of SILU and of all SCALE rows against unfused.
+// early_reader puts a reader of the SCALE output before the SILU, which must keep the SCALE in the graph.
+static std::vector<float> run_merged(int64_t T, int nth, bool fused, bool early_reader, bool alloc_all_out, long long & hits, int & skipped) {
+    const int64_t V = 256, E = V + H;
+    ggml_cpu_set_hc_fuse(fused ? 1 : 0);
+
+    ggml_init_params ip = { 64 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context * wctx = ggml_init(ip);
+    ggml_context * ctx  = ggml_init(ip);
+    ggml_cgraph  * gf   = ggml_new_graph(ctx);
+
+    ggml_tensor * dummy = ggml_new_tensor_3d(wctx, GGML_TYPE_F32, 16, H, 1);
+    ggml_tensor * x     = ggml_new_tensor_2d(wctx, GGML_TYPE_F32, E, T);
+    ggml_tensor * dmean = ggml_mean_d1(ctx, dummy);
+    ggml_set_output(dmean);
+    ggml_build_forward_expand(gf, dmean);
+
+    // DUP gives the SCALE an allocator-managed input, so in-place reuse can happen
+    ggml_tensor * li  = ggml_scale(ctx, ggml_dup(ctx, x), 0.25f);
+    ggml_tensor * inj = ggml_view_2d(ctx, li, H, T, li->nb[1], ggml_row_size(li->type, V));
+    ggml_tensor * early = nullptr;
+    if (early_reader) {
+        early = ggml_sigmoid(ctx, ggml_cont(ctx, inj));
+        ggml_set_output(early);
+        ggml_build_forward_expand(gf, early);
+    }
+    ggml_tensor * silu = ggml_silu(ctx, ggml_view_2d(ctx, li, V, T, li->nb[1], 0));
+    ggml_set_output(silu);
+    ggml_build_forward_expand(gf, silu);
+    ggml_tensor * late = ggml_cont(ctx, inj);
+    ggml_set_output(late);
+    ggml_build_forward_expand(gf, late);
+    if (alloc_all_out) {
+        ggml_set_output(li);
+    }
+
+    ggml_backend_t be = ggml_backend_cpu_init();
+    ggml_backend_cpu_set_n_threads(be, nth);
+    ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, be);
+    ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be));
+    if (!wbuf || !ggml_gallocr_alloc_graph(galloc, gf)) {
+        fprintf(stderr, "FAIL: alloc\n");
+        exit(2);
+    }
+    std::mt19937 rng(99);
+    std::normal_distribution<float> nd(0.0f, 3.0f);
+    for (ggml_tensor * t : { dummy, x }) {
+        std::vector<float> v((size_t) ggml_nelements(t));
+        for (auto & f : v) f = nd(rng);
+        ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+    }
+
+    const long long h0 = ggml_cpu_hc_fuse_count();
+    if (ggml_backend_graph_compute(be, gf) != GGML_STATUS_SUCCESS) {
+        fprintf(stderr, "FAIL: compute\n");
+        exit(2);
+    }
+    hits = ggml_cpu_hc_fuse_count() - h0;
+    skipped = fused ? ggml_cpu_hc_fuse_last_skip_count() : 0;
+
+    std::vector<float> r;
+    std::vector<ggml_tensor *> outs = { silu, late };
+    if (early) outs.push_back(early);
+    if (alloc_all_out) outs.push_back(li);
+    for (ggml_tensor * t : outs) {
+        const size_t off = r.size();
+        r.resize(off + (size_t) ggml_nelements(t));
+        ggml_backend_tensor_get(t, r.data() + off, 0, ggml_nbytes(t));
+    }
+
+    ggml_gallocr_free(galloc);
+    ggml_backend_buffer_free(wbuf);
+    ggml_free(ctx);
+    ggml_free(wctx);
+    ggml_backend_free(be);
+    return r;
+}
+
+static int test_merged(void) {
+    int fails = 0, cases = 0;
+    long long diff_words = 0;
+    float worst = 0.0f;
+    for (int64_t T : { 1, 3, 4, 16, 512 }) {
+        for (int nth : { 1, 8, 48 }) {
+            for (int variant = 0; variant < 4; ++variant) { // 0 plain, 1 SCALE is output, 2 early reader, 3 env off
+                for (int it = 0; it < 4; ++it) {
+                    long long hits = 0;
+                    int skipped = 0;
+                    ggml_cpu_set_hc_fuse_merged_scale_silu(1);
+                    const auto ref = run_merged(T, nth, false, variant == 2, variant == 1, hits, skipped);
+                    ggml_cpu_set_hc_fuse_merged_scale_silu(variant != 3);
+                    const auto got = run_merged(T, nth, true, variant == 2, variant == 1, hits, skipped);
+                    const int want_skip = variant < 2 ? 1 : 0;
+                    long long d = ref.size() != got.size();
+                    for (size_t i = 0; i < ref.size() && i < got.size(); ++i) {
+                        d += memcmp(&ref[i], &got[i], sizeof(float)) != 0;
+                    }
+                    worst = std::max(worst, max_diff(ref, got));
+                    diff_words += d;
+                    cases++;
+                    if (d != 0 || hits != 1 || skipped != want_skip) {
+                        printf("FAIL merged T=%d nth=%d variant=%d hits=%lld skipped=%d differing=%lld\n",
+                               (int) T, nth, variant, hits, skipped, d);
+                        fails++;
+                    }
+                }
+            }
+        }
+    }
+    ggml_cpu_set_hc_fuse_merged_scale_silu(1);
+    printf("MERGED_SCALE_SILU cases=%d differing_words=%lld max_diff=%.3e fails=%d\n", cases, diff_words, worst, fails);
+    return fails;
+}
+
 int main() {
-    int   fails     = 0;
+    int   fails     = test_merged();
     float worst_all = 0.0f;
     for (bool merged : { false, true }) {
         for (pattern pat : { FULL, COMBINE, MIX_TAIL, RMS_GAMMA, SCALE_SILU }) {
