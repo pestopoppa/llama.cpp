@@ -131,6 +131,9 @@ struct task_params {
 
     json format_logit_bias(const std::vector<llama_logit_bias> & logit_bias) const;
     json to_json(bool only_metrics = false) const;
+
+private:
+    void add_phase_sampling(json & data) const; // HARNESS-PHASE-SAMPLER-SEAM-1: no-op unless enabled
 };
 
 // struct for tracking the state of a task (e.g., for streaming)
@@ -331,6 +334,12 @@ struct result_timings {
 
     // Optional chunk-KV outcome - only included when the request sent kv_chunks (null otherwise)
     json kv_chunks = nullptr;
+
+    // HARNESS-PHASE-SAMPLER-SEAM-1 outcome - only included when the request set a phase temperature
+    bool    phase_enabled     = false;
+    bool    phase_in_think    = false; // phase after the last token
+    int32_t phase_transitions = 0;
+    float   phase_temperature = 0.0f;  // live temperature after the last token
 
     // [KPF-16] cross-slot prefix fork - only included when the fork feature is enabled (fork_enabled)
     bool        fork_enabled  = false;

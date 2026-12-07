@@ -298,6 +298,19 @@ struct common_params_sampling {
     // Default off; set by argv (--rng-poskey on|off) and overridable per request ("rng_poskey"). Env LLAMA_RNG_POSKEY=0 is a kill switch only.
     bool rng_poskey = false;
 
+    // HARNESS-PHASE-SAMPLER-SEAM-1 (default off): separate temperatures inside / outside a <think> block.
+    // < 0 = unset: that phase uses `temp`. Each id list holds alternative single-token ids for one tag;
+    // when empty, common_sampler_init resolves <think> / </think> from the vocab.
+    float                    thinking_temperature = -1.0f;
+    float                    answer_temperature   = -1.0f;
+    std::vector<llama_token> think_open_token_ids;
+    std::vector<llama_token> think_close_token_ids;
+    int32_t                  prompt_in_think      = -1; // -1 = infer from the prompt tokens, 0 = false, 1 = true
+
+    bool has_phase_temperature() const {
+        return thinking_temperature >= 0.0f || answer_temperature >= 0.0f;
+    }
+
     bool has_logit_bias() const {
         return !logit_bias.empty();
     }

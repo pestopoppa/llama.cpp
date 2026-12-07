@@ -11,6 +11,8 @@
 
 #include "ggml.h"
 
+#include "nlohmann/json.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -116,6 +118,51 @@ struct ring_buffer {
     std::vector<T> data;
 };
 
+// HARNESS-PHASE-SAMPLER-SEAM-1: temperature stage whose value can change between samples. It delegates to the stock
+// temp-ext sampler, which is stateless, so replacing the inner sampler changes nothing but the temperature.
+struct mutable_temp_ctx {
+    float delta;
+    float exponent;
+    llama_sampler * inner;
+};
+
+static llama_sampler * mutable_temp_wrap(float delta, float exponent, llama_sampler * inner);
+
+static struct llama_sampler_i mutable_temp_i = {
+    /* .name              = */ [](const llama_sampler *) { return "phase-temp"; },
+    /* .accept            = */ nullptr,
+    /* .apply             = */ [](llama_sampler * smpl, llama_token_data_array * cur_p) {
+        llama_sampler_apply(((mutable_temp_ctx *) smpl->ctx)->inner, cur_p);
+    },
+    /* .reset             = */ nullptr,
+    /* .clone             = */ [](const llama_sampler * smpl) {
+        const auto * ctx = (const mutable_temp_ctx *) smpl->ctx;
+        return mutable_temp_wrap(ctx->delta, ctx->exponent, llama_sampler_clone(ctx->inner));
+    },
+    /* .free              = */ [](llama_sampler * smpl) {
+        auto * ctx = (mutable_temp_ctx *) smpl->ctx;
+        llama_sampler_free(ctx->inner);
+        delete ctx;
+    },
+    /* .backend_init      = */ nullptr,
+    /* .backend_accept    = */ nullptr,
+    /* .backend_apply     = */ nullptr,
+    /* .backend_set_input = */ nullptr,
+};
+
+static llama_sampler * mutable_temp_wrap(float delta, float exponent, llama_sampler * inner) {
+    return llama_sampler_init(&mutable_temp_i, new mutable_temp_ctx { delta, exponent, inner });
+}
+
+struct phase_state {
+    bool        enabled       = false;
+    bool        in_think      = false;
+    bool        switched      = false; // by the last accepted token
+    int32_t     n_transitions = 0;
+    float       temp_request  = 0.0f;  // params.temp as requested (params.temp itself follows the phase)
+    llama_token turn_marker   = LLAMA_TOKEN_NULL;
+};
+
 struct common_sampler {
     common_params_sampling params;
 
@@ -138,12 +185,18 @@ struct common_sampler {
     int fast_greedy_block = 0;
     llama_token_data fast_greedy_cur = {};
 
+    phase_state phase = {};
+
     void reset() {
         prev.clear();
         n_accepted = 0;
 
         llama_sampler_reset(chain);
         speculative_rng.seed(speculative_seed);
+
+        if (phase.enabled) {
+            common_sampler_phase_init(this, {});
+        }
     }
 
     void set_logits(struct llama_context * ctx, int idx) {
@@ -214,8 +267,43 @@ std::string common_params_sampling::print() const {
     return std::string(result);
 }
 
+// id of `text` when the vocab has it as one token, else LLAMA_TOKEN_NULL
+static llama_token phase_resolve_token(const llama_vocab * vocab, const char * text) {
+    if (vocab == nullptr || llama_vocab_type(vocab) == LLAMA_VOCAB_TYPE_NONE) {
+        return LLAMA_TOKEN_NULL;
+    }
+    const auto ids = common_tokenize(vocab, text, false, true);
+    return ids.size() == 1 ? ids[0] : LLAMA_TOKEN_NULL;
+}
+
 struct common_sampler * common_sampler_init(const struct llama_model * model, struct common_params_sampling & params) {
     const llama_vocab * vocab = llama_model_get_vocab(model);
+
+    phase_state phase;
+    if (params.has_phase_temperature()) {
+        phase.enabled      = true;
+        phase.temp_request = params.temp;
+        phase.turn_marker  = phase_resolve_token(vocab, "<|im_start|>");
+
+        const auto resolve = [&](std::vector<llama_token> & ids, const char * tag) {
+            if (!ids.empty()) {
+                return;
+            }
+            const llama_token id = phase_resolve_token(vocab, tag);
+            if (id != LLAMA_TOKEN_NULL) {
+                ids.push_back(id);
+            } else {
+                LOG_WRN("common_sampler_init: phase temperatures: %s is not a single token in this vocab and no ids were given, it will not be detected\n", tag);
+            }
+        };
+        resolve(params.think_open_token_ids,  "<think>");
+        resolve(params.think_close_token_ids, "</think>");
+    }
+
+    const auto init_temp_stage = [&](float delta, float exponent) {
+        auto * smpl = llama_sampler_init_temp_ext(params.temp, delta, exponent);
+        return phase.enabled ? mutable_temp_wrap(delta, exponent, smpl) : smpl;
+    };
 
     llama_sampler_chain_params lparams = llama_sampler_chain_default_params();
 
@@ -390,7 +478,7 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
                     samplers.push_back(llama_sampler_init_typical(params.typ_p, params.min_keep));
                     break;
                 case COMMON_SAMPLER_TYPE_TEMPERATURE:
-                    samplers.push_back(llama_sampler_init_temp_ext(params.temp, params.dynatemp_range, params.dynatemp_exponent));
+                    samplers.push_back(init_temp_stage(params.dynatemp_range, params.dynatemp_exponent));
                     break;
                 case COMMON_SAMPLER_TYPE_INFILL:
                     samplers.push_back(llama_sampler_init_infill(vocab));
@@ -417,10 +505,10 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
             samplers.push_back(params.rng_poskey ? llama_sampler_init_dist_poskey(params.seed) : llama_sampler_init_dist(params.seed));
         }
     } else if (params.mirostat == 1) {
-        samplers.push_back(llama_sampler_init_temp(params.temp));
+        samplers.push_back(phase.enabled ? init_temp_stage(0.0f, 1.0f) : llama_sampler_init_temp(params.temp));
         samplers.push_back(llama_sampler_init_mirostat(llama_vocab_n_tokens(vocab), params.seed, params.mirostat_tau, params.mirostat_eta, 100));
     } else if (params.mirostat == 2) {
-        samplers.push_back(llama_sampler_init_temp(params.temp));
+        samplers.push_back(phase.enabled ? init_temp_stage(0.0f, 1.0f) : llama_sampler_init_temp(params.temp));
         samplers.push_back(llama_sampler_init_mirostat_v2(params.seed, params.mirostat_tau, params.mirostat_eta));
     } else {
         GGML_ASSERT(false && "unknown mirostat version");
@@ -444,6 +532,12 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
 
     if (params.rng_poskey && params.backend_sampling) {
         LOG_WRN("%s: backend sampling does not implement the position-keyed RNG (rng_poskey), disabling backend sampling\n", __func__);
+
+        params.backend_sampling = false;
+    }
+
+    if (phase.enabled && params.backend_sampling) {
+        LOG_WRN("%s: backend sampling is not compatible with phase temperatures, disabling\n", __func__);
 
         params.backend_sampling = false;
     }
@@ -479,6 +573,14 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
             if (!noop) {
                 break;
             }
+        }
+    }
+
+    if (phase.enabled) {
+        result->phase = phase;
+        common_sampler_phase_init(result, {});
+        if (!common_sampler_set_temp(result, result->params.temp)) {
+            LOG_WRN("%s: phase temperatures have no effect: the sampler chain has no temperature stage\n", __func__);
         }
     }
 
@@ -534,6 +636,161 @@ void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, boo
 
     gsmpl->prev.push_back(token);
     gsmpl->n_accepted++;
+
+    if (is_generated) {
+        common_sampler_phase_step(gsmpl, token);
+    }
+}
+
+static bool phase_is_tag(const std::vector<llama_token> & ids, llama_token token) {
+    return std::find(ids.begin(), ids.end(), token) != ids.end();
+}
+
+static void phase_apply_temp(struct common_sampler * gsmpl) {
+    const auto & p = gsmpl->params;
+    const float  t = gsmpl->phase.in_think ? p.thinking_temperature : p.answer_temperature;
+    common_sampler_set_temp(gsmpl, t >= 0.0f ? t : gsmpl->phase.temp_request);
+}
+
+void common_sampler_phase_init(struct common_sampler * gsmpl, const llama_tokens & prompt) {
+    if (!common_sampler_phase_enabled(gsmpl)) {
+        return;
+    }
+
+    auto & phase = gsmpl->phase;
+    const auto & p = gsmpl->params;
+
+    phase.switched      = false;
+    phase.n_transitions = 0;
+    phase.in_think      = p.prompt_in_think == 1;
+
+    if (p.prompt_in_think < 0) {
+        // the last tag of the last turn decides (tags do not nest); no tag = answer
+        for (auto it = prompt.rbegin(); it != prompt.rend(); ++it) {
+            if (*it == LLAMA_TOKEN_NULL) {
+                continue; // media placeholder
+            }
+            if (phase_is_tag(p.think_close_token_ids, *it) || *it == phase.turn_marker) {
+                break;
+            }
+            if (phase_is_tag(p.think_open_token_ids, *it)) {
+                phase.in_think = true;
+                break;
+            }
+        }
+    }
+
+    phase_apply_temp(gsmpl);
+}
+
+bool common_sampler_phase_step(struct common_sampler * gsmpl, llama_token token) {
+    if (!common_sampler_phase_enabled(gsmpl)) {
+        return false;
+    }
+
+    auto & phase = gsmpl->phase;
+
+    phase.switched = phase_is_tag(phase.in_think ? gsmpl->params.think_close_token_ids : gsmpl->params.think_open_token_ids, token);
+    if (phase.switched) {
+        phase.in_think = !phase.in_think;
+        phase.n_transitions++;
+        phase_apply_temp(gsmpl);
+        LOG_DBG("%s: token %d -> %s, temp = %.3f\n", __func__, token, phase.in_think ? "think" : "answer", (double) gsmpl->params.temp);
+    }
+
+    return phase.switched;
+}
+
+bool common_sampler_phase_enabled(const struct common_sampler * gsmpl) {
+    return gsmpl != nullptr && gsmpl->phase.enabled;
+}
+
+bool common_sampler_phase_in_think(const struct common_sampler * gsmpl) {
+    return gsmpl->phase.in_think;
+}
+
+bool common_sampler_phase_switched(const struct common_sampler * gsmpl) {
+    return gsmpl->phase.switched;
+}
+
+int32_t common_sampler_phase_n_transitions(const struct common_sampler * gsmpl) {
+    return gsmpl->phase.n_transitions;
+}
+
+float common_sampler_get_temp(const struct common_sampler * gsmpl) {
+    return gsmpl->params.temp;
+}
+
+bool common_sampler_set_temp(struct common_sampler * gsmpl, float temp) {
+    bool found = false;
+    for (int i = 0; i < llama_sampler_chain_n(gsmpl->chain); i++) {
+        auto * smpl = llama_sampler_chain_get(gsmpl->chain, i);
+        if (smpl->iface != &mutable_temp_i) {
+            continue;
+        }
+        auto * ctx = (mutable_temp_ctx *) smpl->ctx;
+        if (temp != gsmpl->params.temp) {
+            llama_sampler_free(ctx->inner);
+            ctx->inner = llama_sampler_init_temp_ext(temp, ctx->delta, ctx->exponent);
+        }
+        found = true;
+    }
+    if (found) {
+        gsmpl->params.temp = temp; // the greedy fast paths read it
+    }
+    return found;
+}
+
+void common_params_sampling_phase_from_json(struct common_params_sampling & params, const nlohmann::ordered_json & data, int32_t n_vocab) {
+    const auto fail = [](const char * name, const char * what) {
+        throw std::invalid_argument(string_format("Field '%s': %s", name, what));
+    };
+    const auto get = [&](const char * name) -> const nlohmann::ordered_json * {
+        const auto it = data.find(name);
+        return it == data.end() || it->is_null() ? nullptr : &*it;
+    };
+    const auto get_temp = [&](const char * name, float & dst) {
+        if (const auto * v = get(name)) {
+            if (!v->is_number()) {
+                fail(name, "must be a number");
+            }
+            const float t = v->get<float>();
+            if (!std::isfinite(t)) {
+                fail(name, "must be finite");
+            }
+            dst = t < 0.0f ? -1.0f : t;
+        }
+    };
+    const auto get_ids = [&](const char * name, std::vector<llama_token> & dst) {
+        if (const auto * v = get(name)) {
+            if (!v->is_array()) {
+                fail(name, "must be an array of token ids");
+            }
+            std::vector<llama_token> ids;
+            for (const auto & e : *v) {
+                if (!e.is_number_integer() || e.get<int64_t>() < 0 || e.get<int64_t>() >= n_vocab) {
+                    fail(name, "must contain only token ids of the model's vocab");
+                }
+                ids.push_back(e.get<llama_token>());
+            }
+            dst = std::move(ids);
+        }
+    };
+
+    get_temp("thinking_temperature",  params.thinking_temperature);
+    get_temp("answer_temperature",    params.answer_temperature);
+    get_ids ("think_open_token_ids",  params.think_open_token_ids);
+    get_ids ("think_close_token_ids", params.think_close_token_ids);
+
+    if (const auto * v = get("prompt_in_think")) {
+        if (v->is_boolean()) {
+            params.prompt_in_think = v->get<bool>() ? 1 : 0;
+        } else if (v->is_number_integer() && v->get<int64_t>() >= -1 && v->get<int64_t>() <= 1) {
+            params.prompt_in_think = v->get<int32_t>();
+        } else {
+            fail("prompt_in_think", "must be a boolean (or -1 = infer, 0, 1)");
+        }
+    }
 }
 
 void common_sampler_reset(struct common_sampler * gsmpl) {
@@ -545,7 +802,7 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
 }
 
 struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
-    return new common_sampler {
+    auto * result = new common_sampler {
         /* .params  = */ gsmpl->params,
         /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
@@ -558,6 +815,8 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .n_accepted       = */ gsmpl->n_accepted,
         /* .fast_topk_k      = */ gsmpl->fast_topk_k,
     };
+    result->phase = gsmpl->phase;
+    return result;
 }
 
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl) {
@@ -856,6 +1115,11 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
         // nothing past the end of generation is accepted into the slot. A trailing EOG (checkpoint replay
         // draft) is still accepted and followed by the bonus row.
         if (llama_vocab_is_eog(vocab, id) && i + 1 < draft.size()) {
+            break;
+        }
+
+        // phase switch: the remaining draft was proposed for the old phase
+        if (common_sampler_phase_switched(gsmpl)) {
             break;
         }
     }
@@ -1195,6 +1459,11 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_greedy_fast(
         if (llama_vocab_is_eog(vocab, id) && i + 1 < draft.size()) {
             break;
         }
+
+        // phase switch: the remaining draft was proposed for the old phase
+        if (common_sampler_phase_switched(gsmpl)) {
+            break;
+        }
     }
 
     if (i == draft.size()) {
@@ -1332,7 +1601,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(
             out_dists->emplace_back(cur_p->data, cur_p->data + cur_p->size);
         }
 
-        if (acc) {
+        if (acc && !common_sampler_phase_switched(gsmpl)) {
             // SPEC-STALE-1 (philippesic ed1254a): stop at an accepted EOG that is not the last draft token,
             // same as common_sampler_sample_and_accept_n; after the out_dists capture so dists stay aligned
             if (llama_vocab_is_eog(vocab, draft[i]) && i + 1 < draft.size()) {

@@ -35,6 +35,17 @@ json task_params::format_logit_bias(const std::vector<llama_logit_bias> & logit_
     return data;
 }
 
+void task_params::add_phase_sampling(json & data) const {
+    if (!sampling.has_phase_temperature()) {
+        return;
+    }
+    data["thinking_temperature"]  = sampling.thinking_temperature;
+    data["answer_temperature"]    = sampling.answer_temperature;
+    data["think_open_token_ids"]  = sampling.think_open_token_ids;
+    data["think_close_token_ids"] = sampling.think_close_token_ids;
+    data["prompt_in_think"]       = sampling.prompt_in_think < 0 ? json(nullptr) : json(sampling.prompt_in_think == 1);
+}
+
 json task_params::to_json(bool only_metrics) const {
     std::vector<std::string> samplers;
     samplers.reserve(sampling.samplers.size());
@@ -48,7 +59,7 @@ json task_params::to_json(bool only_metrics) const {
     }
 
     if (only_metrics) {
-        return json {
+        json res = {
             {"seed",                      sampling.seed},
             {"temperature",               sampling.temp},
             {"dynatemp_range",            sampling.dynatemp_range},
@@ -95,6 +106,8 @@ json task_params::to_json(bool only_metrics) const {
             {"rng_poskey",                sampling.rng_poskey},
             {"lora",                      lora},
         };
+        add_phase_sampling(res);
+        return res;
     }
 
     auto grammar_triggers = json::array();
@@ -103,7 +116,7 @@ json task_params::to_json(bool only_metrics) const {
         grammar_triggers.push_back(ct.to_json());
     }
 
-    return json {
+    json res = {
         {"seed",                      sampling.seed},
         {"temperature",               sampling.temp},
         {"dynatemp_range",            sampling.dynatemp_range},
@@ -157,6 +170,8 @@ json task_params::to_json(bool only_metrics) const {
         {"rng_poskey",                sampling.rng_poskey},
         {"lora",                      lora},
     };
+    add_phase_sampling(res);
+    return res;
 }
 
 //
@@ -316,6 +331,14 @@ json result_timings::to_json() const {
 
     if (!kv_chunks.is_null()) {
         base["kv_chunks"] = kv_chunks;
+    }
+
+    if (phase_enabled) {
+        base["phase_sampler"] = {
+            {"in_think",    phase_in_think},
+            {"transitions", phase_transitions},
+            {"temperature", phase_temperature},
+        };
     }
 
     if (fork_enabled) {
