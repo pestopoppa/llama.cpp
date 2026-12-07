@@ -1397,6 +1397,25 @@ static inline int ggml_cpu_q8_0_zmm_rows(int nth) {
 #endif
 }
 
+// Narrow Q8_0 MUL_MAT (few rows per thread, or few blocks per row). Decided from the weight shape only, so
+// every thread count and row split runs the same bit-exact kernel. GGML_CPU_Q8_0_NARROW=0 disables it.
+// Defined in arch/x86/quants.c.
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512F__) && defined(__F16C__)
+bool ggml_cpu_q8_0_narrow_enabled(void);
+void ggml_gemv_q8_0_q8_0_narrow_avx512(int n, int nrows, float * GGML_RESTRICT dst, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy);
+#endif
+
+static inline bool ggml_cpu_q8_0_narrow(const struct ggml_compute_params * params, const struct ggml_tensor * src0) {
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512F__) && defined(__F16C__)
+    return src0->type == GGML_TYPE_Q8_0 && !params->use_ref &&
+        (src0->ne[0] <= 512 || src0->ne[1] <= 512) && ggml_cpu_q8_0_narrow_enabled();
+#else
+    GGML_UNUSED(params);
+    GGML_UNUSED(src0);
+    return false;
+#endif
+}
+
 static void ggml_compute_forward_mul_mat_one_chunk(
     const struct ggml_compute_params * params,
     struct ggml_tensor * dst,
@@ -1454,6 +1473,7 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     const int q8_zmm_rows = (type == GGML_TYPE_Q8_0 && num_rows_per_vec_dot == 1 && !params->use_ref &&
         (ir1_end - ir1_start == 1 || ggml_cpu_rowexact_batch(params, ne11)))
         ? ggml_cpu_q8_0_zmm_rows(params->nth) : 0;
+    const bool q8_narrow = q8_zmm_rows > 0 && ggml_cpu_q8_0_narrow(params, src0);
     if (q8_zmm_rows > 0) {
         for (int64_t ir1 = ir1_start; ir1 < ir1_end; ++ir1) {
             const int64_t i13 = (ir1 / (ne12 * ne1));
@@ -1467,7 +1487,10 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                     ? (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size
                     : (i11 * nb11 + i12 * nb12 + i13 * nb13));
             float * dst_col = (float *) ((char *) dst->data + (i11 * nb1 + i12 * nb2 + i13 * nb3));
-            if (q8_zmm_rows == 1) {
+            if (q8_narrow) {
+                ggml_gemv_q8_0_q8_0_narrow_avx512(ne00, (int) (ir0_end - ir0_start), &dst_col[ir0_start],
+                        src0_row + ir0_start * nb01, nb01, src1_col);
+            } else if (q8_zmm_rows == 1) {
                 ggml_gemv_q8_0_q8_0_1row_avx512(ne00, (int) (ir0_end - ir0_start), &dst_col[ir0_start],
                         src0_row + ir0_start * nb01, nb01, src1_col);
             } else if (q8_zmm_rows == 2) {
@@ -1976,6 +1999,10 @@ UseGgmlGemm2:;
     const int64_t dr0 = (nr0 + nchunk0 - 1) / nchunk0;
     const int64_t dr1 = (nr1 + nchunk1 - 1) / nchunk1;
 
+    // Narrow single-column Q8_0: spread the remainder so no thread is left idle (320 rows / 48 threads:
+    // 32x7 + 16x6 instead of 45x7 + 1x5 + 2x0).
+    const bool balanced = nr1 == 1 && ggml_cpu_q8_0_narrow(params, src0);
+
     // The first chunk comes from our thread_id, the rest will get auto-assigned.
     int current_chunk = ith;
 
@@ -1983,8 +2010,8 @@ UseGgmlGemm2:;
         const int64_t ith0 = current_chunk % nchunk0;
         const int64_t ith1 = current_chunk / nchunk0;
 
-        const int64_t ir0_start = dr0 * ith0;
-        const int64_t ir0_end = MIN(ir0_start + dr0, nr0);
+        const int64_t ir0_start = balanced ? (nr0 * ith0) / nchunk0 : dr0 * ith0;
+        const int64_t ir0_end   = balanced ? (nr0 * (ith0 + 1)) / nchunk0 : MIN(ir0_start + dr0, nr0);
 
         const int64_t ir1_start = dr1 * ith1;
         const int64_t ir1_end = MIN(ir1_start + dr1, nr1);

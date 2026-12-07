@@ -299,12 +299,69 @@ static inline float hsum_float_4x4(const __m128 a, const __m128 b, const __m128 
 #endif // __AVX__ || __AVX2__ || __AVX512F__
 #endif // defined(__AVX__) || defined(__AVX2__) || defined(__AVX512F__) || defined(__SSSE3__)
 
+// GGML_CPU_Q8_0_NARROW (default on, =0 restores the previous code): AVX-512 quantize_row_q8_0, balanced
+// row split and the prefetched GEMV for narrow single-column Q8_0 MUL_MAT. Also used by ggml-cpu.c.
+bool ggml_cpu_q8_0_narrow_enabled(void);
+bool ggml_cpu_q8_0_narrow_enabled(void) {
+    static int flag = -1;
+    if (flag < 0) {
+        const char * e = getenv("GGML_CPU_Q8_0_NARROW");
+        flag = (e == NULL || e[0] == '\0' || atoi(e) != 0) ? 1 : 0;
+    }
+    return flag != 0;
+}
+
+#if defined(__AVX512F__) && defined(__AVX512DQ__) && defined(__F16C__)
+// Same bytes as the AVX2 loop in quantize_row_q8_0. The two divisions per block are done 16 blocks at a time.
+static void quantize_row_q8_0_avx512(const float * GGML_RESTRICT x, block_q8_0 * GGML_RESTRICT y, int nb) {
+    const __m512 v127 = _mm512_set1_ps(127.0f);
+    for (int i0 = 0; i0 < nb; i0 += 16) {
+        const int m = nb - i0 < 16 ? nb - i0 : 16;
+        _Alignas(64) float    amax[16] = { 0 };
+        _Alignas(64) float    id[16];
+        _Alignas(32) uint16_t d[16];
+
+        for (int j = 0; j < m; ++j) {
+            const float * xb = x + (size_t) (i0 + j) * QK8_0;
+            const __m512 a = _mm512_max_ps(_mm512_abs_ps(_mm512_loadu_ps(xb)), _mm512_abs_ps(_mm512_loadu_ps(xb + 16)));
+            const __m256 b = _mm256_max_ps(_mm512_castps512_ps256(a), _mm512_extractf32x8_ps(a, 1));
+            __m128 c = _mm_max_ps(_mm256_castps256_ps128(b), _mm256_extractf128_ps(b, 1));
+            c = _mm_max_ps(c, _mm_movehl_ps(c, c));
+            c = _mm_max_ss(c, _mm_movehdup_ps(c));
+            amax[j] = _mm_cvtss_f32(c);
+        }
+
+        const __m512 vmax = _mm512_load_ps(amax);
+        const __mmask16 nz = _mm512_cmp_ps_mask(vmax, _mm512_setzero_ps(), _CMP_NEQ_UQ);
+        _mm512_store_ps(id, _mm512_maskz_div_ps(nz, v127, vmax));
+        _mm256_store_si256((__m256i *) d, _mm512_cvtps_ph(_mm512_div_ps(vmax, v127), _MM_FROUND_TO_NEAREST_INT));
+
+        for (int j = 0; j < m; ++j) {
+            const float * xb = x + (size_t) (i0 + j) * QK8_0;
+            const __m512 mul = _mm512_set1_ps(id[j]);
+            const __m512i q0 = _mm512_cvt_roundps_epi32(_mm512_mul_ps(_mm512_loadu_ps(xb),      mul), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            const __m512i q1 = _mm512_cvt_roundps_epi32(_mm512_mul_ps(_mm512_loadu_ps(xb + 16), mul), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            y[i0 + j].d = d[j];
+            _mm_storeu_si128((__m128i *) (y[i0 + j].qs),      _mm512_cvtsepi32_epi8(q0));
+            _mm_storeu_si128((__m128i *) (y[i0 + j].qs + 16), _mm512_cvtsepi32_epi8(q1));
+        }
+    }
+}
+#endif
+
 void quantize_row_q8_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
     assert(QK8_0 == 32);
     assert(k % QK8_0 == 0);
     const int nb = k / QK8_0;
 
     block_q8_0 * GGML_RESTRICT y = vy;
+
+#if defined(__AVX512F__) && defined(__AVX512DQ__) && defined(__F16C__)
+    if (ggml_cpu_q8_0_narrow_enabled()) {
+        quantize_row_q8_0_avx512(x, y, nb);
+        return;
+    }
+#endif
 
 #if defined(__AVX2__) || defined(__AVX__)
     for (int i = 0; i < nb; i++) {
@@ -2017,6 +2074,60 @@ void ggml_gemv_q8_0_q8_0_1row_avx512(int n, int nrows, float * GGML_RESTRICT dst
     for (int r = 0; r < nrows; ++r) {
         ggml_vec_dot_q8_0_q8_0(n, dst + r, 0, (const char *) vx + (size_t) r * bx, 0, vy, 0, 1);
     }
+}
+
+// Narrow Q8_0 x Q8_0 GEMV (few rows per thread or few blocks per row). Bit-identical to one
+// ggml_vec_dot_q8_0_q8_0 per row, so results do not depend on how rows are split between threads.
+// One sequential stream, prefetched 2 KiB ahead across row boundaries and never past this slice; scales use
+// F16C instead of the 256 KiB lookup table. Multi-row variants were faster on L1/L2-hot weights but slower
+// from DRAM with several threads active.
+void ggml_gemv_q8_0_q8_0_narrow_avx512(int n, int nrows, float * GGML_RESTRICT dst, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy);
+void ggml_gemv_q8_0_q8_0_narrow_avx512(int n, int nrows, float * GGML_RESTRICT dst, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy) {
+    assert(n % QK8_0 == 0);
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512F__) && defined(__F16C__)
+    const int nb = n / QK8_0;
+    const block_q8_0 * GGML_RESTRICT y = (const block_q8_0 *) vy;
+    const size_t  pf_dist = 2048;
+    const size_t  size    = (size_t) nrows * bx;
+    const __m512i zero    = _mm512_setzero_si512();
+
+    for (int r = 0; r < nrows; ++r) {
+        const size_t row = (size_t) r * bx;
+        const block_q8_0 * GGML_RESTRICT x = (const block_q8_0 *) ((const char *) vx + row);
+        __m256 acc = _mm256_setzero_ps();
+        int ib = 0;
+        for (; ib + 1 < nb; ib += 2) {
+            const size_t pf0 = row + (size_t) ib * sizeof(block_q8_0) + pf_dist;
+            const size_t pf1 = pf0 + sizeof(block_q8_0);
+            _mm_prefetch((const char *) vx + (pf0 < size ? pf0 : size - 1), _MM_HINT_T0);
+            _mm_prefetch((const char *) vx + (pf1 < size ? pf1 : size - 1), _MM_HINT_T0);
+
+            const __m512i qx = _mm512_inserti32x8(_mm512_castsi256_si512(
+                    _mm256_loadu_si256((const __m256i *) x[ib].qs)),
+                    _mm256_loadu_si256((const __m256i *) x[ib + 1].qs), 1);
+            const __m512i qy = _mm512_inserti32x8(_mm512_castsi256_si512(
+                    _mm256_loadu_si256((const __m256i *) y[ib].qs)),
+                    _mm256_loadu_si256((const __m256i *) y[ib + 1].qs), 1);
+            const __m512i sy  = _mm512_mask_sub_epi8(qy, _mm512_movepi8_mask(qx), zero, qy);
+            const __m512i dot = _mm512_dpbusd_epi32(zero, _mm512_abs_epi8(qx), sy);
+
+            const __m256 d0 = _mm256_set1_ps(_cvtsh_ss(x[ib].d)     * _cvtsh_ss(y[ib].d));
+            const __m256 d1 = _mm256_set1_ps(_cvtsh_ss(x[ib + 1].d) * _cvtsh_ss(y[ib + 1].d));
+            acc = _mm256_fmadd_ps(d0, _mm256_cvtepi32_ps(_mm512_castsi512_si256(dot)), acc);
+            acc = _mm256_fmadd_ps(d1, _mm256_cvtepi32_ps(_mm512_extracti32x8_epi32(dot, 1)), acc);
+        }
+        if (ib < nb) {
+            const __m256 q = mul_sum_i8_pairs_float(_mm256_loadu_si256((const __m256i *) x[ib].qs),
+                                                    _mm256_loadu_si256((const __m256i *) y[ib].qs));
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(_cvtsh_ss(x[ib].d) * _cvtsh_ss(y[ib].d)), q, acc);
+        }
+        dst[r] = hsum_float_8(acc);
+    }
+#else
+    for (int r = 0; r < nrows; ++r) {
+        ggml_vec_dot_q8_0_q8_0(n, dst + r, 0, (const char *) vx + (size_t) r * bx, 0, vy, 0, 1);
+    }
+#endif
 }
 
 
