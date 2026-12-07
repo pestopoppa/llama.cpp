@@ -179,6 +179,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,   // self-speculative decoding with 3-level n-gram cache
     COMMON_SPECULATIVE_TYPE_DRAFT_TREE,    // DySpec tree drafting (Phase 1a: greedy path via linear verify)
+    COMMON_SPECULATIVE_TYPE_SUFFIX_V5,     // portable longest-suffix cursor drafting
     COMMON_SPECULATIVE_TYPE_COUNT          // number of types, unknown type
 };
 
