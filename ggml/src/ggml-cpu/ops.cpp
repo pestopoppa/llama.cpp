@@ -8107,6 +8107,35 @@ static void ggml_compute_forward_scale_f32(
 
     const size_t nb1 = dst->nb[1];
 
+    // Fewer rows than threads (e.g. 1D): split each row in 64-float blocks (64 == AVX-512
+    // GGML_F32_STEP, so every element takes the same SIMD/tail path as unsplit: bit-identical).
+    if (nr < nth && ggml_nelements(dst) >= 8192) {
+        const int64_t bpr  = (src0->ne[0] + 63) / 64;
+        const int64_t nblk = bpr * nr;
+        const int64_t end  = (nblk * (ith + 1)) / nth;
+
+        for (int64_t blk = (nblk * ith) / nth; blk < end;) {
+            const int64_t i1 = blk / bpr;
+            const int64_t k0 = (blk % bpr) * 64;
+            const int64_t nb = MIN(end - blk, bpr - blk % bpr);
+            const int     n  = (int) MIN(nb * 64, src0->ne[0] - k0);
+
+            float       * y = (float *) ((char *) dst->data  + i1*nb1)  + k0;
+            const float * x = (float *) ((char *) src0->data + i1*nb01) + k0;
+
+            if (b == 0.0f) {
+                if (y != x) {
+                    memcpy(y, x, n * sizeof(float));
+                }
+                ggml_vec_scale_f32(n, y, s);
+            } else {
+                ggml_vec_mad1_f32(n, y, x, s, b);
+            }
+            blk += nb;
+        }
+        return;
+    }
+
     if (b == 0.0f) {
         for (int i1 = ir0; i1 < ir1; i1++) {
             if (dst->data != src0->data) {
