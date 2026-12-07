@@ -32,6 +32,7 @@ static void op_scatter(ggml_tensor * dst, int ith, int nth, void * /*ud*/) {
         for (int64_t v = v0; v < v1; ++v) o[v] = -INFINITY;
         for (int64_t j = 0; j < K; ++j) {
             const int64_t v = ix[j];
+            if (v < 0 || v >= V) continue;
             if (v >= v0 && v < v1) o[v] = l[j];
         }
     }

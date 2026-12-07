@@ -1812,6 +1812,13 @@ extern "C" {
             ggml_opt_epoch_callback   callback_train,
             ggml_opt_epoch_callback   callback_eval);
 
+    // MTP draft-vocabulary context rows (LLAMA_MTP_DRAFT_VOCAB + LLAMA_MTP_DRAFT_VOCAB_CTX), process-global.
+    // No-op when inactive. Must not be called while a draft decode is running.
+    // reset: drop all context rows, then add tokens[0] (anchor) and the most recent other tokens
+    LLAMA_API void llama_mtp_vocab_reset_ctx(const llama_token * tokens, int32_t n_tokens);
+    // add: insert tokens that have no row yet, ring-style (the anchor row is kept)
+    LLAMA_API void llama_mtp_vocab_add_ctx(const llama_token * tokens, int32_t n_tokens);
+
 #ifdef __cplusplus
 }
 #endif
