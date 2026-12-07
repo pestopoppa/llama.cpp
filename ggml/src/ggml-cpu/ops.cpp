@@ -26886,10 +26886,7 @@ static void hc_mixes_pp_rows(const W * w, const float * x, const float * scales,
     for (int c = 0; c < C; ++c) {
         const __m512 vs = _mm512_set1_ps(scales[c]);
         for (int64_t i = 0; i < n; i += 16) {
-            __m512 v = _mm512_mul_ps(_mm512_loadu_ps(x + c * k + i), vs);
-            if constexpr (std::is_same_v<W, ggml_fp16_t>) {
-                v = _mm512_cvtph_ps(_mm512_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
-            }
+            const __m512 v = _mm512_mul_ps(_mm512_loadu_ps(x + c * k + i), vs);
             _mm512_store_ps(xn + c * HC_MIXES_PP_K + i, v);
         }
     }
