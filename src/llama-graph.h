@@ -5,7 +5,14 @@
 #include "llama-hparams.h"
 #include "llama-adapter.h"
 
+#include "ggml.h"
+#include "ggml-backend.h"
+
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 #include <memory>
 #include <set>
@@ -952,6 +959,38 @@ struct llm_graph_fused_node {
     ggml_tensor * tensor;
     int il;
 };
+
+// LLAMA_MTP_VOCAB_TOP_COMPACT (default on, =0 disables): with LLAMA_MTP_DRAFT_VOCAB_TOP=K the MTP draft graph may
+// output compact logits [K, n_outputs] (row index == token id; ids >= K are implicitly -inf), so that argmax and the
+// backend samplers scan K entries and no -inf tail is built in the graph. Only top-k backend samplers are known to be
+// independent of the logits width, any other sampler keeps the padded full-vocab graph.
+static inline bool llama_mtp_vocab_top_compact_ok(const std::map<llama_seq_id, llama_sampler *> & samplers) {
+    const char * e = getenv("LLAMA_MTP_VOCAB_TOP_COMPACT");
+    if (e != nullptr && e[0] == '0') {
+        return false;
+    }
+    for (const auto & [seq_id, chain] : samplers) {
+        for (int i = 0; i < llama_sampler_chain_n(chain); ++i) {
+            if (strcmp(llama_sampler_name(llama_sampler_chain_get(chain, i)), "top-k") != 0) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// copy n_rows of logits into dst [n_vocab, n_rows]; compact tensors (ne[0] < n_vocab) get a -inf tail
+static inline void llama_logits_get_rows(ggml_backend_t backend, const ggml_tensor * t, float * dst, int64_t n_rows, int64_t n_vocab) {
+    if (t->ne[0] >= n_vocab) {
+        ggml_backend_tensor_get_async(backend, t, dst, 0, n_rows*n_vocab*sizeof(float));
+        return;
+    }
+    for (int64_t r = 0; r < n_rows; ++r) {
+        float * row = dst + r*n_vocab;
+        ggml_backend_tensor_get_async(backend, t, row, r*t->nb[1], t->ne[0]*sizeof(float));
+        std::fill(row + t->ne[0], row + n_vocab, -INFINITY);
+    }
+}
 
 class llm_graph_result {
 public:
