@@ -79,8 +79,14 @@ hc_alias_mode hc_alias(const ggml_tensor * dst, const ggml_cuda_hc_anchor & an) 
     using ggml_hc_plan_detail::overlaps;
     const int64_t E = dst->ne[0];
     const int64_t T = dst->ne[2];
+    if (E <= 0 || T <= 0) {
+        return HC_ALIAS_NONE;
+    }
     if (an.kind == HC_FUSE_MIX_TAIL) {
         const int64_t H = ggml_nelements(an.a) / (E * T);
+        if (H <= 0) {
+            return HC_ALIAS_NONE;
+        }
         for (const ggml_tensor * x : { an.a, an.b }) {
             if (overlaps(dst, x) && !(T == 1 && hc_stream_aligned(dst->data, x->data, E, H))) {
                 return HC_ALIAS_STAGE;
@@ -701,6 +707,9 @@ void ggml_cpu_hc_fuse_run(
             const int64_t E = dst->ne[0];
             const int64_t H = dst->ne[1];
             const int64_t T = dst->ne[2];
+            if (E <= 0 || H <= 0 || T <= 0) {
+                break;
+            }
             // Split the (t, e) plane, not the output: a thread owns all H streams of its elements, so bo[e] is
             // loaded once and may live in any stream of dst (T == 1). 16-float bounds avoid false sharing.
             const int64_t N   = E * T;
@@ -801,7 +810,13 @@ void ggml_cpu_hc_fuse_run(
         case HC_FUSE_MIX_TAIL: {
             const int64_t E = dst->ne[0];
             const int64_t T = dst->ne[2];
+            if (E <= 0 || T <= 0) {
+                break;
+            }
             const int64_t H = ggml_nelements(an.a) / (E * T);
+            if (H <= 0) {
+                break;
+            }
             const int64_t N = E * T;
             const int64_t n16 = (N + 15) / 16;
             const int64_t i0 = std::min<int64_t>(N, ((n16 * ith) / nth) * 16);
@@ -882,6 +897,9 @@ void ggml_cpu_hc_fuse_run(
             const int64_t E  = rms->ne[0];
             const int64_t H  = rms->ne[1];
             const int64_t T  = rms->ne[2];
+            if (E <= 0 || H <= 0 || T <= 0) {
+                break;
+            }
             const int64_t nr = H * T;
 
             float eps = 0.0f;
