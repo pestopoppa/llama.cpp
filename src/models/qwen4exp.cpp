@@ -1529,6 +1529,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     cb(k_conv, "k_conv_predelta", il);
     cb(v_conv, "v_conv_predelta", il);
 
+    // separate gate weight: schedule z ahead of the delta net, so its MUL_MAT does not split the output
+    // RMS_NORM -> MUL -> gate -> MUL chain that the CPU backend fuses. Graph order only.
+    if (!model.layers[il].wqkv_z) {
+        ggml_build_forward_expand(gf, z);
+    }
+
     const raw_gate_params raw = { model.layers[il].ssm_a, model.layers[il].ssm_dt };
     ggml_tensor * output = build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il, cafe5 ? &raw : nullptr);
 
