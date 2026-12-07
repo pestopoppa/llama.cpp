@@ -1158,6 +1158,8 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
         params->wsize - (size_t) (wc - base) >= sizeof(std::atomic<int64_t>) &&
         (uintptr_t) wc % alignof(std::atomic<int64_t>) == 0;
     auto * dyn_cursor = reinterpret_cast<std::atomic<int64_t> *>(wc);
+    int32_t * dyn_order = dyn_requested && params->wsize - (size_t) (wc - base) >=
+            64 + (size_t) n_as * sizeof(int32_t) ? reinterpret_cast<int32_t *>(wc + 64) : nullptr;
 
     // v6 stride = n_ids*ids->ne[1]
     if (ith == 0) {
@@ -1183,6 +1185,15 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
             }
             active_experts[0] = na;
         }
+        if (dyn_order) {
+            int n_active = 0;
+            for (int e = 0; e < n_as; ++e) {
+                if (matrix_row_counts[e] > 0) dyn_order[n_active++] = e;
+            }
+            std::sort(dyn_order, dyn_order + n_active, [&](int32_t a, int32_t b) {
+                return matrix_row_counts[a] > matrix_row_counts[b];
+            });
+        }
     }
     ggml_barrier(params->threadpool);
 
@@ -1207,12 +1218,23 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
         if (dyn_ok) {
             // Keep the full token batch: repacking and kernel batching depend on its size.
             const int64_t tile_gran = ((64 + gran - 1) / gran) * gran;
-            const int64_t tile = std::max<int64_t>(tile_gran, (ne01 / 4 / tile_gran) * tile_gran);
+            const int64_t tile = std::max<int64_t>(tile_gran,
+                    (std::min<int64_t>(256, ne01 / 4) / tile_gran) * tile_gran);
             const int64_t tiles = (ne01 + tile - 1) / tile;
+            int n_work_experts = n_iter;
+            if (dyn_order) {
+                if (active_experts) {
+                    n_work_experts = active_experts[0];
+                } else {
+                    n_work_experts = 0;
+                    for (int e = 0; e < n_as; ++e) n_work_experts += matrix_row_counts[e] > 0;
+                }
+            }
             for (;;) {
                 const int64_t work = dyn_cursor->fetch_add(1, std::memory_order_relaxed);
-                if (work >= (int64_t) n_iter * tiles) break;
-                const int cur_a = expert_at((int) (work / tiles));
+                if (work >= (int64_t) n_work_experts * tiles) break;
+                const int expert_index = (int) (work / tiles);
+                const int cur_a = dyn_order ? dyn_order[expert_index] : expert_at(expert_index);
                 const int64_t count = matrix_row_counts[cur_a];
                 if (!count) continue;
                 const int64_t row = (work % tiles) * tile;
