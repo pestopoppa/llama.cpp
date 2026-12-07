@@ -676,9 +676,10 @@ extern "C" bool ggml_iqk_try_mul_mat(const struct ggml_compute_params * params, 
     // Default OFF (GGML_QSPLIT unset).
     const int64_t grain      = (activation_type == GGML_TYPE_Q8_K) ? QK_K : 128;
     const int64_t ngrain_row = (ne10 + grain - 1) / grain;
+    // Default to 6144 activation elements; set to 0 to disable private quantization.
     static const int64_t priv_max_elems = []() -> int64_t {
         const char * s = getenv("GGML_IQK_PRIV_MAX_ELEMS");
-        return (s && *s) ? (int64_t) atoll(s) : 0;
+        return (s && *s) ? (int64_t) atoll(s) : 6144;
     }();
     const bool iqk_priv_small =
         ne13 == 1 && ne12 == 1 && ne11 >= 2 && ne11 <= 4 &&
