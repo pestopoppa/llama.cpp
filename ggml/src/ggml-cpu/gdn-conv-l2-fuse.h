@@ -23,6 +23,9 @@ GGML_BACKEND_API int ggml_cpu_try_fuse_gdn_conv_l2(
         int use_vq,
         int use_vk);
 
+// Single-threaded setup/teardown; GGML_CPU_GDN_CONV_2SRC=0 disables CONCAT/tail elision.
+GGML_BACKEND_API void ggml_cpu_gdn_conv_2src_setup(struct ggml_cgraph * graph, int enable);
+
 // Test/runtime override of the env switch (1 on, 0 off, <0 re-read env).
 GGML_BACKEND_API void ggml_cpu_set_gdn_conv_l2_fuse(int on);
 

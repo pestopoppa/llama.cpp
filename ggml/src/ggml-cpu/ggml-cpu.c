@@ -12173,6 +12173,9 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     } else {
         ggml_cpu_hc_fuse_setup(&threadpool->hc_plan, cgraph);
     }
+    if (!cplan->use_ref && !ggml_cpu_disable_fusion) {
+        ggml_cpu_gdn_conv_2src_setup(cgraph, 1);
+    }
     // Workers rebuild the dispatch flags after all forwarding and fusion setup scans.
     threadpool->dplan = NULL;
     if (ggml_cpu_graph_dispatch_plan_enabled() && !cplan->use_ref && cgraph->n_nodes > 0) {
@@ -12247,6 +12250,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     ggml_cpu_qsa_mask_elide_teardown(threadpool);
     ggml_cpu_ssm_fwd_teardown(threadpool);
     ggml_cpu_gdn_fwd_teardown(threadpool);
+    ggml_cpu_gdn_conv_2src_setup(cgraph, 0);
     ggml_cpu_conv_fwd_teardown(threadpool);
 
     enum ggml_status ret = threadpool->ec;
