@@ -5765,6 +5765,40 @@ static bool ggml_cpu_rms_pad_partials_enabled() {
     return v != 0;
 }
 
+// GGML_CPU_RMS_NORM_OPT (default ON, =0 disables): the fused HC_PRE+RMS_NORM+MUL row path uses the same AVX-512
+// sum-of-squares (and reduction order) as the unfused RMS_NORM row path.
+static bool ggml_cpu_rms_norm_opt_enabled() {
+    static std::atomic<int> cached{-1};
+    return ggml_opt_enabled(cached, "GGML_CPU_RMS_NORM_OPT", true);
+}
+
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+// FP32 products accumulated in FP64
+static inline ggml_float ggml_rms_norm_sumsq_avx512(int64_t n, const float * x) {
+    __m512d a0 = _mm512_setzero_pd(), a1 = a0, a2 = a0, a3 = a0;
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        __m512 v = _mm512_loadu_ps(x + i);
+        __m512 u = _mm512_loadu_ps(x + i + 16);
+        v = _mm512_mul_ps(v, v);
+        u = _mm512_mul_ps(u, u);
+        a0 = _mm512_add_pd(a0, _mm512_cvtps_pd(_mm512_castps512_ps256(v)));
+        a1 = _mm512_add_pd(a1, _mm512_cvtps_pd(_mm512_extractf32x8_ps(v, 1)));
+        a2 = _mm512_add_pd(a2, _mm512_cvtps_pd(_mm512_castps512_ps256(u)));
+        a3 = _mm512_add_pd(a3, _mm512_cvtps_pd(_mm512_extractf32x8_ps(u, 1)));
+    }
+    for (; i + 8 <= n; i += 8) {
+        const __m256 q = _mm256_loadu_ps(x + i);
+        a0 = _mm512_add_pd(a0, _mm512_cvtps_pd(_mm256_mul_ps(q, q)));
+    }
+    ggml_float sum = _mm512_reduce_add_pd(_mm512_add_pd(_mm512_add_pd(a0, a1), _mm512_add_pd(a2, a3)));
+    for (; i < n; ++i) {
+        sum += (ggml_float)(x[i] * x[i]);
+    }
+    return sum;
+}
+#endif
+
 enum ggml_rms_norm_fuse_op {
     GGML_RMS_NORM_FUSE_OP_NONE,
     GGML_RMS_NORM_FUSE_OP_MUL,
@@ -5911,26 +5945,7 @@ static void ggml_compute_forward_rms_norm_f32(
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
         if constexpr (FUSE_OP == GGML_RMS_NORM_FUSE_OP_NONE || FUSE_OP == GGML_RMS_NORM_FUSE_OP_MUL) {
             if (!params->use_ref && ggml_cpu_rms_norm_zmm_enabled()) {
-                __m512d a0 = _mm512_setzero_pd(), a1 = a0, a2 = a0, a3 = a0;
-                int64_t i = 0;
-                for (; i + 32 <= ne00; i += 32) {
-                    __m512 v = _mm512_loadu_ps(x + i);
-                    __m512 u = _mm512_loadu_ps(x + i + 16);
-                    v = _mm512_mul_ps(v, v);
-                    u = _mm512_mul_ps(u, u);
-                    a0 = _mm512_add_pd(a0, _mm512_cvtps_pd(_mm512_castps512_ps256(v)));
-                    a1 = _mm512_add_pd(a1, _mm512_cvtps_pd(_mm512_extractf32x8_ps(v, 1)));
-                    a2 = _mm512_add_pd(a2, _mm512_cvtps_pd(_mm512_castps512_ps256(u)));
-                    a3 = _mm512_add_pd(a3, _mm512_cvtps_pd(_mm512_extractf32x8_ps(u, 1)));
-                }
-                for (; i + 8 <= ne00; i += 8) {
-                    const __m256 q = _mm256_loadu_ps(x + i);
-                    a0 = _mm512_add_pd(a0, _mm512_cvtps_pd(_mm256_mul_ps(q, q)));
-                }
-                ggml_float sum = _mm512_reduce_add_pd(_mm512_add_pd(_mm512_add_pd(a0, a1), _mm512_add_pd(a2, a3)));
-                for (; i < ne00; ++i) {
-                    sum += (ggml_float)(x[i] * x[i]);
-                }
+                const ggml_float sum = ggml_rms_norm_sumsq_avx512(ne00, x);
                 const float mean  = sum/ne00;
                 const float scale = 1.0f/sqrtf(mean + eps);
                 assert(scale > 0.0f);
@@ -24158,6 +24173,23 @@ void ggml_compute_forward_dsv4_hc_pre_rms_norm_mul_fused(
                 (const float *) ((const char *) weights->data + ir * nbw1), y,
                 ir, n_embd, nr_hc, dr_hc, 0, n_embd);
 
+#if defined(__AVX512DQ__)
+        // same reduction order as the unfused RMS_NORM row path
+        if (!params->use_ref && ggml_cpu_rms_norm_zmm_enabled() && ggml_cpu_rms_norm_opt_enabled()) {
+            const float mean  = ggml_rms_norm_sumsq_avx512(ne00, y)/ne00;
+            const float scale = 1.0f/sqrtf(mean + eps);
+            const __m512 vscale = _mm512_set1_ps(scale);
+            int64_t k = 0;
+            for (; k + 16 <= ne00; k += 16) {
+                _mm512_storeu_ps(y + k, _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(y + k), vscale), _mm512_loadu_ps(w + k)));
+            }
+            for (; k < ne00; ++k) {
+                y[k] = y[k] * scale * w[k];
+            }
+            continue;
+        }
+#endif
+
         double sum0 = 0.0, sum1 = 0.0, sum2 = 0.0, sum3 = 0.0;
         double sum4 = 0.0, sum5 = 0.0, sum6 = 0.0, sum7 = 0.0;
         int64_t i00 = 0;
@@ -24197,6 +24229,90 @@ void ggml_compute_forward_dsv4_hc_pre_rms_norm_mul_fused(
 }
 
 // ggml_compute_forward_dsv4_hc_post
+
+#if defined(__AVX512F__)
+// GGML_CPU_DSV4_HC_POST_OPT (default ON, =0 disables): hc == 4 kernel that computes all 4 output streams per
+// 16-float column block, reading x and the 4 residual streams once. All loads of a block precede its stores and
+// threads own disjoint column blocks, so dst may also be exactly the residual.
+static bool ggml_cpu_dsv4_hc_post_opt_enabled() {
+    static std::atomic<int> cached{-1};
+    return ggml_opt_enabled(cached, "GGML_CPU_DSV4_HC_POST_OPT", true);
+}
+
+static void ggml_dsv4_hc_post4_avx512(
+        const ggml_compute_params * params,
+        ggml_tensor * dst, const ggml_tensor * add_a, const ggml_tensor * add_b) {
+    const ggml_tensor * x        = dst->src[0];
+    const ggml_tensor * residual = dst->src[1];
+    const ggml_tensor * post     = dst->src[2];
+    const ggml_tensor * comb     = dst->src[3];
+
+    const int64_t n_embd   = x->ne[0];
+    const int64_t n_tokens = x->ne[1];
+
+    // split on per-token 16-float blocks: no cache line is shared between threads and the result does not depend on nth
+    const int64_t nb  = (n_embd + 15) / 16;
+    const int64_t ib0 = (nb * n_tokens * params->ith) / params->nth;
+    const int64_t ib1 = (nb * n_tokens * (params->ith + 1)) / params->nth;
+
+    for (int64_t ib = ib0; ib < ib1; ) {
+        const int64_t it     = ib / nb;
+        const int64_t b0     = ib - it * nb;
+        const int64_t b1     = MIN(nb, b0 + (ib1 - ib));
+        const int64_t i0_end = MIN(n_embd, b1 * 16);
+        ib += b1 - b0;
+
+        const float * xa = (const float *) ((const char *) (add_a ? add_a : x)->data + it * (add_a ? add_a : x)->nb[1]);
+        const float * xb = add_a ? (const float *) ((const char *) add_b->data + it * add_b->nb[1]) : nullptr;
+
+        const float * r[4];
+        float       * d[4];
+        float  pv[4], c[4][4]; // c[idst][isrc]
+        __m512 vp[4], vc[4][4];
+        for (int k = 0; k < 4; ++k) {
+            r[k]  = (const float *) ((const char *) residual->data + k * residual->nb[1] + it * residual->nb[2]);
+            d[k]  = (float *)       ((char *)       dst->data      + k * dst->nb[1]      + it * dst->nb[2]);
+            pv[k] = *(const float *) ((const char *) post->data + k * post->nb[0] + it * post->nb[1]);
+            vp[k] = _mm512_set1_ps(pv[k]);
+            for (int j = 0; j < 4; ++j) {
+                c[k][j]  = *(const float *) ((const char *) comb->data + k * comb->nb[0] + j * comb->nb[1] + it * comb->nb[2]);
+                vc[k][j] = _mm512_set1_ps(c[k][j]);
+            }
+        }
+
+        int64_t i0 = b0 * 16;
+        for (; i0 + 16 <= i0_end; i0 += 16) {
+            __m512 vx = _mm512_loadu_ps(xa + i0);
+            if (xb) {
+                vx = _mm512_add_ps(vx, _mm512_loadu_ps(xb + i0));
+            }
+            const __m512 r0 = _mm512_loadu_ps(r[0] + i0);
+            const __m512 r1 = _mm512_loadu_ps(r[1] + i0);
+            const __m512 r2 = _mm512_loadu_ps(r[2] + i0);
+            const __m512 r3 = _mm512_loadu_ps(r[3] + i0);
+            __m512 acc[4];
+            for (int k = 0; k < 4; ++k) {
+                acc[k] = _mm512_mul_ps(vx, vp[k]);
+                acc[k] = _mm512_fmadd_ps(r0, vc[k][0], acc[k]);
+                acc[k] = _mm512_fmadd_ps(r1, vc[k][1], acc[k]);
+                acc[k] = _mm512_fmadd_ps(r2, vc[k][2], acc[k]);
+                acc[k] = _mm512_fmadd_ps(r3, vc[k][3], acc[k]);
+            }
+            _mm512_storeu_ps(d[0] + i0, acc[0]);
+            _mm512_storeu_ps(d[1] + i0, acc[1]);
+            _mm512_storeu_ps(d[2] + i0, acc[2]);
+            _mm512_storeu_ps(d[3] + i0, acc[3]);
+        }
+        for (; i0 < i0_end; ++i0) {
+            const float xv = xb ? xa[i0] + xb[i0] : xa[i0];
+            const float r0 = r[0][i0], r1 = r[1][i0], r2 = r[2][i0], r3 = r[3][i0];
+            for (int k = 0; k < 4; ++k) {
+                d[k][i0] = xv * pv[k] + r0 * c[k][0] + r1 * c[k][1] + r2 * c[k][2] + r3 * c[k][3];
+            }
+        }
+    }
+}
+#endif
 
 static void ggml_compute_forward_dsv4_hc_post_f32(
         const ggml_compute_params * params,
@@ -24242,6 +24358,15 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
     const int64_t ir1 = MIN(ir0 + dr, nr);
 
     const bool contiguous = (nbx0 == sizeof(float) && nbr0 == sizeof(float) && nbd0 == sizeof(float));
+#if defined(__AVX512F__)
+    if (contiguous && hc == 4 && !params->use_ref && ggml_cpu_dsv4_hc_post_opt_enabled() &&
+            ((dst->data == residual->data && nbd1 == nbr1 && nbd2 == nbr2) || ggml_disjoint(dst, residual)) &&
+            (add_a ? ggml_disjoint(dst, add_a) && ggml_disjoint(dst, add_b) : ggml_disjoint(dst, x)) &&
+            ggml_disjoint(dst, post) && ggml_disjoint(dst, comb)) {
+        ggml_dsv4_hc_post4_avx512(params, dst, add_a, add_b);
+        return;
+    }
+#endif
     if (contiguous) {
         int64_t ir = ir0;
         while (ir < ir1) {
