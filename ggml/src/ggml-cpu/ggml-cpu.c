@@ -1737,6 +1737,117 @@ long long ggml_cpu_router_bf16_count(void) {
     return atomic_load_explicit(&ggml_cpu_router_bf16_hits, memory_order_relaxed);
 }
 
+// Narrow-M large-K F32 x F32 MUL_MAT: split K over the whole team instead of the (few) rows.
+// GGML_CPU_F32_KSPLIT_MM, default ON, =0 disables. Each (row, col) dot has its own accumulator
+// and the same order for any ne01/ne11, so batched columns stay bit-equal to ne11 == 1 (rowexact).
+#define GGML_CPU_F32_KSPLIT_SLOT 128 // floats per thread: 16 rows * 8 cols
+
+static bool ggml_cpu_f32_ksplit_shape(const struct ggml_tensor * dst, int nth) {
+#if defined(__AVX512F__)
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char * e = getenv("GGML_CPU_F32_KSPLIT_MM");
+        enabled = (e == NULL || atoi(e) != 0) ? 1 : 0;
+    }
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+    return enabled && nth >= 8 &&
+        src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        src0->ne[0] >= 2048 && src0->ne[1] <= 16 && src1->ne[1] <= 8 &&
+        src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1);
+#else
+    GGML_UNUSED(dst);
+    GGML_UNUSED(nth);
+    return false;
+#endif
+}
+
+#if defined(__AVX512F__)
+// nr (1 or 2) rows x nc (<= 8) cols over [k0, k1); out is [row][8]
+static inline __attribute__((always_inline)) void ggml_cpu_f32_ksplit_kernel(
+        const int nr, const int nc, const float * a, const float * b, int64_t K,
+        int64_t k0, int64_t k1, float * out) {
+    __m512 acc[2][8];
+    for (int r = 0; r < nr; r++) {
+        for (int c = 0; c < nc; c++) {
+            acc[r][c] = _mm512_setzero_ps();
+        }
+    }
+    for (int64_t k = k0; k < k1; k += 16) {
+        const __mmask16 m = k1 - k >= 16 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << (k1 - k)) - 1);
+        __m512 va[2];
+        for (int r = 0; r < nr; r++) {
+            va[r] = _mm512_maskz_loadu_ps(m, a + r*K + k);
+        }
+        for (int c = 0; c < nc; c++) {
+            const __m512 vb = _mm512_maskz_loadu_ps(m, b + c*K + k);
+            for (int r = 0; r < nr; r++) {
+                acc[r][c] = _mm512_fmadd_ps(va[r], vb, acc[r][c]);
+            }
+        }
+    }
+    for (int r = 0; r < nr; r++) {
+        for (int c = 0; c < nc; c++) {
+            out[r*8 + c] = _mm512_reduce_add_ps(acc[r][c]);
+        }
+    }
+}
+
+static void ggml_cpu_f32_ksplit_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+
+    const int64_t K   = src0->ne[0];
+    const int     nr0 = (int) src0->ne[1];
+    const int     nr1 = (int) src1->ne[1];
+    const int     ith = params->ith;
+    const int     nth = params->nth;
+
+    const int64_t nblk = (K + 15) / 16;
+    const int64_t k0   = ((nblk * ith) / nth) * 16;
+    const int64_t k1   = MIN(((nblk * (ith + 1)) / nth) * 16, K);
+
+    const float * a = (const float *) src0->data;
+    const float * b = (const float *) src1->data;
+    float * partials = (float *) params->wdata;
+    float * slot     = partials + (size_t) ith * GGML_CPU_F32_KSPLIT_SLOT;
+
+    #define KSPLIT_CASE(NC)                                                                          \
+        case NC: {                                                                                   \
+            int r = 0;                                                                               \
+            for (; r + 2 <= nr0; r += 2) {                                                           \
+                ggml_cpu_f32_ksplit_kernel(2, NC, a + r*K, b, K, k0, k1, slot + r*8);                \
+            }                                                                                        \
+            if (r < nr0) {                                                                           \
+                ggml_cpu_f32_ksplit_kernel(1, NC, a + r*K, b, K, k0, k1, slot + r*8);                \
+            }                                                                                        \
+        } break;
+
+    switch (nr1) {
+        KSPLIT_CASE(1) KSPLIT_CASE(2) KSPLIT_CASE(3) KSPLIT_CASE(4)
+        KSPLIT_CASE(5) KSPLIT_CASE(6) KSPLIT_CASE(7) KSPLIT_CASE(8)
+        default: GGML_ABORT("fatal error");
+    }
+    #undef KSPLIT_CASE
+
+    ggml_barrier(params->threadpool);
+
+    if (ith == 0) {
+        for (int c = 0; c < nr1; c++) {
+            float * out = (float *) ((char *) dst->data + c*dst->nb[1]);
+            for (int r = 0; r < nr0; r++) {
+                float sum = 0.0f;
+                for (int t = 0; t < nth; t++) {
+                    sum += partials[(size_t) t * GGML_CPU_F32_KSPLIT_SLOT + r*8 + c];
+                }
+                out[r] = sum;
+            }
+        }
+    }
+}
+#endif
+
 void ggml_compute_forward_mul_mat(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -1784,6 +1895,15 @@ void ggml_compute_forward_mul_mat(
 
 #ifdef GGML_CPU_PROF
     const int64_t mm_t0 = ggml_cpu_prof_mm_enabled() ? ggml_time_us() : 0;
+#endif
+
+#if defined(__AVX512F__)
+    // must run before the row-split fast paths below, which leave all but ne01 threads idle
+    if (!params->use_ref && ggml_cpu_f32_ksplit_shape(dst, nth) &&
+            params->wsize >= (size_t) nth * GGML_CPU_F32_KSPLIT_SLOT * sizeof(float)) {
+        ggml_cpu_f32_ksplit_mul_mat(params, dst);
+        return;
+    }
 #endif
 
     // DS41F #35h: AVX-512 multi-column F32 and K-split F16 MUL_MAT fast paths
@@ -3942,8 +4062,11 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
             } break;
         case GGML_OP_SCALE:
             {
-                // Wave10: ggml_compute_forward_scale_f32 partitions rows across nth threads
-                n_tasks = (ggml_nrows(node->src[0]) > 1 && ggml_nelements(node) >= 16384) ? n_threads : 1;
+                // Wave10: ggml_compute_forward_scale_f32 partitions rows across nth threads,
+                // or elements within rows when there are fewer rows than threads
+                n_tasks = (ggml_nrows(node->src[0]) > 1 && ggml_nelements(node) >= 16384) ||
+                          (ggml_is_contiguous(node) && ggml_is_contiguous(node->src[0]) &&
+                           ggml_nrows(node->src[0]) < n_threads && ggml_nelements(node) >= 8192) ? n_threads : 1;
             } break;
         case GGML_OP_SET:
         case GGML_OP_RESHAPE:
@@ -4475,6 +4598,9 @@ struct ggml_cplan ggml_graph_plan(
                             if (node->src[1]->ne[1]*node->src[1]->ne[2]*node->src[1]->ne[3] == 1) {
                                 cur *= n_tasks;
                             }
+                        }
+                        if (ggml_cpu_f32_ksplit_shape(node, n_tasks)) {
+                            cur = MAX(cur, (size_t) n_tasks * GGML_CPU_F32_KSPLIT_SLOT * sizeof(float));
                         }
                         if (node->src[0]->type == GGML_TYPE_F16 && node->src[1]->type == GGML_TYPE_F32 &&
                                 node->src[0]->ne[1] < n_tasks && node->src[1]->ne[1] <= 32) {
