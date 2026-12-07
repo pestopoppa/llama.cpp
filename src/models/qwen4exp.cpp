@@ -14,7 +14,10 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdio>
 #include <cstdlib>
+#include <mutex>
+#include <string>
 
 // WAVE 17A: schedule only single-token siblings; backend validates types/layouts.
 static bool q8mf_quad_w17a_graph_on() {
@@ -609,8 +612,27 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
 
     auto * inp_attn = build_attn_inp_kv();
 
-    // PR #33778 (0a069810): one RMS over the full hc*n_embd trunk residual before stream split
-    ggml_tensor * h_norm = ggml_rms_norm(ctx0, h_in, hparams.f_norm_rms_eps);
+    // PR #33778 (0a069810) is model-gated (QWEN4-MTP-HNORM-AB-1): global hc*n_embd RMS helps Qwen4-35B-A3B but
+    // hurts Qwen3.8-Flash-Next, which needs per-stream n_embd RMS. LLAMA_QWEN4_MTP_HNORM_GLOBAL=1|0|auto overrides.
+    const char * hnorm_env = getenv("LLAMA_QWEN4_MTP_HNORM_GLOBAL");
+    bool hnorm_global = !(hparams.n_embd == 2560 ||
+            model.name.find("3.8")        != std::string::npos ||
+            model.name.find("Flash-Next") != std::string::npos);
+    if (hnorm_env && std::string(hnorm_env) == "1") {
+        hnorm_global = true;
+    } else if (hnorm_env && std::string(hnorm_env) == "0") {
+        hnorm_global = false;
+    }
+
+    static std::once_flag hnorm_log_once;
+    std::call_once(hnorm_log_once, [&]() {
+        fprintf(stderr, "[qwen4exp-mtp] INFO: hnorm mode=%s (n_embd=%u, n_layer=%u, model=%s)\n",
+                hnorm_global ? "global" : "per-stream", hparams.n_embd, hparams.n_layer(), model.name.c_str());
+    });
+
+    ggml_tensor * h_norm = hnorm_global
+            ? ggml_rms_norm(ctx0, h_in, hparams.f_norm_rms_eps)
+            : ggml_reshape_2d(ctx0, ggml_rms_norm(ctx0, h_state, hparams.f_norm_rms_eps), hc_dim, n_tokens);
     h_norm = ggml_mul(ctx0, h_norm, layer.nextn.hnorm);
     h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
     cb(h_norm, "mtp_hnorm", il);
