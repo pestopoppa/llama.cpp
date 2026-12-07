@@ -5732,7 +5732,8 @@ static bool ggml_cpu_fuse_expf_avx512_enabled() {
     int v = cached.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_FUSE_EXPF_AVX512");
-        v = (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
+        // Default OFF (=1 enables fast approx sigmoid) so fused MUL_SIGMOID_MUL stays bit-exact with unfused expf.
+        v = (e != nullptr && atoi(e) != 0) ? 1 : 0;
         cached.store(v, std::memory_order_relaxed);
     }
     return v != 0;
