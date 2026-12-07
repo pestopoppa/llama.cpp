@@ -1464,6 +1464,11 @@ static inline void ggml_mul_mat_chunk_plan(
     *nchunk1 = c1;
 }
 
+// GGML_CPU_D1_MAX_K: widest single-row src1 (in elements) that D1 quantizes privately on every
+// thread. Wider rows are quantized once, split by K across the team into shared wdata, at the cost
+// of one ggml_barrier. 0 = always share, a huge value = always private. Bit-identical either way.
+static int64_t ggml_cpu_d1_max_k = 4096; // set once in ggml_cpu_init(), read-only after
+
 static inline bool ggml_cpu_rowexact_batch(const struct ggml_compute_params * params, int64_t ne11);
 
 // Zen5 AVX-512 VNNI Q8_0 GEMV gate:
@@ -2212,6 +2217,9 @@ UseGgmlGemm1:;
     // the first chunk), so the fast path additionally requires nth >= nchunk0*nchunk1 —
     // then the counter is provably dead and needs no initialisation. Bit-exactness: same
     // from_float over the same whole row, same chunk plan, same vec_dot call order.
+    //
+    // Rows wider than GGML_CPU_D1_MAX_K take the shared path instead: there nth full reads of
+    // the F32 row can cost more than the barrier. No conversion needed -> always barrier-free.
     const int64_t src1_nrows_total = ne11*ne12*ne13;
 
     int64_t nchunk0 = 0, nchunk1 = 0;
@@ -2230,7 +2238,8 @@ UseGgmlGemm1:;
         src1_nrows_total == 1 &&
         nth >= nchunk0*nchunk1 &&
         (src1->type == vec_dot_type ||
-         params->wsize >= (size_t) nth * ggml_row_size(vec_dot_type, ne10));
+         ((nth == 1 || ne10 <= ggml_cpu_d1_max_k) &&
+          params->wsize >= (size_t) nth * ggml_row_size(vec_dot_type, ne10)));
 
     const void * src1_wdata = params->wdata;
     bool sib_quantized = false;   // OPT-4: this thread's private slice holds from_float(src1)
@@ -2277,9 +2286,13 @@ UseGgmlGemm1:;
         const int64_t bs = ggml_blck_size(vec_dot_type);
         const int64_t blocks_per_row = ne10 / bs;
         const int64_t nblocks = src1_nrows_total * blocks_per_row;
-        const int64_t block_end = ((ith + 1) * nblocks) / nth;
+        // A wide single row of an unblocked type (BF16, F16) is split in 32-element units, so slices
+        // stay SIMD-sized and BF16/F16 slices do not share output cache lines.
+        const int64_t grain = (src1_nrows_total == 1 && ne10 >= 1024 && bs < 32) ? 32 / bs : 1;
+        const int64_t ngrains = (nblocks + grain - 1) / grain;
+        const int64_t block_end = MIN((((ith + 1) * ngrains) / nth) * grain, nblocks);
 
-        for (int64_t block = (ith * nblocks) / nth; block < block_end;) {
+        for (int64_t block = ((ith * ngrains) / nth) * grain; block < block_end;) {
             const int64_t row = block / blocks_per_row;
             const int64_t i11 = row % ne11;
             const int64_t i12 = (row / ne11) % ne12;
@@ -12513,6 +12526,13 @@ void ggml_cpu_init(void) {
             const char * env = getenv("GGML_CPU_DEP_BARRIER_ELIDE_STATS");
             if (env != NULL && atoi(env) == 1) {
                 atexit(ggml_cpu_dbe_atexit);
+            }
+        }
+
+        {
+            const char * env = getenv("GGML_CPU_D1_MAX_K");
+            if (env != NULL && *env != '\0') {
+                ggml_cpu_d1_max_k = atoll(env);
             }
         }
 
