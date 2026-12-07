@@ -9675,6 +9675,28 @@ static int ggml_cpu_gemma4_post_match(const struct ggml_cgraph * cgraph, int nod
     return k - node_n;
 }
 
+// GGML_CPU_HC_MIXES_NORM_PP (default ON, =0 disables): extends the hc_mixes RMS_NORM -> MUL_MAT fusion to
+// prompt batches (33..4096 tokens) with a token-parallel kernel for F16/F32 weights.
+static bool ggml_cpu_hc_mixes_norm_pp_ok(
+        const struct ggml_tensor * x, const struct ggml_tensor * w, const struct ggml_tensor * mm) {
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    static atomic_int enabled = ATOMIC_VAR_INIT(-1);
+    int on = atomic_load_explicit(&enabled, memory_order_relaxed);
+    if (on < 0) {
+        const char * env = getenv("GGML_CPU_HC_MIXES_NORM_PP");
+        on = (env == NULL || strcmp(env, "0") != 0);
+        atomic_store_explicit(&enabled, on, memory_order_relaxed);
+    }
+    return on && x->ne[1] > 32 && x->ne[1] <= 4096 && x->ne[0] % 16 == 0 &&
+        (w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_F32) && !ggml_cpu_node_conv_skipped(mm);
+#else
+    GGML_UNUSED(x);
+    GGML_UNUSED(w);
+    GGML_UNUSED(mm);
+    return false;
+#endif
+}
+
 static int ggml_cpu_try_fuse_ops(
         const struct ggml_cgraph * cgraph,
         const int node_n,
@@ -9808,7 +9830,7 @@ static int ggml_cpu_try_fuse_ops(
                  w->type == GGML_TYPE_BF16 || w->type == GGML_TYPE_Q8_0) &&
                 ggml_is_contiguous(x) && ggml_is_contiguous(node) && ggml_is_contiguous(w) && ggml_is_contiguous(mm) &&
                 ggml_are_same_shape(x, node) && x->ne[0] == w->ne[0] &&
-                x->ne[0] > 0 && x->ne[1] > 0 && x->ne[1] <= 32 &&
+                x->ne[0] > 0 && x->ne[1] > 0 && (x->ne[1] <= 32 || ggml_cpu_hc_mixes_norm_pp_ok(x, w, mm)) &&
                 x->ne[2] == 1 && x->ne[3] == 1 && w->ne[2] == 1 && w->ne[3] == 1 &&
                 w->ne[1] > 0 && w->ne[1] <= 64 &&
                 ggml_get_op_params_i32(mm, 0) == GGML_PREC_DEFAULT && ggml_get_op_params_i32(mm, 1) == 0 &&

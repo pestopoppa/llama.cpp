@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
+#include <type_traits>
 #include <vector>
 
 // INF-70 WRAP-8: GGML_STATIC_CHUNKS=1 gives the FA_EXT prefill and GATED_DELTA_NET chunkers one static chunk per
@@ -26838,8 +26839,164 @@ bool ggml_cpu_hc_mixes_norm_fuse_enabled(void) {
     return value == 1;
 }
 
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+// Prompt-sized hc_mixes (nt > 32): RMS_NORM(x) -> W * x_norm, split by token, without writing x_norm.
+// x is normalized one k block at a time into an L1 buffer. For F16 weights the block is also rounded to F16,
+// as MUL_MAT does with its src1, so that fused and unfused graphs agree.
+static constexpr int HC_MIXES_PP_MR     = 6;    // weight rows per register tile
+static constexpr int HC_MIXES_PP_NR     = 4;    // tokens per register tile
+static constexpr int HC_MIXES_PP_TOKENS = 8;    // 8 x 80 KB: x stays in L2 between the RMS pass and the dots
+static constexpr int HC_MIXES_PP_K      = 1024; // 24 x 2 KB of F16 weights per block, reused by all tokens of the tile
+static constexpr int HC_MIXES_PP_ROWS   = 64;   // max weight rows, enforced by the matcher
+
+template <int R, int C, typename W>
+static void hc_mixes_pp_kernel(const W * w, const float * xn, int64_t k, int64_t n, __m512 * acc) {
+    __m512 a[R][C];
+    for (int r = 0; r < R; ++r) {
+        for (int c = 0; c < C; ++c) {
+            a[r][c] = acc[c * HC_MIXES_PP_ROWS + r];
+        }
+    }
+    for (int64_t i = 0; i < n; i += 16) {
+        __m512 vw[R];
+        for (int r = 0; r < R; ++r) {
+            if constexpr (std::is_same_v<W, ggml_fp16_t>) {
+                vw[r] = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (w + r * k + i)));
+            } else {
+                vw[r] = _mm512_loadu_ps(w + r * k + i);
+            }
+        }
+        for (int c = 0; c < C; ++c) {
+            const __m512 vx = _mm512_load_ps(xn + c * HC_MIXES_PP_K + i);
+            for (int r = 0; r < R; ++r) {
+                a[r][c] = _mm512_fmadd_ps(vw[r], vx, a[r][c]);
+            }
+        }
+    }
+    for (int r = 0; r < R; ++r) {
+        for (int c = 0; c < C; ++c) {
+            acc[c * HC_MIXES_PP_ROWS + r] = a[r][c];
+        }
+    }
+}
+
+template <int C, typename W>
+static void hc_mixes_pp_rows(const W * w, const float * x, const float * scales, int64_t k, int64_t n, int64_t m, __m512 * acc) {
+    alignas(64) float xn[C * HC_MIXES_PP_K];
+    for (int c = 0; c < C; ++c) {
+        const __m512 vs = _mm512_set1_ps(scales[c]);
+        for (int64_t i = 0; i < n; i += 16) {
+            __m512 v = _mm512_mul_ps(_mm512_loadu_ps(x + c * k + i), vs);
+            if constexpr (std::is_same_v<W, ggml_fp16_t>) {
+                v = _mm512_cvtph_ps(_mm512_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+            }
+            _mm512_store_ps(xn + c * HC_MIXES_PP_K + i, v);
+        }
+    }
+    int64_t r = 0;
+    for (; r + HC_MIXES_PP_MR <= m; r += HC_MIXES_PP_MR) {
+        hc_mixes_pp_kernel<HC_MIXES_PP_MR, C>(w + r * k, xn, k, n, acc + r);
+    }
+    switch (m - r) {
+        case 5: hc_mixes_pp_kernel<5, C>(w + r * k, xn, k, n, acc + r); break;
+        case 4: hc_mixes_pp_kernel<4, C>(w + r * k, xn, k, n, acc + r); break;
+        case 3: hc_mixes_pp_kernel<3, C>(w + r * k, xn, k, n, acc + r); break;
+        case 2: hc_mixes_pp_kernel<2, C>(w + r * k, xn, k, n, acc + r); break;
+        case 1: hc_mixes_pp_kernel<1, C>(w + r * k, xn, k, n, acc + r); break;
+        default: break;
+    }
+}
+
+// Same products, accumulators and reduction order as the AVX-512 row path of ggml_compute_forward_rms_norm_f32.
+static float hc_mixes_pp_rms_scale(const float * x, int64_t k, float eps) {
+    __m512d a0 = _mm512_setzero_pd(), a1 = a0, a2 = a0, a3 = a0;
+    int64_t i = 0;
+    for (; i + 32 <= k; i += 32) {
+        __m512 v = _mm512_loadu_ps(x + i);
+        __m512 u = _mm512_loadu_ps(x + i + 16);
+        v = _mm512_mul_ps(v, v);
+        u = _mm512_mul_ps(u, u);
+        a0 = _mm512_add_pd(a0, _mm512_cvtps_pd(_mm512_castps512_ps256(v)));
+        a1 = _mm512_add_pd(a1, _mm512_cvtps_pd(_mm512_extractf32x8_ps(v, 1)));
+        a2 = _mm512_add_pd(a2, _mm512_cvtps_pd(_mm512_castps512_ps256(u)));
+        a3 = _mm512_add_pd(a3, _mm512_cvtps_pd(_mm512_extractf32x8_ps(u, 1)));
+    }
+    for (; i + 8 <= k; i += 8) {
+        const __m256 q = _mm256_loadu_ps(x + i);
+        a0 = _mm512_add_pd(a0, _mm512_cvtps_pd(_mm256_mul_ps(q, q)));
+    }
+    const double sum  = _mm512_reduce_add_pd(_mm512_add_pd(_mm512_add_pd(a0, a1), _mm512_add_pd(a2, a3)));
+    const float  mean = sum / k;
+    return 1.0f / sqrtf(mean + eps);
+}
+
+template <typename W>
+static void hc_mixes_norm_pp(const ggml_compute_params * params, const ggml_tensor * norm, ggml_tensor * dst) {
+    const ggml_tensor * src = norm->src[0];
+    const int64_t k  = src->ne[0];
+    const int64_t nt = src->ne[1];
+    const int64_t m  = dst->src[0]->ne[1];
+    GGML_ASSERT(k % 16 == 0 && m <= HC_MIXES_PP_ROWS);
+
+    float eps;
+    memcpy(&eps, norm->op_params, sizeof(eps));
+    GGML_ASSERT(eps >= 0.0f);
+
+    const W     * w = (const W *)     dst->src[0]->data;
+    const float * x = (const float *) src->data;
+    float       * y = (float *)       dst->data;
+
+    const int64_t t0 = nt * params->ith / params->nth;
+    const int64_t t1 = nt * (params->ith + 1) / params->nth;
+
+    __m512 acc[HC_MIXES_PP_TOKENS * HC_MIXES_PP_ROWS];
+    float  scales[HC_MIXES_PP_TOKENS];
+
+    for (int64_t tb = t0; tb < t1; tb += HC_MIXES_PP_TOKENS) {
+        const int64_t nb = MIN((int64_t) HC_MIXES_PP_TOKENS, t1 - tb);
+        const float * xb = x + tb * k;
+        for (int64_t c = 0; c < nb; ++c) {
+            scales[c] = hc_mixes_pp_rms_scale(xb + c * k, k, eps);
+            for (int64_t r = 0; r < m; ++r) {
+                acc[c * HC_MIXES_PP_ROWS + r] = _mm512_setzero_ps();
+            }
+        }
+        for (int64_t k0 = 0; k0 < k; k0 += HC_MIXES_PP_K) {
+            const int64_t n = MIN((int64_t) HC_MIXES_PP_K, k - k0);
+            for (int64_t c = 0; c < nb; c += HC_MIXES_PP_NR) {
+                const float * xc = xb + c * k + k0;
+                __m512      * ac = acc + c * HC_MIXES_PP_ROWS;
+                switch (MIN((int64_t) HC_MIXES_PP_NR, nb - c)) {
+                    case 4:  hc_mixes_pp_rows<4>(w + k0, xc, scales + c, k, n, m, ac); break;
+                    case 3:  hc_mixes_pp_rows<3>(w + k0, xc, scales + c, k, n, m, ac); break;
+                    case 2:  hc_mixes_pp_rows<2>(w + k0, xc, scales + c, k, n, m, ac); break;
+                    default: hc_mixes_pp_rows<1>(w + k0, xc, scales + c, k, n, m, ac); break;
+                }
+            }
+        }
+        for (int64_t c = 0; c < nb; ++c) {
+            for (int64_t r = 0; r < m; ++r) {
+                y[(tb + c) * m + r] = _mm512_reduce_add_ps(acc[c * HC_MIXES_PP_ROWS + r]);
+            }
+        }
+    }
+}
+#endif
+
 void ggml_compute_forward_hc_mixes_norm_fused(
         const ggml_compute_params * params, const ggml_tensor * norm, ggml_tensor * dst) {
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    if (norm->src[0]->ne[1] > 32) {
+        if (dst->src[0]->type == GGML_TYPE_F16) {
+            hc_mixes_norm_pp<ggml_fp16_t>(params, norm, dst);
+        } else {
+            GGML_ASSERT(dst->src[0]->type == GGML_TYPE_F32);
+            hc_mixes_norm_pp<float>(params, norm, dst);
+        }
+        return;
+    }
+#endif
+    GGML_ASSERT(norm->src[0]->ne[1] <= 32); // scales[] below
     const ggml_tensor * src = norm->src[0];
     const ggml_tensor * weights = dst->src[0];
     const int64_t k = src->ne[0];
