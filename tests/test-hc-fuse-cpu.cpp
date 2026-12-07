@@ -11,8 +11,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <vector>
+
+extern "C" long long ggml_cpu_hc_fuse_barrier_count(void);
+extern "C" long long ggml_cpu_hc_fuse_unsafe_count(void);
 
 static const int64_t H    = 4;
 static const int64_t N_LO = 64;
@@ -173,6 +177,134 @@ static result run(pattern pat, bool merged, int64_t E, int64_t T, int nth, bool 
     return r;
 }
 
+// Forced aliasing: tensor memory is placed by hand so that dst reuses one of the anchor's inputs.
+enum alias_case {
+    MIX_XN_S0, MIX_XN_S3, MIX_U_S1, MIX_XN_OFF16,
+    COMB_RES, COMB_BO_S0, COMB_BO_S2, COMB_BO_OFF16, COMB_INJ, COMB_INJ_BO_S1,
+    N_ALIAS
+};
+static const char * alias_name[] = {
+    "MIX_TAIL dst=xn[s0]", "MIX_TAIL dst=xn[s3]", "MIX_TAIL dst=u[s1]", "MIX_TAIL dst=xn+16",
+    "COMBINE dst=res", "COMBINE bo=dst[s0]", "COMBINE bo=dst[s2]", "COMBINE bo=dst+16", "COMBINE inj<dst", "COMBINE inj<dst,bo=dst[s1]",
+};
+
+// expected node-internal barriers
+static long long alias_barriers(alias_case c, int64_t T) {
+    switch (c) {
+        case MIX_XN_S0: case MIX_XN_S3: case MIX_U_S1: case COMB_BO_S0: case COMB_BO_S2: return T == 1 ? 0 : 1;
+        case COMB_RES: return 0;
+        default: return 1;
+    }
+}
+
+// fused: run with dst aliased, `in` receives the input values as the kernel sees them
+// unfused: run with disjoint memory on those same values
+static std::vector<float> run_alias(alias_case c, int64_t E, int64_t T, int nth, bool fused, std::vector<std::vector<float>> & in) {
+    ggml_cpu_set_hc_fuse(fused ? 1 : 0);
+
+    ggml_init_params ip = { 64 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+
+    std::vector<std::vector<float>> mem;
+    mem.reserve(64);
+    const size_t guard = (size_t) (H * E * T) + 64; // room for dst to start before or end after an input
+    auto place = [&](ggml_tensor * t) {
+        mem.emplace_back((size_t) ggml_nelements(t) + 2 * guard, 0.0f);
+        t->data = mem.back().data() + guard;
+        return t;
+    };
+
+    ggml_tensor * dummy = place(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 16, H, 1));
+    ggml_tensor * dmean = ggml_mean_d1(ctx, dummy);
+    ggml_build_forward_expand(gf, dmean);
+
+    const bool mix = c <= MIX_XN_OFF16;
+    std::vector<ggml_tensor *> leafs;
+    ggml_tensor * out;
+    if (mix) {
+        ggml_tensor * xn = place(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H * E, T));
+        ggml_tensor * u  = place(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H * E, T));
+        leafs = { xn, u };
+        ggml_tensor * gated = ggml_mul(ctx, xn, ggml_sigmoid(ctx, u));
+        out = ggml_mean_d1(ctx, ggml_reshape_3d(ctx, gated, E, H, T));
+    } else {
+        ggml_tensor * res = place(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, E, H, T));
+        ggml_tensor * bo  = place(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, T));
+        ggml_tensor * inj = place(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, T));
+        leafs = { res, bo, inj };
+        ggml_tensor * w = ggml_sigmoid(ctx, ggml_scale(ctx, inj, 0.25f));
+        w = ggml_reshape_3d(ctx, ggml_scale(ctx, w, 2.0f), 1, H, T);
+        ggml_tensor * b = ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, bo, E, 1, T), E, H, T, 1);
+        out = ggml_add(ctx, res, ggml_mul(ctx, b, w));
+    }
+    ggml_set_output(out);
+    ggml_build_forward_expand(gf, out);
+
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        ggml_tensor * t = ggml_graph_node(gf, i);
+        if (t->view_src) {
+            t->data = (char *) t->view_src->data + t->view_offs;
+        } else {
+            place(t);
+        }
+    }
+
+    if (fused) {
+        auto f = [](ggml_tensor * t) { return (float *) t->data; };
+        switch (c) {
+            case MIX_XN_S0:      out->data = f(leafs[0]);          break;
+            case MIX_XN_S3:      out->data = f(leafs[0]) + 3 * E;  break;
+            case MIX_U_S1:       out->data = f(leafs[1]) + E;      break;
+            case MIX_XN_OFF16:   out->data = f(leafs[0]) + 16;     break;
+            case COMB_RES:       out->data = f(leafs[0]);          break;
+            case COMB_BO_S0:     out->data = f(leafs[1]);          break;
+            case COMB_BO_S2:     out->data = f(leafs[1]) - 2 * E;  break;
+            case COMB_BO_OFF16:  out->data = f(leafs[1]) - 16;     break;
+            case COMB_INJ:       out->data = f(leafs[2]) - E - 8;  break;
+            case COMB_INJ_BO_S1: out->data = f(leafs[1]) - E; leafs[2]->data = f(leafs[1]) + 2 * E + 5; break;
+            default: break;
+        }
+    }
+
+    std::mt19937 rng(4321);
+    std::normal_distribution<float> nd(0.0f, 0.8f);
+    for (size_t l = 0; l < leafs.size(); ++l) {
+        float * d = (float *) leafs[l]->data;
+        for (int64_t i = 0; i < ggml_nelements(leafs[l]); ++i) {
+            d[i] = fused ? nd(rng) : in[l][i];
+        }
+    }
+    for (int64_t i = 0; i < ggml_nelements(dummy); ++i) ((float *) dummy->data)[i] = 1.0f;
+    if (fused) {
+        in.clear();
+        for (ggml_tensor * t : leafs) {
+            in.emplace_back((float *) t->data, (float *) t->data + ggml_nelements(t));
+        }
+    }
+
+    std::vector<uint8_t> work(1);
+    ggml_cplan plan = ggml_graph_plan(gf, nth, nullptr);
+    work.resize(plan.work_size + 1);
+    plan.work_data = work.data();
+    if (ggml_graph_compute(gf, &plan) != GGML_STATUS_SUCCESS) {
+        fprintf(stderr, "FAIL: compute\n");
+        exit(2);
+    }
+    std::vector<float> r((float *) out->data, (float *) out->data + ggml_nelements(out));
+    ggml_free(ctx);
+    return r;
+}
+
+static float max_diff(const std::vector<float> & a, const std::vector<float> & b) {
+    float err = a.size() == b.size() ? 0.0f : INFINITY;
+    for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
+        const float e = fabsf(a[i] - b[i]);
+        err = std::isnan(e) ? INFINITY : std::max(err, e);
+    }
+    return err;
+}
+
 int main() {
     int   fails     = 0;
     float worst_all = 0.0f;
@@ -184,11 +316,16 @@ int main() {
                 for (int64_t T : { 1, 2, 4, 8 }) {
                     for (int nth : { 1, 8, 48 }) {
                         const result ref = run(pat, merged, E, T, nth, false);
+                        const long long u0 = ggml_cpu_hc_fuse_unsafe_count();
+                        const long long b0 = ggml_cpu_hc_fuse_barrier_count();
                         const result got = run(pat, merged, E, T, nth, true);
-                        float err = ref.out.size() == got.out.size() ? 0.0f : INFINITY;
-                        for (size_t i = 0; i < ref.out.size() && i < got.out.size(); ++i) {
-                            const float e = fabsf(ref.out[i] - got.out[i]);
-                            err = std::isnan(e) ? INFINITY : std::max(err, e);
+                        const long long unsafe   = ggml_cpu_hc_fuse_unsafe_count() - u0;
+                        const long long barriers = ggml_cpu_hc_fuse_barrier_count() - b0;
+                        const float err = max_diff(ref.out, got.out);
+                        if (unsafe != 0 || (pat == RMS_GAMMA && barriers != 0)) {
+                            printf("FAIL %s %s E=%d T=%d nth=%d unsafe_dropped=%lld barriers=%lld\n", merged ? "new" : "old",
+                                   pattern_name[pat], (int) E, (int) T, nth, unsafe, barriers);
+                            fails++;
                         }
                         hmin  = std::min(hmin, got.hits);
                         hmax  = std::max(hmax, got.hits);
@@ -205,6 +342,60 @@ int main() {
             }
             printf("%s %-10s hits=%lld..%lld max_err=%.3e\n", merged ? "new" : "old", pattern_name[pat], hmin, hmax, worst);
             worst_all = std::max(worst_all, worst);
+        }
+    }
+    for (int ci = 0; ci < N_ALIAS; ++ci) {
+        const alias_case c = (alias_case) ci;
+        float worst = 0.0f;
+        long long unsafe_all = 0;
+        long long bar[2] = { 0, 0 };
+        for (int64_t E : { 2048, 2560 }) {
+            for (int64_t T : { 1, 2 }) {
+                for (int nth : { 1, 8, 48 }) {
+                    for (int it = 0; it < 4; ++it) { // repeat: ordering bugs are timing dependent
+                        std::vector<std::vector<float>> in;
+                        const long long h0 = ggml_cpu_hc_fuse_count();
+                        const long long u0 = ggml_cpu_hc_fuse_unsafe_count();
+                        const long long b0 = ggml_cpu_hc_fuse_barrier_count();
+                        const std::vector<float> got = run_alias(c, E, T, nth, true, in);
+                        const long long hits     = ggml_cpu_hc_fuse_count() - h0;
+                        const long long unsafe   = ggml_cpu_hc_fuse_unsafe_count() - u0;
+                        const long long barriers = ggml_cpu_hc_fuse_barrier_count() - b0;
+                        const float err = max_diff(run_alias(c, E, T, nth, false, in), got);
+                        worst = std::max(worst, err);
+                        unsafe_all += unsafe;
+                        bar[T - 1] = barriers;
+                        if (hits != 1 || unsafe != 0 || barriers != alias_barriers(c, T) || !(err < 1e-5f)) {
+                            printf("FAIL %s E=%d T=%d nth=%d hits=%lld unsafe=%lld barriers=%lld err=%.3e\n",
+                                   alias_name[c], (int) E, (int) T, nth, hits, unsafe, barriers, err);
+                            fails++;
+                        }
+                    }
+                }
+            }
+        }
+        printf("%-28s barriers T1=%lld T2=%lld unsafe_dropped=%lld max_err=%.3e\n", alias_name[c], bar[0], bar[1], unsafe_all, worst);
+        worst_all = std::max(worst_all, worst);
+    }
+
+    // RMS_GAMMA: whole rows without barrier below 8192, K-split with one barrier from there on
+    for (int64_t E : { 2048, 2560, 8192 }) {
+        for (int nth : { 1, 8, 48 }) {
+            const result ref = run(RMS_GAMMA, true, E, 1, nth, false);
+            const long long u0 = ggml_cpu_hc_fuse_unsafe_count();
+            const long long b0 = ggml_cpu_hc_fuse_barrier_count();
+            const result got = run(RMS_GAMMA, true, E, 1, nth, true);
+            const long long unsafe   = ggml_cpu_hc_fuse_unsafe_count() - u0;
+            const long long barriers = ggml_cpu_hc_fuse_barrier_count() - b0;
+            const float err = max_diff(ref.out, got.out);
+            // the K-split path is AVX-512 only
+            const bool want_split = ggml_cpu_has_avx512() && E >= 8192 && nth > H;
+            printf("RMS_GAMMA E=%d nth=%-2d barriers=%lld unsafe_dropped=%lld max_err=%.3e\n", (int) E, nth, barriers, unsafe, err);
+            worst_all = std::max(worst_all, err);
+            if (got.hits != 1 || unsafe != 0 || barriers != (want_split ? 1 : 0) || !(err < 1e-5f)) {
+                printf("FAIL RMS_GAMMA E=%d nth=%d\n", (int) E, nth);
+                fails++;
+            }
         }
     }
     printf("%s max_err=%.3e fails=%d\n", fails == 0 ? "ALL OK" : "FAIL", worst_all, fails);

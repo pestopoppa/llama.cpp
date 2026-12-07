@@ -22,6 +22,8 @@
 
 static std::atomic<int>       g_cpu_hc_fuse_flag{-1};
 static std::atomic<long long> g_cpu_hc_fuse_hits{0};
+static std::atomic<long long> g_cpu_hc_fuse_barriers{0}; // node-internal barriers taken
+static std::atomic<long long> g_cpu_hc_fuse_unsafe{0};   // anchors dropped by rule 2, summed per graph compute
 
 extern "C" void ggml_cpu_set_hc_fuse(int on) {
     g_cpu_hc_fuse_flag.store(on ? 1 : 0, std::memory_order_relaxed);
@@ -44,7 +46,71 @@ extern "C" long long ggml_cpu_hc_fuse_count(void) {
     return g_cpu_hc_fuse_hits.load(std::memory_order_relaxed);
 }
 
+// test hooks
+extern "C" long long ggml_cpu_hc_fuse_barrier_count(void) {
+    return g_cpu_hc_fuse_barriers.load(std::memory_order_relaxed);
+}
+
+extern "C" long long ggml_cpu_hc_fuse_unsafe_count(void) {
+    return g_cpu_hc_fuse_unsafe.load(std::memory_order_relaxed);
+}
+
 namespace {
+
+// COMBINE and MIX_TAIL may be handed a dst that reuses the memory of their own inputs.
+enum hc_alias_mode {
+    HC_ALIAS_NONE,    // every thread only overwrites elements it alone reads: no barrier
+    HC_ALIAS_WEIGHTS, // COMBINE: dst overlaps inject: all threads read it, one barrier, then write
+    HC_ALIAS_STAGE,   // general overlap: compute into scratch, barrier, copy
+};
+
+constexpr int64_t HC_COMBINE_MAX_W = 64;
+
+// x is exactly one of the H streams [s*E, (s+1)*E) of dst, or the other way round
+inline bool hc_stream_aligned(const void * inner, const void * outer, int64_t E, int64_t H) {
+    const uintptr_t i = (uintptr_t) inner;
+    const uintptr_t o = (uintptr_t) outer;
+    const uintptr_t row = (uintptr_t) E * sizeof(float);
+    return i >= o && (i - o) % row == 0 && (i - o) / row < (uintptr_t) H;
+}
+
+// Threads partition the (t, e) plane and own all H streams of their elements.
+hc_alias_mode hc_alias(const ggml_tensor * dst, const ggml_cuda_hc_anchor & an) {
+    using ggml_hc_plan_detail::overlaps;
+    const int64_t E = dst->ne[0];
+    const int64_t T = dst->ne[2];
+    if (an.kind == HC_FUSE_MIX_TAIL) {
+        const int64_t H = ggml_nelements(an.a) / (E * T);
+        for (const ggml_tensor * x : { an.a, an.b }) {
+            if (overlaps(dst, x) && !(T == 1 && hc_stream_aligned(dst->data, x->data, E, H))) {
+                return HC_ALIAS_STAGE;
+            }
+        }
+        return HC_ALIAS_NONE;
+    }
+    if (an.kind == HC_FUSE_COMBINE) {
+        const int64_t H = dst->ne[1];
+        if (overlaps(dst, an.a) && dst->data != an.a->data) {
+            return HC_ALIAS_STAGE;
+        }
+        if (overlaps(dst, an.b) && !(T == 1 && hc_stream_aligned(an.b->data, dst->data, E, H))) {
+            return HC_ALIAS_STAGE;
+        }
+        if (overlaps(dst, an.c)) {
+            return H * T <= HC_COMBINE_MAX_W ? HC_ALIAS_WEIGHTS : HC_ALIAS_STAGE;
+        }
+    }
+    return HC_ALIAS_NONE;
+}
+
+// smallest row length for which splitting one RMS row across threads pays for the extra barrier
+int64_t hc_rms_ksplit_min_e(void) {
+    static const int64_t v = [] {
+        const char * e = getenv("GGML_CPU_HC_RMS_KSPLIT_MIN_E");
+        return (e == nullptr || e[0] == 0) ? (int64_t) 8192 : (int64_t) atoll(e);
+    }();
+    return v;
+}
 
 inline uint64_t hc_hash_mix(uint64_t h, uint64_t x) {
     h ^= x + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
@@ -101,7 +167,7 @@ struct ggml_cpu_hc_entry {
     // per-chunk partial sums of the K-split RMS_GAMMA (written, barrier, read within one node)
     static constexpr int             MAX_PARTIALS = 1024;
     mutable double                   partials[MAX_PARTIALS];
-    // staging for a MIX_TAIL whose dst reuses the memory of its own input
+    // staging for a MIX_TAIL or COMBINE whose dst reuses the memory of its own input
     mutable std::vector<float>       scratch;
 
     bool matches(const ggml_cgraph * g, uint64_t th) const {
@@ -151,7 +217,7 @@ struct ggml_cpu_hc_entry {
             const int32_t idx = (int32_t) anchors.size();
             anchor_nodes.push_back(node);
             anchors.push_back(kv.second);
-            if (kv.second.kind == HC_FUSE_MIX_TAIL && scratch.size() < (size_t) ggml_nelements(node)) {
+            if (hc_alias(node, kv.second) == HC_ALIAS_STAGE && scratch.size() < (size_t) ggml_nelements(node)) {
                 scratch.resize((size_t) ggml_nelements(node));
             }
             size_t slot = (((uint64_t) (uintptr_t) node * 0x9e3779b97f4a7c15ULL) >> 32) & ht_mask;
@@ -346,6 +412,7 @@ struct hc_fast_planner {
                     if (!ggml_is_contiguous(inj) && (inj->ne[1] != T || inj->ne[2] != 1 || inj->ne[3] != 1)) continue;
                     if (!f32c(bo) || (has_s1 && !f32c(s1)) || !f32c(sg) || !f32c(s2)) continue;
                     if (ggml_nelements(inj) != H * T || ggml_nelements(bo) != E * T || bo->ne[0] != E || inj->ne[0] != H) continue;
+                    if (H > HC_COMBINE_MAX_W) continue;
                     if (wr->ne[0] != 1 || wr->ne[1] != H || wr->ne[2] != T || !ggml_are_same_shape(rep, n)) continue;
                     ggml_cuda_hc_anchor an{HC_FUSE_COMBINE};
                     an.a = res; an.b = bo; an.c = inj;
@@ -451,20 +518,24 @@ struct hc_fast_planner {
         }
 
         // Rule-2 fixed-point safety check (f_anchors is already sorted by dst_idx!)
+        const bool verbose = getenv("GGML_CPU_HC_FUSE_VERBOSE") != nullptr && getenv("GGML_CPU_HC_FUSE_QUIET") == nullptr;
         auto is_safe = [&](const FastAnchor & fa) -> bool {
             const ggml_tensor * dst = g->nodes[fa.dst_idx];
             if (!dst->data) return false;
             const ggml_cuda_hc_anchor & an = fa.an;
             const ggml_tensor * ins[3] = { an.a, an.b, an.kind == HC_FUSE_RMS_GAMMA ? an.c->src[0] : an.c };
             const ggml_tensor * same_index_ok =
-                an.kind == HC_FUSE_COMBINE    ? an.a :
                 an.kind == HC_FUSE_SCALE_SILU ? an.a :
                 an.kind == HC_FUSE_RMS_GAMMA  ? an.c->src[0] : nullptr;
             for (const ggml_tensor * x : ins) {
                 if (!x) continue;
                 if (!x->data) return false;
-                // MIX_TAIL may overlap dst: the kernel then stages all reads before the first write to dst
-                if (an.kind != HC_FUSE_MIX_TAIL && overlaps(dst, x) && !(x == same_index_ok && dst->data == x->data && ggml_nbytes(dst) == ggml_nbytes(x))) {
+                // MIX_TAIL and COMBINE may overlap dst: hc_alias() orders their reads before conflicting writes
+                if (an.kind != HC_FUSE_MIX_TAIL && an.kind != HC_FUSE_COMBINE && overlaps(dst, x) &&
+                    !(x == same_index_ok && dst->data == x->data && ggml_nbytes(dst) == ggml_nbytes(x))) {
+                    if (verbose) {
+                        fprintf(stderr, "[hc-fuse-cpu] drop kind=%d node=%d: dst overlaps input %s\n", (int) an.kind, fa.dst_idx, x->name);
+                    }
                     return false;
                 }
                 const ggml_tensor * r = root_of(x);
@@ -474,7 +545,13 @@ struct hc_fast_planner {
                     if (skip[i]) continue;
                     const ggml_tensor * w = g->nodes[i];
                     if (w == r || is_noop(w) || !w->data) continue;
-                    if (overlaps(w, x)) return false;
+                    if (overlaps(w, x)) {
+                        if (verbose) {
+                            fprintf(stderr, "[hc-fuse-cpu] drop kind=%d node=%d: node %d (%s) overwrites input %s\n",
+                                    (int) an.kind, fa.dst_idx, i, ggml_op_name(w->op), x->name);
+                        }
+                        return false;
+                    }
                 }
             }
             return true;
@@ -559,6 +636,7 @@ extern "C" void ggml_cpu_hc_fuse_setup(void ** plan_slot, struct ggml_cgraph * g
     }
     cache->last_use[hit_idx] = ++cache->tick;
     ggml_cpu_hc_entry * entry = &cache->entries[hit_idx];
+    g_cpu_hc_fuse_unsafe.fetch_add(entry->n_unsafe, std::memory_order_relaxed);
     if (entry->anchor_nodes.empty()) {
         return;
     }
@@ -611,66 +689,112 @@ void ggml_cpu_hc_fuse_run(
     const int ith = params->ith;
     const int nth = params->nth;
 
+    auto node_barrier = [&]() {
+        if (ith == 0) {
+            g_cpu_hc_fuse_barriers.fetch_add(1, std::memory_order_relaxed);
+        }
+        ggml_barrier(params->threadpool);
+    };
+
     switch (an.kind) {
         case HC_FUSE_COMBINE: {
             const int64_t E = dst->ne[0];
             const int64_t H = dst->ne[1];
             const int64_t T = dst->ne[2];
-            const int64_t N = E * H * T;
-            // 64-byte (16-float) alignment eliminates cross-core false sharing across 48T/96T
+            // Split the (t, e) plane, not the output: a thread owns all H streams of its elements, so bo[e] is
+            // loaded once and may live in any stream of dst (T == 1). 16-float bounds avoid false sharing.
+            const int64_t N   = E * T;
             const int64_t n16 = (N + 15) / 16;
-            const int64_t i0 = std::min<int64_t>(N, ((n16 * ith) / nth) * 16);
-            const int64_t i1 = std::min<int64_t>(N, ((n16 * (ith + 1)) / nth) * 16);
+            const int64_t i0  = std::min<int64_t>(N, ((n16 * ith) / nth) * 16);
+            const int64_t i1  = std::min<int64_t>(N, ((n16 * (ith + 1)) / nth) * 16);
 
             const float * res = (const float *) an.a->data;
             const float * bo  = (const float *) an.b->data;
             const float * inj = (const float *) an.c->data;
-            float       * out = (float *)       dst->data;
+
+            const hc_alias_mode mode = hc_alias(dst, an);
+            float * out = mode == HC_ALIAS_STAGE ? entry->scratch.data() : (float *) dst->data;
 
             const bool   inj_cont = ggml_is_contiguous(an.c);
             const size_t inj_nb1  = an.c->nb[1];
 
+            auto weights = [&](int64_t t, float * dw) {
+                for (int64_t h = 0; h < H; ++h) {
+                    const float * inj_p = inj_cont ? inj + t * H + h
+                        : (const float *) ((const char *) inj + t * inj_nb1) + h;
+                    float u = 0.0f;
+                    if (an.b1 != 0.0f) {
+                        ggml_vec_mad1_f32(1, &u, inj_p, an.s1, an.b1);
+                    } else {
+                        u = *inj_p * an.s1;
+                    }
+                    const float sg = 1.0f / (1.0f + expf(-u));
+                    float w = 0.0f;
+                    if (an.b2 != 0.0f) {
+                        ggml_vec_mad1_f32(1, &w, &sg, an.s2, an.b2);
+                    } else {
+                        w = sg * an.s2;
+                    }
+                    dw[h] = w;
+                }
+            };
+
+            float wbuf[HC_COMBINE_MAX_W];
+            if (mode == HC_ALIAS_WEIGHTS) {
+                // every thread has read inject before any thread overwrites it
+                for (int64_t t = 0; t < T; ++t) {
+                    weights(t, wbuf + t * H);
+                }
+                node_barrier();
+            }
+
             int64_t pos = i0;
             while (pos < i1) {
-                const int64_t th  = pos / E;
-                const int64_t e0  = pos - th * E;
+                const int64_t t   = pos / E;
+                const int64_t e0  = pos - t * E;
                 const int64_t len = std::min<int64_t>(E - e0, i1 - pos);
-                const int64_t t   = th / H;
 
-                const float * inj_p = inj_cont ? inj + th
-                    : (const float *) ((const char *) inj + t * inj_nb1) + (th - t * H);
-                float u = 0.0f;
-                if (an.b1 != 0.0f) {
-                    ggml_vec_mad1_f32(1, &u, inj_p, an.s1, an.b1);
-                } else {
-                    u = *inj_p * an.s1;
-                }
-                const float sg = 1.0f / (1.0f + expf(-u));
-                float w = 0.0f;
-                if (an.b2 != 0.0f) {
-                    ggml_vec_mad1_f32(1, &w, &sg, an.s2, an.b2);
-                } else {
-                    w = sg * an.s2;
+                const float * w = wbuf + t * H;
+                if (mode != HC_ALIAS_WEIGHTS) {
+                    weights(t, wbuf);
+                    w = wbuf;
                 }
 
-                const float * r_p = res + pos;
+                const float * r_p = res + t * H * E + e0;
                 const float * b_p = bo  + t * E + e0;
-                float       * o_p = out + pos;
+                float       * o_p = out + t * H * E + e0;
                 int64_t j = 0;
 #if defined(__AVX512F__)
                 if (!params->use_ref) {
-                    const __m512 vw = _mm512_set1_ps(w);
                     for (; j + 15 < len; j += 16) {
-                        const __m512 prod = _mm512_mul_ps(_mm512_loadu_ps(b_p + j), vw);
-                        _mm512_storeu_ps(o_p + j, _mm512_add_ps(_mm512_loadu_ps(r_p + j), prod));
+                        const __m512 vb = _mm512_loadu_ps(b_p + j);
+                        for (int64_t h = 0; h < H; ++h) {
+                            const __m512 prod = _mm512_mul_ps(vb, _mm512_set1_ps(w[h]));
+                            _mm512_storeu_ps(o_p + h * E + j, _mm512_add_ps(_mm512_loadu_ps(r_p + h * E + j), prod));
+                        }
                     }
                 }
 #endif
                 for (; j < len; ++j) {
-                    const float prod = b_p[j] * w;
-                    o_p[j] = r_p[j] + prod;
+                    const float b = b_p[j];
+                    for (int64_t h = 0; h < H; ++h) {
+                        const float prod = b * w[h];
+                        o_p[h * E + j] = r_p[h * E + j] + prod;
+                    }
                 }
                 pos += len;
+            }
+            if (mode == HC_ALIAS_STAGE) {
+                node_barrier();
+                for (int64_t row = 0; row < H * T; ++row) {
+                    const int64_t t  = row / H;
+                    const int64_t k0 = std::max<int64_t>(i0, t * E);
+                    const int64_t k1 = std::min<int64_t>(i1, (t + 1) * E);
+                    if (k0 < k1) {
+                        const int64_t off = row * E + (k0 - t * E);
+                        memcpy((float *) dst->data + off, out + off, (size_t) (k1 - k0) * sizeof(float));
+                    }
+                }
             }
         } break;
 
@@ -685,7 +809,7 @@ void ggml_cpu_hc_fuse_run(
 
             const float * xn  = (const float *) an.a->data;
             const float * u   = (const float *) an.b->data;
-            const bool    staged = ggml_hc_plan_detail::overlaps(dst, an.a) || ggml_hc_plan_detail::overlaps(dst, an.b);
+            const bool    staged = hc_alias(dst, an) == HC_ALIAS_STAGE;
             float       * out    = staged ? entry->scratch.data() : (float *) dst->data;
             const float   hf     = (float) H;
 
@@ -747,7 +871,7 @@ void ggml_cpu_hc_fuse_run(
                 pos += len;
             }
             if (staged) {
-                ggml_barrier(params->threadpool);
+                node_barrier();
                 memcpy((float *) dst->data + i0, out + i0, (size_t) (i1 - i0) * sizeof(float));
             }
         } break;
@@ -768,10 +892,10 @@ void ggml_cpu_hc_fuse_run(
             float       * out = (float *)       dst->data;
 
 #if defined(__AVX512F__)
-            // Fewer rows than threads (e.g. T=1 -> nr=4 on 48T): split every row into k_splits chunks.
+            // Long rows, fewer than threads: split every row into k_splits chunks (costs one barrier).
             const int64_t k_splits = nr > 0 ? (nth + nr - 1) / nr : 1;
             const int64_t n_tasks  = nr * k_splits;
-            if (!params->use_ref && nr > 0 && nr < nth && E >= 1024 && n_tasks <= ggml_cpu_hc_entry::MAX_PARTIALS) {
+            if (!params->use_ref && nr > 0 && nr < nth && E >= hc_rms_ksplit_min_e() && n_tasks <= ggml_cpu_hc_entry::MAX_PARTIALS) {
                 double * partials = entry->partials;
                 const int64_t j0 = (n_tasks * ith) / nth;
                 const int64_t j1 = (n_tasks * (ith + 1)) / nth;
@@ -796,7 +920,7 @@ void ggml_cpu_hc_fuse_run(
                     }
                     partials[task] = sum_local;
                 }
-                ggml_barrier(params->threadpool);
+                node_barrier();
                 for (int64_t task = j0; task < j1; ++task) {
                     const int64_t r  = task / k_splits;
                     const float * xr = x   + r * E;
@@ -825,9 +949,8 @@ void ggml_cpu_hc_fuse_run(
                 break;
             }
 #endif
-            const int64_t r0 = (nr * ith) / nth;
-            const int64_t r1 = (nr * (ith + 1)) / nth;
-            for (int64_t r = r0; r < r1; ++r) {
+            // whole rows, no barrier
+            for (int64_t r = ith; r < nr; r += nth) {
                 const int64_t h   = r % H;
                 const float * xr  = x   + r * E;
                 const float * gr  = gam + h * E;
