@@ -1569,6 +1569,15 @@ static bool ggml_cpu_d6_small_gemv_plan(const struct ggml_tensor * src0, int64_t
     return true;
 }
 
+static inline bool ggml_cpu_bf16_zmm_enabled(void) {
+#if defined(__AVX512BF16__) && defined(__AVX512F__)
+    const char * e = getenv("GGML_CPU_BF16_ZMM");
+    return e == NULL || e[0] == '\0' || atoi(e) != 0;
+#else
+    return false;
+#endif
+}
+
 static void ggml_compute_forward_mul_mat_one_chunk(
     const struct ggml_compute_params * params,
     struct ggml_tensor * dst,
@@ -1622,6 +1631,28 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     // attempt to reduce false-sharing (does not seem to make a difference)
     // 16 * 2, accounting for mmla kernels
     float tmp[32];
+
+#if defined(__AVX512BF16__) && defined(__AVX512F__)
+    if (type == GGML_TYPE_BF16 && num_rows_per_vec_dot == 1 && !params->use_ref &&
+            ne11 <= 8 && ggml_cpu_bf16_zmm_enabled()) {
+        const int rows = ne00 <= 256 || (params->nth > 32 && ne00 >= 4096) ? 1 :
+            ne00 >= 4096 ? 2 : 4;
+        for (int64_t ir1 = ir1_start; ir1 < ir1_end; ++ir1) {
+            const int64_t i13 = ir1 / (ne12 * ne1);
+            const int64_t i12 = (ir1 - i13 * ne12 * ne1) / ne1;
+            const int64_t i11 = ir1 % ne1;
+            const char * x = (const char *) src0->data + (i12 / r2) * nb02 + (i13 / r3) * nb03;
+            const char * y = (const char *) wdata +
+                (src1_cont || src1->type != vec_dot_type
+                    ? (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size
+                    : i11 * nb11 + i12 * nb12 + i13 * nb13);
+            float * d = (float *) ((char *) dst->data + i11 * nb1 + i12 * nb2 + i13 * nb3);
+            ggml_gemv_bf16_bf16_avx512(ne00, (int) (ir0_end - ir0_start), d + ir0_start,
+                    x + ir0_start * nb01, nb01, (const ggml_bf16_t *) y, rows);
+        }
+        return;
+    }
+#endif
 
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512F__) && defined(__F16C__)
     // Q8_0 multi-row zmm GEMV: pack y once per (column, chunk) instead of once per 16 rows. Used for
@@ -2047,7 +2078,14 @@ void ggml_compute_forward_mul_mat(
     const int nth = params->nth;
 
     enum ggml_type           const vec_dot_type         = type_traits_cpu[src0->type].vec_dot_type;
-    ggml_from_float_t        const from_float           = type_traits_cpu[vec_dot_type].from_float;
+    const bool bf16_gemv = src0->type == GGML_TYPE_BF16 && ne11 <= 8 &&
+        !params->use_ref && ggml_cpu_bf16_zmm_enabled();
+    ggml_from_float_t              from_float           = type_traits_cpu[vec_dot_type].from_float;
+#if defined(__AVX512BF16__) && defined(__AVX512F__)
+    if (bf16_gemv) {
+        from_float = (ggml_from_float_t) ggml_fp32_to_bf16_row_avx512;
+    }
+#endif
     int64_t                  const vec_dot_num_rows     = type_traits_cpu[src0->type].nrows;
 
     GGML_ASSERT(ne0 == ne01);
@@ -2109,7 +2147,7 @@ void ggml_compute_forward_mul_mat(
     // The correct answer is to skip the tinyBLAS section entirely: the single-token decode is
     // refused by llamafile_sgemm for exactly these shapes too and runs the generic vec_dot
     // mul_mat below, so the generic path IS the row-exact reference, not an approximation of it.
-    if (src1_cont && ggml_cpu_rowexact_batch(params, ne11)) {
+    if (src1_cont && (bf16_gemv || ggml_cpu_rowexact_batch(params, ne11))) {
         goto UseGgmlGemm1;
     }
 
@@ -2245,7 +2283,7 @@ UseGgmlGemm1:;
 
 #if GGML_USE_LLAMAFILE
     // INF-70 BE-1: same row-exactness guard as the first tinyBLAS block above.
-    if (src1->type != vec_dot_type && !ggml_cpu_rowexact_batch(params, ne11)) {
+    if (src1->type != vec_dot_type && !bf16_gemv && !ggml_cpu_rowexact_batch(params, ne11)) {
         const void* wdata = (src1->type == vec_dot_type) ? src1->data : src1_wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 
@@ -2282,6 +2320,9 @@ UseGgmlGemm2:;
     const int64_t dr0 = d6 ? d6_dr0 : (nr0 + nchunk0 - 1) / nchunk0;
     const int64_t dr1 = (nr1 + nchunk1 - 1) / nchunk1;
 
+    const bool bf16_balanced = !d6 && src0->type == GGML_TYPE_BF16 && nr1 == 1 &&
+        nchunk0 == nth && vec_dot_num_rows == 1 && bf16_gemv;
+
     // The first chunk comes from our thread_id, the rest will get auto-assigned.
     int current_chunk = ith;
 
@@ -2289,8 +2330,8 @@ UseGgmlGemm2:;
         const int64_t ith0 = current_chunk % nchunk0;
         const int64_t ith1 = current_chunk / nchunk0;
 
-        const int64_t ir0_start = dr0 * ith0;
-        const int64_t ir0_end = (d6 && ith0 == nchunk0 - 1) ? nr0 : MIN(ir0_start + dr0, nr0);
+        const int64_t ir0_start = bf16_balanced ? (nr0 * ith0) / nchunk0 : dr0 * ith0;
+        const int64_t ir0_end = bf16_balanced ? (nr0 * (ith0 + 1)) / nchunk0 : ((d6 && ith0 == nchunk0 - 1) ? nr0 : MIN(ir0_start + dr0, nr0));
 
         const int64_t ir1_start = dr1 * ith1;
         const int64_t ir1_end = MIN(ir1_start + dr1, nr1);

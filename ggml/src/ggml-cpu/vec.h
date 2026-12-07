@@ -73,6 +73,10 @@ ggml_vec_dot_t ggml_vec_dot_float_multirow(enum ggml_type type);
 
 void ggml_vec_dot_f32(int n, float * GGML_RESTRICT s, size_t bs, const float * GGML_RESTRICT x, size_t bx, const float * GGML_RESTRICT y, size_t by, int nrc);
 void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * GGML_RESTRICT x, size_t bx, ggml_bf16_t * GGML_RESTRICT y, size_t by, int nrc);
+#if defined(__AVX512BF16__) && defined(__AVX512F__)
+void ggml_fp32_to_bf16_row_avx512(const float * x, ggml_bf16_t * y, int64_t n);
+void ggml_gemv_bf16_bf16_avx512(int n, int nr, float * s, const void * x, size_t bx, const ggml_bf16_t * y, int rows);
+#endif
 // AK-CPU-ROUTER-BF16 (GGML_ROUTER_BF16): x is BF16 storage of an F32 tensor whose every value is exactly
 // representable in BF16. Widens x to F32 and runs the SAME accumulation as ggml_vec_dot_f32, so the result
 // is bit-identical to ggml_vec_dot_f32 on the original F32 data. Returns false where that cannot be promised

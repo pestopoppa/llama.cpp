@@ -324,6 +324,102 @@ void ggml_vec_dot_bf16_f32_exact(int n, float * GGML_RESTRICT s, const ggml_bf16
 #endif
 }
 
+#if defined(__AVX512BF16__) && defined(__AVX512F__)
+void ggml_fp32_to_bf16_row_avx512(const float * x, ggml_bf16_t * y, int64_t n) {
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        const __m512 lo = _mm512_loadu_ps(x + i);
+        const __m512 hi = _mm512_loadu_ps(x + i + 16);
+        _mm512_storeu_si512(y + i, m512i(_mm512_cvtne2ps_pbh(hi, lo)));
+        // VCVTNE2PS2BF16 flushes subnormal inputs; preserve the scalar converter's result.
+        const __m512i mask = _mm512_set1_epi32(0x7fffffff);
+        const __m512i max_subnormal = _mm512_set1_epi32(0x007fffff);
+        const __m512i one = _mm512_set1_epi32(1);
+        const __m512i lo_abs = _mm512_and_si512(_mm512_castps_si512(lo), mask);
+        const __m512i hi_abs = _mm512_and_si512(_mm512_castps_si512(hi), mask);
+        uint32_t tiny = _mm512_cmplt_epu32_mask(_mm512_sub_epi32(lo_abs, one), max_subnormal);
+        tiny |= (uint32_t) _mm512_cmplt_epu32_mask(_mm512_sub_epi32(hi_abs, one), max_subnormal) << 16;
+        if (tiny) {
+            for (int j = 0; j < 32; ++j) {
+                if (tiny & (1u << j)) {
+                    y[i + j] = GGML_FP32_TO_BF16(x[i + j]);
+                }
+            }
+        }
+    }
+    for (; i < n; ++i) {
+        y[i] = GGML_FP32_TO_BF16(x[i]);
+    }
+}
+
+#define GGML_BF16_GEMV_ROWS(NR) \
+static inline void ggml_gemv_bf16_bf16_##NR##row_avx512( \
+        int n, float * s, const char * x, size_t bx, const ggml_bf16_t * y) { \
+    __m512 acc[NR][4]; \
+    for (int r = 0; r < NR; ++r) { \
+        for (int u = 0; u < 4; ++u) { \
+            acc[r][u] = _mm512_setzero_ps(); \
+        } \
+    } \
+    int i = 0; \
+    for (; i + 128 <= n; i += 128) { \
+        for (int r = 0; r < NR; ++r) { \
+            if (i + 256 < n) { \
+                _mm_prefetch(x + r * bx + (i + 256) * sizeof(ggml_bf16_t), _MM_HINT_T0); \
+            } \
+        } \
+        for (int u = 0; u < 4; ++u) { \
+            const __m512bh vy = m512bh(_mm512_loadu_si512(y + i + 32 * u)); \
+            for (int r = 0; r < NR; ++r) { \
+                const ggml_bf16_t * xr = (const ggml_bf16_t *) (x + r * bx); \
+                acc[r][u] = _mm512_dpbf16_ps(acc[r][u], \
+                        m512bh(_mm512_loadu_si512(xr + i + 32 * u)), vy); \
+            } \
+        } \
+    } \
+    for (; i + 32 <= n; i += 32) { \
+        const __m512bh vy = m512bh(_mm512_loadu_si512(y + i)); \
+        for (int r = 0; r < NR; ++r) { \
+            const ggml_bf16_t * xr = (const ggml_bf16_t *) (x + r * bx); \
+            acc[r][0] = _mm512_dpbf16_ps(acc[r][0], m512bh(_mm512_loadu_si512(xr + i)), vy); \
+        } \
+    } \
+    for (int r = 0; r < NR; ++r) { \
+        ggml_float sum = (ggml_float) _mm512_reduce_add_ps(_mm512_add_ps( \
+                _mm512_add_ps(acc[r][0], acc[r][1]), _mm512_add_ps(acc[r][2], acc[r][3]))); \
+        const ggml_bf16_t * xr = (const ggml_bf16_t *) (x + r * bx); \
+        for (int k = i; k < n; ++k) { \
+            sum += (ggml_float) (GGML_BF16_TO_FP32(xr[k]) * GGML_BF16_TO_FP32(y[k])); \
+        } \
+        s[r] = sum; \
+    } \
+}
+
+GGML_BF16_GEMV_ROWS(1)
+GGML_BF16_GEMV_ROWS(2)
+GGML_BF16_GEMV_ROWS(4)
+#undef GGML_BF16_GEMV_ROWS
+
+void ggml_gemv_bf16_bf16_avx512(int n, int nr, float * s, const void * vx, size_t bx,
+        const ggml_bf16_t * y, int rows) {
+    const char * x = (const char *) vx;
+    int r = 0;
+    if (rows == 4) {
+        for (; r + 4 <= nr; r += 4) {
+            ggml_gemv_bf16_bf16_4row_avx512(n, s + r, x + r * bx, bx, y);
+        }
+    }
+    if (rows >= 2) {
+        for (; r + 2 <= nr; r += 2) {
+            ggml_gemv_bf16_bf16_2row_avx512(n, s + r, x + r * bx, bx, y);
+        }
+    }
+    for (; r < nr; ++r) {
+        ggml_gemv_bf16_bf16_1row_avx512(n, s + r, x + r * bx, bx, y);
+    }
+}
+#endif
+
 void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * GGML_RESTRICT x, size_t bx, ggml_bf16_t * GGML_RESTRICT y, size_t by, int nrc) {
     assert(nrc == 1);
     GGML_UNUSED(nrc);
