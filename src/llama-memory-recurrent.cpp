@@ -5,6 +5,7 @@
 #include "llama-io.h"
 #include "llama-batch.h"
 #include "llama-model.h"
+#include "llama-ext.h"
 
 #include <algorithm>
 #include <atomic>
@@ -146,6 +147,170 @@ static bool llama_rs_ckpt_applies(const ggml_tensor * t, llama_state_seq_flags f
 }
 
 //
+// [GDN-DELTALOG]
+//
+
+// returns false when some consumer of the S rows does not go through the CPU gated_delta_net op with in-place snapshots
+static bool llama_gdn_deltalog_supported(const llama_model & model, ggml_type type_s, uint32_t mem_size, uint32_t n_seq_max, uint32_t n_rs_seq, bool rs_replay) {
+    const char * env = std::getenv("LLAMA_GDN_DELTALOG");
+    if (env == nullptr || std::atoi(env) <= 0) {
+        return false;
+    }
+
+    const auto & hparams = model.hparams;
+
+    const char * env_snap  = std::getenv("LLAMA_GDN_SNAP_INPLACE");
+    const char * env_euler = std::getenv("LLAMA_QWEN35_EULER_LOOP");
+
+    const bool arch_ok = model.arch == LLM_ARCH_QWEN3NEXT || model.arch == LLM_ARCH_QWEN35 ||
+                         model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP;
+
+    bool ok = arch_ok && type_s == GGML_TYPE_F32 && mem_size == 1 && n_seq_max == 1 && !rs_replay &&
+        n_rs_seq > 0 && n_rs_seq < 64 &&
+        !(env_snap != nullptr && std::atoi(env_snap) <= 0) && env_euler == nullptr && !llama_fused_decode_env_enabled() &&
+        llama_rs_ckpt_comp_from_env() == LLAMA_RS_CKPT_COMP_OFF && // [K5] no lossy checkpoints of replayed states
+        hparams.ssm_dt_rank > 0 && hparams.ssm_d_inner % hparams.ssm_dt_rank == 0;
+
+    if (ok) {
+        const size_t H   = hparams.ssm_dt_rank;
+        const size_t S   = hparams.ssm_d_inner/H;
+        const size_t cap = n_rs_seq + 1;
+        // the log has to fit into one state row
+        ok = S*S*H == hparams.n_embd_s() && 16 + 2*cap*H*(16 + 2*S) <= S*S*H;
+    }
+    if (!ok) {
+        LLAMA_LOG_WARN("%s: LLAMA_GDN_DELTALOG is set but not supported by this context, using full snapshots\n", __func__);
+    }
+    return ok;
+}
+
+static bool llama_gdn_deltalog_buft_ok(ggml_backend_buffer_type_t buft) {
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    return ggml_backend_buft_is_host(buft) && (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU);
+}
+
+void llama_memory_recurrent::dl_reset() {
+    const uint32_t row = dl.row;
+    dl = {};
+    dl.row = row;
+}
+
+void llama_memory_recurrent::dl_set_hdr(const llama_gdn_deltalog_hdr & hdr) {
+    for (ggml_tensor * s : s_l) {
+        if (s != nullptr) {
+            std::memcpy((char *) s->data + dl.row*s->nb[1], &hdr, sizeof(hdr));
+        }
+    }
+}
+
+void llama_memory_recurrent::dl_rollback(uint32_t n_back) {
+    if (dl.row == 0) {
+        return;
+    }
+    if (dl.n_log > 0) {
+        GGML_ASSERT(n_back < dl.n_log);
+        dl.live  = dl.base;
+        dl.n_rep = dl.n_log - n_back;
+        dl.n_log = 0;
+    } else {
+        // the last ubatch wrote regular snapshots
+        dl.live = n_back;
+    }
+}
+
+void llama_memory_recurrent::dl_begin_ubatch(const llama_ubatch & ubatch, bool fresh) {
+    if (dl.row == 0) {
+        return;
+    }
+    if (fresh) {
+        dl_reset(); // the graph clears slot 0 and starts from it
+    }
+
+    const uint32_t n_tokens = ubatch.n_seq_tokens;
+
+    GGML_ASSERT(ubatch.n_seqs == 1);
+
+    bool ok = n_tokens <= n_rs_seq + 1;
+    for (uint32_t t = 0; ubatch.parent && t < n_tokens && ok; ++t) {
+        ok = ubatch.parent[t] == (int32_t) t - 1;
+    }
+
+    if (!ok) {
+        // long ubatch or branching tree: the regular op reads the slot picked by s_copy() and writes the snapshots
+        dl_replay(dl.live, dl.n_rep, rs_idx[0]);
+        dl_set_hdr({ LLAMA_GDN_DELTALOG_MAGIC, 0, 0, 0, 0, 0, 1, (int32_t) n_rs_seq + 1 });
+        dl_reset();
+        return;
+    }
+
+    // a single token cannot be rolled back, so it updates the state in place
+    const uint32_t dst = n_tokens == 1 ? dl.live : dl.live == 0 ? 1 : 0;
+
+    dl_set_hdr({ LLAMA_GDN_DELTALOG_MAGIC, 1, (int32_t) dl.n_rep, (int32_t) dl.live, (int32_t) dst,
+            (int32_t) dl.bank, (int32_t) (1 - dl.bank), (int32_t) n_rs_seq + 1 });
+
+    dl.base  = dl.live;
+    dl.live  = dst;
+    dl.bank  = 1 - dl.bank;
+    dl.n_rep = 0;
+    dl.n_log = n_tokens > 1 ? n_tokens : 0;
+}
+
+void llama_memory_recurrent::dl_replay(uint32_t src, uint32_t n_rep, uint32_t dst) {
+    if (n_rep == 0 && src == dst) {
+        return;
+    }
+    if (!dl_backend) {
+        dl_backend.reset(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+        GGML_ASSERT(dl_backend);
+    }
+
+    dl_set_hdr({ LLAMA_GDN_DELTALOG_MAGIC, 2, (int32_t) n_rep, (int32_t) src, (int32_t) dst,
+            (int32_t) dl.bank, (int32_t) (1 - dl.bank), (int32_t) n_rs_seq + 1 });
+
+    const int64_t H = hparams.ssm_dt_rank;
+    const int64_t S = hparams.ssm_d_inner/H;
+
+    // one gated_delta_net op per layer in replay-only mode: it touches nothing but the cache rows, so that the same
+    // kernel does the replay here and in a decode. The other operands only carry the shapes
+    ggml_init_params params = {
+        /*.mem_size   =*/ 16*s_l.size()*ggml_tensor_overhead() + ggml_graph_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx { ggml_init(params) };
+    ggml_cgraph * gf = ggml_new_graph(ctx.get());
+
+    for (ggml_tensor * s : s_l) {
+        if (s == nullptr) {
+            continue;
+        }
+        ggml_tensor * x     = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, S, H, 1);
+        ggml_tensor * g     = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, 1, H, 1);
+        ggml_tensor * state = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, S, S, H);
+        ggml_tensor * op    = ggml_gated_delta_net(ctx.get(), x, x, x, g, g, state, 2);
+        for (ggml_tensor * t : { x, g, state, op }) {
+            t->data   = s->data;
+            t->buffer = s->buffer;
+        }
+        ggml_gated_delta_net_set_snap_dst(op, ggml_view_3d(ctx.get(), s, s->ne[0], 1, 1, s->nb[1], s->nb[1], 0));
+        op->op_params[5] = (int32_t) dl.row;
+        ggml_build_forward_expand(gf, op);
+    }
+
+    if (ggml_backend_graph_compute(dl_backend.get(), gf) != GGML_STATUS_SUCCESS) {
+        GGML_ABORT("[GDN-DELTALOG] replay failed");
+    }
+}
+
+void llama_memory_recurrent::dl_materialize() {
+    if (dl.row > 0 && dl.n_rep > 0) {
+        dl_replay(dl.live, dl.n_rep, dl.live);
+        dl.n_rep = 0;
+    }
+}
+
+//
 // llama_memory_recurrent
 //
 
@@ -168,6 +333,15 @@ llama_memory_recurrent::llama_memory_recurrent(
     this->n_rs_seq  = n_rs_seq;
     this->rs_replay = rs_replay && n_rs_seq > 0;
     rs_idx.assign(n_seq_max, 0);
+
+    bool use_dl = llama_gdn_deltalog_supported(model, type_s, mem_size, n_seq_max, n_rs_seq, this->rs_replay);
+    for (int i = 0; i < n_layer && use_dl && offload; i++) {
+        use_dl = (filter && !filter(i)) || llama_gdn_deltalog_buft_ok(ggml_backend_dev_buffer_type(model.dev_layer(i)));
+    }
+    if (use_dl) {
+        dl.row = 1 + n_rs_seq;
+        LLAMA_LOG_INFO("%s: LLAMA_GDN_DELTALOG = 1 (factor log of %u tokens)\n", __func__, 1 + n_rs_seq);
+    }
 
     cells.clear();
     cells.resize(mem_size);
@@ -243,7 +417,7 @@ llama_memory_recurrent::llama_memory_recurrent(
 
         const uint32_t n_rows = mem_size * (this->rs_replay ? 1 : 1 + n_rs_seq);
         ggml_tensor * r = ggml_new_tensor_2d(ctx, type_r, n_embd_r, n_rows);
-        ggml_tensor * s = ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(), n_rows);
+        ggml_tensor * s = ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(), n_rows + (use_dl ? 1 : 0));
         ggml_format_name(r, "cache_r_l%d", i);
         ggml_format_name(s, "cache_s_l%d", i);
         r_l[i] = r;
@@ -316,6 +490,7 @@ void llama_memory_recurrent::clear(bool data) {
         cells[i].snap_valid = 0;
     }
     snap_active.clear();
+    dl_reset();
 
     head = 0;
     used = 0;
@@ -384,6 +559,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                         cell.rs_max = 0;
                     } else {
                         set_rs_idx(seq_id, (uint32_t) rollback);
+                        dl_rollback((uint32_t) rollback);
                     }
                     cell.pos = p0 - 1;
                     return true;
@@ -624,6 +800,7 @@ bool llama_memory_recurrent::tree_accept(llama_seq_id seq_id, const int32_t * co
     }
     if (slot > 0) {
         set_rs_idx(seq_id, slot);
+        dl_rollback(slot);
     }
     cell.pos = it->second[c];
     tree_pos.erase(it);
@@ -645,6 +822,22 @@ bool llama_memory_recurrent::seq_snap_begin(llama_seq_id seq_id, uint32_t n_back
         cell.pos < (llama_pos) n_back || cell.src != tail_id) {
         return false;
     }
+    if (dl.row > 0) {
+        if (dl.n_log > 0) {
+            // rebuild the snapshot in a slot that holds neither the live state nor the input state of its log
+            uint32_t slot = 0;
+            while (slot == dl.live || slot == dl.base) {
+                slot++;
+            }
+            if (slot > n_rs_seq) {
+                return false;
+            }
+            dl_replay(dl.base, dl.n_log - n_back, slot);
+            dl.snap = (int32_t) slot;
+        } else {
+            dl.snap = (int32_t) n_back;
+        }
+    }
     snap_active[seq_id] = { tail_id, cell.pos };
     set_rs_idx(seq_id, n_back);
     cell.pos -= (llama_pos) n_back;
@@ -659,6 +852,7 @@ void llama_memory_recurrent::seq_snap_end(llama_seq_id seq_id) {
     cells[it->second.cell_id].pos = it->second.pos;
     set_rs_idx(seq_id, 0);
     snap_active.erase(it);
+    dl.snap = -1;
 }
 
 void llama_memory_recurrent::set_rs_idx(llama_seq_id seq_id, uint32_t idx) {
@@ -1180,6 +1374,9 @@ size_t llama_memory_recurrent::size_p_bytes() const {
 void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     GGML_UNUSED(flags);
 
+    // [GDN-DELTALOG] a pending replay does not change the logical state
+    const_cast<llama_memory_recurrent *>(this)->dl_materialize();
+
     std::vector<std::pair<uint32_t, uint32_t>> cell_ranges; // ranges, from inclusive, to exclusive
     std::vector<std::pair<uint32_t, uint32_t>> cell_ranges_data; // logical source row ranges
     uint32_t cell_count = 0;
@@ -1259,6 +1456,8 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
 
 void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     bool res = true;
+
+    dl_reset(); // the state is read into slot 0
 
     try {
         uint32_t cell_count;
@@ -1348,6 +1547,13 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
         }
     }
 
+    // [GDN-DELTALOG] S has its own slot
+    std::vector<std::pair<uint32_t, uint32_t>> cell_ranges_s = cell_ranges;
+    if (dl.row > 0 && !cell_ranges_s.empty()) {
+        const uint32_t slot = dl.snap >= 0 ? (uint32_t) dl.snap : dl.live;
+        cell_ranges_s = { { slot, slot + 1 } };
+    }
+
     if (!s_trans) {
         for (uint32_t il = 0; il < n_layer; ++il) {
             // skip null layers (read_data will handle this by checking "r_l" and "s_l" for null)
@@ -1368,7 +1574,7 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
                 const size_t n_floats = hparams.n_embd_s();
                 const size_t row_len  = llama_rs_ckpt_row_len(n_floats);
                 std::vector<uint8_t> blob;
-                for (const auto & range : cell_ranges) {
+                for (const auto & range : cell_ranges_s) {
                     for (uint32_t cell = range.first; cell < range.second; ++cell) {
                         const float * src = (const float *) ((const uint8_t *) s_l[il]->data + (size_t) cell * s_size_row);
                         GGML_ASSERT(llama_rs_ckpt_compress_f32(src, n_floats / row_len, row_len, comp, blob));
@@ -1380,7 +1586,7 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
                     }
                 }
             } else {
-                for (const auto & range : cell_ranges) {
+                for (const auto & range : cell_ranges_s) {
                     const size_t range_size = range.second - range.first;
                     const size_t buf_size = range_size * s_size_row;
                     io.write_tensor(s_l[il], range.first * s_size_row, buf_size);
@@ -1409,7 +1615,7 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
 
             // For each row, we get the element values of each logical cell
             for (uint32_t j = 0; j < n_embd_s; ++j) {
-                for (const auto & range : cell_ranges) {
+                for (const auto & range : cell_ranges_s) {
                     const size_t range_size = range.second - range.first;
                     const size_t src_offset = (range.first + j * mem_size) * s_size_el;
                     const size_t buf_size = range_size * s_size_el;
@@ -1771,7 +1977,10 @@ bool llama_memory_recurrent_context::apply() {
         return true;
     }
 
+    const bool fresh = mem->dl.row > 0 && mem->cells[0].src < 0;
+
     mem->find_slot(ubatches[i_next]);
+    mem->dl_begin_ubatch(ubatches[i_next], fresh);
 
     return true;
 }
@@ -1854,6 +2063,10 @@ bool llama_memory_recurrent_context::s_copy_is_identity(uint32_t n_seqs) const {
         }
     }
     return true;
+}
+
+uint32_t llama_memory_recurrent_context::get_deltalog_row() const {
+    return mem->dl.row;
 }
 
 int32_t llama_memory_recurrent_context::s_copy(int i) const {

@@ -17,6 +17,20 @@ llama_rs_ckpt_comp_mode llama_rs_ckpt_comp_from_env();
 bool llama_rs_ckpt_compress_f32(const float * src, size_t n_rows, size_t row_len, llama_rs_ckpt_comp_mode mode, std::vector<uint8_t> & out);
 bool llama_rs_ckpt_decompress_f32(const uint8_t * data, size_t len, size_t expected_floats, std::vector<float> & out);
 
+// [GDN-DELTALOG] control header at the start of the log row of each cache_s tensor, read by the CPU gated_delta_net op.
+// Keep in sync with ggml_gdn_deltalog_hdr (ggml-cpu/ops.cpp), which also documents the log layout
+struct llama_gdn_deltalog_hdr {
+    int32_t magic;
+    int32_t mode;     // 0: regular op, 1: replay + forward, 2: replay src -> dst only
+    int32_t n_rep;    // logged tokens to replay on the src slot first
+    int32_t src;      // slot of the input state
+    int32_t dst;      // slot of the final state (== src: in place, nothing is logged)
+    int32_t bank_rd;
+    int32_t bank_wr;
+    int32_t cap;      // tokens per bank
+};
+static constexpr int32_t LLAMA_GDN_DELTALOG_MAGIC = 0x474C4C44;
+
 //
 // llama_memory_recurrent
 //
@@ -110,6 +124,22 @@ public:
     struct snap_saved { int32_t cell_id; llama_pos pos; };
     std::unordered_map<llama_seq_id, snap_saved> snap_active;
 
+    // [GDN-DELTALOG] LLAMA_GDN_DELTALOG=1, single-sequence CPU contexts: a verify ubatch keeps its input state in slot
+    // `base`, writes the final state to slot `live` and logs the rank-1 factors of its tokens. The slot of S is tracked
+    // here, separately from rs_idx, which still selects the snapshot of R (and P).
+    struct deltalog {
+        uint32_t row   = 0; // row of the header and the log in s_l, 0 = disabled
+        uint32_t live  = 0; // slot of the current state (before the replay of n_rep tokens)
+        uint32_t base  = 0; // slot of the input state of the last ubatch, if n_log > 0
+        uint32_t n_log = 0; // tokens of the last ubatch in the log
+        uint32_t n_rep = 0; // logged tokens the next ubatch has to replay on `live`
+        uint32_t bank  = 0; // bank of the last log
+        int32_t  snap  = -1; // slot exposed by seq_snap_begin
+    };
+    deltalog dl;
+
+    void dl_begin_ubatch(const llama_ubatch & ubatch, bool fresh);
+
     // computed before each graph build
     uint32_t n = 0;
 
@@ -172,6 +202,14 @@ private:
     // ggml contexts for the KV cache along with the allocated backend buffers:
     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> ctxs_bufs;
 
+    ggml_backend_ptr dl_backend; // runs dl_replay, created on first use
+
+    void dl_reset();
+    void dl_rollback(uint32_t n_back);
+    void dl_set_hdr(const llama_gdn_deltalog_hdr & hdr);
+    void dl_replay(uint32_t src, uint32_t n_rep, uint32_t dst); // outside of a decode
+    void dl_materialize();                                      // apply a pending replay
+
     // true if no layers - can happen if the layer filter removes all layers
     bool is_empty() const;
 
@@ -229,6 +267,8 @@ public:
     ggml_tensor * get_spk_l (int32_t il) const;
     ggml_tensor * get_spv_l (int32_t il) const;
     ggml_tensor * get_spgb_l(int32_t il) const;
+
+    uint32_t get_deltalog_row() const; // [GDN-DELTALOG] 0 = disabled
 
     int32_t s_copy(int i) const;
     bool s_copy_is_identity(uint32_t n_seqs) const;
