@@ -680,6 +680,36 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
     return new_type;
 }
 
+// qwen4exp control tensors (llama.cpp PR #33685), applied on top of the standard mixture logic:
+//   - the tiny ssm_beta/ssm_alpha (split or merged) and ple_conv1d weights keep their source type
+//   - the hyper-connection matrices (blk.*.hc_*, blk.*.nextn.hc_*, output_hc_*) are never stored below Q8_0
+static ggml_type qwen4exp_control_tensor_type(const ggml_tensor * tensor, ggml_type new_type) {
+    const std::string name = ggml_get_name(tensor);
+
+    for (const char * key : { ".ssm_beta.", ".ssm_alpha.", ".ssm_beta_alpha.", ".ssm_ba.", ".ple_conv1d." }) {
+        if (name.find(key) != std::string::npos) {
+            return tensor->type;
+        }
+    }
+
+    if (name.find("hc_") == std::string::npos) {
+        return new_type;
+    }
+
+    switch (new_type) {
+        case GGML_TYPE_F64:
+        case GGML_TYPE_F32:
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q8_1:
+        case GGML_TYPE_Q8_K:
+            return new_type;
+        default:
+            return GGML_TYPE_Q8_0;
+    }
+}
+
 // outer wrapper: determine the ggml_type that this tensor should be quantized to
 static ggml_type llama_tensor_get_type(quantize_state_impl & qs, const llama_model_quantize_params * params, const ggml_tensor * tensor, ggml_type default_type, const tensor_metadata & tm) {
     if (!tensor_allows_quantization(params, qs.model.arch, tensor)) {
@@ -730,6 +760,10 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs, const llama_mod
         // if not manual - use the standard logic for choosing the quantization type based on the selected mixture
         if (!manual && !params->pure) {
             new_type = llama_tensor_get_type_impl(qs, new_type, tensor, params->ftype, tm.category);
+            // after the standard logic, so that its per-category layer counters advance as usual
+            if (qs.model.arch == LLM_ARCH_QWEN4EXP) {
+                new_type = qwen4exp_control_tensor_type(tensor, new_type);
+            }
         }
 
         // incompatible tensor shapes are handled here - fallback to a compatible type
