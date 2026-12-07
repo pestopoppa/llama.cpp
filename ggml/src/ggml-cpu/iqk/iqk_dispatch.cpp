@@ -2179,9 +2179,13 @@ extern "C" bool ggml_iqk_try_moe_up_gate_slab(
     }
 
     const bool pp_rowexact = !params->disable_rowexact && n_tok <= ggml_cpu_rowexact_n();
+    const char * pp_tune_env = getenv("GGML_IQK_MXFP4_FUSE_UPGATE_PP_TUNE");
+    const bool pp_tune = !pp_tune_env || atoi(pp_tune_env) != 0;
+    const int pp_repack_min = pp_tune ? 12 : 32;
     auto pp_repack = [&](int64_t count) {
-        return prefill && !pp_rowexact && iqk_dequant_type(tA, (int) count) != tA &&
-            ne01 % iqk_mul_mat_moe_granularity_ny(tA, count, false) == 0;
+        const int64_t ny = std::max<int64_t>(32, count);
+        return prefill && !pp_rowexact && count >= pp_repack_min && iqk_dequant_type(tA, (int) ny) != tA &&
+            ne01 % iqk_mul_mat_moe_granularity_ny(tA, ny, false) == 0;
     };
     bool slab_ok = true;
     unsigned checked_counts = 0;
@@ -2235,7 +2239,8 @@ extern "C" bool ggml_iqk_try_moe_up_gate_slab(
     }
 
     if (prefill) {
-        const int64_t tile = ((64 + slab_gran - 1) / slab_gran) * slab_gran;
+        const int64_t tile_rows = pp_tune ? 256 : 64;
+        const int64_t tile = ((tile_rows + slab_gran - 1) / slab_gran) * slab_gran;
         const int64_t tiles = (ne01 + tile - 1) / tile;
         int n_active = 0;
         while (n_active < n_as && matrix_row_counts[dyn_order[n_active]] > 0) {
@@ -2243,7 +2248,7 @@ extern "C" bool ggml_iqk_try_moe_up_gate_slab(
         }
         constexpr int MAX_C = 64;
         std::vector<char> packed_qact;
-        alignas(64) float tmp_g[64 * MAX_C], tmp_u[64 * MAX_C];
+        alignas(64) float tmp_g[256 * MAX_C], tmp_u[256 * MAX_C];
         iqk_mmid loc_map[MAX_C];
         for (int j = 0; j < MAX_C; ++j) {
             loc_map[j] = iqk_mmid{0, j};
