@@ -341,6 +341,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-dflash-hc-last-layer PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build_and_test(test-kpf-restore-recovery.cpp)
     target_include_directories(test-kpf-restore-recovery PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    llama_build(test-kpf-rs1-state-hash.cpp) # KPF-RS-1: needs a real hybrid GGUF (-m), run manually
+    target_include_directories(test-kpf-rs1-state-hash PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build_and_test(test-kpf-rs-refused-ctr.cpp) # KPF-RS-1-REFUSED-CTR: refused recurrent rollback counter API & guards
     target_include_directories(test-kpf-rs-refused-ctr PRIVATE ${PROJECT_SOURCE_DIR}/src)
     # Monitor M4 (KVQ-ROT-SPLIT-KV-1): independent LLAMA_ATTN_ROT_K / LLAMA_ATTN_ROT_V switches + DISABLE=1 precedence (runs on CPU)
