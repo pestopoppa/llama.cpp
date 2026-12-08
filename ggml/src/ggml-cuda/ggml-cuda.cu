@@ -4844,7 +4844,7 @@ static bool ggml_cuda_shexp9_chain(const ggml_cgraph * g, int i, ggml_op op,
     auto a = g->nodes[i + 1];
     auto h = g->nodes[i + 2];
     auto d = g->nodes[i + 3];
-    // Wave 35C: T > 1 only with GGML_HIP_MOE_SHEXP_T. Routed src1 is [2048, 1, T], shared src1 is [2048, T].
+    // Wave 35C: T > 1 only as allowed by GGML_HIP_MOE_SHEXP_T (default 3: T = 5..32). Routed src1 is [2048, 1, T], shared src1 is [2048, T].
     const bool    id = op == GGML_OP_MUL_MAT_ID;
     const int64_t T  = u->op == op && u->src[1] ? u->src[1]->ne[id ? 2 : 1] : 0;
     if (T != 1 && !ggml_cuda_q8_moe_shexp_t_supported(T)) { return false; }

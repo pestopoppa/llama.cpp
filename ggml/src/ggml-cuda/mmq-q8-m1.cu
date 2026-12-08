@@ -1525,11 +1525,11 @@ bool ggml_cuda_q8_moe_pair_fusion_eligible(
 static constexpr size_t Q8_M1_PREQ_BYTES = 128u * 1024u;
 static constexpr size_t Q8_MOE_PREQ_COUNTER_BYTES = 9u * 16u * sizeof(unsigned);
 
-// Wave 35C (GGML_HIP_MOE_SHEXP_T, default 0): fold the shared expert into the W33I / W34D ballot kernels as a 9th slot.
-//   1: T = 2..8 (W33I). 2: also T = 9..32 (W34D). T = 1 keeps using GGML_HIP_MOE_SHEXP9.
+// Wave 35C (GGML_HIP_MOE_SHEXP_T, default 3): fold the shared expert into the W33I / W34D ballot kernels as a 9th slot.
+//   0: off. 1: T = 2..8 (W33I). 2: T = 2..32 (W34D above 8). 3: T = 5..32. T = 1 keeps using GGML_HIP_MOE_SHEXP9.
 #if defined(GGML_USE_HIP)
 static int q8_moe_shexp_t_mode() {
-    static const int mode = std::max(0, std::min(2, q8m1_env_int("GGML_HIP_MOE_SHEXP_T", 0)));
+    static const int mode = std::max(0, std::min(3, q8m1_env_int("GGML_HIP_MOE_SHEXP_T", 3)));
     return mode;
 }
 #endif
@@ -2698,16 +2698,27 @@ bool ggml_cuda_q8_moe_shexp9_try(ggml_backend_cuda_context & ctx,
 #endif
 }
 
-bool ggml_cuda_q8_moe_shexp_t_supported(const int64_t n_tokens) {
+bool ggml_cuda_q8_moe_shexp_allows_t(const int64_t n_tokens) {
 #if defined(GGML_USE_HIP)
     const int mode = q8_moe_shexp_t_mode();
-    if (mode == 0 || n_tokens < 2 || !ggml_cuda_q8_moe_shexp9_enabled()) {
+    const int min_t = mode == 3 ? 5 : 2;
+    const int max_t = mode == 1 ? 8 : 32;
+    return mode != 0 && n_tokens >= min_t && n_tokens <= max_t;
+#else
+    GGML_UNUSED(n_tokens);
+    return false;
+#endif
+}
+
+bool ggml_cuda_q8_moe_shexp_t_supported(const int64_t n_tokens) {
+#if defined(GGML_USE_HIP)
+    if (!ggml_cuda_q8_moe_shexp_allows_t(n_tokens) || !ggml_cuda_q8_moe_shexp9_enabled()) {
         return false;
     }
     if (n_tokens <= 8) {
         return q8_moe_w33i_enabled() && (n_tokens >= 4 || q8_moe_w34a_mode() >= 2);
     }
-    return mode >= 2 && n_tokens <= q8_moe_w34d_max_tokens();
+    return n_tokens <= q8_moe_w34d_max_tokens();
 #else
     GGML_UNUSED(n_tokens);
     return false;

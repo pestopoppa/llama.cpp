@@ -2077,7 +2077,7 @@ static bool q4hc_wave9d() {
 static void q4hc_run_combine(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_q4hc_anchor & an);
 
 #if defined(GGML_USE_HIP) && GGML_HIP_Q4_HC_BATCH_W31C
-// Wave35B (GGML_HIP_Q4_HC_SLICE_T32=1): a BF16 mix with 9 <= T <= 32 as balanced W31C slices of <= 8 tokens.
+// Wave35B (GGML_HIP_Q4_HC_SLICE_T32, default on): a BF16 mix with 9 <= T <= 32 as balanced W31C slices of <= 8 tokens.
 // Slices are independent: the planner proved over all T tokens that x / gamma (and res / bo / inj of a folded combine)
 // do not overlap anything the mix writes (dst, lo, xn; for the fold also the combine dst), so an early slice never
 // clobbers an input of a later one. The `part` scratch is per launch (<= 8 tokens, from the pool) and may be reused by the

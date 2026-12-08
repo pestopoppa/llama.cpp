@@ -788,7 +788,7 @@ static bool test_sigmoid_t32() {
         c.S_v = 128; c.H_k = 2; c.H_v = 4;
         c.B = bt[0]; c.T = bt[1]; c.sigmoid_z = true;
         unsetenv("GGML_HIP_GDN_SIGMOID_T32");
-        matches("sigmoid_t32_default_off", c, false);
+        matches("sigmoid_t32_default_on", c, true);
         setenv("GGML_HIP_GDN_SIGMOID_T32", "0", 1);
         matches("sigmoid_t32_off", c, false);
         setenv("GGML_HIP_GDN_SIGMOID_T32", "2", 1);

@@ -27,7 +27,7 @@
 //   5. rule 3/4 run to a fixed point, since dropping an anchor un-elides its chain (whose nodes then write memory).
 // Shape/type gates (anything else runs unfused, i.e. falls through to H13b and the stock kernels):
 //   x f32 [E,H,T] nb0==4, 1 <= T <= GGML_HIP_Q4_HC_FUSE_MAX_T (default 8), E % 1024 == 0, H*E <= 8192, H | 64,
-//   (Wave35B, GGML_HIP_Q4_HC_SLICE_T32=1: BF16 mixes of the W31C shape and the MoE combine up to T = 32)
+//   (Wave35B, GGML_HIP_Q4_HC_SLICE_T32, default on: BF16 mixes of the W31C shape and the MoE combine up to T = 32)
 //   gamma f32 contiguous with E*H elements, weights F32/F16/BF16/Q8_0 (Q8_0 can be excluded: GGML_HIP_Q4_HC_FUSE_Q8=0),
 //   low rank R % 256 == 0 && R <= 512, all vector rows 16-byte aligned.
 // The un-merged mix WITH an inject (separate hc_*_inject MUL_MAT reading xn) is deliberately not matched (xn would have
@@ -102,14 +102,14 @@ struct ggml_cuda_q4hc_opts {
 };
 
 // ------------------------------------------------------------------------------------------------- Wave35B slices
-// GGML_HIP_Q4_HC_SLICE_T32 (default 0): T = 9..32. A BF16 mix runs the W31C kernels once per balanced token slice of at
+// GGML_HIP_Q4_HC_SLICE_T32 (default 1, 0 disables): T = 9..32. A BF16 mix runs the W31C kernels once per balanced token slice of at
 // most 8 tokens; the MoE combine takes T from its grid and needs no slicing. Q8_0 mixes keep T <= max_t.
 #define GGML_Q4HC_SLICE_NT    8
 #define GGML_Q4HC_SLICE_MAX_T 32
 
 inline bool ggml_q4hc_slice_t32_enabled() {
     const char * v = std::getenv("GGML_HIP_Q4_HC_SLICE_T32");
-    return v != nullptr && std::atoi(v) != 0;
+    return v == nullptr || std::atoi(v) != 0;
 }
 
 inline int64_t ggml_q4hc_slice_count(int64_t T) { return (T + GGML_Q4HC_SLICE_NT - 1) / GGML_Q4HC_SLICE_NT; }

@@ -264,7 +264,7 @@ inline bool match_anchor(const plan_ctx & c, ggml_tensor * anchor, ggml_cuda_gdn
 
     const bool z_sigmoid = is_unary(sl, GGML_UNARY_OP_SIGMOID);
     const char * sigmoid_t32 = getenv("GGML_HIP_GDN_SIGMOID_T32");
-    const int64_t sigmoid_max_tokens = sigmoid_t32 && strcmp(sigmoid_t32, "1") == 0 ? 32 : 8;
+    const int64_t sigmoid_max_tokens = !sigmoid_t32 || strcmp(sigmoid_t32, "1") == 0 ? 32 : 8;
     const bool q4_batch = z_sigmoid && ggml_q4_wave3b_enabled() &&
                           anchor->ne[2] >= 1 && anchor->ne[3] >= 1 && anchor->ne[3] <= 8 &&
                           anchor->ne[2] <= sigmoid_max_tokens / anchor->ne[3];

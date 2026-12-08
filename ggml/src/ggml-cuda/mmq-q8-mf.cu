@@ -1802,7 +1802,7 @@ static int q8mf_batch_ne2(const ggml_tensor * w, const ggml_tensor * x, const gg
 
 // Flatten only shared-weight, dense [K,T,B] inputs. Keep the packed weight layout unchanged.
 static int q8mf_flatten_3d(const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * dst) {
-    static const bool enabled = q8mf_env_int("GGML_HIP_MF6_FLATTEN_3D", 0) == 1;
+    static const bool enabled = q8mf_env_int("GGML_HIP_MF6_FLATTEN_3D", 1) == 1;
     const q8mf_cfg & cfg = q8mf_get_cfg();
     if (!enabled || cfg.variant != 6 || !cfg.det || cfg.tamper ||
             w->type != GGML_TYPE_Q8_0 || x->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
