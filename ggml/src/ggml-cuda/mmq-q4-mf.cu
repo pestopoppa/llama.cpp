@@ -622,7 +622,7 @@ static const q4mf_cfg & q4mf_get_cfg() {
         // M = 1, 2: stock MMVQ is faster (stage 53: 40 vs 70 us at M = 1). M = 25..32: v1 lost to stock MMQ (pp32 446 vs 506 t/s),
         // v2 won or tied in all 6 op timings at M = 32 (stage 53v3b, 131..174 vs 155..183 us) and v3 only removes work from it.
         c.mmin   = std::max(1, env("GGML_HIP_Q4_MF_MIN", 3));
-        c.mmax   = env("GGML_HIP_Q4_MF", 0) == 0 ? 0 : std::max(0, std::min(2 * Q4MF_CT, env("GGML_HIP_Q4_MF_MAX", 32)));
+        c.mmax   = env("GGML_HIP_Q4_MF", 1) == 0 ? 0 : std::max(0, std::min(2 * Q4MF_CT, env("GGML_HIP_Q4_MF_MAX", 32)));
         c.repack = std::max(0, std::min(2, env("GGML_HIP_Q4_MF_REPACK", 0)));
         return c;
     }();

@@ -13,7 +13,7 @@
 
 int ggml_cuda_q4_moe_w39_mode() {
 #if defined(GGML_USE_HIP)
-    static const int mode = [] { const char * v = getenv("GGML_HIP_Q4_MOE_W39"); return v ? atoi(v) : 0; }();
+    static const int mode = [] { const char * v = getenv("GGML_HIP_Q4_MOE_W39"); return v ? atoi(v) : 3; }();
     return mode;
 #else
     return 0;

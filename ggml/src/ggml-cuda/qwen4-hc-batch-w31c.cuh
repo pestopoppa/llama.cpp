@@ -708,7 +708,7 @@ static bool q4hc_w32o_up() {
 // Read once per process. Part of ggml_cuda_q4hc_mode_sig.
 static int q4hc_w39() {
     static const int v = [] {
-        const int m = q4hc_batch_w31c_enabled() ? q4hc_env_int("GGML_HIP_Q4_HC_W39", 0) : 0;
+        const int m = q4hc_batch_w31c_enabled() ? q4hc_env_int("GGML_HIP_Q4_HC_W39", 2) : 0;
         return m >= 1 && m <= 5 ? m : 0;
     }();
     return v;

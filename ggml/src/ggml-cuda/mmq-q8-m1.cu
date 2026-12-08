@@ -400,7 +400,7 @@ q8m1_gemv(const char * __restrict__ W, const char * __restrict__ W_gate,
 bool ggml_cuda_shexp_w39_supported(const ggml_tensor * up, const ggml_tensor * gate,
         const ggml_tensor * glu, const ggml_tensor * down, int cc) {
 #if defined(GGML_USE_HIP)
-    static const bool enabled = q8m1_env_int("GGML_HIP_SHEXP_FUSE_W39", 0) == 1;
+    static const bool enabled = q8m1_env_int("GGML_HIP_SHEXP_FUSE_W39", 1) == 1;
     if (!enabled || !GGML_CUDA_CC_IS_CDNA2(cc) || !up || !gate || !glu || !down ||
             up->op != GGML_OP_MUL_MAT || gate->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU ||
             down->op != GGML_OP_MUL_MAT || down->src[1] != glu ||
