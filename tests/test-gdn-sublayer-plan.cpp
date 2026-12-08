@@ -744,7 +744,7 @@ static bool test_read_getrows_elision() {
                 ok &= run_gr_case("W31J_shifted_cross_alias", B, K, K, false, false, false, true, 0, T, 1);
                 ok &= run_gr_case("W31J_extra_overwrites_read", B, K, K, true, false, true, true, 1, T, 0, true);
                 ok &= run_gr_case("W31J_identity_BF16", B, K, K, false, true, true, true, 1, T, 0, false, GGML_TYPE_BF16);
-                if (B * T <= 8) {
+                if (B * T <= 8 && ggml_q4_wave3b_enabled()) {
                     ok &= run_gr_case("W31J_sigmoid_z", B, K, K, false, true, true, true, 1, T, 0, false, GGML_TYPE_F32, true);
                 }
             }
@@ -753,14 +753,16 @@ static bool test_read_getrows_elision() {
         ok &= run_gr_case("W31J_disabled", B, 1, 1, false, false, false, true, 1, 1);
         unsetenv("GGML_HIP_GDN_INPLACE_BATCH_W31J");
     }
-    setenv("GGML_HIP_GDN_SIGMOID_T32", "1", 1);
-    for (auto bt : {std::array<int, 2>{4, 3}, {8, 3}, {4, 8}}) {
-        ok &= run_gr_case("sigmoid_t32_identity_rollback", bt[0], 16, 16, false, true, true,
-                          true, 1, bt[1], 0, false, GGML_TYPE_F32, true);
-        ok &= run_gr_case("sigmoid_t32_cross_alias_fallback", bt[0], 16, 16, false, false, false,
-                          true, 0, bt[1], 1, false, GGML_TYPE_F32, true);
+    if (ggml_q4_wave3b_enabled()) {
+        setenv("GGML_HIP_GDN_SIGMOID_T32", "1", 1);
+        for (auto bt : {std::array<int, 2>{4, 3}, {8, 3}, {4, 8}}) {
+            ok &= run_gr_case("sigmoid_t32_identity_rollback", bt[0], 16, 16, false, true, true,
+                              true, 1, bt[1], 0, false, GGML_TYPE_F32, true);
+            ok &= run_gr_case("sigmoid_t32_cross_alias_fallback", bt[0], 16, 16, false, false, false,
+                              true, 0, bt[1], 1, false, GGML_TYPE_F32, true);
+        }
+        unsetenv("GGML_HIP_GDN_SIGMOID_T32");
     }
-    unsetenv("GGML_HIP_GDN_SIGMOID_T32");
     return ok;
 }
 
@@ -783,6 +785,15 @@ static bool test_sigmoid_t32() {
     };
     setenv("GGML_HIP_Q4_REUSE_FUSE", "1", 1);
     setenv("GGML_HIP_Q4_WAVE3B", "1", 1);
+    if (!ggml_q4_wave3b_enabled()) {
+        sublayer_case c;
+        c.S_v = 128; c.H_k = 2; c.H_v = 4; c.B = 4; c.T = 3; c.sigmoid_z = true;
+        unsetenv("GGML_HIP_GDN_SIGMOID_T32");
+        matches("sigmoid_t32_non_hip_unmatched", c, false);
+        unsetenv("GGML_HIP_Q4_WAVE3B");
+        unsetenv("GGML_HIP_Q4_REUSE_FUSE");
+        return ok;
+    }
     for (auto bt : {std::array<int, 2>{4, 3}, {8, 3}, {4, 8}, {2, 16}}) {
         sublayer_case c;
         c.S_v = 128; c.H_k = 2; c.H_v = 4;
