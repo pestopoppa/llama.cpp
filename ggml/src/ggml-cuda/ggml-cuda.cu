@@ -2193,10 +2193,8 @@ static bool ggml_cuda_should_fuse_glu_mmq(const ggml_tensor * glu, const ggml_te
         return false;
     }
 
-    // GGML_HIP_Q4_MF (default off): this weight runs on the streaming MFMA path up to M = GGML_HIP_Q4_MF_MAX, not on MMQ
-    if (dst->op == GGML_OP_MUL_MAT && ggml_cuda_q4_mf_covers(weight, glu->ne[1], cc)) {
-        return false;
-    }
+    // GGML_HIP_Q4_MF (default off): this weight runs on the streaming MFMA path, whose pre-pass takes the same GLUs at every M
+    const bool use_q4_mf = dst->op == GGML_OP_MUL_MAT && ggml_cuda_q4_mf_eligible(weight, glu, dst, cc);
 
     // native FP4 has its own activation quantization path
     const bool native_fp4 = blackwell_mma_available(cc) && (weight->type == GGML_TYPE_MXFP4);
@@ -2221,7 +2219,7 @@ static bool ggml_cuda_should_fuse_glu_mmq(const ggml_tensor * glu, const ggml_te
 
     static constexpr std::array<ggml_glu_op, 3> valid_glu_ops = { GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU, GGML_GLU_OP_SWIGLU_OAI };
 
-    return layout_ok && !native_fp4 && !bad_padding_clear && use_mmq &&
+    return layout_ok && !native_fp4 && !bad_padding_clear && (use_mmq || use_q4_mf) &&
         std::find(valid_glu_ops.begin(), valid_glu_ops.end(), ggml_get_glu_op(glu)) != valid_glu_ops.end();
 }
 
@@ -2513,11 +2511,11 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return;
     }
     // EXL3-LB1c-Q4K-MFMA: OPT-IN GGML_HIP_Q4_MF=1 streaming int8 MFMA path for Q4_K / Q5_K / IQ4_XS at
-    // M = GGML_HIP_Q4_MF_MIN.._MAX (default 3..24, at most 1..32; CDNA2, K % 256 == 0, N % 64 == 0); everything else falls
+    // M = GGML_HIP_Q4_MF_MIN.._MAX (default 3..32, at most 1..32; CDNA2, K % 256 == 0, N % 64 == 0); everything else falls
     // through to MMVQ / MMQ.
     if (ggml_cuda_q4_mf_eligible(src0, src1, dst, cc)) {
         ggml_cuda_log_mul_mat_route("Q4_MF", src0, src1, dst, cc, ne11);
-        ggml_cuda_mul_mat_q4_mf(ctx, src0, src1, dst);
+        ggml_cuda_mul_mat_q4_mf(ctx, src1, dst);
         return;
     }
     if (ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
@@ -5636,6 +5634,20 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return 1;
     }
 
+    // GGML_HIP_Q4_MF (default off): adjacent MUL_MATs with the same src1 (ffn_up, ffn_gate) share one activation pre-pass. They
+    // still run in graph order and src1 is only read before the first write, so no output can clobber an input.
+    if (node->op == GGML_OP_MUL_MAT && node->src[1]->ne[1] > 1 && i + 1 < cgraph->n_nodes && !nodes_fused[i + 1] &&
+        (cgraph->nodes[i + 1]->flags & GGML_TENSOR_FLAG_COMPUTE) && cuda_ctx->stream_context().concurrent_events.empty()) {
+        ggml_tensor * mm1 = cgraph->nodes[i + 1];
+        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        if (ggml_cuda_q4_mf_pair_eligible(node, mm1, cc)) {
+            ggml_cuda_log_mul_mat_route("Q4_MF_PAIR", node->src[0], node->src[1], node, cc, node->src[1]->ne[1]);
+            ggml_cuda_log_mul_mat_route("Q4_MF_PAIR", mm1->src[0],  mm1->src[1],  mm1,  cc, mm1->src[1]->ne[1]);
+            ggml_cuda_mul_mat_q4_mf(*cuda_ctx, node->src[1], node, mm1);
+            return 1;
+        }
+    }
+
     // PR #30489: fuse GLU into the Q8_1 activation quantization of prefill MMQ (MUL_MAT / MUL_MAT_ID)
     if (node->op == GGML_OP_GLU && cuda_ctx->stream_context().concurrent_events.empty()) {
         ggml_tensor * glu = cgraph->nodes[i];
@@ -5672,6 +5684,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 }
             }
             if (output_safe) {
+                if (dst->op == GGML_OP_MUL_MAT && ggml_cuda_q4_mf_eligible(dst->src[0], glu, dst, cc)) {
+                    ggml_cuda_log_mul_mat_route("Q4_MF_GLU", dst->src[0], glu, dst, cc, glu->ne[1]);
+                    ggml_cuda_mul_mat_q4_mf(*cuda_ctx, glu, dst, nullptr, /*fuse_glu =*/ true);
+                    nodes_fused[i] = true;
+                    nodes_fused[j] = true;
+                    break;
+                }
                 static std::atomic<int> n_glu_mmq_log{0};
                 if (n_glu_mmq_log.fetch_add(1, std::memory_order_relaxed) == 0) {
                     fprintf(stderr, "[GGML_HIP_GLU_MMQ] fused GLU(%d)+%s into quantize_mmq_q8_1 (ne0=%lld ne1=%lld ne2=%lld)\n",
