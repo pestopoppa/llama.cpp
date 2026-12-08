@@ -1784,7 +1784,7 @@ json server_task_result_slot_erase::to_json() {
 // server_task_result_slot_compact
 //
 json server_task_result_slot_compact::to_json() {
-    return json {
+    json res = json {
         { "id_slot",                    id_slot },
         { "scorer",                     "expected_attention" },
         { "n_evicted",                  n_evicted },
@@ -1794,6 +1794,11 @@ json server_task_result_slot_compact::to_json() {
         { "logical_context_reclaimed",  logical_context_reclaimed },
         { "reclaim_mode",               compact_positions ? "position_compaction" : "evict_only_gapped" },
     };
+    if (compact_positions) {
+        res["prompt_tokens_after"] = kept_positions.size();
+        res["kept_positions"]      = kept_positions;
+    }
+    return res;
 }
 
 //

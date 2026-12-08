@@ -1,4 +1,5 @@
 #include "llama-kv-compress.h"
+#include "llama-context.h"
 #include "llama-kv-cache.h"
 #include "llama-memory-hybrid.h"
 #include "llama-impl.h"
@@ -62,7 +63,9 @@ static void extract_layer_kv_f32(
         llama_kv_cache * kvc,
         int il, int n_kv, int n_kv_heads, int d_head,
         std::vector<float> & k_out,
-        std::vector<float> & v_out) {
+        std::vector<float> & v_out,
+        const int64_t * rows = nullptr,   // cell index of each entry (default: identity)
+        uint32_t stream = 0) {
 
     const int total = n_kv * n_kv_heads * d_head;
     k_out.resize(total);
@@ -79,7 +82,8 @@ static void extract_layer_kv_f32(
 
     for (int p = 0; p < n_kv; p++) {
         // K
-        ggml_backend_tensor_get(k_tensor, row_buf.data(), p * row_bytes_k, row_bytes_k);
+        ggml_backend_tensor_get(k_tensor, row_buf.data(),
+            (rows ? stream * k_tensor->nb[2] + rows[p] * row_bytes_k : p * row_bytes_k), row_bytes_k);
         if (k_tensor->type == GGML_TYPE_F32) {
             memcpy(k_out.data() + p * row_size, row_buf.data(), row_size * sizeof(float));
         } else if (k_tensor->type == GGML_TYPE_F16) {
@@ -93,7 +97,8 @@ static void extract_layer_kv_f32(
         }
 
         // V
-        ggml_backend_tensor_get(v_tensor, row_buf.data(), p * row_bytes_v, row_bytes_v);
+        ggml_backend_tensor_get(v_tensor, row_buf.data(),
+            (rows ? stream * v_tensor->nb[2] + rows[p] * row_bytes_v : p * row_bytes_v), row_bytes_v);
         if (v_tensor->type == GGML_TYPE_F32) {
             memcpy(v_out.data() + p * row_size, row_buf.data(), row_size * sizeof(float));
         } else if (v_tensor->type == GGML_TYPE_F16) {
@@ -322,6 +327,10 @@ int llama_kv_compress_evict(
         llama_seq_id    seq_id,
         const llama_kv_compress_params & params) {
 
+    if (params.compact_positions) {
+        return llama_kv_compress_evict_compact(ctx, seq_id, params, 1, nullptr);
+    }
+
     auto scores = llama_kv_compress_score(ctx, seq_id, params);
     if (scores.empty()) return -1;
 
@@ -362,62 +371,137 @@ int llama_kv_compress_evict(
         }
     }
 
-    // Position gap compaction (opt-in): shift remaining positions to close gaps.
-    // Without this, gaps consume context window — new tokens at pos_max+1
-    // waste positions that have no KV entries. The shift preserves relative
-    // ordering but changes absolute RoPE positions.
-    //
-    // WARNING: Only safe when the caller manages token positions directly.
-    // llama-server tracks positions in its prompt cache independently — using
-    // seq_add here would desync the server's state. Default is OFF.
-    if (evicted > 0 && params.compact_positions) {
-        int gap = 0;
-        bool in_gap = false;
-        int gap_start = -1;
+    return evicted;
+}
 
-        for (int p = params.n_sink; p < n_kv; p++) {
-            if (evict[p]) {
-                if (!in_gap) {
-                    gap_start = p;
-                    in_gap = true;
-                }
-            } else {
-                if (in_gap) {
-                    gap += (p - gap_start);
-                    in_gap = false;
-                }
-                // Shift this position left by accumulated gap
-                // (handled by a single seq_add call after the scan)
+const char * llama_kv_compress_compact_unsupported(llama_context * ctx) {
+    llama_memory_t mem = llama_get_memory(ctx);
+    const llama_model * model = llama_get_model(ctx);
+
+    if (llama_model_is_hybrid(model) || llama_model_is_recurrent(model)) {
+        return "recurrent/hybrid memory cannot shift interior positions";
+    }
+    auto * kvc = dynamic_cast<llama_kv_cache *>(mem);
+    if (!kvc || !llama_memory_can_shift(mem)) {
+        return "this memory type does not support position shifting";
+    }
+    if (kvc->get_head_major()) {
+        return "not supported with LLAMA_KV_HEAD_MAJOR=1";
+    }
+    if (ctx->get_cparams().dca_chunk_size > 0) {
+        return "not supported with Dual Chunk Attention";
+    }
+    if (ggml_is_quantized(kvc->type_k())) {
+        return "not supported with a quantized K cache";
+    }
+    return nullptr;
+}
+
+int llama_kv_compress_evict_compact(
+        llama_context * ctx,
+        llama_seq_id    seq_id,
+        const llama_kv_compress_params & params,
+        int             n_recent,
+        std::vector<llama_pos> * kept_positions) {
+
+    if (llama_kv_compress_compact_unsupported(ctx)) {
+        return -1;
+    }
+
+    // apply any pending K-shift, so that the K data matches the cell positions
+    ctx->memory_update(false);
+    llama_synchronize(ctx);
+
+    llama_memory_t mem = llama_get_memory(ctx);
+    llama_kv_cache * kvc = get_kv_cache(ctx);
+
+    const llama_pos n_pos = llama_memory_seq_pos_max(mem, seq_id) + 1;
+    if (n_pos <= 0) {
+        return -1;
+    }
+
+    // after an eviction the cell index no longer equals the position: map them explicitly
+    const auto & cells = kvc->get_cells(seq_id);
+    std::vector<int64_t> pos_to_cell(n_pos, -1);
+    for (uint32_t i = 0; i < cells.size(); i++) {
+        if (!cells.seq_has(i, seq_id)) {
+            continue;
+        }
+        const llama_pos p = cells.pos_get(i);
+        if (p < 0 || p >= n_pos || pos_to_cell[p] >= 0) {
+            return -1;
+        }
+        // a cell shared with another sequence cannot be re-positioned for this one only
+        for (int s = 0; s < LLAMA_MAX_SEQ; s++) {
+            if (s != seq_id && kvc->get_seq_stream(s) == kvc->get_seq_stream(seq_id) && cells.seq_has(i, s)) {
+                return -1;
             }
         }
-        // Final gap at end
-        if (in_gap) {
-            gap += (n_kv - gap_start);
-        }
+        pos_to_cell[p] = i;
+    }
 
-        // Apply shift: for each contiguous kept range after a gap,
-        // shift it left by the gap size at that point.
-        // We do this in reverse order of gaps to avoid shifting already-shifted ranges.
-        // Simpler approach: rebuild position sequence via seq_rm of the whole range
-        // then seq_add. But seq_add shifts ALL positions >= p0, which handles it in one call
-        // per gap.
-        gap = 0;
-        for (int p = params.n_sink; p < n_kv; p++) {
-            if (evict[p]) {
-                gap++;
-            } else if (gap > 0) {
-                // Found a kept position after a gap — shift everything from here onward
-                llama_memory_seq_add(mem, seq_id, p, -1, -gap);
-                // After shifting, positions [p, ...) become [p-gap, ...).
-                // Adjust our scan to account for the shift.
-                // The remaining positions are now at [p-gap, ...) so we continue
-                // scanning but the evict[] array still uses original indices.
-                // Since seq_add shifted ALL positions >= p, subsequent kept positions
-                // are already shifted. We only need one seq_add call per contiguous gap.
-                gap = 0;
-            }
+    std::vector<llama_pos> positions;
+    std::vector<int64_t>   rows;
+    for (llama_pos p = 0; p < n_pos; p++) {
+        if (pos_to_cell[p] >= 0) {
+            positions.push_back(p);
+            rows.push_back(pos_to_cell[p]);
+        }
+    }
+    const int n = (int) positions.size();
+
+    const llama_model * model = llama_get_model(ctx);
+    const int n_kv_heads = llama_model_n_head_kv(model);
+    const int n_q_heads  = llama_model_n_head(model);
+    const int d_head     = llama_model_n_embd(model) / n_q_heads;
+    const float theta    = get_theta_base(model);
+
+    llama_kv_compress_params score_params = params;
+    score_params.n_sink = std::min(std::max(params.n_sink, 0), n);
+
+    std::vector<float> scores(n, 0.0f);
+    float weight_sum = 0.0f;
+    size_t li = 0;
+
+    for (int il = 0; il < llama_model_n_layer(model); il++) {
+        if (!kvc->has_layer(il)) {
+            continue;
+        }
+        const float w = params.layer_weights.empty() ? 1.0f : params.layer_weights[std::min(li, params.layer_weights.size() - 1)];
+        li++;
+        weight_sum += w;
+
+        std::vector<float> k_data, v_data;
+        extract_layer_kv_f32(kvc, il, n, n_kv_heads, d_head, k_data, v_data, rows.data(), kvc->get_seq_stream(seq_id));
+
+        const auto layer_scores = score_layer(k_data.data(), v_data.data(), positions.data(),
+                n, n_kv_heads, d_head, theta, n_q_heads, score_params);
+
+        for (int p = 0; p < n; p++) {
+            scores[p] += layer_scores[p] * w;
+        }
+    }
+    if (li == 0) {
+        return -1;
+    }
+    if (weight_sum > 0.0f) {
+        for (auto & v : scores) {
+            v /= weight_sum;
         }
     }
 
-    return evicted;
+    const auto kept = llama_kv_compress_plan(positions, scores, params.compression_ratio, params.n_sink, n_recent);
+
+    llama_kv_compress_apply(n_pos, kept,
+            [&](llama_pos p0, llama_pos p1)              { llama_memory_seq_rm (mem, seq_id, p0, p1); },
+            [&](llama_pos p0, llama_pos p1, llama_pos d) { llama_memory_seq_add(mem, seq_id, p0, p1, d); });
+
+    // re-rope the shifted K entries now
+    ctx->memory_update(false);
+    llama_synchronize(ctx);
+
+    if (kept_positions) {
+        *kept_positions = kept;
+    }
+    return n - (int) kept.size();
 }
