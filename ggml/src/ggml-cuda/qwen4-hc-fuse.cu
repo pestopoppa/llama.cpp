@@ -1310,10 +1310,18 @@ template <int XM> static __device__ __forceinline__ float q4w17_xor(float v) {  
 }
 
 // one recursive-halving step: lanes with (lane & XM) keep the upper half of v, the others the lower half
-template <int XM, int ACTIVE, int N> static __device__ __forceinline__ void q4w17_halve(float (&v)[N], const int lane) {
+// A39 (Wave39A, GGML_HIP_Q4_HC_W39=1): select values, not addresses. Otherwise LLVM turns hi ? v[i] : v[j] into a variable index
+// into v, which costs a compare / select ladder per element. Same operands, same bits.
+template <int XM, int ACTIVE, bool A39 = false, int N> static __device__ __forceinline__ void q4w17_halve(float (&v)[N], const int lane) {
     const bool hi = (lane & XM) != 0;
 #pragma unroll
     for (int k = 0; k < ACTIVE / 2; ++k) {
+        if constexpr (A39) {
+            float lo = v[k], up = v[k + ACTIVE / 2];
+            asm volatile("" : "+v"(lo), "+v"(up));
+            v[k] = (hi ? up : lo) + q4w17_xor<XM>(hi ? lo : up);
+            continue;
+        }
         const float keep = hi ? v[k + ACTIVE / 2] : v[k];
         const float send = hi ? v[k] : v[k + ACTIVE / 2];
         v[k] = keep + q4w17_xor<XM>(send);
@@ -2075,6 +2083,8 @@ static bool q4hc_wave9d() {
 }
 
 static void q4hc_run_combine(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_q4hc_anchor & an);
+static void q4hc_run_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_q4hc_anchor & an,
+                         ggml_tensor * cdst = nullptr, const ggml_cuda_q4hc_anchor * can = nullptr);
 
 #if defined(GGML_USE_HIP) && GGML_HIP_Q4_HC_BATCH_W31C
 // Wave35B (GGML_HIP_Q4_HC_SLICE_T32, default on): a BF16 mix with 9 <= T <= 32 as balanced W31C slices of <= 8 tokens.
@@ -2082,8 +2092,29 @@ static void q4hc_run_combine(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
 // do not overlap anything the mix writes (dst, lo, xn; for the fold also the combine dst), so an early slice never
 // clobbers an input of a later one. The `part` scratch is per launch (<= 8 tokens, from the pool) and may be reused by the
 // next slice: all launches go to the same in-order stream, which HIP-graph capture records as a linear chain.
+// Wave39 (mode 2): 9 <= T <= 16 runs in one launch pair.
 static void q4hc_run_mix_sliced(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_q4hc_anchor & an,
                                 ggml_tensor * cdst, const ggml_cuda_q4hc_anchor * can) {
+    if (an.T <= q4hc_w39_max_t()) {
+        if (q4hc_batch_w31c(ctx, an, dst, cdst, can)) {
+            return;
+        }
+        if (can) {
+            q4hc_run_combine(ctx, cdst, *can);
+            can = nullptr;
+            if (q4hc_batch_w31c(ctx, an, dst)) {
+                return;
+            }
+        }
+        // Not a W39 shape. The planner accepts every type at T <= 16 in this mode; a slice of <= 8 tokens is an ordinary mix.
+        for (int64_t i = 0; i < ggml_q4hc_slice_count(an.T); ++i) {
+            int64_t t0, n;
+            ggml_q4hc_slice_range(an.T, i, t0, n);
+            ggml_cuda_q4hc_mix_slice s(an, dst, nullptr, t0, n);
+            q4hc_run_mix(ctx, &s.dst, s.an);
+        }
+        return;
+    }
     GGML_ASSERT(an.T <= GGML_Q4HC_SLICE_MAX_T && an.w_down->type == GGML_TYPE_BF16 && an.w_up->type == GGML_TYPE_BF16);
     q4w32o_cmb_args whole;  // overlap check over all T tokens: a per-slice check would miss cross-slice overlap
     if (can && !q4w32o_make_cmb(an, cdst, *can, whole)) {
@@ -2124,7 +2155,7 @@ static bool q4hc_mix_slice_available(const ggml_cuda_q4hc_opts & o) {
 // cdst / can: the folded combine (its dst is an.x), or nullptr. If the fused k_q4hc_cmix8 cannot run for this anchor,
 // the combine is launched here first (the planner proved its inputs are still intact at this point), then the mix.
 static void q4hc_run_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_q4hc_anchor & an,
-                         ggml_tensor * cdst = nullptr, const ggml_cuda_q4hc_anchor * can = nullptr) {
+                         ggml_tensor * cdst, const ggml_cuda_q4hc_anchor * can) {
 #if defined(GGML_USE_HIP) && GGML_HIP_Q4_HC_BATCH_W31C
     if (an.T > GGML_Q4HC_SLICE_NT) {  // Wave35B
         q4hc_run_mix_sliced(ctx, dst, an, cdst, can);
@@ -2323,6 +2354,11 @@ static const ggml_cuda_q4hc_opts & q4hc_opts() {
                 if (o.fold_max_t > 1) {
                     o.fold_max_t = GGML_Q4HC_SLICE_MAX_T;
                 }
+#if defined(GGML_USE_HIP) && GGML_HIP_Q4_HC_BATCH_W31C
+                if (q4hc_w39_max_t() > o.max_t) {  // Wave39 mode 2: Q8_0 mixes at 9 <= T <= 16 too
+                    o.max_t = q4hc_w39_max_t();
+                }
+#endif
             }
         }
         return o;
@@ -2332,7 +2368,12 @@ static const ggml_cuda_q4hc_opts & q4hc_opts() {
 
 int ggml_cuda_q4hc_mode_sig() {
     const ggml_cuda_q4hc_opts & o = q4hc_opts();
-    return (q4hc_mode() & 0xF) | ((o.allow_q8 ? 1 : 0) << 4) | ((int) o.max_t << 5) | ((q4hc_onepass() ? 1 : 0) << 9) | ((o.wave2b ? 1 : 0) << 10) |
+#if defined(GGML_USE_HIP) && GGML_HIP_Q4_HC_BATCH_W31C
+    const int w39 = q4hc_w39();
+#else
+    const int w39 = 0;
+#endif
+    return (w39 << 24) | (q4hc_mode() & 0xF) | ((o.allow_q8 ? 1 : 0) << 4) | (((int) o.max_t & 0xF) << 5) | ((q4hc_onepass() ? 1 : 0) << 9) | ((o.wave2b ? 1 : 0) << 10) |
            ((q4hc_wave3a() ? 1 : 0) << 11) | ((o.wave3b ? 1 : 0) << 12) |
            ((q4hc_wave6a() ? 1 : 0) << 13) | ((q4hc_wave8a() ? 1 : 0) << 14) |
            ((q4hc_opts().fold ? 1 : 0) << 15) | ((q4hc_wave10a() ? 1 : 0) << 16) | ((q4hc_wave12b() ? 1 : 0) << 17) |
