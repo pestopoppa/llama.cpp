@@ -38,9 +38,15 @@ static bool qsa_w32x_split_sig() {
     return v;
 }
 
-// W36B (GGML_HIP_QSA_W32X_MIN_ROWS, default 8, 0 = W29B threshold only): extra, lower query-row (n_tps*n_stream) minimum
+// W36B/W37C (GGML_HIP_QSA_W32X_MIN_ROWS, default 4, 0 = W29B threshold only): extra, lower query-row (n_tps*n_stream) minimum
 static int qsa_w32x_min_rows() {
-    static const int v = std::max(0, qsa_env_int("GGML_HIP_QSA_W32X_MIN_ROWS", 8));
+    static const int v = std::max(0, qsa_env_int("GGML_HIP_QSA_W32X_MIN_ROWS", 4));
+    return v;
+}
+
+// W37C (GGML_HIP_QSA_W32X_SPLIT_ROUND, default OFF): round the split count down and cells_per_split up to a 16-cell batch
+static bool qsa_w32x_split_round() {
+    static const bool v = qsa_env_int("GGML_HIP_QSA_W32X_SPLIT_ROUND", 0) != 0;
     return v;
 }
 
@@ -375,9 +381,9 @@ static __global__ void __launch_bounds__(64, 2) k_qsa_sparse_attn_w32x(const P p
 #endif // AMD_MFMA_AVAILABLE
 }
 
-// launches W32X (and the W25D combine when split) if it applies; p is complete and W29B has been selected
-template <int D, int G, ggml_type type, typename P>
-static bool qsa_w32x_try(ggml_backend_cuda_context & ctx, P p) {
+// W32X can take these tensors on this device; independent of the split, so the split code can ask first
+template <int D, int G, typename P>
+static bool qsa_w32x_ok(const ggml_backend_cuda_context & ctx, const P & p) {
     if constexpr (D != 256 || G != 8) {
         return false;
     } else {
@@ -385,7 +391,17 @@ static bool qsa_w32x_try(ggml_backend_cuda_context & ctx, P p) {
         const bool fits = (uint64_t) p.n_kv*p.nbk1 <= UINT32_MAX && (uint64_t) p.n_kv*p.nbv1 <= UINT32_MAX &&
             (uintptr_t) p.k % 4 == 0 && p.nbk1 % 4 == 0 && p.nbk2 % 4 == 0 && p.nbk3 % 4 == 0 &&
             (uintptr_t) p.v % 4 == 0 && p.nbv1 % 4 == 0 && p.nbv2 % 4 == 0 && p.nbv3 % 4 == 0;
-        if (!qsa_w32x() || !fits || !GGML_CUDA_CC_IS_CDNA(ggml_cuda_info().devices[ctx.device].cc)) {
+        return qsa_w32x() && fits && GGML_CUDA_CC_IS_CDNA(ggml_cuda_info().devices[ctx.device].cc);
+    }
+}
+
+// launches W32X (and the W25D combine when split) if it applies; p is complete and W29B has been selected
+template <int D, int G, ggml_type type, typename P>
+static bool qsa_w32x_try(ggml_backend_cuda_context & ctx, P p) {
+    if constexpr (D != 256 || G != 8) {
+        return false;
+    } else {
+        if (!qsa_w32x_ok<D, G>(ctx, p)) {
             return false;
         }
         cudaStream_t stream = ctx.stream();

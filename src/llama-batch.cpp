@@ -904,6 +904,8 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.data         =*/ std::move(udata),
     };
 
+    res.pos_holes = allow_pos_holes;
+
     if (batch.parent) {
         // [AK-DTREE-2] map batch-index parents to ubatch indices; a tree must not straddle ubatches or seq sets
         std::unordered_map<int32_t, int32_t> pos_in_ubatch;

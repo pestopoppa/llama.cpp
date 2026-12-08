@@ -1,5 +1,6 @@
 #include "qsa-indexer-fuse.cuh"
 #include "qsa-indexer-fuse-plan.h"
+#include "cpy.cuh"
 
 #include <atomic>
 #include <cstdlib>
@@ -58,7 +59,7 @@ int ggml_cuda_try_qsa_indexer_fuse(ggml_backend_cuda_context & ctx, const ggml_c
     if (mode <= 0) {
         return 0;
     }
-    ggml_qsa_idxfuse_plan p = ggml_qsa_idxfuse_match(cgraph, i, mode);
+    ggml_qsa_idxfuse_plan p = ggml_qsa_idxfuse_match(cgraph, i, mode, (ggml_qsa_w37d() & 4) != 0);
     if (p.n_nodes == 0) {
         return 0;
     }
@@ -72,6 +73,9 @@ int ggml_cuda_try_qsa_indexer_fuse(ggml_backend_cuda_context & ctx, const ggml_c
                 (long long) p.B, (long long) p.T, (long long) p.S, (long long) p.L, (long long) p.topk->ne[0]);
         }
         qsa_idxfuse_reduce(p, p.scratch, ctx.stream());
+        if (p.cast) {
+            ggml_cuda_cpy(ctx, p.cast->src[0], p.cast->src[1]);
+        }
         ggml_cuda_top_k_w34c_fused(p, ctx.stream());
         return p.n_nodes - 1;
     }
@@ -90,6 +94,9 @@ int ggml_cuda_try_qsa_indexer_fuse(ggml_backend_cuda_context & ctx, const ggml_c
 
     if (scratch || !p.expand) {
         qsa_idxfuse_reduce(p, scratch ? scratch : dst, stream);
+    }
+    if (p.cast) { // after the reduce: the CPY may overwrite x
+        ggml_cuda_cpy(ctx, p.cast->src[0], p.cast->src[1]);
     }
     if (p.expand) {
         const dim3 grid((p.L + QSA_IDXFUSE_WG - 1)/QSA_IDXFUSE_WG, (p.T + 3)/4, p.S);

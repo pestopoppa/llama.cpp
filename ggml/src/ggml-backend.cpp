@@ -1751,6 +1751,26 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
         ggml_backend_buffer_is_host(t->buffer);
 }
 
+// [TAG_W37B_B1] one byte range of an incremental input (NONE, contiguous, no view_src) through the backend's async copy:
+// small ranges are staged in the backend's pinned ring instead of a blocking copy each. false: the caller copies.
+static bool sched_copy_range_async(ggml_backend_t src_backend, ggml_backend_t dst_backend,
+        const struct ggml_tensor * src, struct ggml_tensor * dst, size_t offset, size_t size) {
+    if (!dst_backend->iface.cpy_tensor_async || !src->buffer || !ggml_backend_buffer_is_host(src->buffer)) {
+        return false;
+    }
+    struct ggml_tensor s = *src;
+    struct ggml_tensor d = *dst;
+    for (struct ggml_tensor * t : { &s, &d }) {
+        t->type  = GGML_TYPE_I8;
+        t->data  = (char *) t->data + offset;
+        t->ne[0] = (int64_t) size;
+        t->ne[1] = t->ne[2] = t->ne[3] = 1;
+        t->nb[0] = 1;
+        t->nb[1] = t->nb[2] = t->nb[3] = size;
+    }
+    return dst_backend->iface.cpy_tensor_async(src_backend, dst_backend, &s, &d);
+}
+
 static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input, bool * split_backend_synced = NULL) {
     const int split_backend_id = split->backend_id;
     ggml_backend_t split_backend = sched->backends[split_backend_id];
@@ -1793,12 +1813,14 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
             if (!current && partial && dirty.ranges) {
                 for (size_t i = 0; i < dirty.count; ++i) {
                     const auto & range = dirty.ranges[i];
-                    if (range.size) {
+                    if (range.size &&
+                        !sched_copy_range_async(input_backend, split_backend, input, input_cpy, range.offset, range.size)) {
                         ggml_backend_tensor_set(input_cpy, (const char *) input->data + range.offset,
                                 range.offset, range.size);
                     }
                 }
-            } else if (!current && size) {
+            } else if (!current && size &&
+                       !sched_copy_range_async(input_backend, split_backend, input, input_cpy, offset, size)) {
                 ggml_backend_tensor_set(input_cpy, (const char *) input->data + offset, offset, size);
             }
             previous = { input->data, input_cpy->data, input->buffer, input_cpy->buffer, dirty.version };

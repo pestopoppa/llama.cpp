@@ -1159,14 +1159,27 @@ static void qsa_launch(ggml_backend_cuda_context & ctx, qsa_params p, const int 
     const int64_t n_base  = (int64_t) p.n_tps*p.n_head_kv*p.n_stream;
     const int64_t target  = 4*(int64_t) nsm;
     int n_split = 1;
+    bool round16 = false; // W37C
+#if defined(GGML_USE_HIP)
+    // W36B: MIN_ROWS > 0 can only widen the W32X route (W32X needs 4 B K/V alignment, checked in qsa_w32x_ok)
+    const bool w32x_rows = w25d && qsa_w29b() && qsa_w32x_min_rows() > 0 &&
+        (int64_t) p.n_tps*p.n_stream >= qsa_w32x_min_rows();
+    // a gated split without SPLIT_SIG falls back to W25D/W29B: keep their split
+    round16 = qsa_w32x_split_round() && (w29b || w32x_rows) && qsa_w32x_ok<D, G>(ctx, p) &&
+        (p.sigmoid.gate == nullptr || qsa_w32x_split_sig());
+#endif
     if (qsa_w23c()) {
         // cell-granular: aim for >= target WGs, each split >= min_cells cells, balanced
         const int min_cells = qsa_w23c_min_cells();
         const int max_split = std::max(1, (p.width + min_cells - 1)/min_cells);
         if (n_base < target) {
-            n_split = (int) std::min<int64_t>(max_split, (target + n_base - 1)/n_base);
+            const int64_t want = round16 ? std::max<int64_t>(1, target/n_base) : (target + n_base - 1)/n_base;
+            n_split = (int) std::min<int64_t>(max_split, want);
         }
         p.cells_per_split = (p.width + n_split - 1)/n_split;
+        if (round16 && n_split > 1) {
+            p.cells_per_split = GGML_PAD(p.cells_per_split, 16);
+        }
         n_split = (p.width + p.cells_per_split - 1)/p.cells_per_split;
     } else {
         if (n_base < target) {
@@ -1190,9 +1203,6 @@ static void qsa_launch(ggml_backend_cuda_context & ctx, qsa_params p, const int 
     }
 
 #if defined(GGML_USE_HIP)
-    // W36B: MIN_ROWS > 0 can only widen the W32X route (W32X needs 4 B K/V alignment, checked in qsa_w32x_try)
-    const bool w32x_rows = w25d && qsa_w29b() && qsa_w32x_min_rows() > 0 &&
-        (int64_t) p.n_tps*p.n_stream >= qsa_w32x_min_rows();
     if ((w29b || w32x_rows) && qsa_w32x_try<D, G, type>(ctx, p)) {
         return;
     }

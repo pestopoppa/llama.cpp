@@ -913,7 +913,7 @@ public:
         res &= k_idxs->ne[0]    == params.ubatch.n_tokens;
         res &= cell_blk->ne[0]  == n_kv;
         res &= cell_blk->ne[1]  == n_stream;
-        res &= blk_cells->ne[0] == (int64_t) ratio*n_blocks;
+        res &= blk_cells->ne[0] == (int64_t) ratio*(llama_qsa_blk_cells_tail() ? n_pb : n_blocks);
         res &= blk_pos->ne[0]   == 4*n_pb*n_stream;
         res &= bias->ne[0]      == (blk_bias ? n_blocks : n_kv);
         res &= bias->ne[1]      == params.ubatch.n_tokens/n_stream;
@@ -924,7 +924,7 @@ public:
     // per stream: a cell index names a different token in each stream
     ggml_tensor * k_idxs    = nullptr;   // I32 [n_tokens]
     ggml_tensor * cell_blk  = nullptr;   // I32 [n_kv, n_stream]
-    ggml_tensor * blk_cells = nullptr;   // I32 [ratio*n_blocks, n_stream]
+    ggml_tensor * blk_cells = nullptr;   // I32 [ratio*n_blocks (tail: ratio*(n_blocks - idxk_c)), n_stream]
     ggml_tensor * blk_pos   = nullptr;   // I32 [4*n_blocks*n_stream]
     ggml_tensor * bias      = nullptr;   // F32 [n_blocks or n_kv, n_tokens/n_stream, n_stream]
 
@@ -991,7 +991,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
 
         qsa->k_idxs    = mctx_idx->build_input_k_idxs(ctx0, ubatch);
         qsa->cell_blk  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_kv, n_stream);
-        qsa->blk_cells = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, r*n_blocks, n_stream);
+        qsa->blk_cells = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, r*(llama_qsa_blk_cells_tail() ? n_rc : n_blocks), n_stream);
         qsa->blk_pos   = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*n_rc*n_stream);
         qsa->bias      = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, blk_bias ? n_blocks : n_kv, n_tps, n_stream);
 
@@ -1001,7 +1001,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         ggml_set_input(qsa->bias);
         if (llama_qsa_incr_input_enabled() && blk_bias && n_tokens >= 1 && n_tokens <= 16 &&
             (n_stream == 1 || n_tokens == n_stream) &&
-            !ubatch.parent && !ubatch.is_pos_2d()) {
+            !ubatch.parent && !ubatch.has_2d_pos()) {
             for (auto * t : { qsa->cell_blk, qsa->blk_cells, qsa->blk_pos, qsa->bias }) {
                 ggml_backend_tensor_set_input_dirty(t, 0, ggml_nbytes(t));
             }
@@ -1050,7 +1050,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
 
     // gathers per stream: blk_cells row s indexes stream s's own cells
     // [TAG_QSA_IDXK_CACHE] with the cache on, only blocks [idxk_c, n_blocks): the same ops on fewer rows
-    ggml_tensor * blk_cells = inp->idxk_on ?
+    // [TAG_W37B_P1] by default the input already holds just those blocks: no per-layer view, so one upload
+    ggml_tensor * blk_cells = inp->idxk_on && !llama_qsa_blk_cells_tail() ?
         ggml_view_2d(ctx0, inp->blk_cells, r*n_rc, n_stream, inp->blk_cells->nb[1],
                 r*idxk_c*ggml_element_size(inp->blk_cells)) : inp->blk_cells;
     ggml_tensor * members = ggml_get_rows(ctx0, k_all, blk_cells);

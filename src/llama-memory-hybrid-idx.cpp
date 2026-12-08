@@ -566,7 +566,7 @@ bool llama_memory_hybrid_idx_context::apply() {
 std::vector<uint32_t> llama_memory_hybrid_idx_context::qsa_dense_ns(const llama_ubatch & ub) const {
     const uint32_t ns = get_n_stream();
     if (!llama_qsa_incr_input_enabled() || !idxk_batch || !ctx_idx || ns > 16 ||
-        ub.n_tokens != ns || ub.n_seqs_unq != ns || ub.parent || ub.is_pos_2d()) {
+        ub.n_tokens != ns || ub.n_seqs_unq != ns || ub.parent || ub.has_2d_pos()) {
         return {};
     }
     std::vector<uint32_t> counts;
@@ -735,12 +735,15 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
 
     const int64_t n_kv     = cell_blk->ne[0];
     const int64_t n_ns     = cell_blk->ne[1];        // streams in this ubatch
-    const int64_t n_blocks = blk_cells->ne[0]/ratio;
+    const int64_t n_blocks = (n_kv + ratio - 1)/ratio;
+    const int64_t n_bc     = blk_cells->ne[0]/ratio;    // [TAG_W37B_P1] blk_cells holds blocks [bc0, n_blocks)
+    const int64_t bc0      = n_blocks - n_bc;
     const int64_t n_pb     = blk_pos->ne[0]/(4*n_ns);   // [TAG_QSA_IDXK_CACHE] == n_blocks unless the cache splits
     const int64_t n_tokens = ubatch->n_tokens;
     const int64_t r        = ratio;
 
     GGML_ASSERT(n_tokens % n_ns == 0);
+    GGML_ASSERT(bc0 == 0 || bc0 == (int64_t) blk0);
     const int64_t n_tps = n_tokens/n_ns;             // tokens per stream
 
     int32_t * dst_cell_blk  = has_cell_blk  ? (int32_t *) cell_blk->data  : nullptr;
@@ -750,7 +753,7 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
 
     ggml_tensor * tensors[] = { cell_blk, blk_cells, blk_pos, bias };
     bool eligible = llama_qsa_incr_input_enabled() && blk_bias && input_state && idxk_batch &&
-        !ubatch->parent && !ubatch->is_pos_2d() && n_tokens >= 1 && n_tokens <= 16 &&
+        !ubatch->parent && !ubatch->has_2d_pos() && n_tokens >= 1 && n_tokens <= 16 &&
         (n_ns == 1 || n_tps == 1) && ubatch->n_seqs_unq == n_tokens &&
         (cell_blk->flags & GGML_TENSOR_FLAG_INPUT_INCREMENTAL);
     std::vector<llama_seq_id> seqs;
@@ -813,14 +816,14 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
             if (append) { old_q.assign(state.queries.begin() + s*n_tps, state.queries.begin() + (s + 1)*n_tps); }
             auto publish = [&](size_t k, size_t element) {
                 if (!append) { return; }
-                const size_t stride = k == 0 ? n_kv : k == 1 ? ratio*n_blocks : n_tps*n_blocks;
+                const size_t stride = k == 0 ? n_kv : k == 1 ? ratio*n_bc : n_tps*n_blocks;
                 state.ranges[k].push_back({ (s*stride + element)*sizeof(int32_t), sizeof(int32_t) });
             };
             llama_qsa_append_input(ratio, n_kv, counts[s], append ? state.counts[s] : 0, q, old_q,
                     state.filled[s], [&](uint32_t j) { return cells.pos_get(j); }, publish,
                     dst_cell_blk ? dst_cell_blk + s*n_kv : nullptr,
-                    dst_blk_cells ? dst_blk_cells + s*ratio*n_blocks : nullptr,
-                    dst_bias ? dst_bias + s*n_tps*n_blocks : nullptr);
+                    dst_blk_cells ? dst_blk_cells + s*ratio*n_bc : nullptr,
+                    dst_bias ? dst_bias + s*n_tps*n_blocks : nullptr, (uint32_t) bc0);
         }
         for (size_t k = 0; k < 4; ++k) {
             if (tensors[k]->buffer) {
@@ -891,14 +894,14 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
         const auto & cells = mem->get_mem_idx()->get_cells(seq_of_stream);
 
         int32_t * cur_cell_blk  = dst_cell_blk  ? dst_cell_blk  + s*n_kv           : nullptr;
-        int32_t * cur_blk_cells = dst_blk_cells ? dst_blk_cells + s*(r*n_blocks)   : nullptr;
+        int32_t * cur_blk_cells = dst_blk_cells ? dst_blk_cells + s*(r*n_bc)       : nullptr;
 
         // an incomplete block cannot be pooled; the bias below forces those tail cells in
         // -1 means no usable block, and block 0 only keeps the gather in range
         std::fill(blk_of.begin(),  blk_of.end(),  -1);
         std::fill(filled.begin(),  filled.end(),   0);
         if (cur_blk_cells != nullptr) {
-            std::fill(cur_blk_cells, cur_blk_cells + r*n_blocks, 0);
+            std::fill(cur_blk_cells, cur_blk_cells + r*n_bc, 0);
         }
 
         // [AK-DTREE-2] in a tree batch, sibling columns share positions >= tree_p0; keep all blocks
@@ -933,8 +936,8 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
 
             blk_of[j] = (int32_t) b;
             if (p < tree_cut) {
-                if (cur_blk_cells != nullptr) {
-                    cur_blk_cells[b*r + (p%r)] = (int32_t) j;
+                if (cur_blk_cells != nullptr && b >= bc0) {
+                    cur_blk_cells[(b - bc0)*r + (p%r)] = (int32_t) j;
                 }
                 filled[b]++;
             }

@@ -334,13 +334,24 @@ public:
     // note: call only if the cell has seq_id
     // return true if the cell becomes empty
     bool seq_rm(uint32_t i, llama_seq_id seq_id) {
-        qsa_dense_valid = false;
-        qsa_append_valid = false;
-        ++qsa_revision;
         assert(i < pos.size());
         assert(seq[i].test(seq_id));
         assert(pos[i] != -1);
         assert(seq_id >= 0);
+
+        // [TAG_W37B_B2] both proofs describe a prefix, so removing its last cell keeps them true
+        const bool only = (qsa_dense_valid || qsa_append_valid) && seq[i].count() == 1;
+        if (qsa_dense_valid && only && i + 1 == qsa_dense_count && seq_id == qsa_dense_seq) {
+            qsa_dense_valid = --qsa_dense_count != 0;
+        } else {
+            qsa_dense_valid = false;
+        }
+        if (qsa_append_valid && only && i + 1 == qsa_append_count) {
+            qsa_append_valid = --qsa_append_count != 0;
+        } else {
+            qsa_append_valid = false;
+        }
+        ++qsa_revision; // uploaded inputs are stale either way
 
         seq[i].reset(seq_id);
         seq_pos_dec(seq_id, pos[i]);

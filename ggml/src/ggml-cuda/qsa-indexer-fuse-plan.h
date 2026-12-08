@@ -23,6 +23,19 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+
+// WAVE 37D (GGML_HIP_QSA_FUSE_W37D, bitmask, default 7, 0 disables): fuse the two QSA layers 28D / 33X leave behind
+//   1  28D: out may overlap bias, or cell_blk (then read from a pool copy)  -- last QSA layer
+//   2  28D (T <= 8): the F16 -> F32 mask CPY inside the chain               -- first QSA layer
+//   4  33X (T > 8, staged): the same CPY                                    -- first QSA layer
+static inline int ggml_qsa_w37d() {
+    static const int v = [] {
+        const char * e = getenv("GGML_HIP_QSA_FUSE_W37D");
+        return e ? atoi(e) : 7;
+    }();
+    return v;
+}
 
 #if defined(__CUDACC__) || defined(__HIP__)
 #define QSA_IDXFUSE_FN static __host__ __device__ __forceinline__
@@ -118,6 +131,7 @@ struct ggml_qsa_idxfuse_plan {
     const ggml_tensor * cells   = nullptr;  // I32 [L,S]
     const ggml_tensor * mask    = nullptr;  // [L,T,S]
     const ggml_tensor * dst     = nullptr;
+    const ggml_tensor * cast    = nullptr;  // WAVE 37D: mask CPY inside the chain, run between the two launches
     float *             scratch = nullptr;  // staged route: [B,T,S] inside an elided node's buffer; nullptr = direct
     int64_t B = 0, T = 0, S = 0, L = 0;
     // WAVE 34C: expand + TOP_K. scratch is always set, dst (the expanded scores) is not computed
@@ -167,19 +181,27 @@ inline bool route(ggml_qsa_idxfuse_plan & p, ggml_tensor * const * n) {
             return false;
         }
     }
-    if (!overlap(d, nd, p.x) && !(p.bias && overlap(d, nd, p.bias))) {
-        return true;
+    const ggml_tensor * cast_src = p.cast ? p.cast->src[0] : nullptr;
+    if (p.cast) {
+        const void * c  = p.cast->data;
+        const size_t nc = ggml_nbytes(p.cast);
+        if (overlap(c, nc, p.bias) || overlap(c, nc, p.cells) || overlap(c, nc, cast_src) || overlap(c, nc, p.dst)) {
+            return false;
+        }
+    } else if (!overlap(d, nd, p.x) && !(p.bias && overlap(d, nd, p.bias))) {
+        return true; // with a cast never direct: the CPY may overwrite x
     }
     const size_t ns = sizeof(float)*p.B*p.T*p.S;
     for (int j = 0; j < p.n_nodes - 1; ++j) {
-        if (n[j]->view_src || ggml_nbytes(n[j]) < ns) {
+        if (n[j] == p.cast || n[j]->view_src || ggml_nbytes(n[j]) < ns) {
             continue;
         }
         // the first or the last [B,T,S] of the buffer
         for (const size_t off : { (size_t) 0, ggml_nbytes(n[j]) - ns }) {
             char * c = (char *) n[j]->data + off;
             if (overlap(c, ns, p.x) || (p.bias && overlap(c, ns, p.bias)) || overlap(c, ns, p.dst) ||
-                (p.expand && (overlap(c, ns, p.cells) || overlap(c, ns, p.mask)))) {
+                (p.expand && (overlap(c, ns, p.cells) || overlap(c, ns, p.mask))) ||
+                (cast_src && overlap(c, ns, cast_src))) {
                 continue;
             }
             p.scratch = (float *) c;
@@ -189,10 +211,20 @@ inline bool route(ggml_qsa_idxfuse_plan & p, ggml_tensor * const * n) {
     return false;
 }
 
+// WAVE 37D: c is the ggml_cast() of an external F16 tensor and m views it
+inline bool mask_cast(const ggml_tensor * c, const ggml_tensor * m, ggml_tensor * const * n, int count) {
+    const ggml_tensor * a = c->src[0];
+    return c->op == GGML_OP_CPY && c->src[1] == c && c->type == GGML_TYPE_F32 && c->data && !c->view_src &&
+        (c->flags & GGML_TENSOR_FLAG_COMPUTE) && ggml_is_contiguous(c) &&
+        a->type == GGML_TYPE_F16 && a->data && ggml_is_contiguous(a) && ggml_are_same_shape(a, c) &&
+        m->view_src == c && external(a, n, count);
+}
+
 } // namespace ggml_qsa_idxfuse_detail
 
 // mode: 1 = REDUCE only, 2 = EXPAND where possible
-static inline ggml_qsa_idxfuse_plan ggml_qsa_idxfuse_match(const ggml_cgraph * g, const int i, const int mode) {
+static inline ggml_qsa_idxfuse_plan ggml_qsa_idxfuse_match(const ggml_cgraph * g, const int i, const int mode,
+                                                           const bool allow_cast = false) {
     using namespace ggml_qsa_idxfuse_detail;
     const ggml_qsa_idxfuse_plan none;
     if (mode <= 0 || i + 4 > g->n_nodes || g->nodes[i]->op != GGML_OP_UNARY ||
@@ -207,7 +239,7 @@ static inline ggml_qsa_idxfuse_plan ggml_qsa_idxfuse_match(const ggml_cgraph * g
     const auto fusible = [&](const int * idxs, const int count) {
         return ggml_can_fuse_subgraph_ext(g, idxs, count, ops, &idxs[count - 1], 1);
     };
-    const int idxs[] = { i, i + 1, i + 2, i + 3, i + 4, i + 5, i + 6, i + 7, i + 8, i + 9, i + 10, i + 12 };
+    int idxs[] = { i, i + 1, i + 2, i + 3, i + 4, i + 5, i + 6, i + 7, i + 8, i + 9, i + 10, i + 12 };
     ggml_tensor * const * n = g->nodes + i;
 
     ggml_qsa_idxfuse_plan p;
@@ -232,21 +264,29 @@ static inline ggml_qsa_idxfuse_plan ggml_qsa_idxfuse_match(const ggml_cgraph * g
         p.n_nodes = 6;
     }
 
-    if (mode >= 2 && p.bias && i + 13 <= g->n_nodes && fusible(idxs, 12)) {
+    // WAVE 37D bit 4: ..., CONT, CPY(mask), RESHAPE, ADD; T <= 8 is 28D's (bit 2)
+    const bool has_cast = allow_cast && p.T > 8 && i + 14 <= g->n_nodes && n[11]->op == GGML_OP_CPY;
+    const int  n_e      = has_cast ? 14 : 13;
+    const int  mi       = n_e - 2;      // the mask RESHAPE
+    idxs[11] = i + n_e - 1;
+
+    if (mode >= 2 && p.bias && i + n_e <= g->n_nodes && fusible(idxs, 12)) {
         ggml_qsa_idxfuse_plan e = p;
-        const ggml_tensor * gr = n[8], * m = n[11], * out = n[12];
+        const ggml_tensor * gr = n[8], * m = n[mi], * out = n[n_e - 1];
         e.expand  = true;
         e.cells   = gr->src[1];
         e.mask    = m;
         e.dst     = out;
-        e.n_nodes = 13;
+        e.cast    = has_cast ? n[11] : nullptr;
+        e.n_nodes = n_e;
         e.L       = out->ne[0];
         if (e.L >= 1 && e.L <= INT_MAX/2 && transposed(n[6], n[7], n[5]) &&
             gr->src[0] == n[7] && f32(gr, p.T, e.L, p.S, 1) && transposed(n[9], n[10], gr) &&
             e.cells->type == GGML_TYPE_I32 && e.cells->data && ggml_is_contiguous(e.cells) &&
             e.cells->ne[0] == e.L && e.cells->ne[1] == p.S && e.cells->ne[2] == 1 && e.cells->ne[3] == 1 &&
-            m->op == GGML_OP_RESHAPE && !(m->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_get_use_count(g, i + 11) == 1 &&
-            f32(m, e.L, p.T, p.S, 1) && external(m->view_src, n, 13) && external(e.cells, n, 13) &&
+            m->op == GGML_OP_RESHAPE && !(m->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_get_use_count(g, i + mi) == 1 &&
+            f32(m, e.L, p.T, p.S, 1) && (has_cast ? mask_cast(n[11], m, n, n_e) : external(m->view_src, n, n_e)) &&
+            external(e.cells, n, n_e) &&
             out->src[0] == n[10] && out->src[1] == m && f32(out, e.L, p.T, p.S, 1) && route(e, n)) {
             return e;
         }
@@ -260,13 +300,13 @@ static inline ggml_qsa_idxfuse_plan ggml_qsa_idxfuse_match(const ggml_cgraph * g
 // Returns p unchanged if the TOP_K does not match or a buffer is in the way.
 static inline ggml_qsa_idxfuse_plan ggml_qsa_idxfuse_match_topk(const ggml_cgraph * g, const int i, const ggml_qsa_idxfuse_plan & p) {
     using namespace ggml_qsa_idxfuse_detail;
-    if (!p.expand || p.n_nodes != 13 || i + 14 > g->n_nodes) {
+    if (!p.expand || (p.n_nodes != 13 && p.n_nodes != 14) || i + p.n_nodes + 1 > g->n_nodes) {
         return p;
     }
     // the rest of the chain was checked with dst as its only output; now dst has to be internal too
     static const ggml_op ops[] = { GGML_OP_ADD, GGML_OP_TOP_K };
-    const int idxs[] = { i + 12, i + 13 };
-    const ggml_tensor * tk = g->nodes[i + 13];
+    const int idxs[] = { i + p.n_nodes - 1, i + p.n_nodes };
+    const ggml_tensor * tk = g->nodes[i + p.n_nodes];
     if (!ggml_can_fuse_subgraph_ext(g, idxs, 2, ops, &idxs[1], 1) || tk->src[0] != p.dst) {
         return p;
     }
@@ -295,6 +335,6 @@ static inline ggml_qsa_idxfuse_plan ggml_qsa_idxfuse_match_topk(const ggml_cgrap
         return p;
     }
     e.topk    = tk;
-    e.n_nodes = 14;
+    e.n_nodes = p.n_nodes + 1;
     return e;
 }

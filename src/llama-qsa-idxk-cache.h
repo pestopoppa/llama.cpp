@@ -58,10 +58,21 @@ static inline bool llama_qsa_idxk_map(uint32_t r, uint32_t n_blocks, const llama
     return ok;
 }
 
+// [TAG_W37B_P3] LLAMA_QSA_INCR_INPUT (default ON, 0 disables)
 static inline bool llama_qsa_incr_input_enabled() {
     static const bool enabled = [] {
         const char * e = std::getenv("LLAMA_QSA_INCR_INPUT");
-        return e != nullptr && std::atoi(e) != 0;
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    return enabled;
+}
+
+// [TAG_W37B_P1] LLAMA_QSA_BLK_CELLS_TAIL (default ON, 0 disables): with the cache on, the blk_cells input holds only
+// the recomputed blocks [idxk_c, n_blocks), shared by every layer, instead of all blocks plus one strided view per layer
+static inline bool llama_qsa_blk_cells_tail() {
+    static const bool enabled = [] {
+        const char * e = std::getenv("LLAMA_QSA_BLK_CELLS_TAIL");
+        return e == nullptr || std::atoi(e) != 0;
     }();
     return enabled;
 }
@@ -115,23 +126,24 @@ static inline void llama_qsa_dense_input(uint32_t r, uint32_t n_kv, uint32_t n, 
 
 // The reference gather uses the last physical cell at each repeated position.
 // publish(k, element) records an updated I32/F32 element in input k.
+// bc holds blocks [blk0, nb) only; filled and bias cover every block.
 template<typename Position, typename Publish>
 static void llama_qsa_append_input(uint32_t r, uint32_t nk, uint32_t n, uint32_t old_n,
         const std::vector<llama_pos> & queries, const std::vector<llama_pos> & old_queries,
         std::vector<int32_t> & filled, Position position, Publish publish,
-        int32_t * cb, int32_t * bc, float * bias) {
+        int32_t * cb, int32_t * bc, float * bias, uint32_t blk0 = 0) {
     const uint32_t nb = (nk + r - 1)/r;
     const bool append = old_n != 0;
     if (!append) {
         filled.assign(nb, 0);
         if (cb) { std::fill(cb, cb + nk, 0); }
-        if (bc) { std::fill(bc, bc + r*nb, 0); }
+        if (bc) { std::fill(bc, bc + (size_t) r*(nb - blk0), 0); }
     }
     for (uint32_t j = old_n; j < n; ++j) {
         const uint32_t pos = position(j), b = pos/r;
         ++filled[b];
         if (cb) { cb[j] = b; publish(0, j); }
-        if (bc) { bc[pos] = j; publish(1, pos); }
+        if (bc && pos >= r*blk0) { bc[pos - r*blk0] = j; publish(1, pos - r*blk0); }
     }
     if (!bias) { return; }
     for (size_t t = 0; t < queries.size(); ++t) {
@@ -218,9 +230,13 @@ struct llama_qsa_idxk_validity {
     // the step computed successfully: rows [0, c) were valid and reused, rows [c, n_blocks) were just
     // recomputed from the current cells and written, so every cacheable leading block is now valid
     void commit(const int32_t * blk_cells, const int32_t * filled, uint32_t n_blocks, llama_pos ub_min_pos) {
-        dense = false;
         n_valid = n_cacheable(r, filled, n_blocks, ub_min_pos);
         cells.assign(blk_cells, blk_cells + (size_t) r*n_valid);
+        // [TAG_W37B_B3] an identity map is the canonical layout: the next dense step may reuse it
+        dense = true;
+        for (size_t j = 0; dense && j < cells.size(); ++j) {
+            dense = cells[j] == (int32_t) j;
+        }
     }
 };
 

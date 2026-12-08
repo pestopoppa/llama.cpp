@@ -150,6 +150,7 @@ static void test_multiseq_input() {
                     std::vector<llama_pos> pos(nk, -1), q(nt), old_q;
                     std::vector<int32_t> cb(nk), bc(nk), filled, ref_bc(nk), ref_filled(nb), ref_cb(nk);
                     std::vector<float> bias(nt*nb), ref_bias(nt*nb);
+                    std::vector<int32_t> tail_bc, tail_filled;
                     // Unequal sequence lengths expose repeated-position gather and bias semantics.
                     std::vector<uint32_t> lengths(nt);
                     uint32_t n = 0;
@@ -182,6 +183,19 @@ static void test_multiseq_input() {
                             [&](uint32_t j) { ++reads; return pos[j]; },
                             [&](size_t k, size_t j) { dirty.push_back({k, j}); }, cb.data(), bc.data(), bias.data());
                         CHECK(!step || reads <= nt*(nt + 1));
+                        {
+                            // the split stays fixed over the appends, as idxk_c does for a reused graph
+                            const uint32_t blk0 = (lengths[nt - 1]/r) & ~1u;
+                            if (!step) { tail_bc.assign(r*(nb - blk0), -1); tail_filled.clear(); }
+                            std::vector<int32_t> tcb(cb);
+                            std::vector<float> tbias(bias);
+                            llama_qsa_append_input(r, nk, n, old_n, q, old_q, tail_filled,
+                                [&](uint32_t j) { return pos[j]; },
+                                [&](size_t k, size_t j) { if (k == 1) { CHECK(j < tail_bc.size()); } },
+                                tcb.data(), tail_bc.data(), tbias.data(), blk0);
+                            CHECK(std::equal(tail_bc.begin(), tail_bc.end(), bc.begin() + r*blk0));
+                            CHECK(tail_filled == filled);
+                        }
                         CHECK(llama_qsa_idxk_map(r, nb, pos.data(), nk, ref_bc.data(), ref_filled.data()));
                         for (uint32_t j = 0; j < nk; ++j) { ref_cb[j] = pos[j] < 0 ? 0 : pos[j]/r; }
                         for (uint32_t t = 0; t < nt; ++t) {
@@ -252,6 +266,10 @@ static void test_dense_input() {
         v.reset();
         CHECK(!v.dense && v.n_valid == 0);
         v.commit(reference.data(), filled.data(), nb, nk - 1);
+        CHECK(v.dense);
+        auto swapped = reference;
+        std::swap(swapped[0], swapped[1]);
+        v.commit(swapped.data(), filled.data(), nb, nk - 1);
         CHECK(!v.dense);
         v.commit_dense(23, 22);
         for (size_t j = 0; j < v.cells.size(); ++j) CHECK(v.cells[j] == (int32_t) j);
@@ -325,6 +343,20 @@ static void test_dense_cells() {
     CHECK(c.qsa_dense_prefix(0) == 1);
     c.resize(16);
     CHECK(c.qsa_dense_prefix(0) == 0);
+    c.resize(64);
+    c.reset();
+    for (uint32_t i = 0; i < 8; ++i) { append(i); }
+    CHECK(c.qsa_dense_prefix(0) == 8 && c.qsa_append_prefix() == 8);
+    for (uint32_t n = 8; n > 0; --n) {
+        const auto revision = c.qsa_append_revision();
+        c.seq_rm(n - 1, 0);
+        CHECK(c.qsa_append_revision() != revision);
+        CHECK(c.qsa_dense_prefix(0) == n - 1 && c.qsa_append_prefix() == n - 1);
+    }
+    for (uint32_t i = 0; i < 8; ++i) { append(i); }
+    CHECK(c.qsa_dense_prefix(0) == 8 && c.qsa_append_prefix() == 8);
+    c.seq_rm(3, 0); // a hole
+    CHECK(c.qsa_dense_prefix(0) == 0 && c.qsa_append_prefix() == 0);
     printf("canonical cell proof: mutation invalidation passed\n");
 }
 
@@ -351,6 +383,19 @@ static bool test_supports_buft(ggml_backend_dev_t, ggml_backend_buffer_type_t bu
 }
 
 static ggml_backend_buffer_type_t test_get_buft(ggml_backend_dev_t) { return &test_buft; }
+
+static bool test_async_accept = true;
+static size_t test_async_bytes = 0;
+
+static bool test_cpy_async(ggml_backend_t, ggml_backend_t, const ggml_tensor * src, ggml_tensor * dst) {
+    if (!test_async_accept || ggml_nbytes(src) > 64) {
+        return false;
+    }
+    CHECK(ggml_nbytes(src) == ggml_nbytes(dst));
+    memcpy(dst->data, src->data, ggml_nbytes(src));
+    test_async_bytes += ggml_nbytes(src);
+    return true;
+}
 
 static void test_incremental_upload() {
     auto * host = ggml_backend_cpu_init();
@@ -409,6 +454,20 @@ static void test_incremental_upload() {
     ggml_backend_tensor_set_input_dirty_ranges(input, ranges, 16);
     run(64);
     run(0);
+
+    device->iface.cpy_tensor_async = test_cpy_async;
+    for (bool accept : { true, false }) {
+        test_async_accept = accept;
+        test_async_bytes = 0;
+        for (size_t j = 0; j < 16; ++j) {
+            values[16 + 61*j] += 1;
+            ggml_backend_tensor_set(input, &values[16 + 61*j], ranges[j].offset, 4);
+        }
+        ggml_backend_tensor_set_input_dirty_ranges(input, ranges, 16);
+        run(accept ? 0 : 64);
+        CHECK(test_async_bytes == (accept ? 64u : 0u));
+    }
+    device->iface.cpy_tensor_async = nullptr;
 
     // Missing a publication forces a full copy rather than losing an earlier dirty range.
     values[1] = 11;

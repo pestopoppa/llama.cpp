@@ -19,9 +19,13 @@
 // W36C2 (GGML_HIP_QSA_SCORE_FUSE_ALIAS, default ON, 0 disables): accept out overlapping K or Q. k1 reads all of K, Q and writes
 // only pool scratch; k2 writes out and reads neither; both run on one in-order stream. bias, cell_blk and mask rules
 // are unchanged.
+// WAVE 37D (GGML_HIP_QSA_FUSE_W37D, qsa-indexer-fuse-plan.h): bit 1 lets out overlap bias (only k1 reads it) or cell_blk
+// (k2 then reads a pool copy); bit 2 accepts the F16 -> F32 mask CPY inside the chain and runs it between k1 and k2.
 // GGML_HIP_QSA_SCORE_FUSE_DEBUG (default OFF): print match / reject reason once per (layer, T, S, reason).
 
 #include "common.cuh"
+#include "cpy.cuh"
+#include "qsa-indexer-fuse-plan.h"
 
 #include <mutex>
 #include <set>
@@ -143,11 +147,21 @@ static int ggml_cuda_try_qsa_score_fuse(ggml_backend_cuda_context & ctx, ggml_cg
         return reject("T outside 1..8");
     }
     const bool batched = T > 1;
-    const int N = batched ? 15 : 13;
+    int N = batched ? 15 : 13;
     const int gi = batched ? 10 : 9;
-    const int mi = N - 2;
+    const int base_mi = N - 2;      // the nodes before the mask tail
+    int mi = base_mi;               // the mask RESHAPE
     if (i + N > cgraph->n_nodes) {
         return reject("chain exceeds node bound");
+    }
+    ggml_tensor * cast = nullptr;
+    if ((ggml_qsa_w37d() & 2) && n[base_mi]->op == GGML_OP_CPY) {
+        cast = n[base_mi];
+        mi = base_mi + 1;
+        N += 1;
+        if (i + N > cgraph->n_nodes) {
+            return reject("chain exceeds node bound");
+        }
     }
     int idxs[14];
     ggml_op ops[14];
@@ -155,29 +169,29 @@ static int ggml_cuda_try_qsa_score_fuse(ggml_backend_cuda_context & ctx, ggml_cg
         GGML_OP_CONT, GGML_OP_SUM_ROWS, GGML_OP_RESHAPE, GGML_OP_ADD };
     const ggml_op single[] = { GGML_OP_RESHAPE, GGML_OP_GET_ROWS, GGML_OP_RESHAPE };
     const ggml_op batch[] = { GGML_OP_PERMUTE, GGML_OP_CONT, GGML_OP_GET_ROWS, GGML_OP_PERMUTE, GGML_OP_CONT };
-    for (int j = 0; j < N - 2; ++j) {
+    for (int j = 0; j < base_mi; ++j) {
         idxs[j] = i + j;
         ops[j] = j < 8 ? prefix[j] : (batched ? batch[j - 8] : single[j - 8]);
     }
-    idxs[N - 2] = i + N - 1;
-    ops[N - 2] = GGML_OP_ADD;
+    idxs[base_mi] = i + N - 1;
+    ops[base_mi] = GGML_OP_ADD;
     const int outs[] = { i + N - 1 };
     if (n[mi]->op != GGML_OP_RESHAPE) {
         return reject((std::string("mask node is ") + ggml_op_name(n[mi]->op) + ", not RESHAPE").c_str());
     }
     if ((n[mi]->flags & GGML_TENSOR_FLAG_OUTPUT) ||
         ggml_node_get_use_count(cgraph, i + mi) != 1 ||
-        !ggml_can_fuse_subgraph_ext(cgraph, idxs, N - 1, ops, outs, 1)) {
+        !ggml_can_fuse_subgraph_ext(cgraph, idxs, base_mi + 1, ops, outs, 1)) {
         return reject("can_fuse_subgraph (op order / external use / output flag)");
     }
     ggml_tensor * mm = n[0], * relu = n[2], * add_b = n[7], * gr = n[gi], * mrs = n[mi], * out = n[N - 1];
     // exact data-flow chain (no side inputs other than K, Q, bias, cell_blk, mask)
     if (n[1]->src[0] != mm || relu->src[0] != n[1] || ggml_get_unary_op(relu) != GGML_UNARY_OP_RELU ||
         n[3]->src[0] != relu || n[4]->src[0] != n[3] || n[5]->src[0] != n[4] || n[6]->src[0] != n[5] ||
-        add_b->src[0] != n[6] || out->src[0] != n[mi - 1] || out->src[1] != mrs) {
+        add_b->src[0] != n[6] || out->src[0] != n[base_mi - 1] || out->src[1] != mrs) {
         return reject("data flow");
     }
-    for (int j = 8; j < mi; ++j) {
+    for (int j = 8; j < base_mi; ++j) {
         if (n[j]->src[0] != n[j - 1]) {
             return reject("data flow after bias add");
         }
@@ -209,17 +223,31 @@ static int ggml_cuda_try_qsa_score_fuse(ggml_backend_cuda_context & ctx, ggml_cg
         bias->nb[2] % sizeof(float) || cb->nb[1] % sizeof(int32_t) || mrs->nb[2] % sizeof(float)) {
         return reject("type / shape / stride / alignment");
     }
-    // out may only alias an input as an exact same-index alias (mask), never bias/cell_blk, nor K/Q unless W36C2
+    if (cast && !ggml_qsa_idxfuse_detail::mask_cast(cast, mrs, n, N)) {
+        return reject("mask cast");
+    }
+    // out may only alias an input as an exact same-index alias (mask), never bias/cell_blk unless W37D, nor K/Q unless W36C2
     const auto overlaps = [&](const ggml_tensor * t) {
         const uintptr_t a0 = (uintptr_t) out->data, a1 = a0 + ggml_nbytes(out);
         const uintptr_t b0 = (uintptr_t) t->data,   b1 = b0 + ggml_nbytes(t);
         return a0 < b1 && b0 < a1;
     };
     const bool kq_alias = overlaps(K) || overlaps(Q);
-    if ((!alias_ok && kq_alias) || overlaps(bias) || overlaps(cb) ||
+    const bool late_ok  = (ggml_qsa_w37d() & 1) != 0;
+    const bool cb_alias = overlaps(cb);
+    if ((!alias_ok && kq_alias) || (!late_ok && (overlaps(bias) || cb_alias)) ||
         (overlaps(mrs) && (mrs->data != out->data || mrs->nb[1] != out->nb[1] || mrs->nb[2] != out->nb[2]))) {
         return reject((std::string("out overlaps") + (overlaps(K) ? " K" : "") + (overlaps(Q) ? " Q" : "") +
             (overlaps(bias) ? " bias" : "") + (overlaps(cb) ? " cell_blk" : "") + (overlaps(mrs) ? " mask" : "")).c_str());
+    }
+    // K and Q are read by k1 only, so the cast may overwrite them
+    if (cast) {
+        using ggml_qsa_idxfuse_detail::overlap;
+        const size_t nc = ggml_nbytes(cast);
+        if (overlap(cast->data, nc, bias) || overlap(cast->data, nc, cb) || overlap(cast->data, nc, cast->src[0]) ||
+            overlap(cast->data, nc, out)) {
+            return reject("mask cast overlaps bias / cell_blk / source / out");
+        }
     }
     if (B == 0 || n_kv == 0) {
         return reject("empty");
@@ -239,9 +267,19 @@ static int ggml_cuda_try_qsa_score_fuse(ggml_backend_cuda_context & ctx, ggml_cg
     qsa_score_blk_kernel<<<g1, QSA_SF_WG, 0, stream>>>(
         (const float *) K->data, (const float *) Q->data, (const float *) bias->data, scr.get(), (int) B, (int) T,
         K->nb[1]/4, K->nb[2]/4, Q->nb[1]/4, Q->nb[2]/4, bias->nb[1]/4, bias->nb[2]/4);
+    ggml_cuda_pool_alloc<char> cb_tmp(ctx.pool());
+    const int32_t * cb_data = (const int32_t *) cb->data;
+    if (cb_alias) { // the whole span, so the strides stay valid
+        cb_tmp.alloc(ggml_nbytes(cb));
+        CUDA_CHECK(cudaMemcpyAsync(cb_tmp.get(), cb->data, ggml_nbytes(cb), cudaMemcpyDeviceToDevice, stream));
+        cb_data = (const int32_t *) cb_tmp.get();
+    }
+    if (cast) {
+        ggml_cuda_cpy(ctx, cast->src[0], cast->src[1]);
+    }
     const dim3 g2((n_kv + 255)/256, S, T);
     qsa_score_expand_kernel<<<g2, 256, 0, stream>>>(
-        scr.get(), (const int32_t *) cb->data, (const float *) mrs->data, (float *) out->data, (int) B, (int) n_kv,
+        scr.get(), cb_data, (const float *) mrs->data, (float *) out->data, (int) B, (int) n_kv,
         (int) T, cb->nb[1]/4, mrs->nb[1]/4, mrs->nb[2]/4, out->nb[1]/4, out->nb[2]/4);
     CUDA_CHECK(cudaGetLastError());
     return N - 1;

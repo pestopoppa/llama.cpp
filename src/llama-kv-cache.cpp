@@ -2730,7 +2730,7 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
 // seq_idxs list). Every mask row is then "keep iff lo <= spos[j] <= hi" (causal / standard / chunked / symmetric SWA
 // all reduce to one [lo, hi] range), written by an AVX-512 compare+blend; later rows of the same sequence copy the
 // previous row and patch only the near-batch cells, exactly like the stock path. Nothing is cached across calls, so
-// seq_rm / kshift / defrag / rollback cannot leave stale state. Alibi, M-RoPE 2D, >8 sequences, unknown SWA types
+// seq_rm / kshift / defrag / rollback cannot leave stale state. Alibi, M-RoPE 2D (embeddings), >8 sequences, unknown SWA types
 // and unsupported SWA window sizes fall back to the stock loop.
 static std::atomic<int> g_kv_fast_mask_build{-1};
 
@@ -2874,7 +2874,17 @@ static bool set_input_kq_mask_fast(const args_set_input_kq_mask & args, T * data
 
     const auto & ubatch = args.ubatch;
 
-    if (args.hparams.use_alibi || ubatch->is_pos_2d()) {
+    // [TAG_W37B_P2] LLAMA_KV_FAST_MASK_IMROPE (default ON, 0 disables): an M-RoPE text token sits above every cached
+    // position of its sequence, so the 2D rule (p0 == p1) only ever meets its own cell. Tree batches have equal-position
+    // siblings and pos_holes batches skip the position check: both keep the stock loop.
+    static const bool imrope_fast = [] {
+        const char * e = getenv("LLAMA_KV_FAST_MASK_IMROPE");
+        return e == nullptr || std::strcmp(e, "0") != 0;
+    }();
+    const bool stock_2d = ubatch->is_pos_2d() &&
+        (!imrope_fast || ubatch->has_2d_pos() || ubatch->parent != nullptr || ubatch->pos_holes);
+
+    if (args.hparams.use_alibi || stock_2d) {
         return false;
     }
 

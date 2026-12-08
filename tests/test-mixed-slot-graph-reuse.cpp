@@ -223,6 +223,7 @@ struct fixture {
             auto * bp = ggml_new_tensor_1d(probe.get(), GGML_TYPE_I32, 4*(nb - plan.c)*ns);
             auto * bias = ggml_new_tensor_3d(probe.get(), GGML_TYPE_F32, nb, 1, ns);
             for (auto * t : {cb, bc, bp, bias}) {
+                ggml_set_input(t);
                 ggml_backend_tensor_set_input_dirty(t, 0, ggml_nbytes(t));
             }
             ggml_backend_buffer_ptr buffer{ggml_backend_alloc_ctx_tensors(probe.get(), cpu.get())};

@@ -27,6 +27,12 @@ struct llama_ubatch {
         return n_pos >= 3;
     }
 
+    // [TAG_W37B_P2] token batches broadcast one position to all M-RoPE sections (llama_batch_allocr::ubatch_add),
+    // so only embedding batches carry real 2D positions. is_pos_2d() still decides what the cells store.
+    bool has_2d_pos() const {
+        return is_pos_2d() && token == nullptr;
+    }
+
     uint32_t b_equal_seqs; // note: this is a boolean, but we use an int32_t for alignment
                            //       otherwise address sanitizer complains
     // TODO: whole_seqs for embeddings?
@@ -74,6 +80,8 @@ struct llama_ubatch {
     int32_t * parent = nullptr;  // [n_tokens]
 
     bool rs_no_inplace = false; // keep the recurrent gather for packed verify batches
+
+    bool pos_holes = false;     // built with llama_batch_allocr::allow_pos_holes: positions need not extend the memory
 };
 
 // a helper for sanitizing, fulfilling and splitting a batch
