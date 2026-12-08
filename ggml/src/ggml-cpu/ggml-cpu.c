@@ -6447,6 +6447,10 @@ static int ggml_cpu_prof_spike_thresh(void) {
 static uint64_t ggml_cpu_prof_path_ns[GGML_CPU_PROF_NPATH];
 static uint64_t ggml_cpu_prof_path_wall_ns[GGML_CPU_PROF_NPATH];
 static uint64_t ggml_cpu_prof_path_bytes[GGML_CPU_PROF_NPATH];
+// C8-HEADROOM-PROFILER-DISTINCT-BYTES: bytes of weight actually DISTINCT per node (each expert counted
+// once per MUL_MAT_ID node however many tokens route to it); equals path_bytes for dense/lm_head.
+static uint64_t ggml_cpu_prof_path_dbytes[GGML_CPU_PROF_NPATH];
+static uint64_t ggml_cpu_prof_path_dexperts[GGML_CPU_PROF_NPATH]; // distinct experts summed over MUL_MAT_ID nodes
 static uint64_t ggml_cpu_prof_path_cnt[GGML_CPU_PROF_NPATH];
 
 // INF-70 C2: the atexit dump must NEVER dereference the cgraph -- by then llama_free has
@@ -6535,6 +6539,8 @@ static void ggml_cpu_prof_reset(void) {
     memset(ggml_cpu_prof_path_ns, 0, sizeof(ggml_cpu_prof_path_ns));
     memset(ggml_cpu_prof_path_wall_ns, 0, sizeof(ggml_cpu_prof_path_wall_ns));
     memset(ggml_cpu_prof_path_bytes, 0, sizeof(ggml_cpu_prof_path_bytes));
+    memset(ggml_cpu_prof_path_dbytes, 0, sizeof(ggml_cpu_prof_path_dbytes));
+    memset(ggml_cpu_prof_path_dexperts, 0, sizeof(ggml_cpu_prof_path_dexperts));
     memset(ggml_cpu_prof_path_cnt, 0, sizeof(ggml_cpu_prof_path_cnt));
     if (ggml_cpu_prof_node_cap > 0) {
         memset(ggml_cpu_prof_node_ns,      0, ggml_cpu_prof_node_cap*sizeof(uint64_t));
@@ -6670,6 +6676,54 @@ static uint64_t ggml_cpu_prof_node_bytes(const struct ggml_tensor * node) {
         return (uint64_t) ids->ne[0] * (uint64_t) ids->ne[1] * (uint64_t) node->src[0]->nb[2];
     }
     return 0;
+}
+
+// CPU_PROF_DISTINCT_BEGIN
+// count distinct expert ids in an [ne0 x ne1] I32 id tensor (strides in bytes); ids outside
+// [0,n_as) are ignored.  `seen` must hold n_as bytes and is cleared here.
+static uint64_t ggml_cpu_prof_count_distinct(const char * ids, int64_t ne0, int64_t ne1,
+                                             size_t nb0, size_t nb1, int64_t n_as, uint8_t * seen) {
+    memset(seen, 0, (size_t) n_as);
+    uint64_t d = 0;
+    for (int64_t i1 = 0; i1 < ne1; i1++) {
+        for (int64_t i0 = 0; i0 < ne0; i0++) {
+            const int32_t e = *(const int32_t *) (ids + i1*nb1 + i0*nb0);
+            if (e >= 0 && e < n_as && !seen[e]) {
+                seen[e] = 1;
+                d++;
+            }
+        }
+    }
+    return d;
+}
+// CPU_PROF_DISTINCT_END
+
+// distinct weight bytes streamed by one node; *n_experts gets the distinct expert count (MUL_MAT_ID) else 0.
+// Call before the node is computed (ids is ready, and its memory cannot have been reused yet).
+static uint64_t ggml_cpu_prof_node_distinct_bytes(const struct ggml_tensor * node, uint64_t * n_experts) {
+    static uint8_t * seen = NULL;
+    static int64_t  seen_cap = 0;
+    *n_experts = 0;
+    if (node->op != GGML_OP_MUL_MAT_ID) {
+        return ggml_cpu_prof_node_bytes(node);
+    }
+    const struct ggml_tensor * ids = node->src[2];
+    if (!ids || !ids->data || ids->type != GGML_TYPE_I32) {
+        return 0;
+    }
+    const int64_t n_as = node->src[0]->ne[2];
+    if (n_as > seen_cap) {
+        uint8_t * p = (uint8_t *) realloc(seen, (size_t) n_as);
+        if (!p) {
+            return 0;
+        }
+        seen = p;
+        seen_cap = n_as;
+    }
+    const uint64_t d = ggml_cpu_prof_count_distinct((const char *) ids->data, ids->ne[0], ids->ne[1],
+                                                    ids->nb[0], ids->nb[1], n_as, seen);
+    *n_experts = d;
+    return d * (uint64_t) node->src[0]->nb[2];
 }
 
 // path index for a node, or -1
@@ -6850,9 +6904,12 @@ static void ggml_cpu_prof_write_json(void) {
             const double cus   = ggml_cpu_prof_path_ns[i]/g;
             const double wus   = ggml_cpu_prof_path_wall_ns[i]/g;
             fprintf(f, "%s\n    {\"path\": \"%s\", \"calls\": %.3f, \"compute_us\": %.3f, "
-                       "\"wall_us\": %.3f, \"bytes\": %.0f, \"GBs_on_compute\": %.3f, \"GBs_on_wall\": %.3f}",
+                       "\"wall_us\": %.3f, \"bytes\": %.0f, \"GBs_on_compute\": %.3f, \"GBs_on_wall\": %.3f, "
+                       "\"distinct_bytes\": %.0f, \"distinct_experts\": %.3f, \"distinct_GBs_on_compute\": %.3f}",
                     first ? "" : ",", pname[i], ggml_cpu_prof_path_cnt[i]/g, cus, wus, bytes,
-                    cus > 0 ? bytes/1e3/cus : 0.0, wus > 0 ? bytes/1e3/wus : 0.0);
+                    cus > 0 ? bytes/1e3/cus : 0.0, wus > 0 ? bytes/1e3/wus : 0.0,
+                    (double) ggml_cpu_prof_path_dbytes[i]/g, (double) ggml_cpu_prof_path_dexperts[i]/g,
+                    cus > 0 ? (double) ggml_cpu_prof_path_dbytes[i]/g/1e3/cus : 0.0);
             first = 0;
         }
     }
@@ -6970,16 +7027,17 @@ static void ggml_cpu_prof_dump(void) {
 
     // ---- per weight path ----
     static const char * pname[GGML_CPU_PROF_NPATH] = { "dense_mul_mat", "expert_mul_mat_id", "lm_head" };
-    fprintf(stderr, "[cpu_prof] PATHTABLE\tpath\tcalls_per_eval\tcompute_ms\twall_ms\tbytes_per_eval\tGBs_on_compute\tGBs_on_wall\n");
+    fprintf(stderr, "[cpu_prof] PATHTABLE\tpath\tcalls_per_eval\tcompute_ms\twall_ms\tbytes_per_eval\tGBs_on_compute\tGBs_on_wall\tdistinct_bytes_per_eval\tdistinct_experts_per_eval\n");
     for (int i = 0; i < GGML_CPU_PROF_NPATH; i++) {
         if (ggml_cpu_prof_path_cnt[i] == 0) continue;
         const double bytes = ggml_cpu_prof_path_bytes[i]/g;
         const double cms   = ggml_cpu_prof_path_ns[i]/1e3/g;
         const double wms   = ggml_cpu_prof_path_wall_ns[i]/1e3/g;
-        fprintf(stderr, "[cpu_prof] PATHROW\t%s\t%.1f\t%.4f\t%.4f\t%.0f\t%.2f\t%.2f\n",
+        fprintf(stderr, "[cpu_prof] PATHROW\t%s\t%.1f\t%.4f\t%.4f\t%.0f\t%.2f\t%.2f\t%.0f\t%.1f\n",
                 pname[i], ggml_cpu_prof_path_cnt[i]/g, cms, wms, bytes,
                 cms > 0 ? bytes/1e9/(cms/1e3) : 0.0,
-                wms > 0 ? bytes/1e9/(wms/1e3) : 0.0);
+                wms > 0 ? bytes/1e9/(wms/1e3) : 0.0,
+                (double) ggml_cpu_prof_path_dbytes[i]/g, (double) ggml_cpu_prof_path_dexperts[i]/g);
     }
 
     // ---- per node index, sorted by wall, top 64 (from the SNAPSHOT, never the cgraph) ----
@@ -11861,6 +11919,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         }
 
 #ifdef GGML_CPU_PROF
+        // Count distinct bytes BEFORE the node runs: after its graph barrier the other threads are already
+        // computing later nodes, which may reuse the ids buffer (this node can be its last consumer).
+        uint64_t prof_dexperts = 0;
+        const uint64_t prof_dbytes = (state->ith == 0 && ggml_cpu_prof_is_enabled() && prof_acc) ?
+            ggml_cpu_prof_node_distinct_bytes(node, &prof_dexperts) : 0;
         const int64_t t0 = (state->ith == 0 && ggml_cpu_prof_is_enabled() && prof_acc) ? ggml_time_us() : 0;
         // SYNC-1: every thread times its own compute when GGML_CPU_PROF_THREADS is set.
         // ggml_cpu_prof_barrier_on is thread 0's prof_acc, published at graph start; a
@@ -11956,6 +12019,22 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
                 ggml_cpu_prof_fused_ns      += dt;
                 ggml_cpu_prof_fused_wall_ns += wall;
                 ggml_cpu_prof_fused_cnt++;
+                // a fused MoE gate/up group headed by MUL_MAT_ID still belongs to the expert path. Members
+                // share the head's ids, so reuse its pre-compute count (the buffer may be reused by now).
+                if (node->op == GGML_OP_MUL_MAT_ID) {
+                    ggml_cpu_prof_path_ns[1]      += dt;
+                    ggml_cpu_prof_path_wall_ns[1] += wall;
+                    for (int k = prof_node_idx; k <= node_n; k++) {
+                        const struct ggml_tensor * m = cgraph->nodes[k];
+                        if (m->op != GGML_OP_MUL_MAT_ID || m->src[2] != node->src[2]) {
+                            continue;
+                        }
+                        ggml_cpu_prof_path_bytes[1]    += ggml_cpu_prof_node_bytes(m);
+                        ggml_cpu_prof_path_dbytes[1]   += prof_dexperts * (uint64_t) m->src[0]->nb[2];
+                        ggml_cpu_prof_path_dexperts[1] += prof_dexperts;
+                        ggml_cpu_prof_path_cnt[1]++;
+                    }
+                }
             } else {
                 ggml_cpu_prof_ns[node->op]      += dt;
                 ggml_cpu_prof_wall_ns[node->op] += wall;
@@ -11971,6 +12050,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
                     ggml_cpu_prof_path_ns[path]      += dt;
                     ggml_cpu_prof_path_wall_ns[path] += wall;
                     ggml_cpu_prof_path_bytes[path]   += ggml_cpu_prof_node_bytes(node);
+                    ggml_cpu_prof_path_dbytes[path]   += prof_dbytes;
+                    ggml_cpu_prof_path_dexperts[path] += prof_dexperts;
                     ggml_cpu_prof_path_cnt[path]++;
                 }
             }

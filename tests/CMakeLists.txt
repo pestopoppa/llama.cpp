@@ -818,3 +818,8 @@ if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
 endif()
+
+# C8-HEADROOM-PROFILER-DISTINCT-BYTES (profiler builds only)
+if (GGML_CPU_PROF)
+    llama_build_and_test(test-cpu-prof-distinct-bytes.cpp)
+endif()
