@@ -1190,7 +1190,10 @@ static void qsa_launch(ggml_backend_cuda_context & ctx, qsa_params p, const int 
     }
 
 #if defined(GGML_USE_HIP)
-    if (w29b && qsa_w32x_try<D, G, type>(ctx, p)) {
+    // W36B: MIN_ROWS > 0 can only widen the W32X route (W32X needs 4 B K/V alignment, checked in qsa_w32x_try)
+    const bool w32x_rows = w25d && qsa_w29b() && qsa_w32x_min_rows() > 0 &&
+        (int64_t) p.n_tps*p.n_stream >= qsa_w32x_min_rows();
+    if ((w29b || w32x_rows) && qsa_w32x_try<D, G, type>(ctx, p)) {
         return;
     }
 #endif

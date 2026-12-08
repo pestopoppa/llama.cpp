@@ -32,6 +32,18 @@ static bool qsa_w32x() {
     return v;
 }
 
+// W36B (GGML_HIP_QSA_W32X_SPLIT_SIG, default ON, 0 disables): split-KV with the W32F-2 output gate, applied by the combine kernel
+static bool qsa_w32x_split_sig() {
+    static const bool v = qsa_env_int("GGML_HIP_QSA_W32X_SPLIT_SIG", 1) != 0;
+    return v;
+}
+
+// W36B (GGML_HIP_QSA_W32X_MIN_ROWS, default 8, 0 = W29B threshold only): extra, lower query-row (n_tps*n_stream) minimum
+static int qsa_w32x_min_rows() {
+    static const int v = std::max(0, qsa_env_int("GGML_HIP_QSA_W32X_MIN_ROWS", 8));
+    return v;
+}
+
 // the W32F-2 output-gate epilogue (qsa_params::sigmoid) is honoured when that patch is applied as well
 template <typename P, typename = void>
 struct qsa_w32x_has_sigmoid {
@@ -381,14 +393,22 @@ static bool qsa_w32x_try(ggml_backend_cuda_context & ctx, P p) {
         const dim3 grid(p.n_tps, p.n_head_kv, p.n_stream*p.n_split);
         if constexpr (qsa_w32x_has_sigmoid<P>::value) {
             if (p.sigmoid.gate != nullptr) {
-                if (p.n_split > 1) {
+                if (p.n_split > 1 && !qsa_w32x_split_sig()) {
                     return false; // the gate is applied by the W32F-2 combine
                 }
                 auto & epi = g_fa_sigmoid_epi;
                 p.dst = epi.out;
                 ctx.q8_m1_preq_invalidate_if_overlap(p.dst, n_rows*D*sizeof(float));
                 epi.consumed = true;
-                k_qsa_sparse_attn_w32x<D, G, type, true, P><<<grid, 64, 0, stream>>>(p);
+                if (p.n_split > 1) {
+                    // never gate the partials: the combine applies the sigmoid once, after normalisation
+                    k_qsa_sparse_attn_w32x<D, G, type, false, P><<<grid, 64, 0, stream>>>(p);
+                    const dim3 grid_c(n_rows, D/64);
+                    k_qsa_sparse_combine_w25d<D, true><<<grid_c, 256, 0, stream>>>(
+                        p.part_o, p.part_ml, p.dst, p.n_split, n_rows, p.sigmoid);
+                } else {
+                    k_qsa_sparse_attn_w32x<D, G, type, true, P><<<grid, 64, 0, stream>>>(p);
+                }
                 return true;
             }
         }
