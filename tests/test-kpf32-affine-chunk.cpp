@@ -79,6 +79,45 @@ struct sim_cache {
         return true;
     }
 
+    // one find_slot(cont = false) + apply_ubatch for n_per tokens of each of n_seq interleaved sequences
+    bool append_multi(uint32_t n_seq, llama_pos p0, uint32_t n_per) {
+        const uint32_t n = n_seq*n_per;
+
+        std::vector<llama_seq_id>   ids(n);
+        std::vector<llama_seq_id *> id_ptrs(n);
+        std::vector<int32_t>        n_ids(n, 1);
+        for (uint32_t i = 0; i < n; ++i) {
+            ids[i]     = (llama_seq_id) (i % n_seq);
+            id_ptrs[i] = &ids[i];
+        }
+
+        llama_ubatch ubatch = {};
+        ubatch.n_tokens   = n;
+        ubatch.n_seqs_unq = n_seq;
+        ubatch.n_seq_id   = n_ids.data();
+        ubatch.seq_id     = id_ptrs.data();
+
+        std::vector<uint32_t> idxs;
+        if (!affine.find_multi(cells, ubatch, idxs)) {
+            ++n_fallback;
+            if (!first_fit(n, idxs)) {
+                return false;
+            }
+        }
+        if (idxs.size() != n) {
+            return false;
+        }
+        for (uint32_t i = 0; i < n; ++i) {
+            if (!cells.is_empty(idxs[i])) {
+                return false;
+            }
+            cells.pos_set(idxs[i], p0 + (llama_pos) (i/n_seq));
+            cells.seq_add(idxs[i], ids[i]);
+        }
+        head = idxs.back() + 1;
+        return true;
+    }
+
     // llama_kv_cache::seq_rm(s, -1, -1)
     void seq_rm_all(llama_seq_id s) {
         affine.reset(s);
@@ -207,6 +246,30 @@ int main() {
         KPF32_CHECK(c.affine.head[0] % 256 == 0 && c.affine.head[0] != c.affine.head[1]);
         std::vector<uint32_t> idxs;
         KPF32_CHECK(!c.affine.find(c.cells, 0, 257, true, idxs)); // larger than a chunk -> first-fit
+    }
+
+    // 5. one ubatch holding 4 sequences: 4x1 decode and 4x8 verify, across chunk boundaries
+    for (const uint32_t n_per : { 1u, 8u }) {
+        sim_cache c(4096, 256);
+        llama_pos p = 0;
+        KPF32_CHECK(c.append_multi(4, p, 3)); // misalign so that 8-token groups straddle chunks
+        for (p = 3; p + n_per <= 515; p += n_per) {
+            KPF32_CHECK(c.append_multi(4, p, n_per));
+        }
+        KPF32_CHECK(c.n_fallback == 0);
+        KPF32_CHECK(c.cells.get_used() == 4u*p);
+        KPF32_CHECK(c.mixed_fraction() == 0.0);
+    }
+
+    // 6. find_multi is all-or-nothing: 2 free chunks for 4 sequences leaves no state behind
+    {
+        sim_cache c(512, 256);
+        KPF32_CHECK(c.append_multi(4, 0, 1));
+        KPF32_CHECK(c.n_fallback == 1);
+        for (llama_seq_id s = 0; s < 4; ++s) {
+            KPF32_CHECK(c.affine.head[s]   == llama_kv_affine::NONE);
+            KPF32_CHECK(c.affine.cursor[s] == llama_kv_affine::NONE);
+        }
     }
 
     if (g_fail) {
