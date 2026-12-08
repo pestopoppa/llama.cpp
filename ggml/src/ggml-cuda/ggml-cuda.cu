@@ -41,6 +41,7 @@
 #include "ggml-cuda/mmq-q8-wvsk.cuh"
 #include "ggml-cuda/mmq-q8-w8.cuh"
 #include "ggml-cuda/mmq-q8-mf.cuh"
+#include "ggml-cuda/mmq-q4-mf.cuh"
 #include "ggml-cuda/mmq-q8-m1.cuh"
 #include "ggml-cuda/q8m1-gemv-plan.h"
 #include "ggml-cuda/mmvf.cuh"
@@ -2192,6 +2193,11 @@ static bool ggml_cuda_should_fuse_glu_mmq(const ggml_tensor * glu, const ggml_te
         return false;
     }
 
+    // GGML_HIP_Q4_MF (default off): this weight runs on the streaming MFMA path up to M = GGML_HIP_Q4_MF_MAX, not on MMQ
+    if (dst->op == GGML_OP_MUL_MAT && ggml_cuda_q4_mf_covers(weight, glu->ne[1], cc)) {
+        return false;
+    }
+
     // native FP4 has its own activation quantization path
     const bool native_fp4 = blackwell_mma_available(cc) && (weight->type == GGML_TYPE_MXFP4);
 
@@ -2504,6 +2510,14 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (ggml_cuda_q8_skinny_eligible(src0, src1, dst, cc)) {
         ggml_cuda_log_mul_mat_route("Q8_SKINNY", src0, src1, dst, cc, ne11);
         ggml_cuda_mul_mat_q8_skinny(ctx, src0, src1, dst);
+        return;
+    }
+    // EXL3-LB1c-Q4K-MFMA: OPT-IN GGML_HIP_Q4_MF=1 streaming int8 MFMA path for Q4_K / Q5_K / IQ4_XS at
+    // M = GGML_HIP_Q4_MF_MIN.._MAX (default 3..24, at most 1..32; CDNA2, K % 256 == 0, N % 64 == 0); everything else falls
+    // through to MMVQ / MMQ.
+    if (ggml_cuda_q4_mf_eligible(src0, src1, dst, cc)) {
+        ggml_cuda_log_mul_mat_route("Q4_MF", src0, src1, dst, cc, ne11);
+        ggml_cuda_mul_mat_q4_mf(ctx, src0, src1, dst);
         return;
     }
     if (ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
