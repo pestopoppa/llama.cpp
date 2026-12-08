@@ -1,3 +1,4 @@
+#include "llama-qwen4-glp.h"
 #include "llama-context.h"
 
 #include "ggml.h"
@@ -2086,7 +2087,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         kvq_dump->on_ubatch_begin();
     }
 
-    if (llama_fused_decode_env_enabled() && !kvq_dump && !cparams.rs_replay /* [RS-REPLAY] fused decode bypasses the replay graph */ && !moe_cache && model.supports_fused_decode() && model.exl3_aux.empty() &&
+    if (llama_fused_decode_env_enabled() && !kvq_dump && !(model.arch == LLM_ARCH_QWEN4EXP && llama_qwen4_glp_get_config().active()) /* fused decode bypasses the GLP hook */ && !cparams.rs_replay /* [RS-REPLAY] fused decode bypasses the replay graph */ && !moe_cache && model.supports_fused_decode() && model.exl3_aux.empty() &&
             gtype == LLM_GRAPH_TYPE_DEFAULT && !cparams.embeddings_nextn &&
             ubatch.n_tokens == 1 && ubatch.n_seqs == 1 && ubatch.token != nullptr &&
             llama_fused_decode_prev_logits_ok(res->get_logits(), model.vocab.n_tokens())) {

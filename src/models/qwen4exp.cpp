@@ -6,6 +6,7 @@
 #include "llama-mtp-svd-ops.h"
 #include "llama-mtp-vocab.h"
 #include "llama-mtp-vocab-ops.h"
+#include "llama-qwen4-glp.h"
 #include "ggml-backend.h"
 
 #include <cmath>
@@ -424,6 +425,24 @@ static ggml_tensor * qwen4exp_hc_mean(ggml_context * ctx, ggml_tensor * x) {
     return ggml_scale(ctx, acc, 1.0f/hc);
 }
 
+// BOUNDED-GLP-PROTOTYPE: per-layer direction inputs, re-uploaded on every decode
+class llm_graph_input_qwen4_glp : public llm_graph_input_i {
+public:
+    void set_input(const llama_ubatch * /*ubatch*/) override {
+        for (size_t i = 0; i < tensors.size(); ++i) {
+            if (tensors[i]) {
+                ggml_backend_tensor_set(tensors[i], dirs[i].data(), 0, ggml_nbytes(tensors[i]));
+            }
+        }
+    }
+
+    // the config is fixed for the process lifetime, so a reused graph keeps the same directions
+    bool can_reuse(const llm_graph_params & /*params*/) override { return true; }
+
+    std::vector<ggml_tensor *>      tensors; // [il] F32 [n_embd*hc], null => layer not projected
+    std::vector<std::vector<float>> dirs;
+};
+
 llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_params & params) :
     llm_build_delta_net_base(params), model(model) {
     const int64_t hc = hparams.dsv4_hc_mult;
@@ -461,6 +480,39 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         (size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer];
 
     GGML_ASSERT(!(cparams.layer_inp_attn_mix && want_last_layer_inp) && "attn_mix tap is undefined at n_layer");
+
+    // BOUNDED-GLP-PROTOTYPE: default off (no inputs, no nodes)
+    const llama_qwen4_glp_config & glp = llama_qwen4_glp_get_config();
+    llm_graph_input_qwen4_glp * inp_glp = nullptr;
+    if (glp.active()) {
+        const int64_t dim = n_embd*hc;
+
+        auto glp_inp = std::make_unique<llm_graph_input_qwen4_glp>();
+        glp_inp->tensors.resize(n_layer, nullptr);
+        glp_inp->dirs.resize(n_layer);
+
+        if (glp.vec_file.empty()) {
+            // layers 1..n_layer-1, the trunk set of the published GLP files
+            for (int il = 1; il < n_layer; ++il) {
+                glp_inp->dirs[il] = llama_qwen4_glp_synth_dir(glp.seed, il, dim);
+            }
+        } else {
+            for (auto & kv : llama_qwen4_glp_load(glp.vec_file, glp.vec_sha256, dim, n_layer)) {
+                glp_inp->dirs[kv.first] = std::move(kv.second);
+            }
+        }
+
+        for (int il = 0; il < n_layer; ++il) {
+            if (!glp_inp->dirs[il].empty()) {
+                glp_inp->tensors[il] = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, dim);
+                ggml_set_input(glp_inp->tensors[il]);
+                ggml_set_name(glp_inp->tensors[il], ("glp_dir-" + std::to_string(il)).c_str());
+            }
+        }
+
+        inp_glp = glp_inp.get();
+        res->add_input(std::move(glp_inp));
+    }
 
     for (int il = 0; il < n_layer; ++il) {
         const bool want_layer_inp = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
@@ -527,6 +579,14 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         cb(cur, "ffn_out", il);
 
         res_hc = build_hc_combine(res_hc, cur, inject, il, model.layers[il].hc_ffn_down_inject != nullptr);
+
+        // BOUNDED-GLP-PROTOTYPE: after the FFN combine, so l_last, the later layer_inp taps and (for the last
+        // layer) h_nextn and the output head all read the projected state. graph_mtp itself is not projected.
+        // The extra nodes separate this combine from the next mix, so the HIP HC fold does not apply to it.
+        if (inp_glp && inp_glp->tensors[il]) {
+            res_hc = llama_qwen4_glp_project(ctx0, res_hc, inp_glp->tensors[il], glp.alpha);
+            cb(res_hc, "glp_proj", il);
+        }
 
         // "l_last" is the layer output name that build_cvec and imatrix look for
         cb(res_hc, "l_last", il);

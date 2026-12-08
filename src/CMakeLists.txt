@@ -43,6 +43,7 @@ add_library(llama
             llama-mmap-evict.cpp
             llama-mtp-svd.cpp
             llama-mtp-vocab.cpp
+            llama-qwen4-glp.cpp
             llama-model-loader.cpp
             llama-model-saver.cpp
             llama-model.cpp
