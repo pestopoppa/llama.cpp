@@ -4169,6 +4169,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
     add_opt(common_arg(
+        {"--dflash-tap-source"}, "{auto,mean,attn_mix}",
+        "target stream read by DFlash layer-input taps (default: auto = draft GGUF\n"
+        "dflash.target.feature_source, else mean; attn_mix requires a qwen4exp target)",
+        [](common_params & params, const std::string & value) {
+            if (value != "auto" && value != "mean" && value != "attn_mix") {
+                throw std::invalid_argument("invalid value");
+            }
+            params.speculative.draft.dflash_tap_source = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_DFLASH_TAP_SOURCE"));
+    add_opt(common_arg(
         {"--spec-conf-budget"}, "N",
         "SPEC-CONF.1: cross-slot draft token budget per step, cut by cumulative drafter confidence\n"
         "(0 = off, default; chain drafts only; env override LLAMA_SPEC_CONF_BUDGET when 0)",

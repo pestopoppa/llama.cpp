@@ -460,8 +460,12 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     const bool want_last_layer_inp =
         (size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer];
 
+    GGML_ASSERT(!(cparams.layer_inp_attn_mix && want_last_layer_inp) && "attn_mix tap is undefined at n_layer");
+
     for (int il = 0; il < n_layer; ++il) {
-        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+        const bool want_layer_inp = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
+
+        if (want_layer_inp && !cparams.layer_inp_attn_mix) {
             res->t_layer_inp[il] = qwen4exp_hc_mean(ctx0, res_hc);
             cb(res->t_layer_inp[il], "layer_inp", il);
             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
@@ -481,6 +485,14 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
                 &inject, il);
 
         ggml_build_forward_expand(gf, cur);
+
+        if (want_layer_inp && cparams.layer_inp_attn_mix) {
+            // copy: `cur` is a view (no backend assignment to read back), and keeping it unflagged
+            // leaves its name and the HC mix fusion alone
+            res->t_layer_inp[il] = ggml_cont(ctx0, cur);
+            cb(res->t_layer_inp[il], "layer_inp", il);
+            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+        }
 
         if (hparams.is_recr(il)) {
             cur = build_layer_attn_linear(inp->get_recr(), cur, il);

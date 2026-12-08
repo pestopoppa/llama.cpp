@@ -339,6 +339,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-hybrid-iswa-rs-split PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build_and_test(test-dflash-hc-last-layer.cpp)
     target_include_directories(test-dflash-hc-last-layer PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    llama_build_and_test(test-qwen4-dflash-tap-source.cpp) # QWEN4-DFLASH-TAP-SOURCE-1: mean (default) vs attn_mix
+    target_include_directories(test-qwen4-dflash-tap-source PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build_and_test(test-kpf-restore-recovery.cpp)
     target_include_directories(test-kpf-restore-recovery PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build(test-kpf-rs1-state-hash.cpp) # KPF-RS-1: needs a real hybrid GGUF (-m), run manually

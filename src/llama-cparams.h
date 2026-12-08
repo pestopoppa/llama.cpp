@@ -64,6 +64,7 @@ struct llama_cparams {
     float  moe_cache_cpu_share;
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
+    bool layer_inp_attn_mix = false;        // taps read the pre-attention HC mix (qwen4exp only)
 
     // MoE-Spec budget (arXiv:2602.16052) for spec-dec verification batches:
     // top-B aggregate-routing-score expert shortlist, applied per-batch before per-token argsort_top_k.
