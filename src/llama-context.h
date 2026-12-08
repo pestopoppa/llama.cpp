@@ -156,6 +156,7 @@ struct llama_context {
     bool get_ink2_dev_ring() const { return cparams.ink2_dev_ring != nullptr; }
     void set_ink2_dev_ring_read_slots(const int32_t * slots, uint32_t n);
     bool get_kv_unified() const { return cparams.kv_unified; }
+    bool set_layer_inp_attn_mix(bool enable);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_nextn_layer_offset(int32_t offset);
     void set_causal_attn(bool value);

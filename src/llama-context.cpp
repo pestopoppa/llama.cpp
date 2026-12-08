@@ -1617,6 +1617,17 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
     cparams.embeddings_nextn_masked = masked;
 }
 
+bool llama_context::set_layer_inp_attn_mix(bool enable) {
+    if (enable && model.arch != LLM_ARCH_QWEN4EXP) {
+        return false;
+    }
+    if (cparams.layer_inp_attn_mix != enable) {
+        cparams.layer_inp_attn_mix = enable;
+        sched_need_reserve = true;
+    }
+    return true;
+}
+
 void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     LLAMA_LOG_DEBUG("%s: lid = %d, enable = %d\n", __func__, lid, enable);
 
@@ -5683,6 +5694,10 @@ float * llama_get_embeddings_seq(llama_context * ctx, llama_seq_id seq_id) {
 
 void llama_set_embeddings_nextn(llama_context * ctx, bool value, bool masked) {
     ctx->set_embeddings_nextn(value, masked);
+}
+
+bool llama_set_layer_inp_attn_mix(llama_context * ctx, bool value) {
+    return ctx->set_layer_inp_attn_mix(value);
 }
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {

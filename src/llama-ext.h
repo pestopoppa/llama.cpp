@@ -194,6 +194,10 @@ LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);
 // LLAMA_API float * llama_get_embeddings_ith(struct llama_context * ctx, int32_t i);
 LLAMA_API float * llama_get_embeddings_nextn_ith(struct llama_context * ctx, int32_t i);
 
+// Make the layer-input taps export the pre-attention HC-mixed stream instead of the HC stream mean.
+// Returns false (and changes nothing) if enabling is unsupported by the model architecture (qwen4exp only).
+LLAMA_API bool llama_set_layer_inp_attn_mix(struct llama_context * ctx, bool value);
+
 // Set whether the context outputs the input embeddings of a specific layer
 LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
 

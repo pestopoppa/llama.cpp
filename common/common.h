@@ -365,6 +365,8 @@ struct common_params_speculative_draft {
 
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
+    std::string dflash_tap_source; // auto|mean|attn_mix, empty = not set (see dflash-tap-source.h)
+
     common_params_model mparams;
 
     llama_context * ctx_tgt = nullptr;

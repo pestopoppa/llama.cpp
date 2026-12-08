@@ -14,6 +14,7 @@
 
 #include "../src/llama-ext.h" // staging API: llama_set_embeddings_nextn / llama_get_embeddings_nextn_ith (used by MTP)
 #include "../src/llama-dflash-select.h"
+#include "dflash-tap-source.h"
 #include "../src/llama-sync-plan.h"
 
 #include <algorithm>
@@ -1812,8 +1813,32 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // hc*n_embd streams in t_h_nextn (n_embd_out != n_embd) and write the
         // 1-stream HC mean [n_embd, nt] to t_layer_inp[n_layer] (C26-ABI-BUG-3).
         use_nextn_for_last_layer = (llama_model_n_embd_out(model_tgt) == n_embd_tgt);
+
+        char tap_gguf[64] = {0};
+        const char * tap_keys[] = {
+            COMMON_DFLASH_TAP_SOURCE_KEY,
+            COMMON_DFLASH_TAP_SOURCE_KEY_GUFO,
+            COMMON_DFLASH_TAP_SOURCE_KEY_LEGACY,
+        };
+        for (const char * k : tap_keys) {
+            if (llama_model_meta_val_str(model_dft, k, tap_gguf, sizeof(tap_gguf)) > 0 && tap_gguf[0]) {
+                break;
+            }
+            tap_gguf[0] = 0;
+        }
+        const bool tap_attn_mix = common_dflash_tap_attn_mix(
+                params.draft.dflash_tap_source.c_str(), getenv("LLAMA_DFLASH_TAP_SOURCE"), tap_gguf);
+        if (!llama_set_layer_inp_attn_mix(ctx_tgt, tap_attn_mix)) {
+            throw std::runtime_error("DFlash tap source attn_mix is not supported by this target architecture");
+        }
+        LOG_INF("%s: - tap_source=%s\n", __func__, tap_attn_mix ? "attn_mix" : "mean");
+
         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
             const int32_t target_layer_id = target_layer_ids[k];
+            if (tap_attn_mix && target_layer_id == n_layer_tgt) {
+                // there is no attention mix after the last block
+                throw std::runtime_error("DFlash tap source attn_mix is undefined at target layer n_layer");
+            }
             if (target_layer_id <= 0 || target_layer_id > n_layer_tgt) {
                 throw std::runtime_error(
                         "DFlash target layer " + std::to_string(target_layer_id) +
