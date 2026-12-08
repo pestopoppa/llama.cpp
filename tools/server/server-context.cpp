@@ -1207,6 +1207,9 @@ struct server_slot {
 
         if (task && !task->params.kv_reorder_report.is_null()) {
             timings.kv_reorder = task->params.kv_reorder_report;
+            timings.kv_reorder["reordered"]             = timings.kv_reorder.value("applied", false);
+            timings.kv_reorder["matched_prefix_tokens"] = n_prompt_tokens_cache; // actually reused, not the plan
+            timings.kv_reorder["prompt_n"]              = n_prompt_tokens_processed;
         }
 
         if (!chunk_report.is_null()) {
