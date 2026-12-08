@@ -6070,13 +6070,19 @@ int32_t llama_chunk_kv_decode_at(struct llama_context * ctx, struct llama_batch 
         return -1;
     }
 
+    if (batch.n_seq_id[0] != 1 || !batch.seq_id[0] || batch.pos[0] < 0 ||
+            int64_t(batch.pos[0]) + batch.n_tokens > std::numeric_limits<llama_pos>::max()) {
+        LLAMA_LOG_ERROR("%s: invalid initial sequence or position range\n", __func__);
+        return -1;
+    }
+
     const llama_seq_id seq = batch.seq_id[0][0];
     if (seq < 0 || (uint32_t) seq >= llama_n_seq_max(ctx)) {
         LLAMA_LOG_ERROR("%s: invalid seq_id %d\n", __func__, (int) seq);
         return -1;
     }
     for (int32_t i = 0; i < batch.n_tokens; ++i) {
-        if (batch.n_seq_id[i] != 1 || batch.seq_id[i][0] != seq) {
+        if (batch.n_seq_id[i] != 1 || !batch.seq_id[i] || batch.seq_id[i][0] != seq) {
             LLAMA_LOG_ERROR("%s: one sequence per batch, one sequence per token\n", __func__);
             return -1;
         }
@@ -6086,11 +6092,6 @@ int32_t llama_chunk_kv_decode_at(struct llama_context * ctx, struct llama_batch 
             return -1;
         }
     }
-    if (batch.pos[0] < 0) {
-        LLAMA_LOG_ERROR("%s: negative position %d\n", __func__, (int) batch.pos[0]);
-        return -1;
-    }
-
     ctx->synchronize();
 
     // a position already present in the sequence would become a second cell with the same pos: refuse
