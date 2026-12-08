@@ -2497,6 +2497,13 @@ private:
         bool          idle = false;
     };
 
+    // [KPF-19.1] the draft context carries state that an attention-only seq_cp does not share (SWA window,
+    // recurrent rows). A plain drafter KV (e.g. MTP) is fully shared by seq_cp_attn.
+    bool slot_fork_dft_needs_state() const {
+        return ctx_dft && (llama_model_n_swa(llama_get_model(ctx_dft)) > 0 ||
+                           ctx_dft_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART);
+    }
+
     // pick the largest fork position over every other slot, busy ones included.
     // ties: idle source first, then the most recently used
     slot_fork_candidate find_fork_source(const server_slot & dst, const server_task & task, const std::vector<common_adapter_lora_info> & dst_lora) {
@@ -2564,7 +2571,7 @@ private:
                 if (p <= 0 || p > lcp || p >= n_task || p < n_min) {
                     continue;
                 }
-                if (ckpt.data_tgt.empty() || (ctx_dft && ckpt.data_dft.empty())) {
+                if (ckpt.data_tgt.empty() || (slot_fork_dft_needs_state() && ckpt.data_dft.empty())) {
                     continue;
                 }
                 // positions must equal token indices, and src must still hold the attention cells
@@ -2602,7 +2609,9 @@ private:
                     llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), src.id),
                     llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), src.id));
             snap.update_tgt(ctx_tgt, src.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-            snap.update_dft(ctx_dft, src.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            if (slot_fork_dft_needs_state()) {
+                snap.update_dft(ctx_dft, src.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            }
             common_speculative_get_state(spec.get(), src.id, snap.data_spec);
             // the junction is what the next sibling forks from, once this idle source is purged
             snap.pinned = true;
@@ -2629,7 +2638,9 @@ private:
                 if (!common_context_seq_cp_attn(ctx_dft, src.id, dst.id, 0, p)) {
                     GGML_ABORT("attention-only seq_cp failed on the draft context after a successful capability probe");
                 }
-                ckpt->load_dft(ctx_dft, dst.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                if (slot_fork_dft_needs_state()) {
+                    ckpt->load_dft(ctx_dft, dst.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                }
             }
         }
 

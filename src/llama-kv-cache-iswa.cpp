@@ -311,7 +311,8 @@ void llama_kv_cache_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id
         kv_base->state_write(io, seq_id, flags);
     }
 
-    kv_swa->state_write(io, seq_id, flags);
+    // [KPF-19.1] the SWA window is the partial state itself: never hand PARTIAL_ONLY to the plain cache
+    kv_swa->state_write(io, seq_id, flags & ~LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
 }
 
 void llama_kv_cache_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
@@ -320,7 +321,7 @@ void llama_kv_cache_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id, 
             kv_base->state_read(io, seq_id, flags);
         }
 
-        kv_swa->state_read(io, seq_id, flags);
+        kv_swa->state_read(io, seq_id, flags & ~LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
     } catch (...) {
         if (seq_id == -1) {
             clear(true);
