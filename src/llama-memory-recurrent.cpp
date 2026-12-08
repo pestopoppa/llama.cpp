@@ -1469,8 +1469,9 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
 
     dl_reset(); // the state is read into slot 0
 
+    uint32_t cell_count = 0;
+
     try {
-        uint32_t cell_count;
         io.read(&cell_count, sizeof(cell_count));
 
         res = res && state_read_meta(io, cell_count, seq_id);
@@ -1486,6 +1487,22 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
             seq_rm(seq_id, -1, -1);
         }
         throw std::runtime_error("failed to restore kv cache");
+    }
+
+    // [KPF-RS-1] only slot 0 is restored: zero the (unreachable) snapshot slots of the restored cells,
+    // so that no bytes of a previous or foreign sequence survive there
+    if (n_rs_seq != 0 && !rs_replay && cell_count != 0) {
+        const uint32_t c0 = seq_id == -1 ? 0 : head;
+        for (const auto * v : { &r_l, &s_l, &p_l }) {
+            for (ggml_tensor * t : *v) {
+                if (t == nullptr) {
+                    continue;
+                }
+                for (uint32_t k = 1; k <= n_rs_seq; ++k) {
+                    ggml_backend_tensor_memset(t, 0, (size_t) (k * size + c0) * t->nb[1], (size_t) cell_count * t->nb[1]);
+                }
+            }
+        }
     }
 
     if (n_rs_seq != 0) {
