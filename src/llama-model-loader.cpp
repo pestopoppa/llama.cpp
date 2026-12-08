@@ -1223,6 +1223,29 @@ static ggml_backend_buffer_type_t select_weight_buft(const llama_hparams & hpara
     return nullptr;
 }
 
+// LLAMA_PLE_PINNED=1 (default off): the GPU backend's mapped-host buft, or nullptr.
+// Looked up through the backend registry so libllama does not link the GPU backend.
+static ggml_backend_buffer_type_t llama_ple_pinned_buft(const buft_list_t * buft_list) {
+    const char * env = getenv("LLAMA_PLE_PINNED");
+    if (!env || strcmp(env, "1") != 0 || !buft_list) {
+        return nullptr;
+    }
+    for (const auto & cur : *buft_list) {
+        if (!cur.first || ggml_backend_buft_is_host(cur.second)) {
+            continue;
+        }
+        auto * reg = ggml_backend_dev_backend_reg(cur.first);
+        auto * get_buft = (ggml_backend_buffer_type_t (*)(void))
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_mapped_host_buffer_type");
+        ggml_backend_buffer_type_t buft = get_buft ? get_buft() : nullptr;
+        if (buft && ggml_backend_dev_supports_buft(cur.first, buft)) {
+            return buft;
+        }
+    }
+    LLAMA_LOG_WARN("llama_model_loader: LLAMA_PLE_PINNED=1 ignored: no offload device with a mapped host buffer type\n");
+    return nullptr;
+}
+
 // declared in llama-model.h, which this file does not include
 const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_tensor_map(const llama_model * model);
 
@@ -1340,6 +1363,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return it->second.get();
     };
 
+    bool is_ple_pinned = false;
+
     auto buft_for_tensor = [&](ggml_tensor * t_meta) -> ggml_backend_buffer_type_t {
         if (!t_meta) {
             if (flags & TENSOR_NOT_REQUIRED) {
@@ -1445,6 +1470,19 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                             ggml_backend_buft_name(buft));
                     break;
                 }
+            }
+        }
+
+        // takes precedence over the HBM auto-offload below; explicit tensor overrides still win.
+        // The mapped buft is not any device's host buft, so the mmap rewrite below leaves it alone.
+        if (!buft && tn.tensor == LLM_TENSOR_PER_LAYER_TOKEN_EMBD && tn.str() == "per_layer_token_embd.weight" &&
+                (t_meta->type == GGML_TYPE_IQ4_NL || t_meta->type == GGML_TYPE_BF16)) {
+            buft = llama_ple_pinned_buft(buft_list_output);
+            if (buft) {
+                is_ple_pinned = true;
+                LLAMA_LOG_INFO("llama_model_loader: LLAMA_PLE_PINNED=1: placing %s (%zu MiB %s) in %s (pinned host memory, copied eagerly)\n",
+                        tn.str().c_str(), ggml_nbytes(t_meta) / 1024 / 1024, ggml_type_name(t_meta->type),
+                        ggml_backend_buft_name(buft));
             }
         }
 
@@ -1591,7 +1629,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return nullptr;
     }
 
-    if ((flags & TENSOR_READ_LAZY) && use_mmap && ggml_backend_buft_is_host(buft) && tensor_read_lazy != LLAMA_TENSOR_READ_LAZY_OFF) {
+    if ((flags & TENSOR_READ_LAZY) && use_mmap && !is_ple_pinned && ggml_backend_buft_is_host(buft) && tensor_read_lazy != LLAMA_TENSOR_READ_LAZY_OFF) {
         // in auto mode, small tensors are cheap enough to keep resident
         constexpr size_t auto_lazy_min_size = 4ull * 1024 * 1024 * 1024;
         if (tensor_read_lazy == LLAMA_TENSOR_READ_LAZY_ON || ggml_nbytes(cur) > auto_lazy_min_size) {
