@@ -124,7 +124,10 @@ def load_run(run_dir):
         for line in f:
             if line.strip():
                 r = json.loads(line)
-                reqs[(r["id"], r["mode"])] = r
+                key = (r["id"], r["mode"])
+                if key in reqs:
+                    raise ValueError(f"duplicate request record: {key}")
+                reqs[key] = r
     pos = {}
     with open(os.path.join(run_dir, "positions.jsonl"), encoding="utf-8") as f:
         for line in f:
@@ -166,7 +169,39 @@ def evaluate(reqs, pos, sel, naive, retention=None):
     # harness sanity: every all-inject arm must reproduce the reference bit-for-bit
     sanity = [r for (rid, m), r in reqs.items() if m == "all-inject"]
     out["sanity_all_inject"] = {"n": len(sanity), "bit_identical": sum(1 for r in sanity if r.get("bit_identical_to_ref"))}
-    out["sanity_ok"] = all(r.get("bit_identical_to_ref") for r in sanity)
+    out["sanity_ok"] = bool(ids) and len(sanity) == len(ids) and all(
+        (rid, "all-inject") in reqs and reqs[(rid, "all-inject")].get("bit_identical_to_ref") is True
+        for rid in ids
+    )
+
+    # A missing, duplicated or mismatched arm must not become a favorable pooled score.
+    coverage = []
+    for mode in (sel, naive, "all-inject"):
+        if {rid for rid, m in reqs if m == mode} != set(ids):
+            coverage.append(f"{mode}: request identities differ")
+    if retention is not None and (not isinstance(retention, (int, float)) or
+                                  isinstance(retention, bool) or not math.isfinite(retention)):
+        coverage.append("invalid retention")
+    for rid in ids:
+        arm_keys = []
+        for mode in (sel, naive, "all-inject"):
+            request = reqs.get((rid, mode))
+            rows = pos.get((rid, mode), [])
+            if not request or not rows:
+                coverage.append(f"{rid}/{mode}: missing request or position rows")
+                continue
+            keys = [(p.get("row"), p.get("pos")) for p in rows]
+            if len(set(keys)) != len(keys) or request.get("n_rows") != len(rows):
+                coverage.append(f"{rid}/{mode}: duplicate rows or row count mismatch")
+            for p in rows:
+                if any(not isinstance(p.get(k), (int, float)) or isinstance(p.get(k), bool) or
+                       not math.isfinite(p[k]) for k in ("kl", "nmse", "top1")) or p.get("top1") not in (0, 1):
+                    coverage.append(f"{rid}/{mode}: invalid metric")
+                    break
+            arm_keys.append(set(keys))
+        if len(arm_keys) == 3 and not (arm_keys[0] == arm_keys[1] == arm_keys[2]):
+            coverage.append(f"{rid}: arm positions differ")
+    out["coverage_violations"] = coverage
 
     sel_rows = [p for rid in ids for p in pos.get((rid, sel), [])]
     naive_rows = [p for rid in ids for p in pos.get((rid, naive), [])]
@@ -211,14 +246,14 @@ def evaluate(reqs, pos, sel, naive, retention=None):
     out["corpus_shape_violations"] = shape
 
     v = out["verdicts"]
-    if not out["sanity_ok"]:
-        overall = "INVALID (harness sanity failed: all-inject differs from the reference)"
+    if not out["sanity_ok"] or out["coverage_violations"]:
+        overall = "INVALID (missing, mismatched or invalid arm data or all-inject sanity failed)"
     elif any(x == "FAIL" for x in v.values()):
         overall = "FAIL"
     elif shape:
         overall = "INCOMPLETE (corpus shape: " + "; ".join(shape) + ")"
-    elif v["retention"] == "NOT COMPUTED":
-        overall = "INCOMPLETE (retention not computed: B7-derived task scores missing)"
+    elif any(x == "NOT COMPUTED" for x in v.values()):
+        overall = "INCOMPLETE (one or more gate metrics not computed)"
     else:
         overall = "PASS"
     if retention is not None and RETENTION_OPT_IN <= retention < GATES["retention"][1] and overall == "FAIL":
@@ -307,7 +342,7 @@ def cmd_selftest(_args):
             for rid, n in (("a", 2000), ("b", 5000)):
                 for mode, kl in (("head", 0.01), ("none", 0.1), ("all-inject", 0.0)):
                     f.write(json.dumps({"id": rid, "mode": mode, "n_tokens": n, "n_chunks": 3, "r": 0.2 if mode == "head" else 0.0,
-                                        "mean_kl": kl, "bit_identical_to_ref": True}) + "\n")
+                                        "mean_kl": kl, "n_rows": 10, "bit_identical_to_ref": True}) + "\n")
         with open(os.path.join(d, "positions.jsonl"), "w") as f:
             for rid in ("a", "b"):
                 for k in range(10):
@@ -323,6 +358,12 @@ def cmd_selftest(_args):
         expect(set(res["buckets"]) == {"1k-4k", "4k-8k"}, "buckets")
         res2 = evaluate(reqs, pos, "head", "none", retention=0.9)
         expect(res2["verdicts"]["retention"] == "FAIL", "retention 0.9 fails the 0.95 gate")
+
+        del reqs[("a", "all-inject")]
+        expect(evaluate(reqs, pos, "head", "none", retention=1)["overall"].startswith("INVALID"), "missing sanity arm refuses")
+        reqs[("a", "all-inject")] = reqs[("b", "all-inject")].copy()
+        pos[("a", "none")].pop()
+        expect(evaluate(reqs, pos, "head", "none", retention=1)["overall"].startswith("INVALID"), "missing position refuses")
 
         # thresholds file parsing
         tp = os.path.join(d, "P0.md")
