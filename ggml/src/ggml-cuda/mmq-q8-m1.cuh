@@ -2,6 +2,11 @@
 
 #include "common.cuh"
 
+bool ggml_cuda_shexp_w39_supported(const ggml_tensor * up, const ggml_tensor * gate,
+    const ggml_tensor * glu, const ggml_tensor * down, int cc);
+void ggml_cuda_shexp_w39(ggml_backend_cuda_context & ctx, const ggml_tensor * up,
+    const ggml_tensor * gate, ggml_tensor * glu, ggml_tensor * down);
+
 // Q8-BW-HYBRID-M1-MF6: returns true when M==1 q8m1_gemv should dispatch ahead of Q8_MF
 // (GGML_HIP_Q8_M1_BEFORE_MF=1 default ON unless GGML_HIP_Q8_M1_OPT=0; =0 restores C27-r4 order).
 bool ggml_cuda_q8_m1_before_mf_enabled();

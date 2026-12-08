@@ -4,11 +4,118 @@
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
+#include "mmvq-q4-moe-w39.cuh"
 
 #include <atomic>
 #include <cstdint>
 #include <cinttypes>
 #include <cstdlib>
+
+int ggml_cuda_q4_moe_w39_mode() {
+#if defined(GGML_USE_HIP)
+    static const int mode = [] { const char * v = getenv("GGML_HIP_Q4_MOE_W39"); return v ? atoi(v) : 0; }();
+    return mode;
+#else
+    return 0;
+#endif
+}
+
+void ggml_cuda_q4_moe_w39_prepare(ggml_backend_cuda_context & ctx, const ggml_cgraph * graph) {
+#if defined(GGML_USE_HIP)
+    if (!ggml_cuda_q4_moe_w39_mode() || !graph ||
+            !GGML_CUDA_CC_IS_CDNA2(ggml_cuda_info().devices[ctx.device].cc)) { return; }
+    size_t bytes = 0;
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        const auto * n = graph->nodes[i];
+        if (n->op != GGML_OP_MUL_MAT_ID || !n->src[0] || !n->src[1] || n->ne[2] > 8) { continue; }
+        const auto * w = n->src[0];
+        const auto * x = n->src[1];
+        if (w->type != GGML_TYPE_Q4_K && w->type != GGML_TYPE_Q5_K && w->type != GGML_TYPE_IQ4_XS) { continue; }
+        bytes = std::max(bytes, size_t(x->ne[1] * x->ne[2] * GGML_PAD(x->ne[0], MATRIX_ROW_PADDING)) *
+                        sizeof(block_q8_1) / QK8_1);
+    }
+    if (bytes > ctx.w39_q8_bytes) {
+        void * p = nullptr;
+        CUDA_CHECK(cudaMalloc(&p, bytes));
+        ctx.w39_q8_buffers.push_back(p);
+        ctx.w39_q8_bytes = bytes;
+    }
+#else
+    GGML_UNUSED_VARS(ctx, graph);
+#endif
+}
+
+bool ggml_cuda_q4_moe_w39_eligible(
+        const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * ids, const ggml_tensor * dst,
+        const ggml_cuda_mm_fusion_args_host * fusion, int cc) {
+    const int mode = ggml_cuda_q4_moe_w39_mode();
+    if (mode < 1 || mode > 3 || !GGML_CUDA_CC_IS_CDNA2(cc) || !w || !x || !ids || !dst ||
+            (fusion ? mode == 3 : mode == 2) ||
+            (w->type != GGML_TYPE_Q4_K && w->type != GGML_TYPE_Q5_K && w->type != GGML_TYPE_IQ4_XS) ||
+            x->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
+            w->ne[0] % 256 || w->ne[1] % 32 || w->ne[0] <= 0 || w->ne[1] <= 0 ||
+            w->ne[2] <= 0 || w->ne[2] > MMID_COMPACT_MAX_EXPERTS || w->ne[3] != 1 ||
+            dst->ne[2] < 1 || dst->ne[2] > 8 || dst->ne[1] != 8 || dst->ne[3] != 1 ||
+            x->ne[0] != w->ne[0] || x->ne[2] != dst->ne[2] || x->ne[3] != 1 ||
+            x->ne[1] != (fusion ? 1 : 8) || dst->ne[0] != w->ne[1] ||
+            ids->ne[0] != 8 || ids->ne[1] != dst->ne[2] || ids->ne[2] != 1 || ids->ne[3] != 1 ||
+            !ggml_is_contiguous(w) || !ggml_is_contiguous(dst) || x->nb[0] != sizeof(float) ||
+            ids->nb[0] != sizeof(int32_t)) { return false; }
+    return !fusion || (fusion->gate && fusion->glu_op == GGML_GLU_OP_SWIGLU &&
+        !fusion->x_bias && !fusion->gate_bias && !fusion->x_scale && !fusion->gate_scale &&
+        fusion->gate->type == w->type && ggml_are_same_shape(fusion->gate, w) &&
+        ggml_are_same_stride(fusion->gate, w));
+}
+
+#if defined(GGML_USE_HIP)
+template <ggml_type type, bool fused>
+static void w39_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,
+        const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion,
+        const void * y, int sy, const mmid_compact_pair * pairs, const uint32_t * n_pairs, int max_pairs) {
+    const char * gate = fused ? (const char *) fusion->gate->data : nullptr;
+    const bool direct = dst->ne[2] == 1;
+    const dim3 grid(w->ne[1] / (direct ? 8 : 32), direct ? 8 : max_pairs);
+#define W39_LAUNCH(D, C) mmvq_q4_moe_w39<type, fused, D, C><<<grid, D ? 128 : 256, 0, ctx.stream()>>>( \
+        (const char *) w->data, gate, (const block_q8_1 *) y, (const int32_t *) ids->data, pairs, n_pairs, \
+        (float *) dst->data, w->ne[0], w->ne[1], 8, ids->nb[1] / sizeof(int32_t), x->ne[1], sy, \
+        dst->nb[2] / sizeof(float), dst->nb[1] / sizeof(float), w->nb[1], w->nb[2], w->ne[2])
+    if (direct) { W39_LAUNCH(true, 1); } else { W39_LAUNCH(false, 4); }
+#undef W39_LAUNCH
+}
+
+static bool w39_try(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,
+        const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion,
+        const void * y, int sy) {
+    if (!ggml_cuda_q4_moe_w39_eligible(w, x, ids, dst, fusion, ggml_cuda_info().devices[ctx.device].cc)) {
+        return false;
+    }
+    // The persistent compact buffer is prepared before capture. Never allocate in this consumer.
+    if (ctx.curr_stream_no != 0 || (dst->ne[2] > 1 && !ctx.mmid_compact_buf)) { return false; }
+    ggml_cuda_pool_alloc<char> fallback(ctx.pool());
+    const mmid_compact_pair * pairs = nullptr;
+    const uint32_t * n_pairs = nullptr;
+    int max_pairs = 8;
+    if (dst->ne[2] > 1 && !ggml_cuda_mmid_compact_get_pairs(ctx, ids, w->ne[2], dst->ne[2], 8,
+            ids->nb[1] / sizeof(int32_t), fallback, ctx.stream(), &pairs, &n_pairs, &max_pairs)) { return false; }
+#define W39_TYPE(T) case T: \
+    if (fusion) { w39_launch<T, true>(ctx, w, x, ids, dst, fusion, y, sy, pairs, n_pairs, max_pairs); } \
+    else { w39_launch<T, false>(ctx, w, x, ids, dst, fusion, y, sy, pairs, n_pairs, max_pairs); } break
+    switch (w->type) {
+        W39_TYPE(GGML_TYPE_Q4_K);
+        W39_TYPE(GGML_TYPE_Q5_K);
+        W39_TYPE(GGML_TYPE_IQ4_XS);
+        default: return false;
+    }
+#undef W39_TYPE
+    static std::atomic<unsigned> seen{0};
+    const unsigned bit = 1u << (int(w->type == GGML_TYPE_Q5_K) * 2 + int(w->type == GGML_TYPE_IQ4_XS) * 4 + !!fusion);
+    if (!(seen.fetch_or(bit) & bit)) {
+        GGML_LOG_INFO("W39 Q4 MoE: type=%s projection=%s T=%lld G=4\n", ggml_type_name(w->type),
+                      fusion ? "gate_up" : "down", (long long) dst->ne[2]);
+    }
+    return true;
+}
+#endif
 
 typedef float (*vec_dot_q_cuda_t)(const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs);
 
@@ -6157,6 +6264,7 @@ void ggml_cuda_mul_mat_vec_q(
 #if defined(GGML_USE_HIP)
         const int dev_fuse = ggml_cuda_get_device();
         GGML_ASSERT( !ids || dst->ne[2] == 1 ||
+            ggml_cuda_q4_moe_w39_eligible(src0, src1, ids, dst, fusion, ggml_cuda_info().devices[dev_fuse].cc) ||
             ggml_cuda_q8_moe_pair_fusion_eligible(src0, src1, ids, fusion) ||
             ggml_cuda_mmid_compact_wpr_fusion_applies(
                 src0, src1, dst, fusion,
@@ -6221,6 +6329,19 @@ void ggml_cuda_mul_mat_vec_q(
             CUDA_CHECK(cudaMemsetAsync((char *) fusion->gate->data + size_data, 0, size_alloc - size_data, stream));
         }
     }
+
+#if defined(GGML_USE_HIP)
+    const size_t w39_bytes = size_t(ne11 * ne12 * GGML_PAD(ne10, MATRIX_ROW_PADDING)) * sizeof(block_q8_1) / QK8_1;
+    if (ctx.curr_stream_no == 0 && !ctx.w39_q8_buffers.empty() && w39_bytes <= ctx.w39_q8_bytes &&
+            (dst->ne[2] == 1 || ctx.mmid_compact_buf) &&
+            ggml_cuda_q4_moe_w39_eligible(src0, src1, ids, dst, fusion, ggml_cuda_info().devices[ctx.device].cc)) {
+        void * y = ctx.w39_q8_buffers.back();
+        const int padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+        quantize_row_q8_1_cuda(src1_d, nullptr, y, src0->type, ne10,
+            nb11 / sizeof(float), nb12 / sizeof(float), nb13 / sizeof(float), padded, ne11, ne12, ne13, stream);
+        if (w39_try(ctx, src0, src1, ids, dst, fusion, y, padded / QK8_1)) { return; }
+    }
+#endif
 
     // Q8-BW-ROOFLINE-M1: fused-quantize full-coalesced M=1 Q8_0 GEMV (+ optional SwiGLU) on CDNA2.
     // Bypasses quantize_q8_1_1d launch + unaligned MMVQ path; GGML_HIP_Q8_M1_OPT=0 reverts cleanly below.

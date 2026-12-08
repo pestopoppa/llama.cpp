@@ -222,13 +222,17 @@ static __device__ __forceinline__ void q8m1_dot_row(
 
 // YT: output rows per wave (2 or 4). FUSED_SWIGLU: false = W@x, true = silu(W_gate@x)*(W_up@x) (YT==2 -> 4 weight rows/wave).
 // AUX: buffer load cache policy (0 = L2-cached boundary lines, 2 = slc nontemporal).
-template <int YT, bool FUSED_SWIGLU, int AUX>
+template <int YT, bool FUSED_SWIGLU, int AUX, bool W39_SHARED = false>
 static __global__ void __launch_bounds__(Q8M1_NT, (FUSED_SWIGLU || YT == 4) ? 6 : 8)
 q8m1_gemv(const char * __restrict__ W, const char * __restrict__ W_gate,
           const int nb01, const int nblk, const int N, const uint32_t wbytes,
           const float * __restrict__ y, const int n_wg_tiles, const int n_rnd,
           const float * x_bias, float * dst) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+    if constexpr (W39_SHARED) {
+        y += (int64_t) blockIdx.y * nblk * 32;
+        dst += (int64_t) blockIdx.y * N;
+    }
     static_assert(YT == 1 || YT == 2 || (YT == 4 && !FUSED_SWIGLU), "q8m1_gemv supports YT=1|2|4 (YT=1|2 for fused SwiGLU)");
     constexpr int NROW = FUSED_SWIGLU ? (2 * YT) : YT;
 
@@ -391,6 +395,60 @@ q8m1_gemv(const char * __restrict__ W, const char * __restrict__ W_gate,
     GGML_UNUSED(x_bias); GGML_UNUSED(dst);
     NO_DEVICE_CODE;
 #endif // defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+}
+
+bool ggml_cuda_shexp_w39_supported(const ggml_tensor * up, const ggml_tensor * gate,
+        const ggml_tensor * glu, const ggml_tensor * down, int cc) {
+#if defined(GGML_USE_HIP)
+    static const bool enabled = q8m1_env_int("GGML_HIP_SHEXP_FUSE_W39", 0) == 1;
+    if (!enabled || !GGML_CUDA_CC_IS_CDNA2(cc) || !up || !gate || !glu || !down ||
+            up->op != GGML_OP_MUL_MAT || gate->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU ||
+            down->op != GGML_OP_MUL_MAT || down->src[1] != glu ||
+            glu->src[0] != gate || glu->src[1] != up || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU ||
+            up->src[1] != gate->src[1] || !up->src[0] || !gate->src[0] || !down->src[0] || !up->src[1]) {
+        return false;
+    }
+    const auto * x = up->src[1];
+    const int64_t T = x->ne[1];
+    if (T < 1 || T > 8 || x->ne[0] != 2048 || x->ne[2] != 1 || x->ne[3] != 1 ||
+            x->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 || gate->type != GGML_TYPE_F32 ||
+            glu->type != GGML_TYPE_F32 || down->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(x) || !ggml_is_contiguous(glu) || !ggml_is_contiguous(down) ||
+            ((uintptr_t) x->data & 15u) || ((uintptr_t) glu->data & 15u)) { return false; }
+    for (const auto * mm : {up, gate, down}) {
+        const auto * w = mm->src[0];
+        const bool d = mm == down;
+        if (w->type != GGML_TYPE_Q8_0 || w->ne[0] != (d ? 512 : 2048) ||
+                w->ne[1] != (d ? 2048 : 512) || w->ne[2] != 1 || w->ne[3] != 1 ||
+                mm->ne[0] != w->ne[1] || mm->ne[1] != T || mm->ne[2] != 1 || mm->ne[3] != 1 ||
+                !ggml_is_contiguous(w) || ((uintptr_t) w->data & 1u)) { return false; }
+    }
+    return glu->ne[0] == 512 && glu->ne[1] == T && glu->ne[2] == 1 && glu->ne[3] == 1;
+#else
+    GGML_UNUSED_VARS(up, gate, glu, down, cc);
+    return false;
+#endif
+}
+
+void ggml_cuda_shexp_w39(ggml_backend_cuda_context & ctx, const ggml_tensor * up,
+        const ggml_tensor * gate, ggml_tensor * glu, ggml_tensor * down) {
+#if defined(GGML_USE_HIP)
+    const auto * wu = up->src[0];
+    const auto * wg = gate->src[0];
+    const auto * wd = down->src[0];
+    const int T = up->src[1]->ne[1];
+    // Each CTA shares one LDS quantization between its gate and up rows. No global scratch or tickets.
+    q8m1_gemv<1, true, 0, true><<<dim3(512 / Q8M1_NWAVES, T), Q8M1_NT, 0, ctx.stream()>>>(
+        (const char *) wu->data, (const char *) wg->data, wu->nb[1], 64, 512, ggml_nbytes(wu),
+        (const float *) up->src[1]->data, 512 / Q8M1_NWAVES, 1, nullptr, (float *) glu->data);
+    q8m1_gemv<2, false, 0, true><<<dim3(2048 / (2 * Q8M1_NWAVES), T), Q8M1_NT, 0, ctx.stream()>>>(
+        (const char *) wd->data, (const char *) wd->data, wd->nb[1], 16, 2048, ggml_nbytes(wd),
+        (const float *) glu->data, 2048 / (2 * Q8M1_NWAVES), 1, nullptr, (float *) down->data);
+    static std::atomic<bool> seen{false};
+    if (!seen.exchange(true)) { GGML_LOG_INFO("W39 shared Q8_0: two launches, E=2048 F=512 T=%d\n", T); }
+#else
+    GGML_UNUSED_VARS(ctx, up, gate, glu, down);
+#endif
 }
 
 bool ggml_cuda_q8_m1_opt_try(
