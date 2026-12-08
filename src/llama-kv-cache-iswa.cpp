@@ -158,6 +158,9 @@ void llama_kv_cache_iswa::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_ds
 // [KPF-12] share only the full-attention (base) cells; the SWA window is the PARTIAL_ONLY state and is
 // restored into dst from a checkpoint by the caller
 bool llama_kv_cache_iswa::seq_cp_attn(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+    if (kv_base->get_layer_ids().empty()) {
+        return true;
+    }
     return kv_base->seq_cp_attn(seq_id_src, seq_id_dst, p0, p1);
 }
 
