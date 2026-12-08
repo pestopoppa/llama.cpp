@@ -65,6 +65,16 @@ struct llama_kv_affine {
         }
     }
 
+    // every sequence but s was removed
+    void keep(llama_seq_id s) {
+        for (size_t o = 0; o < head.size(); ++o) {
+            if ((llama_seq_id) o != s) {
+                head[o] = cursor[o] = NONE;
+            }
+        }
+        rewind(s);
+    }
+
     // collect n empty cells from [from, end) into out (cont: a contiguous run); returns true when n were found
     static bool take(const llama_kv_cells & cells, uint32_t from, uint32_t end, uint32_t n, bool cont, std::vector<uint32_t> & out) {
         if (cont) {
@@ -140,7 +150,7 @@ struct llama_kv_affine {
             }
 
             const size_t have = out.size(); // non-cont: tail of the old chunk already taken
-            if (take(cells, c0, c0 + N, n_tokens - (uint32_t) have, cont, out)) {
+            if (take(cells, c0, c0 + N, n_tokens, cont, out)) {
                 head[s]   = c0;
                 cursor[s] = out.back() + 1;
                 return true;
@@ -151,6 +161,58 @@ struct llama_kv_affine {
         // 3) fragmented / near capacity: no state change, caller falls back to first-fit
         out.clear();
         return false;
+    }
+
+    // non-cont unified-KV ubatch mixing several sequences (one seq_id per token): place each sequence's tokens
+    // in its own chunk; out[i] is the cell of token i. all-or-nothing: on failure the state is restored
+    bool find_multi(const llama_kv_cells & cells, const llama_ubatch & ubatch, std::vector<uint32_t> & out) {
+        out.clear();
+
+        const uint32_t n_tokens = ubatch.n_tokens;
+
+        std::vector<llama_seq_id> seqs; // order of first appearance
+        std::vector<std::vector<uint32_t>> toks;
+
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            if (ubatch.n_seq_id[i] != 1) {
+                return false;
+            }
+            const llama_seq_id s = ubatch.seq_id[i][0];
+            const size_t k = std::find(seqs.begin(), seqs.end(), s) - seqs.begin();
+            if (k == seqs.size()) {
+                seqs.push_back(s);
+                toks.emplace_back();
+            }
+            toks[k].push_back(i);
+        }
+
+        const auto head0   = head;
+        const auto cursor0 = cursor;
+
+        std::vector<bool> used(cells.size(), false);
+        std::vector<uint32_t> tmp;
+
+        out.resize(n_tokens);
+
+        for (size_t k = 0; k < seqs.size(); ++k) {
+            bool ok = find(cells, seqs[k], (uint32_t) toks[k].size(), false, tmp);
+
+            // the cells are not applied yet: a chunk left behind by an earlier sequence of this call can look empty
+            for (size_t j = 0; ok && j < tmp.size(); ++j) {
+                ok = !used[tmp[j]];
+                used[tmp[j]] = true;
+                out[toks[k][j]] = tmp[j];
+            }
+
+            if (!ok) {
+                head   = head0;
+                cursor = cursor0;
+                out.clear();
+                return false;
+            }
+        }
+
+        return n_tokens > 0;
     }
 };
 

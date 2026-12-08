@@ -808,6 +808,7 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     # SPEC-PIT.1: opt-in LLAMA_SPEC_PIT_DIAG=1 sum_smaller_probs PIT/KS distribution gate
     llama_build_and_test(test-spec-pit-diag.cpp)
     llama_build_and_test(test-qwen4-ctrl-q8-floor.cpp)
+    llama_build_and_test(test-kv-block-observer.cpp)
     # KPF-32: opt-in --kv-affine-chunk N per-sequence affine KV chunk allocator
     llama_build_and_test(test-kpf32-affine-chunk.cpp)
     target_include_directories(test-kpf32-affine-chunk PRIVATE ${PROJECT_SOURCE_DIR}/src)

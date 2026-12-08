@@ -1183,6 +1183,10 @@ extern "C" {
     // This is applied immediately before each graph computation, including reused graphs.
     LLAMA_API void llama_set_rowexact(struct llama_context * ctx, bool enabled);
 
+    // Diagnostic scope for LLAMA_KPF30_TARGET_ONLY: only mask rows generated
+    // on this thread while the scope is enabled are observed. No effect on KV.
+    LLAMA_API void llama_kpf30_target_scope(bool enabled);
+
     // Set whether to use causal attention or not
     // If set to true, the model will only attend to the past tokens
     LLAMA_API void llama_set_causal_attn(struct llama_context * ctx, bool causal_attn);

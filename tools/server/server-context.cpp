@@ -31,6 +31,7 @@
 #include <numeric>
 #include <chrono>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <cinttypes>
 #include <exception>
@@ -460,6 +461,7 @@ enum slot_state {
 struct server_slot; // forward declaration
 
 struct server_batch {
+    enum class phase { unknown, prefill, decode, verify };
     llama_batch batch;
     bool batch_rendered = false;
 
@@ -469,6 +471,7 @@ struct server_batch {
         llama_pos pos;
         bool output;
         int32_t parent = -2; // [AK-DTREE-2] explicit tree parent (batch index, -1 root); -2 = chain (derived)
+        phase work_phase = phase::unknown;
     };
 
     // [AK-DTREE-2] tree parents of the rendered batch (empty when no token carries an explicit parent)
@@ -499,12 +502,12 @@ struct server_batch {
         tokens.reserve(n_tokens_alloc);
     }
 
-    bool add(int32_t id_slot, llama_token token, llama_pos pos, bool output, int32_t parent = -2) {
+    bool add(int32_t id_slot, llama_token token, llama_pos pos, bool output, int32_t parent = -2, phase work_phase = phase::unknown) {
         GGML_ASSERT(batch.token != nullptr);
         if ((int32_t)tokens.size() >= n_tokens_alloc) {
             return false;
         }
-        tokens.push_back({ id_slot, token, pos, output, parent });
+        tokens.push_back({ id_slot, token, pos, output, parent, work_phase });
         return true;
     }
 
@@ -1048,7 +1051,7 @@ struct server_slot {
         i_batch = batch.size();
         if (spec_draft.empty()) {
             // no speculative decoding
-            add_ok &= batch.add(id, sampled, prompt.tokens.pos_next(), true);
+            add_ok &= batch.add(id, sampled, prompt.tokens.pos_next(), true, -2, server_batch::phase::decode);
 
             SLT_DBG(*this, "slot decode token, id=%d, n_ctx = %d, n_tokens = %d, truncated = %d\n",
                     sampled, n_ctx, prompt.n_tokens(), truncated);
@@ -1067,10 +1070,10 @@ struct server_slot {
 
             auto pos0 = prompt.tokens.pos_next();
 
-            add_ok &= batch.add(id, sampled, pos0++, true);
+            add_ok &= batch.add(id, sampled, pos0++, true, -2, server_batch::phase::verify);
             if (!serial_speculative_verify) {
                 for (auto token : spec_draft) {
-                    add_ok &= batch.add(this->id, token, pos0++, true);
+                    add_ok &= batch.add(this->id, token, pos0++, true, -2, server_batch::phase::verify);
                 }
             }
 
@@ -1119,7 +1122,7 @@ struct server_slot {
                     for (size_t j = l; j < alt.size(); ++j) {
                         const int32_t par = rows.back();
                         rows.push_back(batch.size());
-                        add_ok &= batch.add(id, alt[j], pa + 1 + (llama_pos) j, true, par);
+                        add_ok &= batch.add(id, alt[j], pa + 1 + (llama_pos) j, true, par, server_batch::phase::verify);
                         ++n_cols;
                     }
                     alts_kept.push_back(alt);
@@ -1133,7 +1136,7 @@ struct server_slot {
                 // LLAMA_DTREE_BATCH_PAD=0 skips dummy padding on CPU MoE where every padded column reads extra experts.
                 if (dtree_batch_pad) {
                     for (int32_t c = n_cols; c < spec_tree_cols; ++c) {
-                        add_ok &= batch.add(id, sampled, pa + 1, true, spec_i_batch[0]);
+                        add_ok &= batch.add(id, sampled, pa + 1, true, spec_i_batch[0], server_batch::phase::verify);
                     }
                 }
             } else if (!serial_speculative_verify && !spec_tree_alts.empty() && spec_tree_seq0 >= 0) {
@@ -1145,10 +1148,10 @@ struct server_slot {
 
                     llama_pos pos1 = prompt.tokens.pos_next();
                     spec_tree_i_batch[a].push_back(batch.size());
-                    add_ok &= batch.add(seq, sampled, pos1++, true);
+                    add_ok &= batch.add(seq, sampled, pos1++, true, -2, server_batch::phase::verify);
                     for (auto token : spec_tree_alts[a]) {
                         spec_tree_i_batch[a].push_back(batch.size());
-                        add_ok &= batch.add(seq, token, pos1++, true);
+                        add_ok &= batch.add(seq, token, pos1++, true, -2, server_batch::phase::verify);
                     }
                 }
             } else {
@@ -6339,7 +6342,7 @@ private:
                         add_ok &= batch.add(slot.id,
                             cur_tok,
                             slot.prompt.tokens.pos_next(),
-                            slot.need_embd());
+                            slot.need_embd(), -2, server_batch::phase::prefill);
                         slot.prompt.tokens.push_back(cur_tok);
 
                         slot.n_prompt_tokens_processed++;
@@ -6948,7 +6951,38 @@ private:
                     n_verification_rows, batch_view.n_tokens, rowexact_verify ? "true" : "false");
         }
 
+        // Diagnostic only. The server is the authority on whether a submitted
+        // token is prompt, a sampled decode token, or part of verification.
+        // Bracket the synchronous target call so mask rows can be joined by
+        // sequence and position even when llama_decode splits into ubatches.
+        const char * kpf30_env = std::getenv("LLAMA_KPF30_MIXED_BLOCKS");
+        const bool kpf30 = kpf30_env && std::strcmp(kpf30_env, "1") == 0;
+        static std::atomic<uint64_t> kpf30_next {0};
+        const uint64_t kpf30_call = kpf30 ? ++kpf30_next : 0;
+        if (kpf30) {
+            SRV_INF("KPF30_BEGIN call=%" PRIu64 " count=%d\n", kpf30_call, batch_view.n_tokens);
+            for (int32_t j = 0; j < batch_view.n_tokens; ++j) {
+                const auto & item = batch.tokens.at(off + j);
+                const char * label = item.work_phase == server_batch::phase::prefill ? "prefill" :
+                    item.work_phase == server_batch::phase::decode ? "decode" :
+                    item.work_phase == server_batch::phase::verify ? "verify" : "unknown";
+                SRV_INF("KPF30_PHASE call=%" PRIu64 " index=%d seq=%d pos=%d phase=%s\n",
+                        kpf30_call, j, item.id_slot, item.pos, label);
+            }
+        }
+        struct kpf30_scope_reset {
+            bool active;
+            ~kpf30_scope_reset() { if (active) llama_kpf30_target_scope(false); }
+        } scope_reset { kpf30 };
+        if (kpf30) llama_kpf30_target_scope(true);
         const int ret = llama_decode(ctx_tgt, batch_view);
+        if (scope_reset.active) {
+            llama_kpf30_target_scope(false);
+            scope_reset.active = false;
+        }
+        if (kpf30) {
+            SRV_INF("KPF30_END call=%" PRIu64 " rc=%d\n", kpf30_call, ret);
+        }
         if (reset_rowexact.active) {
             llama_set_rowexact(ctx_tgt, false);
             reset_rowexact.active = false;
@@ -7170,6 +7204,9 @@ private:
             GGML_ASSERT(add_ok);
             serial_batch.render();
 
+            if (const char * obs = std::getenv("LLAMA_KPF30_MIXED_BLOCKS"); obs && std::strcmp(obs, "1") == 0) {
+                SRV_INF("%s", "KPF30_UNSCOPED_TARGET kind=serial_verify\n");
+            }
             const int ret = llama_decode(slot.ctx_tgt, serial_batch.batch);
             metrics.on_decoded(slots);
             if (ret != 0) {
@@ -7225,6 +7262,9 @@ private:
 
         auto decode = [&](server_batch & sb, const char * what) {
             sb.render();
+            if (const char * obs = std::getenv("LLAMA_KPF30_MIXED_BLOCKS"); obs && std::strcmp(obs, "1") == 0) {
+                SRV_INF("%s", "KPF30_UNSCOPED_TARGET kind=spec_exact\n");
+            }
             const int ret = llama_decode(slot.ctx_tgt, sb.batch);
             metrics.on_decoded(slots);
             if (ret != 0) {

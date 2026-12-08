@@ -1,4 +1,5 @@
 #include "llama-kv-cache.h"
+#include "llama-kv-block-observer.h"
 #include "llama-kv-rot-plan.h"
 #include "llama-kv-prev-tokens.h"
 #include "llama-kvq-kmean.h"
@@ -14,6 +15,7 @@
 #include <cstdlib>
 #include <array>
 #include <cassert>
+#include <cinttypes>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -24,6 +26,12 @@
 #ifdef __linux__
 #include <unistd.h>
 #endif
+
+static thread_local bool kpf30_target_scoped = false;
+
+void llama_kpf30_target_scope(bool enabled) {
+    kpf30_target_scoped = enabled;
+}
 
 static int kv_env(const char * name) {
     const char * value = getenv(name);
@@ -1096,6 +1104,10 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
 
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
 
+    if (affine.enabled()) {
+        affine.keep(seq_id);
+    }
+
     auto & cells = v_cells[seq_to_stream[seq_id]];
     auto & head  = v_heads[seq_to_stream[seq_id]];
 
@@ -1608,11 +1620,11 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
             return { };
         }
 
-        // KPF-32: sequence-affine chunk placement (unified KV, n_seq_max > 1, single-sequence ubatch);
+        // KPF-32: sequence-affine chunk placement (unified KV, n_seq_max > 1);
         // on failure (fragmented / near capacity) fall through to the unchanged first-fit search below
-        if (affine.enabled() && n_stream == 1 && ubatch.n_seqs_unq == 1) {
-            bool single = true;
-            for (uint32_t i = 0; i < n_tokens; ++i) {
+        if (affine.enabled() && n_stream == 1) {
+            bool single = ubatch.n_seqs_unq == 1;
+            for (uint32_t i = 0; single && i < n_tokens; ++i) {
                 if (ubatch.n_seq_id[i] != 1 || ubatch.seq_id[i][0] != seq_id) {
                     single = false;
                     break;
@@ -1622,6 +1634,13 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                 continue;
             }
             res.idxs[s].clear();
+
+            if (ubatch.n_seqs_unq > 1 && !cont) {
+                if (affine.find_multi(cells, ubatch, res.idxs[s])) {
+                    continue;
+                }
+                res.idxs[s].clear();
+            }
         }
 
         // OPT-288: bitmap-accelerated exact circular first-fit (LLAMA_KV_FIND_SLOT_BITMAP=1)
@@ -3107,6 +3126,39 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
                     }
                 }
             }
+        }
+    }
+
+    // Observation only; the mask and allocation are never modified here.
+    const char * observer = std::getenv("LLAMA_KPF30_MIXED_BLOCKS");
+    const char * target_only = std::getenv("LLAMA_KPF30_TARGET_ONLY");
+    if (observer && std::strcmp(observer, "1") == 0 &&
+            (!(target_only && std::strcmp(target_only, "1") == 0) || kpf30_target_scoped)) {
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            const auto seq_id = ubatch->seq_id[i][0];
+            const auto & cells = v_cells.at(seq_to_stream[seq_id]);
+            const auto count = llama_kv_block_observe(size_t(n_kv), [&](size_t j) {
+                if (j >= cells.size()) return llama_kv_block_owner::unknown;
+                if (cells.is_empty(j)) return llama_kv_block_owner::empty;
+                const auto n = cells.seq_count(j);
+                if (n == 0) return llama_kv_block_owner::unknown;
+                if (n > 1) return llama_kv_block_owner::shared;
+                return cells.seq_has(j, seq_id) ? llama_kv_block_owner::current : llama_kv_block_owner::foreign;
+            }, [&](size_t j) {
+                const size_t idx = size_t(i)*size_t(n_kv) + j;
+                const float v = dst->type == GGML_TYPE_F16
+                    ? ggml_fp16_to_fp32(static_cast<const ggml_fp16_t *>(dst->data)[idx])
+                    : static_cast<const float *>(dst->data)[idx];
+                if (std::isfinite(v)) return llama_kv_block_visibility::visible;
+                if (std::isinf(v) && v < 0) return llama_kv_block_visibility::masked;
+                return llama_kv_block_visibility::invalid;
+            });
+            LLAMA_LOG_INFO("KPF30 row=%u seq=%d pos=%d n_tokens=%u n_seqs=%u swa=%d causal=%d n_kv=%" PRId64 " blocks=%" PRIu64
+                           " live=%" PRIu64 " mixed=%" PRIu64 " unknown=%" PRIu64
+                           " live_unknown=%" PRIu64 " invalid_mask=%" PRIu64 "\n",
+                           i, int(seq_id), int(ubatch->pos[i]), n_tokens, ubatch->n_seqs_unq, int(swa_type), int(causal_attn),
+                           n_kv, count.blocks, count.live, count.mixed,
+                           count.unknown, count.live_unknown, count.invalid_mask);
         }
     }
 
@@ -4820,6 +4872,9 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
         }
     } else {
         // whole KV cache restore
+        if (affine.enabled()) {
+            affine.reset_all();
+        }
 
         if (cell_count > cells.size()) {
             LLAMA_LOG_ERROR("%s: not enough cells in kv cache\n", __func__);
