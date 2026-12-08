@@ -703,19 +703,20 @@ static bool q4hc_w32o_up() {
 }
 
 // GGML_HIP_Q4_HC_W39: 0 = the launches above (default), 1 = Wave39A up (bit-identical), 2 = MFMA down / cdown + up, T = 2..16,
-// 3 = MFMA up only, 4 = MFMA down / cdown only (3, 4: T <= 8 per launch). Two launches per mix in every mode.
+// 3 = MFMA up only, 4 = MFMA down / cdown only (3, 4: T <= 8 per launch), 5 = 2 with BF16 MFMAs for BF16 weights (rounds the
+// activations to BF16). Two launches per mix in every mode.
 // Read once per process. Part of ggml_cuda_q4hc_mode_sig.
 static int q4hc_w39() {
     static const int v = [] {
         const int m = q4hc_batch_w31c_enabled() ? q4hc_env_int("GGML_HIP_Q4_HC_W39", 0) : 0;
-        return m >= 1 && m <= 4 ? m : 0;
+        return m >= 1 && m <= 5 ? m : 0;
     }();
     return v;
 }
 
 // largest T of one W39 launch pair; 0 if slices of <= 8 tokens are the limit
 static int q4hc_w39_max_t() {
-    return q4hc_w39() == 2 ? 16 : 0;
+    return q4hc_w39() == 2 || q4hc_w39() == 5 ? 16 : 0;
 }
 
 static bool q4w32o_make_cmb(const ggml_cuda_q4hc_anchor & an, const ggml_tensor * cdst, const ggml_cuda_q4hc_anchor & can,
@@ -772,15 +773,25 @@ static void q4hc_batch_launch_w31c(ggml_backend_cuda_context & ctx, const ggml_c
 template <ggml_type WT>
 static void q4hc_batch_tokens_w31c(ggml_backend_cuda_context & ctx, const ggml_cuda_q4hc_anchor & an,
                                    ggml_tensor * dst, const q4w32o_cmb_args * cb) {
-    if (q4hc_w39() == 2) {
+    if (q4hc_w39_max_t() > 0) {
         const int T = (int) an.T;
         ggml_cuda_pool_alloc<float> part(ctx.pool(), (size_t) T * an.Rout * 4);
         const q4hc_down_args da = q4hc_make_down(an);
         const q4w6_lo_args   la = { part.get(), da.Rout, da.s_lo, da.b_lo, da.lo, da.lo_ld };
-        q4w39_launch_down<WT>(da, cb, part.get(), T, 4, ctx.stream());
-        CUDA_CHECK(cudaGetLastError());
-        q4w39_launch_up<WT, 4>(q4hc_make_up(an, dst), la, T, ctx.stream());
-        CUDA_CHECK(cudaGetLastError());
+        const q4hc_up_args   ua = q4hc_make_up(an, dst);
+        const auto run = [&](auto bk) {
+            q4w39_launch_down<WT, bk>(da, cb, part.get(), T, 4, ctx.stream());
+            CUDA_CHECK(cudaGetLastError());
+            q4w39_launch_up<WT, 4, bk>(ua, la, T, ctx.stream());
+            CUDA_CHECK(cudaGetLastError());
+        };
+        if constexpr (WT == GGML_TYPE_BF16) {
+            if (q4hc_w39() == 5) {
+                run(std::true_type{});
+                return;
+            }
+        }
+        run(std::false_type{});
         return;
     }
     switch (an.T) {
@@ -838,4 +849,6 @@ static bool q4hc_batch_w31c(ggml_backend_cuda_context & ctx, const ggml_cuda_q4h
 #undef Q4W39_NTH
 #undef Q4W39_FN
 #undef Q4W39_PIN
+#undef Q4W39_WAVE_ORDER
+#undef Q4W39_STQ
 #endif
