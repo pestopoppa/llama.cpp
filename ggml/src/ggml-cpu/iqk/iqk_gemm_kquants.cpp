@@ -4609,24 +4609,33 @@ bool iqk_set_kernels_kquants(int ne00, int typeA, int typeB, std::array<mul_mat_
             //IQK_SET_MUL_MAT_FUNCTIONS_T(mul_mat_qY_K_q8_2_X4_T, DequantizerQ3K_AVX2, kernels);
             break;
         case GGML_TYPE_Q4_K:
+            IQK_SET_MUL_MAT_FUNCTIONS_T(mul_mat_qX_K_q8_2_X4_T, DequantizerQ4K_AVX2, kernels);
 #ifdef HAVE_FANCY_SIMD
             if (iqk_q4_k_zmm_dense_enabled()) {
-                IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_q4_K_q8_2_X4_zmm_dense, kernels);
-                break;
+                // Keep 4-row-parallel AVX2 kernel for nrc_y==1 (decode); ZMM dense wins at nrc_y>=2 (prefill/batch)
+                kernels[1] = mul_mat_q4_K_q8_2_X4_zmm_dense<2>;
+                kernels[2] = mul_mat_q4_K_q8_2_X4_zmm_dense<3>;
+                kernels[3] = mul_mat_q4_K_q8_2_X4_zmm_dense<4>;
+                kernels[4] = mul_mat_q4_K_q8_2_X4_zmm_dense<5>;
+                kernels[5] = mul_mat_q4_K_q8_2_X4_zmm_dense<6>;
+                kernels[6] = mul_mat_q4_K_q8_2_X4_zmm_dense<7>;
+                kernels[7] = mul_mat_q4_K_q8_2_X4_zmm_dense<8>;
             }
 #endif
-            IQK_SET_MUL_MAT_FUNCTIONS_T(mul_mat_qX_K_q8_2_X4_T, DequantizerQ4K_AVX2, kernels);
-            //set_functions<DequantizerQ4K>(kernels);
             break;
         case GGML_TYPE_Q5_K:
+            IQK_SET_MUL_MAT_FUNCTIONS_T(mul_mat_qX_K_q8_2_X4_T, DequantizerQ5K_AVX2, kernels);
 #ifdef HAVE_FANCY_SIMD
             if (iqk_q4_k_zmm_dense_enabled()) {
-                IQK_SET_MUL_MAT_FUNCTIONS(mul_mat_q5_K_q8_2_X4_zmm_dense, kernels);
-                break;
+                kernels[1] = mul_mat_q5_K_q8_2_X4_zmm_dense<2>;
+                kernels[2] = mul_mat_q5_K_q8_2_X4_zmm_dense<3>;
+                kernels[3] = mul_mat_q5_K_q8_2_X4_zmm_dense<4>;
+                kernels[4] = mul_mat_q5_K_q8_2_X4_zmm_dense<5>;
+                kernels[5] = mul_mat_q5_K_q8_2_X4_zmm_dense<6>;
+                kernels[6] = mul_mat_q5_K_q8_2_X4_zmm_dense<7>;
+                kernels[7] = mul_mat_q5_K_q8_2_X4_zmm_dense<8>;
             }
 #endif
-            IQK_SET_MUL_MAT_FUNCTIONS_T(mul_mat_qX_K_q8_2_X4_T, DequantizerQ5K_AVX2, kernels);
-            //set_functions<DequantizerQ5K>(kernels);
             break;
         case GGML_TYPE_Q6_K:
 #ifdef HAVE_FANCY_SIMD

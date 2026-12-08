@@ -1521,7 +1521,7 @@ extern "C" bool ggml_iqk_try_mmid_down_wsum(const struct ggml_compute_params * p
     if (src0->data == nullptr || src1->data == nullptr || ids->data == nullptr || out->data == nullptr) return false;
     // same admission as ggml_iqk_try_mul_mat_id: the fused path only replaces an iqk-owned MMID
     const int tA = (int) src0->type;
-    if (tA != GGML_TYPE_MXFP4 && tA != GGML_TYPE_IQ4_NL && tA != GGML_TYPE_Q4_K) return false;
+    if (tA != GGML_TYPE_MXFP4 && tA != GGML_TYPE_IQ4_NL) return false;
     if (!iqk_typeA_supported_rt(tA)) return false;
     if (!iqk_shape_supported(tA, src0->ne[1])) return false;
     if (!iqk_mmid_shape_supported(tA, ids->ne[1])) return false;
