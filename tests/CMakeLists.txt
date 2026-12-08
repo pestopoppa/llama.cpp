@@ -184,6 +184,8 @@ llama_build_and_test(test-i8gemm-asm-dispatch.cpp) # Wave 32A AITER i8gemm: Bpre
 llama_build_and_test(test-qwen4-hc-alloc-guard.cpp) # QWEN4-HC-OVERLAP-AND-ALLOC-GUARD-1 (CPU always, GPU when visible)
 llama_build(test-multiseq-ubatch.cpp)
 llama_build(test-recurrent-state-rollback.cpp get-model.cpp)
+llama_build(test-kshift-probe.cpp)
+target_include_directories(test-kshift-probe PRIVATE ${PROJECT_SOURCE_DIR}/src)
 llama_build(test-recurrent-rollback-guards.cpp get-model.cpp)
 llama_build(test-rowexact-backend-toggle.cpp)
 llama_build(test-memory-can-shift.cpp)
