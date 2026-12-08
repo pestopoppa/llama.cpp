@@ -5021,7 +5021,29 @@ private:
 
                     llama_kv_compress_params ea_params = make_server_expected_attention_params(task);
 
-                    const int n_evicted = llama_kv_compress_evict(ctx_tgt, id_slot, ea_params);
+                    std::vector<llama_pos> kept;
+                    if (ea_params.compact_positions) {
+                        const char * why = llama_kv_compress_compact_unsupported(ctx_tgt);
+                        if (!why && ctx_dft) {
+                            why = "not supported with a draft context";
+                        }
+                        const llama_pos n_pos = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), id_slot) + 1;
+                        if (!why && n_pos <= 0) {
+                            why = "slot is empty";
+                        }
+                        // the last sampled token may not be decoded yet, so the prompt can be longer than the KV
+                        if (!why && (n_pos > slot->prompt.n_tokens() || slot->prompt.tokens.pos_next() != slot->prompt.n_tokens())) {
+                            why = "slot prompt does not match the KV positions";
+                        }
+                        if (why) {
+                            send_error(task, std::string("compact_positions: ") + why, ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
+                    }
+
+                    const int n_evicted = ea_params.compact_positions
+                        ? llama_kv_compress_evict_compact(ctx_tgt, id_slot, ea_params, task.slot_action.keep_recent, &kept)
+                        : llama_kv_compress_evict(ctx_tgt, id_slot, ea_params);
                     if (n_evicted < 0) {
                         send_error(task, "Expected Attention compression failed", ERROR_TYPE_SERVER);
                         break;
@@ -5035,6 +5057,24 @@ private:
                         }
                     }
 
+                    if (ea_params.compact_positions) {
+                        // rewrite the prompt so that token index == KV position (as context shift does)
+                        llama_tokens new_tokens;
+                        new_tokens.reserve(kept.size());
+                        for (const llama_pos p : kept) {
+                            new_tokens.push_back(slot->prompt.tokens[p]);
+                        }
+                        const bool approx = slot->prompt.approx;
+                        const int32_t approx_from = approx ? (int32_t) (std::lower_bound(kept.begin(), kept.end(), slot->prompt.approx_from) - kept.begin()) : -1;
+
+                        slot->prompt.clear(); // also drops the checkpoints, which hold pre-compaction positions
+                        slot->prompt.tokens.insert(new_tokens);
+                        slot->prompt.approx      = approx;
+                        slot->prompt.approx_from = approx_from;
+                        slot->kv_altered = true;
+                        slot->content_changed();
+                    }
+
                     const llama_pos new_pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), id_slot);
 
                     auto res = std::make_unique<server_task_result_slot_compact>();
@@ -5044,7 +5084,8 @@ private:
                     res->keep_ratio    = task.slot_action.keep_ratio;
                     res->pos_max_after = new_pos_max;
                     res->compact_positions = ea_params.compact_positions;
-                    res->logical_context_reclaimed = false;
+                    res->logical_context_reclaimed = ea_params.compact_positions && n_evicted > 0;
+                    res->kept_positions = std::move(kept);
                     queue_results.send(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_GET_LORA:
@@ -9352,11 +9393,9 @@ static llama_kv_compress_params make_server_expected_attention_params(const serv
     ea_params.use_covariance    = task.slot_action.use_covariance;
     ea_params.layer_weights     = task.slot_action.layer_weights;
 
-    // Server slot prompt/checkpoint state tracks logical positions independently.
-    // Keep Expected Attention in gapped-eviction mode until the server can compact
-    // that logical state in lockstep with the KV cells.
-    ea_params.compact_positions = false;
-    GGML_ASSERT(!ea_params.compact_positions);
+    // Opt-in: the SLOT_COMPACT handler then rewrites the slot prompt and drops its checkpoints.
+    // Default is gapped eviction.
+    ea_params.compact_positions = task.slot_action.compact_positions;
 
     return ea_params;
 }
@@ -9381,6 +9420,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_compact(const 
     task.slot_action.keep_first     = body.is_object() && body.contains("keep_first")     ? body["keep_first"].get<int>()      : 8;
     task.slot_action.n_future       = body.is_object() && body.contains("n_future")       ? body["n_future"].get<int>()        : 128;
     task.slot_action.use_covariance = body.is_object() && body.contains("use_covariance") ? body["use_covariance"].get<bool>() : true;
+
+    task.slot_action.compact_positions = body.is_object() && body.contains("compact_positions") ? body["compact_positions"].get<bool>() : false;
+    task.slot_action.keep_recent       = body.is_object() && body.contains("keep_recent")       ? body["keep_recent"].get<int>()       : 1;
 
     // Layer-adaptive weights for autopilot tuning. Pass "layer_weights": [..] to emphasize
     // specific attention layers. If omitted, uniform weighting across all attention layers.

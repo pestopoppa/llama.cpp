@@ -213,6 +213,8 @@ struct server_task {
         int   n_future         = 128;   // RoPE averaging window
         bool  use_covariance   = true;  // include covariance term (more accurate)
         std::vector<float> layer_weights; // per-attention-layer scoring weights (empty = uniform)
+        bool  compact_positions = false;  // renumber surviving positions and rewrite the slot prompt
+        int   keep_recent       = 1;      // tail tokens protected when compact_positions (min 1)
     };
     slot_action slot_action;
 
@@ -668,6 +670,7 @@ struct server_task_result_slot_compact : server_task_result {
     llama_pos  pos_max_after = 0;
     bool       compact_positions = false;
     bool       logical_context_reclaimed = false;
+    std::vector<llama_pos> kept_positions; // only with compact_positions
 
     virtual json to_json() override;
 };
