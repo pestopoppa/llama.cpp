@@ -22,6 +22,19 @@ static __device__ __forceinline__ void dequantize_q1_0(const void * vx, const in
     v.y = (2*bit_1 - 1) * d;
 }
 
+static __device__ __forceinline__ void dequantize_q2_0(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_q2_0 * x = (const block_q2_0 *) vx;
+
+    const float d = x[ib].d;
+
+    // iqs is even (QR2_0 == 1, two consecutive values per call), so both 2-bit codes are in the same byte.
+    const int q = x[ib].qs[iqs / 4] >> (2*(iqs % 4));
+
+    // 00 = -d, 01 = 0, 10 = +d, 11 = +2d
+    v.x = (((q >> 0) & 3) - 1) * d;
+    v.y = (((q >> 2) & 3) - 1) * d;
+}
+
 static __device__ __forceinline__ void dequantize_iq4_nl(const void * vx, const int64_t ib, const int iqs, float2 & v) {
     const block_iq4_nl * x = (const block_iq4_nl *) vx;
     const float d = x[ib].d;
