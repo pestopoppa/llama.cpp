@@ -213,6 +213,8 @@ struct server_task {
         int   n_future         = 128;   // RoPE averaging window
         bool  use_covariance   = true;  // include covariance term (more accurate)
         std::vector<float> layer_weights; // per-attention-layer scoring weights (empty = uniform)
+        int32_t keep_recent    = 0;     // S8-c: protected tail positions
+        float   recency_ratio  = 0.0f;  // S8-c: protected tail as a fraction of kept entries
     };
     slot_action slot_action;
 

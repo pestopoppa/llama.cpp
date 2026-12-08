@@ -10,6 +10,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <numeric>
 #include <vector>
 
@@ -317,6 +318,72 @@ std::vector<float> llama_kv_compress_score(
     return scores;
 }
 
+int32_t llama_kv_compress_n_recent(
+        int32_t n_kv, int32_t n_sink, int32_t target_keep,
+        const llama_kv_compress_params & params) {
+
+    const float ratio = params.recency_ratio > 0.0f ? std::min(params.recency_ratio, 1.0f) : 0.0f; // NaN -> 0
+    const int32_t from_ratio = (int32_t) roundf(ratio * (float) std::max(target_keep, 0));
+    const int32_t want       = std::max(params.keep_recent, from_ratio);
+    const int32_t limit      = std::max(0, std::min(target_keep - n_sink, n_kv - n_sink));
+
+    return std::max(0, std::min(want, limit));
+}
+
+std::vector<bool> llama_kv_compress_select(
+        const std::vector<float> & scores,
+        const std::vector<bool>  & valid,
+        const llama_kv_compress_params & params) {
+
+    const int n_kv   = (int) scores.size();
+    const int n_sink = std::max(0, std::min(params.n_sink, n_kv));
+
+    std::vector<bool> evict(n_kv, false);
+
+    // non-sink candidates, in position order
+    std::vector<int> cand;
+    for (int p = n_sink; p < n_kv; p++) {
+        cand.push_back(p);
+    }
+
+    int n_evict = (int)(cand.size() * params.compression_ratio);
+
+    int n_recent = 0;
+    if (params.keep_recent > 0 || params.recency_ratio > 0.0f) {
+        int n_sink_valid = n_sink;
+        if (!valid.empty()) {
+            n_sink_valid = (int) std::count(valid.begin(), valid.begin() + n_sink, true);
+            cand.erase(std::remove_if(cand.begin(), cand.end(), [&](int p) { return !valid[p]; }), cand.end());
+            n_evict = (int)(cand.size() * params.compression_ratio);
+        }
+        const int n_valid = n_sink_valid + (int) cand.size();
+        n_recent = llama_kv_compress_n_recent(n_valid, n_sink_valid, n_valid - std::max(n_evict, 0), params);
+        cand.resize(cand.size() - n_recent);
+    }
+
+    if (n_evict <= 0 || cand.empty()) {
+        return evict;
+    }
+
+    std::vector<float> sorted;
+    sorted.reserve(cand.size());
+    for (int p : cand) {
+        sorted.push_back(scores[p]);
+    }
+    std::sort(sorted.begin(), sorted.end());
+
+    // with a reserved tail the whole middle may have to go
+    const float threshold = n_recent > 0 && n_evict >= (int) sorted.size()
+        ? std::numeric_limits<float>::infinity()
+        : sorted[std::min(n_evict, (int) sorted.size() - 1)];
+
+    for (int p : cand) {
+        evict[p] = scores[p] < threshold;
+    }
+
+    return evict;
+}
+
 int llama_kv_compress_evict(
         llama_context * ctx,
         llama_seq_id    seq_id,
@@ -328,20 +395,16 @@ int llama_kv_compress_evict(
     llama_memory_t mem = llama_get_memory(ctx);
     const int n_kv = (int)scores.size();
 
-    // Find eviction threshold
-    std::vector<float> sorted(scores.begin() + params.n_sink, scores.end());
-    std::sort(sorted.begin(), sorted.end());
-    int n_evict_target = (int)(sorted.size() * params.compression_ratio);
-    if (n_evict_target <= 0) return 0;
-    float threshold = sorted[std::min(n_evict_target, (int)sorted.size() - 1)];
-
-    // Mark positions for eviction
-    std::vector<bool> evict(n_kv, false);
-    for (int p = params.n_sink; p < n_kv; p++) {
-        if (scores[p] < threshold) {
-            evict[p] = true;
+    std::vector<bool> valid;
+    if (params.keep_recent > 0 || params.recency_ratio > 0.0f) {
+        const auto & cells = get_kv_cache(ctx)->get_cells(seq_id);
+        valid.resize(n_kv);
+        for (int p = 0; p < n_kv; p++) {
+            valid[p] = cells.seq_pos_count(seq_id, p) > 0;
         }
     }
+
+    const std::vector<bool> evict = llama_kv_compress_select(scores, valid, params);
 
     // Bulk eviction: merge consecutive positions into ranges to minimize seq_rm calls.
     // At 50% eviction on 32K context, this reduces ~16K calls to ~8K (alternating keep/evict)

@@ -10,6 +10,7 @@
 
 #include "llama.h"
 
+#include <cstdint>
 #include <vector>
 
 struct llama_kv_compress_params {
@@ -32,7 +33,30 @@ struct llama_kv_compress_params {
     // Example: deep layers matter more for code → weights = [0.5, 0.5, ..., 2.0, 2.0]
     //          early layers matter more for chat → weights = [2.0, 2.0, ..., 0.5, 0.5]
     std::vector<float> layer_weights;
+
+    // S8-c recency reservation (default OFF). The last n_recent valid positions are never evicted:
+    //   n_recent = max(keep_recent, roundf(recency_ratio * target_keep)), clamped to the kept
+    //   budget left after the sinks. The eviction count is unchanged; only the middle competes.
+    int32_t keep_recent   = 0;
+    float   recency_ratio = 0.0f;  // fraction of the KEPT entries, clamped to [0, 1]
 };
+
+inline llama_kv_compress_params llama_kv_compress_default_params() {
+    return llama_kv_compress_params{};
+}
+
+// Effective protected tail length for n_kv valid entries, n_sink sinks and a kept budget of target_keep.
+int32_t llama_kv_compress_n_recent(
+        int32_t n_kv, int32_t n_sink, int32_t target_keep,
+        const llama_kv_compress_params & params);
+
+// Pure selection step of llama_kv_compress_evict: scores[p] is the score of position p.
+// valid[p] marks positions present in the cache (empty = all); it is only consulted when a
+// recency reservation is active, so the default selection is unchanged.
+std::vector<bool> llama_kv_compress_select(
+        const std::vector<float> & scores,
+        const std::vector<bool>  & valid,
+        const llama_kv_compress_params & params);
 
 // Score all KV positions for a sequence across all attention layers.
 // Returns per-position importance scores (higher = more important).

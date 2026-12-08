@@ -9297,6 +9297,8 @@ static llama_kv_compress_params make_server_expected_attention_params(const serv
     ea_params.n_future          = task.slot_action.n_future;
     ea_params.use_covariance    = task.slot_action.use_covariance;
     ea_params.layer_weights     = task.slot_action.layer_weights;
+    ea_params.keep_recent       = task.slot_action.keep_recent;
+    ea_params.recency_ratio     = task.slot_action.recency_ratio;
 
     // Server slot prompt/checkpoint state tracks logical positions independently.
     // Keep Expected Attention in gapped-eviction mode until the server can compact
@@ -9312,7 +9314,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_compact(const 
     // POST /slots/{id}?action=compact
     // Body (all optional): keep_ratio (0.0-1.0, default 0.5), keep_first (sink tokens, default 8),
     //                      n_future (RoPE window, default 128), use_covariance (bool, default true),
-    //                      layer_weights (float[], per-attention-layer weights, default uniform).
+    //                      layer_weights (float[], per-attention-layer weights, default uniform),
+    //                      keep_recent (protected tail tokens, default 0),
+    //                      recency_ratio (fraction of kept tokens protected at the tail, default 0).
     // The legacy "knorm" scorer is not ported to v6: it depended on the v5 Attention-Matching
     // state-serialization format (per-stream flags + always-written cell ext), which is not
     // present in v6's upstream KV state layout. Expected Attention is the production default and
@@ -9327,6 +9331,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_compact(const 
     task.slot_action.keep_first     = body.is_object() && body.contains("keep_first")     ? body["keep_first"].get<int>()      : 8;
     task.slot_action.n_future       = body.is_object() && body.contains("n_future")       ? body["n_future"].get<int>()        : 128;
     task.slot_action.use_covariance = body.is_object() && body.contains("use_covariance") ? body["use_covariance"].get<bool>() : true;
+    task.slot_action.keep_recent    = body.is_object() && body.contains("keep_recent")    ? body["keep_recent"].get<int>()     : 0;
+    task.slot_action.recency_ratio  = body.is_object() && body.contains("recency_ratio")  ? body["recency_ratio"].get<float>() : 0.0f;
 
     // Layer-adaptive weights for autopilot tuning. Pass "layer_weights": [..] to emphasize
     // specific attention layers. If omitted, uniform weighting across all attention layers.

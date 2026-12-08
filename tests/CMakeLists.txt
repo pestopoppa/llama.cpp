@@ -240,6 +240,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-kv-host-mirror.cpp) # HSF-5.P host KV mirror, host-side logic (CPU only)
     llama_build_and_test(test-kv-seq-copy.cpp)
     target_include_directories(test-kv-seq-copy PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    llama_build_and_test(test-kv-compress-recency.cpp) # S8-c recency reservation
+    target_include_directories(test-kv-compress-recency PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build_and_test(test-kv-prev-tokens.cpp) # Q38FN-CPU-HOST-DEPTH-1 LLAMA_KV_PREV_FAST identity (host-side)
     llama_build_and_test(test-kv-find-slot-bitmap.cpp)
     set_tests_properties(test-kv-find-slot-bitmap PROPERTIES ENVIRONMENT "LLAMA_KV_FIND_SLOT_BITMAP=1")
