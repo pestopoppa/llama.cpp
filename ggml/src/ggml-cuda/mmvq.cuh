@@ -4,6 +4,12 @@
 
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11);
 
+int ggml_cuda_q4_moe_w39_mode();
+void ggml_cuda_q4_moe_w39_prepare(ggml_backend_cuda_context & ctx, const ggml_cgraph * graph);
+bool ggml_cuda_q4_moe_w39_eligible(
+    const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst,
+    const ggml_cuda_mm_fusion_args_host * fusion, int cc);
+
 // Returns the maximum batch size for which MMVQ should be used for MUL_MAT_ID,
 // based on the quantization type and GPU architecture (compute capability).
 int get_mmvq_mmid_max_batch(ggml_type type, int cc);

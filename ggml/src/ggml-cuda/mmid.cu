@@ -1,3 +1,4 @@
+#include "mmvq.cuh"
 #include "common.cuh"
 #include "mmid.cuh"
 
@@ -367,7 +368,7 @@ bool ggml_cuda_mmid_compact_wpr_fusion_applies(
 
 void ggml_cuda_mmid_compact_prepare(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
 #if defined(GGML_USE_HIP)
-    if (ctx.mmid_compact_buf != nullptr || cgraph == nullptr || !ggml_cuda_mmid_compact_wpr_enabled()) {
+    if (ctx.mmid_compact_buf != nullptr || cgraph == nullptr || (!ggml_cuda_mmid_compact_wpr_enabled() && !ggml_cuda_q4_moe_w39_mode())) {
         return;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
@@ -385,7 +386,9 @@ void ggml_cuda_mmid_compact_prepare(ggml_backend_cuda_context & ctx, const ggml_
             if (src0 != nullptr && src1 != nullptr &&
                 src1->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
                 src0->ne[3] == 1 && src1->ne[3] == 1 && node->ne[3] == 1 &&
-                (ggml_cuda_mmid_compact_wpr_applies(src0->type, src0->ne[0], src0->ne[2], node->ne[2], cc) ||
+                ((ggml_cuda_q4_moe_w39_mode() && node->ne[2] >= 2 && node->ne[2] <= 8 &&
+                  (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_IQ4_XS)) ||
+                 ggml_cuda_mmid_compact_wpr_applies(src0->type, src0->ne[0], src0->ne[2], node->ne[2], cc) ||
                  ggml_mmid_compact_detail::compact_wpr_fusion_node_eligible(
                      src0->type, src0->ne[0], src0->ne[2], node->ne[2], node->ne[1], wpr_mode, fuse_mode))) {
                 needed = true;

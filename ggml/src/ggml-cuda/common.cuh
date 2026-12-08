@@ -1557,6 +1557,8 @@ struct ggml_backend_cuda_context {
     // storing compacted [mmid_compact_pair[max_pairs] | uint32_t n_pairs], plus per-layer ids cache so sibling
     // ffn_down_exps reuses ffn_gate_up_exps's compacted pairs with zero duplicate compaction launches.
     void *              mmid_compact_buf        = nullptr;
+    std::vector<void *> w39_q8_buffers;
+    size_t              w39_q8_bytes = 0;
     const ggml_tensor * mmid_compact_key        = nullptr;
 
     // WAVE 26A (GGML_HIP_Q8_M1_PREQUANT=1): persistent 128 KiB device scratch buffer holding L2-hot pre-quantized

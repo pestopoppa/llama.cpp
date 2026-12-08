@@ -822,6 +822,10 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         CUDA_CHECK(cudaFree(h20_src1_buf));
         h20_src1_buf = nullptr;
     }
+    for (void * p : w39_q8_buffers) {
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaFree(p));
+    }
     if (mmid_compact_buf != nullptr) {
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaDeviceSynchronize());
@@ -2295,7 +2299,8 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, cons
         // (gated by GGML_HIP_MMID_COMPACT_FUSE=1; =0 restores exact 243a429a9 behavior).
         if (fusion != nullptr && !bad_padding_clear && !bad_gate_padding_clear &&
             src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && src1->ne[1] > 0 &&
-            (ggml_cuda_mmid_compact_wpr_fusion_applies(src0, src1, dst, fusion, cc, warp_size) ||
+            (ggml_cuda_q4_moe_w39_eligible(src0, src1, tensor->src[2], dst, fusion, cc) ||
+             ggml_cuda_mmid_compact_wpr_fusion_applies(src0, src1, dst, fusion, cc, warp_size) ||
              ggml_cuda_q8_moe_pair_fusion_eligible(src0, src1, tensor->src[2], fusion))) {
             return true;
         }
@@ -2561,6 +2566,10 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
         static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
 #if defined(GGML_USE_HIP)
+        if (ggml_cuda_q4_moe_w39_eligible(src0, src1, ids, dst, nullptr, cc)) {
+            ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst);
+            return;
+        }
         // MMID-Q8-PAIR: persistent wave64 Q8_0 MoE MUL_MAT_ID for n_tokens <= 16 ONLY (n > 16 / prefill untouched).
         if (ggml_cuda_q8_moe_pair_try(ctx, src0, src1, ids, dst, nullptr)) {
             ggml_cuda_log_mul_mat_route("Q8_MOE_PAIR", src0, src1, dst, cc, ne2);
@@ -5246,6 +5255,23 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
 #if defined(GGML_USE_HIP)
+    if (i + 3 < cgraph->n_nodes &&
+            ggml_can_fuse_subgraph(cgraph, i,
+                { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU, GGML_OP_MUL_MAT }, { i + 2, i + 3 })) {
+        auto * glu = cgraph->nodes[i + 2];
+        auto * gate = glu->src[0];
+        auto * up = glu->src[1];
+        auto * down = cgraph->nodes[i + 3];
+        const int outputs[] = {i + 2, i + 3};
+        if (((gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) ||
+             (up == cgraph->nodes[i] && gate == cgraph->nodes[i + 1])) &&
+                ggml_cuda_shexp_w39_supported(up, gate, glu, down, ggml_cuda_info().devices[cuda_ctx->device].cc) &&
+                !ggml_cuda_tensors_overlap(glu, down) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 4, outputs, 2)) {
+            ggml_cuda_shexp_w39(*cuda_ctx, up, gate, glu, down);
+            return 3;
+        }
+    }
     if (ggml_cuda_q8_moe_shexp9_enabled()) {
         const int outputs_up[2] = {i + 2, i + 5};
         const int outputs_down[2] = {i, i + 1};
@@ -7470,6 +7496,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     if (!use_cuda_graph || cuda_graph_update_required) {
         ggml_cuda_gdn_sublayer_prepare(*cuda_ctx, cgraph);
         ggml_cuda_mmid_compact_prepare(*cuda_ctx, cgraph);
+        ggml_cuda_q4_moe_w39_prepare(*cuda_ctx, cgraph);
         ggml_cuda_q8_m1_preq_prepare(*cuda_ctx, cgraph);
     }
 
@@ -7871,6 +7898,21 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             }
         }
     }
+
+#if defined(GGML_USE_HIP)
+    if (params && params->add_alloc_dep) {
+        for (int i = 0; i + 3 < cgraph->n_nodes; ++i) {
+            if (!ggml_can_fuse_subgraph(cgraph, i,
+                    { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU, GGML_OP_MUL_MAT }, { i + 2, i + 3 })) { continue; }
+            auto * glu = cgraph->nodes[i + 2];
+            auto * down = cgraph->nodes[i + 3];
+            if (ggml_cuda_shexp_w39_supported(glu->src[1], glu->src[0], glu, down,
+                    ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+                params->add_alloc_dep(params->user_data, glu->src[1]->src[1], down);
+            }
+        }
+    }
+#endif
 
     // WAVE 12B (GGML_HIP_Q8_MF6_GLU_M1=1): keep src1 alive through glu so gallocr never aliases glu onto src1
     // when fusing { MUL_MAT(gate), MUL_MAT(up), GLU(SWIGLU) } into q8mf6_direct_m1_glu.
