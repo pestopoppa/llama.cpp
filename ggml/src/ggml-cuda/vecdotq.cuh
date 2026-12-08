@@ -109,6 +109,8 @@ static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
 #define VDR_Q1_0_Q8_1_MMVQ 1  // Process one 32-element chunk at a time for parallelism
 #define VDR_Q1_0_Q8_1_MMQ  4  // Q1_0 has 128 bits (4 ints) per block
 
+#define VDR_Q2_0_Q8_1_MMVQ 1  // QI2_0 == 2: each thread processes 32 elements, i.e. exactly one q8_1 block
+
 #define VDR_Q4_0_Q8_1_MMVQ 2
 #define VDR_Q4_0_Q8_1_MMQ  4
 
@@ -890,6 +892,66 @@ static __device__ __forceinline__ float vec_dot_q1_0_q8_1(
     // Apply Q1_0's single scale and this chunk's Q8_1 scale
     const float d8 = __low2float(bq8_1_chunk->ds);
     return d1 * d8 * sumi;
+}
+
+// Selects 4 bytes from {x (0-3), y (4-7)}, nibble i of sel is the source index of result byte i (as __byte_perm).
+template <uint32_t sel> static __device__ __forceinline__ uint32_t q2_0_byte_perm(const uint32_t x, const uint32_t y) {
+#if defined(GGML_USE_HIP)
+    constexpr uint32_t sel_bytes =
+        ((sel & 0x000F) << 0) | ((sel & 0x00F0) << 4) | ((sel & 0x0F00) << 8) | ((sel & 0xF000) << 12);
+    return __builtin_amdgcn_perm(y, x, sel_bytes); // v_perm_b32: 0-3 select from the second operand
+#else
+    return __byte_perm(x, y, sel);
+#endif // defined(GGML_USE_HIP)
+}
+
+// Q2_0: 64 elements with one scale, 4 consecutive 2-bit codes per byte, w = d*(q - 1).
+// One q2_0 block spans two q8_1 blocks with individual scales, iqs (0-1) selects the half to process.
+// Requires the exact integer q8_1 sum in ds.y (ds_mode 2, see q8_1_q4k_isum), NOT the half-precision float sum:
+//   sum_j (q_j - 1)*y_j = sum_j q_j*y_j - sum_j y_j
+// A call covers all 32 values of its q8_1 block, so the sum is subtracted exactly once per q8_1 block.
+static __device__ __forceinline__ float vec_dot_q2_0_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    static_assert(QK2_0 == 2*QK8_1 && QI2_0 == 2 && VDR_Q2_0_Q8_1_MMVQ == 1, "one thread per q8_1 block");
+
+    const block_q2_0 * bq2_0       = (const block_q2_0 *) vbq + kbx;
+    const block_q8_1 * bq8_1_chunk = bq8_1 + iqs;
+
+#if defined(GGML_USE_HIP)
+    using q2_0_u32x2_t = __attribute__((ext_vector_type(2))) uint32_t;
+    q2_0_u32x2_t v;
+    __builtin_memcpy(&v, bq2_0->qs + 8*iqs, sizeof(v)); // single 64 bit load
+#else
+    const uint32_t v[2] = {
+        (uint32_t) get_int_b2(bq2_0->qs, 2*iqs + 0),
+        (uint32_t) get_int_b2(bq2_0->qs, 2*iqs + 1),
+    };
+#endif // defined(GGML_USE_HIP)
+
+    int sumi = 0;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const uint32_t u0 = get_int_b4(bq8_1_chunk->qs, 4*i + 0);
+        const uint32_t u1 = get_int_b4(bq8_1_chunk->qs, 4*i + 1);
+        const uint32_t u2 = get_int_b4(bq8_1_chunk->qs, 4*i + 2);
+        const uint32_t u3 = get_int_b4(bq8_1_chunk->qs, 4*i + 3);
+
+        // Transpose the activations instead of unpacking the weights: (v >> 2*k) & 0x03030303 holds elements
+        // [k, 4+k, 8+k, 12+k]. The transpose does not depend on the row and is shared across rows of a thread.
+        const uint32_t s0 = q2_0_byte_perm<0x5140>(u0, u1); // [0, 4, 1, 5]
+        const uint32_t s1 = q2_0_byte_perm<0x7362>(u0, u1); // [2, 6, 3, 7]
+        const uint32_t s2 = q2_0_byte_perm<0x5140>(u2, u3); // [ 8, 12,  9, 13]
+        const uint32_t s3 = q2_0_byte_perm<0x7362>(u2, u3); // [10, 14, 11, 15]
+
+        const uint32_t vi = v[i];
+        sumi = ggml_cuda_dp4a((vi >> 0) & 0x03030303, q2_0_byte_perm<0x5410>(s0, s2), sumi); // [0, 4,  8, 12]
+        sumi = ggml_cuda_dp4a((vi >> 2) & 0x03030303, q2_0_byte_perm<0x7632>(s0, s2), sumi); // [1, 5,  9, 13]
+        sumi = ggml_cuda_dp4a((vi >> 4) & 0x03030303, q2_0_byte_perm<0x5410>(s1, s3), sumi); // [2, 6, 10, 14]
+        sumi = ggml_cuda_dp4a((vi >> 6) & 0x03030303, q2_0_byte_perm<0x7632>(s1, s3), sumi); // [3, 7, 11, 15]
+    }
+
+    const half2 ds8 = bq8_1_chunk->ds;
+    return float(bq2_0->d) * __low2float(ds8) * float(sumi - q8_1_q4k_isum(ds8));
 }
 
 static __device__ __forceinline__ float vec_dot_q4_0_q8_1(
