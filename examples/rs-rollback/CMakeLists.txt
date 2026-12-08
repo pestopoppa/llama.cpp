@@ -1,0 +1,6 @@
+set(TARGET llama-rs-rollback)
+add_executable(${TARGET} rs-rollback.cpp)
+install(TARGETS ${TARGET} RUNTIME)
+target_include_directories(${TARGET} PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(${TARGET} PRIVATE llama-common llama ${CMAKE_THREAD_LIBS_INIT})
+target_compile_features(${TARGET} PRIVATE cxx_std_17)

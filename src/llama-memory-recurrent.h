@@ -4,6 +4,7 @@
 #include "llama-graph.h"
 #include "llama-memory.h"
 
+#include <atomic>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -119,6 +120,11 @@ public:
     bool rs_replay = false;
 
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
+
+    // CAFE-4 diagnostic state, per memory instance (llama_cafe4_target_configure)
+    std::atomic<int>      cafe4_mode     {0};
+    std::atomic<uint64_t> cafe4_selected {0};
+    std::atomic<uint64_t> cafe4_faulted  {0};
 
     // [KPF-64-SNAPSLOT-COPY] live (pos, rs_idx) saved by seq_snap_begin, keyed by seq
     struct snap_saved { int32_t cell_id; llama_pos pos; };

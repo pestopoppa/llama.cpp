@@ -2131,6 +2131,15 @@ int32_t llama_memory_recurrent_context::s_copy(int i) const {
         const llama_seq_id seq = *mem->cells[cell_idx].seq_id.begin();
         if (seq >= 0 && (size_t) seq < mem->rs_idx.size()) {
             idx = mem->rs_idx[seq];
+            // CAFE-4 diagnostic: observe (1) or drop (2) a pending rollback; never changes position or KV
+            const int cafe4_mode = mem->cafe4_mode.load(std::memory_order_relaxed);
+            if (idx != 0 && cafe4_mode != 0) {
+                mem->cafe4_selected.fetch_add(1);
+                if (cafe4_mode == 2) {
+                    idx = 0;
+                    mem->cafe4_faulted.fetch_add(1);
+                }
+            }
             // reset rollback idx
             mem->rs_idx[seq] = 0;
         }

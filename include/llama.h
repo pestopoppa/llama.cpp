@@ -613,6 +613,12 @@ extern "C" {
 
     LLAMA_API const struct llama_model * llama_get_model   (const struct llama_context * ctx);
     LLAMA_API           llama_memory_t   llama_get_memory  (const struct llama_context * ctx);
+
+    // CAFE-4 diagnostic only (examples/rs-rollback): configure the recurrent memory owned by this context.
+    // mode 0 = off, 1 = observe, 2 = fault (ignore the pending rollback snapshot). Also resets the counters.
+    // Returns false for missing/non-recurrent memory, no snapshots, or an invalid mode.
+    LLAMA_API bool llama_cafe4_target_configure(struct llama_context * ctx, int mode);
+    LLAMA_API bool llama_cafe4_target_counts(const struct llama_context * ctx, uint64_t * selected, uint64_t * faulted);
     LLAMA_API  enum llama_pooling_type   llama_pooling_type(const struct llama_context * ctx); // TODO: rename to llama_get_pooling_type
 
     LLAMA_API const struct llama_vocab * llama_model_get_vocab(const struct llama_model * model);
