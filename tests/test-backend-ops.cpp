@@ -5040,6 +5040,39 @@ struct test_ak_tf2_g2 : public test_ak_tf2_base {
     }
 };
 
+// EXL3-LB1c-Q4K-MFMA v3 (GGML_HIP_Q4_MF=1): gated FFN. ffn_up and ffn_gate share one activation pre-pass if their types use the
+// same activation layout (not IQ4_XS with a K-quant), the GLU is fused into the pre-pass of ffn_down.
+struct test_q4mf_ffn : public test_case {
+    const ggml_glu_op op;
+    const ggml_type   type_up, type_gate, type_down;
+    const int64_t     n_embd, n_ff, n;
+
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "Q4MF_FFN"; }
+    std::string vars() override { return std::string("op=") + ggml_glu_op_name(op) + "," + VARS_TO_STR6(type_up, type_gate, type_down, n_embd, n_ff, n); }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 2e-3; }   // two quantized MUL_MATs in sequence
+
+    test_q4mf_ffn(ggml_glu_op op, ggml_type type_up, ggml_type type_gate, ggml_type type_down, int64_t n_embd, int64_t n_ff, int64_t n)
+        : op(op), type_up(type_up), type_gate(type_gate), type_down(type_down), n_embd(n_embd), n_ff(n_ff), n(n) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n);
+        ggml_tensor * wu = ggml_new_tensor_2d(ctx, type_up,   n_embd, n_ff);
+        ggml_tensor * wg = ggml_new_tensor_2d(ctx, type_gate, n_embd, n_ff);
+        ggml_tensor * wd = ggml_new_tensor_2d(ctx, type_down, n_ff, n_embd);
+        ggml_set_name(x,  "x");
+        ggml_set_name(wu, "wu");
+        ggml_set_name(wg, "wg");
+        ggml_set_name(wd, "wd");
+        ggml_tensor * up   = ggml_mul_mat(ctx, wu, x);
+        ggml_tensor * gate = ggml_mul_mat(ctx, wg, x);
+        ggml_tensor * glu  = op == GGML_GLU_OP_SWIGLU_OAI ? ggml_swiglu_oai(ctx, gate, up, 1.702f, 7.0f) : ggml_glu_split(ctx, gate, up, op);
+        ggml_tensor * out  = ggml_mul_mat(ctx, wd, glu);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // AK-RF-27B-TAIL-FUSE-2 G6 (GGML_CUDA_AK_TF2_G6=1): the qwen35 K prologue tail, multi-section RoPE (IMROPE / MROPE,
 // partial n_dims < head dim as the 27B's 64 of 256) -> VIEW -> SET_ROWS into an F16 / F32 cache at I64 row ids. NORMAL
 // mode is the must-not-fuse witness (upstream's own rope+set_rows fusion takes it, not G6).
@@ -13778,7 +13811,7 @@ static void akqkvc_add_perf_cases(std::vector<std::unique_ptr<test_case>> & test
     }
 }
 
-// EXL3-LB1c-Q4K-MFMA: run with GGML_HIP_Q4_MF=1 GGML_HIP_Q4_MF_MIN=1 GGML_HIP_Q4_MF_MAX=32 (and unset, for the stock routes). Every M = 1..32 on a shape with split and
+// EXL3-LB1c-Q4K-MFMA: run with GGML_HIP_Q4_MF=1 GGML_HIP_Q4_MF_MIN=1 (and unset, for the stock routes). Every M = 1..32 on a shape with split and
 // whole tiles, served 27B shapes, a single unit, and shapes that must fall back (M = 33, N % 64 != 0).
 static void q4mf_add_eval_cases(std::vector<std::unique_ptr<test_case>> & test_cases) {
     for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_IQ4_XS}) {
@@ -13794,6 +13827,18 @@ static void q4mf_add_eval_cases(std::vector<std::unique_ptr<test_case>> & test_c
             test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 5120, n, 17408, {1, 1}, {1, 1}));
             test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 17408, n, 5120, {1, 1}, {1, 1}));
         }
+    }
+}
+
+static void q4mf_add_ffn_cases(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    const ggml_type q4 = GGML_TYPE_Q4_K, q5 = GGML_TYPE_Q5_K, iq4 = GGML_TYPE_IQ4_XS;
+    for (int64_t n : {3, 8, 16, 17, 24, 32}) {
+        for (ggml_glu_op op : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU, GGML_GLU_OP_SWIGLU_OAI}) {
+            test_cases.emplace_back(new test_q4mf_ffn(op, q4,  q4,  q4,  1280, 4352, n));
+            test_cases.emplace_back(new test_q4mf_ffn(op, iq4, iq4, iq4, 1280, 4352, n));
+        }
+        test_cases.emplace_back(new test_q4mf_ffn(GGML_GLU_OP_SWIGLU, q4,  q5, q5, 1280, 4352, n));   // shared by two types
+        test_cases.emplace_back(new test_q4mf_ffn(GGML_GLU_OP_SWIGLU, iq4, q4, q5, 1280, 4352, n));   // not shared
     }
 }
 
@@ -14073,6 +14118,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     q8wpip_add_eval_cases(test_cases);          // Q8-W8-INPLACE-E2E-1
     akqkvc_add_eval_cases(test_cases);          // AK-BW-27B-ATTN-KV-CONCAT
     q4mf_add_eval_cases(test_cases);            // EXL3-LB1c-Q4K-MFMA
+    q4mf_add_ffn_cases(test_cases);
     autokernel_add_served_shape_lowbit_cases(test_cases);  // AK-SERVED-SHAPE-CALL
     add_near_f16_max_mul_mat_cases(test_cases);           // AKX-ALL-31.EDGE-HIP-NONFINITE
     add_zero_subnormal_mul_mat_cases(test_cases);         // C24-HIP-BUGFIX-HYGIENE-1 (#32566)
@@ -16761,6 +16807,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     dtree_add_q8mf_perf_cases(test_cases);      // DTREE-0-Q8MF-V2
     akqkvc_add_perf_cases(test_cases);          // AK-BW-27B-ATTN-KV-CONCAT
     q4mf_add_perf_cases(test_cases);            // EXL3-LB1c-Q4K-MFMA
+    for (int64_t n : {8, 16, 32}) {
+        test_cases.emplace_back(new test_q4mf_ffn(GGML_GLU_OP_SWIGLU, GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, 5120, 17408, n));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 4096, n, 14336, {1, 1}, {1, 1}));
+    }
     // DTREE-A3B-MOE-ROOFLINE: perf mode builds make_test_cases_perf(), not make_test_cases_eval(), so the opt-in set is listed here too
     // (same 18 cases as the eval block): TEST_BACKEND_OPS_EXTRA_CASES=a3b_moe_roofline test-backend-ops perf -b ROCm0 -o MUL_MAT_ID -p type_a=q8_0
     // Q38FN-GEMV2 (opt-in): Qwen3.8-Flash-Next served CPU weight-GEMV shapes at decode (n=1) and MTP verify
