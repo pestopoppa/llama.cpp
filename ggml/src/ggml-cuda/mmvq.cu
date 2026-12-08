@@ -3008,10 +3008,10 @@ static __device__ __forceinline__ void vec_dot_iq2_xxs_q8_1_grid_g4(
 
     const int   ls  = (aux32 >> 27) | 1;
     const float d_x = __half2float(bq2->d);
-    acc0 += (d_x * __low2float(y0[q8_off].ds)) * float((sumi0 * ls) / 8);
-    if (count > 1u) { acc1 += (d_x * __low2float(y1[q8_off].ds)) * float((sumi1 * ls) / 8); }
-    if (count > 2u) { acc2 += (d_x * __low2float(y2[q8_off].ds)) * float((sumi2 * ls) / 8); }
-    if (count > 3u) { acc3 += (d_x * __low2float(y3[q8_off].ds)) * float((sumi3 * ls) / 8); }
+    acc0 += (d_x * __low2float(y0[q8_off].ds)) * (float(sumi0 * ls) * 0.125f);
+    if (count > 1u) { acc1 += (d_x * __low2float(y1[q8_off].ds)) * (float(sumi1 * ls) * 0.125f); }
+    if (count > 2u) { acc2 += (d_x * __low2float(y2[q8_off].ds)) * (float(sumi2 * ls) * 0.125f); }
+    if (count > 3u) { acc3 += (d_x * __low2float(y3[q8_off].ds)) * (float(sumi3 * ls) * 0.125f); }
 }
 
 static __device__ __forceinline__ void vec_dot_iq4_xs_q8_1_g4(
