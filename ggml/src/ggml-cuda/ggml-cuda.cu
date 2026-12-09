@@ -826,6 +826,12 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaFree(p));
     }
+    if (w40_q8_buf != nullptr) {
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaFree(w40_q8_buf));
+        w40_q8_buf = nullptr;
+    }
     if (mmid_compact_buf != nullptr) {
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaDeviceSynchronize());
@@ -2297,7 +2303,8 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, cons
         // (gated by GGML_HIP_MMID_COMPACT_FUSE=1; =0 restores exact 243a429a9 behavior).
         if (fusion != nullptr && !bad_padding_clear && !bad_gate_padding_clear &&
             src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && src1->ne[1] > 0 &&
-            (ggml_cuda_q4_moe_w39_eligible(src0, src1, tensor->src[2], dst, fusion, cc) ||
+            (ggml_cuda_q4_moe_w40_eligible(src0, src1, tensor->src[2], dst, fusion, cc) ||
+             ggml_cuda_q4_moe_w39_eligible(src0, src1, tensor->src[2], dst, fusion, cc) ||
              ggml_cuda_mmid_compact_wpr_fusion_applies(src0, src1, dst, fusion, cc, warp_size) ||
              ggml_cuda_q8_moe_pair_fusion_eligible(src0, src1, tensor->src[2], fusion))) {
             return true;
@@ -2564,7 +2571,8 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
         static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
 #if defined(GGML_USE_HIP)
-        if (ggml_cuda_q4_moe_w39_eligible(src0, src1, ids, dst, nullptr, cc)) {
+        if (ggml_cuda_q4_moe_w40_eligible(src0, src1, ids, dst, nullptr, cc) ||
+                ggml_cuda_q4_moe_w39_eligible(src0, src1, ids, dst, nullptr, cc)) {
             ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst);
             return;
         }
@@ -4934,15 +4942,20 @@ static bool ggml_cuda_shexp9_chain(const ggml_cgraph * g, int i, ggml_op op,
     // Wave 35C: T > 1 only as allowed by GGML_HIP_MOE_SHEXP_T (default 3: T = 5..32). Routed src1 is [2048, 1, T], shared src1 is [2048, T].
     const bool    id = op == GGML_OP_MUL_MAT_ID;
     const int64_t T  = u->op == op && u->src[1] ? u->src[1]->ne[id ? 2 : 1] : 0;
-    if (T != 1 && !ggml_cuda_q8_moe_shexp_t_supported(T)) { return false; }
+    // Wave 40 (GGML_HIP_Q4_MOE_W40=3): routed Q4_K + shared Q8_0, T = 2..8. A shared chain is only moved if a routed one matches.
+    const bool q8_ok = ggml_cuda_q8_moe_shexp9_enabled() && (T == 1 || ggml_cuda_q8_moe_shexp_t_supported(T));
+    const bool q4_ok = ggml_cuda_q4_moe_w40_shexp_allows_t(T);
+    const bool q4    = id && q4_ok && u->src[0] && u->src[0]->type == GGML_TYPE_Q4_K;
+    if (!(q4 || q8_ok || (!id && q4_ok))) { return false; }
+    const ggml_type wtype = q4 ? GGML_TYPE_Q4_K : GGML_TYPE_Q8_0;
     if (u->op != op || a->op != op || h->op != GGML_OP_GLU || d->op != op ||
             ggml_get_glu_op(h) != GGML_GLU_OP_SWIGLU || !((h->src[0] == a && h->src[1] == u) || (h->src[0] == u && h->src[1] == a)) ||
             d->src[1] != h || u->src[1] != a->src[1] ||
             !u->src[0] || !a->src[0] || !d->src[0] ||
             u->src[0]->op != GGML_OP_NONE || a->src[0]->op != GGML_OP_NONE ||
             d->src[0]->op != GGML_OP_NONE ||
-            u->src[0]->type != GGML_TYPE_Q8_0 || a->src[0]->type != GGML_TYPE_Q8_0 ||
-            d->src[0]->type != GGML_TYPE_Q8_0 || u->ne[0] != 512 || d->ne[0] != 2048 ||
+            u->src[0]->type != wtype || a->src[0]->type != wtype ||
+            d->src[0]->type != wtype || (q4 && ggml_get_op_params_i32(h, 1) != 0) || u->ne[0] != 512 || d->ne[0] != 2048 ||
             u->src[1]->ne[0] != 2048 || u->src[1]->ne[id ? 1 : 2] != 1 || u->ne[2] != (id ? T : 1) ||
             !ggml_is_contiguous(u->src[0]) || !ggml_is_contiguous(a->src[0]) ||
             !ggml_is_contiguous(d->src[0])) { return false; }
@@ -4985,7 +4998,7 @@ static bool ggml_cuda_shexp_t_can_move(const ggml_cgraph * g, int h, int r) {
 
 static void ggml_cuda_shexp9_order(ggml_cgraph * g, ggml_backend_graph_optimize_params * params) {
     if ((getenv("GGML_CUDA_DISABLE_FUSION") && atoi(getenv("GGML_CUDA_DISABLE_FUSION"))) ||
-            !ggml_cuda_q8_moe_shexp9_enabled() || !params || !params->add_alloc_dep) { return; }
+            (!ggml_cuda_q8_moe_shexp9_enabled() && ggml_cuda_q4_moe_w40_mode() != 3) || !params || !params->add_alloc_dep) { return; }
     auto base = [](ggml_tensor * t) {
         while (t->view_src && t->view_offs == 0) { t = t->view_src; }
         return t;
@@ -5243,6 +5256,37 @@ static void ggml_cuda_qsa_elide_build_plan(ggml_backend_cuda_context & ctx, ggml
     }
 }
 
+#if defined(GGML_USE_HIP)
+// Node order made by ggml_cuda_shexp9_order: shared { up, gate, glu }, routed { up, gate, glu }, routed down, shared down.
+static bool ggml_cuda_shexp9_match_up(const ggml_cgraph * cgraph, const int i) {
+    const int outputs[2] = {i + 2, i + 5};
+    const ggml_op ops[6] = {GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU,
+        GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU};
+    return i + 5 < cgraph->n_nodes &&
+        ggml_can_fuse_subgraph(cgraph, i, 6, ops, outputs, 2) &&
+        cgraph->nodes[i+2]->src[0] == cgraph->nodes[i+1] &&
+        cgraph->nodes[i+2]->src[1] == cgraph->nodes[i] &&
+        cgraph->nodes[i+5]->src[0] == cgraph->nodes[i+4] &&
+        cgraph->nodes[i+5]->src[1] == cgraph->nodes[i+3] &&
+        cgraph->nodes[i]->src[1] == cgraph->nodes[i+1]->src[1] &&
+        cgraph->nodes[i+3]->src[1] == cgraph->nodes[i+4]->src[1] &&
+        cgraph->nodes[i+3]->src[2] == cgraph->nodes[i+4]->src[2] &&
+        ggml_get_glu_op(cgraph->nodes[i+2]) == GGML_GLU_OP_SWIGLU &&
+        ggml_get_glu_op(cgraph->nodes[i+5]) == GGML_GLU_OP_SWIGLU &&
+        ggml_cuda_check_fusion_memory_ranges(cgraph, i, 6, outputs, 2);
+}
+
+static bool ggml_cuda_shexp9_match_down(const ggml_cgraph * cgraph, const int i) {
+    const int outputs[2] = {i, i + 1};
+    const ggml_op ops[2] = {GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT};
+    return i >= 6 && i + 1 < cgraph->n_nodes &&
+        cgraph->nodes[i]->src[1] == cgraph->nodes[i-1] &&
+        cgraph->nodes[i+1]->src[1] == cgraph->nodes[i-4] &&
+        ggml_can_fuse_subgraph(cgraph, i, 2, ops, outputs, 2) &&
+        ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, outputs, 2);
+}
+#endif
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i, std::vector<bool> & nodes_fused) {
 
 
@@ -5253,6 +5297,29 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
 #if defined(GGML_USE_HIP)
+    // Wave 40 and shexp9 must precede ggml_cuda_shexp_w39, which would claim the shared expert on its own.
+    if (ggml_cuda_q4_moe_w40_mode() == 3) {
+        if (ggml_cuda_shexp9_match_up(cgraph, i) &&
+                ggml_cuda_q4_moe_w40_shexp_try(*cuda_ctx, cgraph->nodes[i+5], cgraph->nodes[i+2], true)) {
+            return 5;
+        }
+        if (ggml_cuda_shexp9_match_down(cgraph, i) &&
+                ggml_cuda_q4_moe_w40_shexp_try(*cuda_ctx, cgraph->nodes[i], cgraph->nodes[i+1], false)) {
+            return 1;
+        }
+    }
+    if (ggml_cuda_q8_moe_shexp9_enabled()) {
+        if (ggml_cuda_shexp9_match_up(cgraph, i) &&
+                (ggml_cuda_q8_moe_shexp9_try(*cuda_ctx, cgraph->nodes[i+5], cgraph->nodes[i+2], true) ||
+                 ggml_cuda_q8_moe_shexp_t_try(*cuda_ctx, cgraph->nodes[i+5], cgraph->nodes[i+2], true))) {
+            return 5;
+        }
+        if (ggml_cuda_shexp9_match_down(cgraph, i) &&
+                (ggml_cuda_q8_moe_shexp9_try(*cuda_ctx, cgraph->nodes[i], cgraph->nodes[i+1], false) ||
+                 ggml_cuda_q8_moe_shexp_t_try(*cuda_ctx, cgraph->nodes[i], cgraph->nodes[i+1], false))) {
+            return 1;
+        }
+    }
     if (i + 3 < cgraph->n_nodes &&
             ggml_can_fuse_subgraph(cgraph, i,
                 { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU, GGML_OP_MUL_MAT }, { i + 2, i + 3 })) {
@@ -5268,38 +5335,6 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 ggml_cuda_check_fusion_memory_ranges(cgraph, i, 4, outputs, 2)) {
             ggml_cuda_shexp_w39(*cuda_ctx, up, gate, glu, down);
             return 3;
-        }
-    }
-    if (ggml_cuda_q8_moe_shexp9_enabled()) {
-        const int outputs_up[2] = {i + 2, i + 5};
-        const int outputs_down[2] = {i, i + 1};
-        const ggml_op ops_up[6] = {GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU,
-            GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU};
-        const ggml_op ops_down[2] = {GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT};
-        if (i + 5 < cgraph->n_nodes &&
-                ggml_can_fuse_subgraph(cgraph, i, 6, ops_up, outputs_up, 2) &&
-                cgraph->nodes[i+2]->src[0] == cgraph->nodes[i+1] &&
-                cgraph->nodes[i+2]->src[1] == cgraph->nodes[i] &&
-                cgraph->nodes[i+5]->src[0] == cgraph->nodes[i+4] &&
-                cgraph->nodes[i+5]->src[1] == cgraph->nodes[i+3] &&
-                cgraph->nodes[i]->src[1] == cgraph->nodes[i+1]->src[1] &&
-                cgraph->nodes[i+3]->src[1] == cgraph->nodes[i+4]->src[1] &&
-                cgraph->nodes[i+3]->src[2] == cgraph->nodes[i+4]->src[2] &&
-                ggml_get_glu_op(cgraph->nodes[i+2]) == GGML_GLU_OP_SWIGLU &&
-                ggml_get_glu_op(cgraph->nodes[i+5]) == GGML_GLU_OP_SWIGLU &&
-                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 6, outputs_up, 2) &&
-                (ggml_cuda_q8_moe_shexp9_try(*cuda_ctx, cgraph->nodes[i+5], cgraph->nodes[i+2], true) ||
-                 ggml_cuda_q8_moe_shexp_t_try(*cuda_ctx, cgraph->nodes[i+5], cgraph->nodes[i+2], true))) {
-            return 5;
-        }
-        if (i >= 6 && i + 1 < cgraph->n_nodes &&
-                cgraph->nodes[i]->src[1] == cgraph->nodes[i-1] &&
-                cgraph->nodes[i+1]->src[1] == cgraph->nodes[i-4] &&
-                ggml_can_fuse_subgraph(cgraph, i, 2, ops_down, outputs_down, 2) &&
-                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, outputs_down, 2) &&
-                (ggml_cuda_q8_moe_shexp9_try(*cuda_ctx, cgraph->nodes[i], cgraph->nodes[i+1], false) ||
-                 ggml_cuda_q8_moe_shexp_t_try(*cuda_ctx, cgraph->nodes[i], cgraph->nodes[i+1], false))) {
-            return 1;
         }
     }
 #endif
@@ -7516,6 +7551,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         ggml_cuda_gdn_sublayer_prepare(*cuda_ctx, cgraph);
         ggml_cuda_mmid_compact_prepare(*cuda_ctx, cgraph);
         ggml_cuda_q4_moe_w39_prepare(*cuda_ctx, cgraph);
+        ggml_cuda_q4_moe_w40_prepare(*cuda_ctx, cgraph);
         ggml_cuda_q8_m1_preq_prepare(*cuda_ctx, cgraph);
     }
 

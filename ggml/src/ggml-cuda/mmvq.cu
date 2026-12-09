@@ -6264,6 +6264,7 @@ void ggml_cuda_mul_mat_vec_q(
 #if defined(GGML_USE_HIP)
         const int dev_fuse = ggml_cuda_get_device();
         GGML_ASSERT( !ids || dst->ne[2] == 1 ||
+            ggml_cuda_q4_moe_w40_eligible(src0, src1, ids, dst, fusion, ggml_cuda_info().devices[dev_fuse].cc) ||
             ggml_cuda_q4_moe_w39_eligible(src0, src1, ids, dst, fusion, ggml_cuda_info().devices[dev_fuse].cc) ||
             ggml_cuda_q8_moe_pair_fusion_eligible(src0, src1, ids, fusion) ||
             ggml_cuda_mmid_compact_wpr_fusion_applies(
@@ -6331,6 +6332,9 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
 #if defined(GGML_USE_HIP)
+    if (ids && ggml_cuda_q4_moe_w40_try(ctx, src0, src1, ids, dst, fusion)) {
+        return;
+    }
     const size_t w39_bytes = size_t(ne11 * ne12 * GGML_PAD(ne10, MATRIX_ROW_PADDING)) * sizeof(block_q8_1) / QK8_1;
     if (ctx.curr_stream_no == 0 && !ctx.w39_q8_buffers.empty() && w39_bytes <= ctx.w39_q8_bytes &&
             (dst->ne[2] == 1 || ctx.mmid_compact_buf) &&

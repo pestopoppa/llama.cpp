@@ -23,6 +23,7 @@
 #include "mmq-q8-m1.cuh"
 #include "mmq-q8-mf.cuh"
 #include "mmid.cuh"
+#include "quantize.cuh"
 #include "q8m1-gemv-plan.h"
 #include "qwen4-wave3b-plan.h"
 #include "unary.cuh"
@@ -400,8 +401,10 @@ q8m1_gemv(const char * __restrict__ W, const char * __restrict__ W_gate,
 bool ggml_cuda_shexp_w39_supported(const ggml_tensor * up, const ggml_tensor * gate,
         const ggml_tensor * glu, const ggml_tensor * down, int cc) {
 #if defined(GGML_USE_HIP)
-    static const bool enabled = q8m1_env_int("GGML_HIP_SHEXP_FUSE_W39", 1) == 1;
-    if (!enabled || !GGML_CUDA_CC_IS_CDNA2(cc) || !up || !gate || !glu || !down ||
+    // 0: off. 1 (default): T = 1 only, larger T belongs to shexp9 / shexp_t (Q8_0) and Wave 40 mode 3 (Q4_K). 2: T = 1..8.
+    static const int mode  = q8m1_env_int("GGML_HIP_SHEXP_FUSE_W39", 1);
+    const int64_t    max_t = mode == 1 ? 1 : mode == 2 ? 8 : 0;
+    if (max_t == 0 || !GGML_CUDA_CC_IS_CDNA2(cc) || !up || !gate || !glu || !down ||
             up->op != GGML_OP_MUL_MAT || gate->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU ||
             down->op != GGML_OP_MUL_MAT || down->src[1] != glu ||
             glu->src[0] != gate || glu->src[1] != up || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU ||
@@ -410,7 +413,7 @@ bool ggml_cuda_shexp_w39_supported(const ggml_tensor * up, const ggml_tensor * g
     }
     const auto * x = up->src[1];
     const int64_t T = x->ne[1];
-    if (T < 1 || T > 8 || x->ne[0] != 2048 || x->ne[2] != 1 || x->ne[3] != 1 ||
+    if (T < 1 || T > max_t || x->ne[0] != 2048 || x->ne[2] != 1 || x->ne[3] != 1 ||
             x->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 || gate->type != GGML_TYPE_F32 ||
             glu->type != GGML_TYPE_F32 || down->type != GGML_TYPE_F32 ||
             !ggml_is_contiguous(x) || !ggml_is_contiguous(glu) || !ggml_is_contiguous(down) ||
@@ -2876,3 +2879,5 @@ bool ggml_cuda_q8_moe_shexp_t_try(ggml_backend_cuda_context & ctx,
     return false;
 #endif
 }
+
+#include "q4k-moe-w40.cuh"

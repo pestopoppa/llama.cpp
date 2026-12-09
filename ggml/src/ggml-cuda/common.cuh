@@ -1559,6 +1559,7 @@ struct ggml_backend_cuda_context {
     void *              mmid_compact_buf        = nullptr;
     std::vector<void *> w39_q8_buffers;
     size_t              w39_q8_bytes = 0;
+    void *              w40_q8_buf   = nullptr; // one slice per stream, see ggml_cuda_q4_moe_w40_prepare
     const ggml_tensor * mmid_compact_key        = nullptr;
 
     // WAVE 26A (GGML_HIP_Q8_M1_PREQUANT=1): persistent 128 KiB device scratch buffer holding L2-hot pre-quantized

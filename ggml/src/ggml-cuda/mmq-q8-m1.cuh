@@ -7,6 +7,19 @@ bool ggml_cuda_shexp_w39_supported(const ggml_tensor * up, const ggml_tensor * g
 void ggml_cuda_shexp_w39(ggml_backend_cuda_context & ctx, const ggml_tensor * up,
     const ggml_tensor * gate, ggml_tensor * glu, ggml_tensor * down);
 
+// Wave 40 Q4_K routed MoE, 2..8 tokens (GGML_HIP_Q4_MOE_W40, default 3, 0 = off). See q4k-moe-w40.cuh.
+int  ggml_cuda_q4_moe_w40_mode();
+void ggml_cuda_q4_moe_w40_prepare(ggml_backend_cuda_context & ctx, const ggml_cgraph * graph);
+bool ggml_cuda_q4_moe_w40_eligible(
+    const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * ids, const ggml_tensor * dst,
+    const ggml_cuda_mm_fusion_args_host * fusion, int cc);
+bool ggml_cuda_q4_moe_w40_try(
+    ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * ids,
+    ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion);
+// Mode 3: routed Q4_K + shared Q8_0 expert in one launch.
+bool ggml_cuda_q4_moe_w40_shexp_allows_t(int64_t n_tokens);
+bool ggml_cuda_q4_moe_w40_shexp_try(ggml_backend_cuda_context & ctx, ggml_tensor * routed, ggml_tensor * shared, bool up);
+
 // Q8-BW-HYBRID-M1-MF6: returns true when M==1 q8m1_gemv should dispatch ahead of Q8_MF
 // (GGML_HIP_Q8_M1_BEFORE_MF=1 default ON unless GGML_HIP_Q8_M1_OPT=0; =0 restores C27-r4 order).
 bool ggml_cuda_q8_m1_before_mf_enabled();
