@@ -3320,8 +3320,15 @@ private:
                     }
                 }
 
-                if (!skip_load && !ret->prompt_load(*prompt_cache, task.tokens)) {
+                while (!skip_load && !ret->prompt_load(*prompt_cache, task.tokens)) {
                     ret->prompt_clear();
+
+                    // Each retry releases one other idle sequence in the unified pool.
+                    // The save can change the RAM cache, so reselect the entry on retry.
+                    if (!try_clear_idle_slots(ret)) {
+                        break;
+                    }
+                    SRV_TRC("%s", "retrying prompt cache restore after idle pressure purge\n");
                 }
 #ifdef LLAMA_LB7_PROBES
                 const int64_t lb7p_t_loaded = ggml_time_us();
@@ -3351,9 +3358,7 @@ private:
     // return true if at least one slot has been cleared
     // TODO: improve logic
     //       - smarter decision which slot to clear (LRU or longest prompt?)
-    //       - move slot to level 2 cache instead of removing?
-    //       - instead of purging, try to store and resume later?
-    bool try_clear_idle_slots() {
+    bool try_clear_idle_slots(const server_slot * restoring = nullptr) {
         bool res = false;
 
         if (!params_base.kv_unified) {
@@ -3361,11 +3366,20 @@ private:
         }
 
         for (auto & slot : slots) {
-            if (slot.is_processing()) {
+            if (&slot == restoring || slot.is_processing()) {
                 continue;
             }
 
             if (slot.prompt.n_tokens() > 0) {
+                if (prompt_cache) {
+                    const int64_t t_start = ggml_time_us();
+                    const bool saved = slot.prompt_save(*prompt_cache);
+                    if (saved) {
+                        prompt_cache->update();
+                    }
+                    SRV_TRC("idle pressure save: slot = %d, tokens = %zu, saved = %d, elapsed = %.2f ms\n",
+                            slot.id, slot.prompt.tokens.size(), saved, (ggml_time_us() - t_start) / 1000.0);
+                }
                 SRV_WRN("purging slot %d with %zu tokens\n", slot.id, slot.prompt.tokens.size());
 
                 slot.prompt_clear();
