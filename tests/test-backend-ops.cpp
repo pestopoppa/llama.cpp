@@ -6516,6 +6516,7 @@ struct test_dsv4_hc_pre : public test_dsv4_hc {
 struct test_dsv4_hc_post : public test_dsv4_hc {
     const int64_t n_embd;
     const int64_t n_tokens;
+    const int gate_prescaled; // 0: the graph computes the gate as scale(sigmoid(mixes)), which a backend can fuse
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -6523,11 +6524,13 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     }
 
     std::string vars() override {
-        return VARS_TO_STR2(n_embd, n_tokens);
+        return VARS_TO_STR3(n_embd, n_tokens, gate_prescaled);
     }
 
-    test_dsv4_hc_post(int64_t n_embd = 31, int64_t n_tokens = 17)
-        : n_embd(n_embd), n_tokens(n_tokens) {}
+    test_dsv4_hc_post(int64_t n_embd = 31, int64_t n_tokens = 17, int gate_prescaled = 1)
+        : n_embd(n_embd), n_tokens(n_tokens), gate_prescaled(gate_prescaled) {}
+
+    bool run_whole_graph() override { return gate_prescaled == 0; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
@@ -6537,7 +6540,10 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
         ggml_set_name(residual, "residual");
 
         ggml_tensor * post = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, n_tokens);
-        ggml_set_name(post, "post");
+        ggml_set_name(post, gate_prescaled ? "post" : "mixes");
+        if (!gate_prescaled) {
+            post = ggml_scale(ctx, ggml_sigmoid(ctx, post), 2.0f);
+        }
 
         ggml_tensor * comb = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hc, hc, n_tokens);
         ggml_set_name(comb, "comb");
@@ -8208,6 +8214,33 @@ struct test_mul_mat_id_swiglu : public test_mul_mat_id_fusion {
         ggml_tensor * x = ggml_new_tensor_3d(ctx, type_b, k, 1, n);
         ggml_tensor * up = ggml_mul_mat_id(ctx, up_w, x, ids);
         ggml_tensor * gate = ggml_mul_mat_id(ctx, gate_w, x, ids);
+        return ggml_swiglu_split(ctx, gate, up);
+    }
+};
+
+// DeepSeek V4 MoE: swiglu(clamp(gate, -inf, limit), clamp(up, -limit, limit))
+struct test_mul_mat_id_swiglu_clamp : public test_mul_mat_id_fusion {
+    const float limit;
+    const bool symmetric; // false: up is clamped to [-limit/2, limit], which must not be fused
+
+    std::string vars() override {
+        return test_mul_mat_id_fusion::vars() + "," + VARS_TO_STR2(limit, symmetric);
+    }
+
+    test_mul_mat_id_swiglu_clamp(ggml_type type, int64_t n, int64_t k, float limit, bool symmetric)
+        : test_mul_mat_id_fusion(type, GGML_TYPE_F32, 8, 6, true, 256, n, k, 2), limit(limit), symmetric(symmetric) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * up_w   = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
+        ggml_tensor * gate_w = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
+        ggml_set_name(ids, "ids");
+        ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, type_b, k, 1, n);
+        ggml_tensor * up   = ggml_mul_mat_id(ctx, up_w, x, ids);
+        ggml_tensor * gate = ggml_mul_mat_id(ctx, gate_w, x, ids);
+        up   = ggml_clamp(ctx, up, symmetric ? -limit : -0.5f*limit, limit);
+        gate = ggml_clamp(ctx, gate, -INFINITY, limit);
         return ggml_swiglu_split(ctx, gate, up);
     }
 };
@@ -14290,6 +14323,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post(1, 1));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17));
     test_cases.emplace_back(new test_dsv4_hc_post(128, 257));
+    test_cases.emplace_back(new test_dsv4_hc_post(1, 1, 0));
+    test_cases.emplace_back(new test_dsv4_hc_post(31, 17, 0));
+    test_cases.emplace_back(new test_dsv4_hc_post(128, 257, 0));
+    test_cases.emplace_back(new test_dsv4_hc_post(4096, 21, 0));
+
+    for (ggml_type type : {GGML_TYPE_MXFP4, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0}) {
+        for (int64_t k : {256, 1024}) {
+            for (int64_t n : {1, 3}) {
+                for (bool symmetric : {true, false}) {
+                    test_cases.emplace_back(new test_mul_mat_id_swiglu_clamp(type, n, k, 2.0f, symmetric));
+                }
+            }
+        }
+    }
 
     // glu ops
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {

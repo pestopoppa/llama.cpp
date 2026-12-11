@@ -48,6 +48,9 @@ public:
     //    returns no slots if the layer does not read its experts from the cache for this ubatch
     llama_moe_cache_lookup build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const;
 
+    // Schedule independent GPU work after the cache lookup and before the CPU merge.
+    void set_parallel_ffn(ggml_tensor * tensor) const;
+
     // 2. the experts of a layer with slots, from the cache and from the host experts: [n_embd, n_expert_used, n_tokens]
     // calls build synchronously; does not retain user_data
     ggml_tensor * build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,

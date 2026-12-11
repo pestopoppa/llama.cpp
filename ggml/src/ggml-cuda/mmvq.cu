@@ -88,7 +88,7 @@ bool ggml_cuda_q4_moe_w39_eligible(
             !ggml_is_contiguous(w) || !ggml_is_contiguous(dst) || x->nb[0] != sizeof(float) ||
             ids->nb[0] != sizeof(int32_t)) { return false; }
     return !fusion || (fusion->gate && fusion->glu_op == GGML_GLU_OP_SWIGLU &&
-        !fusion->x_bias && !fusion->gate_bias && !fusion->x_scale && !fusion->gate_scale &&
+        !fusion->x_bias && !fusion->gate_bias && !fusion->x_scale && !fusion->gate_scale && fusion->clamp_limit == 0.0f &&
         fusion->gate->type == w->type && ggml_are_same_shape(fusion->gate, w) &&
         ggml_are_same_stride(fusion->gate, w));
 }
@@ -1374,6 +1374,16 @@ static __global__ void mul_mat_vec_q8_0_w33s(
 }
 #endif // GGML_USE_HIP
 
+// SwiGLU of one row. limit > 0: the gate is capped at limit and up is clamped to [-limit, limit] first.
+// The gate comparison keeps a NaN gate a NaN, as the unfused chain does.
+static __device__ __forceinline__ float mmvq_swiglu(float up, float gate, const float limit) {
+    if (limit > 0.0f) {
+        gate = gate > limit ? limit : gate;
+        up   = fminf(fmaxf(up, -limit), limit);
+    }
+    return up * ggml_cuda_op_silu_single(gate);
+}
+
 template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, int ncols_x_fixed = 0,
           bool gate_only_swiglu = false, bool bias_only = false, bool eight_warp_q8_cdna2 = false>
 __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), ncols_x_fixed == 1536, eight_warp_q8_cdna2)*ggml_cuda_get_physical_warp_size(), 1)
@@ -1872,7 +1882,7 @@ static __global__ void mul_mat_vec_q(
                 if constexpr (bias_only) {
                     result += x_biases[j];
                 } else if constexpr (gate_only_swiglu) {
-                    result *= ggml_cuda_op_silu_single(tmp_gate[j][i][0]);
+                    result = mmvq_swiglu(result, tmp_gate[j][i][0], fusion.clamp_limit);
                 } else if constexpr (has_fusion) {
                     if constexpr (type == GGML_TYPE_NVFP4) {
                         result *= x_scales;
@@ -1895,7 +1905,7 @@ static __global__ void mul_mat_vec_q(
                         }
                         switch (active_glu) {
                             case GGML_GLU_OP_SWIGLU:
-                                result *= ggml_cuda_op_silu_single(gate_value);
+                                result = mmvq_swiglu(result, gate_value, fusion.clamp_limit);
                                 break;
                             case GGML_GLU_OP_GEGLU:
                                 result *= ggml_cuda_op_gelu_single(gate_value);
@@ -2141,7 +2151,8 @@ static __global__ void mul_mat_vec_q_lowquant_wpr(
         const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
         const uint3 channel_ratio, const uint32_t stride_channel_x, const uint32_t stride_channel_y,
         const uint32_t stride_channel_dst, const uint3 sample_ratio,
-        const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst) {
+        const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
+        const float clamp_limit) {
     static_assert(c_ncols_dst == 1, "mul_mat_vec_q_lowquant_wpr is specialized for ncols_dst == 1");
     static_assert(c_rpw == 1 || c_rpw == 2, "c_rpw must be 1 or 2 to stay <= 64 VGPR (8 w/s on gfx90a)");
     static_assert(!c_gate_swiglu || c_rpw == 1, "c_gate_swiglu uses c_rpw == 1 for 8 w/s occupancy");
@@ -2325,7 +2336,7 @@ static __global__ void mul_mat_vec_q_lowquant_wpr(
         const float val  = warp_reduce_sum<warp_size, true>(tmp[0]);
         const float gate = warp_reduce_sum<warp_size, true>(tmp_gate);
         if (threadIdx.x == 0) {
-            dst[0] = val * ggml_cuda_op_silu_single(gate);
+            dst[0] = mmvq_swiglu(val, gate, clamp_limit);
         }
     } else {
 #pragma unroll
@@ -2338,12 +2349,12 @@ static __global__ void mul_mat_vec_q_lowquant_wpr(
     }
     GGML_UNUSED_VARS(stride_col_y, stride_col_dst);
     if constexpr (!c_gate_swiglu) {
-        GGML_UNUSED_VARS(vgate);
+        GGML_UNUSED_VARS(vgate, clamp_limit);
     }
 #else
     GGML_UNUSED_VARS(vx_ptr, vy_ptr, ids_ptr, vgate_ptr, dst_ptr, ncols_x, nrows_x, nchannels_y,
         stride_row_x, stride_col_y, stride_col_dst, channel_ratio, stride_channel_x, stride_channel_y,
-        stride_channel_dst, sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst);
+        stride_channel_dst, sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, clamp_limit);
     NO_DEVICE_CODE;
 #endif // defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
 }
@@ -5700,7 +5711,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                                 vx, vy, ids, nullptr, dst, ncols_x, nrows_x, nchannels_y_fd,
                                 stride_row_x, stride_col_y, stride_col_dst, channel_ratio_fd,
                                 stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
-                                stride_sample_x, stride_sample_y, stride_sample_dst);
+                                stride_sample_x, stride_sample_y, stride_sample_dst, 0.0f);
                             return;
                         } else {
                             if constexpr (!lds_8kb) {
@@ -5713,7 +5724,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                                     vx, vy, ids, nullptr, dst, ncols_x, nrows_x, nchannels_y_fd,
                                     stride_row_x, stride_col_y, stride_col_dst, channel_ratio_fd,
                                     stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
-                                    stride_sample_x, stride_sample_y, stride_sample_dst);
+                                    stride_sample_x, stride_sample_y, stride_sample_dst, 0.0f);
                                 return;
                             }
                         }
@@ -5731,7 +5742,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                             vx, vy, ids, fusion.gate, dst, ncols_x, nrows_x, nchannels_y_fd,
                             stride_row_x, stride_col_y, stride_col_dst, channel_ratio_fd,
                             stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
-                            stride_sample_x, stride_sample_y, stride_sample_dst);
+                            stride_sample_x, stride_sample_y, stride_sample_dst, fusion.clamp_limit);
                         return;
                     }
                 }
@@ -6421,6 +6432,10 @@ void ggml_cuda_mul_mat_vec_q(
             fusion_local.gate_scale = fusion->gate_scale->data;
         }
         fusion_local.glu_op = fusion->glu_op;
+        // only mul_mat_vec_q and mul_mat_vec_q_lowquant_wpr at ncols_dst == 1 implement the clamps
+        GGML_ASSERT(fusion->clamp_limit == 0.0f || (fusion->clamp_limit > 0.0f && fusion->gate &&
+            fusion->glu_op == GGML_GLU_OP_SWIGLU && (!ids || dst->ne[2] == 1)));
+        fusion_local.clamp_limit = fusion->clamp_limit;
     }
 
     // If src0 (or fused gate) is a temporary compute buffer, clear any potential padding.

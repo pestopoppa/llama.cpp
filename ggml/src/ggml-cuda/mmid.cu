@@ -329,7 +329,7 @@ bool ggml_cuda_mmid_compact_wpr_fusion_applies(
         const int warp_size) {
 #if defined(GGML_USE_HIP)
     if (cc != GGML_CUDA_CC_CDNA2 || warp_size != 64 ||
-        src0 == nullptr || src1 == nullptr || dst == nullptr || fusion == nullptr) {
+        src0 == nullptr || src1 == nullptr || dst == nullptr || fusion == nullptr || fusion->clamp_limit != 0.0f) {
         return false;
     }
     if (src0->type == GGML_TYPE_NVFP4 && !ggml_cuda_mmid_nvfp4_wpr_enabled()) {

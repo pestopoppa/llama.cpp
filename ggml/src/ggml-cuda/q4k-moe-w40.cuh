@@ -603,7 +603,7 @@ bool ggml_cuda_q4_moe_w40_eligible(
         return false;
     }
     return !fusion || (fusion->gate && weight_ok(fusion->gate) && fusion->glu_op == GGML_GLU_OP_SWIGLU &&
-        !fusion->x_bias && !fusion->gate_bias && !fusion->x_scale && !fusion->gate_scale);
+        !fusion->x_bias && !fusion->gate_bias && !fusion->x_scale && !fusion->gate_scale && fusion->clamp_limit == 0.0f);
 #else
     GGML_UNUSED_VARS(w, x, ids, dst, fusion, cc);
     return false;

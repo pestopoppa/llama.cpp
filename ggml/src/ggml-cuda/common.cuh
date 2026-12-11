@@ -1548,6 +1548,9 @@ struct ggml_backend_cuda_context {
 
     // Graph-local HC producers: false until rocBLAS actually writes packed BF16 into the F32 allocation.
     std::unordered_map<const ggml_tensor *, bool> hc_bf16_seams;
+    // SIGMOID -> SCALE nodes elided into a later DSV4_HC_POST, keyed by the SCALE node. Cleared for each graph.
+    struct hc_post_gate { const ggml_tensor * x; float scale; float bias; };
+    std::unordered_map<const ggml_tensor *, hc_post_gate> hc_post_gates;
 
     // C8-5-H20: persistent f16 copy of the last cuBLAS src1 (activation) so consecutive GEMMs that
     // share one input (gate/up, q/k/v, GDN in-projections) convert it once. GGML_HIP_H20_REUSE=0 disables.
@@ -1730,6 +1733,7 @@ struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * x_scale = nullptr;
     const ggml_tensor * gate_scale = nullptr;
     ggml_glu_op glu_op;
+    float clamp_limit = 0.0f; // > 0: SwiGLU of min(gate, limit) and clamp(up, -limit, limit)
 };
 struct ggml_cuda_mm_fusion_args_device {
     const void * x_bias = nullptr;
@@ -1738,6 +1742,7 @@ struct ggml_cuda_mm_fusion_args_device {
     const void * x_scale = nullptr;
     const void * gate_scale = nullptr;
     ggml_glu_op glu_op;
+    float clamp_limit = 0.0f;
 };
 
 struct ggml_cuda_kernel_launch_params {

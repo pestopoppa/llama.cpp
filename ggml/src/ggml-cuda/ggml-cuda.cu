@@ -898,8 +898,8 @@ static bool ggml_cuda_staged_h2d_enabled() {
 }
 
 struct ggml_cuda_staged_h2d_dev {
-    static constexpr size_t RING_BYTES      = 512 * 1024;
-    static constexpr size_t MAX_STAGE_BYTES = 64 * 1024;
+    static constexpr size_t RING_BYTES      = 2 * 1024 * 1024;
+    static constexpr size_t MAX_STAGE_BYTES = 256 * 1024;
     static constexpr size_t MOE_RING_BYTES  = 8 * 1024 * 1024;
 
     std::mutex   mtx;
@@ -2080,7 +2080,9 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
                                           const ggml_tensor * ffn_up_bias = nullptr,
                                           const ggml_tensor * ffn_gate_bias = nullptr,
                                           const ggml_tensor * ffn_up_scale = nullptr,
-                                          const ggml_tensor * ffn_gate_scale = nullptr) {
+                                          const ggml_tensor * ffn_gate_scale = nullptr,
+                                          const ggml_tensor * ffn_up_clamp = nullptr,
+                                          const ggml_tensor * ffn_gate_clamp = nullptr) {
     // CAFE-7 (opt-in): keep exact MXFP4 matmuls on the unfused direct-packed parity kernel
     if (ggml_cuda_cafe7_mxfp4_exact_applies(ffn_up->src[0], ffn_up->src[1],
             ffn_up->op == GGML_OP_MUL_MAT_ID ? ffn_up->src[2] : nullptr, ffn_up) ||
@@ -2116,7 +2118,16 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
     const ggml_tensor * ffn_up_out        = has_bias ? ffn_up_bias     : ffn_up_bias_src;
     const ggml_tensor * ffn_gate_out      = has_bias ? ffn_gate_bias   : ffn_gate_bias_src;
 
-    if (glu->src[0] != ffn_gate_out || glu->src[1] != ffn_up_out) {
+    if ((ffn_up_clamp != nullptr) != (ffn_gate_clamp != nullptr)) {
+        return false;
+    }
+    if (ffn_up_clamp && (ffn_up_clamp->op != GGML_OP_CLAMP || ffn_gate_clamp->op != GGML_OP_CLAMP ||
+            ffn_up_clamp->src[0] != ffn_up_out || ffn_gate_clamp->src[0] != ffn_gate_out)) {
+        return false;
+    }
+
+    if (glu->src[0] != (ffn_gate_clamp ? ffn_gate_clamp : ffn_gate_out) ||
+        glu->src[1] != (ffn_up_clamp   ? ffn_up_clamp   : ffn_up_out)) {
         return false;
     }
 
@@ -5343,6 +5354,121 @@ static bool ggml_cuda_shexp9_match_down(const ggml_cgraph * cgraph, const int i)
 }
 #endif
 
+// GGML_HIP_MMID_CLAMP_FUSE (default 1): MUL_MAT_ID gate+up, CLAMP(gate, -inf, limit), CLAMP(up, -limit, limit),
+// SWIGLU (DeepSeek V4/V4.1 MoE) as one fused MMVQ. Single token only: ggml_cuda_should_fuse_mul_mat_vec_q accepts
+// more tokens only for kernels that all reject clamp_limit.
+static bool ggml_cuda_try_mmid_clamp_swiglu(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_HIP_MMID_CLAMP_FUSE");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    if (!enabled || cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID || i + 5 > cgraph->n_nodes) {
+        return false;
+    }
+
+    static const ggml_op ops[2][5] = {
+        { GGML_OP_MUL_MAT_ID, GGML_OP_CLAMP,      GGML_OP_MUL_MAT_ID, GGML_OP_CLAMP, GGML_OP_GLU },
+        { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_CLAMP,      GGML_OP_CLAMP, GGML_OP_GLU },
+    };
+    const int out_nodes[] = { i + 4 };
+    if ((!ggml_can_fuse_subgraph(cgraph, i, 5, ops[0], out_nodes, 1) &&
+         !ggml_can_fuse_subgraph(cgraph, i, 5, ops[1], out_nodes, 1)) ||
+            !ggml_cuda_check_fusion_memory_ranges(cgraph, i, 5, out_nodes, 1)) {
+        return false;
+    }
+
+    // every elided node is used inside these five nodes only, so the sources below are the matched nodes
+    ggml_tensor * glu    = cgraph->nodes[i + 4];
+    ggml_tensor * gate_c = glu->src[0];
+    ggml_tensor * up_c   = glu->src[1];
+    if (!gate_c || !up_c || gate_c == up_c || gate_c->op != GGML_OP_CLAMP || up_c->op != GGML_OP_CLAMP ||
+            ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU) {
+        return false;
+    }
+    ggml_tensor * gate = gate_c->src[0];
+    ggml_tensor * up   = up_c->src[0];
+    auto matched = [&](const ggml_tensor * t) {
+        return std::find(cgraph->nodes + i, cgraph->nodes + i + 4, t) != cgraph->nodes + i + 4;
+    };
+    if (gate == up || !matched(gate) || !matched(up) || !matched(gate_c) || !matched(up_c) ||
+            !ggml_cuda_should_fuse_mul_mat(up, gate, glu, nullptr, nullptr, nullptr, nullptr, up_c, gate_c)) {
+        return false;
+    }
+
+    const float limit = ggml_get_op_params_f32(gate_c, 1);
+    if (!(limit > 0.0f) || limit == INFINITY || ggml_get_op_params_f32(gate_c, 0) != -INFINITY ||
+            ggml_get_op_params_f32(up_c, 0) != -limit || ggml_get_op_params_f32(up_c, 1) != limit) {
+        return false;
+    }
+
+    ggml_cuda_mm_fusion_args_host fusion_data{};
+    fusion_data.gate        = gate->src[0];
+    fusion_data.glu_op      = GGML_GLU_OP_SWIGLU;
+    fusion_data.clamp_limit = limit;
+    if (up->ne[2] != 1 || !ggml_is_quantized(up->src[0]->type) || !ggml_cuda_should_fuse_mul_mat_vec_q(up, &fusion_data)) {
+        return false;
+    }
+    ggml_cuda_mul_mat_vec_q(ctx, up->src[0], up->src[1], up->src[2], glu, &fusion_data);
+    return true;
+}
+
+// GGML_HIP_HC_POST_3OP (default 1): SIGMOID -> SCALE -> DSV4_HC_POST. Other nodes (DSV4_HC_COMB, a whole FFN) may sit
+// between SCALE and DSV4_HC_POST, so the sigmoid and scale are recorded in ctx.hc_post_gates, which
+// ggml_cuda_op_dsv4_hc_post reads. Without a usable DSV4_HC_POST in this graph (another split, or the gate memory gets
+// reused in between), SIGMOID + SCALE run as one kernel if the pair belongs to a DSV4 hyper-connection shape.
+// Call with i at SIGMOID. Returns true if SIGMOID and SCALE are done.
+static bool ggml_cuda_try_hc_post_3op(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i, const int n_nodes_full) {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_HIP_HC_POST_3OP");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    const ggml_tensor * sig = cgraph->nodes[i];
+    if (!enabled || sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID ||
+            !ctx.stream_context().concurrent_events.empty() ||
+            !ggml_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE })) {
+        return false;
+    }
+    ggml_tensor *       scale = cgraph->nodes[i + 1];
+    const ggml_tensor * x     = sig->src[0];
+    if (x->ne[0] != 4 || ggml_nrows(x) != x->ne[1] || !ggml_are_same_shape(x, scale) ||
+            x->type != GGML_TYPE_F32 || sig->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(x) || !ggml_is_contiguous(sig) || !ggml_is_contiguous(scale)) {
+        return false;
+    }
+    const float s = ggml_get_op_params_f32(scale, 0);
+    const float b = ggml_get_op_params_f32(scale, 1);
+
+    // In place, the live SCALE node keeps the gate input allocated until DSV4_HC_POST. A leaf has its own memory.
+    if ((x->data == scale->data || x->op == GGML_OP_NONE) && ggml_node_has_n_uses(cgraph, i + 1, 1)) {
+        for (int j = i + 2; j < n_nodes_full; ++j) {
+            const ggml_tensor * n = cgraph->nodes[j];
+            if (ggml_cuda_is_view_or_noop(n)) {
+                if (n->src[0] == scale || n->view_src == scale) {
+                    break;
+                }
+                continue;
+            }
+            // the gate input has to survive until DSV4_HC_POST has read it, so its output must not overlap either
+            if (ggml_cuda_tensors_overlap(n, x)) {
+                break;
+            }
+            if (n->op == GGML_OP_DSV4_HC_POST && n->src[2] == scale) {
+                if ((n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                    break;
+                }
+                ctx.hc_post_gates[scale] = { x, s, b };
+                return true;
+            }
+        }
+    }
+
+    if (x->data != scale->data && ggml_cuda_tensors_overlap(x, scale)) {
+        return false;
+    }
+    ggml_cuda_dsv4_hc_gate(ctx, x, scale, s, b);
+    return true;
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i, std::vector<bool> & nodes_fused) {
 
 
@@ -5350,6 +5476,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     static bool disable_fusion = getenv("GGML_CUDA_DISABLE_FUSION") != nullptr && std::atoi(getenv("GGML_CUDA_DISABLE_FUSION"));
     if (disable_fusion) {
         return 0;
+    }
+
+    if (ggml_cuda_try_hc_post_3op(*cuda_ctx, cgraph, i, (int) nodes_fused.size())) {
+        return 1;
     }
 
 #if defined(GGML_USE_HIP)
@@ -6755,6 +6885,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return fused_node_count - 1;
     }
 
+    if (ggml_cuda_try_mmid_clamp_swiglu(*cuda_ctx, cgraph, i)) {
+        return 4;
+    }
+
     fused_mul_mat_vec = false;
     fused_node_count  = 0;
 
@@ -7157,6 +7291,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             // AK-ASM-H13b: hyper-connection seam fusions (hc-fuse.cu). Single-stream graphs only.
             ggml_cuda_hc_plan hc_plan;
             cuda_ctx->hc_bf16_seams.clear();
+            cuda_ctx->hc_post_gates.clear();
             // C26-GDN-SUBLAYER: 10-op GDN decode/verify sub-layer fusion (gdn-sublayer.cu). Single-stream graphs only.
             ggml_cuda_gdn_sublayer_plan gdn_sl_plan;
             // EVL-02 INK2-FUSE: Inkling-2 fused micro-kernels + SITU (inkling2-fuse.cu). Single-stream graphs only.

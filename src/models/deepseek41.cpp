@@ -4,6 +4,7 @@
 #include "deepseek41-engram-gate.h"
 
 #include "llama-kv-cache-dsv4.h"
+#include "llama-moe-cache.h"
 
 #include "ggml-cpu.h"
 #include "gguf.h"
@@ -1802,14 +1803,17 @@ llama_model_deepseek41::graph::graph(const llama_model & model, const llm_graph_
         cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
 
-        // DS41F #35g-1: schedule GPU shared expert before CPU-offloaded routed MoE so MI210
-        // executes ffn_shexp concurrently with the CPU MoE split rather than serialized after it.
+        // Expand the shared expert after routing, while the CPU computes cache misses.
         ggml_tensor * ffn_shexp = build_ffn(cur,
                 layer.ffn_up_shexp, nullptr, nullptr,
                 layer.ffn_gate_shexp, nullptr, nullptr,
                 layer.ffn_down_shexp, nullptr, nullptr,
                 nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
         cb(ffn_shexp, "ffn_shexp", il);
+
+        if (moe_cache != nullptr) {
+            moe_cache->set_parallel_ffn(ffn_shexp);
+        }
 
         // SPEC.md 8. V4.1 has no token-hash routed layers, so there is no tid2eid branch.
         ggml_tensor * moe_out = build_moe_ffn(cur,
@@ -1823,6 +1827,9 @@ llama_model_deepseek41::graph::graph(const llama_model & model, const llm_graph_
                 hparams.expert_weights_scale,
                 (llama_expert_gating_func_type) hparams.expert_gating_func,
                 il);
+        if (moe_cache != nullptr) {
+            moe_cache->set_parallel_ffn(nullptr);
+        }
         cb(moe_out, "ffn_moe_out", il);
 
         cur = ggml_add(ctx0, moe_out, ffn_shexp);

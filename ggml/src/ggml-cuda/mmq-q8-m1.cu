@@ -487,7 +487,7 @@ bool ggml_cuda_q8_m1_opt_try(
     const ggml_tensor * gate   = nullptr;
     const ggml_tensor * x_bias = nullptr;
     if (fusion != nullptr) {
-        const bool any_other = fusion->gate_bias != nullptr ||
+        const bool any_other = fusion->gate_bias != nullptr || fusion->clamp_limit != 0.0f ||
                                fusion->x_scale != nullptr || fusion->gate_scale != nullptr;
         const bool has_x_bias = fusion->x_bias != nullptr;
         const bool bias_shape_ok = has_x_bias &&
@@ -1567,7 +1567,7 @@ static bool q8moe_check(
     sh.fused = false;
     if (fusion != nullptr) {
         if (fusion->x_bias != nullptr || fusion->gate_bias != nullptr ||
-                fusion->x_scale != nullptr || fusion->gate_scale != nullptr) {
+                fusion->x_scale != nullptr || fusion->gate_scale != nullptr || fusion->clamp_limit != 0.0f) {
             return false;
         }
         if (fusion->gate != nullptr) {

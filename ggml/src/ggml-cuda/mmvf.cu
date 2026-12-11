@@ -987,6 +987,7 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
     float         *  dst_d =       (float         *)  dst->data;
 
+    GGML_ASSERT(!fusion || fusion->clamp_limit == 0.0f);
     ggml_cuda_mm_fusion_args_device fusion_local{};
 
     if (fusion) {
