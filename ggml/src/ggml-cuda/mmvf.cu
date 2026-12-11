@@ -63,6 +63,72 @@ static __global__ void mul_mat_vec_f_cdna_m1_pair(
 #endif
 }
 
+// GGML_HIP_MMVF_CDNA_F16_M1 (default ON): CDNA2 F16 M=1 GEMV with F32 accumulation, one wave64 per output element, no LDS.
+// grid = [rows, channels, samples], so grouped projections (DS41F MLA wo_a: one src0/src1 channel per head group) are one
+// launch. Each lane reads 8 consecutive columns per step; U steps are loaded back-to-back, so ncols = 4096 costs 2 round
+// trips to memory with U = 4. Live registers at U = 4: 16 (x) + 32 (y) + addressing, inside the 64 VGPRs of __launch_bounds__(64, 8).
+template <int U>
+__launch_bounds__(64, 8)
+static __global__ void mul_mat_vec_f16_cdna_m1(
+        const half * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst, const int ncols, const int64_t stride_row,
+        const int64_t stride_channel_x, const int64_t stride_channel_y, const int64_t stride_channel_dst,
+        const int64_t stride_sample_x,  const int64_t stride_sample_y,  const int64_t stride_sample_dst) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+    const int64_t row     = blockIdx.x;
+    const int64_t channel = blockIdx.y;
+    const int64_t sample  = blockIdx.z;
+    const int     lane    = (int) threadIdx.x;
+
+    const uint4  * x8 = (const uint4  *) (x + sample*stride_sample_x + channel*stride_channel_x + row*stride_row);
+    const float4 * y4 = (const float4 *) (y + sample*stride_sample_y + channel*stride_channel_y);
+
+    const int n8 = ncols >> 3;
+
+    float sum = 0.0f;
+    auto mad8 = [&](const uint4 xv, const float4 y0, const float4 y1) {
+        const float2 h0 = __half22float2(*reinterpret_cast<const half2 *>(&xv.x));
+        const float2 h1 = __half22float2(*reinterpret_cast<const half2 *>(&xv.y));
+        const float2 h2 = __half22float2(*reinterpret_cast<const half2 *>(&xv.z));
+        const float2 h3 = __half22float2(*reinterpret_cast<const half2 *>(&xv.w));
+        sum = fmaf(h0.x, y0.x, fmaf(h0.y, y0.y, fmaf(h1.x, y0.z, fmaf(h1.y, y0.w, sum))));
+        sum = fmaf(h2.x, y1.x, fmaf(h2.y, y1.y, fmaf(h3.x, y1.z, fmaf(h3.y, y1.w, sum))));
+    };
+
+    int k0 = 0;
+    for (; k0 + 64*U <= n8; k0 += 64*U) {
+        uint4  xv[U];
+        float4 y0[U];
+        float4 y1[U];
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            const int k = k0 + 64*u + lane;
+            xv[u] = x8[k];
+            y0[u] = y4[2*k + 0];
+            y1[u] = y4[2*k + 1];
+        }
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            mad8(xv[u], y0[u], y1[u]);
+        }
+    }
+    for (; k0 < n8; k0 += 64) {
+        const int k = k0 + lane;
+        if (k < n8) {
+            mad8(x8[k], y4[2*k + 0], y4[2*k + 1]);
+        }
+    }
+
+    sum = warp_reduce_sum<64, true>(sum);
+    if (lane == 0) {
+        dst[sample*stride_sample_dst + channel*stride_channel_dst + row] = sum;
+    }
+#else
+    GGML_UNUSED_VARS(x, y, dst, ncols, stride_row, stride_channel_x, stride_channel_y, stride_channel_dst,
+        stride_sample_x, stride_sample_y, stride_sample_dst);
+    NO_DEVICE_CODE;
+#endif
+}
+
 // WAVE 6G (GGML_HIP_MMVF_WAVE6G, default ON): CDNA2 multi-column (ncols_dst = 2..8) GEMV.
 // Bit-exact mirror of mul_mat_vec_f<T, float, ncols_dst, 128> (no ids/fusion, 1 channel/sample): same thread->col2
 // mapping, same per-column FMA order, same 2-wave DPP reduce + LDS pair add. The generic loop issues one 8B x load +
@@ -1105,6 +1171,24 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
             }
             return;
         }
+    }
+    // F16 M=1 with any src0 precision hint and with grouped/batched channels and samples (ne2/ne3 equal or src0 broadcast).
+    static const bool cdna_f16_m1_en = []() {
+        const char * v = getenv("GGML_HIP_MMVF_CDNA_F16_M1");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    if (cdna_f16_m1_en && GGML_CUDA_CC_IS_CDNA2(cc) && src0->type == GGML_TYPE_F16 && ncols_dst == 1 &&
+        ids == nullptr && fusion == nullptr && ne00 <= INT32_MAX/2 &&
+        (ne02 == ne12 || ne02 == 1) && (ne03 == ne13 || ne03 == 1) &&
+        (ne00 & 7) == 0 && (s01 & 7) == 0 && (s02 & 7) == 0 && (s03 & 7) == 0 && (s12 & 3) == 0 && (s13 & 3) == 0 &&
+        (((uintptr_t) src0->data) & 15u) == 0 && (((uintptr_t) src1->data) & 15u) == 0) {
+        const dim3 grid((unsigned) ne01, (unsigned) ne12, (unsigned) ne13);
+        const dim3 block(64, 1, 1);
+        mul_mat_vec_f16_cdna_m1<4><<<grid, block, 0, ctx.stream()>>>(
+            (const half *) src0->data, src1_d, dst_d, (int) ne00, s01,
+            ne02 == 1 ? 0 : s02, s12, s2, ne03 == 1 ? 0 : s03, s13, s3);
+        CUDA_CHECK(cudaGetLastError());
+        return;
     }
     // WAVE 6G: CDNA2 ncols_dst = 2..8 (np>1 decode, MTP verify) -> batched-load bit-exact mirror of the
     // mul_mat_vec_f<T, float, ncols_dst, 128> instance the generic path would pick (block 128 iff ne00 > 128 on CDNA).

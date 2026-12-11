@@ -120,6 +120,7 @@ static void launch_fattn_vec(
 #include "fattn-wmma-f16.cuh"
 #include "fattn.cuh"
 #include "fattn-gqa-verify.cuh"
+#include "fattn-mla-d512.cuh"
 
 template <int DKQ, int DV, int ncols2>
 static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -543,6 +544,7 @@ enum best_fattn_kernel {
     BEST_FATTN_KERNEL_WMMA_F16 = 300,
     BEST_FATTN_KERNEL_MMA_F16  = 400,
     BEST_FATTN_KERNEL_GQA_VERIFY = 500, // AK-ASM-H10 (fattn-gqa-verify.cu), CDNA only
+    BEST_FATTN_KERNEL_MLA_D512 = 600, // fattn-mla-d512.cuh, CDNA2 only
 };
 
 static bool ggml_cuda_fattn_kv_type_supported(ggml_type type) {
@@ -611,6 +613,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_ex(const int device, co
     float logit_softcap = 0.0f;
     memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
     bool force_tile = false; // C6-HIP-FA-F16-HS
+
+    // D=512 q8_0 MLA/MQA decode (1..4 query rows), any n_kv, with or without mask. GGML_HIP_FA_MLA_D512=0 restores the selection below.
+    if (ggml_cuda_fattn_mla_d512_applies(device, dst)) {
+        return BEST_FATTN_KERNEL_MLA_D512;
+    }
 
     switch (K->ne[0]) {
         case  40:
@@ -968,6 +975,8 @@ static const char * ggml_cuda_fattn_kernel_stub_why(const int device, const best
             return nullptr;
         case BEST_FATTN_KERNEL_GQA_VERIFY:
             return nullptr; // ggml_cuda_fattn_gqa_verify_applicable already gates arch and shape
+        case BEST_FATTN_KERNEL_MLA_D512:
+            return nullptr; // ggml_cuda_fattn_mla_d512_applies already gates arch and shape
     }
     return "unknown kernel";
 }
@@ -1497,6 +1506,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             need_f16_V = V->type == GGML_TYPE_F32;
             break;
         case BEST_FATTN_KERNEL_GQA_VERIFY: // q8_0 dequantized in registers, no f16 copy
+        case BEST_FATTN_KERNEL_MLA_D512:
         case BEST_FATTN_KERNEL_NONE:
             break;
     }
@@ -1538,6 +1548,7 @@ static size_t ggml_cuda_fattn_rows_extra_end(const int device, ggml_cuda_fattn_r
             need_f16_V = p.V.type == GGML_TYPE_F32;
             break;
         case BEST_FATTN_KERNEL_GQA_VERIFY:
+        case BEST_FATTN_KERNEL_MLA_D512:
         case BEST_FATTN_KERNEL_NONE:
             break;
     }
@@ -1729,6 +1740,9 @@ static void ggml_cuda_flash_attn_ext_dense(ggml_backend_cuda_context & ctx, ggml
             break;
         case BEST_FATTN_KERNEL_GQA_VERIFY:
             ggml_cuda_fattn_gqa_verify(ctx, dst);
+            break;
+        case BEST_FATTN_KERNEL_MLA_D512:
+            ggml_cuda_flash_attn_ext_mla_d512(ctx, dst);
             break;
     }
 }
@@ -1975,6 +1989,9 @@ static bool ggml_cuda_fattn_rows_gather_run(ggml_backend_cuda_context & ctx, ggm
             break;
         case BEST_FATTN_KERNEL_GQA_VERIFY:
             ggml_cuda_fattn_gqa_verify(ctx, &p.dst);
+            break;
+        case BEST_FATTN_KERNEL_MLA_D512:
+            ggml_cuda_flash_attn_ext_mla_d512(ctx, &p.dst);
             break;
     }
     if (canary_armed) {

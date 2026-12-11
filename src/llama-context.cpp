@@ -3957,6 +3957,10 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         st.ids = ids;
     }
 
+    if (lctx->moe_cache && lctx->moe_cache->copy_experts_meta(backend, src, dst, st.used)) {
+        return true;
+    }
+
     // group consecutive experts and copy them together
     for (int64_t first = 0; first < n_expert; ) {
         if (!st.used[first]) {

@@ -253,13 +253,14 @@ static __global__ void ggml_cuda_ar_add_kernel(
 // Pipeline structure
 // ---------------------------------------------------------------------------
 
-// Number of slots in the event / arrival ring.  Two slots is sufficient:
-// lockstep guarantees the two GPUs are at most one AR (or chunk) apart, so
-// slot[N%2] is always safe to reuse -- peer has already consumed slot[N%2]
-// from AR N-2 by the time we get to AR N.  acquire_slot's
-// cudaEventSynchronize on ev.ker for both devices makes that consumption
-// explicit before we overwrite host_buf[slot] for the new AR.
-static constexpr int GGML_CUDA_AR_POOL_SIZE = 2;
+// Number of slots in the event / arrival ring.  Two slots are sufficient for
+// correctness: lockstep guarantees the two GPUs are at most one AR (or chunk)
+// apart, so the peer has already consumed slot[N%POOL] by the time we get to
+// AR N.  acquire_slot's cudaEventSynchronize on ev.ker for both devices makes
+// that consumption explicit before we overwrite host_buf[slot] for the new AR.
+// It also limits how many ARs the host can submit ahead of the GPUs, so use
+// more slots to keep the host from stalling on every AR.
+static constexpr int GGML_CUDA_AR_POOL_SIZE = 8;
 
 // Maximum chunk size (bytes per GPU) handled by one chunked kernel launch.
 // Larger tensors are reduced by issuing multiple chunked launches.
@@ -268,7 +269,7 @@ static constexpr size_t GGML_CUDA_AR_MAX_BYTES = 1024 * 1024; // 1 MB
 // Copy-engine path: largest tensor accepted on this path; sets host_large /
 // dev_tmp allocation size.
 #ifdef GGML_USE_HIP
-// Keep pinned memory small: 2 GPUs x (2 x 1 MB + 4 MB) = 12 MB per pipeline, and there is
+// Keep pinned memory small: 2 GPUs x (8 x 1 MB + 4 MB) = 24 MB per pipeline, and there is
 // one pipeline per llama context (e.g. target + draft).  copy_outer slices larger reductions.
 static constexpr size_t GGML_CUDA_AR_COPY_MAX_BYTES = 4 * 1024 * 1024; // 4 MB
 #else

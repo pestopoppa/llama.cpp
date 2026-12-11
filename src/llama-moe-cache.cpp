@@ -15,6 +15,17 @@
 #include <unordered_map>
 #include <vector>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+// Meta accessors used for direct shard transfers.
+extern "C" {
+GGML_API size_t ggml_backend_meta_n_backends(ggml_backend_t backend);
+GGML_API ggml_backend_t ggml_backend_meta_simple_backend(ggml_backend_t backend, size_t index);
+GGML_API ggml_tensor * ggml_backend_meta_buffer_simple_tensor(const ggml_tensor * tensor, size_t index);
+}
+
 namespace {
 
 // ClassLRU: one LRU list per frequency class, over the experts of a group of layers
@@ -322,12 +333,32 @@ static bool llama_moe_cache_is_host_weight(const ggml_tensor * t) {
 struct llama_moe_cache::impl {
     ggml_tensor * parallel_ffn = nullptr;
 
+    struct host_staging {
+        ggml_backend_buffer_ptr buffer;
+        std::vector<uint8_t> fallback;
+
+        uint8_t * resize(ggml_backend_t backend, size_t size) {
+            const auto buft = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
+            if (buft != nullptr && (!buffer || ggml_backend_buffer_get_size(buffer.get()) < size)) {
+                buffer.reset(ggml_backend_buft_alloc_buffer(buft, size));
+            }
+            if (buffer) {
+                return (uint8_t *) ggml_backend_buffer_get_base(buffer.get());
+            }
+            fallback.resize(size);
+            return fallback.data();
+        }
+    };
+
     // a GPU with its own budget and banks, it caches the layers assigned to it
     struct device {
         ggml_backend_t backend;
         ggml_backend_buffer_type_t buft;
         size_t host_bytes = 0; // host experts of the layers it caches
         double split = 0.0;    // share of the budget
+        std::vector<ggml_backend_t> simple_backends;
+        std::vector<size_t> simple_sizes;
+        std::vector<host_staging> staging;
 
         // banks and their views
         ggml_context_ptr ctx;
@@ -344,6 +375,9 @@ struct llama_moe_cache::impl {
         size_t host_bytes = 0;
         int32_t n_slots = 0;
         moe_cache_lru lru;
+        std::vector<ggml_backend_meta_split_state> splits;
+        std::vector<std::vector<ggml_tensor>> shards;
+        std::vector<std::vector<host_staging>> staging;
     };
 
     struct layer {
@@ -374,6 +408,7 @@ struct llama_moe_cache::impl {
 
     static constexpr int64_t max_batch = 32;
 
+    llama_meta_device_get_split_state_userdata split_ud;
     int32_t n_expert_used;
 
     stats stats_small; // up to 8 tokens per ubatch
@@ -407,24 +442,145 @@ struct llama_moe_cache::impl {
     // views used by copy_experts
     ggml_context_ptr ctx_views;
 
+    static ggml_tensor shard_shape(const ggml_tensor & tensor, const ggml_backend_meta_split_state & ss, size_t j, size_t n) {
+        GGML_ASSERT(ss.axis == GGML_BACKEND_SPLIT_AXIS_0 || ss.axis == GGML_BACKEND_SPLIT_AXIS_1);
+        ggml_tensor shard = tensor;
+        shard.ne[ss.axis] = 0;
+        for (size_t s = 0; s < ss.n_segments; ++s) {
+            if (ss.axis == GGML_BACKEND_SPLIT_AXIS_0) {
+                GGML_ASSERT(ss.ne[s*n + j] % ggml_blck_size(tensor.type) == 0);
+            }
+            shard.ne[ss.axis] += ss.ne[s*n + j]*ss.nr[s];
+        }
+        shard.nb[1] = ggml_row_size(shard.type, shard.ne[0]);
+        shard.nb[2] = shard.nb[1]*shard.ne[1];
+        shard.nb[3] = shard.nb[2]*shard.ne[2];
+        return shard;
+    }
+
+    // Staging is retained until the next synchronization of all simple backends.
+    static size_t upload_shards(device & d, const ggml_tensor * w, ggml_tensor * dst,
+            const ggml_backend_meta_split_state & ss, const std::vector<moe_cache_lru::fill> & pending,
+            std::vector<host_staging> & staging) {
+        if (pending.empty()) {
+            return 0;
+        }
+        GGML_ASSERT(ggml_is_contiguous(w));
+        const size_t n = d.simple_backends.size();
+        const bool direct = ss.axis == GGML_BACKEND_SPLIT_AXIS_1 && ss.n_segments == 1 && ss.nr[0] == 1;
+        const bool interleaved = ss.axis == GGML_BACKEND_SPLIT_AXIS_0 && n == 2 &&
+            ss.n_segments == 1 && ss.nr[0] == 1 && ss.ne[0] > 0 && ss.ne[1] > 0;
+        std::vector<ggml_tensor *> shards(n);
+        std::vector<uint8_t *> packed(n);
+        std::vector<const uint8_t *> data(n);
+        for (size_t j = 0; j < n; ++j) {
+            ggml_tensor * shard = ggml_backend_meta_buffer_simple_tensor(dst, j);
+            shards[j] = shard;
+            const ggml_tensor shape = shard_shape(*dst, ss, j, n);
+            GGML_ASSERT(ggml_are_same_shape(shard, &shape) && ggml_is_contiguous(shard));
+            const size_t expert_size = shard->nb[2];
+            GGML_ASSERT(expert_size == shape.nb[2]);
+            if (expert_size == 0) {
+                continue;
+            }
+            size_t row_start = 0;
+            if (direct) {
+                for (size_t k = 0; k < j; ++k) {
+                    row_start += ss.ne[k];
+                }
+            }
+            GGML_ASSERT(pending.size() <= SIZE_MAX/expert_size);
+            packed[j] = direct ? nullptr : staging[j].resize(d.simple_backends[j], pending.size()*expert_size);
+            data[j] = direct ? (const uint8_t *) w->data + row_start*w->nb[1] : packed[j];
+            if (!direct && !interleaved) {
+                size_t src_axis = 0;
+                size_t dst_axis = 0;
+                for (size_t s = 0; s < ss.n_segments; ++s) {
+                    for (size_t r = 0; r < ss.nr[s]; ++r) {
+                        for (size_t k = 0; k < n; ++k) {
+                            const int64_t count = ss.ne[s*n + k];
+                            if (k == j && count > 0) {
+                                const size_t chunk = ss.axis == GGML_BACKEND_SPLIT_AXIS_0 ? ggml_row_size(w->type, count) : count*w->nb[1];
+                                const size_t src_offset = ss.axis == GGML_BACKEND_SPLIT_AXIS_0 ? ggml_row_size(w->type, src_axis) : src_axis*w->nb[1];
+                                const size_t dst_offset = ss.axis == GGML_BACKEND_SPLIT_AXIS_0 ? ggml_row_size(w->type, dst_axis) : dst_axis*w->nb[1];
+                                const int64_t rows = ss.axis == GGML_BACKEND_SPLIT_AXIS_0 ? w->ne[1] : 1;
+                                for (size_t i = 0; i < pending.size(); ++i) {
+                                    const uint8_t * src = (const uint8_t *) w->data + pending[i].expert*w->nb[2] + src_offset;
+                                    uint8_t * out = packed[j] + i*expert_size + dst_offset;
+                                    for (int64_t row = 0; row < rows; ++row) {
+                                        memcpy(out + row*shard->nb[1], src + row*w->nb[1], chunk);
+                                    }
+                                }
+                                dst_axis += count;
+                            }
+                            src_axis += count;
+                        }
+                    }
+                }
+                GGML_ASSERT(src_axis == (size_t) w->ne[ss.axis] && dst_axis == (size_t) shard->ne[ss.axis]);
+            }
+        }
+        if (interleaved) {
+            const size_t chunk0 = shards[0]->nb[1];
+            const size_t chunk1 = shards[1]->nb[1];
+            GGML_ASSERT(ss.ne[0] + ss.ne[1] == w->ne[0]);
+            GGML_ASSERT(chunk0 + chunk1 == w->nb[1]);
+            const int64_t n_rows = w->ne[1];
+            for (size_t i = 0; i < pending.size(); ++i) {
+                const uint8_t * src = (const uint8_t *) w->data + pending[i].expert*w->nb[2];
+                uint8_t * out0 = packed[0] + i*shards[0]->nb[2];
+                uint8_t * out1 = packed[1] + i*shards[1]->nb[2];
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(std::min(8, omp_get_max_threads())) if(n_rows >= 512) schedule(static)
+#endif
+                for (int64_t row = 0; row < n_rows; ++row) {
+                    const uint8_t * in = src + row*w->nb[1];
+                    memcpy(out0 + row*chunk0, in, chunk0);
+                    memcpy(out1 + row*chunk1, in + chunk0, chunk1);
+                }
+            }
+        }
+        size_t bytes = 0;
+        for (size_t i = 0; i < pending.size(); ++i) {
+            for (size_t j = 0; j < n; ++j) {
+                ggml_tensor * shard = shards[j];
+                const size_t expert_size = shard->nb[2];
+                if (expert_size == 0) {
+                    continue;
+                }
+                const void * src = data[j] + (direct ? pending[i].expert*w->nb[2] : i*expert_size);
+                ggml_backend_tensor_set_async(d.simple_backends[j], shard, src, pending[i].slot*expert_size, expert_size);
+                bytes += expert_size;
+            }
+        }
+        return bytes;
+    }
+
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
-            n_expert_used(model.hparams.n_expert_used), layers(model.layers.size()), cpu_share(std::isfinite(cpu_share) ? std::clamp(cpu_share, 0.0f, 1.0f) : 0.0f) {
+            split_ud{0, &model}, n_expert_used(model.hparams.n_expert_used), layers(model.layers.size()), cpu_share(std::isfinite(cpu_share) ? std::clamp(cpu_share, 0.0f, 1.0f) : 0.0f) {
         if (const char * env = getenv("LLAMA_MOE_CACHE_PROFILE")) {
             profile = atoi(env) != 0;
         }
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
-            if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU || dev_type == GGML_BACKEND_DEVICE_TYPE_META) {
                 auto & d = devices.emplace_back();
                 d.backend = backends[i];
                 d.buft    = bufts[i];
+                if (dev_type == GGML_BACKEND_DEVICE_TYPE_META) {
+                    const size_t n = ggml_backend_meta_n_backends(d.backend);
+                    GGML_ASSERT(n > 0);
+                    split_ud.n_devices = n;
+                    for (size_t j = 0; j < n; ++j) {
+                        d.simple_backends.push_back(ggml_backend_meta_simple_backend(d.backend, j));
+                    }
+                    d.simple_sizes.resize(n, 0);
+                    d.staging.resize(n);
+                }
             }
         }
         if (devices.empty()) {
             throw std::runtime_error("MoE cache requires a GPU backend");
-        }
-        if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
-            throw std::runtime_error("MoE cache does not support tensor parallelism");
         }
         if (model.hparams.n_expert == 0 || n_expert_used == 0) {
             throw std::runtime_error("MoE cache requires a MoE model");
@@ -462,15 +618,39 @@ struct llama_moe_cache::impl {
         // with misses on the CPU, the n_zero slots after the cached ones stay zero: the device computes these misses as zero
         // one extra slot at the end, CUDA MMQ can read past the last expert
         n_zero = this->cpu_share > 0.0f ? std::min<int32_t>(n_expert_used, 64) : 0;
-        auto alloc_size = [&](const group & g, int32_t n_slots) {
-            const auto buft = devices[g.id].buft;
-            const size_t alignment = ggml_backend_buft_get_alignment(buft);
-            size_t res = 0;
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            group & g = groups[ig];
+            const device & d = devices[g.id];
+            if (d.simple_backends.empty()) {
+                continue;
+            }
             for (const ggml_tensor * t : g.ref) {
                 ggml_tensor bank = *t;
-                bank.ne[2] = n_slots + n_zero + 1;
-                bank.nb[3] = bank.nb[2]*bank.ne[2];
-                res += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, &bank), alignment);
+                ggml_format_name(&bank, "moe_cache.%zu.%s", ig, t->name);
+                g.splits.push_back(llama_meta_device_get_split_state(&bank, &split_ud));
+                const auto & ss = g.splits.back();
+                if (ss.axis != GGML_BACKEND_SPLIT_AXIS_0 && ss.axis != GGML_BACKEND_SPLIT_AXIS_1) {
+                    throw std::runtime_error("MoE cache requires expert shards along axis 0 or 1");
+                }
+                g.shards.emplace_back();
+                for (size_t j = 0; j < d.simple_backends.size(); ++j) {
+                    g.shards.back().push_back(shard_shape(bank, ss, j, d.simple_backends.size()));
+                }
+                g.staging.emplace_back(d.simple_backends.size());
+            }
+        }
+        auto alloc_size = [&](const group & g, int32_t n_slots) {
+            const device & d = devices[g.id];
+            size_t res = 0;
+            for (size_t ip = 0; ip < g.ref.size(); ++ip) {
+                const size_t n = d.simple_backends.empty() ? 1 : d.simple_backends.size();
+                for (size_t j = 0; j < n; ++j) {
+                    const auto buft = d.simple_backends.empty() ? d.buft : ggml_backend_get_default_buffer_type(d.simple_backends[j]);
+                    ggml_tensor bank = d.simple_backends.empty() ? *g.ref[ip] : g.shards[ip][j];
+                    bank.ne[2] = n_slots + n_zero + 1;
+                    bank.nb[3] = bank.nb[2]*bank.ne[2];
+                    res += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, &bank), ggml_backend_buft_get_alignment(buft));
+                }
             }
             return res;
         };
@@ -485,7 +665,9 @@ struct llama_moe_cache::impl {
                 continue;
             }
             ggml_backend_dev_t dev = ggml_backend_get_device(d.backend);
-            if (split_by_free) {
+            if (!d.simple_backends.empty()) {
+                d.split = 1.0;
+            } else if (split_by_free) {
                 size_t free;
                 size_t total;
                 ggml_backend_dev_memory(dev, &free, &total);
@@ -596,7 +778,17 @@ struct llama_moe_cache::impl {
                     buf_host_size += GGML_PAD(ggml_nbytes(l.cpu_map), alignment_host);
                 }
             }
-            devices[g.id].buf_size += alloc_size(g, g.n_slots);
+            device & d = devices[g.id];
+            d.buf_size += alloc_size(g, g.n_slots);
+            for (size_t ip = 0; ip < g.shards.size(); ++ip) {
+                for (size_t j = 0; j < d.simple_backends.size(); ++j) {
+                    ggml_tensor bank = g.shards[ip][j];
+                    bank.ne[2] = g.n_slots + n_zero + 1;
+                    bank.nb[3] = bank.nb[2]*bank.ne[2];
+                    const auto buft = ggml_backend_get_default_buffer_type(d.simple_backends[j]);
+                    d.simple_sizes[j] += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, &bank), ggml_backend_buft_get_alignment(buft));
+                }
+            }
         }
 
         if (no_alloc) {
@@ -625,6 +817,15 @@ struct llama_moe_cache::impl {
                 }
                 ggml_backend_buffer_clear(d.buf.get(), 0);
                 d.buf_size = ggml_backend_buffer_get_size(d.buf.get());
+                if (!d.simple_backends.empty()) {
+                    d.buf_size = 0;
+                    const ggml_tensor * bank = ggml_get_first_tensor(d.ctx.get());
+                    for (size_t j = 0; j < d.simple_backends.size(); ++j) {
+                        const ggml_tensor * shard = ggml_backend_meta_buffer_simple_tensor(bank, j);
+                        d.simple_sizes[j] = ggml_backend_buffer_get_size(shard->buffer);
+                        d.buf_size += d.simple_sizes[j];
+                    }
+                }
             }
             buf_host.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_host.get(), buft_host));
             if (!buf_host) {
@@ -703,8 +904,19 @@ struct llama_moe_cache::impl {
             for (const ggml_tensor * t : g.ref) {
                 u64(t->nb[2]);
             }
-            for (const ggml_tensor * t : g.ref) {
-                u64(ggml_backend_buft_get_alloc_size(d.buft, t) - ggml_nbytes(t));
+            for (size_t ip = 0; ip < g.ref.size(); ++ip) {
+                if (d.simple_backends.empty()) {
+                    const ggml_tensor * t = g.ref[ip];
+                    u64(ggml_backend_buft_get_alloc_size(d.buft, t) - ggml_nbytes(t));
+                } else {
+                    size_t padding = 0;
+                    for (size_t j = 0; j < d.simple_backends.size(); ++j) {
+                        const auto buft = ggml_backend_get_default_buffer_type(d.simple_backends[j]);
+                        const ggml_tensor & shard = g.shards[ip][j];
+                        padding += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, &shard), ggml_backend_buft_get_alignment(buft)) - ggml_nbytes(&shard);
+                    }
+                    u64(padding);
+                }
             }
         }
     }
@@ -787,17 +999,85 @@ struct llama_moe_cache::impl {
         }
 
         ggml_tensor * bank = g.banks[b.ip];
-        ggml_reset(ctx_views.get());
-        ggml_tensor * src_view = ggml_view_3d(ctx_views.get(), bank, bank->ne[0], bank->ne[1], n, bank->nb[1], bank->nb[2], slots[e]*bank->nb[2]);
-        ggml_tensor * dst_view = ggml_view_3d(ctx_views.get(), dst,  dst->ne[0],  dst->ne[1],  n, dst->nb[1],  dst->nb[2],  e*dst->nb[2]);
-        ggml_backend_view_init(src_view);
-        ggml_backend_view_init(dst_view);
-        ggml_backend_tensor_copy_async(backend, backend, src_view, dst_view);
+        const device & d = devices[g.id];
+        const size_t n_backends = d.simple_backends.empty() ? 1 : d.simple_backends.size();
+        for (size_t j = 0; j < n_backends; ++j) {
+            ggml_tensor * src = d.simple_backends.empty() ? bank : ggml_backend_meta_buffer_simple_tensor(bank, j);
+            ggml_tensor * out = d.simple_backends.empty() ? dst  : ggml_backend_meta_buffer_simple_tensor(dst,  j);
+            GGML_ASSERT(src->ne[0] == out->ne[0] && src->ne[1] == out->ne[1]);
+            if (src->nb[2] == 0) {
+                continue;
+            }
+            ggml_reset(ctx_views.get());
+            ggml_tensor * src_view = ggml_view_3d(ctx_views.get(), src, src->ne[0], src->ne[1], n, src->nb[1], src->nb[2], slots[e]*src->nb[2]);
+            ggml_tensor * dst_view = ggml_view_3d(ctx_views.get(), out, out->ne[0], out->ne[1], n, out->nb[1], out->nb[2], e*out->nb[2]);
+            ggml_backend_view_init(src_view);
+            ggml_backend_view_init(dst_view);
+            const auto simple = d.simple_backends.empty() ? backend : d.simple_backends[j];
+            ggml_backend_tensor_copy_async(simple, simple, src_view, dst_view);
+        }
 
         stats_copy.hits  += n;
-        stats_copy.bytes += ggml_nbytes(src_view);
+        stats_copy.bytes += n*bank->nb[2];
 
         return n;
+    }
+
+    bool copy_experts_meta(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, const std::vector<bool> & used) {
+        const auto it_dev = std::find_if(devices.begin(), devices.end(), [&](const device & d) { return d.backend == backend; });
+        if (it_dev == devices.end() || it_dev->simple_backends.empty()) {
+            return false;
+        }
+        device & d = *it_dev;
+        ggml_backend_synchronize(backend);
+        GGML_ASSERT(used.size() == (size_t) w->ne[2]);
+        bool mirrored = true;
+        for (size_t j = 0; j < d.simple_backends.size(); ++j) {
+            const ggml_tensor * shard = ggml_backend_meta_buffer_simple_tensor(dst, j);
+            mirrored &= shard->ne[0] == w->ne[0] && shard->ne[1] == w->ne[1];
+        }
+        static const uint8_t padding[512] = {};
+        for (size_t j = 0; j < d.simple_backends.size(); ++j) {
+            ggml_tensor * shard = ggml_backend_meta_buffer_simple_tensor(dst, j);
+            for (int64_t e = 0; e + 1 < w->ne[2]; ++e) {
+                if (used[e] && !used[e + 1] && shard->nb[2] > 0) {
+                    ggml_backend_tensor_set_async(d.simple_backends[j], shard, padding, (e + 1)*shard->nb[2], std::min<size_t>(sizeof(padding), shard->nb[2]));
+                }
+            }
+        }
+        std::vector<moe_cache_lru::fill> pending;
+        for (int64_t e = 0; e < w->ne[2];) {
+            if (!used[e]) {
+                ++e;
+                continue;
+            }
+            int64_t last = e;
+            while (last + 1 < w->ne[2] && used[last + 1]) {
+                ++last;
+            }
+            while (e <= last) {
+                const int64_t n = mirrored ? 0 : copy_experts(backend, w, dst, e, last);
+                if (n > 0) {
+                    e += n;
+                } else {
+                    pending.push_back({ (int32_t) e, (int32_t) e });
+                    ++e;
+                }
+            }
+        }
+        if (mirrored) {
+            for (size_t j = 0; j < d.simple_backends.size(); ++j) {
+                ggml_tensor * shard = ggml_backend_meta_buffer_simple_tensor(dst, j);
+                for (const auto & f : pending) {
+                    ggml_backend_tensor_set_async(d.simple_backends[j], shard, (const uint8_t *) w->data + f.expert*w->nb[2], f.slot*shard->nb[2], w->nb[2]);
+                }
+            }
+        } else {
+            const auto it = bindings.find(w);
+            const auto ss = it == bindings.end() ? llama_meta_device_get_split_state(w, &split_ud) : groups[layers[it->second.il].ig].splits[it->second.ip];
+            upload_shards(d, w, dst, ss, pending, d.staging);
+        }
+        return true;
     }
 
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
@@ -841,7 +1121,12 @@ struct llama_moe_cache::impl {
         const int64_t n_tokens = ggml_nelements(sel)/n_used;
 
         ids.resize(ggml_nelements(sel));
-        ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
+        const device & d = devices[g.id];
+        if (d.simple_backends.empty()) {
+            ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
+        } else {
+            ggml_backend_tensor_get_async(d.simple_backends[0], ggml_backend_meta_buffer_simple_tensor(sel, 0), ids.data(), 0, ggml_nbytes(sel));
+        }
         ggml_backend_synchronize(backend);
 
         if (trace != nullptr) {
@@ -879,6 +1164,10 @@ struct llama_moe_cache::impl {
             const ggml_tensor * w    = l.experts[ip];
             ggml_tensor       * bank = g.banks[ip];
             const size_t expert_size = w->nb[2];
+            if (!devices[g.id].simple_backends.empty()) {
+                bytes += upload_shards(devices[g.id], w, bank, g.splits[ip], fills, g.staging[ip]);
+                continue;
+            }
             for (size_t i = 0; i < fills.size();) {
                 size_t n = 1;
                 while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
@@ -905,7 +1194,13 @@ struct llama_moe_cache::impl {
         }
 
         // the next copy synchronizes the backend before it changes the slot map again
-        ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
+        if (d.simple_backends.empty()) {
+            ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
+        } else {
+            for (size_t j = 0; j < d.simple_backends.size(); ++j) {
+                ggml_backend_tensor_set_async(d.simple_backends[j], ggml_backend_meta_buffer_simple_tensor(dst, j), l.slot_map->data, 0, ggml_nbytes(l.slot_map));
+            }
+        }
 
         return true;
     }
@@ -1017,6 +1312,10 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
             ggml_build_forward_expand(g.gf, pimpl->parallel_ffn);
         }
         experts = ggml_add(g.ctx0, experts, build(cur, selected_experts, lookup.cpu_ids, false, user_data));
+        if (!pimpl->devices[pimpl->groups[pimpl->layers[lookup.il].ig].id].simple_backends.empty()) {
+            // Merge after the GPU AllReduce; the CPU result is mirrored once.
+            ggml_backend_sched_set_tensor_backend(g.sched, experts, pimpl->backend(lookup.il));
+        }
         g.cb(experts, "ffn_moe_down_merged", lookup.il);
     }
 
@@ -1031,11 +1330,21 @@ int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor 
     return pimpl->copy_experts(backend, w, dst, e, last);
 }
 
+bool llama_moe_cache::copy_experts_meta(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, const std::vector<bool> & used) {
+    return pimpl->copy_experts_meta(backend, w, dst, used);
+}
+
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> res;
     for (const auto & d : pimpl->devices) {
         if (d.buf) {
-            res[ggml_backend_buffer_get_type(d.buf.get())] += d.buf_size;
+            if (d.simple_backends.empty()) {
+                res[ggml_backend_buffer_get_type(d.buf.get())] += d.buf_size;
+            } else {
+                for (size_t j = 0; j < d.simple_backends.size(); ++j) {
+                    res[ggml_backend_get_default_buffer_type(d.simple_backends[j])] += d.simple_sizes[j];
+                }
+            }
         }
     }
     if (pimpl->buf_host) {

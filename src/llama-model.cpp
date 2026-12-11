@@ -393,8 +393,28 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_ffn_down_bias     ("blk\\.\\d*\\.ffn_down.bias");
     static const std::regex pattern_ffn_down_exps_bias("blk\\.\\d*\\.ffn_down_exps.bias");
 
+    // DeepSeek V4.1: MQA with grouped low-rank output projections, split by whole output groups
+    static const std::regex pattern_ds41_q_b          ("blk\\.\\d*\\.attn_q_b\\.weight");
+    static const std::regex pattern_ds41_out_a        ("blk\\.\\d*\\.attn_output_a\\.weight");
+    static const std::regex pattern_ds41_out_b        ("blk\\.\\d*\\.attn_output_b\\.weight");
+    static const std::regex pattern_ds41_shexp_up_gate("blk\\.\\d*\\.ffn_(up|gate)_shexp\\.weight");
+    static const std::regex pattern_ds41_shexp_down   ("blk\\.\\d*\\.ffn_down_shexp\\.weight");
+
+    // MoE cache: banks "moe_cache.<group>.<expert tensor>" and their views "moe_cache.<expert tensor>", see llama_moe_cache
+    static const std::regex pattern_moe_cache_up_gate("moe_cache\\..*ffn_(up|gate|gate_up)_exps.*");
+    static const std::regex pattern_moe_cache_down   ("moe_cache\\..*ffn_down_exps.*");
+
     static const std::regex pattern_output_weight("output\\.weight");
     static const std::regex pattern_output_bias  ("output\\.bias");
+
+    const bool is_ds41 = ud->model->arch == LLM_ARCH_DEEPSEEK41;
+
+    const bool is_ds41_shexp_up_gate = is_ds41 && std::regex_match(tensor_name, pattern_ds41_shexp_up_gate);
+    const bool is_ds41_shexp_down    = is_ds41 && std::regex_match(tensor_name, pattern_ds41_shexp_down);
+
+    const bool is_moe_cache         = tensor_name.compare(0, 10, "moe_cache.") == 0;
+    const bool is_moe_cache_up_gate = is_moe_cache && std::regex_match(tensor_name, pattern_moe_cache_up_gate);
+    const bool is_moe_cache_down    = is_moe_cache && std::regex_match(tensor_name, pattern_moe_cache_down);
 
     struct tensor_config {
         ggml_backend_meta_split_axis axis;
@@ -447,7 +467,56 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         return {axis, tensor_axis_0, il, rotation};
     };
 
+    // all tensors of a bank use the block size of the down experts and no rotation, so gate, up and down get the same split
+    auto get_tensor_config_moe_cache = [&](const ggml_backend_meta_split_axis axis) -> tensor_config {
+        uint32_t il = 0;
+        const ggml_tensor * tensor_axis_0 = tensor;
+        const size_t pos = tensor_name.find("blk.");
+        const size_t end = pos == std::string::npos ? pos : tensor_name.find('.', pos + 4);
+        if (end != std::string::npos) {
+            il = std::stoull(tensor_name.substr(pos + 4, end - pos - 4));
+            const ggml_tensor * down = ud->model->get_tensor((tensor_name.substr(pos, end - pos) + ".ffn_down_exps.weight").c_str());
+            if (down != nullptr) {
+                tensor_axis_0 = down;
+            }
+        }
+        return {axis, tensor_axis_0, il, /*rotation =*/ 0};
+    };
+
     auto get_tensor_config = [&]() -> tensor_config {
+        if (is_moe_cache_up_gate) {
+            return get_tensor_config_moe_cache(GGML_BACKEND_SPLIT_AXIS_1);
+        }
+        if (is_moe_cache_down) {
+            return get_tensor_config_moe_cache(GGML_BACKEND_SPLIT_AXIS_0);
+        }
+        if (is_moe_cache) {
+            // slot and CPU maps
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+        }
+
+        if (is_ds41) {
+            // there is a single KV head, so every device attends with its own query heads to all of K
+            if (std::regex_match(tensor_name, pattern_kv_cache)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            }
+            if (std::regex_match(tensor_name, pattern_ds41_q_b)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1);
+            }
+            if (std::regex_match(tensor_name, pattern_ds41_out_a)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_2);
+            }
+            if (std::regex_match(tensor_name, pattern_ds41_out_b) || std::regex_match(tensor_name, pattern_attn_sinks)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0);
+            }
+            if (is_ds41_shexp_up_gate) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down_shexp.weight");
+            }
+            if (is_ds41_shexp_down) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0);
+            }
+        }
+
         // the qsa indexer has one key head and its projections are mirrored, so its cache cannot be split
         if (std::regex_match(tensor_name, pattern_idx_cache)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
@@ -541,6 +610,13 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     };
 
     auto get_split_segments = [&](int axis, uint32_t il) -> std::vector<std::pair<int64_t, uint32_t>> {
+        if (is_moe_cache) {
+            if (tensor_name.find("ffn_gate_up_exps") != std::string::npos) {
+                GGML_ASSERT(tensor->ne[axis] % 2 == 0);
+                return {{tensor->ne[axis]/2, 2}};
+            }
+            return {{tensor->ne[axis], 1}};
+        }
         if (ud->model->arch == LLM_ARCH_QWEN3NEXT || ud->model->arch == LLM_ARCH_QWEN35 || ud->model->arch == LLM_ARCH_QWEN35MOE ||
                 ud->model->arch == LLM_ARCH_QWEN4EXP) {
             const int64_t head_k_dim = hparams.ssm_d_state;
@@ -627,6 +703,15 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     };
 
     auto get_split_granularity = [&](int64_t blck_size, uint32_t il, const std::vector<std::pair<int64_t, uint32_t>> & segments) -> std::vector<int64_t> {
+        // the query heads, their sinks and the output projections must all be split at the same output groups
+        if (is_ds41 && (std::regex_match(tensor_name, pattern_ds41_q_b) || std::regex_match(tensor_name, pattern_attn_sinks) ||
+                std::regex_match(tensor_name, pattern_ds41_out_a) || std::regex_match(tensor_name, pattern_ds41_out_b))) {
+            const int64_t n_groups = hparams.dsv4_o_group_count;
+            GGML_ASSERT(segments.size() == 1);
+            GGML_ASSERT(n_groups > 0 && segments[0].first % n_groups == 0);
+            return {segments[0].first / n_groups};
+        }
+
         // for better performance it may make sense to round up blck_size to a higher power of 2 so that more efficient kernels can be used
         if (hparams.is_recr(il)) {
             // linear attention
@@ -706,7 +791,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         // FFN
         if (std::regex_match(tensor_name, pattern_ffn_up_weight) || std::regex_match(tensor_name, pattern_ffn_up_bias) ||
                 std::regex_match(tensor_name, pattern_ffn_gate_weight) || std::regex_match(tensor_name, pattern_ffn_gate_bias) ||
-                std::regex_match(tensor_name, pattern_ffn_gate_up_weight) || std::regex_match(tensor_name, pattern_ffn_down_weight)) {
+                std::regex_match(tensor_name, pattern_ffn_gate_up_weight) || std::regex_match(tensor_name, pattern_ffn_down_weight) ||
+                is_ds41_shexp_up_gate || is_ds41_shexp_down || is_moe_cache_up_gate || is_moe_cache_down) {
             int64_t blck_size_perf = std::lcm(blck_size, 128);
             GGML_ASSERT(segments.size() == 1);
             // Qwen3.8-Flash-Next: 640 over 2 devices would be 256 + 384, and every layer waits for the larger part

@@ -10970,6 +10970,40 @@ struct test_flash_attn_ext : public test_case {
     }
 };
 
+// DS41F MLA decode (GGML_HIP_FA_MLA_D512) with an explicit -inf mask: init_tensor_kq_mask writes no -inf block at these
+// sizes. Pattern 0: cells [0, kv/2) dead (whole 16-cell chunks, whole KV splits). Pattern 1: only every 37th cell is
+// visible (partially dead chunks). Pattern 2: query row 0 sees no cell at all (its result must be 0, not NaN).
+struct test_flash_attn_ext_mla_dead_kv : public test_flash_attn_ext {
+    const int pattern;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "FLASH_ATTN_EXT";
+    }
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",dead_kv=" + std::to_string(pattern);
+    }
+
+    test_flash_attn_ext_mla_dead_kv(int64_t n_head, int64_t kv, int64_t nb, bool sinks, int pattern)
+        : test_flash_attn_ext(512, 512, 1, {n_head, 1}, kv, nb, true, sinks, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0),
+          pattern(pattern) {}
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        GGML_ASSERT(m != nullptr && m->type == GGML_TYPE_F16);
+        std::vector<ggml_fp16_t> data(ggml_nelements(m));
+        for (int64_t i = 0; i < (int64_t) data.size(); ++i) {
+            const int64_t k    = i % m->ne[0];
+            const int64_t row  = (i / m->ne[0]) % m->ne[1];
+            const bool    dead = pattern == 0 ? k < m->ne[0]/2 : pattern == 1 ? k % 37 != 0 : row == 0;
+            data[i] = ggml_fp32_to_fp16(dead ? -INFINITY : 0.0f);
+        }
+        ggml_backend_tensor_set(m, data.data(), 0, ggml_nbytes(m));
+    }
+};
+
 // AK-ASM-H12: the Q38FN (qwen4exp) QSA attention composition, exactly as src/models/qwen4exp.cpp
 // build_qsa_top_k (tail) + build_attn_qsa + build_attn_mha build it: indexer scores -> top_k -> -inf
 // mask with the top-k cells unmasked (fill/set_rows/add) -> masked dense FLASH_ATTN_EXT. The CPU
@@ -15378,6 +15412,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 128, 45,  64, { 8,  1}, {4, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 1056, 1, 193, {1,  1}, {4, 1}, {0, 2, 1, 3}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 1056, 1, 67,  {1,  1}, {4, 1}, {0, 2, 1, 3}));
+    // CDNA2 F16 M=1 GEMV (GGML_HIP_MMVF_CDNA_F16_M1): single channel, DS41F MLA wo_a grouped channels (8 groups, 4 with
+    // -sm tensor), src0 broadcast, samples, non-contiguous rows, and column counts with a tail (k % 2048 != 0)
+    for (int64_t k : {8, 512, 520, 2048, 2600, 4096}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 96, 1, k, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 96, 1, k, {8, 1}, {1, 1}));
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 1024, 1, 4096, {8, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 1024, 1, 4096, {4, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32,   96, 1, 4096, {8, 1}, {1, 1}, {0, 2, 1, 3}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32,   96, 1, 2600, {8, 2}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32,   96, 1, 2600, {1, 1}, {8, 2}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32,   96, 1, 2600, {2, 1}, {4, 1})); // generic path
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32,   96, 1, 2600, {8, 1}, {1, 1}, {0, 1, 2, 3}, 2608));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 16, 32, 32, { 1,  1}, {1, 1}, {0, 1, 2, 3}, 64, 3));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 64, 77, 77, {12,1}, {1,1}));
 
@@ -16292,6 +16339,31 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int64_t nb : {64, 2048}) {
             test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 512, nb, true, false, 0, 0, prec,
                                                             GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, 557056));
+        }
+    }
+    // CDNA2 D=512 q8_0 MLA/MQA decode kernel (GGML_HIP_FA_MLA_D512): DS41F 64H/1KV and 32H/1KV (-sm tensor), n_q 1..4,
+    // unpadded KV, no mask, streams and more than one KV head
+    for (int64_t gqa : {64, 32}) {
+        for (bool sinks : {false, true}) {
+            for (int64_t kv : {512, 2048}) {
+                for (int64_t nb : {1, 2, 4}) {
+                    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {gqa, 1}, kv, nb, true, sinks, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+                }
+            }
+            test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {gqa, 1},    7, 1, true,  sinks, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+            test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {gqa, 1},  700, 1, true,  sinks, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+            test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {gqa, 1},  512, 1, false, sinks, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+            test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {gqa, 3},  512, 1, true,  sinks, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+            test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {gqa/2, 1}, 512, 2, true, sinks, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, 512, 5, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0)); // MMA path
+    for (int64_t n_head : {64, 32}) {
+        for (int64_t kv : {512, 2048}) {
+            test_cases.emplace_back(new test_flash_attn_ext_mla_dead_kv(n_head, kv, 1, true,  0));
+            test_cases.emplace_back(new test_flash_attn_ext_mla_dead_kv(n_head, kv, 1, false, 0));
+            test_cases.emplace_back(new test_flash_attn_ext_mla_dead_kv(n_head, kv, 2, true,  1));
+            test_cases.emplace_back(new test_flash_attn_ext_mla_dead_kv(n_head, kv, 2, false, 2));
         }
     }
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 128, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_F16));
@@ -17233,6 +17305,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_snake_fuse(GGML_TYPE_BF16, {7680, 192, 1, 1}));
 
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 16416, 1, 128, {8,  1}, {4, 1}, {0, 2, 1, 3}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 1024, 1, 4096, {8, 1}, {1, 1})); // DS41F MLA wo_a
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 128, 1, 16416, {8,  1}, {4, 1}, {0, 1, 2, 3}, 2*16416));
 
     // FWHT tests
@@ -17309,6 +17382,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // Qwen3-VL-8B https://github.com/ggml-org/llama.cpp/issues/17012
     test_cases.emplace_back(new test_flash_attn_ext(72, 72, 16, {1, 1}, 5776, 5776, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
 
+    for (int64_t gqa : {64, 32}) { // DS41F MLA decode
+        for (int64_t kv : {512, 2048, 8192}) {
+            test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {gqa, 1}, kv, 1, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+        }
+    }
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680, 4, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));

@@ -429,6 +429,9 @@ extern "C" {
     GGML_API size_t             ggml_backend_meta_dev_n_devs    (ggml_backend_dev_t dev);
     GGML_API ggml_backend_dev_t ggml_backend_meta_dev_simple_dev(ggml_backend_dev_t meta_dev, size_t index);
 
+    // the slice of a tensor in a meta buffer that is held by the simple device with the given index, NULL if not initialized
+    GGML_API struct ggml_tensor * ggml_backend_meta_buffer_simple_tensor(const struct ggml_tensor * tensor, size_t index);
+
     //
     // Utils
     //
