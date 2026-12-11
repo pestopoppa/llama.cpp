@@ -1,10 +1,14 @@
 #pragma once
 
+#include "llama-kv-cells.h"
 #include "llama-memory-hybrid.h"
 #include "llama-qsa-idxk-cache.h"
 
 #include "ggml-cpp.h"
 
+#include <algorithm>
+#include <climits>
+#include <cmath>
 #include <map>
 #include <memory>
 #include <vector>
@@ -34,6 +38,200 @@ struct llama_qsa_idxk_store {
                 }
             }
         }
+    }
+};
+
+// [TAG_QSA_MULTI_SEQ] true if the cells of one stream hold more than one sequence (--kv-unified with several live slots)
+static inline bool llama_qsa_multi_seq(const llama_kv_cells & cells) {
+    int n = 0;
+    for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+        if (cells.seq_pos_max(s) >= 0 && ++n > 1) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// [TAG_QSA_MULTI_SEQ] QSA block map of a stream shared by several sequences. Positions repeat across the sequences, so a
+// block is a (sequence, position/ratio) pair and gets an index of its own; its position goes in blk_pos.
+//   - only the sequences that query in this ubatch get blocks. Cells of the others stay at index 0: the attention mask
+//     makes them -inf for every query.
+//   - a block made of the same cells in several sequences (a shared prefix) is stored once.
+//   - a fork inside a block leaves shared cells in blocks with different members, but a cell has one index. The cell goes
+//     with the first sequence whose block is complete; the others always see it, as they see the incomplete tail.
+//   - at most floor(n_kv/ratio) blocks are complete unless forks split them, so those fit. If the incomplete ones do not,
+//     they share the last index, always visible: exact for tails, and the mask still separates the sequences.
+struct llama_qsa_seq_map {
+    enum relation : uint8_t {
+        FOREIGN = 0, // the sequence has no cell at this index
+        POOLED,      // the pooled key is the sequence's own block
+        PARTIAL,     // the block is incomplete for the sequence
+        FORCED,      // always visible to the sequence: split by a fork, or the shared last index
+    };
+
+    uint32_t r        = 0;
+    uint32_t n_blocks = 0;
+
+    std::vector<llama_seq_id> seqs;      // the querying sequences
+    std::vector<llama_pos>    cut;       // [seqs] first unpooled position of a tree batch, INT_MAX otherwise
+    std::vector<int32_t>      cell_blk;  // [n_kv]
+    std::vector<int32_t>      blk_cells; // [r*n_blocks]
+    std::vector<int32_t>      blk_pos;   // [n_blocks] position of the first token
+    std::vector<uint8_t>      rel;       // [seqs*n_blocks]
+
+    void build(const llama_kv_cells & cells, uint32_t ratio, uint32_t n_kv,
+            const std::vector<llama_seq_id> & q_seq, const std::vector<llama_pos> & q_pos, bool tree) {
+        r        = ratio;
+        n_blocks = (n_kv + r - 1)/r;
+
+        seqs.clear();
+        cut.clear();
+        for (size_t i = 0; i < q_seq.size(); ++i) {
+            const size_t k = seq_index(q_seq[i]);
+            if (k == seqs.size()) {
+                seqs.push_back(q_seq[i]);
+                cut.push_back(INT_MAX);
+            }
+            if (tree) {
+                cut[k] = std::min<llama_pos>(cut[k], q_pos[i]/(llama_pos) r*(llama_pos) r);
+            }
+        }
+
+        cell_blk .assign(n_kv, 0);
+        blk_cells.assign((size_t) r*n_blocks, 0);
+        blk_pos  .assign(n_blocks, 0);
+        rel      .assign(seqs.size()*n_blocks, FOREIGN);
+
+        // every sequence's own view: the cell in each slot of each of its blocks
+        struct view {
+            std::vector<int32_t> slots; // [r*n] -1 where there is no cell
+            std::vector<int32_t> count; // [n]
+            std::vector<int32_t> id;    // [n] block index, -1 if unused
+        };
+        std::vector<view> views(seqs.size());
+        for (size_t k = 0; k < seqs.size(); ++k) {
+            const size_t n = (size_t) std::max<llama_pos>(cells.seq_pos_max(seqs[k]), 0)/r + 1;
+            views[k].slots.assign(n*r, -1);
+            views[k].count.assign(n, 0);
+            views[k].id   .assign(n, -1);
+        }
+        for (uint32_t j = 0; j < n_kv; ++j) {
+            if (cells.is_empty(j)) {
+                continue;
+            }
+            const llama_pos p = cells.pos_get(j);
+            for (size_t k = 0; k < seqs.size(); ++k) {
+                if (p < cut[k] && cells.seq_has(j, seqs[k])) {
+                    views[k].slots[p]    = (int32_t) j; // slot p%r of block p/r
+                    views[k].count[p/r] += 1;
+                }
+            }
+        }
+
+        // the sequence each cell is indexed under, and the blocks that takes
+        struct block {
+            size_t  k;
+            int32_t b;
+            int32_t j; // one of its cells
+        };
+        std::vector<block>   full, part;
+        std::vector<int32_t> home(n_kv, -1);
+        for (uint32_t j = 0; j < n_kv; ++j) {
+            if (cells.is_empty(j)) {
+                continue;
+            }
+            const int32_t b = cells.pos_get(j)/(llama_pos) r;
+            for (size_t k = 0; k < seqs.size(); ++k) {
+                if (!cells.seq_has(j, seqs[k])) {
+                    continue;
+                }
+                const bool complete = views[k].count[b] >= (int32_t) r;
+                if (home[j] < 0 || complete) {
+                    home[j] = (int32_t) k;
+                }
+                if (complete) {
+                    break;
+                }
+            }
+            if (home[j] < 0) {
+                continue;
+            }
+            view & v = views[home[j]];
+            if (v.id[b] < 0) {
+                v.id[b] = 0; // listed, numbered below
+                (v.count[b] >= (int32_t) r ? full : part).push_back({ (size_t) home[j], b, (int32_t) j });
+            }
+        }
+
+        // complete blocks first: they are the ones that need an index of their own
+        full.insert(full.end(), part.begin(), part.end());
+        const bool spill = full.size() > n_blocks;
+        for (size_t i = 0; i < full.size(); ++i) {
+            const block & e = full[i];
+            view & v = views[e.k];
+
+            const bool last = spill && i >= n_blocks - 1;
+            const uint32_t id = last ? n_blocks - 1 : (uint32_t) i;
+            v.id[e.b] = (int32_t) id;
+            if (last && i != n_blocks - 1) {
+                continue;
+            }
+            blk_pos[id] = e.b*(int32_t) r;
+            for (uint32_t t = 0; t < r; ++t) {
+                const int32_t c = v.slots[(size_t) e.b*r + t];
+                blk_cells[(size_t) id*r + t] = c < 0 || last ? e.j : c; // never a cell of another sequence
+            }
+        }
+
+        for (uint32_t j = 0; j < n_kv; ++j) {
+            if (home[j] < 0) {
+                continue;
+            }
+            const int32_t b  = cells.pos_get(j)/(llama_pos) r;
+            const view &  h  = views[home[j]];
+            const int32_t id = h.id[b];
+            cell_blk[j] = id;
+            for (size_t k = 0; k < seqs.size(); ++k) {
+                uint8_t & x = rel[k*n_blocks + id];
+                if (x != FOREIGN || !cells.seq_has(j, seqs[k])) {
+                    continue;
+                }
+                const view & v = views[k];
+                if (spill && id == (int32_t) n_blocks - 1) {
+                    x = FORCED;
+                } else if (v.count[b] < (int32_t) r) {
+                    x = PARTIAL;
+                } else if (v.count[b] == h.count[b] && std::equal(v.slots.begin() + (size_t) b*r,
+                            v.slots.begin() + (size_t) (b + 1)*r, h.slots.begin() + (size_t) b*r)) {
+                    x = POOLED;
+                } else {
+                    x = FORCED;
+                }
+            }
+        }
+    }
+
+    // index of a sequence in seqs, seqs.size() if it is not there
+    size_t seq_index(llama_seq_id seq) const {
+        return std::find(seqs.begin(), seqs.end(), seq) - seqs.begin();
+    }
+
+    // first position that is always visible to a query at q of sequence seqs[k]
+    llama_pos tail_start(size_t k, llama_pos q) const {
+        return std::min<llama_pos>((q + 1)/(llama_pos) r*(llama_pos) r, cut[k]);
+    }
+
+    // bias of block b, for a query of sequence seqs[k] whose tail starts at tail
+    // finite where visible, so it can never meet a -inf and produce a nan
+    float bias(size_t k, uint32_t b, llama_pos tail) const {
+        const uint8_t x = rel[k*n_blocks + b];
+        if (x == FOREIGN) {
+            return -INFINITY;
+        }
+        if (x == FORCED || blk_pos[b] >= tail) {
+            return 1e9f;
+        }
+        return x == POOLED ? 0.0f : -INFINITY;
     }
 };
 
@@ -183,6 +381,7 @@ public:
     //   blk_cells I32 [ratio*n_blocks, ns] cells making up each block
     //   blk_pos   I32 [4*n_blocks*ns]      mrope position rows of each block's first token
     //   bias      F32 [n_kv, n_tokens/ns, ns] -inf where invisible, large where always visible
+    // [TAG_QSA_MULTI_SEQ] the position line is per sequence: a stream shared by several sequences uses llama_qsa_seq_map
     // blk_bias asks for the bias per block instead: [n_blocks, n_tokens/ns, ns]
     // the caller then adds the attention mask, the only part of the bias that varies within a block
     // [TAG_QSA_IDXK_CACHE] blk_pos may hold only blocks [blk0, blk0 + blk_pos->ne[0]/(4*ns)) (default: all)

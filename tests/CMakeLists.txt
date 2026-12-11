@@ -277,6 +277,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-fa-split-kv-override.cpp)
     llama_build_and_test(test-fold-guard-h12.cpp) # FOLD-GUARD-H12: FA op_params[5] n_seq slot move + H12 fusion guard
     llama_build_and_test(test-qsa-idxk-cache.cpp)
+    llama_build_and_test(test-qsa-multi-seq.cpp) # QSA block isolation between the slots of a unified KV cache (no model)
+    target_include_directories(test-qsa-multi-seq PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build_and_test(test-mixed-slot-graph-reuse.cpp)
     target_include_directories(test-mixed-slot-graph-reuse PRIVATE ${CMAKE_SOURCE_DIR}/src)
     llama_build_and_test(test-topk-exact.cpp)

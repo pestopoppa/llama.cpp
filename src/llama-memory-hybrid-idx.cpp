@@ -621,6 +621,11 @@ const llama_memory_hybrid_idx_context::idxk_plan & llama_memory_hybrid_idx_conte
     if (idxk_batch && short_skip_enabled && n_kv <= mem->get_indexer_top_k()) {
         return pl;
     }
+    // [TAG_QSA_MULTI_SEQ] the rows are keyed on position alone
+    if (idxk_batch && mem->get_mem_idx()->get_n_stream() == 1 && get_ubatch().n_tokens > 0 &&
+            llama_qsa_multi_seq(kvc->get_cells(get_ubatch().seq_id[0][0]))) {
+        return pl;
+    }
     const uint32_t n_blocks = (n_kv + r - 1)/r;
     const uint32_t s0       = kvc->get_s0();
     const uint32_t ns       = get_n_stream();
@@ -767,8 +772,12 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
     int32_t * dst_blk_pos   = has_blk_pos   ? (int32_t *) blk_pos->data   : nullptr;
     float   * dst_bias      = has_bias      ? (float   *) bias->data      : nullptr;
 
+    // [TAG_QSA_MULTI_SEQ] with --kv-unified all slots share one stream, and a position no longer names one cell
+    const bool multi_seq = mem->get_mem_idx()->get_n_stream() == 1 &&
+        llama_qsa_multi_seq(mem->get_mem_idx()->get_cells(ubatch->seq_id[0][0]));
+
     ggml_tensor * tensors[] = { cell_blk, blk_cells, blk_pos, bias };
-    bool eligible = llama_qsa_incr_input_enabled() && blk_bias && input_state && idxk_batch &&
+    bool eligible = !multi_seq && llama_qsa_incr_input_enabled() && blk_bias && input_state && idxk_batch &&
         !ubatch->parent && !ubatch->has_2d_pos() && n_tokens >= 1 && n_tokens <= 16 &&
         (n_ns == 1 || n_tps == 1) && ubatch->n_seqs_unq == n_tokens &&
         (cell_blk->flags & GGML_TENSOR_FLAG_INPUT_INCREMENTAL);
@@ -882,6 +891,49 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
         if (t->flags & GGML_TENSOR_FLAG_INPUT_INCREMENTAL) {
             ggml_backend_tensor_set_input_dirty(t, 0, ggml_nbytes(t));
         }
+    }
+
+    if (multi_seq) {
+        // the key cache and the split input it allows are off here, see get_idxk_plan
+        GGML_ASSERT(n_ns == 1 && blk0 == 0 && bc0 == 0 && n_pb == n_blocks);
+
+        const auto & cells = mem->get_mem_idx()->get_cells(ubatch->seq_id[0][0]);
+
+        std::vector<llama_seq_id> q_seq(n_tokens);
+        for (int64_t i = 0; i < n_tokens; ++i) {
+            q_seq[i] = ubatch->seq_id[i][0];
+        }
+
+        llama_qsa_seq_map map;
+        map.build(cells, ratio, (uint32_t) n_kv, q_seq,
+                std::vector<llama_pos>(ubatch->pos, ubatch->pos + n_tokens), ubatch->parent != nullptr);
+
+        if (dst_cell_blk) {
+            std::copy(map.cell_blk.begin(), map.cell_blk.end(), dst_cell_blk);
+        }
+        if (dst_blk_cells) {
+            std::copy(map.blk_cells.begin(), map.blk_cells.end(), dst_blk_cells);
+        }
+        for (int64_t sec = 0; dst_blk_pos && sec < 4; ++sec) {
+            std::copy(map.blk_pos.begin(), map.blk_pos.end(), dst_blk_pos + sec*n_blocks);
+        }
+        for (int64_t i = 0; dst_bias && i < n_tokens; ++i) {
+            const size_t    k    = map.seq_index(q_seq[i]);
+            const llama_pos q    = ubatch->pos[i];
+            const llama_pos tail = map.tail_start(k, q);
+            if (blk_bias) {
+                for (int64_t b = 0; b < n_blocks; ++b) {
+                    dst_bias[i*n_blocks + b] = map.bias(k, (uint32_t) b, tail);
+                }
+                continue;
+            }
+            for (int64_t j = 0; j < n_kv; ++j) {
+                const bool visible = !cells.is_empty(j) && cells.seq_has(j, q_seq[i]) && cells.pos_get(j) <= q;
+                dst_bias[i*n_kv + j] = visible ? map.bias(k, (uint32_t) map.cell_blk[j], tail) : -INFINITY;
+            }
+        }
+
+        return;
     }
 
     // block b covers [b*ratio, (b+1)*ratio), so its first token is at b*ratio
