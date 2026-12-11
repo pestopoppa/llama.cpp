@@ -11483,6 +11483,8 @@ struct test_flash_attn_ext_unified : public test_case {
     int32_t rows_key = 0;   // registry key of this case (process-unique, assigned in build_graph)
     const bool q_perm;      // Q as llama.cpp builds it: [D, n_head, n_tokens] permuted to [D, n_tokens, n_head] (token-major)
     const float qk_scale;    // UP-FAROWS-HIP r7: q and K/V init range [-qk_scale, qk_scale] (1: default); >1 = peaked softmax
+    const bool one_slot;     // KPF-42: prefill of one slot beside parked neighbours (every query row is sequence n_seq/2)
+    const bool zero_mask;    // KPF-42: 0/-inf mask as llama.cpp builds it (the CK path takes no other), not random/-inf
     const bool q_interleave; // UP-FAROWS-HIP r6: query rows round-robin over the sequences (row i -> seq i % n_seq), not grouped
 
     std::string vars() override {
@@ -11495,6 +11497,12 @@ struct test_flash_attn_ext_unified : public test_case {
         }
         if (q_interleave) {
             res += ",q_interleave=1";
+        }
+        if (one_slot) {
+            res += ",one_slot=1";
+        }
+        if (zero_mask) {
+            res += ",zero_mask=1";
         }
         if (qk_scale != 1.0f) {
             res += ",qk_scale=" + std::to_string(qk_scale);
@@ -11521,6 +11529,9 @@ struct test_flash_attn_ext_unified : public test_case {
 
     // the sequence of query row i (the batch is n_seq groups of `group` rows, the last group may be short)
     int seq_of_row(int64_t i) const {
+        if (one_slot) {
+            return (int) (n_seq / 2);
+        }
         if (q_interleave) {
             return (int) (i % n_seq);
         }
@@ -11538,7 +11549,7 @@ struct test_flash_attn_ext_unified : public test_case {
         cell_layout(owner, pos, n_cells);
 
         // llama_kv_cache::get_kv_rows only slices when every slice is one contiguous single-sequence run of rows
-        const bool sliced = n_seq > 1 && nb % n_seq == 0 && !q_interleave;
+        const bool sliced = n_seq > 1 && nb % n_seq == 0 && !q_interleave && !one_slot;
         n_slices = sliced ? n_seq : 1;
 
         std::vector<bool> present(n_seq, false);
@@ -11585,10 +11596,11 @@ struct test_flash_attn_ext_unified : public test_case {
                                 int64_t n_seq = 4, int64_t run = 1024, int64_t n_free = 1024, float max_bias = 0.0f, float logit_softcap = 0.0f,
                                 ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16, int64_t hint = 0,
                                 int64_t n_shared = 0, bool kv_rows = false, bool q_perm = false,
-                                bool q_interleave = false, float qk_scale = 1.0f)
+                                bool q_interleave = false, float qk_scale = 1.0f, bool one_slot = false, bool zero_mask = false)
         : hsk(hsk), hsv(hsv), nh(nh), nr2(nr2), kv(kv), nb(nb), n_seq(n_seq), run(run), n_free(n_free),
           max_bias(max_bias), logit_softcap(logit_softcap), type_K(type_K), type_V(type_V), hint(hint), n_shared(n_shared),
-          kv_rows(kv_rows), q_perm(q_perm), qk_scale(qk_scale), q_interleave(q_interleave) {}
+          kv_rows(kv_rows), q_perm(q_perm), qk_scale(qk_scale),
+          one_slot(one_slot), zero_mask(zero_mask), q_interleave(q_interleave) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t kv_size = kv + 256; // the cache is larger than the n_kv view
@@ -11683,7 +11695,9 @@ struct test_flash_attn_ext_unified : public test_case {
                 const int     s     = seq_of_row(i);
                 // the tokens of the batch are the last n_grp cells of their sequence
                 int64_t pos_q;
-                if (q_interleave) {
+                if (one_slot) {
+                    pos_q = std::max<int64_t>(0, n_cells[s] - nb + i);
+                } else if (q_interleave) {
                     const int64_t n_grp = (nb - s + n_seq - 1) / n_seq; // rows s, s + n_seq, ...
                     pos_q = std::max<int64_t>(0, n_cells[s] - n_grp + i / n_seq);
                 } else {
@@ -11692,7 +11706,7 @@ struct test_flash_attn_ext_unified : public test_case {
                 }
                 for (int64_t c = 0; c < kv; ++c) {
                     const bool visible = (owner[c] == s || owner[c] == -2) && pos[c] <= pos_q;
-                    data[i*kv + c] = visible ? dis(gen) : -INFINITY;
+                    data[i*kv + c] = !visible ? -INFINITY : zero_mask ? 0.0f : dis(gen);
                 }
             }
 
@@ -16501,6 +16515,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_flash_attn_ext_unified(256, 256, 4, 6, 12288, 36, 4, 300, 1024, 0.0f, 0.0f,
             kv.first, kv.second, 4, 0, true));
+    }
+    // KPF-42: prefill ubatches with real 0/-inf masks, which the gathered call runs on the gfx90a CK hd256 kernel
+    // (GGML_HIP_FA_ROWS_PREFILL_CK; trace: path=gather why=prefill_ck): one slot beside 3 parked neighbours (cells in
+    // 2048-cell chunks and in unaligned runs), 4 equal slots -> 4 slices, and 2 interleaved sequences -> one union slice,
+    // whose mask is not causal and which must therefore stay on the dense kernel.
+    for (ggml_type type_KV : {GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
+        for (int64_t run : {2048, 300}) {
+            test_cases.emplace_back(new test_flash_attn_ext_unified(256, 256, 4, 6, 32768, 512, 4, run, 256, 0.0f, 0.0f,
+                type_KV, type_KV, 0, 0, true, true, false, 1.0f, true, true));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_unified(256, 256, 4, 6, 32768, 512, 4, 2048, 256, 0.0f, 0.0f,
+            type_KV, type_KV, 4, 0, true, true, false, 1.0f, false, true));
+        test_cases.emplace_back(new test_flash_attn_ext_unified(256, 256, 4, 6, 32768, 512, 2, 2048, 256, 0.0f, 0.0f,
+            type_KV, type_KV, 2, 0, true, true, true, 1.0f, false, true));
     }
     // knob-off controls for the same served shapes (no row list): the dense path at these sizes
     test_cases.emplace_back(new test_flash_attn_ext_unified(256, 256, 4, 6, 163840, 32, 4, 2048, 512, 0.0f, 0.0f,

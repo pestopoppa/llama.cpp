@@ -1475,6 +1475,255 @@ static void ggml_cuda_fattn_rows_gather_one(
     CUDA_CHECK(cudaGetLastError());
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// KPF-42: gathered prefill on the CK-tile hd256 fmha kernel (GGML_HIP_FA_ROWS_PREFILL_CK, default on, =0 disables).
+//
+// The CK path (fattn-asm-gfx90a.cu) is not a best_fattn_kernel: ggml_cuda_flash_attn_ext_dense tries it first, and it
+// needs a mask that is causal (or full) from cell 0 on. On a unified cache that holds only for the sequence that owns
+// the first cells; for any other one the neighbours' cells are -INF holes, so the dense call lands on WMMA over the whole
+// cache, and the gathered call is refused by the r7 parity rule below (gathered MMA_F16 vs dense WMMA).
+// Seen through the row list the same mask IS causal, so each slice runs on its gathered rows on the kernel the dense call
+// uses for a sequence without neighbours. Anything else (holes, SWA, several sequences in one slice) is left to the caller.
+//
+// Never inside graph capture: the kernargs bake the effective KV length L, and the capture signature
+// (ggml_cuda_fattn_asm_gfx90a_graph_prepass) only covers the dense mask, so a replay would use a stale L.
+#ifdef GGML_CUDA_FA_ASM_GFX90A_AVAILABLE
+#define FA_ROWS_CK_MASK_FULL   1 // ggml_cuda_fattn_asm_mask_cache::kind
+#define FA_ROWS_CK_MASK_CAUSAL 2
+
+static bool ggml_cuda_fattn_rows_prefill_ck_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_HIP_FA_ROWS_PREFILL_CK");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+// One block per query row q = s*T + t: first[q] = first list index whose mask value is not +-0 (R if none).
+// bad[s] = 1 if an index from first[q] on is not -INF. Padding entries (< 0) count as -INF.
+static __global__ void ggml_cuda_fattn_rows_ck_mask_scan(
+        const uint16_t * __restrict__ mask, const int64_t m_s1, const int32_t * __restrict__ rows,
+        const int R, const int T, int * __restrict__ first, int * __restrict__ bad) {
+    const int        q     = blockIdx.x;
+    const int        s     = q / T;
+    const int32_t  * rows_s = rows + (int64_t) s*R;
+    const uint16_t * m     = mask + (int64_t) q*m_s1;
+
+    __shared__ int s_first;
+    if (threadIdx.x == 0) {
+        s_first = R;
+    }
+    __syncthreads();
+
+    for (int i = threadIdx.x; i < R; i += blockDim.x) {
+        const int32_t row = rows_s[i];
+        if (row < 0 || (m[row] & 0x7fffu) != 0) {
+            atomicMin(&s_first, i);
+            break;
+        }
+    }
+    __syncthreads();
+
+    const int f = s_first;
+    for (int i = f + threadIdx.x; i < R; i += blockDim.x) {
+        const int32_t row = rows_s[i];
+        if (row >= 0 && m[row] != 0xFC00u) {
+            atomicOr(&bad[s], 1);
+            break;
+        }
+    }
+    if (threadIdx.x == 0) {
+        first[q] = f;
+    }
+}
+
+// One block per slice: res[2*s] = kind (0: neither), res[2*s + 1] = effective KV length.
+static __global__ void ggml_cuda_fattn_rows_ck_mask_reduce(
+        const int * __restrict__ first, const int * __restrict__ bad, const int T, int * __restrict__ res) {
+    const int   s   = blockIdx.x;
+    const int * f_s = first + (int64_t) s*T;
+
+    __shared__ int s_not_full;
+    __shared__ int s_not_causal;
+    if (threadIdx.x == 0) {
+        s_not_full   = 0;
+        s_not_causal = 0;
+    }
+    __syncthreads();
+
+    const int f0 = f_s[0];
+    int nf = 0;
+    int nc = 0;
+    for (int t = threadIdx.x; t < T; t += blockDim.x) {
+        nf |= f_s[t] != f0;
+        nc |= f_s[t] - t != f0;
+    }
+    if (nf) { atomicOr(&s_not_full,   1); }
+    if (nc) { atomicOr(&s_not_causal, 1); }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        const bool ok     = bad[s] == 0 && f0 >= 1;
+        const bool full   = ok && !s_not_full;
+        const bool causal = ok && !full && !s_not_causal;
+        res[2*s + 0] = full ? FA_ROWS_CK_MASK_FULL : causal ? FA_ROWS_CK_MASK_CAUSAL : 0;
+        res[2*s + 1] = full ? f0 : causal ? f_s[T - 1] : 0;
+    }
+}
+
+// Per-slice {kind, L} of the mask seen through the row list. The mask and the list are graph inputs, hence one stream
+// sync per (graph compute, mask tensor, list), not one per layer. Must be called outside graph capture.
+static const std::vector<int> & ggml_cuda_fattn_rows_ck_classify(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * mask, const int32_t * rows, const int R, const int T, const int S) {
+    struct entry {
+        const void *     ctx   = nullptr;
+        uint64_t         epoch = 0;
+        const void *     mask  = nullptr;
+        const void *     data  = nullptr;
+        const int32_t *  rows  = nullptr;
+        int              R = 0, T = 0, S = 0;
+        std::vector<int> res;
+    };
+    static thread_local entry cache[4];
+    static thread_local int   cache_next = 0;
+    for (const entry & e : cache) {
+        if (e.ctx == &ctx && e.epoch == ctx.graph_compute_epoch && e.mask == mask && e.data == mask->data && e.rows == rows &&
+                e.R == R && e.T == T && e.S == S) {
+            return e.res;
+        }
+    }
+
+    cudaStream_t stream = ctx.stream();
+    const int n_q = S*T;
+    ggml_cuda_pool_alloc<int> buf(ctx.pool(), (size_t) n_q + 3*S); // first[n_q], bad[S], res[2*S]
+    int * d_bad = buf.ptr + n_q;
+    int * d_res = d_bad + S;
+    CUDA_CHECK(cudaMemsetAsync(d_bad, 0, S*sizeof(int), stream));
+    ggml_cuda_fattn_rows_ck_mask_scan<<<(unsigned) n_q, 256, 0, stream>>>(
+        (const uint16_t *) mask->data, mask->nb[1]/sizeof(uint16_t), rows, R, T, buf.ptr, d_bad);
+    CUDA_CHECK(cudaGetLastError());
+    ggml_cuda_fattn_rows_ck_mask_reduce<<<(unsigned) S, 256, 0, stream>>>(buf.ptr, d_bad, T, d_res);
+    CUDA_CHECK(cudaGetLastError());
+
+    entry & e = cache[cache_next];
+    cache_next = (cache_next + 1) % 4;
+    e.res.assign(2*S, 0);
+    CUDA_CHECK(cudaMemcpyAsync(e.res.data(), d_res, 2*S*sizeof(int), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    e.ctx   = &ctx;
+    e.epoch = ctx.graph_compute_epoch;
+    e.mask  = mask;
+    e.data  = mask->data;
+    e.rows  = rows;
+    e.R     = R;
+    e.T     = T;
+    e.S     = S;
+    return e.res;
+}
+
+// true: dst is computed. false: the caller goes on as if this path did not exist (it overwrites all of dst).
+static bool ggml_cuda_fattn_rows_prefill_ck_try(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_fattn_rows_plan & p, const int32_t * rows) {
+    const ggml_tensor * mask = dst->src[3];
+    const int64_t R = p.K.ne[1];
+    const int64_t T = p.Q.ne[1];
+    const int64_t S = p.K.ne[3];
+
+    // cheap host-side gates; ggml_cuda_fattn_asm_gfx90a_try repeats the full predicate on each slice
+    const bool types_ok = (p.K.type == GGML_TYPE_Q8_0 || p.K.type == GGML_TYPE_F16) && p.V.type == p.K.type;
+    if (!ggml_cuda_fattn_rows_prefill_ck_enabled() || !ggml_cuda_fattn_ck_hd256_usable(ctx.device) || !types_ok ||
+            p.Q.ne[0] != 256 || p.V.ne[0] != 256 || T < ggml_cuda_fattn_asm_gfx90a_min_batch() ||
+            R > INT_MAX || S*T > INT_MAX || p.dst.src[4] != nullptr || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    float max_bias = 0.0f;
+    float softcap  = 0.0f;
+    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&softcap,  (const float *) dst->op_params + 2, sizeof(float));
+    if (max_bias != 0.0f || softcap != 0.0f) {
+        return false;
+    }
+
+    cudaStream_t stream = ctx.stream();
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+    if (capture != cudaStreamCaptureStatusNone) {
+        return false;
+    }
+
+    const std::vector<int> & verdict = ggml_cuda_fattn_rows_ck_classify(ctx, mask, rows, (int) R, (int) T, (int) S);
+    for (int64_t s = 0; s < S; ++s) {
+        const int     kind = verdict[2*s + 0];
+        const int64_t L    = verdict[2*s + 1];
+        if ((kind != FA_ROWS_CK_MASK_FULL && kind != FA_ROWS_CK_MASK_CAUSAL) || L < 1 || L > R ||
+                (kind == FA_ROWS_CK_MASK_CAUSAL && L < T)) {
+            return false;
+        }
+    }
+
+    char * base = (char *) dst->data;
+    p.K.data    = base + p.off_K;
+    p.V.data    = base + p.off_V;
+    p.mask.data = base + p.off_mask;
+    ggml_cuda_fattn_rows_gather_one(dst->src[1], p.K, rows, R, stream);
+    ggml_cuda_fattn_rows_gather_one(dst->src[2], p.V, rows, R, stream);
+
+    for (int64_t s = 0; s < S; ++s) {
+        const bool    causal = verdict[2*s] == FA_ROWS_CK_MASK_CAUSAL;
+        const int64_t L      = verdict[2*s + 1];
+        ggml_tensor q = p.Q;
+        ggml_tensor k = p.K;
+        ggml_tensor v = p.V;
+        ggml_tensor m = p.mask;
+        ggml_tensor d = p.dst;
+        for (ggml_tensor * t : {&q, &k, &v, &m, &d}) {
+            t->data  = (char *) t->data + s*t->nb[3];
+            t->ne[3] = 1;
+        }
+        d.src[0] = &q;
+        d.src[1] = &k;
+        d.src[2] = &v;
+        d.src[3] = causal ? &m : nullptr;
+        if (!causal) {
+            k.ne[1] = L; // no mask: every query row sees the first L rows
+            v.ne[1] = L;
+        }
+
+        // The CK path reads a mask only through its verdict cache, so the mask is not gathered: lend it an entry with the
+        // verdict above. `m` is a stack object, no graph tensor can match the entry; the slot is restored afterwards.
+        ggml_cuda_fattn_asm_mask_cache & slot  = ctx.fattn_asm_mask_cache[ctx.fattn_asm_mask_cache_next];
+        const ggml_cuda_fattn_asm_mask_cache saved = slot;
+        if (causal) {
+            slot.epoch  = ctx.graph_compute_epoch;
+            slot.tensor = &m;
+            slot.data   = m.data;
+            slot.n_q    = T;
+            slot.n_kv   = R;
+            slot.kind   = FA_ROWS_CK_MASK_CAUSAL;
+            slot.len    = L;
+        }
+        const bool ran = ggml_cuda_fattn_asm_gfx90a_try(ctx, &d);
+        slot = saved;
+        if (!ran) {
+            return false;
+        }
+    }
+
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        GGML_LOG_WARN("%s: GGML_HIP_FA_ROWS_PREFILL_CK engaged: n_kv=%lld -> n_rows=%lld x n_slices=%lld, n_q=%lld per slice, L=%d %s\n",
+            __func__, (long long) dst->src[1]->ne[1], (long long) R, (long long) S, (long long) T, verdict[1], ggml_type_name(p.K.type));
+    }
+    return true;
+}
+#else
+static bool ggml_cuda_fattn_rows_prefill_ck_try(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_fattn_rows_plan & p, const int32_t * rows) {
+    GGML_UNUSED(ctx); GGML_UNUSED(dst); GGML_UNUSED(p); GGML_UNUSED(rows);
+    return false;
+}
+#endif // GGML_CUDA_FA_ASM_GFX90A_AVAILABLE
+
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
 
@@ -1865,6 +2114,13 @@ static bool ggml_cuda_fattn_rows_gather_run(ggml_backend_cuda_context & ctx, ggm
             ggml_cuda_flash_attn_ext_vec_kvrows(ctx, &p.dst, rows_d, R_list);
             return true;
         }
+    }
+
+    // KPF-42: prefill on the CK kernel, which is in neither kernel selection; hence ahead of the r7 parity rule.
+    if (dense_kernel != BEST_FATTN_KERNEL_VEC && dense_kernel != BEST_FATTN_KERNEL_GQA_VERIFY &&
+        ggml_cuda_fattn_rows_prefill_ck_try(ctx, dst, p, rows_d)) {
+        ggml_cuda_fattn_rows_trace(dst, "gather", "prefill_ck (CK-tile hd256; kernel = the dense selection it replaces)", (int) dense_kernel);
+        return true;
     }
 
     if (kernel == BEST_FATTN_KERNEL_NONE) {
