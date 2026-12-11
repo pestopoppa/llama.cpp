@@ -34,7 +34,7 @@ using llama_moe_cache_build_experts_t = ggml_tensor * (*)(ggml_tensor * cur, ggm
 // each layer has a slot map in host memory: when the scheduler copies it to the device, the copy callback uploads the missing experts
 class llama_moe_cache {
 public:
-    // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
+    // backends are all the backends of the context; size is the total budget, split among GPUs for their assigned layers
     // cpu_share is the share of the misses computed on the CPU instead of uploaded
     llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share);
     ~llama_moe_cache();

@@ -881,6 +881,14 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 // kq_mask, k_idxs, v_idxs, s_copy). Runs directly on cuda_ctx_dst->stream() with ZERO hipStreamSynchronize
 // calls (~220-330 us/tok saved across 27B, 35B-A3B, and Ink2) and ZERO cross-stream event overhead.
 #if defined(GGML_USE_HIP)
+static bool ggml_cuda_moe_staged_h2d_enabled() {
+    static const bool on = []() {
+        const char * v = getenv("GGML_HIP_MOE_STAGED_H2D");
+        return v != nullptr && atoi(v) != 0;
+    }();
+    return on;
+}
+
 static bool ggml_cuda_staged_h2d_enabled() {
     static const bool on = []() {
         const char * v = getenv("GGML_HIP_STAGED_H2D");
@@ -892,8 +900,10 @@ static bool ggml_cuda_staged_h2d_enabled() {
 struct ggml_cuda_staged_h2d_dev {
     static constexpr size_t RING_BYTES      = 512 * 1024;
     static constexpr size_t MAX_STAGE_BYTES = 64 * 1024;
+    static constexpr size_t MOE_RING_BYTES  = 8 * 1024 * 1024;
 
     std::mutex   mtx;
+    size_t       ring_bytes  = ggml_cuda_moe_staged_h2d_enabled() ? MOE_RING_BYTES : RING_BYTES;
     cudaStream_t last_stream = nullptr;
     char *       ring        = nullptr;
     size_t       ring_off    = 0;
@@ -903,9 +913,11 @@ struct ggml_cuda_staged_h2d_dev {
 
 static ggml_cuda_staged_h2d_dev g_staged_h2d[GGML_CUDA_MAX_DEVICES];
 
-static bool ggml_cuda_staged_h2d_copy_on_stream(int device, cudaStream_t stream, void * dst, const void * src, size_t size) {
+static bool ggml_cuda_staged_h2d_copy_on_stream(int device, cudaStream_t stream, void * dst, const void * src, size_t size, bool expert = false) {
+    const size_t max_stage = expert && ggml_cuda_moe_staged_h2d_enabled() ?
+        ggml_cuda_staged_h2d_dev::MOE_RING_BYTES : ggml_cuda_staged_h2d_dev::MAX_STAGE_BYTES;
     if (!ggml_cuda_staged_h2d_enabled() || device < 0 || device >= GGML_CUDA_MAX_DEVICES ||
-        size == 0 || size > ggml_cuda_staged_h2d_dev::MAX_STAGE_BYTES) {
+        size == 0 || size > max_stage) {
         return false;
     }
     auto & st = g_staged_h2d[device];
@@ -913,7 +925,8 @@ static bool ggml_cuda_staged_h2d_copy_on_stream(int device, cudaStream_t stream,
     if (!st.init_done) {
         st.init_done = true;
         ggml_cuda_set_device(device);
-        if (hipHostMalloc((void **) &st.ring, ggml_cuda_staged_h2d_dev::RING_BYTES, hipHostMallocDefault) == hipSuccess) {
+        // The explicit MoE opt-in permits only this bounded allocation even with GGML_CUDA_NO_PINNED.
+        if (hipHostMalloc((void **) &st.ring, st.ring_bytes, hipHostMallocDefault) == hipSuccess) {
             st.init_ok = true;
         } else {
             (void) hipGetLastError();
@@ -929,7 +942,7 @@ static bool ggml_cuda_staged_h2d_copy_on_stream(int device, cudaStream_t stream,
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaDeviceSynchronize());
         st.ring_off = 0;
-    } else if (st.ring_off + padded > ggml_cuda_staged_h2d_dev::RING_BYTES) {
+    } else if (st.ring_off + padded > st.ring_bytes) {
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaStreamSynchronize(stream));
         st.ring_off = 0;
@@ -3288,7 +3301,24 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
     ggml_cuda_q8ip_before_write(tensor, offset, size, cuda_ctx->stream());
-    CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+#if defined(GGML_USE_HIP)
+    if (ggml_cuda_moe_staged_h2d_enabled() &&
+            ggml_backend_buffer_get_usage(buf) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+            strncmp(tensor->name, "moe_cache.", 10) == 0) {
+        for (size_t pos = 0; pos < size;) {
+            const size_t chunk = std::min(size - pos, ggml_cuda_staged_h2d_dev::MOE_RING_BYTES);
+            void * dst = (char *) tensor->data + offset + pos;
+            const void * src = (const char *) data + pos;
+            if (!ggml_cuda_staged_h2d_copy_on_stream(cuda_ctx->device, cuda_ctx->stream(), dst, src, chunk, true)) {
+                CUDA_CHECK(cudaMemcpyAsync(dst, src, chunk, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+            }
+            pos += chunk;
+        }
+    } else
+#endif
+    {
+        CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+    }
     ggml_cuda_q8ip_after_write(tensor, offset, size, ggml_backend_buffer_get_usage(buf) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS,
         cuda_ctx->stream());
 }

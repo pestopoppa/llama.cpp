@@ -42,6 +42,7 @@ struct moe_cache_lru {
     int32_t tail[n_class];
     std::vector<int8_t>  list_of; // [n_slots] class list of the slot
     int32_t n_filled = 0;         // slots that hold an expert
+    size_t n_evicted = 0;
 
     std::vector<float>   crf;      // [n_layer*n_expert]
     std::vector<int64_t> last_use; // [n_layer*n_expert] layer clock at the last use, -1 if not used
@@ -272,6 +273,7 @@ struct moe_cache_lru {
             const int32_t s = victim(il);
             if (key_of[s] >= 0) {
                 slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
+                n_evicted++;
             } else {
                 n_filled++;
             }
@@ -364,6 +366,8 @@ struct llama_moe_cache::impl {
         size_t misses = 0;
         size_t cpu    = 0; // misses computed on the CPU
         size_t bytes  = 0;
+        size_t evictions = 0;
+        int64_t upload_us = 0;
     };
 
     static constexpr int64_t max_batch = 32;
@@ -373,6 +377,8 @@ struct llama_moe_cache::impl {
     stats stats_small; // up to 8 tokens per ubatch
     stats stats_large;
     stats stats_copy;  // experts copied from the cache for large batches
+    bool profile = false; // opt-in upload synchronization and periodic statistics
+    size_t n_lookups = 0;
 
     std::vector<device> devices;
     std::vector<group> groups;
@@ -401,6 +407,9 @@ struct llama_moe_cache::impl {
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
             n_expert_used(model.hparams.n_expert_used), layers(model.layers.size()), cpu_share(std::isfinite(cpu_share) ? std::clamp(cpu_share, 0.0f, 1.0f) : 0.0f) {
+        if (const char * env = getenv("LLAMA_MOE_CACHE_PROFILE")) {
+            profile = atoi(env) != 0;
+        }
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
@@ -452,10 +461,14 @@ struct llama_moe_cache::impl {
         // one extra slot at the end, CUDA MMQ can read past the last expert
         n_zero = this->cpu_share > 0.0f ? std::min<int32_t>(n_expert_used, 64) : 0;
         auto alloc_size = [&](const group & g, int32_t n_slots) {
-            const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
+            const auto buft = devices[g.id].buft;
+            const size_t alignment = ggml_backend_buft_get_alignment(buft);
             size_t res = 0;
             for (const ggml_tensor * t : g.ref) {
-                res += GGML_PAD(t->nb[2]*(n_slots + n_zero + 1), alignment);
+                ggml_tensor bank = *t;
+                bank.ne[2] = n_slots + n_zero + 1;
+                bank.nb[3] = bank.nb[2]*bank.ne[2];
+                res += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, &bank), alignment);
             }
             return res;
         };
@@ -659,15 +672,15 @@ struct llama_moe_cache::impl {
         return devices[groups[layers[il].ig].id].backend;
     }
 
-    // trace format, little endian: "MCT1", then u32 n_layer, n_expert_used, n_group
+    // trace format, little endian: "MCT2", then u32 n_layer, n_expert_used, n_group
     // per group: u32 device, n_expert, n_layers, the layers (u32), f64 split, split_sum, u64 group host bytes, device host bytes, alignment,
-    //            u32 n_tensors, the bytes of one expert of each tensor (u64)
+    //            u32 n_tensors, the bytes of one expert of each tensor (u64), backend padding of each bank (u64)
     // then one record per slot lookup: i32 layer, experts per token, n_ids, the ids (i32)
     void write_trace_header(double split_sum) {
         auto u32 = [&](uint32_t v) { fwrite(&v, sizeof(v), 1, trace); };
         auto u64 = [&](uint64_t v) { fwrite(&v, sizeof(v), 1, trace); };
         auto f64 = [&](double   v) { fwrite(&v, sizeof(v), 1, trace); };
-        fwrite("MCT1", 1, 4, trace);
+        fwrite("MCT2", 1, 4, trace);
         u32(layers.size());
         u32(n_expert_used);
         u32(groups.size());
@@ -687,6 +700,9 @@ struct llama_moe_cache::impl {
             u32(g.ref.size());
             for (const ggml_tensor * t : g.ref) {
                 u64(t->nb[2]);
+            }
+            for (const ggml_tensor * t : g.ref) {
+                u64(ggml_backend_buft_get_alloc_size(d.buft, t) - ggml_nbytes(t));
             }
         }
     }
@@ -838,6 +854,7 @@ struct llama_moe_cache::impl {
             return (size_t) (acc >> 16);
         };
         size_t n_hit = 0;
+        const size_t evictions_before = g.lru.n_evicted;
         if (!g.lru.plan(il, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
@@ -854,6 +871,7 @@ struct llama_moe_cache::impl {
         }
 
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
+        const int64_t upload_start = profile && !fills.empty() ? ggml_time_us() : 0;
         size_t bytes = 0;
         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
             const ggml_tensor * w    = l.experts[ip];
@@ -875,6 +893,14 @@ struct llama_moe_cache::impl {
         st.misses += fills.size() + cpu.size();
         st.cpu    += cpu.size();
         st.bytes  += bytes;
+        st.evictions += g.lru.n_evicted - evictions_before;
+        if (upload_start != 0) {
+            ggml_backend_synchronize(backend);
+            st.upload_us += ggml_time_us() - upload_start;
+        }
+        if (profile && ++n_lookups % 1024 == 0) {
+            log_stats();
+        }
 
         // the next copy synchronizes the backend before it changes the slot map again
         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
@@ -888,8 +914,11 @@ struct llama_moe_cache::impl {
             if (n == 0) {
                 return;
             }
-            LLAMA_LOG_INFO("llama_moe_cache: %s: hits = %zu, misses = %zu (%zu on the CPU), hit rate = %.2f%%, uploaded = %.2f MiB\n",
-                name, st.hits, st.misses, st.cpu, 100.0*st.hits/n, st.bytes/1024.0/1024.0);
+            LLAMA_LOG_INFO("llama_moe_cache: %s: hits = %zu, misses = %zu (%zu on the CPU), hit rate = %.2f%%, uploaded = %.2f MiB, evictions = %zu\n",
+                name, st.hits, st.misses, st.cpu, 100.0*st.hits/n, st.bytes/1024.0/1024.0, st.evictions);
+            if (st.upload_us > 0) {
+                LLAMA_LOG_INFO("llama_moe_cache: %s: upload = %.2f ms (synchronized profiling)\n", name, st.upload_us/1000.0);
+            }
         };
         log("ubatch <= 8", stats_small);
         log("ubatch  > 8", stats_large);
