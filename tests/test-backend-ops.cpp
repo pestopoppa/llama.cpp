@@ -8195,8 +8195,9 @@ struct test_mul_mat_id_fusion : public test_case {
 };
 
 struct test_mul_mat_id_swiglu : public test_mul_mat_id_fusion {
-    test_mul_mat_id_swiglu(int64_t n)
-        : test_mul_mat_id_fusion(GGML_TYPE_IQ3_S, GGML_TYPE_F32, 64, 10, true, 640, n, 2560, 2) {}
+    // m: 640, or the part of one device with LLAMA_SPLIT_MODE_TENSOR
+    test_mul_mat_id_swiglu(int64_t n, int64_t m = 640)
+        : test_mul_mat_id_fusion(GGML_TYPE_IQ3_S, GGML_TYPE_F32, 64, 10, true, m, n, 2560, 2) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * up_w = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
@@ -16714,6 +16715,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int64_t n : {1, 6, 12, 24}) {
             test_cases.emplace_back(new test_mul_mat_id_swiglu(n));
             test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 64, 10, false, 2560, n, 640));
+            test_cases.emplace_back(new test_mul_mat_id_swiglu(n, 320));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 64, 10, false, 2560, n, 320));
         }
     }
     if (test_backend_ops_extra_case_set("w33j_served_prefill")) {
@@ -16992,6 +16995,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         for (int64_t n : {1, 6, 12, 24}) {
             test_cases.emplace_back(new test_mul_mat_id_swiglu(n));
             test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 64, 10, false, 2560, n, 640));
+            test_cases.emplace_back(new test_mul_mat_id_swiglu(n, 320));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 64, 10, false, 2560, n, 320));
         }
     }
     if (test_backend_ops_extra_case_set("w33j_served_prefill")) {

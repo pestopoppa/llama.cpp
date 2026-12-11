@@ -22,6 +22,8 @@ struct llama_cparams {
 
     int32_t  nextn_layer_offset = 0;
 
+    bool split_mode_tensor = false; // the model is split with LLAMA_SPLIT_MODE_TENSOR: every device has a part of each logits row
+
     float rope_freq_base;
     float rope_freq_scale;
 

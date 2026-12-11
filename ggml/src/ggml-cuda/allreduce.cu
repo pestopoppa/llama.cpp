@@ -1,6 +1,6 @@
 #include "allreduce.cuh"
 
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if !defined(GGML_USE_MUSA)
 
 #include "convert.cuh"
 #include "ggml-impl.h"
@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 
 // ---------------------------------------------------------------------------
 // CUDA AllReduce for tensor-parallel inference across two GPUs.
@@ -56,13 +57,27 @@
 // atomicAdd_system() requires hostNativeAtomicSupported, which is unavailable
 // on PCIe-attached consumer GPUs without NVLink, so the volatile path is the
 // portable choice.
+//
+// HIP: the buffers are fine-grained (hipHostMallocCoherent) and the flag uses
+// system-scope release/acquire atomics.  On gfx90a a volatile access is not
+// enough: it may be served from (or parked in) the L2, so the peer's token
+// could never be observed.  Plain loads/stores (no RMW) keep this independent
+// of PCIe atomics support.
 // ---------------------------------------------------------------------------
 
 static __device__ __forceinline__ void ggml_cuda_ar_signal_set(int * p, int token) {
+#ifdef GGML_USE_HIP
+    __hip_atomic_store(p, token, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
     *(volatile int *)p = token;
+#endif // GGML_USE_HIP
 }
-static __device__ __forceinline__ int ggml_cuda_ar_signal_get(const int * p) {
+static __device__ __forceinline__ int ggml_cuda_ar_signal_get(int * p) {
+#ifdef GGML_USE_HIP
+    return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
     return *(const volatile int *)p;
+#endif // GGML_USE_HIP
 }
 
 // Byte spacing between adjacent arrival ints.  64 bytes (one cache line)
@@ -104,13 +119,17 @@ static constexpr int GGML_CUDA_AR_KERNEL_BLOCKS = 8;
 // thread 0 of each block signals/spins on that slot independently of other
 // blocks.  Tail elements (the leftover < ELEMS_PER_VEC at the end) are
 // handled only by block 0 to avoid cross-block writes to the same slots.
+//
+// host_mine / host_other must NOT be __restrict__: LLVM's AMDGPU alias analysis
+// treats a noalias + read-only kernel argument as constant memory, which no fence
+// orders, so the phase 3 loads could legally be hoisted above the phase 2 spin.
 // ---------------------------------------------------------------------------
 template <typename T_dst, typename T_wire>
 static __global__ void ggml_cuda_ar_kernel(
         const T_dst  *              sendbuf,
         T_dst        *              recvbuf,
-        T_wire       * __restrict__ host_mine,
-        const T_wire * __restrict__ host_other,
+        T_wire       *              host_mine,
+        const T_wire *              host_other,
         int                         count,
         int *                       arrival_mine,
         int *                       arrival_other,
@@ -134,10 +153,16 @@ static __global__ void ggml_cuda_ar_kernel(
     {
         for (int i = gtid; i < count_vec; i += gnt) {
             const int off = i * ELEMS_PER_VEC;
-            T_wire wire[ELEMS_PER_VEC];
+            // Load the vector up front: the conversions below may branch, which would serialize the loads.
+            T_dst src[ELEMS_PER_VEC];
             #pragma unroll
             for (int k = 0; k < ELEMS_PER_VEC; ++k) {
-                wire[k] = ggml_cuda_cast<T_wire>(sendbuf[off + k]);
+                src[k] = sendbuf[off + k];
+            }
+            alignas(ggml_cuda_get_max_cpy_bytes()) T_wire wire[ELEMS_PER_VEC];
+            #pragma unroll
+            for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+                wire[k] = ggml_cuda_cast<T_wire>(src[k]);
             }
             ggml_cuda_memcpy_1<sizeof(wire)>(&host_mine[off], wire);
         }
@@ -154,18 +179,20 @@ static __global__ void ggml_cuda_ar_kernel(
     // spins for the matching slot from peer.  Per-block tokens mean blocks
     // proceed independently -- no inter-block barrier needed.
     if (tid == 0) {
-        int       * my_slot    = arrival_mine  + bid * ARRIVAL_INTS;
-        const int * other_slot = arrival_other + bid * ARRIVAL_INTS;
+        int * my_slot    = arrival_mine  + bid * ARRIVAL_INTS;
+        int * other_slot = arrival_other + bid * ARRIVAL_INTS;
 
         ggml_cuda_ar_signal_set(my_slot, token);
         __threadfence_system(); // make our signal visible system-wide
 
         while (ggml_cuda_ar_signal_get(other_slot) != token) {
-#if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+#if defined(GGML_USE_HIP)
+            __builtin_amdgcn_s_sleep(1); // ~64 clocks
+#elif __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
             __nanosleep(100);
 #else
             NO_DEVICE_CODE;
-#endif // __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+#endif // defined(GGML_USE_HIP)
         }
     }
 
@@ -179,11 +206,16 @@ static __global__ void ggml_cuda_ar_kernel(
     {
         for (int i = gtid; i < count_vec; i += gnt) {
             const int off = i * ELEMS_PER_VEC;
-            T_wire wire[ELEMS_PER_VEC];
+            T_dst src[ELEMS_PER_VEC];
+            #pragma unroll
+            for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+                src[k] = sendbuf[off + k];
+            }
+            alignas(ggml_cuda_get_max_cpy_bytes()) T_wire wire[ELEMS_PER_VEC];
             ggml_cuda_memcpy_1<sizeof(wire)>(wire, &host_other[off]);
             #pragma unroll
             for (int k = 0; k < ELEMS_PER_VEC; ++k) {
-                const T_wire d_low = ggml_cuda_cast<T_wire>(sendbuf[off + k]);
+                const T_wire d_low = ggml_cuda_cast<T_wire>(src[k]);
                 recvbuf[off + k] = ggml_cuda_cast<T_dst>(
                     ggml_cuda_cast<float>(d_low) + ggml_cuda_cast<float>(wire[k]));
             }
@@ -235,7 +267,13 @@ static constexpr size_t GGML_CUDA_AR_MAX_BYTES = 1024 * 1024; // 1 MB
 
 // Copy-engine path: largest tensor accepted on this path; sets host_large /
 // dev_tmp allocation size.
+#ifdef GGML_USE_HIP
+// Keep pinned memory small: 2 GPUs x (2 x 1 MB + 4 MB) = 12 MB per pipeline, and there is
+// one pipeline per llama context (e.g. target + draft).  copy_outer slices larger reductions.
+static constexpr size_t GGML_CUDA_AR_COPY_MAX_BYTES = 4 * 1024 * 1024; // 4 MB
+#else
 static constexpr size_t GGML_CUDA_AR_COPY_MAX_BYTES = 32 * 1024 * 1024; // 32 MB
+#endif // GGML_USE_HIP
 
 // AR wire size at which the copy-engine path takes over from the chunked-
 // kernel path.  Override via GGML_CUDA_AR_COPY_THRESHOLD.
@@ -272,8 +310,11 @@ struct ggml_cuda_ar_host_mapping {
     uint8_t * dev  = nullptr;   // device-side pointer for kernels / cudaMemset
 
     cudaError_t alloc(size_t bytes) {
-        cudaError_t rc = cudaHostAlloc(reinterpret_cast<void **>(&host), bytes,
-                                       cudaHostAllocPortable | cudaHostAllocMapped);
+        unsigned int flags = cudaHostAllocPortable | cudaHostAllocMapped;
+#ifdef GGML_USE_HIP
+        flags |= hipHostMallocCoherent; // fine-grained: cross-GPU visibility while kernels are running
+#endif // GGML_USE_HIP
+        cudaError_t rc = cudaHostAlloc(reinterpret_cast<void **>(&host), bytes, flags);
         if (rc != cudaSuccess) {
             host = nullptr;
             return rc;
@@ -485,6 +526,9 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
         ggml_cuda_ar_pipeline_free(p);
         return nullptr;
     }
+#ifdef GGML_USE_HIP
+    memset(p->arrival.host, 0, arrival_bytes); // fine-grained memory, no GPU blit needed
+#else
     ggml_cuda_set_device(p->devices[0]);
     if (cudaMemset(p->arrival.dev, 0, arrival_bytes) != cudaSuccess) {
         GGML_LOG_ERROR("%s: cudaMemset for arrival ring failed (%zu bytes)\n",
@@ -492,6 +536,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
         ggml_cuda_ar_pipeline_free(p);
         return nullptr;
     }
+#endif // GGML_USE_HIP
 
     // Per-device pinned staging buffers -- POOL_SIZE-deep ring so the chunked-
     // kernel can write the next slot's data while the peer is still reading
@@ -900,6 +945,12 @@ bool ggml_cuda_ar_allreduce(
             const auto [slot, token] = ggml_cuda_ar_acquire_slot(p);
             const bool last_chunk = chunk_start + (int64_t) chunk_elems == ne;
 
+            // The two kernels busy-wait on each other, so every pair must be submitted in the same
+            // relative order on both GPUs: on HIP streams can share a hardware queue, and pairs
+            // interleaved by two host threads would block each other forever.
+            static std::mutex launch_mutex;
+            std::lock_guard<std::mutex> launch_lock(launch_mutex);
+
             for (int i = 0; i < n; ++i) {
                 const int peer = 1 - i;  // valid for n == 2 only
                 ggml_cuda_set_device(p->devices[i]);
@@ -952,11 +1003,11 @@ bool ggml_cuda_ar_allreduce(
     return ok;
 }
 
-#else // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+#else // defined(GGML_USE_MUSA)
 
-// HIP and MUSA lack the host-mapped pinned-memory APIs (cudaHostAllocPortable
+// MUSA lacks the host-mapped pinned-memory APIs (cudaHostAllocPortable
 // / cudaHostAllocMapped / cudaHostGetDevicePointer) and __nanosleep that this
-// implementation relies on, so the internal AllReduce is a CUDA-only feature.
+// implementation relies on, so the internal AllReduce is CUDA/HIP only.
 // The dispatcher in ggml-cuda.cu treats a nullptr pipeline as "init failed"
 // and silently falls back to the meta backend's generic AllReduce.
 ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int *, size_t) {
@@ -968,4 +1019,4 @@ bool ggml_cuda_ar_allreduce(ggml_cuda_ar_pipeline *, ggml_backend_t *, ggml_tens
     return false;
 }
 
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#endif // !defined(GGML_USE_MUSA)

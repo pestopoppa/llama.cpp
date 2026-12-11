@@ -92,6 +92,19 @@ void llama_memory_hybrid_idx::idxk_init(const llama_model & model, bool unified,
         return fail("unified KV with several sequences per stream");
     }
 
+    // the meta device of LLAMA_SPLIT_MODE_TENSOR has no backend reg, so look at the devices that it wraps
+    // its rows are mirrored, as are the indexer cache and projections (see llama_meta_device_get_split_state)
+    auto is_rocm = [](ggml_backend_dev_t dev) {
+        const size_t n_devs = ggml_backend_meta_dev_n_devs(dev); // 0: not a meta device
+        for (size_t i = 0; i < std::max<size_t>(n_devs, 1); ++i) {
+            const auto reg = ggml_backend_dev_backend_reg(n_devs == 0 ? dev : ggml_backend_meta_dev_simple_dev(dev, i));
+            if (reg == nullptr || strcmp(ggml_backend_reg_name(reg), "ROCm") != 0) {
+                return false;
+            }
+        }
+        return true;
+    };
+
     std::vector<int32_t> layers;
     for (int32_t il = 0; il < (int32_t) hp.n_layer(); ++il) {
         if (!mem_idx->has_layer(il) || hp.dsv4_compress_ratios[il] == 0) {
@@ -107,9 +120,12 @@ void llama_memory_hybrid_idx::idxk_init(const llama_model & model, bool unified,
             const auto wb = ggml_backend_buffer_get_type(w->buffer);
             const auto dev = ggml_backend_buft_get_device(kb);
             if (ggml_backend_buft_is_host(kb) || ggml_backend_buft_is_host(wb) || dev == nullptr ||
-                ggml_backend_buft_get_device(wb) != dev ||
-                strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "ROCm") != 0) {
+                ggml_backend_buft_get_device(wb) != dev || !is_rocm(dev)) {
                 return fail("GPU indexer K and index_k_norm must share a ROCm device");
+            }
+            // the meta buffer reserves 16 views per tensor and graph, the store takes up to 3 per stream
+            if (ggml_backend_meta_dev_n_devs(dev) > 0 && mem_idx->get_n_stream() > 5) {
+                return fail("tensor split with more than 5 streams");
             }
         } else if (!ggml_backend_buffer_is_host(k->buffer) || !ggml_backend_buffer_is_host(w->buffer)) {
             return fail("CPU indexer tensors are not in host memory");

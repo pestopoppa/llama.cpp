@@ -1235,6 +1235,9 @@ static ggml_backend_buffer_type_t llama_ple_pinned_buft(const buft_list_t * buft
             continue;
         }
         auto * reg = ggml_backend_dev_backend_reg(cur.first);
+        if (!reg) {
+            continue; // the meta device of LLAMA_SPLIT_MODE_TENSOR
+        }
         auto * get_buft = (ggml_backend_buffer_type_t (*)(void))
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_mapped_host_buffer_type");
         ggml_backend_buffer_type_t buft = get_buft ? get_buft() : nullptr;

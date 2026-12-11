@@ -3,6 +3,7 @@
 // Wave 41 (GGML_HIP_Q38FN_W41, default 2, 0 = off): Q38FN routed MoE for gfx90a, 1..32 tokens, top-10.
 //   1: q38fn_w41_gu, IQ3_S fused gate + up + SwiGLU, K = 2560, N = 640.
 //   2: 1 and q38fn_w41_dn, IQ4_NL down, K = 640, N = 2560.
+// LLAMA_SPLIT_MODE_TENSOR splits the 640: gate + up take any multiple of 64 rows, down takes K = 320 (2 devices).
 // GGML_HIP_Q38FN_W41_T1  (default 1, 0 = off): also T = 1.
 // GGML_HIP_Q38FN_W41_T32 (default 1, 0 = off): also T = 9..32.
 // GGML_HIP_Q38FN_W41_OPT (default auto: 0 at T = 1, 1 at T >= 2): 1 = twice the rows per workgroup.
@@ -11,6 +12,7 @@
 // Both rows split into 1.25 blocks per lane, so no lane idles. Weights are loaded and decoded once into VGPRs.
 //   IQ3_S  (80 groups of 32 weights): lane L takes group L and the 8 weights L & 3 of group 64 + (L >> 2).
 //   IQ4_NL (20 blocks of 32 weights): 16 lanes per row. Lane l takes block l and dword l & 3 of block 16 + (l >> 2).
+//          (10 blocks, K = 320):       8 lanes per row. Lane l takes block l and dword l & 3 of block  8 + (l >> 2).
 // The scales and the last groups are loaded one dword per lane and broadcast within quads (a quad never spans two blocks).
 //
 // Included by mmq-q8-m1.cu after q4k-moe-w40.cuh (its helpers are reused). With Q4W40_CPU_EMULATE: lane math only.
@@ -30,7 +32,8 @@
 #define Q38W41_I3_BLOCK 110  // sizeof(block_iq3_s): d 0, qs 2, qh 66, signs 74, scales 106
 #define Q38W41_NL_BLOCK 18   // sizeof(block_iq4_nl): d 0, qs 2
 #define Q38W41_I3_ROW (Q38W41_E / 256 * Q38W41_I3_BLOCK)
-#define Q38W41_NL_ROW (Q38W41_F /  32 * Q38W41_NL_BLOCK)
+#define Q38W41_NL_ROW(K) ((K) / 32 * Q38W41_NL_BLOCK)
+#define Q38W41_NL_LANES(K) ((K) / 40)  // lanes per row: 1.25 blocks each
 
 // ---------------------------------------------------------------- lane math, shared with the CPU check
 
@@ -56,13 +59,14 @@ struct q38w41_act {
 
 // Block of the activation vector, and block / part of the shared group.
 Q4W40_D int q38w41_i3_tail(const int L) { return 64 + (L >> 2); }
-Q4W40_D int q38w41_nl_tail(const int l) { return 16 + (l >> 2); }
+template <int LANES>
+Q4W40_D int q38w41_nl_tail(const int l) { return LANES + (l >> 2); }
 
-template <bool IQ3>
+template <bool IQ3, int LANES = 64>
 Q4W40_D q38w41_act q38w41_load_act(const q4w40_q8 * y, const int l) {
     q38w41_act r;
     const q4w40_q8 * m = y + l;
-    const q4w40_q8 * t = y + (IQ3 ? q38w41_i3_tail(l) : q38w41_nl_tail(l));
+    const q4w40_q8 * t = y + (IQ3 ? q38w41_i3_tail(l) : q38w41_nl_tail<LANES>(l));
     const uint32_t ds = m->ds, tds = t->ds;
     const int u = l & 3;
     r.a0 = q4w40_load4(m->qs);
@@ -143,9 +147,10 @@ struct q38w41_nl_raw {
     int32_t  t;
 };
 
+template <int LANES>
 Q4W40_D q38w41_nl_raw q38w41_nl_load(const char * p, const uint32_t row_off, const int l) {
     q38w41_nl_raw r;
-    const uint32_t m = row_off + l * Q38W41_NL_BLOCK, t = row_off + q38w41_nl_tail(l) * Q38W41_NL_BLOCK;
+    const uint32_t m = row_off + l * Q38W41_NL_BLOCK, t = row_off + q38w41_nl_tail<LANES>(l) * Q38W41_NL_BLOCK;
     r.q  = q38w41_load<q4w40_i4>(p + (size_t) (m + 2));
     r.d  = q38w41_load<uint16_t>(p + (size_t) m);
     r.t  = q38w41_load<int32_t>(p + (size_t) (t + 2 + 4 * (l & 3)));
@@ -264,14 +269,15 @@ Q4W40_D bool q38w41_claim(const int32_t * ids, const int ids_ld, const int n_exp
 // OPT = 1 needs more than the 64 VGPRs that 8 waves per SIMD allow.
 #define Q38W41_LAUNCH_BOUNDS(OPT) __launch_bounds__(64, (OPT) ? 4 : 8)
 #define Q38W41_GU_ROWS(OPT) ((OPT) ? 2 : 1)
-#define Q38W41_DN_ROWS(OPT) ((OPT) ? 16 : 8)
+#define Q38W41_DN_SETS(OPT) ((OPT) ? 4 : 2)
+#define Q38W41_DN_ROWS(K, OPT) (64 / Q38W41_NL_LANES(K) * Q38W41_DN_SETS(OPT))
 
-// grid (640 / R rows, 10 slots, T tokens)
+// grid (n_ff / R rows, 10 slots, T tokens). n_ff: 640, or the part of this device
 template <int TM, int OPT>
 static __global__ void Q38W41_LAUNCH_BOUNDS(OPT)
 q38fn_w41_gu(const char * __restrict__ U, const char * __restrict__ G, const void * __restrict__ yv,
              const int32_t * __restrict__ ids, const int ids_ld, const int n_experts,
-             float * __restrict__ dst, const int dst_s1, const int dst_s2) {
+             float * __restrict__ dst, const int dst_s1, const int dst_s2, const int n_ff) {
 #if defined(__gfx90a__)
     constexpr int R = Q38W41_GU_ROWS(OPT);
     const q4w40_q8 * y = (const q4w40_q8 *) yv;
@@ -280,13 +286,13 @@ q38fn_w41_gu(const char * __restrict__ U, const char * __restrict__ G, const voi
     q38w41_set<TM> set;
     if (!q38w41_claim<TM>(ids, ids_ld, n_experts, first, e, set)) {
         if (e < 0 && blockIdx.x == 0) {  // negative id: no expert, the output row is zero
-            zero_mmid_row(dst + (size_t) blockIdx.z * dst_s2 + blockIdx.y * dst_s1, Q38W41_F);
+            zero_mmid_row(dst + (size_t) blockIdx.z * dst_s2 + blockIdx.y * dst_s1, n_ff);
         }
         return;
     }
     __shared__ q4w40_i4 lds[128];
     const int L = threadIdx.x, row = (int) blockIdx.x * R;
-    const size_t off = (size_t) e * (Q38W41_F * Q38W41_I3_ROW) + (size_t) (unsigned) (row * Q38W41_I3_ROW);
+    const size_t off = (size_t) e * (size_t) (unsigned) (n_ff * Q38W41_I3_ROW) + (size_t) (unsigned) (row * Q38W41_I3_ROW);
     const q4w40_i4 g0 = q4w40_load4(iq3s_grid + 4 * L), g1 = q4w40_load4(iq3s_grid + 256 + 4 * L);
     q38w41_i3_raw raw[2 * R];  // up, gate of each row
 #pragma unroll
@@ -322,19 +328,21 @@ q38fn_w41_gu(const char * __restrict__ U, const char * __restrict__ G, const voi
         en = TM == 1 ? -1 : set.pop();
     } while (en >= 0);
 #else
-    GGML_UNUSED_VARS(U, G, yv, ids, ids_ld, n_experts, dst, dst_s1, dst_s2);
+    GGML_UNUSED_VARS(U, G, yv, ids, ids_ld, n_experts, dst, dst_s1, dst_s2, n_ff);
     NO_DEVICE_CODE;
 #endif
 }
 
-// grid (2560 / rows, 10 slots, T tokens): 4 rows across the wave x R
-template <int TM, int OPT>
+// grid (2560 / rows, 10 slots, T tokens): 4 (K = 320: 8) rows across the wave x R
+template <int K, int TM, int OPT>
 static __global__ void Q38W41_LAUNCH_BOUNDS(OPT)
 q38fn_w41_dn(const char * __restrict__ W, const void * __restrict__ yv,
              const int32_t * __restrict__ ids, const int ids_ld, const int n_experts,
              float * __restrict__ dst, const int dst_s1, const int dst_s2) {
 #if defined(__gfx90a__)
-    constexpr int R = Q38W41_DN_ROWS(OPT) / 4;
+    constexpr int R     = Q38W41_DN_SETS(OPT);
+    constexpr int LANES = Q38W41_NL_LANES(K);
+    constexpr int RW    = 64 / LANES;  // rows across the wave
     const q4w40_q8 * y = (const q4w40_q8 *) yv;
     const int first = (int) (blockIdx.z * Q38W41_TOPK + blockIdx.y);
     int e;
@@ -345,12 +353,12 @@ q38fn_w41_dn(const char * __restrict__ W, const void * __restrict__ yv,
         }
         return;
     }
-    const int L = threadIdx.x, l = L & 15, row = (int) blockIdx.x * (4 * R);
-    const char * p = W + (size_t) e * (Q38W41_E * Q38W41_NL_ROW) + (size_t) (unsigned) (row * Q38W41_NL_ROW);
+    const int L = threadIdx.x, l = L % LANES, lr = L / LANES, row = (int) blockIdx.x * (RW * R);
+    const char * p = W + (size_t) e * (Q38W41_E * Q38W41_NL_ROW(K)) + (size_t) (unsigned) (row * Q38W41_NL_ROW(K));
     q38w41_nl_raw raw[R];
 #pragma unroll
     for (int i = 0; i < R; ++i) {
-        raw[i] = q38w41_nl_load(p + i * (4 * Q38W41_NL_ROW), (L >> 4) * Q38W41_NL_ROW, l);
+        raw[i] = q38w41_nl_load<LANES>(p + i * (RW * Q38W41_NL_ROW(K)), lr * Q38W41_NL_ROW(K), l);
     }
     __builtin_amdgcn_sched_barrier(0);
     q38w41_row w[R];
@@ -361,18 +369,18 @@ q38fn_w41_dn(const char * __restrict__ W, const void * __restrict__ yv,
     int en = first;
     do {
         const int tok = en / Q38W41_TOPK, slot = en - tok * Q38W41_TOPK;
-        const q38w41_act a = q38w41_load_act<false>(y + en * (Q38W41_F / 32), l);
+        const q38w41_act a = q38w41_load_act<false, LANES>(y + en * (K / 32), l);
         float v[R];
 #pragma unroll
         for (int i = 0; i < R; ++i) {
             v[i] = q38w41_dot(w[i], a);
         }
-        q4w40_reduce<16>(v);
+        q4w40_reduce<LANES>(v);
         if (l == 0) {
-            float * o = dst + (size_t) tok * dst_s2 + slot * dst_s1 + row + (L >> 4);
+            float * o = dst + (size_t) tok * dst_s2 + slot * dst_s1 + row + lr;
 #pragma unroll
             for (int i = 0; i < R; ++i) {
-                o[4 * i] = v[i];
+                o[RW * i] = v[i];
             }
         }
         en = TM == 1 ? -1 : set.pop();
@@ -417,8 +425,13 @@ bool ggml_cuda_q38fn_w41_eligible(
         return false;
     }
     const ggml_type type = fusion ? GGML_TYPE_IQ3_S : GGML_TYPE_IQ4_NL;
-    const int64_t K = fusion ? Q38W41_E : Q38W41_F;
-    const int64_t N = fusion ? Q38W41_F : Q38W41_E;
+    // the FFN dim is 640, or the part of this device with LLAMA_SPLIT_MODE_TENSOR
+    const int64_t F = w->ne[fusion ? 1 : 0];
+    if (fusion ? F <= 0 || F > Q38W41_F || F % 64 != 0 : F != Q38W41_F && F != Q38W41_F / 2) {
+        return false;
+    }
+    const int64_t K = fusion ? Q38W41_E : F;
+    const int64_t N = fusion ? F : Q38W41_E;
     const int64_t T = dst->ne[2];
     auto weight_ok = [&](const ggml_tensor * t) {
         return t->type == type && t->ne[0] == K && t->ne[1] == N && t->ne[2] == w->ne[2] && t->ne[3] == 1 &&
@@ -469,33 +482,33 @@ static int q38w41_opt(const int T) {
     return env == -1 ? T > 1 : env & 1;
 }
 
-// args: the kernel arguments.
-template <bool UP, int TM, int OPT, typename... A>
-static void q38w41_launch_opt(const int T, cudaStream_t stream, A... args) {
-    if constexpr (UP) {
-        q38fn_w41_gu<TM, OPT><<<dim3(Q38W41_F / Q38W41_GU_ROWS(OPT), Q38W41_TOPK, T), 64, 0, stream>>>(args...);
+// K: of the down projection, 0 = gate + up. n_ff: the FFN dim. args: the kernel arguments.
+template <int K, int TM, int OPT, typename... A>
+static void q38w41_launch_opt(const int T, const int n_ff, cudaStream_t stream, A... args) {
+    if constexpr (K == 0) {
+        q38fn_w41_gu<TM, OPT><<<dim3(n_ff / Q38W41_GU_ROWS(OPT), Q38W41_TOPK, T), 64, 0, stream>>>(args..., n_ff);
     } else {
-        q38fn_w41_dn<TM, OPT><<<dim3(Q38W41_E / Q38W41_DN_ROWS(OPT), Q38W41_TOPK, T), 64, 0, stream>>>(args...);
+        q38fn_w41_dn<K, TM, OPT><<<dim3(Q38W41_E / Q38W41_DN_ROWS(K, OPT), Q38W41_TOPK, T), 64, 0, stream>>>(args...);
     }
 }
-template <bool UP, int TM, typename... A>
-static void q38w41_launch_tm(const int T, cudaStream_t stream, A... args) {
+template <int K, int TM, typename... A>
+static void q38w41_launch_tm(const int T, const int n_ff, cudaStream_t stream, A... args) {
     if (q38w41_opt(T)) {
-        q38w41_launch_opt<UP, TM, 1>(T, stream, args...);
+        q38w41_launch_opt<K, TM, 1>(T, n_ff, stream, args...);
     } else {
-        q38w41_launch_opt<UP, TM, 0>(T, stream, args...);
+        q38w41_launch_opt<K, TM, 0>(T, n_ff, stream, args...);
     }
 }
-template <bool UP, typename... A>
-static void q38w41_launch(const int T, cudaStream_t stream, A... args) {
+template <int K, typename... A>
+static void q38w41_launch(const int T, const int n_ff, cudaStream_t stream, A... args) {
     if (T == 1) {
-        q38w41_launch_tm<UP, 1>(T, stream, args...);
+        q38w41_launch_tm<K, 1>(T, n_ff, stream, args...);
     } else if (T <= 6) {
-        q38w41_launch_tm<UP, 6>(T, stream, args...);
+        q38w41_launch_tm<K, 6>(T, n_ff, stream, args...);
     } else if (T <= 12) {
-        q38w41_launch_tm<UP, 12>(T, stream, args...);
+        q38w41_launch_tm<K, 12>(T, n_ff, stream, args...);
     } else {
-        q38w41_launch_tm<UP, 32>(T, stream, args...);
+        q38w41_launch_tm<K, 32>(T, n_ff, stream, args...);
     }
 }
 #endif
@@ -512,23 +525,27 @@ bool ggml_cuda_q38fn_w41_try(
     void *    y      = (char *) ctx.w40_q8_buf + (size_t) GGML_CUDA_MAX_STREAMS * Q4W40_Y_STRIDE +
         (size_t) ctx.curr_stream_no * Q38W41_Y_STRIDE;
     const int T      = (int) dst->ne[2];
+    const int n_ff   = (int) w->ne[fusion ? 1 : 0];
     const int ids_ld = (int) (ids->nb[1] / sizeof(int32_t));
     const int s1     = (int) (dst->nb[1] / sizeof(float));
     const int s2     = (int) (dst->nb[2] / sizeof(float));
     quantize_row_q8_1_cuda((const float *) x->data, nullptr, y, w->type, x->ne[0], x->nb[1] / sizeof(float),
         x->nb[2] / sizeof(float), x->nb[3] / sizeof(float), x->ne[0], x->ne[1], x->ne[2], x->ne[3], stream);
     if (fusion) {
-        q38w41_launch<true>(T, stream, (const char *) w->data, (const char *) fusion->gate->data, (const void *) y,
+        q38w41_launch<0>(T, n_ff, stream, (const char *) w->data, (const char *) fusion->gate->data, (const void *) y,
+            (const int32_t *) ids->data, ids_ld, (int) w->ne[2], (float *) dst->data, s1, s2);
+    } else if (n_ff == Q38W41_F) {
+        q38w41_launch<Q38W41_F>(T, n_ff, stream, (const char *) w->data, (const void *) y,
             (const int32_t *) ids->data, ids_ld, (int) w->ne[2], (float *) dst->data, s1, s2);
     } else {
-        q38w41_launch<false>(T, stream, (const char *) w->data, (const void *) y,
+        q38w41_launch<Q38W41_F / 2>(T, n_ff, stream, (const char *) w->data, (const void *) y,
             (const int32_t *) ids->data, ids_ld, (int) w->ne[2], (float *) dst->data, s1, s2);
     }
     CUDA_CHECK(cudaGetLastError());
     static std::atomic<unsigned> seen{0};
     const unsigned bit = 1u << (2 * (T == 1 ? 0 : T <= 6 ? 1 : T <= 12 ? 2 : 3) + (fusion != nullptr));
     if (!(seen.fetch_or(bit) & bit)) {
-        GGML_LOG_INFO("W41 Q38FN MoE: projection=%s T=%d mode=%d opt=%d\n", fusion ? "gate_up" : "down", T,
+        GGML_LOG_INFO("W41 Q38FN MoE: projection=%s n_ff=%d T=%d mode=%d opt=%d\n", fusion ? "gate_up" : "down", n_ff, T,
             ggml_cuda_q38fn_w41_mode(), q38w41_opt(T));
     }
     return true;

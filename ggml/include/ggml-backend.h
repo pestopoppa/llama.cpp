@@ -425,6 +425,10 @@ extern "C" {
     GGML_API ggml_backend_dev_t ggml_backend_meta_device(
         ggml_backend_dev_t * devs, size_t n_devs, ggml_backend_meta_get_split_state_t get_split_state, void * get_split_state_ud);
 
+    // the "simple" devices of a meta device; a meta device has no backend reg, use theirs. n_devs is 0 for other devices
+    GGML_API size_t             ggml_backend_meta_dev_n_devs    (ggml_backend_dev_t dev);
+    GGML_API ggml_backend_dev_t ggml_backend_meta_dev_simple_dev(ggml_backend_dev_t meta_dev, size_t index);
+
     //
     // Utils
     //

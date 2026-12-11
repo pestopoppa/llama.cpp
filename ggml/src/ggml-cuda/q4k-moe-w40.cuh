@@ -178,7 +178,7 @@ Q4W40_D float q4w40_red64(float v) {
     return v;
 }
 
-// Interleaved q4w40_red16 / 32 / 64 of N values: same sums, and each stage fills the DPP wait states of the previous one.
+// Interleaved q4w40_red8 / 16 / 32 / 64 of N values: same sums, and each stage fills the DPP wait states of the previous one.
 template <int S, int N>
 Q4W40_D void q4w40_reduce(float (&v)[N]) {
 #define Q4W40_STAGE(ctrl_) for (int i = 0; i < N; ++i) { v[i] += Q4W40_DPP(v[i], ctrl_); }
@@ -188,8 +188,10 @@ Q4W40_D void q4w40_reduce(float (&v)[N]) {
     Q4W40_STAGE(0x4E)
 #pragma unroll
     Q4W40_STAGE(0x141)
+    if constexpr (S >= 16) {
 #pragma unroll
-    Q4W40_STAGE(0x140)
+        Q4W40_STAGE(0x140)
+    }
     if constexpr (S >= 32) {
 #pragma unroll
         Q4W40_STAGE(0x142)

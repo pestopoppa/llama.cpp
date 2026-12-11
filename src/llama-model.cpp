@@ -707,8 +707,15 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         if (std::regex_match(tensor_name, pattern_ffn_up_weight) || std::regex_match(tensor_name, pattern_ffn_up_bias) ||
                 std::regex_match(tensor_name, pattern_ffn_gate_weight) || std::regex_match(tensor_name, pattern_ffn_gate_bias) ||
                 std::regex_match(tensor_name, pattern_ffn_gate_up_weight) || std::regex_match(tensor_name, pattern_ffn_down_weight)) {
-            const int64_t blck_size_perf = std::lcm(blck_size, 128);
+            int64_t blck_size_perf = std::lcm(blck_size, 128);
             GGML_ASSERT(segments.size() == 1);
+            // Qwen3.8-Flash-Next: 640 over 2 devices would be 256 + 384, and every layer waits for the larger part
+            if (ud->model->arch == LLM_ARCH_QWEN4EXP && segments[0].first % (blck_size_perf * (int64_t) ud->n_devices) != 0) {
+                const int64_t blck_size_even = std::lcm(blck_size, 64);
+                if (segments[0].first % (blck_size_even * (int64_t) ud->n_devices) == 0) {
+                    blck_size_perf = blck_size_even;
+                }
+            }
             return {blck_size_perf};
         }
 

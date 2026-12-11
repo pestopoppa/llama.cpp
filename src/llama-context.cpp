@@ -165,6 +165,7 @@ llama_context::llama_context(
         }
     }
 
+    cparams.split_mode_tensor       = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR;
     cparams.n_threads               = params.n_threads;
     cparams.n_threads_batch         = params.n_threads_batch;
     cparams.yarn_ext_factor         = params.yarn_ext_factor  >= 0.0f ? params.yarn_ext_factor  : hparams.yarn_ext_factor;
@@ -416,7 +417,9 @@ llama_context::llama_context(
         const char * GGML_CUDA_GRAPH_OPT        = getenv("GGML_CUDA_GRAPH_OPT");
         mtp_graph_cache = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !graph_reuse_disable &&
             (!LLAMA_MTP_GRAPH_CACHE_W32K || atoi(LLAMA_MTP_GRAPH_CACHE_W32K) != 0) &&
-            (!GGML_CUDA_GRAPH_OPT        || atoi(GGML_CUDA_GRAPH_OPT)        == 0);
+            (!GGML_CUDA_GRAPH_OPT        || atoi(GGML_CUDA_GRAPH_OPT)        == 0) &&
+            // the meta backend keeps the views of the KV cache for one live graph only
+            !cparams.split_mode_tensor;
     }
 
     // ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732

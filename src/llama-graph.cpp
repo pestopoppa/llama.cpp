@@ -4775,7 +4775,8 @@ static bool llama_device_argmax_enabled() {
 }
 
 void llm_graph_context::build_sampling() const {
-    if (res->t_logits && res->t_argmax == nullptr && llama_device_argmax_enabled() &&
+    // no device sees a whole row of logits with LLAMA_SPLIT_MODE_TENSOR, so the host picks the tokens there
+    if (res->t_logits && res->t_argmax == nullptr && llama_device_argmax_enabled() && !cparams.split_mode_tensor &&
             res->t_logits->type == GGML_TYPE_F32 && ggml_n_dims(res->t_logits) <= 2) {
         ggml_tensor * am = ggml_argmax(ctx0, res->t_logits);
         ggml_set_name(am, "result_argmax");
