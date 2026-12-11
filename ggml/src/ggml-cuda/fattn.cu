@@ -1313,6 +1313,44 @@ static bool ggml_cuda_fattn_rows_inplace_applies(const best_fattn_kernel kernel,
         (uintptr_t) K->data % 2 == 0 && (uintptr_t) V->data % 2 == 0;
 }
 
+// KPF-50: batched decode (one query row per slice, S >= 2) of a unified q8_0 cache on the in-place GQA-verify kernel.
+// The dense call sees all the slices' query rows at once (rows_are_seqs) and selects VEC, the gathered view has one query
+// row per slice and selects GQA_VERIFY; the r7 parity rule would refuse that, so the node ran on vec_kvrows instead.
+// GGML_HIP_FA_ROWS_GQA_VERIFY, default on, =0 restores vec_kvrows.
+static bool ggml_cuda_fattn_rows_gqa_verify_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_HIP_FA_ROWS_GQA_VERIFY");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+// true only if ggml_cuda_fattn_rows_inplace_applies holds too, i.e. the call cannot end up on a gathered K/V copy. Batches
+// with several query rows per slice need nothing here: the dense call already selects GQA_VERIFY for them. The remaining
+// conditions select the launch of gv7_rows_kernel (q8_0 K/V, 4 B aligned rows addressed with 32-bit offsets, one tile).
+static bool ggml_cuda_fattn_rows_gqa_verify_applies(
+        const best_fattn_kernel kernel, const best_fattn_kernel dense_kernel, const ggml_tensor * dst) {
+    if (!ggml_cuda_fattn_rows_gqa_verify_enabled() || dense_kernel != BEST_FATTN_KERNEL_VEC ||
+            !ggml_cuda_fattn_rows_inplace_applies(kernel, dst)) {
+        return false;
+    }
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    int64_t S = 0;
+    ggml_flash_attn_ext_get_rows_key(dst, nullptr, &S);
+    if (S < 2 || Q->ne[1] != S || K->type != GGML_TYPE_Q8_0 || Q->ne[2] > 16*K->ne[2]) {
+        return false;
+    }
+    for (const ggml_tensor * t : {K, V}) {
+        if (t->nb[1] % 4 != 0 || t->nb[2] % 4 != 0 || (uintptr_t) t->data % 4 != 0 ||
+                t->nb[2] >= (size_t(1) << 31) || t->ne[1]*t->nb[1] > UINT32_MAX) {
+            return false;
+        }
+    }
+    return true;
+}
+
 struct ggml_cuda_fattn_rows_plan {
     ggml_tensor Q;
     ggml_tensor K;
@@ -2018,11 +2056,12 @@ static bool ggml_cuda_fattn_rows_gather_run(ggml_backend_cuda_context & ctx, ggm
     const char * stub_why = nullptr;
     const best_fattn_kernel kernel       = ggml_cuda_fattn_rows_kernel(device, &p.dst, &stub_why);
     const best_fattn_kernel dense_kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
+    const bool gqa_verify_decode = ggml_cuda_fattn_rows_gqa_verify_applies(kernel, dense_kernel, dst); // KPF-50
 
     // FA-MMA-DEQ-D512-1 (P1 / PR #32520): in-place indexed kv_rows reads in flash_attn_ext_vec for
     // same-type compiled non-F16 quantized KV pairs on unified KV caches (nrows==1 per slice, no bias).
     // Runs before the r7 gathered-vs-dense parity rejection so np>=2 Q8_0/Q4_0 unified decode (where
-    // dense_kernel == VEC while single-row p.dst selects GQA_VERIFY) executes in-place without
+    // dense_kernel == VEC while single-row p.dst selects GQA_VERIFY, unless KPF-50 takes it) executes in-place without
     // falling back to a full unified-KV dense scan or copying K/V/mask scratch buffers.
     if (!ggml_cuda_fattn_rows_inplace_suppressed && !ggml_cuda_fattn_rows_canary() &&
         (dense_kernel == BEST_FATTN_KERNEL_VEC || kernel == BEST_FATTN_KERNEL_VEC)) {
@@ -2050,7 +2089,8 @@ static bool ggml_cuda_fattn_rows_gather_run(ggml_backend_cuda_context & ctx, ggm
 #endif
         vpin.has_rows_key            = (rkey != 0);
         vpin.has_qsa_sparse          = (dst->src[5] != nullptr || dst->src[6] != nullptr);
-        vpin.keep_gqa_verify_inplace = (dense_kernel == BEST_FATTN_KERNEL_GQA_VERIFY &&
+        vpin.keep_gqa_verify_inplace = gqa_verify_decode ||
+                                       (dense_kernel == BEST_FATTN_KERNEL_GQA_VERIFY &&
                                         kernel == BEST_FATTN_KERNEL_GQA_VERIFY &&
                                         ggml_cuda_fattn_rows_inplace_applies(kernel, dst));
         vpin.n_rows                  = R_list;
@@ -2140,7 +2180,7 @@ static bool ggml_cuda_fattn_rows_gather_run(ggml_backend_cuda_context & ctx, ggm
             const char * env = getenv("GGML_CUDA_FA_ROWS_ANY_KERNEL");
             return env != nullptr && atoi(env) != 0;
         }();
-        if (!any_kernel && kernel != dense_kernel) {
+        if (!any_kernel && !gqa_verify_decode && kernel != dense_kernel) {
             ggml_cuda_fattn_rows_trace(dst, "dense", "gathered kernel != dense kernel (r7 parity rule)", (int) dense_kernel);
             return false;
         }
