@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstdio>
+#include <type_traits>
 
 // ---------------------------------------------------------------------------------------------
 // env
@@ -198,17 +199,40 @@ static __device__ __forceinline__ void qsa_score_row(const char * row, const flo
     }
 }
 
+// Q4_0: 18-byte blocks {half d; uint8 qs[16]}, 2-byte aligned. Byte qs[j] holds elements j (low nibble) and
+// j + 16 (high nibble), value d*(nibble - 8). Returns byte b of x (nibbles already isolated) dequantized; the
+// fma is exact: d*(nibble - 8) fits in 15 significant bits.
+static __device__ __forceinline__ float qsa_q4_deq(const uint32_t x, const int b, const float d, const float dm8) {
+    return fmaf((float) ((x >> (8*b)) & 0xFFu), d, dm8);
+}
+
+// 2 bytes of qs[]. Q4_0 qs is only 2-byte aligned (in even blocks of a row): the empty asm keeps LLVM from combining
+// neighbouring loads into a misaligned 32/64-bit one, which it does when the nibbles are extracted from the pair.
+static __device__ __forceinline__ uint32_t qsa_q4_load2(const uint8_t * qs) {
+    uint32_t x = *(const uint16_t *) qs;
+#if defined(GGML_USE_HIP) && defined(__HIP_DEVICE_COMPILE__)
+    __asm__ ("" : "+v" (x));
+#endif
+    return x;
+}
+
 template <int D, ggml_type type>
 static __device__ __forceinline__ float qsa_v_elem(const char * row, const int t) {
     if constexpr (type == GGML_TYPE_F16) {
         return __half2float(((const half *) row)[t]);
+    } else if constexpr (type == GGML_TYPE_Q4_0) {
+        const block_q4_0 * blk = (const block_q4_0 *) row + t/QK4_0;
+        const int e = t % QK4_0;
+        const uint32_t x = ((uint32_t) blk->qs[e % 16] >> (e >= 16 ? 4 : 0)) & 0xFu;
+        const float d = __half2float(blk->d);
+        return qsa_q4_deq(x, 0, d, -8.0f*d);
     } else {
         const block_q8_0 * blk = (const block_q8_0 *) row + t/QK8_0;
         return __half2float(blk->d) * (float) blk->qs[t % QK8_0];
     }
 }
 
-template <int D, int G, ggml_type type>
+template <int D, int G, ggml_type k_type, ggml_type v_type>
 // min 2 workgroups (8 waves) per CU: <= 128 VGPRs, so a second workgroup hides the gather latency
 static __global__ void __launch_bounds__(D, 2) k_qsa_sparse_attn(const qsa_params p) {
     constexpr int WS = ggml_cuda_get_physical_warp_size();
@@ -270,7 +294,7 @@ static __global__ void __launch_bounds__(D, 2) k_qsa_sparse_attn(const qsa_param
                 if (m == -INFINITY) {
                     j = -1; // masked by the base KQ mask: no K read needed
                 } else {
-                    qsa_score_row<D, G, type>(kbase + (int64_t) j*p.nbk1, sq, s);
+                    qsa_score_row<D, G, k_type>(kbase + (int64_t) j*p.nbk1, sq, s);
 #pragma unroll
                     for (int g = 0; g < G; ++g) {
                         s[g] = s[g]*p.scale + m;
@@ -328,7 +352,7 @@ static __global__ void __launch_bounds__(D, 2) k_qsa_sparse_attn(const qsa_param
             if (j < 0) {
                 continue;
             }
-            const float vv = qsa_v_elem<D, type>(vbase + (int64_t) j*p.nbv1, t);
+            const float vv = qsa_v_elem<D, v_type>(vbase + (int64_t) j*p.nbv1, t);
 #pragma unroll
             for (int g = 0; g < G; ++g) {
                 acc[g] += sp[g][i]*vv;
@@ -417,8 +441,31 @@ static __device__ __forceinline__ int qsa_w25d_qdim(const int sub, const int i) 
     }
 }
 
-template <int D, int G, ggml_type type, bool sigmoid = false>
-static __global__ void __launch_bounds__(D, 2) k_qsa_sparse_attn_w25d(const qsa_params p) {
+// Lane 0 of every quad, broadcast to the quad (one DPP mov, no LDS). Needs all lanes of the wave active.
+static __device__ __forceinline__ uint32_t qsa_w25d_quad0(const uint32_t x) {
+#if defined(GGML_USE_HIP) && defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+    return __builtin_amdgcn_mov_dpp(x, 0x00 /* quad_perm:[0,0,0,0] */, 0xF, 0xF, 0);
+#else
+    const uint32_t lane = threadIdx.x % ggml_cuda_get_physical_warp_size();
+    return __shfl_sync(0xffffffff, x, lane & ~3u, ggml_cuda_get_physical_warp_size());
+#endif
+}
+
+// x of one wave-uniform lane, as a uniform value (SGPR): V row addresses and weights then cost no VGPRs and no LDS op
+static __device__ __forceinline__ int qsa_w25d_readlane(const int x, const int lane) {
+#if defined(GGML_USE_HIP) && defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_readlane(x, lane);
+#else
+    return __shfl_sync(0xffffffff, x, lane, ggml_cuda_get_physical_warp_size());
+#endif
+}
+
+// v_al4: dword-aligned Q4_0 V rows. 16 lanes share a 36-byte block pair; a lane's 4 qs bytes (m = lane % 4) and, for
+// m = 0, the block scale lie in the 2 aligned dwords at 4*m (even block: {d, qs...}, qs from byte 2) or 16 + 4*m (odd
+// block: d = high half of dword 0, qs from byte 4). One 8-byte load per lane and row; m = 0 is quad lane 0.
+template <int D, int G, ggml_type k_type, ggml_type v_type, bool sigmoid = false, bool v_al4 = false>
+// v_al4, G = 8: 3 waves/SIMD needs <= 168 VGPRs
+static __global__ void __launch_bounds__(D, v_al4 && G == 8 ? 3 : 2) k_qsa_sparse_attn_w25d(const qsa_params p) {
     constexpr int WS    = ggml_cuda_get_physical_warp_size();
     constexpr int NW    = D/WS;
     constexpr int GW    = (G + NW - 1)/NW; // heads per wave
@@ -431,6 +478,7 @@ static __global__ void __launch_bounds__(D, 2) k_qsa_sparse_attn_w25d(const qsa_
     } else {
     static_assert(KPL == QK8_0 && VPL == 4, "W25D layout");
     static_assert(G < NW || G % NW == 0, "W25D: heads must split evenly across waves");
+    static_assert(!v_al4 || v_type == GGML_TYPE_Q4_0, "W25D: v_al4 is Q4_0 V only");
 
     const int lane = threadIdx.x % WS;
     const int w    = threadIdx.x / WS;
@@ -456,7 +504,7 @@ static __global__ void __launch_bounds__(D, 2) k_qsa_sparse_attn_w25d(const qsa_
         const float * qrow = (const float *) (p.q + token*p.nbq1 + (kvh*G + g)*p.nbq2 + st*p.nbq3);
 #pragma unroll
         for (int i4 = 0; i4 < KPL/4; ++i4) {
-            const float4 v = *(const float4 *) (qrow + qsa_w25d_qdim<type>(sub, 4*i4));
+            const float4 v = *(const float4 *) (qrow + qsa_w25d_qdim<k_type>(sub, 4*i4));
             qr[gi][4*i4 + 0] = v.x;
             qr[gi][4*i4 + 1] = v.y;
             qr[gi][4*i4 + 2] = v.z;
@@ -505,16 +553,36 @@ static __global__ void __launch_bounds__(D, 2) k_qsa_sparse_attn_w25d(const qsa_
 
             // ---- issue all gathers first: K piece for this lane's row slot, 8 V rows for this lane's dims
             const char * krow = kbase + (int64_t) max(jb, 0)*p.nbk1;
-            float vv[NSLOT][VPL];
+            float    vv[NSLOT][VPL];
+            uint32_t vq[v_al4 ? NSLOT : 1][2]; // v_al4: raw dwords, decoded at the use so the score hides the latency
+            bool     vok[v_al4 ? NSLOT : 1];
 #pragma unroll
             for (int i = 0; i < NSLOT; ++i) {
-                const int ji = __shfl_sync(0xffffffff, jl, b*NSLOT + i, WS);
+                const int ji = v_al4 ? qsa_w25d_readlane(jl, b*NSLOT + i) : __shfl_sync(0xffffffff, jl, b*NSLOT + i, WS);
                 const char * vrow = vbase + (int64_t) max(ji, 0)*p.nbv1;
-                if constexpr (type == GGML_TYPE_F16) {
+                if constexpr (v_al4) {
+                    const uint32_t * v4 = (const uint32_t *) (vrow + (uint32_t) (36*(lane/16) + 2*(lane & 8) + 4*(lane & 3)));
+                    vq[i][0] = v4[0];
+                    vq[i][1] = v4[1];
+                    vok[i]   = ji >= 0;
+                    continue;
+                } else if constexpr (v_type == GGML_TYPE_F16) {
                     const uint2 raw = *(const uint2 *) (vrow + lane*VPL*sizeof(half));
                     const float2 f0 = __half22float2(*(const half2 *) &raw.x);
                     const float2 f1 = __half22float2(*(const half2 *) &raw.y);
                     vv[i][0] = f0.x; vv[i][1] = f0.y; vv[i][2] = f1.x; vv[i][3] = f1.y;
+                } else if constexpr (v_type == GGML_TYPE_Q4_0) {
+                    const block_q4_0 * blk = (const block_q4_0 *) vrow + (lane*VPL)/QK4_0;
+                    const int          off = (lane*VPL) % QK4_0;
+                    const uint8_t    * qs  = blk->qs + off % 16;
+                    const float d = __half2float(blk->d);
+                    const uint32_t lo = qsa_q4_load2(qs + 0);
+                    const uint32_t hi = qsa_q4_load2(qs + 2);
+                    const uint32_t x  = ((lo | (hi << 16)) >> (off >= 16 ? 4 : 0)) & 0x0F0F0F0Fu;
+#pragma unroll
+                    for (int e = 0; e < VPL; ++e) {
+                        vv[i][e] = qsa_q4_deq(x, e, d, -8.0f*d);
+                    }
                 } else {
                     const block_q8_0 * blk = (const block_q8_0 *) vrow + (lane*VPL)/QK8_0;
                     const int          off = (lane*VPL) % QK8_0;
@@ -540,7 +608,7 @@ static __global__ void __launch_bounds__(D, 2) k_qsa_sparse_attn_w25d(const qsa_
             for (int gi = 0; gi < GW; ++gi) {
                 s[gi] = 0.0f;
             }
-            if constexpr (type == GGML_TYPE_F16) {
+            if constexpr (k_type == GGML_TYPE_F16) {
                 const float4 * r4 = (const float4 *) krow;
                 float4 raw[KPL/8];
 #pragma unroll
@@ -628,9 +696,21 @@ static __global__ void __launch_bounds__(D, 2) k_qsa_sparse_attn_w25d(const qsa_
             // ---- value
 #pragma unroll
             for (int i = 0; i < NSLOT; ++i) {
+                if constexpr (v_al4) {
+                    const bool     odd = (lane & 8) != 0;
+                    const uint32_t dw  = qsa_w25d_quad0(vq[i][0]) >> (odd ? 16 : 0);
+                    const float    d   = vok[i] ? __half2float(*(const half *) &dw) : 0.0f;
+                    const uint32_t x   = odd ? vq[i][1] : ((vq[i][0] >> 16) | (vq[i][1] << 16));
+                    const uint32_t n   = (x >> (lane & 4)) & 0x0F0F0F0Fu;
+#pragma unroll
+                    for (int e = 0; e < VPL; ++e) {
+                        vv[i][e] = qsa_q4_deq(n, e, d, -8.0f*d);
+                    }
+                }
 #pragma unroll
                 for (int gi = 0; gi < GW; ++gi) {
-                    const float pi = __shfl_sync(0xffffffff, pe[gi], i*LPR, WS);
+                    const float pi = v_al4 ? __int_as_float(qsa_w25d_readlane(__float_as_int(pe[gi]), i*LPR)) :
+                        __shfl_sync(0xffffffff, pe[gi], i*LPR, WS);
 #pragma unroll
                     for (int e = 0; e < VPL; ++e) {
                         acc[gi][e] += pi*vv[i][e];
@@ -790,7 +870,7 @@ static __device__ __forceinline__ float qsa_w29b_xor(const float v) {
     return __int_as_float(r);
 }
 
-template <int D, int G, ggml_type type, bool sigmoid = false>
+template <int D, int G, ggml_type k_type, ggml_type v_type, bool sigmoid = false>
 // G <= 8 fits 168 VGPRs (3 waves/SIMD) spill-free; G = 12 needs 230 (2 waves/SIMD)
 static __global__ void __launch_bounds__(D, G <= 8 ? 3 : 2) k_qsa_sparse_attn_w29b(const qsa_params p) {
     constexpr int WS    = ggml_cuda_get_physical_warp_size();
@@ -841,7 +921,7 @@ static __global__ void __launch_bounds__(D, G <= 8 ? 3 : 2) k_qsa_sparse_attn_w2
         const float * qrow = (const float *) (p.q + token*p.nbq1 + (kvh*G + g)*p.nbq2 + st*p.nbq3);
 #pragma unroll
         for (int i4 = 0; i4 < KPL/4; ++i4) {
-            const float4 v = *(const float4 *) (qrow + qsa_w25d_qdim<type>(sub, 4*i4));
+            const float4 v = *(const float4 *) (qrow + qsa_w25d_qdim<k_type>(sub, 4*i4));
             qr[gi][4*i4 + 0] = v.x;
             qr[gi][4*i4 + 1] = v.y;
             qr[gi][4*i4 + 2] = v.z;
@@ -888,19 +968,25 @@ static __global__ void __launch_bounds__(D, G <= 8 ? 3 : 2) k_qsa_sparse_attn_w2
         if (r_j >= 0) {
             r_m = mrow[r_j];
         }
-        if constexpr (type == GGML_TYPE_F16) {
+        if constexpr (k_type == GGML_TYPE_F16) {
             r_k4 = ((const float4 *) krow)[sq];
             r_v4 = ((const float4 *) vrow)[sq];
         } else {
             const block_q8_0 * kb = (const block_q8_0 *) krow + (SPT*sq)/QK8_0;
-            const block_q8_0 * vb = (const block_q8_0 *) vrow + (SPT*sq)/QK8_0;
-            const int off = (SPT*sq) % QK8_0;
+            using v_block = std::conditional_t<v_type == GGML_TYPE_Q4_0, block_q4_0, block_q8_0>;
+            const v_block * vb = (const v_block *) vrow + (SPT*sq)/QK8_0;
+            const int off  = (SPT*sq) % QK8_0;
+            const int voff = v_type == GGML_TYPE_Q4_0 ? off % 16 : off; // Q4_0: byte j holds elements j and j + 16
             r_kd = kb->d;
             r_vd = vb->d;
 #pragma unroll
             for (int u = 0; u < SPT/2; ++u) {
                 r_kq[u] = *(const uint16_t *) (kb->qs + off + 2*u);
-                r_vq[u] = *(const uint16_t *) (vb->qs + off + 2*u);
+                if constexpr (v_type == GGML_TYPE_Q4_0) {
+                    r_vq[u] = (uint16_t) qsa_q4_load2(vb->qs + voff + 2*u);
+                } else {
+                    r_vq[u] = *(const uint16_t *) (vb->qs + voff + 2*u);
+                }
             }
         }
     };
@@ -915,7 +1001,7 @@ static __global__ void __launch_bounds__(D, G <= 8 ? 3 : 2) k_qsa_sparse_attn_w2
         float kf[SPT];
         float vf[SPT];
         int   ksub, ki0;
-        if constexpr (type == GGML_TYPE_F16) {
+        if constexpr (k_type == GGML_TYPE_F16) {
             const half2 * kh = (const half2 *) &r_k4;
             const half2 * vh = (const half2 *) &r_v4;
 #pragma unroll
@@ -935,8 +1021,14 @@ static __global__ void __launch_bounds__(D, G <= 8 ? 3 : 2) k_qsa_sparse_attn_w2
             for (int u = 0; u < SPT/2; ++u) {
                 kf[2*u + 0] = (float) (int8_t) (r_kq[u] & 0xFF);
                 kf[2*u + 1] = (float) (int8_t) (r_kq[u] >> 8);
-                vf[2*u + 0] = vd*(float) (int8_t) (r_vq[u] & 0xFF);
-                vf[2*u + 1] = vd*(float) (int8_t) (r_vq[u] >> 8);
+                if constexpr (v_type == GGML_TYPE_Q4_0) {
+                    const uint32_t x = ((uint32_t) r_vq[u] >> ((SPT*sq) % QK4_0 >= 16 ? 4 : 0)) & 0x0F0Fu;
+                    vf[2*u + 0] = qsa_q4_deq(x, 0, vd, -8.0f*vd);
+                    vf[2*u + 1] = qsa_q4_deq(x, 1, vd, -8.0f*vd);
+                } else {
+                    vf[2*u + 0] = vd*(float) (int8_t) (r_vq[u] & 0xFF);
+                    vf[2*u + 1] = vd*(float) (int8_t) (r_vq[u] >> 8);
+                }
             }
             // block sq/(QK8_0/SPT) is score lane sub's whole piece
             ksub = sq / (QK8_0/SPT);
@@ -986,8 +1078,8 @@ static __global__ void __launch_bounds__(D, G <= 8 ? 3 : 2) k_qsa_sparse_attn_w2
 
         // ---- operands (fp32, already converted by the staging)
         // K piece: Q8_0 preloads it, F16 reads 8 floats per k step in the score loop (fewer live VGPRs)
-        float kf[type == GGML_TYPE_F16 ? 1 : KPL];
-        if constexpr (type != GGML_TYPE_F16) {
+        float kf[k_type == GGML_TYPE_F16 ? 1 : KPL];
+        if constexpr (k_type != GGML_TYPE_F16) {
 #pragma unroll
             for (int i4 = 0; i4 < KPL/4; ++i4) {
                 const float4 v = *(const float4 *) &sK[slot][sub][4*i4];
@@ -1012,7 +1104,7 @@ static __global__ void __launch_bounds__(D, G <= 8 ? 3 : 2) k_qsa_sparse_attn_w2
         for (int gi = 0; gi < GW; ++gi) {
             s[gi] = 0.0f;
         }
-        if constexpr (type == GGML_TYPE_F16) {
+        if constexpr (k_type == GGML_TYPE_F16) {
 #pragma unroll
             for (int k = 0; k < KPL/8; ++k) {
                 const float4 k0 = *(const float4 *) &sK[slot][sub][8*k + 0];
@@ -1140,20 +1232,22 @@ static __global__ void __launch_bounds__(D, G <= 8 ? 3 : 2) k_qsa_sparse_attn_w2
 // ---------------------------------------------------------------------------------------------
 // host
 
-template <int D, int G, ggml_type type>
+template <int D, int G, ggml_type k_type, ggml_type v_type>
 static void qsa_launch(ggml_backend_cuda_context & ctx, qsa_params p, const int n_chunks) {
     cudaStream_t stream = ctx.stream();
 
+    // V follows K: F16 with F16, Q8_0 or Q4_0 (both 2 B aligned) with Q8_0
+    static_assert(k_type == v_type || (k_type == GGML_TYPE_Q8_0 && v_type == GGML_TYPE_Q4_0), "QSA K/V types");
     // W25D needs wave64 (gfx9 CDNA) and 16 B aligned q rows / F16 K rows, 8 B aligned F16 V rows
     const bool aligned = ((uintptr_t) p.q % 16 == 0) && p.nbq1 % 16 == 0 && p.nbq2 % 16 == 0 && p.nbq3 % 16 == 0 &&
-        (type != GGML_TYPE_F16 || (((uintptr_t) p.k % 16 == 0) && p.nbk1 % 16 == 0 && p.nbk2 % 16 == 0 && p.nbk3 % 16 == 0 &&
+        (k_type != GGML_TYPE_F16 || (((uintptr_t) p.k % 16 == 0) && p.nbk1 % 16 == 0 && p.nbk2 % 16 == 0 && p.nbk3 % 16 == 0 &&
                                    ((uintptr_t) p.v %  8 == 0) && p.nbv1 %  8 == 0 && p.nbv2 %  8 == 0 && p.nbv3 %  8 == 0)) &&
-        (type != GGML_TYPE_Q8_0 || (((uintptr_t) p.k % 2 == 0) && p.nbk1 % 2 == 0 && p.nbk2 % 2 == 0 && p.nbk3 % 2 == 0 &&
+        (k_type != GGML_TYPE_Q8_0 || (((uintptr_t) p.k % 2 == 0) && p.nbk1 % 2 == 0 && p.nbk2 % 2 == 0 && p.nbk3 % 2 == 0 &&
                                     ((uintptr_t) p.v % 2 == 0) && p.nbv1 % 2 == 0 && p.nbv2 % 2 == 0 && p.nbv3 % 2 == 0));
     const bool w25d = qsa_w25d() && D == 256 && G <= 12 && ggml_cuda_info().devices[ctx.device].warp_size == 64 && aligned;
     // W29B stages F16 V with 16 B loads as well
     const bool w29b = w25d && qsa_w29b() && (int64_t) p.n_tps*p.n_stream >= qsa_w29b_min_tokens() &&
-        (type != GGML_TYPE_F16 || (((uintptr_t) p.v % 16 == 0) && p.nbv1 % 16 == 0 && p.nbv2 % 16 == 0 && p.nbv3 % 16 == 0));
+        (k_type != GGML_TYPE_F16 || (((uintptr_t) p.v % 16 == 0) && p.nbv1 % 16 == 0 && p.nbv2 % 16 == 0 && p.nbv3 % 16 == 0));
 
     const int nsm         = ggml_cuda_info().devices[ctx.device].nsm;
     const int64_t n_base  = (int64_t) p.n_tps*p.n_head_kv*p.n_stream;
@@ -1203,7 +1297,7 @@ static void qsa_launch(ggml_backend_cuda_context & ctx, qsa_params p, const int 
     }
 
 #if defined(GGML_USE_HIP)
-    if ((w29b || w32x_rows) && qsa_w32x_try<D, G, type>(ctx, p)) {
+    if ((w29b || w32x_rows) && qsa_w32x_try<D, G, k_type, v_type>(ctx, p)) {
         return;
     }
 #endif
@@ -1219,14 +1313,21 @@ static void qsa_launch(ggml_backend_cuda_context & ctx, qsa_params p, const int 
                 ctx.q8_m1_preq_invalidate_if_overlap(p.dst, n_rows*D*sizeof(float));
                 epi.consumed = true;
             }
+            // whole 36-byte Q4_0 block pairs on dword boundaries: single-load V path
+            constexpr bool v_q4 = v_type == GGML_TYPE_Q4_0;
+            const bool v_al4 = v_q4 && (uintptr_t) p.v % 4 == 0 && p.nbv1 % 4 == 0 && p.nbv2 % 4 == 0 && p.nbv3 % 4 == 0;
             if (w29b && sigmoid && n_split == 1) {
-                k_qsa_sparse_attn_w29b<D, G, type, true><<<grid, D, 0, stream>>>(p);
+                k_qsa_sparse_attn_w29b<D, G, k_type, v_type, true><<<grid, D, 0, stream>>>(p);
             } else if (w29b) {
-                k_qsa_sparse_attn_w29b<D, G, type><<<grid, D, 0, stream>>>(p);
+                k_qsa_sparse_attn_w29b<D, G, k_type, v_type><<<grid, D, 0, stream>>>(p);
+            } else if (v_al4 && sigmoid && n_split == 1) {
+                k_qsa_sparse_attn_w25d<D, G, k_type, v_type, true, v_q4><<<grid, D, 0, stream>>>(p);
+            } else if (v_al4) {
+                k_qsa_sparse_attn_w25d<D, G, k_type, v_type, false, v_q4><<<grid, D, 0, stream>>>(p);
             } else if (sigmoid && n_split == 1) {
-                k_qsa_sparse_attn_w25d<D, G, type, true><<<grid, D, 0, stream>>>(p);
+                k_qsa_sparse_attn_w25d<D, G, k_type, v_type, true><<<grid, D, 0, stream>>>(p);
             } else {
-                k_qsa_sparse_attn_w25d<D, G, type><<<grid, D, 0, stream>>>(p);
+                k_qsa_sparse_attn_w25d<D, G, k_type, v_type><<<grid, D, 0, stream>>>(p);
             }
             if (n_split > 1) {
                 const dim3 grid_c(n_rows, D/64);
@@ -1240,22 +1341,22 @@ static void qsa_launch(ggml_backend_cuda_context & ctx, qsa_params p, const int 
             return;
         }
     }
-    k_qsa_sparse_attn<D, G, type><<<grid, D, 0, stream>>>(p);
+    k_qsa_sparse_attn<D, G, k_type, v_type><<<grid, D, 0, stream>>>(p);
 
     if (n_split > 1) {
         k_qsa_sparse_combine<D><<<n_rows, D, 0, stream>>>(p.part_o, p.part_ml, p.dst, n_split, n_rows);
     }
 }
 
-template <int D, ggml_type type>
+template <int D, ggml_type k_type, ggml_type v_type>
 static bool qsa_dispatch_g(ggml_backend_cuda_context & ctx, const qsa_params & p, const int G, const int n_chunks) {
     switch (G) {
-        case  1: qsa_launch<D,  1, type>(ctx, p, n_chunks); return true;
-        case  2: qsa_launch<D,  2, type>(ctx, p, n_chunks); return true;
-        case  4: qsa_launch<D,  4, type>(ctx, p, n_chunks); return true;
-        case  8: qsa_launch<D,  8, type>(ctx, p, n_chunks); return true;
-        case 12: qsa_launch<D, 12, type>(ctx, p, n_chunks); return true;
-        case 16: qsa_launch<D, 16, type>(ctx, p, n_chunks); return true;
+        case  1: qsa_launch<D,  1, k_type, v_type>(ctx, p, n_chunks); return true;
+        case  2: qsa_launch<D,  2, k_type, v_type>(ctx, p, n_chunks); return true;
+        case  4: qsa_launch<D,  4, k_type, v_type>(ctx, p, n_chunks); return true;
+        case  8: qsa_launch<D,  8, k_type, v_type>(ctx, p, n_chunks); return true;
+        case 12: qsa_launch<D, 12, k_type, v_type>(ctx, p, n_chunks); return true;
+        case 16: qsa_launch<D, 16, k_type, v_type>(ctx, p, n_chunks); return true;
         default: return false; // caller reports the reject
     }
 }
@@ -1352,9 +1453,11 @@ bool ggml_cuda_qsa_sparse_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         qsa_reject(dst, "unsupported GQA group size"); return false;
     }
     if (k->type == GGML_TYPE_F16) {
-        ok = qsa_dispatch_g<256, GGML_TYPE_F16>(ctx, p, G, n_chunks);
+        ok = qsa_dispatch_g<256, GGML_TYPE_F16, GGML_TYPE_F16>(ctx, p, G, n_chunks);
+    } else if (v->type == GGML_TYPE_Q4_0) {
+        ok = qsa_dispatch_g<256, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0>(ctx, p, G, n_chunks);
     } else {
-        ok = qsa_dispatch_g<256, GGML_TYPE_Q8_0>(ctx, p, G, n_chunks);
+        ok = qsa_dispatch_g<256, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, p, G, n_chunks);
     }
 
     if (ok) {
@@ -1363,10 +1466,17 @@ bool ggml_cuda_qsa_sparse_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         if (n_calls++ == 0) {
             GGML_LOG_INFO("ggml_cuda_qsa_sparse: fused QSA sparse attention ran (call 1)\n");
         }
+        static int n_calls_q8q4 = 0;
+        if (k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q4_0 && n_calls_q8q4++ == 0) {
+            // WARN: visible without -v
+            GGML_LOG_WARN("ggml_cuda_qsa_sparse: fused QSA sparse attention ran with K=q8_0 V=q4_0 (call 1): "
+                "G=%d n_tps=%lld n_stream=%lld n_kv=%lld width=%lld\n",
+                G, (long long) n_tps, (long long) n_stream, (long long) n_kv, (long long) width);
+        }
         if (qsa_debug() && n_calls <= 8) {
-            GGML_LOG_INFO("%s: %s n_tps=%lld n_head=%lld/%lld n_kv=%lld width=%lld n_stream=%lld type=%s\n",
+            GGML_LOG_INFO("%s: %s n_tps=%lld n_head=%lld/%lld n_kv=%lld width=%lld n_stream=%lld type_k=%s type_v=%s\n",
                 __func__, dst->name, (long long) n_tps, (long long) n_head, (long long) n_head_kv, (long long) n_kv,
-                (long long) width, (long long) n_stream, ggml_type_name(k->type));
+                (long long) width, (long long) n_stream, ggml_type_name(k->type), ggml_type_name(v->type));
         }
     }
     if (ok) {

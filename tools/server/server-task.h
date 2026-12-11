@@ -14,6 +14,9 @@
 #include "server-reorder.h"
 #include "server-chunk-recompute.h"
 
+// llama_kv_photon_params
+#include "../../src/llama-kv-compress.h"
+
 using json = nlohmann::ordered_json;
 
 enum server_task_type {
@@ -215,6 +218,14 @@ struct server_task {
         std::vector<float> layer_weights; // per-attention-layer scoring weights (empty = uniform)
         bool  compact_positions = false;  // renumber surviving positions and rewrite the slot prompt
         int   keep_recent       = 1;      // tail tokens protected when compact_positions (min 1)
+
+        // Attention Matching L4 lower bound (selector "uniform_l4"): uniform subsample + constant beta, no refit
+        std::string selector   = "expected_attention";
+        float beta             = 0.1f;  // constant beta set on every kept cell (needs LLAMA_KV_AM_BETA=1 to act)
+        int   keep_last        = 15;    // trailing positions always kept
+
+        // PHOTON/Lux chunk pooling (selector "photon_pool")
+        llama_kv_photon_params photon;
     };
     slot_action slot_action;
 
@@ -671,6 +682,10 @@ struct server_task_result_slot_compact : server_task_result {
     bool       compact_positions = false;
     bool       logical_context_reclaimed = false;
     std::vector<llama_pos> kept_positions; // only with compact_positions
+    std::string scorer       = "expected_attention";
+    float      beta          = 0.0f;
+    int        n_beta_set    = 0;
+    json       photon;                     // only with selector "photon_pool"
 
     virtual json to_json() override;
 };

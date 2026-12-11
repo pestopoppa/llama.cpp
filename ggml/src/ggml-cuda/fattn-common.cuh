@@ -940,7 +940,7 @@ static __global__ void flash_attn_convert_live_q8_0_f16(
             const half    d = *b0;
             const char2  qs = ((const char2 *) (b0 + 1))[threadIdx.x % (QK8_0/2)];
 
-            y2[iy/2 + threadIdx.x] = __hmul2(make_half2(qs.x, qs.y), __half2half2(d));
+            y2[iy/2 + threadIdx.x] = __hmul2(make_half2((int8_t) qs.x, (int8_t) qs.y), __half2half2(d));
         }
 
         __syncthreads(); // vals is reused by the next chunk

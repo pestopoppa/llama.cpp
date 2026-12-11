@@ -583,6 +583,10 @@ llama_build_and_test(test-p2-sum-rows-mt.cpp) # CPU-SUMROWS-MT-AVX512-1: GGML_CP
 llama_build_and_test(test-gdn-fused.cpp)
 # [AKX-ALL-31.NATIVE] native producer of AK_NUMERICS_V1 receipts (run by the AKX row, not by ctest)
 llama_build(test-akx-numerics.cpp)
+# [AM-PORT-1] Attention Matching beta injection (default-off LLAMA_KV_AM_BETA), model-free vs numpy reference
+llama_build_and_test(test-am-beta-injection.cpp)
+# PHOTON/Lux KV pooling: plan, mean-pool/beta and C3 residual math vs the Python reference (model-free)
+llama_build_and_test(test-photon-kv-compress.cpp)
 
 if (UNIX AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
     llama_test(test-backend-ops NAME test-backend-ops-iqk

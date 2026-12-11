@@ -595,7 +595,8 @@ static __device__ __forceinline__ float w33j_row_bcast(const float d) {
 }
 
 // 16 contiguous bytes per lane -> 4 bytes of row lane % 16 per lane and MFMA.
-static __device__ __forceinline__ void w33j_transpose_x(const w33j_regs & r, const w33j_offsets & o, w33j_shared & s, w33j_tile_a & A) {
+template <typename tile_a>
+static __device__ __forceinline__ void w33j_transpose_qs(const w33j_regs & r, const w33j_offsets & o, w33j_shared & s, tile_a & A) {
     w32w_i2       * wr = (w32w_i2       *) ((char *) s.x + o.x_wr);
     const w32w_i2 * rd = (const w32w_i2 *) ((char *) s.x + o.x_rd);
 #pragma unroll
@@ -608,7 +609,10 @@ static __device__ __forceinline__ void w33j_transpose_x(const w33j_regs & r, con
         A.qs[2*n + 1] = rd[4];
     }
     w33j_wave_fence();
+}
 
+static __device__ __forceinline__ void w33j_transpose_x(const w33j_regs & r, const w33j_offsets & o, w33j_shared & s, w33j_tile_a & A) {
+    w33j_transpose_qs(r, o, s, A);
     const float d = __half2float(*(const half *) &r.dx);
     A.d[0][0] = {w33j_row_bcast< 0>(d), w33j_row_bcast< 1>(d)};
     A.d[0][1] = {w33j_row_bcast< 2>(d), w33j_row_bcast< 3>(d)};
@@ -635,7 +639,8 @@ static __device__ __forceinline__ void w33j_load_group(const w33j_tile_y & t, co
     q.dB = ((const w32w_f4 *) ((const char *) &t + o.d_rd))[g*W32W_GROUP];
 }
 
-static __device__ __forceinline__ void w33j_mfma_group(const w33j_tile_a & A, w33j_group & q) {
+template <typename tile_a>
+static __device__ __forceinline__ void w33j_mfma_group(const tile_a & A, w33j_group & q) {
 #pragma unroll
     for (int k = 0; k < W33J_BLOCKS_ITER; ++k) {
         q.C[k] = __builtin_amdgcn_mfma_i32_16x16x16i8(A.qs[k].x, q.B[k].x, w32w_i4{0, 0, 0, 0}, 0, 0, 0);
@@ -684,18 +689,369 @@ static __device__ __forceinline__ void w33j_vec_dot(const w33j_tile_y & t, const
     }
     w33j_accumulate_group(A, q[ngroups - 1], sum[ngroups - 1], ngroups - 1);
 }
+
+struct w33j_q4k_regs {
+    w33j_regs base;
+    half2 dm;
+};
+
+struct w33j_q4k_tile_a {
+    int qs[W33J_BLOCKS_ITER];
+    float dm;
+};
+static_assert(sizeof(w33j_q4k_tile_a) == 5*sizeof(int), "unexpected Q4_K register tile size");
+static_assert(sizeof(block_q4_K) == 144 && QK_K == 256, "unexpected Q4_K block layout");
+
+static __device__ __forceinline__ void w33j_fetch(
+        w33j_q4k_regs & r, const w33j_offsets & o, const char * __restrict__ x, const int * __restrict__ y,
+        const int32_t * __restrict__ ids_dst, const w32w_cursor & c,
+        const int stride_row, const int64_t stride_expert, const int ncols_y) {
+    const int lane = threadIdx.x;
+    const int row0 = o.wave*16;
+    const block_q4_K * bx = (const block_q4_K *) x + c.e*stride_expert + int64_t(c.it)*W32W_I*stride_row + c.kb/8;
+    const int half = (c.kb % 8)/4;
+    const block_q4_K * bd = bx + (row0 + (lane/16)*4 + lane % 4)*int64_t(stride_row);
+    const int sb = half*4 + (lane % 16)/4;
+    const int sc = (uint32_t(unpack_scales_q45_K((const int *) bd->scales, sb/4    )) >> (8*(sb % 4))) & 63;
+    const int m  = (uint32_t(unpack_scales_q45_K((const int *) bd->scales, sb/4 + 2)) >> (8*(sb % 4))) & 63;
+    // Match load_tiles_q4_K's FP16 coefficient rounding before the FP32 affine accumulation.
+    r.dm = (bd->dm*make_half2(1.0f, -1.0f))*make_half2(float(sc), float(m));
+    __builtin_amdgcn_sched_barrier(0);
+
+    const block_q4_K * bq = bx + (row0 + lane/4)*int64_t(stride_row);
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+        const w32w_i4 raw = *(const w32w_i4_a4 *) (bq->qs + half*64 + n*32 + (lane % 2)*16);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t qs = (uint32_t(raw[l]) >> (4*((lane % 4)/2))) & 0x0f0f0f0f;
+            if (n == 0) {
+                r.base.x[0][l] = qs;
+            } else {
+                r.base.x[0][l] |= qs << 4;
+            }
+        }
+    }
+
+    const int64_t col = c.col_low + c.jt*W32W_J;
+    const char * base_y = (const char *) (y + (int64_t(ncols_y)*(c.kb/4) + col)*W32W_Y_INTS);
+    r.base.y = *(const w32w_i4_a4 *) (base_y + w33j_opaque(o.y));
+    if (o.wave <= 4) {
+        const char * base_aux = o.wave < 4 ? base_y : (const char *) (ids_dst + col);
+        r.base.aux = *(const int *) (base_aux + w33j_opaque(o.aux));
+    }
+}
+
+static __device__ __forceinline__ void w33j_store_y(const w33j_q4k_regs & r, const w33j_offsets & o, w33j_tile_y & t) {
+    w33j_store_y(r.base, o, t);
+}
+
+template <int k>
+static __device__ __forceinline__ w32w_i4 w33j_q4k_bcast(const float dm) {
+    return {__float_as_int(w33j_row_bcast<4*k + 0>(dm)), __float_as_int(w33j_row_bcast<4*k + 1>(dm)),
+            __float_as_int(w33j_row_bcast<4*k + 2>(dm)), __float_as_int(w33j_row_bcast<4*k + 3>(dm))};
+}
+
+static __device__ __forceinline__ void w33j_transpose_packed_x(
+        const w33j_regs & r, const w33j_offsets & o, w33j_shared & s, int (&qs)[W33J_BLOCKS_ITER]) {
+    w32w_i2 * wr = (w32w_i2 *) ((char *) s.x + o.x_wr);
+    const w32w_i2 * rd = (const w32w_i2 *) ((char *) s.x + o.x_rd);
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+        w33j_wave_fence();
+        wr[0] = (r.x[0].xy >> (4*n)) & 0x0f0f0f0f;
+        wr[1] = (r.x[0].zw >> (4*n)) & 0x0f0f0f0f;
+        w33j_wave_fence();
+        qs[2*n + 0] = rd[0].x | (rd[0].y << 4);
+        qs[2*n + 1] = rd[4].x | (rd[4].y << 4);
+    }
+    w33j_wave_fence();
+}
+
+static __device__ __forceinline__ void w33j_transpose_x(
+        const w33j_q4k_regs & r, const w33j_offsets & o, w33j_shared & s, w33j_q4k_tile_a & A) {
+    w33j_transpose_packed_x(r.base, o, s, A.qs);
+    A.dm = __int_as_float(*(const int *) &r.dm);
+}
+
+template <ggml_type type>
+struct w33j_lut_regs {
+    w33j_regs base;
+    float d;
+};
+
+template <ggml_type type>
+struct w33j_lut_tile_a {
+    int qs[W33J_BLOCKS_ITER];
+    float d;
+};
+static_assert(sizeof(block_iq4_xs) == 136 && QK_K == 256, "unexpected IQ4_XS block layout");
+static_assert(sizeof(w33j_lut_tile_a<GGML_TYPE_IQ4_XS>) == 5*sizeof(int), "unexpected IQ4_XS register tile size");
+
+static __device__ __forceinline__ void w33j_fetch(
+        w33j_lut_regs<GGML_TYPE_IQ4_XS> & r, const w33j_offsets & o, const char * __restrict__ x, const int * __restrict__ y,
+        const int32_t * __restrict__ ids_dst, const w32w_cursor & c,
+        const int stride_row, const int64_t stride_expert, const int ncols_y) {
+    const int lane = threadIdx.x;
+    const int row0 = o.wave*16;
+    const block_iq4_xs * bx = (const block_iq4_xs *) x + c.e*stride_expert + int64_t(c.it)*W32W_I*stride_row + c.kb/8;
+    const int half = (c.kb % 8)/4;
+    const block_iq4_xs * bd = bx + (row0 + (lane/16)*4 + lane % 4)*int64_t(stride_row);
+    const int sb = half*4 + (lane % 16)/4;
+    const int sc = ((bd->scales_l[sb/2] >> (4*(sb % 2))) & 15) | (((bd->scales_h >> (2*sb)) & 3) << 4);
+    r.d = __half2float(bd->d)*(sc - 32);
+    __builtin_amdgcn_sched_barrier(0);
+
+    const block_iq4_xs * bq = bx + (row0 + lane/4)*int64_t(stride_row);
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+        const w32w_i4 raw = *(const w32w_i4_a4 *) (bq->qs + half*64 + n*32 + ((lane % 4)/2)*16);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t qs = (uint32_t(raw[l]) >> (4*(lane % 2))) & 0x0f0f0f0f;
+            if (n == 0) {
+                r.base.x[0][l] = qs;
+            } else {
+                r.base.x[0][l] |= qs << 4;
+            }
+        }
+    }
+
+    const int64_t col = c.col_low + c.jt*W32W_J;
+    const char * base_y = (const char *) (y + (int64_t(ncols_y)*(c.kb/4) + col)*W32W_Y_INTS);
+    r.base.y = *(const w32w_i4_a4 *) (base_y + w33j_opaque(o.y));
+    if (o.wave <= 4) {
+        const char * base_aux = o.wave < 4 ? base_y : (const char *) (ids_dst + col);
+        r.base.aux = *(const int *) (base_aux + w33j_opaque(o.aux));
+    }
+}
+
+static_assert(sizeof(block_iq4_nl) == 18 && QK4_NL == 32, "unexpected IQ4_NL block layout");
+static_assert(sizeof(block_mxfp4) == 17 && QK_MXFP4 == 32, "unexpected MXFP4 block layout");
+
+template <ggml_type type>
+static __device__ __forceinline__ void w33j_fetch(
+        w33j_lut_regs<type> & r, const w33j_offsets & o, const char * __restrict__ x, const int * __restrict__ y,
+        const int32_t * __restrict__ ids_dst, const w32w_cursor & c,
+        const int stride_row, const int64_t stride_expert, const int ncols_y) {
+    static_assert(type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_MXFP4, "unexpected LUT type");
+    using block = std::conditional_t<type == GGML_TYPE_IQ4_NL, block_iq4_nl, block_mxfp4>;
+    const int lane = threadIdx.x;
+    const int row0 = o.wave*16;
+    const block * bx = (const block *) x + c.e*stride_expert + int64_t(c.it)*W32W_I*stride_row + c.kb;
+    const block * bd = bx + (row0 + (lane/16)*4 + lane % 4)*int64_t(stride_row) + (lane % 16)/4;
+    if constexpr (type == GGML_TYPE_IQ4_NL) {
+        r.d = __half2float(bd->d);
+    } else {
+        r.d = ggml_cuda_e8m0_to_fp32(bd->e)*0.5f;
+    }
+    __builtin_amdgcn_sched_barrier(0);
+
+    const block * bq = bx + (row0 + lane/4)*int64_t(stride_row) + (lane % 4)/2;
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+        w32w_i4 raw;
+        // Blocks have only byte (MXFP4) or half (IQ4_NL) alignment.
+        __builtin_memcpy(&raw, bq[2*n].qs, sizeof(raw));
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t qs = (uint32_t(raw[l]) >> (4*(lane % 2))) & 0x0f0f0f0f;
+            if (n == 0) {
+                r.base.x[0][l] = qs;
+            } else {
+                r.base.x[0][l] |= qs << 4;
+            }
+        }
+    }
+
+    const int64_t col = c.col_low + c.jt*W32W_J;
+    const char * base_y = (const char *) (y + (int64_t(ncols_y)*(c.kb/4) + col)*W32W_Y_INTS);
+    r.base.y = *(const w32w_i4_a4 *) (base_y + w33j_opaque(o.y));
+    if (o.wave <= 4) {
+        const char * base_aux = o.wave < 4 ? base_y : (const char *) (ids_dst + col);
+        r.base.aux = *(const int *) (base_aux + w33j_opaque(o.aux));
+    }
+}
+
+template <ggml_type type>
+static __device__ __forceinline__ void w33j_store_y(const w33j_lut_regs<type> & r, const w33j_offsets & o, w33j_tile_y & t) {
+    w33j_store_y(r.base, o, t);
+}
+
+template <ggml_type type>
+static __device__ __forceinline__ void w33j_transpose_x(
+        const w33j_lut_regs<type> & r, const w33j_offsets & o, w33j_shared & s, w33j_lut_tile_a<type> & A) {
+    w33j_transpose_packed_x(r.base, o, s, A.qs);
+    A.d = r.d;
+}
+
+template <int k, ggml_type type>
+static __device__ __forceinline__ void w33j_lut_dot_block(
+        const w33j_tile_y & t, const w33j_offsets & o, const w33j_lut_tile_a<type> & A,
+        w33j_f2 (&sum)[2], const int g) {
+    __builtin_amdgcn_sched_barrier(0);
+    const w32w_i2 * qs = (const w32w_i2 *) ((const char *) &t + o.y_rd) + g*(W32W_GROUP*W33J_Y_STRIDE/2);
+    const w32w_i2 B = qs[4*k];
+    const int2 a = get_int_from_table_16(A.qs[k], type == GGML_TYPE_MXFP4 ? kvalues_mxfp4 : kvalues_iq4nl);
+    w32w_i4 C = __builtin_amdgcn_mfma_i32_16x16x16i8(a.x, B.x, w32w_i4{0, 0, 0, 0}, 0, 0, 0);
+    C = __builtin_amdgcn_mfma_i32_16x16x16i8(a.y, B.y, C, 0, 0, 0);
+    const float dB = ((const float *) ((const char *) &t + o.d_rd))[g*W32W_GROUP*4 + k];
+    const w32w_i4 packed = w33j_q4k_bcast<k>(A.d);
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+#pragma unroll
+        for (int l = 0; l < 2; ++l) {
+            sum[h][l] += __int_as_float(packed[2*h + l])*dB*C[2*h + l];
+        }
+    }
+}
+
+template <int ngroups, ggml_type type>
+static __device__ __forceinline__ void w33j_vec_dot(
+        const w33j_tile_y & t, const w33j_offsets & o, const w33j_lut_tile_a<type> & A, w33j_f2 (&sum)[ngroups][2]) {
+#pragma unroll
+    for (int g = 0; g < ngroups; ++g) {
+        w33j_lut_dot_block<0>(t, o, A, sum[g], g);
+        w33j_lut_dot_block<1>(t, o, A, sum[g], g);
+        w33j_lut_dot_block<2>(t, o, A, sum[g], g);
+        w33j_lut_dot_block<3>(t, o, A, sum[g], g);
+    }
+}
+
+struct w33j_iq3s_regs {
+    w33j_regs base;
+    float d;
+};
+
+struct w33j_iq3s_tile_a {
+    w32w_i2 qs[W33J_BLOCKS_ITER];
+    float d;
+};
+static_assert(sizeof(block_iq3_s) == 110 && QK_K == 256, "unexpected IQ3_S block layout");
+
+static __device__ __forceinline__ void w33j_fetch(
+        w33j_iq3s_regs & r, const w33j_offsets & o, const char * __restrict__ x, const int * __restrict__ y,
+        const int32_t * __restrict__ ids_dst, const w32w_cursor & c,
+        const int stride_row, const int64_t stride_expert, const int ncols_y) {
+    const int lane = threadIdx.x;
+    const int row0 = o.wave*16;
+    const block_iq3_s * bx = (const block_iq3_s *) x + c.e*stride_expert + int64_t(c.it)*W32W_I*stride_row + c.kb/8;
+    const int half = (c.kb % 8)/4;
+    const block_iq3_s * bd = bx + (row0 + (lane/16)*4 + lane % 4)*int64_t(stride_row);
+    const int sb = half*4 + (lane % 16)/4;
+    const int sc = (bd->scales[sb/2] >> (4*(sb % 2))) & 15;
+    r.d = __half2float(bd->d)*(1 + 2*sc);
+    __builtin_amdgcn_sched_barrier(0);
+
+    const block_iq3_s * bq = bx + (row0 + lane/4)*int64_t(stride_row);
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+        const int k = half*128 + n*64 + (lane % 4)*16;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const int g = k/4 + l;
+            const int idx = bq->qs[g] | (((bq->qh[g/8] >> (g % 8)) & 1) << 8);
+            const int signs = (bq->signs[g/2] >> (4*(g % 2))) & 15;
+            r.base.x[n][l] = iq3s_apply_signs_hip(iq3s_grid[idx], signs);
+        }
+    }
+
+    const int64_t col = c.col_low + c.jt*W32W_J;
+    const char * base_y = (const char *) (y + (int64_t(ncols_y)*(c.kb/4) + col)*W32W_Y_INTS);
+    r.base.y = *(const w32w_i4_a4 *) (base_y + w33j_opaque(o.y));
+    if (o.wave <= 4) {
+        const char * base_aux = o.wave < 4 ? base_y : (const char *) (ids_dst + col);
+        r.base.aux = *(const int *) (base_aux + w33j_opaque(o.aux));
+    }
+}
+
+static __device__ __forceinline__ void w33j_store_y(const w33j_iq3s_regs & r, const w33j_offsets & o, w33j_tile_y & t) {
+    w33j_store_y(r.base, o, t);
+}
+
+static __device__ __forceinline__ void w33j_transpose_x(
+        const w33j_iq3s_regs & r, const w33j_offsets & o, w33j_shared & s, w33j_iq3s_tile_a & A) {
+    w33j_transpose_qs(r.base, o, s, A);
+    A.d = r.d;
+}
+
+template <int k>
+static __device__ __forceinline__ void w33j_iq3s_dot_block(
+        const w33j_tile_y & t, const w33j_offsets & o, const w33j_iq3s_tile_a & A,
+        w33j_f2 (&sum)[2], const int g) {
+    __builtin_amdgcn_sched_barrier(0);
+    const w32w_i2 * qs = (const w32w_i2 *) ((const char *) &t + o.y_rd) + g*(W32W_GROUP*W33J_Y_STRIDE/2);
+    const w32w_i2 B = qs[4*k];
+    w32w_i4 C = __builtin_amdgcn_mfma_i32_16x16x16i8(A.qs[k].x, B.x, w32w_i4{0, 0, 0, 0}, 0, 0, 0);
+    C = __builtin_amdgcn_mfma_i32_16x16x16i8(A.qs[k].y, B.y, C, 0, 0, 0);
+    const float dB = ((const float *) ((const char *) &t + o.d_rd))[g*W32W_GROUP*4 + k];
+    const w32w_i4 packed = w33j_q4k_bcast<k>(A.d);
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+#pragma unroll
+        for (int l = 0; l < 2; ++l) {
+            sum[h][l] += __int_as_float(packed[2*h + l])*dB*C[2*h + l];
+        }
+    }
+}
+
+template <int ngroups>
+static __device__ __forceinline__ void w33j_vec_dot(
+        const w33j_tile_y & t, const w33j_offsets & o, const w33j_iq3s_tile_a & A, w33j_f2 (&sum)[ngroups][2]) {
+#pragma unroll
+    for (int g = 0; g < ngroups; ++g) {
+        w33j_iq3s_dot_block<0>(t, o, A, sum[g], g);
+        w33j_iq3s_dot_block<1>(t, o, A, sum[g], g);
+        w33j_iq3s_dot_block<2>(t, o, A, sum[g], g);
+        w33j_iq3s_dot_block<3>(t, o, A, sum[g], g);
+    }
+}
+
+template <int k>
+static __device__ __forceinline__ void w33j_q4k_dot_block(
+        const w33j_tile_y & t, const w33j_offsets & o, const w33j_q4k_tile_a & A,
+        w33j_f2 (&sum)[2], const int g) {
+    __builtin_amdgcn_sched_barrier(0);
+    const w32w_i2 * qs = (const w32w_i2 *) ((const char *) &t + o.y_rd) + g*(W32W_GROUP*W33J_Y_STRIDE/2);
+    const w32w_i2 B = qs[4*k];
+    w32w_i4 C = __builtin_amdgcn_mfma_i32_16x16x16i8(A.qs[k] & 0x0f0f0f0f, B.x, w32w_i4{0, 0, 0, 0}, 0, 0, 0);
+    C = __builtin_amdgcn_mfma_i32_16x16x16i8((uint32_t(A.qs[k]) >> 4) & 0x0f0f0f0f, B.y, C, 0, 0, 0);
+    const int bits = ((const int *) ((const char *) &t + o.d_rd))[g*W32W_GROUP*4 + k];
+    const float2 ds = q8_1_mmq_ds4_d_dsum(*(const half2 *) &bits);
+    const w32w_i4 packed = w33j_q4k_bcast<k>(A.dm);
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+#pragma unroll
+        for (int l = 0; l < 2; ++l) {
+            const int packed_dm = packed[2*h + l];
+            const float2 dm = __half22float2(*(const half2 *) &packed_dm);
+            sum[h][l] += dm.x*ds.x*C[2*h + l];
+            sum[h][l] += dm.y*ds.y;
+        }
+    }
+}
+
+template <int ngroups>
+static __device__ __forceinline__ void w33j_vec_dot(
+        const w33j_tile_y & t, const w33j_offsets & o, const w33j_q4k_tile_a & A, w33j_f2 (&sum)[ngroups][2]) {
+#pragma unroll
+    for (int g = 0; g < ngroups; ++g) {
+        w33j_q4k_dot_block<0>(t, o, A, sum[g], g);
+        w33j_q4k_dot_block<1>(t, o, A, sum[g], g);
+        w33j_q4k_dot_block<2>(t, o, A, sum[g], g);
+        w33j_q4k_dot_block<3>(t, o, A, sum[g], g);
+    }
+}
 #endif // defined(__gfx90a__)
 
 // HIP passes the second launch bound on as the minimum number of waves per SIMD: 4 are both workgroups, at most 128 VGPRs.
-__launch_bounds__(W32W_NTHREADS, W33J_WG_PER_CU*W32W_NTHREADS/64/4)
-static __global__ void w33j_mul_mat_q8_0_moe(
+template <ggml_type type>
+static __device__ __forceinline__ void w33j_mul_mat_moe(
         const char * __restrict__ x, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
         const int32_t * __restrict__ expert_bounds, float * __restrict__ dst,
         const int nk, const int nty, const int ntx, const int n_experts,
-        const int stride_row_x, const int64_t stride_expert_x, const int ncols_y, const int stride_col_dst, const int nblocks_base) {
+        const int stride_row_x, const int64_t stride_expert_x, const int ncols_y, const int stride_col_dst, const int nblocks_base, w33j_shared & s) {
 #if defined(__gfx90a__)
-    __shared__ w33j_shared s;
-
     const int tid = threadIdx.y*64 + threadIdx.x;
 
     // Exclusive prefix sum of the expert costs, cost[n_experts] is the total.
@@ -777,7 +1133,9 @@ static __global__ void w33j_mul_mat_q8_0_moe(
     };
 
     const w33j_offsets o(stride_row_x);
-    w33j_regs r;
+    std::conditional_t<type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_MXFP4, w33j_lut_regs<type>,
+        std::conditional_t<type == GGML_TYPE_IQ3_S, w33j_iq3s_regs,
+        std::conditional_t<type == GGML_TYPE_Q4_K, w33j_q4k_regs, w33j_regs>>> r;
     w33j_fetch(r, o, x, y, ids_dst, cur, stride_row_x, stride_expert_x, ncols_y);
 
     int buf  = 0;
@@ -800,7 +1158,9 @@ static __global__ void w33j_mul_mat_q8_0_moe(
             // y[buf] was last read in the step before the previous barrier.
             w33j_tile_y & tile_y = s.y[buf];
             w33j_store_y(r, o, tile_y);
-            w33j_tile_a A;
+            std::conditional_t<type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_MXFP4, w33j_lut_tile_a<type>,
+                std::conditional_t<type == GGML_TYPE_IQ3_S, w33j_iq3s_tile_a,
+                std::conditional_t<type == GGML_TYPE_Q4_K, w33j_q4k_tile_a, w33j_tile_a>>> A;
             w33j_transpose_x(r, o, s, A);
 
             // Start loading the next step, the data arrives while this one is being computed.
@@ -851,9 +1211,75 @@ static __global__ void w33j_mul_mat_q8_0_moe(
         }
     }
 #else
-    GGML_UNUSED_VARS(x, y, ids_dst, expert_bounds, dst, nk, nty, ntx, n_experts, stride_row_x, stride_expert_x, ncols_y, stride_col_dst, nblocks_base);
+    GGML_UNUSED_VARS(x, y, ids_dst, expert_bounds, dst, nk, nty, ntx, n_experts, stride_row_x, stride_expert_x, ncols_y, stride_col_dst, nblocks_base, s);
     NO_DEVICE_CODE;
 #endif // defined(__gfx90a__)
+}
+
+__launch_bounds__(W32W_NTHREADS, W33J_WG_PER_CU*W32W_NTHREADS/64/4)
+static __global__ void w33j_mul_mat_q8_0_moe(
+        const char * __restrict__ x, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
+        const int32_t * __restrict__ expert_bounds, float * __restrict__ dst,
+        const int nk, const int nty, const int ntx, const int n_experts,
+        const int stride_row_x, const int64_t stride_expert_x, const int ncols_y, const int stride_col_dst, const int nblocks_base) {
+    __shared__ w33j_shared s;
+    w33j_mul_mat_moe<GGML_TYPE_Q8_0>(x, y, ids_dst, expert_bounds, dst, nk, nty, ntx, n_experts,
+        stride_row_x, stride_expert_x, ncols_y, stride_col_dst, nblocks_base, s);
+}
+
+__launch_bounds__(W32W_NTHREADS, W33J_WG_PER_CU*W32W_NTHREADS/64/4)
+static __global__ void w33j_mul_mat_q4_k_moe(
+        const char * __restrict__ x, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
+        const int32_t * __restrict__ expert_bounds, float * __restrict__ dst,
+        const int nk, const int nty, const int ntx, const int n_experts,
+        const int stride_row_x, const int64_t stride_expert_x, const int ncols_y, const int stride_col_dst, const int nblocks_base) {
+    __shared__ w33j_shared s;
+    w33j_mul_mat_moe<GGML_TYPE_Q4_K>(x, y, ids_dst, expert_bounds, dst, nk, nty, ntx, n_experts,
+        stride_row_x, stride_expert_x, ncols_y, stride_col_dst, nblocks_base, s);
+}
+
+__launch_bounds__(W32W_NTHREADS, W33J_WG_PER_CU*W32W_NTHREADS/64/4)
+static __global__ void w33j_mul_mat_iq4_xs_moe(
+        const char * __restrict__ x, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
+        const int32_t * __restrict__ expert_bounds, float * __restrict__ dst,
+        const int nk, const int nty, const int ntx, const int n_experts,
+        const int stride_row_x, const int64_t stride_expert_x, const int ncols_y, const int stride_col_dst, const int nblocks_base) {
+    __shared__ w33j_shared s;
+    w33j_mul_mat_moe<GGML_TYPE_IQ4_XS>(x, y, ids_dst, expert_bounds, dst, nk, nty, ntx, n_experts,
+        stride_row_x, stride_expert_x, ncols_y, stride_col_dst, nblocks_base, s);
+}
+
+__launch_bounds__(W32W_NTHREADS, W33J_WG_PER_CU*W32W_NTHREADS/64/4)
+static __global__ void w33j_mul_mat_iq4_nl_moe(
+        const char * __restrict__ x, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
+        const int32_t * __restrict__ expert_bounds, float * __restrict__ dst,
+        const int nk, const int nty, const int ntx, const int n_experts,
+        const int stride_row_x, const int64_t stride_expert_x, const int ncols_y, const int stride_col_dst, const int nblocks_base) {
+    __shared__ w33j_shared s;
+    w33j_mul_mat_moe<GGML_TYPE_IQ4_NL>(x, y, ids_dst, expert_bounds, dst, nk, nty, ntx, n_experts,
+        stride_row_x, stride_expert_x, ncols_y, stride_col_dst, nblocks_base, s);
+}
+
+__launch_bounds__(W32W_NTHREADS, W33J_WG_PER_CU*W32W_NTHREADS/64/4)
+static __global__ void w33j_mul_mat_mxfp4_moe(
+        const char * __restrict__ x, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
+        const int32_t * __restrict__ expert_bounds, float * __restrict__ dst,
+        const int nk, const int nty, const int ntx, const int n_experts,
+        const int stride_row_x, const int64_t stride_expert_x, const int ncols_y, const int stride_col_dst, const int nblocks_base) {
+    __shared__ w33j_shared s;
+    w33j_mul_mat_moe<GGML_TYPE_MXFP4>(x, y, ids_dst, expert_bounds, dst, nk, nty, ntx, n_experts,
+        stride_row_x, stride_expert_x, ncols_y, stride_col_dst, nblocks_base, s);
+}
+
+__launch_bounds__(W32W_NTHREADS, W33J_WG_PER_CU*W32W_NTHREADS/64/4)
+static __global__ void w33j_mul_mat_iq3_s_moe(
+        const char * __restrict__ x, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
+        const int32_t * __restrict__ expert_bounds, float * __restrict__ dst,
+        const int nk, const int nty, const int ntx, const int n_experts,
+        const int stride_row_x, const int64_t stride_expert_x, const int ncols_y, const int stride_col_dst, const int nblocks_base) {
+    __shared__ w33j_shared s;
+    w33j_mul_mat_moe<GGML_TYPE_IQ3_S>(x, y, ids_dst, expert_bounds, dst, nk, nty, ntx, n_experts,
+        stride_row_x, stride_expert_x, ncols_y, stride_col_dst, nblocks_base, s);
 }
 
 // Replacement for mm_ids_helper: one block per expert walks all ids, 8 tokens and one memory round trip at a time.
@@ -1040,13 +1466,115 @@ static bool w32w_launch_mm_ids(
     }
 }
 
+static bool w33j_q4k_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_HIP_W33J_Q4K");
+        return e == nullptr || e[0] == '\0' || atoi(e) != 0;
+    }();
+    return on;
+}
+
+// Keep sparse small-token MoE on the existing path until the crossover is measured.
+static int w33j_q4k_min_t() {
+    static const int n = [] {
+        const char * e = getenv("GGML_HIP_W33J_Q4K_MIN_T");
+        return e == nullptr || e[0] == '\0' ? 64 : std::max(1, atoi(e));
+    }();
+    return n;
+}
+
+static bool w33j_iq4xs_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_HIP_W33J_IQ4XS");
+        return e == nullptr || e[0] == '\0' || atoi(e) != 0;
+    }();
+    return on;
+}
+
+// Keep sparse small-token MoE on the existing path until the crossover is measured.
+static int w33j_iq4xs_min_t() {
+    static const int n = [] {
+        const char * e = getenv("GGML_HIP_W33J_IQ4XS_MIN_T");
+        return e == nullptr || e[0] == '\0' ? 64 : std::max(1, atoi(e));
+    }();
+    return n;
+}
+
+static bool w33j_iq3s_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_HIP_W33J_IQ3S");
+        return e == nullptr || e[0] == '\0' || atoi(e) != 0;
+    }();
+    return on;
+}
+
+// Keep sparse small-token MoE on the existing path until the crossover is measured.
+static int w33j_iq3s_min_t() {
+    static const int n = [] {
+        const char * e = getenv("GGML_HIP_W33J_IQ3S_MIN_T");
+        return e == nullptr || e[0] == '\0' ? 64 : std::max(1, atoi(e));
+    }();
+    return n;
+}
+
+static bool w33j_iq4nl_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_HIP_W33J_IQ4NL");
+        return e == nullptr || e[0] == '\0' || atoi(e) != 0;
+    }();
+    return on;
+}
+
+// Keep sparse small-token MoE on the existing path until the crossover is measured.
+static int w33j_iq4nl_min_t() {
+    static const int n = [] {
+        const char * e = getenv("GGML_HIP_W33J_IQ4NL_MIN_T");
+        return e == nullptr || e[0] == '\0' ? 64 : std::max(1, atoi(e));
+    }();
+    return n;
+}
+
+static bool w33j_mxfp4_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_HIP_W33J_MXFP4");
+        return e == nullptr || e[0] == '\0' || atoi(e) != 0;
+    }();
+    return on;
+}
+
+// Keep sparse small-token MoE on the existing path until the crossover is measured.
+static int w33j_mxfp4_min_t() {
+    static const int n = [] {
+        const char * e = getenv("GGML_HIP_W33J_MXFP4_MIN_T");
+        return e == nullptr || e[0] == '\0' ? 64 : std::max(1, atoi(e));
+    }();
+    return n;
+}
+
 static bool w32w_launch_mul_mat_q(const mmq_args & args, cudaStream_t stream) {
-    if (!w32w_device_ok() || args.type_x != GGML_TYPE_Q8_0 || args.ids_dst == nullptr || args.J_best != W32W_J ||
+    const bool q4k = args.type_x == GGML_TYPE_Q4_K;
+    const bool iq3s = args.type_x == GGML_TYPE_IQ3_S;
+    const bool iq4xs = args.type_x == GGML_TYPE_IQ4_XS;
+    const bool iq4nl = args.type_x == GGML_TYPE_IQ4_NL;
+    const bool mxfp4 = args.type_x == GGML_TYPE_MXFP4;
+    if (!w32w_device_ok() || (args.type_x != GGML_TYPE_Q8_0 && !q4k && !iq3s && !iq4xs && !iq4nl && !mxfp4) || args.ids_dst == nullptr ||
+            args.expert_bounds == nullptr || args.J_best != W32W_J ||
+            (q4k && (!w33j_q4k_enabled() || args.ncols_max < w33j_q4k_min_t() ||
+                     reinterpret_cast<uintptr_t>(args.x) % 4 != 0)) ||
+            // IQ3_S only for sparse MoE (e.g. Q38FN, E = 512); dense expert counts such as E = 16 stay on the existing path.
+            (iq3s && (!w33j_iq3s_enabled() || args.nchannels_y < 128 || args.ncols_max < w33j_iq3s_min_t() ||
+                       reinterpret_cast<uintptr_t>(args.x) % 2 != 0)) ||
+            (iq4xs && (!w33j_iq4xs_enabled() || args.ncols_max < w33j_iq4xs_min_t() ||
+                        reinterpret_cast<uintptr_t>(args.x) % 4 != 0)) ||
+            (iq4nl && (!w33j_iq4nl_enabled() || args.ncols_max < w33j_iq4nl_min_t() ||
+                        reinterpret_cast<uintptr_t>(args.x) % 2 != 0)) ||
+            (mxfp4 && (!w33j_mxfp4_enabled() || args.ncols_max < w33j_mxfp4_min_t())) ||
             ggml_mmid_tile_dispatch_detail::mmid_cdna2_tiled_sk_enabled()) {
         return false;
     }
     if (args.nrows_x % W32W_I != 0 || args.ncols_x % (W32W_BLOCKS_ITER*QK8_0) != 0 || args.stride_row_x <= 0 ||
-            args.nchannels_x != args.nchannels_y || args.nchannels_x > W32W_MAX_EXPERTS || args.nsamples_x != 1 || args.nsamples_y != 1) {
+            args.nchannels_x != args.nchannels_y || args.nchannels_x <= 0 || args.nchannels_x > W32W_MAX_EXPERTS ||
+            args.nsamples_x != 1 || args.nsamples_y != 1) {
         return false;
     }
     const int64_t nblocks = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm; // same grid as the base Stream-K launch
@@ -1054,12 +1582,53 @@ static bool w32w_launch_mul_mat_q(const mmq_args & args, cudaStream_t stream) {
     const int64_t nty     = args.nrows_x/W32W_I;
     const int64_t ntx     = (args.ncols_max + W32W_J - 1)/W32W_J;
     const int64_t ntiles  = nty*ntx*args.nchannels_y;
-    const int64_t max_row_offset = W32W_I*args.stride_row_x*(int64_t) sizeof(block_q8_0);
+    const int64_t max_row_offset = W32W_I*args.stride_row_x*(int64_t) (iq3s ? sizeof(block_iq3_s) : iq4xs ? sizeof(block_iq4_xs) : iq4nl ? sizeof(block_iq4_nl) :
+        mxfp4 ? sizeof(block_mxfp4) : q4k ? sizeof(block_q4_K) : sizeof(block_q8_0));
     if (ntiles < nblocks || ntiles*nk >= (1 << 30) || (ntiles + 1)*nblocks >= INT_MAX || max_row_offset >= INT_MAX ||
             nty*W32W_FULL_COST*(args.ncols_dst/W32W_GROUP + 2*args.nchannels_y) >= INT_MAX) {
         return false;
     }
     const dim3 block_dims(64, W32W_NTHREADS/64, 1);
+    if (iq3s) {
+        const dim3 block_nums_iq3s(W33J_WG_PER_CU*nblocks, 1, 1);
+        w33j_mul_mat_iq3_s_moe<<<block_nums_iq3s, block_dims, 0, stream>>>(
+            args.x, args.y, args.ids_dst, args.expert_bounds, args.dst, nk, nty, ntx, args.nchannels_y,
+            args.stride_row_x, args.stride_channel_x, args.ncols_y, args.nrows_dst, nblocks);
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+    if (iq4xs) {
+        const dim3 block_nums_iq4xs(W33J_WG_PER_CU*nblocks, 1, 1);
+        w33j_mul_mat_iq4_xs_moe<<<block_nums_iq4xs, block_dims, 0, stream>>>(
+            args.x, args.y, args.ids_dst, args.expert_bounds, args.dst, nk, nty, ntx, args.nchannels_y,
+            args.stride_row_x, args.stride_channel_x, args.ncols_y, args.nrows_dst, nblocks);
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+    if (iq4nl) {
+        const dim3 block_nums_iq4nl(W33J_WG_PER_CU*nblocks, 1, 1);
+        w33j_mul_mat_iq4_nl_moe<<<block_nums_iq4nl, block_dims, 0, stream>>>(
+            args.x, args.y, args.ids_dst, args.expert_bounds, args.dst, nk, nty, ntx, args.nchannels_y,
+            args.stride_row_x, args.stride_channel_x, args.ncols_y, args.nrows_dst, nblocks);
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+    if (mxfp4) {
+        const dim3 block_nums_mxfp4(W33J_WG_PER_CU*nblocks, 1, 1);
+        w33j_mul_mat_mxfp4_moe<<<block_nums_mxfp4, block_dims, 0, stream>>>(
+            args.x, args.y, args.ids_dst, args.expert_bounds, args.dst, nk, nty, ntx, args.nchannels_y,
+            args.stride_row_x, args.stride_channel_x, args.ncols_y, args.nrows_dst, nblocks);
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+    if (q4k) {
+        const dim3 block_nums_q4k(W33J_WG_PER_CU*nblocks, 1, 1);
+        w33j_mul_mat_q4_k_moe<<<block_nums_q4k, block_dims, 0, stream>>>(
+            args.x, args.y, args.ids_dst, args.expert_bounds, args.dst, nk, nty, ntx, args.nchannels_y,
+            args.stride_row_x, args.stride_channel_x, args.ncols_y, args.nrows_dst, nblocks);
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
     if (ggml_cuda_mmq_moe_w33j_enabled()) {
         const dim3 block_nums_w33j(W33J_WG_PER_CU*nblocks, 1, 1);
         w33j_mul_mat_q8_0_moe<<<block_nums_w33j, block_dims, 0, stream>>>(
@@ -1147,7 +1716,8 @@ bool ggml_cuda_mmq_compute_scratch_layout(
     }
     const int64_t n_expert_used = ids->ne[0];
     const int64_t ne_get_rows   = src1->ne[2] * n_expert_used;
-    const size_t  ids_dst_bytes = GGML_PAD((size_t) (ne_get_rows + J_best - 1) * sizeof(int32_t), 256);
+    const int64_t ids_fixup_padding = ((src1->ne[2] + J_best - 1)/J_best)*J_best + J_best - 1;
+    const size_t  ids_dst_bytes = GGML_PAD((size_t) (ne_get_rows + ids_fixup_padding) * sizeof(int32_t), 256);
     const size_t  exp_bytes     = GGML_PAD((size_t) (src0->ne[2] + 1) * sizeof(int32_t), 256);
     const size_t  q8_1_bytes    = GGML_PAD((size_t) src1->ne[2] * n_expert_used * ne10_padded * y_block_size / y_values_per_block
         + src1_q8_1_padding, 256);
@@ -1156,6 +1726,27 @@ bool ggml_cuda_mmq_compute_scratch_layout(
     off_q8_1       = ids_dst_bytes + exp_bytes;
     total_bytes    = off_q8_1 + q8_1_bytes;
     return true;
+}
+
+// Negative IDs occupy the prefix before expert_bounds[0] in both compaction helpers.
+static __global__ void init_negative_mmid_maps(
+        const int32_t * ids, int32_t * map, const int64_t nslots,
+        const int nused, const int64_t ids_stride, const bool inverse) {
+    constexpr int width = ggml_cuda_get_physical_warp_size();
+    int nnegative = 0;
+    for (int64_t base = 0; base < nslots; base += width) {
+        const int64_t i = base + threadIdx.x;
+        const bool negative = i < nslots && ids[(i/nused)*ids_stride + i%nused] < 0;
+        if (inverse) {
+            const int prefix = warp_prefix_inclusive_sum<int, width>(int(negative));
+            if (negative) {
+                map[i] = nnegative + prefix - 1;
+            }
+            nnegative += __shfl_sync(0xffffffff, prefix, width - 1, width);
+        } else if (i < nslots) {
+            map[i] = 0;
+        }
+    }
 }
 
 void ggml_cuda_mul_mat_q(
@@ -1332,12 +1923,16 @@ void ggml_cuda_mul_mat_q(
         return;
     }
 
+    ggml_cuda_zero_negative_mmid_rows(ids, dst, stream);
+
     GGML_ASSERT(ne13 == 1);
     GGML_ASSERT(nb12 % nb11 == 0);
     GGML_ASSERT(nb2  % nb1  == 0);
 
     const int64_t n_expert_used = ids->ne[0];
     const int64_t ne_get_rows = ne12 * n_expert_used;
+    // Stream-K fixup reads the tile's IDs before rejecting an empty expert tile.
+    const int64_t nids_dst = ne_get_rows + ((ne12 + J_best - 1)/J_best)*J_best + J_best - 1;
     GGML_ASSERT(ne1 == n_expert_used);
 
     const size_t nbytes_src1_q8_1 = ne12*n_expert_used*ne10_padded * y_block_size/y_values_per_block + src1_q8_1_padding;
@@ -1370,7 +1965,7 @@ void ggml_cuda_mul_mat_q(
         // Preserve C21 pool allocation order & lifetime (ids_src1 -> ids_dst -> expert_bounds -> src1_q8_1)
         // when no sibling scratch plan is active so pool slots never ping-pong between ids_src1 and ids_dst.
         ids_src1_pool.alloc(ctx.pool(), ne_get_rows);
-        ids_dst_pool.alloc(ctx.pool(), ne_get_rows + J_best - 1);
+        ids_dst_pool.alloc(ctx.pool(), nids_dst);
         expert_bounds_pool.alloc(ctx.pool(), ne02 + 1);
         src1_q8_1_pool.alloc(ctx.pool(), nbytes_src1_q8_1);
         ids_dst_ptr       = ids_dst_pool.get();
@@ -1379,6 +1974,7 @@ void ggml_cuda_mul_mat_q(
     }
 
     if (need_prep) {
+        CUDA_CHECK(cudaMemsetAsync(ids_dst_ptr, 0, nids_dst*sizeof(int32_t), stream));
         if (ids_src1_pool.get() == nullptr) {
             ids_src1_pool.alloc(ctx.pool(), ne_get_rows);
         }
@@ -1386,6 +1982,12 @@ void ggml_cuda_mul_mat_q(
         // gate/up activations are broadcast across experts (ne11 == 1): quantize each token once and
         // scatter to its slots. ids_src1 then holds the inverse map (token slot -> compact row).
         const bool dedup_bcast = ne11 == 1 && n_expert_used > 1;
+
+        // Forward-map holes read a valid activation; inverse holes scatter to distinct unused prefix rows.
+        init_negative_mmid_maps<<<1, ggml_cuda_info().devices[ctx.device].warp_size, 0, stream>>>(
+            (const int32_t *) ids->data, ids_src1_ptr, ne_get_rows,
+            n_expert_used, ids->nb[1]/sizeof(int32_t), dedup_bcast);
+        CUDA_CHECK(cudaGetLastError());
 
         {
             GGML_ASSERT(ids->nb[0] == ggml_element_size(ids));

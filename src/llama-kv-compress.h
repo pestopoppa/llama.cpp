@@ -11,6 +11,9 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <map>
+#include <string>
+#include <utility>
 #include <vector>
 
 struct llama_kv_compress_params {
@@ -42,6 +45,108 @@ std::vector<float> llama_kv_compress_score(
         llama_context * ctx,
         llama_seq_id    seq_id,
         const llama_kv_compress_params & params);
+
+// Attention Matching L4 "lower bound" selector (uniform subsample + constant beta, NO NNLS/OLS refit):
+// keep the first `keep_first` and last `keep_last` positions plus an evenly strided sample of the middle until
+// `keep_ratio` of the sequence is kept, evict the rest (gapped, via llama_memory_seq_rm) and set `beta` on every
+// kept position through llama_memory_set_beta (consumed only with LLAMA_KV_AM_BETA=1).
+// Returns the number of evicted entries, or -1 on error; *n_beta_set (optional) = positions that took a beta.
+int llama_kv_compress_uniform_l4(
+        llama_context * ctx,
+        llama_seq_id    seq_id,
+        float           keep_ratio,
+        int             keep_first,
+        int             keep_last,
+        float           beta,
+        int           * n_beta_set);
+
+// ---------------------------------------------------------------------------
+// PHOTON/Lux post-prefill KV pooling
+// ---------------------------------------------------------------------------
+
+enum llama_kv_photon_rung {
+    LLAMA_KV_PHOTON_C0 = 0, // mean-pool, beta = 0
+    LLAMA_KV_PHOTON_C1 = 1, // + beta = log(cluster size)
+    LLAMA_KV_PHOTON_C2 = 2, // C1 + c2_const_bias on cells with cluster size > 1
+    LLAMA_KV_PHOTON_C3 = 3, // C1 + learned low-rank residual (compressor_path)
+};
+
+struct llama_kv_photon_params {
+    int   chunk_size    = 10;
+    int   sink          = 64;
+    int   local         = 1024;
+    float landmark_frac = 0.12f;
+    llama_kv_photon_rung rung = LLAMA_KV_PHOTON_C1;
+    float c2_const_bias = 0.0f;
+    std::vector<std::pair<llama_pos, llama_pos>> protected_spans; // [start, end)
+    std::string compressor_path;
+};
+
+struct llama_kv_photon_plan {
+    std::vector<int>              exact;  // rows kept as they are, ascending
+    std::vector<std::vector<int>> chunks; // rows pooled into one cell each
+    std::vector<llama_pos>        starts; // window start of chunks[i]: slot of a member = pos - starts[i]
+    int n_landmarks = 0;
+    int n_protected = 0;
+};
+
+struct llama_kv_photon_result {
+    int n_before    = 0;
+    int n_after     = 0;
+    int n_exact     = 0;
+    int n_landmarks = 0;
+    int n_protected = 0;
+    int n_pooled    = 0; // pooled cells
+    int n_merged    = 0; // pooled cells with more than one member
+};
+
+// Row plan. positions: sorted occupied positions; score[i]: landmark score of row i (only middle rows are read);
+// pinned (optional): rows that must stay exact. Fails closed (false + err) on bad parameters or protected spans.
+bool llama_kv_photon_make_plan(
+        const std::vector<llama_pos> & positions,
+        const std::vector<double>    & score,
+        const std::vector<bool>      & pinned,
+        const llama_kv_photon_params & params,
+        llama_kv_photon_plan         & plan,
+        std::string                  & err);
+
+// lexical landmark score per piece (digits, identifiers, rare-in-prompt)
+std::vector<double> llama_kv_photon_lexical(const std::vector<std::string> & pieces);
+
+float llama_kv_photon_beta(int cluster_size, const llama_kv_photon_params & params);
+
+// out[n_embd] = mean over members of rows[member]; rows is [n_rows, n_embd]
+void llama_kv_photon_mean(const float * rows, size_t n_embd, const std::vector<int> & members, float * out);
+
+struct llama_kv_photon_tensor {
+    std::vector<int64_t> shape;
+    std::vector<float>   data;
+};
+using llama_kv_photon_tensors = std::map<std::string, llama_kv_photon_tensor>;
+
+// minimal safetensors reader (F32/F16/BF16 -> f32); false + err on anything malformed
+bool llama_kv_photon_load_safetensors(const std::string & path, llama_kv_photon_tensors & out, std::string & err);
+
+// "{il}_{k|v}_{down,slot,up}" = [rank, head_dim], [chunk_size, rank], [head_dim, rank]
+struct llama_kv_photon_residual {
+    int rank = 0, head_dim = 0, chunk_size = 0;
+    const float * down = nullptr;
+    const float * slot = nullptr;
+    const float * up   = nullptr;
+
+    bool init(const llama_kv_photon_tensors & t, int il, char kv, int head_dim, int chunk_size, std::string & err);
+
+    // out[n_embd] += ((rows[members] @ down^T) * slot[slots]).sum(members) @ up^T, independently for each head
+    void add(const float * rows, size_t n_embd, const std::vector<int> & members, const std::vector<int> & slots, float * out) const;
+};
+
+// Pool and compact the attention KV of seq_id. Returns the number of cells freed, or -1 (err set, memory untouched).
+int llama_kv_compress_photon_pool(
+        llama_context * ctx,
+        llama_seq_id    seq_id,
+        const llama_kv_photon_params & params,
+        llama_kv_photon_result * result,
+        std::string            * err);
 
 // Score and evict low-importance KV entries in one call.
 // Evicts the bottom `compression_ratio` fraction of non-sink entries.

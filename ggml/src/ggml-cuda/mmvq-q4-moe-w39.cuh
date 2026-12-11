@@ -255,7 +255,12 @@ void mmvq_q4_moe_w39(const char * up, const char * gate, const block_q8_1 * y, c
             }
         }
     }
-    if ((unsigned) expert >= (unsigned) n_experts) { return; }
+    if ((unsigned) expert >= (unsigned) n_experts) {
+        if constexpr (direct) {
+            if (expert < 0) { zero_mmid_row(dst + (size_t) pi * dc, N); }
+        }
+        return;
+    }
     if constexpr (!direct) {
         bool duplicate = false;
 #pragma unroll

@@ -5808,9 +5808,11 @@ struct test_add_id : public test_case {
     const int64_t n_experts;
     const int64_t n_experts_used;
     const int64_t n_token;
+    const bool negative_ids;
 
     std::string vars() override {
-        return VARS_TO_STR6(type_a, type_b, n_embd, n_experts, n_experts_used, n_token);
+        return VARS_TO_STR6(type_a, type_b, n_embd, n_experts, n_experts_used, n_token) +
+            (negative_ids ? ",negative_ids=1" : "");
     }
 
     size_t op_size(ggml_tensor * t) override {
@@ -5822,9 +5824,9 @@ struct test_add_id : public test_case {
             int64_t n_embd = 128,
             int64_t n_experts = 16,
             int64_t n_experts_used = 8,
-            int64_t n_token = 10)
+            int64_t n_token = 10, bool negative_ids = false)
         : type_a(type_a), type_b(type_b), n_embd(n_embd),
-          n_experts(n_experts), n_experts_used(n_experts_used), n_token(n_token) {}
+          n_experts(n_experts), n_experts_used(n_experts_used), n_token(n_token), negative_ids(negative_ids) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor_3d(ctx, type_a, n_embd, n_experts_used, n_token);
@@ -5852,6 +5854,13 @@ struct test_add_id : public test_case {
                         data[i] = i % n_experts;
                     }
                     std::shuffle(data.begin(), data.end(), rng);
+                    if (negative_ids) {
+                        for (int i = 0; i < t->ne[0]; i++) {
+                            if (r % 3 == 2 || (i + r) % 2 == 0) {
+                                data[i] = -1;
+                            }
+                        }
+                    }
                     ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(int32_t));
                 }
             } else {
@@ -7546,6 +7555,70 @@ struct test_mul_mat : public test_case {
     }
 };
 
+// grid IQ blocks with d = 1 and integer activations: the exact result has a fraction (1/8 or 1/2) that MMVQ must keep
+struct test_mul_mat_iq_exact : public test_mul_mat {
+    test_mul_mat_iq_exact(ggml_type type_a = GGML_TYPE_IQ2_XXS, int64_t n = 1)
+        : test_mul_mat(type_a, GGML_TYPE_F32, 64, n, 256, {1, 1}, {1, 1}) {}
+    double max_err() override {
+        return 0.0;
+    }
+    double max_err(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        return 0.0;
+    }
+    double err(const float * a, const float * b, size_t n) override {
+        double max_diff = 0.0;
+        for (size_t i = 0; i < n; i++) {
+            max_diff = std::max(max_diff, (double) fabsf(a[i] - b[i]));
+        }
+        return max_diff;
+    }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_mul_mat::build_graph(ctx);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op == GGML_OP_MUL_MAT) {
+                ggml_mul_mat_set_prec(t, GGML_PREC_F32);
+            }
+        }
+        return out;
+    }
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "a") == 0) {
+                // all bytes 0 except d = 1, grid index 1 (or 5) for values 16-23 (16-19) and scale 1 for these values
+                const ggml_fp16_t d = ggml_fp32_to_fp16(1.0f);
+                std::vector<uint8_t> data(ggml_nbytes(t), 0);
+                for (size_t i = 0; i < data.size(); i += ggml_type_size(type_a)) {
+                    uint8_t * x = data.data() + i;
+                    memcpy(x, &d, sizeof(d));
+                    switch (type_a) {
+                        case GGML_TYPE_IQ2_XXS: x[4] = 1; x[9]  = 0x10; break;
+                        case GGML_TYPE_IQ2_XS:  x[6] = 1; x[66] = 0x10; break;
+                        case GGML_TYPE_IQ2_S:   x[4] = 1; x[74] = 0x10; break;
+                        case GGML_TYPE_IQ3_XXS: x[6] = 5; x[69] = 0x10; break;
+                        default: GGML_ABORT("fatal error");
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size());
+            } else if (strcmp(t->name, "b") == 0) {
+                std::vector<float> data(ggml_nelements(t), 0.0f);
+                for (int64_t j = 0; j < t->ne[1]; ++j) {
+                    data[j*t->ne[0] +  0] = -127.0f;
+                    data[j*t->ne[0] + 16] =    9.0f;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_IQ_EXACT";
+    }
+};
+
+
 // GGML_HINT_SRC0_IS_HADAMARD
 struct test_mul_mat_hadamard : public test_mul_mat {
     test_mul_mat_hadamard(ggml_type type_a = GGML_TYPE_F32, ggml_type type_b = GGML_TYPE_F32,
@@ -7629,9 +7702,11 @@ struct test_mul_mat_id : public test_case {
     const int64_t m;
     const int64_t n;
     const int64_t k;
+    const bool negative_ids;
 
     std::string vars() override {
-        return VARS_TO_STR8(type_a, type_b, n_mats, n_used, b, m, n, k);
+        return VARS_TO_STR8(type_a, type_b, n_mats, n_used, b, m, n, k) +
+            (negative_ids ? ",negative_ids=1" : "");
     }
 
     double max_nmse_err() override {
@@ -7653,9 +7728,9 @@ struct test_mul_mat_id : public test_case {
 
     test_mul_mat_id(ggml_type type_a = GGML_TYPE_F32, ggml_type type_b = GGML_TYPE_F32,
             int n_mats = 8, int n_used = 2, bool b = false,
-            int64_t m = 32, int64_t n = 32, int64_t k = 32)
+            int64_t m = 32, int64_t n = 32, int64_t k = 32, bool negative_ids = false)
         : type_a(type_a), type_b(type_b), n_mats(n_mats), n_used(n_used), b(b),
-            m(m), n(n), k(k) {
+            m(m), n(n), k(k), negative_ids(negative_ids) {
             GGML_ASSERT(n_used <= n_mats);
         }
 
@@ -7682,6 +7757,21 @@ struct test_mul_mat_id : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         init_mul_mat_id_tensors(ctx, n_mats);
+        if (negative_ids) {
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                if (strcmp(t->name, "ids") != 0) {
+                    continue;
+                }
+                std::vector<int32_t> data(n_mats);
+                for (int64_t token = 0; token < n; ++token) {
+                    for (int slot = 0; slot < n_mats; ++slot) {
+                        const bool inactive = token % 3 == 2 || (slot + token) % 2 == 0;
+                        data[slot] = inactive ? (slot == 0 ? INT32_MIN : -slot - 1) : slot;
+                    }
+                    ggml_backend_tensor_set(t, data.data(), token*t->nb[1], data.size()*sizeof(int32_t));
+                }
+            }
+        }
     }
 };
 
@@ -8101,6 +8191,23 @@ struct test_mul_mat_id_fusion : public test_case {
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return "MUL_MAT_ID_FUSION";
+    }
+};
+
+struct test_mul_mat_id_swiglu : public test_mul_mat_id_fusion {
+    test_mul_mat_id_swiglu(int64_t n)
+        : test_mul_mat_id_fusion(GGML_TYPE_IQ3_S, GGML_TYPE_F32, 64, 10, true, 640, n, 2560, 2) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * up_w = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
+        ggml_tensor * gate_w = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
+        ggml_set_name(ids, "ids");
+        ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, type_b, k, 1, n);
+        ggml_tensor * up = ggml_mul_mat_id(ctx, up_w, x, ids);
+        ggml_tensor * gate = ggml_mul_mat_id(ctx, gate_w, x, ids);
+        return ggml_swiglu_split(ctx, gate, up);
     }
 };
 
@@ -10842,11 +10949,16 @@ struct test_qsa_sparse_attn : public test_case {
     const int64_t   nb;       // query tokens per stream
     const int64_t   width;    // top-k width (indexer_top_k + ratio - 1)
     const int64_t   ns;       // streams
-    const ggml_type type_KV;
+    const ggml_type type_K;
+    const ggml_type type_V;
     const bool      real_layout; // K/V are views of a larger cache (kv_size > n_kv cells per stream), as get_k/get_v give
 
     std::string vars() override {
-        std::string r = "qsa=1," + VARS_TO_STR8(hs, nh, nh_kv, kv, nb, width, ns, type_KV);
+        // symmetric cases keep their original name
+        const ggml_type type_KV = type_K;
+        std::string r = "qsa=1," + (type_K == type_V ?
+            VARS_TO_STR8(hs, nh, nh_kv, kv, nb, width, ns, type_KV) :
+            VARS_TO_STR9(hs, nh, nh_kv, kv, nb, width, ns, type_K, type_V));
         if (real_layout) {
             r += ",real_layout=1";
         }
@@ -10868,8 +10980,8 @@ struct test_qsa_sparse_attn : public test_case {
     }
 
     test_qsa_sparse_attn(int64_t hs = 256, int64_t nh = 24, int64_t nh_kv = 2, int64_t kv = 1024, int64_t nb = 4,
-                         int64_t width = 259, int64_t ns = 1, ggml_type type_KV = GGML_TYPE_F16, bool real_layout = false)
-        : hs(hs), nh(nh), nh_kv(nh_kv), kv(kv), nb(nb), width(width), ns(ns), type_KV(type_KV), real_layout(real_layout) {}
+                         int64_t width = 259, int64_t ns = 1, ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16, bool real_layout = false)
+        : hs(hs), nh(nh), nh_kv(nh_kv), kv(kv), nb(nb), width(width), ns(ns), type_K(type_K), type_V(type_V), real_layout(real_layout) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         // q [hs, nh, nb, ns] -> permute as build_attn_mha does
@@ -10880,9 +10992,9 @@ struct test_qsa_sparse_attn : public test_case {
         // K/V caches: get_k gives [hs, nh_kv, kv, ns] views; build_attn_mha permutes them
         // real_layout: the cache holds kv_size > n_kv cells per stream and get_k views the first n_kv of each stream
         const int64_t kv_size = real_layout ? kv + 512 : kv;
-        ggml_tensor * kc = ggml_new_tensor_4d(ctx, type_KV, hs, nh_kv, kv_size, ns);
+        ggml_tensor * kc = ggml_new_tensor_4d(ctx, type_K, hs, nh_kv, kv_size, ns);
         ggml_set_name(kc, "kc");
-        ggml_tensor * vc = ggml_new_tensor_4d(ctx, type_KV, hs, nh_kv, kv_size, ns);
+        ggml_tensor * vc = ggml_new_tensor_4d(ctx, type_V, hs, nh_kv, kv_size, ns);
         ggml_set_name(vc, "vc");
         if (real_layout) {
             kc = ggml_view_4d(ctx, kc, hs, nh_kv, kv, ns, kc->nb[1], kc->nb[2], kc->nb[3], 0);
@@ -13626,6 +13738,11 @@ static void akh1_add_q8_skinny_eval_cases(std::vector<std::unique_ptr<test_case>
     for (int64_t n = 2; n <= 17; ++n) {  // every template instance, plus the 4/17 edges that must fall back
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 1000, n, 2304, {1, 1}, {1, 1}));
     }
+    for (ggml_type type_a : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS}) {
+        for (int n : {1, 8, 16}) {
+            test_cases.emplace_back(new test_mul_mat_iq_exact(type_a, n));
+        }
+    }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 129, 7, 2112, {1, 1}, {1, 1}));  // ne00 % 256 != 0 -> fallback
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 4100, 8, 256, {1, 1}, {1, 1}));  // ksplit == 1, row tail
 }
@@ -15251,6 +15368,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 #endif
 
+    for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_0}) {
+        for (bool broadcast : {false, true}) {
+            for (int64_t n : {1, 3, 129}) {
+                test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, n > 128 ? 128 : 8, 8, broadcast, 32, n, 512, true));
+            }
+        }
+    }
+
     // C22 MMID-TILE / MMID-UB-CEIL-2: mm_ids_helper staged n_tokens*4 bytes in shared memory and aborted at
     // GGML_ASSERT(nbytes_shared <= smpbo) above n_tokens = smpbo/4 (16384 on MI210). Above that limit it now takes a
     // two-pass global-memory path (mm_ids_helper_global). Shapes are the ak-mmid-ub-ceil-gpu-20261124 row's:
@@ -15394,6 +15519,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     // add_id
+    for (int n_token : {1, 3}) {
+        test_cases.emplace_back(new test_add_id(GGML_TYPE_F32, GGML_TYPE_F32, 129, 8, 4, n_token, true));
+    }
     for (ggml_type type_a : {GGML_TYPE_F32}) {
         for (ggml_type type_b : {GGML_TYPE_F32}) {
             for (int n_mats : {4, 8}) {
@@ -15723,17 +15851,27 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // AK-ASM-H12: QSA-shaped wide top-k (radix select on HIP) and the fused QSA sparse attention composition
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {8192, 4, 1, 1}, 2051));
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {32768, 2, 1, 2}, 2051));
-    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+    for (auto [type_K, type_V] : std::vector<std::pair<ggml_type, ggml_type>>{
+            {GGML_TYPE_F16, GGML_TYPE_F16}, {GGML_TYPE_Q8_0, GGML_TYPE_Q8_0}, {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}}) {
         for (int64_t nb : {1, 4, 33}) {
-            test_cases.emplace_back(new test_qsa_sparse_attn(256, 24, 2, 1024, nb,  259, 1, type_KV));
-            test_cases.emplace_back(new test_qsa_sparse_attn(256, 24, 2, 4096, nb, 2051, 1, type_KV));
-            test_cases.emplace_back(new test_qsa_sparse_attn(256, 24, 2, 4096, nb, 2051, 2, type_KV));
+            test_cases.emplace_back(new test_qsa_sparse_attn(256, 24, 2, 1024, nb,  259, 1, type_K, type_V));
+            test_cases.emplace_back(new test_qsa_sparse_attn(256, 24, 2, 4096, nb, 2051, 1, type_K, type_V));
+            test_cases.emplace_back(new test_qsa_sparse_attn(256, 24, 2, 4096, nb, 2051, 2, type_K, type_V));
         }
-        test_cases.emplace_back(new test_qsa_sparse_attn(256, 16, 2, 2048, 8, 300, 1, type_KV)); // G=8
-        test_cases.emplace_back(new test_qsa_sparse_attn(256, 24, 2, 8192, 1, 2051, 1, type_KV));
+        test_cases.emplace_back(new test_qsa_sparse_attn(256, 16, 2, 2048, 8, 300, 1, type_K, type_V)); // G=8
+        test_cases.emplace_back(new test_qsa_sparse_attn(256, 24, 2, 8192, 1, 2051, 1, type_K, type_V));
         for (int64_t nb : {1, 5, 64}) {
-            test_cases.emplace_back(new test_qsa_sparse_attn(256, 24, 2, 4096, nb, 2051, 1, type_KV, true));
-            test_cases.emplace_back(new test_qsa_sparse_attn(256, 24, 2, 4096, nb, 2051, 2, type_KV, true));
+            test_cases.emplace_back(new test_qsa_sparse_attn(256, 24, 2, 4096, nb, 2051, 1, type_K, type_V, true));
+            test_cases.emplace_back(new test_qsa_sparse_attn(256, 24, 2, 4096, nb, 2051, 2, type_K, type_V, true));
+        }
+    }
+    // Q8_0 K + Q4_0 V with n_kv >= 8*width, i.e. fused at the default GGML_CUDA_QSA_SPARSE_MIN_KV_RATIO:
+    // G = 8 (nb 1: W25D, nb >= 4: W32X), G = 12 (nb < 16: W25D, else W29B), G = 16 (base kernel)
+    for (int64_t nh : {16, 24, 32}) {
+        for (int64_t nb : {1, 4, 33}) {
+            for (int64_t ns : {1, 2}) {
+                test_cases.emplace_back(new test_qsa_sparse_attn(256, nh, 2, 4096, nb, 259, ns, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, true));
+            }
         }
     }
 
@@ -16572,6 +16710,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_q38fn(GGML_TYPE_Q6_K, 248320, n, 2560));
         }
     }
+    if (test_backend_ops_extra_case_set("w41_q38fn")) {
+        for (int64_t n : {1, 6, 12, 24}) {
+            test_cases.emplace_back(new test_mul_mat_id_swiglu(n));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 64, 10, false, 2560, n, 640));
+        }
+    }
+    if (test_backend_ops_extra_case_set("w33j_served_prefill")) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ3_S,  GGML_TYPE_F32, 16, 10, false, 640,  256, 2560));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 16, 10, false, 2560, 256, 640));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4,  GGML_TYPE_F32, 16,  8, false, 2304, 256, 5120));
+    }
     if (test_backend_ops_extra_case_set("a3b_moe_roofline")) {
         for (int64_t n : {1, 2, 3, 4, 5, 6, 8, 12, 16}) {
             test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, 8, false, 512, n, 2048));
@@ -16839,6 +16988,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             test_cases.emplace_back(new test_mul_mat_q38fn(GGML_TYPE_Q6_K, 248320, n, 2560));
         }
     }
+    if (test_backend_ops_extra_case_set("w41_q38fn")) {
+        for (int64_t n : {1, 6, 12, 24}) {
+            test_cases.emplace_back(new test_mul_mat_id_swiglu(n));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 64, 10, false, 2560, n, 640));
+        }
+    }
+    if (test_backend_ops_extra_case_set("w33j_served_prefill")) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ3_S,  GGML_TYPE_F32, 16, 10, false, 640,  256, 2560));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 16, 10, false, 2560, 256, 640));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4,  GGML_TYPE_F32, 16,  8, false, 2304, 256, 5120));
+    }
     if (test_backend_ops_extra_case_set("a3b_moe_roofline")) {
         for (int64_t n : {1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16}) {
             test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, 8, false, 512, n, 2048));
@@ -16879,8 +17039,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // A/B: GGML_CUDA_QSA_SPARSE=1 (fused sparse) vs =0 (dense masked FA); both arms include the top-k + mask chain.
     for (int64_t kv : {8192, 32768}) {
         for (int64_t nb : {1, 4, 16, 512}) {
-            for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
-                test_cases.emplace_back(new test_qsa_sparse_attn(256, 24, 2, kv, nb, 2051, 1, type_KV));
+            for (auto [type_K, type_V] : std::vector<std::pair<ggml_type, ggml_type>>{
+                    {GGML_TYPE_F16, GGML_TYPE_F16}, {GGML_TYPE_Q8_0, GGML_TYPE_Q8_0}, {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}}) {
+                test_cases.emplace_back(new test_qsa_sparse_attn(256, 24, 2, kv, nb, 2051, 1, type_K, type_V));
             }
         }
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {kv, 512, 1, 1}, 2051));

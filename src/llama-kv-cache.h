@@ -359,6 +359,8 @@ public:
     llama_pos seq_pos_min(llama_seq_id seq_id) const override;
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
 
+    bool set_beta(llama_seq_id seq_id, llama_pos pos, float beta) override;
+
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
     // state write/load
@@ -387,6 +389,20 @@ public:
     ggml_tensor * get_k_storage(int32_t il) const;
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
+
+    // post-prefill pooling (llama-kv-compress.cpp). Rows are [n_embd_gqa] in cache type, for both the standard and the
+    // head-major layout. nullptr if the cells of seq_id can be rewritten in place, else the reason they cannot.
+    const char * rewrite_unsupported(llama_seq_id seq_id) const;
+
+    // true if the cached K/V are the model's own post-RoPE rows (no rotation, no K-mean subtraction)
+    bool has_plain_kv_basis() const;
+
+    void rows_get(const ggml_tensor * t, int32_t il, uint32_t strm, const std::vector<uint32_t> & idxs, std::vector<uint8_t> & out) const;
+    void rows_set(      ggml_tensor * t, int32_t il, uint32_t strm, const std::vector<uint32_t> & idxs, const std::vector<uint8_t> & in);
+
+    // metadata half of the rewrite: seq_id ends up owning exactly cells dst[i], with the position and ext of src[i] and
+    // the bias beta[i]. The K/V rows must have been written by the caller. Only touches cells owned by seq_id.
+    void seq_rewrite_cells(llama_seq_id seq_id, const std::vector<uint32_t> & src, const std::vector<uint32_t> & dst, const std::vector<float> & beta);
 
     // [TAG_QSA_IDXK_CACHE] stream index of a sequence (0 when unified)
     uint32_t get_seq_stream(llama_seq_id seq_id) const { return seq_to_stream.at(seq_id); }

@@ -2263,6 +2263,12 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
     return use_mul_mat_vec_f;
 }
 
+// Wave 41 Q38FN routed MoE (GGML_HIP_Q38FN_W41, default 2, 0 = off). See q38fn-moe-w41.cuh.
+bool ggml_cuda_q38fn_w41_eligible(
+    const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * ids, const ggml_tensor * dst,
+    const ggml_cuda_mm_fusion_args_host * fusion, int cc);
+void ggml_cuda_q38fn_w41_prepare(ggml_backend_cuda_context & ctx, const ggml_cgraph * graph);
+
 static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, const ggml_cuda_mm_fusion_args_host * fusion = nullptr) {
     ggml_tensor *       src0 = tensor->src[0];
     // CAFE-7 (opt-in): keep exact MXFP4 matmuls on the unfused direct-packed parity kernel
@@ -2304,6 +2310,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, cons
         if (fusion != nullptr && !bad_padding_clear && !bad_gate_padding_clear &&
             src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && src1->ne[1] > 0 &&
             (ggml_cuda_q4_moe_w40_eligible(src0, src1, tensor->src[2], dst, fusion, cc) ||
+             ggml_cuda_q38fn_w41_eligible(src0, src1, tensor->src[2], dst, fusion, cc) ||
              ggml_cuda_q4_moe_w39_eligible(src0, src1, tensor->src[2], dst, fusion, cc) ||
              ggml_cuda_mmid_compact_wpr_fusion_applies(src0, src1, dst, fusion, cc, warp_size) ||
              ggml_cuda_q8_moe_pair_fusion_eligible(src0, src1, tensor->src[2], fusion))) {
@@ -2572,6 +2579,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
 #if defined(GGML_USE_HIP)
         if (ggml_cuda_q4_moe_w40_eligible(src0, src1, ids, dst, nullptr, cc) ||
+                ggml_cuda_q38fn_w41_eligible(src0, src1, ids, dst, nullptr, cc) ||
                 ggml_cuda_q4_moe_w39_eligible(src0, src1, ids, dst, nullptr, cc)) {
             ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst);
             return;
@@ -2658,7 +2666,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     std::vector<int32_t> ids_to_sorted_host;
     ids_to_sorted_host.reserve(2*ne_get_rows);
-    std::vector<int32_t> ids_from_sorted_host(ne_get_rows);
+    std::vector<int32_t> ids_from_sorted_host(ne_get_rows, -1);
 
     ggml_cuda_pool_alloc<int32_t> ids_buf_dev(ctx.pool(), 2*ne_get_rows);
 
@@ -2675,7 +2683,10 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         for (int64_t i12 = 0; i12 < ne12; ++i12) { // tokens
             for (int64_t iex = 0; iex < n_expert_used; ++iex) {
                 const int32_t expert_to_use = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
-                assert(expert_to_use >= 0 && expert_to_use < ne02);
+                if (expert_to_use < 0) {
+                    continue; // negative ids select no expert: the output row is zero
+                }
+                assert(expert_to_use < ne02);
                 if (expert_to_use == i02) {
                     ids_from_sorted_host[i12*n_expert_used + iex] = ids_to_sorted_host.size();
                     ids_to_sorted_host.push_back(i12*ne11 + iex % ne11);
@@ -2685,21 +2696,35 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             }
         }
     }
-    GGML_ASSERT(ids_to_sorted_host.size() == size_t(ne_get_rows));
+    const int64_t ne_valid = ids_to_sorted_host.size();
+    if (ne_valid == 0) {
+        CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), stream));
+        return;
+    }
+    // unassigned slots gather from a single zeroed row placed right after the valid ones
+    for (int32_t & id : ids_from_sorted_host) {
+        if (id < 0) {
+            id = ne_valid;
+        }
+    }
 
     ids_to_sorted_host.insert(ids_to_sorted_host.end(), ids_from_sorted_host.begin(), ids_from_sorted_host.end());
 
-    CUDA_CHECK(cudaMemcpyAsync(ids_buf_dev.ptr, ids_to_sorted_host.data(), 2*ne_get_rows*sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(ids_buf_dev.ptr, ids_to_sorted_host.data(), (ne_valid + ne_get_rows)*sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
-    const int32_t * ids_to_sorted   = ids_buf_dev.ptr + 0*ne_get_rows;
-    const int32_t * ids_from_sorted = ids_buf_dev.ptr + 1*ne_get_rows;
+    const int32_t * ids_to_sorted   = ids_buf_dev.ptr;
+    const int32_t * ids_from_sorted = ids_buf_dev.ptr + ne_valid;
 
     get_rows_cuda(src1->data, src1->type, ids_to_sorted, src1_sorted.ptr, type_src1_sorted,
         ne10, nb11, nb12, nb13,
-        ne_get_rows, 1, 1, sizeof(int32_t), ne_get_rows*sizeof(int32_t), ne_get_rows*sizeof(int32_t),
-        ne10*ts_src1_sorted, ne_get_rows*ne10*ts_src1_sorted, ne_get_rows*ne10*ts_src1_sorted, stream);
+        ne_valid, 1, 1, sizeof(int32_t), ne_valid*sizeof(int32_t), ne_valid*sizeof(int32_t),
+        ne10*ts_src1_sorted, ne_valid*ne10*ts_src1_sorted, ne_valid*ne10*ts_src1_sorted, stream);
     CUDA_CHECK(cudaGetLastError());
+
+    if (ne_valid < ne_get_rows) {
+        CUDA_CHECK(cudaMemsetAsync(dst_sorted.ptr + ne_valid*ne0*ts_dst_sorted, 0, ne0*ts_dst_sorted, stream));
+    }
 
     char * src1_data_cur = (char *) src1_sorted.ptr;
     char *  dst_data_cur = (char *)  dst_sorted.ptr;
@@ -3470,7 +3495,9 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
             const bool mmq_ok = ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/ src0->ne[2]);
             // CAFE-7: the opt-in exact MXFP4 MUL_MAT_ID path never synchronizes the stream, so it stays graph-capturable.
             const bool cafe7_ok = ggml_cuda_cafe7_mxfp4_exact_applies(src0, src1, node->src[2], node);
-            if (!cafe7_ok && !compact_wpr_ok && !ggml_cuda_mmid_graph_detail::mmid_is_graph_compatible(
+            // Wave 41 down never synchronizes the stream either.
+            const bool w41_ok = ggml_cuda_q38fn_w41_eligible(src0, src1, node->src[2], node, nullptr, cc);
+            if (!cafe7_ok && !w41_ok && !compact_wpr_ok && !ggml_cuda_mmid_graph_detail::mmid_is_graph_compatible(
                     src0->type, src1->type, node->type, node->ne[2], mmvq_mmid_max, mmq_ok, hip_graph_max)) {
                 // CUBLAS_MMID or unsupported type/batch would synchronize the stream, so disable CUDA/HIP graphs.
                 use_cuda_graph = false;
@@ -4942,7 +4969,7 @@ static bool ggml_cuda_shexp9_chain(const ggml_cgraph * g, int i, ggml_op op,
     // Wave 35C: T > 1 only as allowed by GGML_HIP_MOE_SHEXP_T (default 3: T = 5..32). Routed src1 is [2048, 1, T], shared src1 is [2048, T].
     const bool    id = op == GGML_OP_MUL_MAT_ID;
     const int64_t T  = u->op == op && u->src[1] ? u->src[1]->ne[id ? 2 : 1] : 0;
-    // Wave 40 (GGML_HIP_Q4_MOE_W40=3): routed Q4_K + shared Q8_0, T = 2..8. A shared chain is only moved if a routed one matches.
+    // Wave 40 (GGML_HIP_Q4_MOE_W40=3): routed Q4_K + shared Q8_0, T = 1..32. A shared chain is only moved if a routed one matches.
     const bool q8_ok = ggml_cuda_q8_moe_shexp9_enabled() && (T == 1 || ggml_cuda_q8_moe_shexp_t_supported(T));
     const bool q4_ok = ggml_cuda_q4_moe_w40_shexp_allows_t(T);
     const bool q4    = id && q4_ok && u->src[0] && u->src[0]->type == GGML_TYPE_Q4_K;
@@ -5033,7 +5060,7 @@ static void ggml_cuda_shexp9_order(ggml_cgraph * g, ggml_backend_graph_optimize_
         if (it == shared_by_base.end() || it->second < 0) { continue; }
         const int h = it->second;
         const int64_t T = g->nodes[r]->src[1]->ne[2];
-        if (g->nodes[h]->src[1]->ne[1] != T || (T > 1 && !ggml_cuda_shexp_t_can_move(g, h, r))) { continue; }
+        if (g->nodes[h]->src[1]->ne[1] != T || ((T > 1 || g->nodes[r]->src[0]->type == GGML_TYPE_Q4_K) && !ggml_cuda_shexp_t_can_move(g, h, r))) { continue; }
         pair_t p = {{g->nodes[h+2]->src[1], g->nodes[h+2]->src[0], g->nodes[h+2], g->nodes[h+3]},
             g->nodes[r+2]->src[1], g->nodes[r+2]->src[0], g->nodes[r+2]};
         auto fu = first_use.find(p.s[3]);
@@ -5070,7 +5097,7 @@ static void ggml_cuda_shexp9_order(ggml_cgraph * g, ggml_backend_graph_optimize_
         params->add_alloc_dep(params->user_data, p.ru->src[1], p.rg);
         params->add_alloc_dep(params->user_data, p.s[2], p.s[3]);
         params->add_alloc_dep(params->user_data, p.rg, p.s[3]);
-        if (p.ru->src[1]->ne[2] > 1) {
+        if (p.ru->src[1]->ne[2] > 1 || p.ru->src[0]->type == GGML_TYPE_Q4_K) {
             // the fused down reads ids while writing s[3]
             params->add_alloc_dep(params->user_data, p.ru->src[2], p.s[3]);
         }
@@ -7551,6 +7578,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         ggml_cuda_gdn_sublayer_prepare(*cuda_ctx, cgraph);
         ggml_cuda_mmid_compact_prepare(*cuda_ctx, cgraph);
         ggml_cuda_q4_moe_w39_prepare(*cuda_ctx, cgraph);
+        ggml_cuda_q38fn_w41_prepare(*cuda_ctx, cgraph); // before w40: shared buffer
         ggml_cuda_q4_moe_w40_prepare(*cuda_ctx, cgraph);
         ggml_cuda_q8_m1_preq_prepare(*cuda_ctx, cgraph);
     }

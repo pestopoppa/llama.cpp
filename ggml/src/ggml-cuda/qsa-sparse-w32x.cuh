@@ -3,7 +3,7 @@
 #include "fattn.cuh"
 
 // W32X: MFMA prefill kernel for G = 8 (default ON; GGML_HIP_QSA_PREFILL_W32X=0 -> W29B). Included by
-// qsa-sparse.cu after W29B; taken wherever W29B would be, for D = 256, G = 8, F16 or Q8_0 K/V.
+// qsa-sparse.cu after W29B; taken wherever W29B would be, for D = 256, G = 8, F16 or Q8_0 K/V, or Q8_0 K + Q4_0 V.
 //
 // W29B (MI210, Q8_0, 2048 query tokens, width 2051): 12.9 ms per call, ~540 CU cycles per wave and 8-cell
 // batch, against ~310-350 VALU instructions in the loop of which only 33 are packed FMAs. It is issue bound: the score
@@ -96,9 +96,9 @@ static __device__ __forceinline__ void qsa_w32x_load4(uint32_t * dst, const char
     dst[0] = v.x; dst[1] = v.y; dst[2] = v.z; dst[3] = v.w;
 }
 
-template <ggml_type type> struct qsa_w32x_raw;
+template <ggml_type k_type, ggml_type v_type> struct qsa_w32x_raw;
 
-template <> struct qsa_w32x_raw<GGML_TYPE_F16> {
+template <> struct qsa_w32x_raw<GGML_TYPE_F16, GGML_TYPE_F16> {
     uint32_t k[32];
     uint32_t v[4][8];
 
@@ -135,14 +135,9 @@ template <> struct qsa_w32x_raw<GGML_TYPE_F16> {
     }
 };
 
-// K: the two 34-byte blocks of dims [64kq, 64kq + 64) = 17 aligned dwords. V: a 68-byte block pair is shared by
-// the 4 lanes of a quad (q = li % 4, 16 dims each): 4 dwords per lane at 16q + (q >= 2 ? 4 : 0), and the dword at
-// 32 (last 2 bytes of block 0 + scale of block 1) of cell t is loaded by lane q = t (layout of gv7, fattn-gqa-verify.cu).
-template <> struct qsa_w32x_raw<GGML_TYPE_Q8_0> {
+// Q8_0 K: the two 34-byte blocks of dims [64kq, 64kq + 64) = 17 aligned dwords
+struct qsa_w32x_k_q8 {
     uint32_t k[17];
-    uint32_t v[4][4];
-    uint32_t vb;
-    float    vd[4];
 
     __device__ __forceinline__ void load_k(const char * row, const int kq) {
 #pragma unroll
@@ -157,6 +152,16 @@ template <> struct qsa_w32x_raw<GGML_TYPE_Q8_0> {
         const float    d = w < 8 ? qsa_w32x_h2f(k[0]) : qsa_w32x_h2f(k[8] >> 16);
         return qsa_w32x_deq(x ^ 0x80808080u, s%4, d, -128.0f*d);
     }
+};
+
+// Q8_0 V: a 68-byte block pair is shared by
+// the 4 lanes of a quad (q = li % 4, 16 dims each): 4 dwords per lane at 16q + (q >= 2 ? 4 : 0), and the dword at
+// 32 (last 2 bytes of block 0 + scale of block 1) of cell t is loaded by lane q = t (layout of gv7, fattn-gqa-verify.cu).
+template <> struct qsa_w32x_raw<GGML_TYPE_Q8_0, GGML_TYPE_Q8_0> : qsa_w32x_k_q8 {
+    uint32_t v[4][4];
+    uint32_t vb;
+    float    vd[4];
+
     __device__ __forceinline__ void load_v(const char * const (&row)[4], const int li) {
         const int q = li % 4;
         const int m = li / 4;
@@ -191,10 +196,46 @@ template <> struct qsa_w32x_raw<GGML_TYPE_Q8_0> {
         return qsa_w32x_deq(v[t][n/4], n%4, vd[t], -128.0f*vd[t]);
     }
 };
+
+// Q4_0 V: 18-byte blocks {half d; qs[16]}, low nibbles = dims 0..15, high nibbles = dims 16..31. A lane's 16 dims are
+// one nibble of all 16 qs bytes of block li/2, so lanes li and li ^ 1 read the same 5 aligned dwords of the 36-byte
+// block pair: even block at 0 (d = low half of dword 0, qs from byte 2), odd block at 16 (d = high half of dword 0,
+// qs from byte 4).
+template <> struct qsa_w32x_raw<GGML_TYPE_Q8_0, GGML_TYPE_Q4_0> : qsa_w32x_k_q8 {
+    uint32_t v[4][4]; // prep_v: one isolated nibble per byte
+    uint32_t vt[4];
+    float    vd[4];
+
+    __device__ __forceinline__ void load_v(const char * const (&row)[4], const int li) {
+        const int off = 36*(li / 4) + ((li & 2) ? 16 : 0);
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            qsa_w32x_load4(v[t], row[t] + off);
+            vt[t] = *(const uint32_t *) (row[t] + off + 16);
+        }
+    }
+    __device__ __forceinline__ void prep_v(const bool (&valid)[4], const int li) {
+        const bool     odd = (li & 2) != 0;
+        const uint32_t sh  = (li & 1) ? 4 : 0;
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const uint32_t w[5] = { v[t][0], v[t][1], v[t][2], v[t][3], vt[t] };
+            vd[t] = valid[t] ? qsa_w32x_h2f(odd ? w[0] >> 16 : w[0]) : 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t x = odd ? w[i + 1] : __builtin_amdgcn_alignbyte(w[i + 1], w[i], 2);
+                v[t][i] = (x >> sh) & 0x0F0F0F0Fu;
+            }
+        }
+    }
+    __device__ __forceinline__ float v_elem(const int t, const int n) const {
+        return qsa_q4_deq(v[t][n/4], n%4, vd[t], -8.0f*vd[t]); // exact
+    }
+};
 #endif // AMD_MFMA_AVAILABLE
 
 // grid as W29B, 64 threads (one wave64)
-template <int D, int G, ggml_type type, bool sigmoid, typename P>
+template <int D, int G, ggml_type k_type, ggml_type v_type, bool sigmoid, typename P>
 static __global__ void __launch_bounds__(64, 2) k_qsa_sparse_attn_w32x(const P p) {
 #if defined(AMD_MFMA_AVAILABLE)
     static_assert(D == 256 && G <= 16, "W32X layout");
@@ -249,7 +290,7 @@ static __global__ void __launch_bounds__(64, 2) k_qsa_sparse_attn_w32x(const P p
         return (c < c_end && j >= 0 && j < p.n_kv) ? j : -1;
     };
 
-    qsa_w32x_raw<type> raw;
+    qsa_w32x_raw<k_type, v_type> raw;
     int      jk;    // raw index of cell li
     int      jv[4]; // raw indices, then rows, of cells 4kq + t
     uint32_t rm[4]; // f16 mask of cells 4kq + t
@@ -387,7 +428,7 @@ static bool qsa_w32x_ok(const ggml_backend_cuda_context & ctx, const P & p) {
     if constexpr (D != 256 || G != 8) {
         return false;
     } else {
-        // dword-aligned Q8_0 rows; row offsets are 32-bit
+        // dword-aligned Q8_0 / Q4_0 rows (a 34 / 18 B block pair is 17 / 9 dwords); row offsets are 32-bit
         const bool fits = (uint64_t) p.n_kv*p.nbk1 <= UINT32_MAX && (uint64_t) p.n_kv*p.nbv1 <= UINT32_MAX &&
             (uintptr_t) p.k % 4 == 0 && p.nbk1 % 4 == 0 && p.nbk2 % 4 == 0 && p.nbk3 % 4 == 0 &&
             (uintptr_t) p.v % 4 == 0 && p.nbv1 % 4 == 0 && p.nbv2 % 4 == 0 && p.nbv3 % 4 == 0;
@@ -396,7 +437,7 @@ static bool qsa_w32x_ok(const ggml_backend_cuda_context & ctx, const P & p) {
 }
 
 // launches W32X (and the W25D combine when split) if it applies; p is complete and W29B has been selected
-template <int D, int G, ggml_type type, typename P>
+template <int D, int G, ggml_type k_type, ggml_type v_type, typename P>
 static bool qsa_w32x_try(ggml_backend_cuda_context & ctx, P p) {
     if constexpr (D != 256 || G != 8) {
         return false;
@@ -418,17 +459,17 @@ static bool qsa_w32x_try(ggml_backend_cuda_context & ctx, P p) {
                 epi.consumed = true;
                 if (p.n_split > 1) {
                     // never gate the partials: the combine applies the sigmoid once, after normalisation
-                    k_qsa_sparse_attn_w32x<D, G, type, false, P><<<grid, 64, 0, stream>>>(p);
+                    k_qsa_sparse_attn_w32x<D, G, k_type, v_type, false, P><<<grid, 64, 0, stream>>>(p);
                     const dim3 grid_c(n_rows, D/64);
                     k_qsa_sparse_combine_w25d<D, true><<<grid_c, 256, 0, stream>>>(
                         p.part_o, p.part_ml, p.dst, p.n_split, n_rows, p.sigmoid);
                 } else {
-                    k_qsa_sparse_attn_w32x<D, G, type, true, P><<<grid, 64, 0, stream>>>(p);
+                    k_qsa_sparse_attn_w32x<D, G, k_type, v_type, true, P><<<grid, 64, 0, stream>>>(p);
                 }
                 return true;
             }
         }
-        k_qsa_sparse_attn_w32x<D, G, type, false, P><<<grid, 64, 0, stream>>>(p);
+        k_qsa_sparse_attn_w32x<D, G, k_type, v_type, false, P><<<grid, 64, 0, stream>>>(p);
         if (p.n_split > 1) {
             const dim3 grid_c(n_rows, D/64);
             k_qsa_sparse_combine_w25d<D><<<grid_c, 256, 0, stream>>>(p.part_o, p.part_ml, p.dst, p.n_split, n_rows);

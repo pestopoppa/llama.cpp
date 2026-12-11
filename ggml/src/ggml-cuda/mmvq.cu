@@ -11,6 +11,32 @@
 #include <cinttypes>
 #include <cstdlib>
 
+static __global__ void zero_negative_mmid_rows(
+        const char * ids, char * dst, const int64_t nrows,
+        const size_t ids_nb0, const size_t ids_nb1, const size_t dst_nb0,
+        const size_t dst_nb1, const size_t dst_nb2) {
+    const int32_t id = *(const int32_t *) (ids + blockIdx.x*ids_nb0 + blockIdx.y*ids_nb1);
+    if (id >= 0) {
+        return;
+    }
+    char * row = dst + blockIdx.x*dst_nb1 + blockIdx.y*dst_nb2;
+    for (int64_t i = threadIdx.x; i < nrows; i += blockDim.x) {
+        *(float *) (row + i*dst_nb0) = 0.0f;
+    }
+}
+
+void ggml_cuda_zero_negative_mmid_rows(
+        const ggml_tensor * ids, ggml_tensor * dst, cudaStream_t stream) {
+    if (!ids) {
+        return;
+    }
+    const dim3 grid(ids->ne[0], ids->ne[1]);
+    zero_negative_mmid_rows<<<grid, 128, 0, stream>>>(
+        (const char *) ids->data, (char *) dst->data, dst->ne[0],
+        ids->nb[0], ids->nb[1], dst->nb[0], dst->nb[1], dst->nb[2]);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 int ggml_cuda_q4_moe_w39_mode() {
 #if defined(GGML_USE_HIP)
     static const int mode = [] { const char * v = getenv("GGML_HIP_Q4_MOE_W39"); return v ? atoi(v) : 3; }();
@@ -79,7 +105,12 @@ static void w39_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * w, c
         (const char *) w->data, gate, (const block_q8_1 *) y, (const int32_t *) ids->data, pairs, n_pairs, \
         (float *) dst->data, w->ne[0], w->ne[1], 8, ids->nb[1] / sizeof(int32_t), x->ne[1], sy, \
         dst->nb[2] / sizeof(float), dst->nb[1] / sizeof(float), w->nb[1], w->nb[2], w->ne[2])
-    if (direct) { W39_LAUNCH(true, 1); } else { W39_LAUNCH(false, 4); }
+    if (direct) {
+        W39_LAUNCH(true, 1);
+    } else {
+        W39_LAUNCH(false, 4);
+        ggml_cuda_zero_negative_mmid_rows(ids, dst, ctx.stream());
+    }
 #undef W39_LAUNCH
 }
 
@@ -1452,6 +1483,10 @@ static __global__ void mul_mat_vec_q(
 
     ggml_cuda_pdl_sync();
     channel_x  = ncols_dst == 1 && ids ? ids[channel_dst]                     : fastdiv(channel_dst, channel_ratio);
+    if (static_cast<int32_t>(channel_x) < 0) {
+        zero_mmid_row(dst + blockIdx.z*stride_sample_dst + channel_dst*stride_channel_dst, stride_col_dst);
+        return;
+    }
     channel_y  = ncols_dst == 1 && ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
     sample_dst = blockIdx.z;
 
@@ -2005,6 +2040,10 @@ static __global__ void mul_mat_vec_q_moe(
 
     ggml_cuda_pdl_sync();
     const uint32_t channel_x = ids[channel_dst + token_idx * ids_stride];
+    if (static_cast<int32_t>(channel_x) < 0) {
+        zero_mmid_row(dst + channel_dst*stride_channel_dst + token_idx*stride_col_dst, nrows_x);
+        return;
+    }
     const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + channel_y*stride_channel_y + token_idx*stride_col_y;
@@ -2201,6 +2240,10 @@ static __global__ void mul_mat_vec_q_lowquant_wpr(
     const uint32_t channel_dst = blockIdx.y;
     ggml_cuda_pdl_sync();
     const uint32_t channel_x   = ids ? ids[channel_dst]                     : fastdiv(channel_dst, channel_ratio);
+    if (static_cast<int32_t>(channel_x) < 0) {
+        zero_mmid_row(dst + blockIdx.z*stride_sample_dst + channel_dst*stride_channel_dst, nrows_x);
+        return;
+    }
     const uint32_t channel_y   = ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
     const uint32_t sample_dst  = blockIdx.z;
     const uint32_t sample_x    = fastdiv(sample_dst, sample_ratio);
@@ -2371,6 +2414,10 @@ static __global__ void mul_mat_vec_q_lowquant_wpr_moe_vdr4(
 
     ggml_cuda_pdl_sync();
     const uint32_t channel_x = ids[channel_dst + token_idx * ids_stride];
+    if (static_cast<int32_t>(channel_x) < 0) {
+        zero_mmid_row(dst + channel_dst*stride_channel_dst + token_idx*stride_col_dst, nrows_x);
+        return;
+    }
     const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + channel_y * stride_channel_y + token_idx * stride_col_y;
@@ -2575,6 +2622,10 @@ static __global__ void mul_mat_vec_q_lowquant_wpr_moe_qk256(
     if constexpr (c_has_ids) {
         const uint32_t token_idx = blockIdx.z;
         const uint32_t channel_x = ids[channel_dst + token_idx * ids_stride];
+        if (static_cast<int32_t>(channel_x) < 0) {
+            zero_mmid_row(dst + channel_dst*stride_channel_dst + token_idx*stride_col_dst, nrows_x);
+            return;
+        }
         const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
         y            = ((const block_q8_1 *) vy) + channel_y * stride_channel_y + token_idx * stride_col_y;
         kbx_base_cta = (int) (channel_x * stride_channel_x + row_cta * stride_row_x);
@@ -2761,6 +2812,10 @@ static __global__ void mul_mat_vec_q_lowquant_wpr_moe_qk256_r8(
     if constexpr (c_has_ids) {
         const uint32_t token_idx = blockIdx.z;
         const uint32_t channel_x = __builtin_amdgcn_readfirstlane(ids[channel_dst + token_idx * ids_stride]);
+        if (static_cast<int32_t>(channel_x) < 0) {
+            zero_mmid_row(dst + channel_dst*stride_channel_dst + token_idx*stride_col_dst, nrows_x);
+            return;
+        }
         const uint32_t channel_y = __builtin_amdgcn_readfirstlane(fastmodulo(channel_dst, nchannels_y));
         y             = ((const block_q8_1 *) vy) + channel_y * stride_channel_y + token_idx * stride_col_y;
         kbx_base_warp = (int) (channel_x * stride_channel_x + row_warp * stride_row_x);
@@ -3163,6 +3218,21 @@ static __device__ __forceinline__ void vec_dot_iq4_xs_q8_1_g4(
     if (count > 3u) { acc3 += (d_x * __low2float(y3[q8_off].ds)) * float(sumi3 * sc); }
 }
 
+// Same arithmetic as vec_dot_q4_K_q8_1. The weights are loaded and decoded once for up to 4 tokens.
+static __device__ __forceinline__ void vec_dot_q4_K_q8_1_g4(
+        const void * __restrict__ vbq,
+        const block_q8_1 * __restrict__ y0, const block_q8_1 * __restrict__ y1,
+        const block_q8_1 * __restrict__ y2, const block_q8_1 * __restrict__ y3,
+        const uint32_t count, const int kbx, const int iqs,
+        float & acc0, float & acc1, float & acc2, float & acc3) {
+    const q4_K_b4_weight w = load_q4_K_b4_weight((const block_q4_K *) vbq + kbx, iqs);
+    acc0 += vec_dot_q4_K_q8_1_b4(w, y0, iqs);
+    if (count > 1u) { acc1 += vec_dot_q4_K_q8_1_b4(w, y1, iqs); }
+    if (count > 2u) { acc2 += vec_dot_q4_K_q8_1_b4(w, y2, iqs); }
+    if (count > 3u) { acc3 += vec_dot_q4_K_q8_1_b4(w, y3, iqs); }
+}
+
+// GGML_HIP_Q4_COMPACT_G4 (default 1, 0 = reload per token): Q4_K decode-once in the compact qk256 MoE kernels.
 // decode_mode: 0 = generic loop, 1 = IQ3_S/IQ4_XS (compact_fused default), 2 = IQ2_XXS decode-once (qk256_compact)
 template <ggml_type type, int decode_mode = 1>
 static __device__ __forceinline__ void mmvq_call_qk256_cdna2_g4(
@@ -3183,6 +3253,8 @@ static __device__ __forceinline__ void mmvq_call_qk256_cdna2_g4(
         vec_dot_iq2_xxs_q8_1_grid_g4(vx, y0, y1, y2, y3, count, kbx_row, kqs, s_iq2xxs_grid, acc0, acc1, acc2, acc3);
     } else if constexpr (decode_mode == 1 && type == GGML_TYPE_IQ4_XS) {
         vec_dot_iq4_xs_q8_1_g4(vx, y0, y1, y2, y3, count, kbx_row, kqs, acc0, acc1, acc2, acc3);
+    } else if constexpr (decode_mode != 0 && type == GGML_TYPE_Q4_K) {
+        vec_dot_q4_K_q8_1_g4(vx, y0, y1, y2, y3, count, kbx_row, kqs, acc0, acc1, acc2, acc3);
     } else {
         // Generic fallback: re-reads the weight block per token, branchless accumulation avoids
         // the LLVM SwitchToLookupTable stack alloca.
@@ -3369,7 +3441,7 @@ static __global__ void mul_mat_vec_q_lowquant_wpr_moe_vdr4_compact(
 #endif // defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
 }
 
-template <ggml_type type, int c_nwarps, int c_tail_rem>
+template <ggml_type type, int c_nwarps, int c_tail_rem, int decode_mode = 2>
 __launch_bounds__(c_nwarps * 64, 1)
 static __global__ void mul_mat_vec_q_lowquant_wpr_moe_qk256_compact(
         const void * vx_ptr, const void * vy_ptr,
@@ -3557,7 +3629,7 @@ static __global__ void mul_mat_vec_q_lowquant_wpr_moe_qk256_compact(
             const int kby_t  = kbx_full * 8;
             float tv0 = 0.0f, tv1 = 0.0f, tv2 = 0.0f, tv3 = 0.0f;
             if (row_cta + static_cast<uint32_t>(r_tail) < nrows_x) {
-                mmvq_call_qk256_cdna2_g4<type, 2>(
+                mmvq_call_qk256_cdna2_g4<type, decode_mode>(
                     vx, y0 + kby_t, y1 + kby_t, y2 + kby_t, y3 + kby_t,
                     count, kbx_base_cta + r_tail * static_cast<int>(stride_row_x) + kbx_full, kqs,
                     s_iq3s_grid, s_iq3xxs_grid, s_iq2xxs_grid, s_iq2xs_grid, s_iq2s_grid, s_iq1s_grid,
@@ -3586,7 +3658,7 @@ static __global__ void mul_mat_vec_q_lowquant_wpr_moe_qk256_compact(
             const int off_row = kbx_base_cta + row_local * static_cast<int>(stride_row_x);
             for (int kbx = kbx0; kbx < kbx_full; kbx += bpi) {
                 const int kby = kbx * 8;
-                mmvq_call_qk256_cdna2_g4<type, 2>(
+                mmvq_call_qk256_cdna2_g4<type, decode_mode>(
                     vx, y0 + kby, y1 + kby, y2 + kby, y3 + kby,
                     count, off_row + kbx, kqs,
                     s_iq3s_grid, s_iq3xxs_grid, s_iq2xxs_grid, s_iq2xs_grid, s_iq2s_grid, s_iq1s_grid,
@@ -3641,7 +3713,15 @@ static void launch_moe_vdr4_compact(
     }
 }
 
-template <ggml_type type>
+static bool ggml_cuda_q4_compact_g4_enabled() {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_HIP_Q4_COMPACT_G4");
+        return e == nullptr || e[0] == '\0' || atoi(e) != 0;
+    }();
+    return enabled;
+}
+
+template <ggml_type type, int decode_mode = 2>
 static void launch_moe_qk256_compact(
         const void * vx, const void * vy,
         const mmid_compact_pair * pairs, const uint32_t * n_pairs, float * dst,
@@ -3656,11 +3736,11 @@ static void launch_moe_qk256_compact(
     const dim3 block_dims(64u, 8u, 1u);
     const ggml_cuda_kernel_launch_params lp(block_nums, block_dims, 0, stream);
     if (use_tail1) {
-        ggml_cuda_kernel_launch(mul_mat_vec_q_lowquant_wpr_moe_qk256_compact<type, 8, 1>, lp,
+        ggml_cuda_kernel_launch(mul_mat_vec_q_lowquant_wpr_moe_qk256_compact<type, 8, 1, decode_mode>, lp,
             vx, vy, pairs, n_pairs, dst, ncols_x, nrows_x, nchannels_y,
             stride_row_x, stride_col_y, stride_col_dst, stride_channel_x, stride_channel_y, stride_channel_dst);
     } else {
-        ggml_cuda_kernel_launch(mul_mat_vec_q_lowquant_wpr_moe_qk256_compact<type, 8, 0>, lp,
+        ggml_cuda_kernel_launch(mul_mat_vec_q_lowquant_wpr_moe_qk256_compact<type, 8, 0, decode_mode>, lp,
             vx, vy, pairs, n_pairs, dst, ncols_x, nrows_x, nchannels_y,
             stride_row_x, stride_col_y, stride_col_dst, stride_channel_x, stride_channel_y, stride_channel_dst);
     }
@@ -3714,6 +3794,10 @@ static __global__ void mul_mat_vec_q_nvfp4_wpr_m1(
 
     ggml_cuda_pdl_sync();
     const uint32_t channel_x = ids ? static_cast<uint32_t>(ids[channel_dst]) : fastdiv(channel_dst, channel_ratio);
+    if (static_cast<int32_t>(channel_x) < 0) {
+        zero_mmid_row(dst + blockIdx.z*stride_sample_dst + channel_dst*stride_channel_dst, nrows_x);
+        return;
+    }
     const uint32_t channel_y = ids ? fastmodulo(channel_dst, nchannels_y)    : channel_dst;
     const uint32_t sample_x  = fastdiv(sample_dst, sample_ratio);
     const uint32_t sample_y  = sample_dst;
@@ -3876,6 +3960,10 @@ static __global__ void mul_mat_vec_q_nvfp4_wpr_moe(
 
     ggml_cuda_pdl_sync();
     const uint32_t channel_x = static_cast<uint32_t>(ids[channel_dst + token_idx * ids_stride]);
+    if (static_cast<int32_t>(channel_x) < 0) {
+        zero_mmid_row(dst + channel_dst*stride_channel_dst + token_idx*stride_col_dst, nrows_x);
+        return;
+    }
     const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + channel_y * stride_channel_y + token_idx * stride_col_y;
@@ -4376,10 +4464,17 @@ static bool ggml_cuda_try_mul_mat_vec_q_moe_compact_wpr(
                 s02, stride_channel_y, stride_channel_dst, max_pairs, stream);
             return true;
         case GGML_TYPE_Q4_K:
-            launch_moe_qk256_compact<GGML_TYPE_Q4_K>(
-                src0->data, src1_q8_1, pairs_ptr, n_pairs_ptr, dst_d,
-                ne00, ne01, nchannels_y_fd, s01, stride_col_y, stride_col_dst,
-                s02, stride_channel_y, stride_channel_dst, max_pairs, stream);
+            if (ggml_cuda_q4_compact_g4_enabled()) {
+                launch_moe_qk256_compact<GGML_TYPE_Q4_K>(
+                    src0->data, src1_q8_1, pairs_ptr, n_pairs_ptr, dst_d,
+                    ne00, ne01, nchannels_y_fd, s01, stride_col_y, stride_col_dst,
+                    s02, stride_channel_y, stride_channel_dst, max_pairs, stream);
+            } else {
+                launch_moe_qk256_compact<GGML_TYPE_Q4_K, 0>(
+                    src0->data, src1_q8_1, pairs_ptr, n_pairs_ptr, dst_d,
+                    ne00, ne01, nchannels_y_fd, s01, stride_col_y, stride_col_dst,
+                    s02, stride_channel_y, stride_channel_dst, max_pairs, stream);
+            }
             return true;
         case GGML_TYPE_Q5_K:
             launch_moe_qk256_compact<GGML_TYPE_Q5_K>(
@@ -4596,7 +4691,7 @@ static __global__ void mul_mat_vec_q_lowquant_wpr_moe_vdr4_compact_fused(
 #endif // defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
 }
 
-template <ggml_type type, int c_nwarps, int c_tail_rem>
+template <ggml_type type, int c_nwarps, int c_tail_rem, int decode_mode = 1>
 __launch_bounds__(c_nwarps * 64, 1)
 static __global__ void mul_mat_vec_q_lowquant_wpr_moe_qk256_compact_fused(
         const void * vx_ptr, const void * vgate_ptr, const void * vy_ptr,
@@ -4737,7 +4832,7 @@ static __global__ void mul_mat_vec_q_lowquant_wpr_moe_qk256_compact_fused(
                 const int kby_t  = kbx_full * 8;
                 float tv0 = 0.0f, tv1 = 0.0f, tv2 = 0.0f, tv3 = 0.0f;
                 if (row_cta + static_cast<uint32_t>(r_tail) < nrows_x) {
-                    mmvq_call_qk256_cdna2_g4<type>(
+                    mmvq_call_qk256_cdna2_g4<type, decode_mode>(
                         cur_vx, y0 + kby_t, y1 + kby_t, y2 + kby_t, y3 + kby_t,
                         count, kbx_base_cta + r_tail * static_cast<int>(stride_row_x) + kbx_full, kqs_t,
                         s_iq3s_grid, s_iq3xxs_grid, s_iq2xxs_grid, s_iq2xs_grid, s_iq2s_grid, s_iq1s_grid,
@@ -4763,7 +4858,7 @@ static __global__ void mul_mat_vec_q_lowquant_wpr_moe_qk256_compact_fused(
             const int off_row = kbx_base_cta + warp * static_cast<int>(stride_row_x);
             for (int kbx = kbx0; kbx < kbx_full; kbx += bpi) {
                 const int kby = kbx * 8;
-                mmvq_call_qk256_cdna2_g4<type>(
+                mmvq_call_qk256_cdna2_g4<type, decode_mode>(
                     cur_vx, y0 + kby, y1 + kby, y2 + kby, y3 + kby,
                     count, off_row + kbx, kqs,
                     s_iq3s_grid, s_iq3xxs_grid, s_iq2xxs_grid, s_iq2xs_grid, s_iq2s_grid, s_iq1s_grid,
@@ -4863,7 +4958,7 @@ static void launch_moe_vdr4_compact_fused(
     }
 }
 
-template <ggml_type type>
+template <ggml_type type, int decode_mode = 1>
 static void launch_moe_qk256_compact_fused(
         const void * vx, const void * vgate, const void * vy,
         const mmid_compact_pair * pairs, const uint32_t * n_pairs,
@@ -4880,12 +4975,12 @@ static void launch_moe_qk256_compact_fused(
     const dim3 block_dims(64u, 8u, 1u);
     const ggml_cuda_kernel_launch_params lp(block_nums, block_dims, 0, stream);
     if (use_tail1) {
-        ggml_cuda_kernel_launch(mul_mat_vec_q_lowquant_wpr_moe_qk256_compact_fused<type, 8, 1>, lp,
+        ggml_cuda_kernel_launch(mul_mat_vec_q_lowquant_wpr_moe_qk256_compact_fused<type, 8, 1, decode_mode>, lp,
             vx, vgate, vy, pairs, n_pairs, x_bias, gate_bias, dst, ncols_x, nrows_x, nchannels_y,
             stride_row_x, stride_col_y, stride_col_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
             x_bias_stride, gate_bias_stride, glu_op);
     } else {
-        ggml_cuda_kernel_launch(mul_mat_vec_q_lowquant_wpr_moe_qk256_compact_fused<type, 8, 0>, lp,
+        ggml_cuda_kernel_launch(mul_mat_vec_q_lowquant_wpr_moe_qk256_compact_fused<type, 8, 0, decode_mode>, lp,
             vx, vgate, vy, pairs, n_pairs, x_bias, gate_bias, dst, ncols_x, nrows_x, nchannels_y,
             stride_row_x, stride_col_y, stride_col_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
             x_bias_stride, gate_bias_stride, glu_op);
@@ -5042,10 +5137,17 @@ static bool ggml_cuda_try_mul_mat_vec_q_moe_compact_wpr_fused(
                 s02, stride_channel_y, stride_channel_dst, x_bias_stride, gate_bias_stride, fusion_local.glu_op, max_pairs, stream);
             return true;
         case GGML_TYPE_Q4_K:
-            launch_moe_qk256_compact_fused<GGML_TYPE_Q4_K>(
-                src0->data, fusion_local.gate, src1_q8_1, pairs_ptr, n_pairs_ptr, x_bias_d, gate_bias_d, dst_d,
-                ne00, ne01, nchannels_y_fd, s01, stride_col_y, stride_col_dst,
-                s02, stride_channel_y, stride_channel_dst, x_bias_stride, gate_bias_stride, fusion_local.glu_op, max_pairs, stream);
+            if (ggml_cuda_q4_compact_g4_enabled()) {
+                launch_moe_qk256_compact_fused<GGML_TYPE_Q4_K>(
+                    src0->data, fusion_local.gate, src1_q8_1, pairs_ptr, n_pairs_ptr, x_bias_d, gate_bias_d, dst_d,
+                    ne00, ne01, nchannels_y_fd, s01, stride_col_y, stride_col_dst,
+                    s02, stride_channel_y, stride_channel_dst, x_bias_stride, gate_bias_stride, fusion_local.glu_op, max_pairs, stream);
+            } else {
+                launch_moe_qk256_compact_fused<GGML_TYPE_Q4_K, 0>(
+                    src0->data, fusion_local.gate, src1_q8_1, pairs_ptr, n_pairs_ptr, x_bias_d, gate_bias_d, dst_d,
+                    ne00, ne01, nchannels_y_fd, s01, stride_col_y, stride_col_dst,
+                    s02, stride_channel_y, stride_channel_dst, x_bias_stride, gate_bias_stride, fusion_local.glu_op, max_pairs, stream);
+            }
             return true;
         case GGML_TYPE_Q5_K:
             launch_moe_qk256_compact_fused<GGML_TYPE_Q5_K>(
@@ -6230,6 +6332,14 @@ void * ggml_cuda_mmvq_q8_1_graph_cache_alloc(
 #endif
 }
 
+// Wave 41 Q38FN routed MoE (GGML_HIP_Q38FN_W41, default 2, 0 = off). See q38fn-moe-w41.cuh.
+bool ggml_cuda_q38fn_w41_eligible(
+    const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * ids, const ggml_tensor * dst,
+    const ggml_cuda_mm_fusion_args_host * fusion, int cc);
+bool ggml_cuda_q38fn_w41_try(
+    ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * ids,
+    ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion);
+
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
@@ -6252,7 +6362,9 @@ void ggml_cuda_mul_mat_vec_q(
 
     GGML_ASSERT(!ids || ne12 <= MMVQ_MAX_BATCH_SIZE ||
         (ggml_cuda_mmvq_moe_split16_enabled() && ne12 <= MMVQ_MOE_SPLIT16_MAX_BATCH) ||
-        (ggml_cuda_mmid_compact_wpr_enabled() && ne12 <= MMID_COMPACT_MAX_TOKENS));
+        (ggml_cuda_mmid_compact_wpr_enabled() && ne12 <= MMID_COMPACT_MAX_TOKENS) ||
+        ggml_cuda_q4_moe_w40_eligible(src0, src1, ids, dst, fusion, ggml_cuda_info().devices[ctx.device].cc) ||
+        ggml_cuda_q38fn_w41_eligible(src0, src1, ids, dst, fusion, ggml_cuda_info().devices[ctx.device].cc));
 
     const float   * src1_d =       (const float   *) src1->data;
     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
@@ -6265,6 +6377,7 @@ void ggml_cuda_mul_mat_vec_q(
         const int dev_fuse = ggml_cuda_get_device();
         GGML_ASSERT( !ids || dst->ne[2] == 1 ||
             ggml_cuda_q4_moe_w40_eligible(src0, src1, ids, dst, fusion, ggml_cuda_info().devices[dev_fuse].cc) ||
+            ggml_cuda_q38fn_w41_eligible(src0, src1, ids, dst, fusion, ggml_cuda_info().devices[dev_fuse].cc) ||
             ggml_cuda_q4_moe_w39_eligible(src0, src1, ids, dst, fusion, ggml_cuda_info().devices[dev_fuse].cc) ||
             ggml_cuda_q8_moe_pair_fusion_eligible(src0, src1, ids, fusion) ||
             ggml_cuda_mmid_compact_wpr_fusion_applies(
@@ -6332,7 +6445,8 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
 #if defined(GGML_USE_HIP)
-    if (ids && ggml_cuda_q4_moe_w40_try(ctx, src0, src1, ids, dst, fusion)) {
+    if (ids && (ggml_cuda_q4_moe_w40_try(ctx, src0, src1, ids, dst, fusion) ||
+            ggml_cuda_q38fn_w41_try(ctx, src0, src1, ids, dst, fusion))) {
         return;
     }
     const size_t w39_bytes = size_t(ne11 * ne12 * GGML_PAD(ne10, MATRIX_ROW_PADDING)) * sizeof(block_q8_1) / QK8_1;
@@ -6495,6 +6609,7 @@ void ggml_cuda_mul_mat_vec_q(
                     ne00, ne01, ne02, ne03, ncols_dst, nchannels_y, nchannels_dst,
                     s01, stride_col_y, stride_col_dst, s02, stride_channel_y, stride_channel_dst,
                     ids_stride, ne13, ne3, stream)) {
+                ggml_cuda_zero_negative_mmid_rows(ids, dst, stream);
                 return;
             }
         } else if (ggml_cuda_try_mul_mat_vec_q_moe_compact_wpr_fused(
@@ -6502,6 +6617,7 @@ void ggml_cuda_mul_mat_vec_q(
                 ne00, ne01, ne02, ne03, ncols_dst, nchannels_y, nchannels_dst,
                 s01, stride_col_y, stride_col_dst, s02, stride_channel_y, stride_channel_dst,
                 ids_stride, ne13, ne3, stream)) {
+            ggml_cuda_zero_negative_mmid_rows(ids, dst, stream);
             return;
         }
     }

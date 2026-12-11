@@ -5019,6 +5019,41 @@ private:
                         break;
                     }
 
+                    if (task.slot_action.selector == "photon_pool") {
+                        const llama_kv_photon_params & pp = task.slot_action.photon;
+                        llama_kv_photon_result pr;
+                        std::string err;
+                        const int n_freed = llama_kv_compress_photon_pool(ctx_tgt, id_slot, pp, &pr, &err);
+                        if (n_freed < 0) {
+                            send_error(task, "photon_pool: " + err, ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
+                        // positions (hence the slot prompt) are unchanged, but the cells are no longer a valid fork source
+                        slot->kv_altered = true;
+                        slot->content_changed();
+
+                        auto res = std::make_unique<server_task_result_slot_compact>();
+                        res->id            = task.id;
+                        res->id_slot       = id_slot;
+                        res->n_evicted     = n_freed;
+                        res->keep_ratio    = (float) pr.n_after/pr.n_before;
+                        res->pos_max_after = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), id_slot);
+                        res->scorer        = "photon_pool";
+                        res->n_beta_set    = pp.rung == LLAMA_KV_PHOTON_C0 ? 0 : pr.n_pooled;
+                        res->photon        = json {
+                            { "rung",             "C" + std::to_string((int) pp.rung) },
+                            { "n_before",         pr.n_before },
+                            { "n_after",          pr.n_after },
+                            { "n_exact",          pr.n_exact },
+                            { "n_landmarks",      pr.n_landmarks },
+                            { "n_protected",      pr.n_protected },
+                            { "n_pooled_cells",   pr.n_pooled },
+                            { "n_merged_cells",   pr.n_merged },
+                        };
+                        queue_results.send(std::move(res));
+                        break;
+                    }
+
                     llama_kv_compress_params ea_params = make_server_expected_attention_params(task);
 
                     std::vector<llama_pos> kept;
@@ -5041,11 +5076,20 @@ private:
                         }
                     }
 
-                    const int n_evicted = ea_params.compact_positions
-                        ? llama_kv_compress_evict_compact(ctx_tgt, id_slot, ea_params, task.slot_action.keep_recent, &kept)
-                        : llama_kv_compress_evict(ctx_tgt, id_slot, ea_params);
+                    int n_evicted   = 0;
+                    int n_beta_set  = 0;
+                    const bool l4   = task.slot_action.selector == "uniform_l4";
+                    if (l4) {
+                        // Attention Matching L4 lower bound: uniform subsample + constant beta (no refit)
+                        n_evicted = llama_kv_compress_uniform_l4(ctx_tgt, id_slot, task.slot_action.keep_ratio,
+                                task.slot_action.keep_first, task.slot_action.keep_last, task.slot_action.beta, &n_beta_set);
+                    } else {
+                        n_evicted = ea_params.compact_positions
+                            ? llama_kv_compress_evict_compact(ctx_tgt, id_slot, ea_params, task.slot_action.keep_recent, &kept)
+                            : llama_kv_compress_evict(ctx_tgt, id_slot, ea_params);
+                    }
                     if (n_evicted < 0) {
-                        send_error(task, "Expected Attention compression failed", ERROR_TYPE_SERVER);
+                        send_error(task, l4 ? "Attention Matching L4 compaction failed" : "Expected Attention compression failed", ERROR_TYPE_SERVER);
                         break;
                     }
 
@@ -5086,6 +5130,9 @@ private:
                     res->compact_positions = ea_params.compact_positions;
                     res->logical_context_reclaimed = ea_params.compact_positions && n_evicted > 0;
                     res->kept_positions = std::move(kept);
+                    res->scorer        = l4 ? "am_l4_uniform" : "expected_attention";
+                    res->beta          = l4 ? task.slot_action.beta : 0.0f;
+                    res->n_beta_set    = n_beta_set;
                     queue_results.send(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_GET_LORA:
@@ -9420,6 +9467,67 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_compact(const 
     task.slot_action.keep_first     = body.is_object() && body.contains("keep_first")     ? body["keep_first"].get<int>()      : 8;
     task.slot_action.n_future       = body.is_object() && body.contains("n_future")       ? body["n_future"].get<int>()        : 128;
     task.slot_action.use_covariance = body.is_object() && body.contains("use_covariance") ? body["use_covariance"].get<bool>() : true;
+    // "selector":"uniform_l4" -> Attention Matching L4 lower bound (uniform subsample + constant "beta", "keep_last");
+    // beta only acts when the server runs with LLAMA_KV_AM_BETA=1. Default stays Expected Attention.
+    if (body.is_object() && body.contains("selector") && body["selector"].is_string()) {
+        task.slot_action.selector = body["selector"].get<std::string>();
+    }
+    if (task.slot_action.selector != "expected_attention" && task.slot_action.selector != "uniform_l4" && task.slot_action.selector != "photon_pool") {
+        res->error(format_error_response("selector must be 'expected_attention', 'uniform_l4' or 'photon_pool'", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
+    // "selector":"photon_pool" -> PHOTON/Lux chunk pooling: chunk_size, sink, local, landmark_frac, rung ("C0".."C3"),
+    // c2_const_bias, protected_spans ([[start, end), ...]), compressor_path
+    if (task.slot_action.selector == "photon_pool") {
+        try {
+            llama_kv_photon_params & pp = task.slot_action.photon;
+            pp.chunk_size      = body.value("chunk_size",      pp.chunk_size);
+            pp.sink            = body.value("sink",            pp.sink);
+            pp.local           = body.value("local",           pp.local);
+            pp.landmark_frac   = body.value("landmark_frac",   pp.landmark_frac);
+            pp.compressor_path = body.value("compressor_path", pp.compressor_path);
+
+            const std::string rung = body.value("rung", std::string("C1"));
+            if (rung.size() != 2 || rung[0] != 'C' || rung[1] < '0' || rung[1] > '3') {
+                throw std::invalid_argument("rung must be C0, C1, C2 or C3");
+            }
+            pp.rung = (llama_kv_photon_rung) (rung[1] - '0');
+
+            if (body.contains("c2_const_bias")) {
+                const json & b = body["c2_const_bias"];
+                if (b.is_array()) {
+                    // one bias per cell reaches all layers through the shared KQ mask
+                    if (b.empty() || std::any_of(b.begin(), b.end(), [&](const json & v) { return v != b[0]; })) {
+                        throw std::invalid_argument("a c2_const_bias that differs per layer is not supported (the KQ mask is shared by all layers)");
+                    }
+                    pp.c2_const_bias = b[0].get<float>();
+                } else {
+                    pp.c2_const_bias = b.get<float>();
+                }
+            }
+            if (body.contains("protected_spans")) {
+                if (!body["protected_spans"].is_array()) {
+                    throw std::invalid_argument("protected_spans must be an array of [start_pos, end_pos)");
+                }
+                for (const json & s : body["protected_spans"]) {
+                    if (!s.is_array() || s.size() != 2 || !s[0].is_number_integer() || !s[1].is_number_integer()) {
+                        throw std::invalid_argument("protected_spans must be an array of [start_pos, end_pos)");
+                    }
+                    const int64_t p0 = s[0].get<int64_t>();
+                    const int64_t p1 = s[1].get<int64_t>();
+                    if (p0 < 0 || p1 <= p0 || p1 > INT32_MAX) {
+                        throw std::invalid_argument("protected span out of range");
+                    }
+                    pp.protected_spans.emplace_back((llama_pos) p0, (llama_pos) p1);
+                }
+            }
+        } catch (const std::exception & e) {
+            res->error(format_error_response(std::string("photon_pool: ") + e.what(), ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+    }
+    task.slot_action.beta      = body.is_object() && body.contains("beta")      ? body["beta"].get<float>()    : 0.1f;
+    task.slot_action.keep_last = body.is_object() && body.contains("keep_last") ? body["keep_last"].get<int>() : 15;
 
     task.slot_action.compact_positions = body.is_object() && body.contains("compact_positions") ? body["compact_positions"].get<bool>() : false;
     task.slot_action.keep_recent       = body.is_object() && body.contains("keep_recent")       ? body["keep_recent"].get<int>()       : 1;

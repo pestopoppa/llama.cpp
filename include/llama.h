@@ -886,6 +886,37 @@ extern "C" {
             llama_memory_t mem,
               llama_seq_id seq_id);
 
+    // Attention Matching (arxiv:2602.16284): set the per-token additive attention bias (beta) of the KV cell
+    // at `pos`. It is added to the KQ scores only when the env knob LLAMA_KV_AM_BETA=1 is set (default off,
+    // otherwise a pure no-op). Returns false if the memory type does not support it or `pos` is not cached.
+    LLAMA_API bool llama_memory_set_beta(
+            llama_memory_t mem,
+              llama_seq_id seq_id,
+                 llama_pos pos,
+                     float beta);
+
+    // PHOTON/Lux post-prefill KV pooling: mean-pool runs of chunk_size middle tokens of seq_id into one cell each
+    // (sink, landmarks, protected spans and the local tail stay exact). Attention KV only, recurrent state is untouched.
+    struct llama_photon_params {
+        int32_t chunk_size;    // 10
+        int32_t sink;          // 64
+        int32_t local;         // 1024
+        float   landmark_frac; // 0.12, fraction of the middle kept exact
+        int32_t rung;          // 0..3 = C0..C3; C1..C3 require LLAMA_KV_AM_BETA=1
+        float   c2_const_bias; // C2 only
+        const llama_pos * protected_spans;   // n_protected_spans pairs [start, end)
+        size_t            n_protected_spans;
+        const char      * compressor_path;   // C3 only (safetensors)
+    };
+
+    LLAMA_API struct llama_photon_params llama_photon_default_params(void);
+
+    // Returns the number of cells freed, or -1 on error (logged, memory untouched)
+    LLAMA_API int32_t llama_memory_compact_photon(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id,
+      struct llama_photon_params   params);
+
     // Adds relative position "delta" to all tokens that belong to the specified sequence and have positions in [p0, p1)
     // p0 < 0 : [0,  p1]
     // p1 < 0 : [p0, inf)

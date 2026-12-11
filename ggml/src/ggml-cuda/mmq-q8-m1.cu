@@ -1086,6 +1086,16 @@ q8_moe_m1_gemv(const char * __restrict__ W, const char * __restrict__ W_gate,
         const int slot     = pair_lin - tok * n_used;
         const int e = *(const int32_t *) (ids_bytes + (uint64_t) (uint32_t) tok * ids_nb1 + (uint64_t) (uint32_t) slot * sizeof(int32_t));
         if ((uint32_t) e >= (uint32_t) n_experts) {
+            if (e < 0) {
+                float * o = (float *) (dst + (size_t) ((uint64_t) (uint32_t) tok * dst_nb2 +
+                                                       (uint64_t) (uint32_t) slot * dst_nb1));
+                for (int r = threadIdx.x; r < Q8M1_NWAVES * YT; r += blockDim.x) {
+                    const int row = row_tile * (Q8M1_NWAVES * YT) + r;
+                    if (row < N) {
+                        o[row] = 0.0f;
+                    }
+                }
+            }
             continue; // workgroup-uniform skip
         }
         // Broadcast src1 (gate/up): all slots of a token share one vector; per-slot (down): one vector per pair.
@@ -1399,6 +1409,16 @@ q8_moe_m1_hw16_gemv(const char * __restrict__ W, const int N, const uint32_t wby
         const int slot     = pair_lin - tok * n_used;
         const int e = *(const int32_t *) (ids_bytes + (uint64_t) (uint32_t) tok * ids_nb1 + (uint64_t) (uint32_t) slot * sizeof(int32_t));
         if ((uint32_t) e >= (uint32_t) n_experts) {
+            if (e < 0) {
+                float * o = (float *) (dst + (size_t) ((uint64_t) (uint32_t) tok * dst_nb2 +
+                                                       (uint64_t) (uint32_t) slot * dst_nb1));
+                for (int r = threadIdx.x; r < Q8HW_ROWS_CTA; r += blockDim.x) {
+                    const int row = row_tile * (Q8HW_ROWS_CTA) + r;
+                    if (row < N) {
+                        o[row] = 0.0f;
+                    }
+                }
+            }
             cached_key = -1; // LDS stays valid, but keep it simple/safe
             continue;        // workgroup-uniform skip
         }
@@ -1863,6 +1883,10 @@ q8_moe_m1_w64_preq(const char * __restrict__ W, const char * __restrict__ W_gate
     const int e = shared ? 0 : *(const int32_t *) ((const char *) ids + (uint64_t) (uint32_t) tok * ids_nb1 +
                                       (uint64_t) (uint32_t) slot * sizeof(int32_t));
     if ((uint32_t) e >= (uint32_t) n_experts) {
+        if (e < 0) {
+            zero_mmid_row((float *) (dst + (size_t) ((uint64_t) (uint32_t) tok * dst_nb2 +
+                                                     (uint64_t) (uint32_t) slot * dst_nb1)), N);
+        }
         return;
     }
 
@@ -2118,6 +2142,10 @@ q8_moe_m1_hw16_w64_preq(const char * __restrict__ W, const int nblk_pad, const i
     const int e = shared ? 0 : *(const int32_t *) ((const char *) ids + (uint64_t) (uint32_t) tok * ids_nb1 +
                                       (uint64_t) (uint32_t) slot * sizeof(int32_t));
     if ((uint32_t) e >= (uint32_t) n_experts) {
+        if (e < 0) {
+            zero_mmid_row((float *) (dst + (size_t) ((uint64_t) (uint32_t) tok * dst_nb2 +
+                                                     (uint64_t) (uint32_t) slot * dst_nb1)), N);
+        }
         return;
     }
 
@@ -2624,6 +2652,7 @@ bool ggml_cuda_q8_moe_pair_try(
         return false;
     }
     const bool slc = cfg.slc != 0;
+    ggml_cuda_zero_negative_mmid_rows(ids, dst, stream); // compacted: negative IDs get no pair
     if (hw16) {
 #define Q8MOE_HW_PAIR_LAUNCH(A_) \
         q8_moe_pair_hw16_gemv<A_><<<G, Q8M1_NT, 0, stream>>>(W, N, wbytes, n_experts, \
@@ -2881,3 +2910,4 @@ bool ggml_cuda_q8_moe_shexp_t_try(ggml_backend_cuda_context & ctx,
 }
 
 #include "q4k-moe-w40.cuh"
+#include "q38fn-moe-w41.cuh"

@@ -286,7 +286,9 @@ static inline ggml_qsa_h12_plan_result ggml_qsa_h12_plan(
         res.why    = "q/dst type or dst layout";
         return res;
     }
-    if (k->type != v->type || (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_Q8_0)) {
+    // symmetric F16/F16, Q8_0/Q8_0, or asymmetric Q8_0 K + Q4_0 V
+    const bool kv_q8q4 = k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q4_0;
+    if (!kv_q8q4 && (k->type != v->type || (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_Q8_0))) {
         res.status = GGML_QSA_H12_SKIP_UNSUPPORTED;
         res.why    = "K/V type";
         return res;
@@ -305,6 +307,16 @@ static inline ggml_qsa_h12_plan_result ggml_qsa_h12_plan(
         res.status = GGML_QSA_H12_SKIP_UNSUPPORTED;
         res.why    = "row strides";
         return res;
+    }
+    if (kv_q8q4) {
+        // whole V rows of 18-byte blocks (144 B for D = 256), 2-byte aligned
+        const size_t row = ggml_row_size(GGML_TYPE_Q4_0, D);
+        if (v->nb[1] < row || v->nb[2] < row || v->nb[1] % 2 != 0 || v->nb[2] % 2 != 0 || v->nb[3] % 2 != 0 ||
+                (require_device_mem && (uintptr_t) v->data % 2 != 0)) {
+            res.status = GGML_QSA_H12_SKIP_UNSUPPORTED;
+            res.why    = "Q4_0 V strides/alignment";
+            return res;
+        }
     }
     if (require_device_mem && k->type == GGML_TYPE_F16) {
         if (((uintptr_t) k->data % 16) != 0 || k->nb[1] % 16 != 0 || k->nb[2] % 16 != 0 || k->nb[3] % 16 != 0) {

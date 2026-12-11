@@ -1786,7 +1786,10 @@ json server_task_result_slot_erase::to_json() {
 json server_task_result_slot_compact::to_json() {
     json res = json {
         { "id_slot",                    id_slot },
-        { "scorer",                     "expected_attention" },
+        { "scorer",                     scorer },
+        { "beta",                       beta },
+        { "n_beta_set",                 n_beta_set },
+        { "am_beta_env",                (getenv("LLAMA_KV_AM_BETA") != nullptr && std::string(getenv("LLAMA_KV_AM_BETA")) == "1") },
         { "n_evicted",                  n_evicted },
         { "keep_ratio",                 keep_ratio },
         { "pos_max_after",              pos_max_after },
@@ -1797,6 +1800,10 @@ json server_task_result_slot_compact::to_json() {
     if (compact_positions) {
         res["prompt_tokens_after"] = kept_positions.size();
         res["kept_positions"]      = kept_positions;
+    }
+    if (!photon.is_null()) {
+        res["photon"]       = photon;
+        res["reclaim_mode"] = "photon_pool";
     }
     return res;
 }
