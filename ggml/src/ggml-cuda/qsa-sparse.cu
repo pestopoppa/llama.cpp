@@ -460,7 +460,77 @@ static __device__ __forceinline__ int qsa_w25d_readlane(const int x, const int l
 #endif
 }
 
-// v_al4: dword-aligned Q4_0 V rows. 16 lanes share a 36-byte block pair; a lane's 4 qs bytes (m = lane % 4) and, for
+// GGML_HIP_QSA_W25D_Q8V2=0 -> Q8_0/Q8_0 rows go through the v_al4 = false kernel (same result)
+static bool qsa_w25d_q8v2() {
+    static const bool v = qsa_env_int("GGML_HIP_QSA_W25D_Q8V2", 1) != 0;
+    return v;
+}
+
+// __shfl_xor_sync(x, off) for x that is bit-identical within aligned groups of `off` lanes (every step of an xor
+// reduction): off <= 8 is one DPP mov (mirrors reach the other group, whichever lane of it is read). Full exec only.
+static __device__ __forceinline__ float qsa_w25d_xor(const float x, const int off) {
+#if defined(GGML_USE_HIP) && defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+    const int i = __float_as_int(x);
+    switch (off) {
+        case 1: return __int_as_float(__builtin_amdgcn_mov_dpp(i, 0xB1  /* quad_perm:[1,0,3,2] */, 0xF, 0xF, 0));
+        case 2: return __int_as_float(__builtin_amdgcn_mov_dpp(i, 0x4E  /* quad_perm:[2,3,0,1] */, 0xF, 0xF, 0));
+        case 4: return __int_as_float(__builtin_amdgcn_mov_dpp(i, 0x141 /* row_half_mirror     */, 0xF, 0xF, 0));
+        case 8: return __int_as_float(__builtin_amdgcn_mov_dpp(i, 0x140 /* row_mirror          */, 0xF, 0xF, 0));
+    }
+#endif
+    return __shfl_xor_sync(0xffffffff, x, off, ggml_cuda_get_physical_warp_size());
+}
+
+// Lane 0 of every 8 lanes, broadcast to the 8 (two DPP movs). Full exec only.
+static __device__ __forceinline__ uint32_t qsa_w25d_oct0(const uint32_t x) {
+#if defined(GGML_USE_HIP) && defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+    const uint32_t q = __builtin_amdgcn_mov_dpp(x, 0x00 /* quad_perm:[0,0,0,0] */, 0xF, 0xF, 0);
+    return __builtin_amdgcn_update_dpp(q, q, 0x141 /* row_half_mirror */, 0xF, 0xA /* lanes 4..7 of 8 */, 0);
+#else
+    const uint32_t lane = threadIdx.x % ggml_cuda_get_physical_warp_size();
+    return __shfl_sync(0xffffffff, x, lane & ~7u, ggml_cuda_get_physical_warp_size());
+#endif
+}
+
+#if defined(GGML_USE_HIP) && defined(__HIP_DEVICE_COMPILE__)
+typedef const __attribute__((address_space(1))) char * qsa_gptr;
+#else
+typedef const char * qsa_gptr;
+#endif
+// Opaque uniform global pointer: keeps LLVM from reassociating (base + row) + lane offset into a 64-bit VGPR mad per row,
+// so the load takes {SGPR base, 32-bit VGPR offset}. The offset must be opaque too, or LICM hoists its zext out of reach.
+static __device__ __forceinline__ qsa_gptr qsa_w25d_sgpr(const char * ptr) {
+    qsa_gptr g = (qsa_gptr) ptr;
+#if defined(GGML_USE_HIP) && defined(__HIP_DEVICE_COMPILE__)
+    __asm__("" : "+s"(g));
+#endif
+    return g;
+}
+
+// 4 bytes of the 8-byte {lo, hi} picked by sel (byte indices 0..7, one per result byte)
+static __device__ __forceinline__ uint32_t qsa_w25d_bytes(const uint32_t lo, const uint32_t hi, const uint32_t sel) {
+#if defined(GGML_USE_HIP) && defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_perm(hi, lo, sel);
+#else
+    const uint64_t x = ((uint64_t) hi << 32) | lo;
+    return (uint32_t) (x >> (8*(sel & 7)));
+#endif
+}
+// (float) (int8_t) of byte e of x, as one SDWA conversion
+static __device__ __forceinline__ float qsa_w25d_i8f(const uint32_t x, const int e) {
+#if defined(GGML_USE_HIP) && defined(__HIP_DEVICE_COMPILE__)
+    return (float) (int) __builtin_amdgcn_sbfe((int) x, 8*e, 8);
+#else
+    return (float) (int8_t) (x >> (8*e));
+#endif
+}
+#define QSA_W25D_SEL_B2 0x05040302u // qs at byte 2 (even Q8_0 block of a pair)
+#define QSA_W25D_SEL_B4 0x07060504u // qs at byte 4 (odd block)
+
+// v_al4, Q8_0 K and V: a pair of 34-byte blocks is 17 dwords, {d0 q..} = dwords 0..8 and {.. d1 | q..} = dwords 8..16,
+// so a block is 9 dwords, with qs at byte 2 (even) / 4 (odd) and d in the low (even) / high (odd) half of the first.
+// K: one lane loads the 9 dwords of its block. V: lane m of 8 loads dwords m, m+1; m = 0 has d.
+// v_al4, Q4_0 V: dword-aligned Q4_0 V rows. 16 lanes share a 36-byte block pair; a lane's 4 qs bytes (m = lane % 4) and, for
 // m = 0, the block scale lie in the 2 aligned dwords at 4*m (even block: {d, qs...}, qs from byte 2) or 16 + 4*m (odd
 // block: d = high half of dword 0, qs from byte 4). One 8-byte load per lane and row; m = 0 is quad lane 0.
 template <int D, int G, ggml_type k_type, ggml_type v_type, bool sigmoid = false, bool v_al4 = false>
@@ -478,7 +548,8 @@ static __global__ void __launch_bounds__(D, v_al4 && G == 8 ? 3 : 2) k_qsa_spars
     } else {
     static_assert(KPL == QK8_0 && VPL == 4, "W25D layout");
     static_assert(G < NW || G % NW == 0, "W25D: heads must split evenly across waves");
-    static_assert(!v_al4 || v_type == GGML_TYPE_Q4_0, "W25D: v_al4 is Q4_0 V only");
+    static_assert(!v_al4 || (k_type == GGML_TYPE_Q8_0 && v_type != GGML_TYPE_F16), "W25D: v_al4 is Q8_0 K and Q4_0/Q8_0 V only");
+    constexpr bool q8v2 = v_al4 && v_type == GGML_TYPE_Q8_0; // dword K/V loads, DPP reductions
 
     const int lane = threadIdx.x % WS;
     const int w    = threadIdx.x / WS;
@@ -556,11 +627,31 @@ static __global__ void __launch_bounds__(D, v_al4 && G == 8 ? 3 : 2) k_qsa_spars
             float    vv[NSLOT][VPL];
             uint32_t vq[v_al4 ? NSLOT : 1][2]; // v_al4: raw dwords, decoded at the use so the score hides the latency
             bool     vok[v_al4 ? NSLOT : 1];
+            uint32_t voff = 68*(lane/16) + 4*(lane & 15); // q8v2
+#if defined(GGML_USE_HIP) && defined(__HIP_DEVICE_COMPILE__)
+            if constexpr (q8v2) {
+                __asm__("" : "+v"(voff)); // see qsa_w25d_sgpr
+            }
+#endif
+            uint32_t kq[q8v2 ? QK8_0/4 + 1 : 1];
+            if constexpr (q8v2) {
+                const uint32_t * k4 = (const uint32_t *) (krow + (uint32_t) (68*(sub/2) + 32*(sub & 1)));
+#pragma unroll
+                for (int i = 0; i < QK8_0/4 + 1; ++i) {
+                    kq[i] = k4[i];
+                }
+            }
 #pragma unroll
             for (int i = 0; i < NSLOT; ++i) {
                 const int ji = v_al4 ? qsa_w25d_readlane(jl, b*NSLOT + i) : __shfl_sync(0xffffffff, jl, b*NSLOT + i, WS);
                 const char * vrow = vbase + (int64_t) max(ji, 0)*p.nbv1;
-                if constexpr (v_al4) {
+                if constexpr (q8v2) {
+                    const uint32_t * v4 = (const uint32_t *) (const char *) (qsa_w25d_sgpr(vrow) + voff);
+                    vq[i][0] = v4[0];
+                    vq[i][1] = v4[1];
+                    vok[i]   = ji >= 0;
+                    continue;
+                } else if constexpr (v_al4) {
                     const uint32_t * v4 = (const uint32_t *) (vrow + (uint32_t) (36*(lane/16) + 2*(lane & 8) + 4*(lane & 3)));
                     vq[i][0] = v4[0];
                     vq[i][1] = v4[1];
@@ -602,6 +693,15 @@ static __global__ void __launch_bounds__(D, v_al4 && G == 8 ? 3 : 2) k_qsa_spars
                 }
             }
 
+            uint32_t ksel = (sub & 1) != 0 ? QSA_W25D_SEL_B4 : QSA_W25D_SEL_B2; // q8v2
+#if defined(GGML_USE_HIP) && defined(__HIP_DEVICE_COMPILE__)
+            if constexpr (q8v2) {
+                // no instruction: stays below the V loads (volatile) and above the score (which needs ksel), else the
+                // scheduler sinks the V loads past the score to save registers and their latency is not hidden
+                __asm__ volatile("" : "+v"(ksel));
+            }
+#endif
+
             // ---- score
             float s[GW];
 #pragma unroll
@@ -626,6 +726,32 @@ static __global__ void __launch_bounds__(D, v_al4 && G == 8 ? 3 : 2) k_qsa_spars
                             s[gi] += qr[gi][8*k + 2*e + 0]*f.x + qr[gi][8*k + 2*e + 1]*f.y;
                         }
                     }
+                }
+            } else if constexpr (q8v2) {
+                const bool       odd = (sub & 1) != 0;
+                const uint32_t dw  = kq[0] >> (odd ? 16 : 0);
+                const float    d   = __half2float(*(const half *) &dw);
+                float sb[GW];
+#pragma unroll
+                for (int gi = 0; gi < GW; ++gi) {
+                    sb[gi] = 0.0f;
+                }
+#pragma unroll
+                for (int i = 0; i < QK8_0/4; ++i) {
+                    const uint32_t x = qsa_w25d_bytes(kq[i], kq[i + 1], ksel);
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) { // same pairs, same order as below
+                        const float k0 = qsa_w25d_i8f(x, 2*h + 0);
+                        const float k1 = qsa_w25d_i8f(x, 2*h + 1);
+#pragma unroll
+                        for (int gi = 0; gi < GW; ++gi) {
+                            sb[gi] += qr[gi][4*i + 2*h + 0]*k0 + qr[gi][4*i + 2*h + 1]*k1;
+                        }
+                    }
+                }
+#pragma unroll
+                for (int gi = 0; gi < GW; ++gi) {
+                    s[gi] = d*sb[gi];
                 }
             } else {
                 const block_q8_0 * blk = (const block_q8_0 *) krow + sub;
@@ -659,7 +785,7 @@ static __global__ void __launch_bounds__(D, v_al4 && G == 8 ? 3 : 2) k_qsa_spars
             for (int gi = 0; gi < GW; ++gi) {
 #pragma unroll
                 for (int off = 1; off < LPR; off <<= 1) {
-                    s[gi] += __shfl_xor_sync(0xffffffff, s[gi], off, WS);
+                    s[gi] += q8v2 ? qsa_w25d_xor(s[gi], off) : __shfl_xor_sync(0xffffffff, s[gi], off, WS);
                 }
                 s[gi] = jb >= 0 ? s[gi]*p.scale + mb : -INFINITY;
             }
@@ -671,7 +797,7 @@ static __global__ void __launch_bounds__(D, v_al4 && G == 8 ? 3 : 2) k_qsa_spars
                 float bm = s[gi];
 #pragma unroll
                 for (int off = LPR; off < WS; off <<= 1) {
-                    bm = fmaxf(bm, __shfl_xor_sync(0xffffffff, bm, off, WS));
+                    bm = fmaxf(bm, q8v2 ? qsa_w25d_xor(bm, off) : __shfl_xor_sync(0xffffffff, bm, off, WS));
                 }
                 const float mnew = fmaxf(M[gi], bm);
                 float alpha = 1.0f;
@@ -683,7 +809,7 @@ static __global__ void __launch_bounds__(D, v_al4 && G == 8 ? 3 : 2) k_qsa_spars
                 float bs = pe[gi];
 #pragma unroll
                 for (int off = LPR; off < WS; off <<= 1) {
-                    bs += __shfl_xor_sync(0xffffffff, bs, off, WS);
+                    bs += q8v2 ? qsa_w25d_xor(bs, off) : __shfl_xor_sync(0xffffffff, bs, off, WS);
                 }
                 L[gi] = L[gi]*alpha + bs;
                 M[gi] = mnew;
@@ -696,7 +822,17 @@ static __global__ void __launch_bounds__(D, v_al4 && G == 8 ? 3 : 2) k_qsa_spars
             // ---- value
 #pragma unroll
             for (int i = 0; i < NSLOT; ++i) {
-                if constexpr (v_al4) {
+                if constexpr (q8v2) {
+                    const bool     odd = (lane & 8) != 0;
+                    const uint32_t dw  = qsa_w25d_oct0(vq[i][0]) >> (odd ? 16 : 0);
+                    const float    d   = vok[i] ? __half2float(*(const half *) &dw) : 0.0f;
+                    const uint32_t xv  = qsa_w25d_bytes(vq[i][0], vq[i][1], odd ? QSA_W25D_SEL_B4 : QSA_W25D_SEL_B2);
+                    const uint32_t x   = vok[i] ? xv : 0; // +0 for a masked cell, as below
+#pragma unroll
+                    for (int e = 0; e < VPL; ++e) {
+                        vv[i][e] = d*qsa_w25d_i8f(x, e);
+                    }
+                } else if constexpr (v_al4) {
                     const bool     odd = (lane & 8) != 0;
                     const uint32_t dw  = qsa_w25d_quad0(vq[i][0]) >> (odd ? 16 : 0);
                     const float    d   = vok[i] ? __half2float(*(const half *) &dw) : 0.0f;
@@ -1313,17 +1449,20 @@ static void qsa_launch(ggml_backend_cuda_context & ctx, qsa_params p, const int 
                 ctx.q8_m1_preq_invalidate_if_overlap(p.dst, n_rows*D*sizeof(float));
                 epi.consumed = true;
             }
-            // whole 36-byte Q4_0 block pairs on dword boundaries: single-load V path
+            // whole 36-byte Q4_0 / 68-byte Q8_0 block pairs on dword boundaries: dword loads
             constexpr bool v_q4 = v_type == GGML_TYPE_Q4_0;
-            const bool v_al4 = v_q4 && (uintptr_t) p.v % 4 == 0 && p.nbv1 % 4 == 0 && p.nbv2 % 4 == 0 && p.nbv3 % 4 == 0;
+            constexpr bool v_q8 = v_type == GGML_TYPE_Q8_0;
+            constexpr bool v_q  = v_q4 || v_q8;
+            const bool v_al4 = v_q && (uintptr_t) p.v % 4 == 0 && p.nbv1 % 4 == 0 && p.nbv2 % 4 == 0 && p.nbv3 % 4 == 0 &&
+                (!v_q8 || (qsa_w25d_q8v2() && (uintptr_t) p.k % 4 == 0 && p.nbk1 % 4 == 0 && p.nbk2 % 4 == 0 && p.nbk3 % 4 == 0));
             if (w29b && sigmoid && n_split == 1) {
                 k_qsa_sparse_attn_w29b<D, G, k_type, v_type, true><<<grid, D, 0, stream>>>(p);
             } else if (w29b) {
                 k_qsa_sparse_attn_w29b<D, G, k_type, v_type><<<grid, D, 0, stream>>>(p);
             } else if (v_al4 && sigmoid && n_split == 1) {
-                k_qsa_sparse_attn_w25d<D, G, k_type, v_type, true, v_q4><<<grid, D, 0, stream>>>(p);
+                k_qsa_sparse_attn_w25d<D, G, k_type, v_type, true, v_q><<<grid, D, 0, stream>>>(p);
             } else if (v_al4) {
-                k_qsa_sparse_attn_w25d<D, G, k_type, v_type, false, v_q4><<<grid, D, 0, stream>>>(p);
+                k_qsa_sparse_attn_w25d<D, G, k_type, v_type, false, v_q><<<grid, D, 0, stream>>>(p);
             } else if (sigmoid && n_split == 1) {
                 k_qsa_sparse_attn_w25d<D, G, k_type, v_type, true><<<grid, D, 0, stream>>>(p);
             } else {

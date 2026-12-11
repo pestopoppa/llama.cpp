@@ -910,6 +910,24 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 }
 
 
+static __device__ __forceinline__ void zero_negative_mmid_rows(
+        const int32_t * ids_dst, const int32_t * expert_bounds, float * dst,
+        const int nrows, const int stride_col_dst) {
+    if (expert_bounds == nullptr || expert_bounds[0] == 0) {
+        return;
+    }
+    const int tid = (threadIdx.z*blockDim.y + threadIdx.y)*blockDim.x + threadIdx.x;
+    const int nthreads = blockDim.x*blockDim.y*blockDim.z;
+    const int64_t block = (int64_t(blockIdx.z)*gridDim.y + blockIdx.y)*gridDim.x + blockIdx.x;
+    const int64_t stride = int64_t(gridDim.x)*gridDim.y*gridDim.z;
+    for (int64_t i = block; i < expert_bounds[0]; i += stride) {
+        float * row = dst + int64_t(ids_dst[i])*stride_col_dst;
+        for (int r = tid; r < nrows; r += nthreads) {
+            row[r] = 0.0f;
+        }
+    }
+}
+
 // The mul_mat_q kernel implements "stream-k" work partitioning as described in https://arxiv.org/abs/2301.03598
 
 template <ggml_type type, int J, bool fallback>
@@ -927,6 +945,8 @@ static __global__ void mul_mat_q(
         NO_DEVICE_CODE;
         return;
     }
+
+    zero_negative_mmid_rows(ids_dst, expert_bounds, dst, nrows_x, stride_col_dst);
 
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;

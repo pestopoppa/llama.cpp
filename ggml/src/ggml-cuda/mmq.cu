@@ -349,6 +349,7 @@ static __global__ void w32w_mul_mat_q8_0_moe(
 
     const int lane = threadIdx.x;
     const int tid  = threadIdx.y*64 + lane;
+    zero_negative_mmid_rows(ids_dst, expert_bounds, dst, nty*W32W_I, stride_col_dst);
 
     // Exclusive prefix sum of the expert costs, cost[n_experts] is the total.
     {
@@ -1053,6 +1054,7 @@ static __device__ __forceinline__ void w33j_mul_mat_moe(
         const int stride_row_x, const int64_t stride_expert_x, const int ncols_y, const int stride_col_dst, const int nblocks_base, w33j_shared & s) {
 #if defined(__gfx90a__)
     const int tid = threadIdx.y*64 + threadIdx.x;
+    zero_negative_mmid_rows(ids_dst, expert_bounds, dst, nty*W32W_I, stride_col_dst);
 
     // Exclusive prefix sum of the expert costs, cost[n_experts] is the total.
     {
@@ -1307,7 +1309,7 @@ template <int n_expert_used>
 __launch_bounds__(W32W_IDS_NTHREADS, 1)
 static __global__ void w32w_mm_ids(
         const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, int32_t * __restrict__ expert_bounds,
-        const int n_experts, const int n_tokens, const int nchannels_y, const int si1, const int sis1, const bool write_inverse) {
+        const int n_experts, const int n_tokens, const int nchannels_y, const int si1, const int sis1, const bool write_inverse, const int nids_dst) {
     constexpr int quads_per_token = n_expert_used/4;
     static_assert(n_expert_used % 4 == 0, "bad n_expert_used");
 
@@ -1360,6 +1362,11 @@ static __global__ void w32w_mm_ids(
     }
     atomicAdd(&s.nlower, nlower);
     __syncthreads();
+
+    if (blockIdx.x == 0 && tid < ggml_cuda_get_physical_warp_size()) {
+        init_negative_mmid_maps(ids, ids_src1, ids_dst, n_tokens*n_expert_used,
+            n_expert_used, si1, write_inverse, s.nlower, nids_dst);
+    }
 
     // Compact row of each word = ids with a lower expert + tokens of this expert in lower words.
     const int seg_words = (nwords + W32W_IDS_SEGMENTS - 1)/W32W_IDS_SEGMENTS;
@@ -1441,7 +1448,7 @@ static bool w32w_device_ok() {
 static bool w32w_launch_mm_ids(
         const int32_t * ids, int32_t * ids_src1, int32_t * ids_dst, int32_t * expert_bounds,
         const int64_t n_experts, const int64_t n_tokens, const int64_t n_expert_used, const int64_t nchannels_y,
-        const int si1, const int sis1, const bool write_inverse, cudaStream_t stream) {
+        const int si1, const int sis1, const bool write_inverse, cudaStream_t stream, const int nids_dst) {
     // For few tokens the per-expert blocks of mm_ids_helper are done after a handful of iterations.
     if (!w32w_device_ok() || n_tokens < 128 || n_tokens > W32W_IDS_MAX_TOKENS) {
         return false;
@@ -1451,15 +1458,15 @@ static bool w32w_launch_mm_ids(
     switch (n_expert_used) {
         case  4:
             w32w_mm_ids< 4><<<block_nums, block_dims, 0, stream>>>(
-                ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, nchannels_y, si1, sis1, write_inverse);
+                ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, nchannels_y, si1, sis1, write_inverse, nids_dst);
             return true;
         case  8:
             w32w_mm_ids< 8><<<block_nums, block_dims, 0, stream>>>(
-                ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, nchannels_y, si1, sis1, write_inverse);
+                ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, nchannels_y, si1, sis1, write_inverse, nids_dst);
             return true;
         case 16:
             w32w_mm_ids<16><<<block_nums, block_dims, 0, stream>>>(
-                ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, nchannels_y, si1, sis1, write_inverse);
+                ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, nchannels_y, si1, sis1, write_inverse, nids_dst);
             return true;
         default:
             return false;
@@ -1728,27 +1735,6 @@ bool ggml_cuda_mmq_compute_scratch_layout(
     return true;
 }
 
-// Negative IDs occupy the prefix before expert_bounds[0] in both compaction helpers.
-static __global__ void init_negative_mmid_maps(
-        const int32_t * ids, int32_t * map, const int64_t nslots,
-        const int nused, const int64_t ids_stride, const bool inverse) {
-    constexpr int width = ggml_cuda_get_physical_warp_size();
-    int nnegative = 0;
-    for (int64_t base = 0; base < nslots; base += width) {
-        const int64_t i = base + threadIdx.x;
-        const bool negative = i < nslots && ids[(i/nused)*ids_stride + i%nused] < 0;
-        if (inverse) {
-            const int prefix = warp_prefix_inclusive_sum<int, width>(int(negative));
-            if (negative) {
-                map[i] = nnegative + prefix - 1;
-            }
-            nnegative += __shfl_sync(0xffffffff, prefix, width - 1, width);
-        } else if (i < nslots) {
-            map[i] = 0;
-        }
-    }
-}
-
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const bool fuse_glu) {
@@ -1923,8 +1909,6 @@ void ggml_cuda_mul_mat_q(
         return;
     }
 
-    ggml_cuda_zero_negative_mmid_rows(ids, dst, stream);
-
     GGML_ASSERT(ne13 == 1);
     GGML_ASSERT(nb12 % nb11 == 0);
     GGML_ASSERT(nb2  % nb1  == 0);
@@ -1974,7 +1958,6 @@ void ggml_cuda_mul_mat_q(
     }
 
     if (need_prep) {
-        CUDA_CHECK(cudaMemsetAsync(ids_dst_ptr, 0, nids_dst*sizeof(int32_t), stream));
         if (ids_src1_pool.get() == nullptr) {
             ids_src1_pool.alloc(ctx.pool(), ne_get_rows);
         }
@@ -1983,12 +1966,6 @@ void ggml_cuda_mul_mat_q(
         // scatter to its slots. ids_src1 then holds the inverse map (token slot -> compact row).
         const bool dedup_bcast = ne11 == 1 && n_expert_used > 1;
 
-        // Forward-map holes read a valid activation; inverse holes scatter to distinct unused prefix rows.
-        init_negative_mmid_maps<<<1, ggml_cuda_info().devices[ctx.device].warp_size, 0, stream>>>(
-            (const int32_t *) ids->data, ids_src1_ptr, ne_get_rows,
-            n_expert_used, ids->nb[1]/sizeof(int32_t), dedup_bcast);
-        CUDA_CHECK(cudaGetLastError());
-
         {
             GGML_ASSERT(ids->nb[0] == ggml_element_size(ids));
             const int si1  = ids->nb[1] / ggml_element_size(ids);
@@ -1996,10 +1973,10 @@ void ggml_cuda_mul_mat_q(
 
 #if defined(GGML_USE_HIP)
             if (!w32w_launch_mm_ids((const int32_t *) ids->data, ids_src1_ptr, ids_dst_ptr, expert_bounds_ptr,
-                    ne02, ne12, n_expert_used, ne11, si1, sis1, /*write_inverse =*/ dedup_bcast, stream))
+                    ne02, ne12, n_expert_used, ne11, si1, sis1, /*write_inverse =*/ dedup_bcast, stream, nids_dst))
 #endif // defined(GGML_USE_HIP)
             ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1_ptr, ids_dst_ptr, expert_bounds_ptr,
-                ne02, ne12, n_expert_used, ne11, si1, sis1, /*write_inverse =*/ dedup_bcast, stream);
+                ne02, ne12, n_expert_used, ne11, si1, sis1, /*write_inverse =*/ dedup_bcast, stream, nids_dst);
             CUDA_CHECK(cudaGetLastError());
         }
 

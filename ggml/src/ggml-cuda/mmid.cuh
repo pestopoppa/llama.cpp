@@ -5,7 +5,36 @@
 
 void ggml_cuda_launch_mm_ids_helper(
         const int32_t * ids, int32_t * ids_src1, int32_t * ids_dst, int32_t * expert_bounds,
-        int n_experts, int n_tokens, int n_expert_used, int nchannels_y, int si1, int sis1, bool write_inverse, cudaStream_t stream);
+        int n_experts, int n_tokens, int n_expert_used, int nchannels_y, int si1, int sis1, bool write_inverse, cudaStream_t stream, int nids_dst = 0);
+
+// Called by the first warp of the expert-zero block after counting negative IDs.
+static __device__ __forceinline__ void init_negative_mmid_maps(
+        const int32_t * ids, int32_t * ids_src1, int32_t * ids_dst,
+        const int nslots, const int nused, const int ids_stride, const bool inverse,
+        const int nnegative, const int nids_dst) {
+    constexpr int width = ggml_cuda_get_physical_warp_size();
+    if (nnegative > 0) {
+        int row = 0;
+        for (int base = 0; base < nslots; base += width) {
+            const int i = base + threadIdx.x;
+            const bool negative = i < nslots && ids[(i/nused)*ids_stride + i%nused] < 0;
+            const int prefix = warp_prefix_inclusive_sum<int, width>(int(negative));
+            if (negative) {
+                const int compact = row + prefix - 1;
+                ids_dst[compact] = i;
+                if (inverse) {
+                    ids_src1[i] = compact;
+                } else {
+                    ids_src1[compact] = 0;
+                }
+            }
+            row += __shfl_sync(0xffffffff, prefix, width - 1, width);
+        }
+    }
+    for (int i = nslots + threadIdx.x; i < nids_dst; i += width) {
+        ids_dst[i] = 0;
+    }
+}
 
 // INK2-V3 CDNA2 Expert-Grouped Packed-Tail Compact WPR MUL_MAT_ID (GGML_HIP_MMID_COMPACT_WPR)
 struct ggml_backend_cuda_context;
