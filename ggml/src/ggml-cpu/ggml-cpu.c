@@ -6239,8 +6239,11 @@ struct ggml_cplan ggml_graph_plan_impl(
                         const int64_t DV = node->src[2]->ne[0];
 
                         // Tiled flash attention scratch (tile sizes defined in common.h)
-                        // Per-thread: Q_q + KQ + mask + VKQ32 + V32 + K_f32 + padding
-                        size_t prefill  = sizeof(float)*(GGML_FA_TILE_Q*DK + 2*GGML_FA_TILE_Q*GGML_FA_TILE_KV + GGML_FA_TILE_Q*DV + GGML_FA_TILE_KV*DV + GGML_FA_TILE_KV*DK)*n_tasks;
+                        // Per-thread: Q_q + KQ + mask + VKQ32 + V32 + K_f32 + k_tmp + padding
+                        // k_tmp (#33664): only a tiled node (>= GGML_FA_TILE_Q query rows) whose K is neither F16 nor F32
+                        const enum ggml_type k_type = node->src[1]->type;
+                        const int64_t k_tmp = node->src[0]->ne[1] >= GGML_FA_TILE_Q && k_type != GGML_TYPE_F16 && k_type != GGML_TYPE_F32 ? DK : 0;
+                        size_t prefill  = sizeof(float)*(GGML_FA_TILE_Q*DK + 2*GGML_FA_TILE_Q*GGML_FA_TILE_KV + GGML_FA_TILE_Q*DV + GGML_FA_TILE_KV*DV + GGML_FA_TILE_KV*DK + k_tmp)*n_tasks;
 
                         // Decode path: up to 192 fixed KV chunks (CPU-FA-SPLITKV-NTH-INVARIANT-1), or n_tasks in legacy mode
                         // Per-thread: VKQ accmulator (DV), partial M, partial S + intra-thread scratch for V, Q and VKQ

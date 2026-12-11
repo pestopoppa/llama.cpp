@@ -11262,9 +11262,10 @@ struct test_flash_attn_ext_allmask : public test_flash_attn_ext {
     }
 
     test_flash_attn_ext_allmask(int64_t hs, int64_t nh, std::array<int64_t, 2> nr23, int64_t kv, int64_t nb,
-                                fa_allmask_mode mode, bool sinks = false)
+                                fa_allmask_mode mode, bool sinks = false,
+                                ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16)
         : test_flash_attn_ext(hs, hs, nh, nr23, kv, nb, /*mask*/ true, sinks, 0.0f, 0.0f, GGML_PREC_F32,
-                              GGML_TYPE_F16, GGML_TYPE_F16),
+                              type_K, type_V),
           mode(mode) {}
 
     void initialize_tensors(ggml_context * ctx) override {
@@ -11301,6 +11302,95 @@ struct test_flash_attn_ext_allmask : public test_flash_attn_ext {
             }
         }
         ggml_backend_tensor_set(m, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+    }
+};
+
+// [CPU-FA-QUANT-ASYM-PREFILL-33664-1] GGML_OP_FLASH_ATTN_EXT score extremes for the tiled CPU prefill path:
+//   LARGE_LOGITS : Q = +-15.875, K = +-1 -> scores of a few tens, near one-hot softmax. Q has an exact Q8_0 encoding,
+//                  so quantizing Q (what the CPU reference does for a quantized K) adds no score error.
+//   MASKED_NAN   : every third KV cell is -inf for all rows and its K row holds NaN (an unwritten cache cell). The
+//                  reference never reads masked cells, so a NaN in the output means a masked score leaked.
+// The amplitude and the NaNs are applied on host buffers only: other backends score in FP16 / mask by addition.
+enum fa_extreme_mode { FA_LARGE_LOGITS, FA_MASKED_NAN };
+
+struct test_flash_attn_ext_extreme : public test_flash_attn_ext {
+    const fa_extreme_mode mode;
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",extreme=" + (mode == FA_LARGE_LOGITS ? "large_logits" : "masked_nan");
+    }
+
+    test_flash_attn_ext_extreme(int64_t hs, int64_t nh, std::array<int64_t, 2> nr23, int64_t kv, int64_t nb,
+                                fa_extreme_mode mode, ggml_type type_K, ggml_type type_V, float logit_softcap = 0.0f)
+        : test_flash_attn_ext(hs, hs, nh, nr23, kv, nb, /*mask*/ true, false, 0.0f, logit_softcap, GGML_PREC_F32,
+                              type_K, type_V, {0, 1, 2, 3}, 0, /*kv_view*/ false),
+          mode(mode) {}
+
+    static void set_random_signs(ggml_tensor * t, float amp) {
+        GGML_ASSERT(ggml_is_contiguous(t));
+        std::mt19937 gen = suite_seed_rng();
+        std::vector<float> data(ggml_nelements(t));
+        for (float & x : data) {
+            x = (gen() & 1) ? amp : -amp;
+        }
+        if (t->type == GGML_TYPE_F32) {
+            ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            return;
+        }
+        std::vector<uint8_t> dataq(ggml_nbytes(t));
+        ggml_quantize_chunk(t->type, data.data(), dataq.data(), 0, ggml_nrows(t), t->ne[0], nullptr);
+        ggml_backend_tensor_set(t, dataq.data(), 0, dataq.size());
+    }
+
+    // overwrite K row `row` with NaN: every element of a float type, every block scale of Q8_0/Q4_0
+    static void set_row_nan(ggml_tensor * t, int64_t row) {
+        const size_t row_size = ggml_row_size(t->type, t->ne[0]);
+        std::vector<uint8_t> data(row_size, 0);
+        if (t->type == GGML_TYPE_F32) {
+            const float nan_f32 = NAN;
+            for (size_t off = 0; off < row_size; off += sizeof(float)) {
+                memcpy(data.data() + off, &nan_f32, sizeof(float));
+            }
+        } else {
+            GGML_ASSERT(t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_Q8_0 || t->type == GGML_TYPE_Q4_0);
+            const ggml_fp16_t nan_f16 = 0x7E00; // Q8_0/Q4_0 blocks start with their FP16 scale
+            for (size_t off = 0; off < row_size; off += ggml_type_size(t->type)) {
+                memcpy(data.data() + off, &nan_f16, sizeof(nan_f16));
+            }
+        }
+        ggml_backend_tensor_set(t, data.data(), row*t->nb[1], row_size);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+
+        ggml_tensor * q = ggml_get_tensor(ctx, "q");
+        ggml_tensor * k = ggml_get_tensor(ctx, "k");
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        const bool host = ggml_backend_buffer_is_host(k->buffer);
+
+        if (mode == FA_LARGE_LOGITS) {
+            set_random_signs(q, host ? 127.0f/8.0f : 1.0f);
+            set_random_signs(k, 1.0f);
+            return;
+        }
+
+        GGML_ASSERT(m->type == GGML_TYPE_F16 && ggml_is_contiguous(m) && ggml_is_contiguous(k));
+        std::vector<ggml_fp16_t> mask_data(ggml_nelements(m));
+        ggml_backend_tensor_get(m, mask_data.data(), 0, ggml_nbytes(m));
+        for (size_t i = 0; i < mask_data.size(); ++i) {
+            if ((int64_t) i % m->ne[0] % 3 == 1) {
+                mask_data[i] = ggml_fp32_to_fp16(-INFINITY);
+            }
+        }
+        ggml_backend_tensor_set(m, mask_data.data(), 0, ggml_nbytes(m));
+        if (host) {
+            for (int64_t row = 0; row < ggml_nrows(k); ++row) {
+                if (row % k->ne[1] % 3 == 1) {
+                    set_row_nan(k, row);
+                }
+            }
+        }
     }
 };
 
@@ -17086,6 +17176,55 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_fa_gqa_verify(256, 24, 4, kv, nb, 1, GGML_TYPE_Q8_0, 0));
             test_cases.emplace_back(new test_fa_gqa_verify(256, 24, 4, kv, nb, 1, GGML_TYPE_Q8_0, 1000));
         }
+    }
+
+    // [CPU-FA-QUANT-ASYM-PREFILL-33664-1] quantized and asymmetric K/V on the tiled CPU prefill path (nb >= 64, KV not a
+    // multiple of 32 so the iqk path declines). Appended last: existing case order unchanged.
+    // Rerun with GGML_CPU_FA_SKIP_MASKED_BLOCKS=1 and/or GGML_CPU_W66_FA_OPT=1 to cover the compacted / fused tiles.
+    {
+        const std::pair<ggml_type, ggml_type> kv_types[] = {
+            { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 }, { GGML_TYPE_Q4_0, GGML_TYPE_Q4_0 },
+            { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }, { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0 },
+            { GGML_TYPE_F16,  GGML_TYPE_Q4_0 }, { GGML_TYPE_Q4_0, GGML_TYPE_F16  },
+            { GGML_TYPE_F16,  GGML_TYPE_F32  }, { GGML_TYPE_F16,  GGML_TYPE_F16  },
+        };
+        for (const auto & [tk, tv] : kv_types) {
+            // head sizes x partial tails
+            for (const auto & d : { std::array<int64_t, 2>{256, 256}, std::array<int64_t, 2>{576, 512}, std::array<int64_t, 2>{512, 512},
+                                    std::array<int64_t, 2>{256, 512}, std::array<int64_t, 2>{576, 256} }) {
+                for (const auto & n : { std::array<int64_t, 2>{113, 75}, std::array<int64_t, 2>{129, 113}, std::array<int64_t, 2>{75, 129} }) {
+                    test_cases.emplace_back(new test_flash_attn_ext(d[0], d[1], 1, {4, 1}, n[0], n[1], true, false, 0, 0, GGML_PREC_F32, tk, tv));
+                }
+            }
+            // ALiBi, softcap, sinks; softcap without a mask checks the weight of the padded tail cells (must be 0)
+            for (int64_t kv : { 113, 129 }) {
+                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {4, 1}, kv, 75, true,  false, 8,  0,    GGML_PREC_F32, tk, tv));
+                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {4, 1}, kv, 75, true,  false, 0, 10,    GGML_PREC_F32, tk, tv));
+                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {4, 1}, kv, 75, true,  true,  8, 30,    GGML_PREC_F32, tk, tv));
+                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {4, 1}, kv, 75, false, false, 0, 0,     GGML_PREC_F32, tk, tv));
+                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {4, 1}, kv, 75, false, false, 0, 0.5f,  GGML_PREC_F32, tk, tv));
+            }
+            // streams, and a cache-like permuted K/V
+            test_cases.emplace_back(new test_flash_attn_ext(64, 64, 2, {4, 3}, 129, 75, true, false, 0, 0, GGML_PREC_F32, tk, tv));
+            test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {4, 1}, 129, 75, true, false, 0, 0, GGML_PREC_F32, tk, tv, {0, 2, 1, 3}));
+            // fully masked rows / KV tiles
+            for (int64_t nb : { 75, 129 }) {
+                test_cases.emplace_back(new test_flash_attn_ext_allmask(256, 2, {4, 1}, 300, nb, ALLMASK_MIXED, false, tk, tv));
+                test_cases.emplace_back(new test_flash_attn_ext_allmask(256, 2, {4, 1}, 300, nb, ALLMASK_PREFIX, false, tk, tv));
+            }
+            test_cases.emplace_back(new test_flash_attn_ext_allmask(256, 2, {4, 1}, 129, 75, ALLMASK_ALL, false, tk, tv));
+            test_cases.emplace_back(new test_flash_attn_ext_allmask(256, 2, {4, 1}, 300, 75, ALLMASK_MIXED, true, tk, tv));
+            // large scores, NaN under the mask
+            for (int64_t kv : { 113, 129, 1025 }) {
+                test_cases.emplace_back(new test_flash_attn_ext_extreme(128, 4, {4, 1}, kv, 75, FA_LARGE_LOGITS, tk, tv));
+                test_cases.emplace_back(new test_flash_attn_ext_extreme(128, 4, {4, 1}, kv, 75, FA_MASKED_NAN, tk, tv));
+            }
+            test_cases.emplace_back(new test_flash_attn_ext_extreme(128, 4, {4, 1}, 129, 75, FA_MASKED_NAN, tk, tv, 10.0f));
+        }
+        for (ggml_type t : { GGML_TYPE_BF16, GGML_TYPE_Q1_0, GGML_TYPE_Q5_0, GGML_TYPE_Q4_K }) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {4, 1}, 129, 75, true, false, 0, 0, GGML_PREC_F32, t, GGML_TYPE_Q4_0));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {4, 1}, 1025, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
     }
 
     if (canary_boundary || canary_race) {
