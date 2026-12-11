@@ -284,6 +284,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-mixed-slot-graph-reuse PRIVATE ${CMAKE_SOURCE_DIR}/src)
     llama_build_and_test(test-topk-exact.cpp)
     llama_build_and_test(test-fa-sparse-topk.cpp)
+    llama_build_and_test(test-cpu-qsa-mask-elide.cpp) # CPU-QSA-ELIDE-ASYM-1: mask elision parity, K type != V type
     llama_build_and_test(test-kld-ear.cpp)
     target_include_directories(test-kld-ear PRIVATE ${PROJECT_SOURCE_DIR}/tools/perplexity)
     llama_build_and_test(test-kld-mask.cpp)

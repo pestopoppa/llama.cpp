@@ -17538,6 +17538,16 @@ extern "C" int ggml_cpu_fa_sp_prefill_enabled_c(void) {
     return ggml_cpu_fa_sp_prefill_enabled() ? 1 : 0;
 }
 
+// K/V type pairs the sparse path can run. Single source of truth: also gates QSA mask elision at plan time
+// (ggml_cpu_qsa_mask_elide_setup), so a pair the sparse path declines is never elided. K and V are independent.
+extern "C" int ggml_cpu_fa_sparse_topk_kv_types_ok_c(enum ggml_type k_type, enum ggml_type v_type) {
+    const ggml_type_traits_cpu * kt = ggml_get_type_traits_cpu(k_type);
+    const bool k_ok = k_type == GGML_TYPE_F16 ||
+        (kt->vec_dot && ggml_get_type_traits_cpu(kt->vec_dot_type)->from_float);
+    const bool v_ok = v_type == GGML_TYPE_F32 || ggml_get_type_traits(v_type)->to_float;
+    return k_ok && v_ok ? 1 : 0;
+}
+
 struct fa_sp_q8blk { ggml_fp16_t d; int8_t qs[32]; };
 
 #if defined(__AVX512F__)
@@ -17810,7 +17820,7 @@ static bool ggml_cpu_try_flash_attn_ext_sparse_topk(
     ggml_vec_dot_t    const kq_vec_dot     = ggml_get_type_traits_cpu(k->type)->vec_dot;
     ggml_to_float_t   const v_to_float     = ggml_get_type_traits(v->type)->to_float;
     const bool k_f16 = k->type == GGML_TYPE_F16;
-    if ((!k_f16 && (!q_to_vec_dot || !kq_vec_dot)) || (v->type != GGML_TYPE_F32 && !v_to_float)) {
+    if (!ggml_cpu_fa_sparse_topk_kv_types_ok_c(k->type, v->type)) {
         return false;
     }
 

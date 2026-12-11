@@ -4485,6 +4485,7 @@ static void ggml_cpu_conv_fwd_teardown(struct ggml_threadpool * tp) {
 
 extern int ggml_cpu_fa_sparse_topk_enabled_c(void);
 extern int ggml_cpu_fa_sp_prefill_enabled_c(void);
+extern int ggml_cpu_fa_sparse_topk_kv_types_ok_c(enum ggml_type k_type, enum ggml_type v_type);
 
 // [Wave28C] GGML_CPU_QSA_MASK_ELIDE_PREFILL (default 1; =0 restores the rows<=64 cap). Safe because ops.cpp
 // re-materialises the exact elided mask if sparse FA ever declines to the dense path (see ops.cpp Wave28C).
@@ -4527,8 +4528,8 @@ static void ggml_cpu_qsa_mask_elide_setup(struct ggml_threadpool * tp, struct gg
         if (q->type != GGML_TYPE_F32 || fa->type != GGML_TYPE_F32 || !ggml_is_contiguous(fa)) continue;
         if (bm->type != GGML_TYPE_F16 || bm->nb[0] != sizeof(ggml_fp16_t)) continue;
         if (tk->type != GGML_TYPE_I32 || tk->nb[0] != sizeof(int32_t)) continue;
-        if (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_Q8_0) continue;
-        if (v->type != k->type || k->ne[0] != v->ne[0]) continue;
+        // K and V types may differ (e.g. q8_0/q4_0): same predicate as the sparse path itself
+        if (!ggml_cpu_fa_sparse_topk_kv_types_ok_c(k->type, v->type) || k->ne[0] != v->ne[0]) continue;
         const int64_t rows = q->ne[1] * q->ne[3];
         const int rows_cap_lifted = ggml_cpu_fa_sp_prefill_enabled_c() && ggml_cpu_qsa_mask_elide_prefill_enabled();
         // [Wave28C] mirror ops.cpp static declines so elision only happens where sparse FA will engage
