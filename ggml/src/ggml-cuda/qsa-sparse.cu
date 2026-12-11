@@ -21,6 +21,8 @@
 #include <cstdlib>
 #include <cstdio>
 #include <type_traits>
+#include <mutex>
+#include <vector>
 
 // ---------------------------------------------------------------------------------------------
 // env
@@ -76,6 +78,49 @@ static int qsa_w23c_min_cells() {
 static bool qsa_debug() {
     static const bool v = qsa_env_int("GGML_CUDA_QSA_SPARSE_DEBUG", 0) != 0;
     return v;
+}
+
+// GGML_HIP_QSA_TOPK_DUMP is the append-only binary output path. Use with graphs disabled.
+static void qsa_top_k_dump(ggml_backend_cuda_context & ctx, const ggml_tensor * tk, const int n_kv) {
+    static const char * path = getenv("GGML_HIP_QSA_TOPK_DUMP");
+    if (path == nullptr || path[0] == '\0') {
+        return;
+    }
+    static std::mutex mutex;
+    const std::lock_guard<std::mutex> lock(mutex);
+    static int32_t calls = 0;
+    static size_t bytes = 0;
+    const size_t record_bytes = (3 + (size_t) tk->ne[0])*sizeof(int32_t);
+    if (calls >= 512 || record_bytes > 5000000 - bytes) {
+        return;
+    }
+    cudaStreamCaptureStatus capture;
+    CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &capture));
+    if (capture != cudaStreamCaptureStatusNone
+#ifdef USE_CUDA_GRAPH
+        || ctx.any_cuda_graph_enabled()
+#endif
+    ) {
+        GGML_ABORT("GGML_HIP_QSA_TOPK_DUMP requires GGML_CUDA_DISABLE_GRAPHS=1");
+    }
+    std::vector<int32_t> record(3 + tk->ne[0]);
+    record[0] = calls;
+    record[1] = n_kv;
+    record[2] = (int32_t) tk->ne[0];
+    CUDA_CHECK(cudaMemcpyAsync(record.data() + 3, tk->data, tk->ne[0]*sizeof(int32_t),
+                               cudaMemcpyDeviceToHost, ctx.stream()));
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+    FILE * file = fopen(path, "ab");
+    if (file == nullptr) {
+        GGML_ABORT("cannot open GGML_HIP_QSA_TOPK_DUMP output: %s", path);
+    }
+    const bool written = fwrite(record.data(), 1, record_bytes, file) == record_bytes;
+    const int closed = fclose(file);
+    if (!written || closed != 0) {
+        GGML_ABORT("cannot append GGML_HIP_QSA_TOPK_DUMP output: %s", path);
+    }
+    ++calls;
+    bytes += record_bytes;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1590,6 +1635,9 @@ bool ggml_cuda_qsa_sparse_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     bool ok;
     if (G != 1 && G != 2 && G != 4 && G != 8 && G != 12 && G != 16) {
         qsa_reject(dst, "unsupported GQA group size"); return false;
+    }
+    if (n_tps == 1 && n_stream == 1) {
+        qsa_top_k_dump(ctx, tk, (int) n_kv);
     }
     if (k->type == GGML_TYPE_F16) {
         ok = qsa_dispatch_g<256, GGML_TYPE_F16, GGML_TYPE_F16>(ctx, p, G, n_chunks);
