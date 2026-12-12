@@ -1742,6 +1742,18 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     const int64_t ne_dst = ggml_nelements(dst);
     cudaStream_t main_stream = ctx.stream();
     CUBLAS_CHECK(cublasSetStream(ctx.cublas_handle(), main_stream));
+#if defined(GGML_USE_HIP)
+    {
+        // deterministic rocBLAS GEMMs: forbid atomics (default ON; GGML_HIP_NO_ATOMICS=0 opts out). Set once per handle.
+        static const bool no_atomics = [] { const char * v = getenv("GGML_HIP_NO_ATOMICS"); return v == nullptr || atoi(v) != 0; }();
+        static thread_local cublasHandle_t last_handle = nullptr;
+        cublasHandle_t h = ctx.cublas_handle();
+        if (no_atomics && h != last_handle) {
+            CUBLAS_CHECK(hipblasSetAtomicsMode(h, HIPBLAS_ATOMICS_NOT_ALLOWED));
+            last_handle = h;
+        }
+    }
+#endif // defined(GGML_USE_HIP)
 
     const size_t src0_ts = ggml_type_size(src0->type);
     GGML_ASSERT(nb00 == src0_ts);

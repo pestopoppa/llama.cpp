@@ -64,6 +64,13 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             kv_size, n_seq_max, n_pad, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, "idx_");
     }()) {
+    // [TAG_QSA_MULTI_SEQ_IDXK] several sequences per stream: log the indexer K writes for the multi-sequence map
+    if (mem_idx && unified && n_seq_max > 1 && llama_qsa_multi_seq_idxk_cache_enabled()) {
+        qsa_ms_obs = std::make_unique<qsa_ms_observer>();
+        qsa_ms_obs->log = &qsa_ms_log;
+        mem_idx->set_write_observer(qsa_ms_obs.get());
+    }
+
     // [TAG_QSA_IDXK_CACHE] default ON; LLAMA_QSA_IDXK_CACHE=0 disables
     const char * e = getenv("LLAMA_QSA_IDXK_CACHE");
     const bool on = (e == nullptr || e[0] == 0) ? true : (atoi(e) != 0);
@@ -88,8 +95,9 @@ void llama_memory_hybrid_idx::idxk_init(const llama_model & model, bool unified,
     if (hp.no_alloc) {
         return fail("model tensors are not allocated");
     }
-    if (unified && n_seq_max > 1) {
-        return fail("unified KV with several sequences per stream");
+    // [TAG_QSA_MULTI_SEQ_IDXK] rows keyed on position alone would mix the sequences of a shared stream
+    if (unified && n_seq_max > 1 && !qsa_ms_enabled()) {
+        return fail("unified KV with several sequences per stream (LLAMA_QSA_MULTI_SEQ_IDXK_CACHE=0)");
     }
 
     // the meta device of LLAMA_SPLIT_MODE_TENSOR has no backend reg, so look at the devices that it wraps
@@ -192,6 +200,59 @@ void llama_memory_hybrid_idx::idxk_reset() {
     ++qsa_input_epoch;
     if (idxk) {
         idxk->reset_all();
+    }
+    qsa_ms_reset();
+}
+
+llama_memory_hybrid_idx::~llama_memory_hybrid_idx() {
+    if (mem_idx && qsa_ms_obs) {
+        mem_idx->set_write_observer(nullptr);
+    }
+}
+
+// [TAG_QSA_MULTI_SEQ_IDXK]
+void llama_memory_hybrid_idx::qsa_ms_reset() {
+    for (auto & it : qsa_ms) {
+        it.second.reset();
+    }
+}
+
+void llama_memory_hybrid_idx::qsa_ms_meta() {
+    ++qsa_ms_log.meta;
+}
+
+const llama_qsa_ms_cache & llama_memory_hybrid_idx::qsa_ms_update(uint32_t ratio, uint32_t n_kv, const llama_ubatch & ub) const {
+    GGML_ASSERT(qsa_ms_enabled() && ub.n_tokens > 0);
+
+    std::vector<llama_seq_id> q_seq(ub.n_tokens);
+    for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+        q_seq[i] = ub.seq_id[i][0];
+    }
+
+    auto & c = qsa_ms[ratio];
+    c.update(mem_idx->get_cells(ub.seq_id[0][0]), qsa_ms_log, ratio, n_kv, q_seq,
+            std::vector<llama_pos>(ub.pos, ub.pos + ub.n_tokens), ub.parent != nullptr);
+
+    uint64_t g = qsa_ms_log.gen;
+    for (const auto & it : qsa_ms) {
+        g = std::min(g, it.second.need());
+    }
+    qsa_ms_log.trim(g);
+
+    return c;
+}
+
+void llama_memory_hybrid_idx::qsa_ms_commit(uint32_t ratio, uint64_t build) const {
+    auto it = qsa_ms.find(ratio);
+    if (it != qsa_ms.end()) {
+        it->second.commit(build);
+    }
+}
+
+void llama_memory_hybrid_idx::qsa_ms_drop_rows(uint32_t ratio) const {
+    auto it = qsa_ms.find(ratio);
+    if (it != qsa_ms.end()) {
+        it->second.drop_rows();
     }
 }
 
@@ -302,6 +363,7 @@ void llama_memory_hybrid_idx::clear(bool data) {
 
 bool llama_memory_hybrid_idx::tree_accept(llama_seq_id seq_id, const int32_t * cols, int32_t n_cols) {
     ++qsa_input_epoch;
+    qsa_ms_meta();   // [TAG_QSA_MULTI_SEQ_IDXK] drops cells, writes no K
     // [TAG_QSA_IDXK_CACHE] invalidate cached pooled blocks overlapping the accepted/dropped tree tail
     if (idxk && mem_idx) {
         const uint32_t  strm  = mem_idx->get_seq_stream(seq_id);
@@ -322,6 +384,7 @@ bool llama_memory_hybrid_idx::tree_accept(llama_seq_id seq_id, const int32_t * c
 
 bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     ++qsa_input_epoch;
+    qsa_ms_meta();   // [TAG_QSA_MULTI_SEQ_IDXK] drops cells, writes no K: kept blocks are matched on their cells again
     // [TAG_QSA_IDXK_CACHE] before the removal, and even if it is refused: a rollback then re-decodes
     // these positions, possibly into the same cells with other tokens
     if (idxk) {
@@ -341,7 +404,16 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
 }
 
 void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
-    idxk_reset();   // [TAG_QSA_IDXK_CACHE] rare: forget everything
+    // [TAG_QSA_IDXK_CACHE] rare: forget every position-keyed row
+    ++qsa_input_epoch;
+    if (idxk) {
+        idxk->reset_all();
+    }
+    if (mem_idx && mem_idx->get_n_stream() == 1) {
+        qsa_ms_meta();   // [TAG_QSA_MULTI_SEQ_IDXK] one stream: seq_cp only adds sequences to cells, no K moves
+    } else {
+        qsa_ms_reset();
+    }
 
     llama_memory_hybrid::seq_cp(seq_id_src, seq_id_dst, p0, p1);
 
@@ -527,6 +599,10 @@ bool llama_memory_hybrid_idx_context::next() {
             if (!pl.on || !pl.batch || nl == st->n_layers.end() || pl.n_written != nl->second) {
                 continue;
             }
+            if (pl.multi) {
+                mem->qsa_ms_commit(it.first, pl.ms_build);   // [TAG_QSA_MULTI_SEQ_IDXK]
+                continue;
+            }
             auto & vs = st->state.at(it.first);
             for (size_t s = 0; s < pl.dense_ns.size(); ++s) {
                 vs.at(pl.streams.at(s)).commit_dense(pl.dense_ns[s], (llama_pos) pl.dense_ns[s] - 1);
@@ -621,9 +697,11 @@ const llama_memory_hybrid_idx_context::idxk_plan & llama_memory_hybrid_idx_conte
     if (idxk_batch && short_skip_enabled && n_kv <= mem->get_indexer_top_k()) {
         return pl;
     }
-    // [TAG_QSA_MULTI_SEQ] the rows are keyed on position alone
-    if (idxk_batch && mem->get_mem_idx()->get_n_stream() == 1 && get_ubatch().n_tokens > 0 &&
-            llama_qsa_multi_seq(kvc->get_cells(get_ubatch().seq_id[0][0]))) {
+    // [TAG_QSA_MULTI_SEQ] the position-keyed rows cannot hold a stream shared by several sequences
+    // [TAG_QSA_MULTI_SEQ_IDXK] the multi-sequence layout can, unless LLAMA_QSA_MULTI_SEQ_IDXK_CACHE=0 (tree batches: off)
+    const bool multi = idxk_batch && mem->get_mem_idx()->get_n_stream() == 1 && get_ubatch().n_tokens > 0 &&
+            llama_qsa_multi_seq(kvc->get_cells(get_ubatch().seq_id[0][0]));
+    if (multi && (!mem->qsa_ms_enabled() || get_ubatch().parent != nullptr)) {
         return pl;
     }
     const uint32_t n_blocks = (n_kv + r - 1)/r;
@@ -645,9 +723,27 @@ const llama_memory_hybrid_idx_context::idxk_plan & llama_memory_hybrid_idx_conte
 
     if (!idxk_batch) {
         // the reservation graph: recompute everything, the worst case, and commit nothing
+        mem->qsa_ms_drop_rows(ratio);
         pl.on = true;
         return pl;
     }
+
+    if (multi) {
+        // [TAG_QSA_MULTI_SEQ_IDXK] rows [0, n_valid) of the canonical layout are exact; the position-keyed ones go
+        const auto & ms = mem->qsa_ms_update(ratio, n_kv, get_ubatch());
+        if (ms.spill || ns != 1 || ms.map.n_blocks != n_blocks) {
+            pl.streams.clear();
+            return pl;
+        }
+        st->state.at(ratio).at(pl.streams[0]).reset();
+        pl.multi    = true;
+        pl.ms_build = ms.build;
+        pl.c        = llama_qsa_idxk_split(ms.n_valid, n_blocks, 64);
+        pl.batch    = true;
+        pl.on       = true;
+        return pl;
+    }
+    mem->qsa_ms_drop_rows(ratio);   // [TAG_QSA_MULTI_SEQ_IDXK] the step below writes rows by position
 
     const llama_ubatch & ub = get_ubatch();
     if (ub.n_tokens == 0 || ub.n_tokens % ns != 0) {
@@ -894,8 +990,9 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
     }
 
     if (multi_seq) {
-        // the key cache and the split input it allows are off here, see get_idxk_plan
-        GGML_ASSERT(n_ns == 1 && blk0 == 0 && bc0 == 0 && n_pb == n_blocks);
+        // [TAG_QSA_MULTI_SEQ_IDXK] with the cache, blocks [blk0, n_blocks) are recomputed (get_idxk_plan); without it, all
+        GGML_ASSERT(n_ns == 1 && (bc0 == 0 || bc0 == (int64_t) blk0) && n_pb == n_blocks - (int64_t) blk0);
+        GGML_ASSERT(blk0 == 0 || mem->qsa_ms_enabled());
 
         const auto & cells = mem->get_mem_idx()->get_cells(ubatch->seq_id[0][0]);
 
@@ -904,18 +1001,23 @@ void llama_memory_hybrid_idx_context::set_input_qsa(
             q_seq[i] = ubatch->seq_id[i][0];
         }
 
-        llama_qsa_seq_map map;
-        map.build(cells, ratio, (uint32_t) n_kv, q_seq,
-                std::vector<llama_pos>(ubatch->pos, ubatch->pos + n_tokens), ubatch->parent != nullptr);
+        llama_qsa_seq_map built;
+        if (!mem->qsa_ms_enabled()) {
+            built.build(cells, ratio, (uint32_t) n_kv, q_seq,
+                    std::vector<llama_pos>(ubatch->pos, ubatch->pos + n_tokens), ubatch->parent != nullptr);
+        }
+        const llama_qsa_seq_map & map = mem->qsa_ms_enabled() ?
+            mem->qsa_ms_update(ratio, (uint32_t) n_kv, *ubatch).map : built;
+        GGML_ASSERT(map.n_blocks == (uint32_t) n_blocks);
 
         if (dst_cell_blk) {
             std::copy(map.cell_blk.begin(), map.cell_blk.end(), dst_cell_blk);
         }
         if (dst_blk_cells) {
-            std::copy(map.blk_cells.begin(), map.blk_cells.end(), dst_blk_cells);
+            std::copy(map.blk_cells.begin() + bc0*r, map.blk_cells.end(), dst_blk_cells);
         }
         for (int64_t sec = 0; dst_blk_pos && sec < 4; ++sec) {
-            std::copy(map.blk_pos.begin(), map.blk_pos.end(), dst_blk_pos + sec*n_blocks);
+            std::copy(map.blk_pos.begin() + blk0, map.blk_pos.end(), dst_blk_pos + sec*n_pb);
         }
         for (int64_t i = 0; dst_bias && i < n_tokens; ++i) {
             const size_t    k    = map.seq_index(q_seq[i]);

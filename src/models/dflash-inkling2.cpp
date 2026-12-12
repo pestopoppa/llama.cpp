@@ -577,7 +577,11 @@ llama_model_dflash::graph_inkling2::graph_inkling2(const llama_model & model, co
         f_rnn = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens), 0.0f);
     }
 
-    auto * ids     = ggml_cont_1d(ctx0, ggml_view_2d(ctx0, tokens, 1, nb, block * tokens->nb[0], 0), nb);
+    // Anchor ids: strided 1D view over every block-th token (no ggml_cont_1d copy node). GET_ROWS on
+    // CPU and CUDA/HIP reads src1 through nb10, so a non-contiguous index tensor is supported.
+    auto * ids     = ggml_view_1d(ctx0, tokens, nb, 0);
+    ids->nb[0] = block * tokens->nb[0];
+    ids->nb[1] = ids->nb[2] = ids->nb[3] = nb * ids->nb[0];
     auto * anchors = ggml_get_rows(ctx0, target->tok_embd, ids);
     anchors = ggml_mul(ctx0,
             ggml_rms_norm(ctx0, anchors, model.tok_norm ? hparams.f_norm_rms_eps : target->hparams.f_norm_rms_eps),

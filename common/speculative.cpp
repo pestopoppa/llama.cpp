@@ -1454,6 +1454,22 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     int64_t tgt_sync_skip_0   = 0;
     size_t  n_process_calls   = 0;
     size_t  n_draft_cycles    = 0;
+    // LLAMA_DSPARK_PROFILE=1: mean ms per phase every 32 draft cycles on stderr (default off, no timing calls)
+    const bool prof_on = [] {
+        const char * e = getenv("LLAMA_DSPARK_PROFILE");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    const bool dspark41_dev_argmax = [] {
+        const char * e = getenv("LLAMA_DSPARK_DEV_ARGMAX");
+        return e != nullptr && e[0] == '1';
+    }();
+    size_t  prof_cycles   = 0;
+    double  prof_inject   = 0.0;
+    double  prof_noise    = 0.0;
+    double  prof_select   = 0.0;
+    double  prof_other    = 0.0;
+    double  prof_cur_noise = 0.0;
+    int64_t prof_sel_t0    = 0;
     int32_t selector_top_k = 0;
     bool    selector_on_gpu = false;
     // Q8-SERVED-DEV-SELECT-1 / Q8-SERVED-IDLE-1: greedy selector chain runs on device (default auto=ON when
@@ -1960,6 +1976,39 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     }
 
     bool process(const llama_batch & batch_in) override {
+        if (!prof_on) {
+            return process_impl(batch_in);
+        }
+        const int64_t t0 = ggml_time_us();
+        const bool ok = process_impl(batch_in);
+        prof_inject += (double) (ggml_time_us() - t0) / 1000.0;
+        return ok;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        if (!prof_on) {
+            draft_impl(dparams);
+            return;
+        }
+        prof_cur_noise = 0.0;
+        prof_sel_t0    = 0;
+        const int64_t t0 = ggml_time_us();
+        draft_impl(dparams);
+        const int64_t t1 = ggml_time_us();
+        const double total  = (double) (t1 - t0) / 1000.0;
+        const double select = prof_sel_t0 ? (double) (t1 - prof_sel_t0) / 1000.0 : 0.0;
+        prof_noise  += prof_cur_noise;
+        prof_select += select;
+        prof_other  += total - prof_cur_noise - select;
+        if (++prof_cycles % 32 == 0) {
+            const double n = 32.0;
+            fprintf(stderr, "[dspark-prof] cycles=%zu inject_ms=%.3f noise_ms=%.3f select_ms=%.3f other_ms=%.3f\n",
+                    prof_cycles, prof_inject / n, prof_noise / n, prof_select / n, prof_other / n);
+            prof_inject = prof_noise = prof_select = prof_other = 0.0;
+        }
+    }
+
+    bool process_impl(const llama_batch & batch_in) {
         if (batch_in.n_tokens <= 0) {
             return true;
         }
@@ -2418,7 +2467,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         return true;
     }
 
-    void draft(common_speculative_draft_params_vec & dparams) override {
+    void draft_impl(common_speculative_draft_params_vec & dparams) {
         if (is_inkling2_dspark) {
             draft_inkling2_dspark(dparams);
             return;
@@ -2488,10 +2537,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
 
         // decode all sequence's noise block in a single batch
+        const int64_t prof_t_n0 = prof_on ? ggml_time_us() : 0;
         int ret = llama_decode(ctx_dft, batch);
         if (ret != 0) {
             LOG_WRN("%s: llama_decode returned %d\n", __func__, ret);
             return;
+        }
+        if (prof_on) {
+            prof_sel_t0    = ggml_time_us();
+            prof_cur_noise = (double) (prof_sel_t0 - prof_t_n0) / 1000.0;
         }
 
         // P6 (DF2-SINGLE-SYNC-RING-1): synchronize ctx_dft ONCE for all drafting sequences
@@ -2735,6 +2789,17 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         // proposed) is not polluted by positions that were never proposed.
                         record_trunc_at((size_t) i);
                         break;
+                    }
+
+                    // R3 (LLAMA_DSPARK_DEV_ARGMAX=1, default off): device argmax, NULL falls through to host paths
+                    if (dspark41_dev_argmax && is_dspark41 && p_min_eff <= 0.0f) {
+                        const llama_token dev_id = llama_get_argmax_ith(ctx_dft, idx);
+                        if (dev_id != LLAMA_TOKEN_NULL) {
+                            common_sampler_accept(smpl, dev_id, true);
+                            result.push_back(dev_id);
+                            if (dp.result_p) { dp.result_p->push_back(conf ? conf[(size_t) idx * n_embd_dec] : 1.0f); }
+                            continue;
+                        }
                     }
 
                     // OPT-55 (LLAMA_DSPARK_HOST_ARGMAX=1): unique-max SIMD scan == chain's data[0];
@@ -4517,6 +4582,10 @@ common_speculative_init_result::common_speculative_init_result(
         params_dft.model                 = params.speculative.draft.mparams;
         params_dft.n_gpu_layers          = params.speculative.draft.n_gpu_layers;
         params_dft.tensor_buft_overrides = params.speculative.draft.tensor_buft_overrides;
+        if (params_dft.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+            // the drafter must never create a Meta tensor-split device; --device-draft is still honoured
+            params_dft.split_mode = LLAMA_SPLIT_MODE_LAYER;
+        }
         if (params.speculative.draft.cpuparams.n_threads > 0) {
             params_dft.cpuparams.n_threads       = params.speculative.draft.cpuparams.n_threads;
             params_dft.cpuparams_batch.n_threads = params.speculative.draft.cpuparams_batch.n_threads;
