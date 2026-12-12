@@ -3415,8 +3415,31 @@ bool llama_kv_cache::get_kv_rows(const llama_ubatch & ubatch, uint32_t n_kv, std
     }
 
     const int64_t R = GGML_PAD((int64_t) std::max<size_t>(n_max, 1), 256);
-    if (R >= (int64_t) n_kv) {
-        return false; // nothing to save over the dense K/V view
+    if (R > (int64_t) n_kv) {
+        return false;
+    }
+    if (R == (int64_t) n_kv) {
+        if (n_tokens/S <= 1) {
+            return false;
+        }
+        static const bool compact_holes = [] {
+            const char * env = std::getenv("LLAMA_KV_FA_ROWS_COMPACT_HOLES");
+            return env == nullptr || std::atoi(env) != 0;
+        }();
+        if (!compact_holes) {
+            return false;
+        }
+        // Removing holes can restore a causal prefix for CK even without reducing the padded size.
+        bool has_holes = false;
+        for (const auto & l : lists) {
+            if (!l.empty() && (size_t) l.back() + 1 > l.size()) {
+                has_holes = true;
+                break;
+            }
+        }
+        if (!has_holes) {
+            return false;
+        }
     }
 
     rows.assign(R*S, -1);
