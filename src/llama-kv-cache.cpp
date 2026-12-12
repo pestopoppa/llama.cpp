@@ -4671,9 +4671,10 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
                 add_cell = add_cell && cells.pos_get(i) <= state_write_pos_cap;
             }
 
-            // check the cell is not SWA-masked
+            // check the cell is not SWA-masked (respect state_write_pos_cap so capped SWA snapshot matches classic n-4 cut)
             if (add_cell && seq_id != -1) {
-                const bool is_masked = llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id));
+                const llama_pos swa_pos_max = state_write_pos_cap >= 0 ? std::min(cells.seq_pos_max(seq_id), state_write_pos_cap) : cells.seq_pos_max(seq_id);
+                const bool is_masked = llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), swa_pos_max);
 
                 add_cell = !is_masked;
             }
