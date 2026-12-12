@@ -392,7 +392,7 @@ llama_kv_cache::llama_kv_cache(
                 const auto & layer_share = other->layers[other->map_layer_ids[il_share]];
 
                 LLAMA_LOG_WARN("%s: layer %3d: sharing with layer %d. k = %p, v = %p\n", __func__, il, il_share,
-                        layer_share.k->data, layer_share.v->data);
+                        layer_share.k->data, layer_share.v ? layer_share.v->data : nullptr);
 
                 map_layer_ids[il] = layers.size();
 
@@ -440,7 +440,7 @@ llama_kv_cache::llama_kv_cache(
         }
 
         const bool has_k = true;
-        const bool has_v = !is_mla;
+        const bool has_v = !is_mla && n_embd_v_gqa > 0;
 
         ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
         ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
@@ -1948,7 +1948,7 @@ ggml_type llama_kv_cache::type_k() const {
 }
 
 ggml_type llama_kv_cache::type_v() const {
-    return layers[0].v->type;
+    return layers[0].v ? layers[0].v->type : layers[0].k->type;
 }
 
 ggml_tensor * llama_kv_cache::get_k_layer_raw(int32_t il) const {

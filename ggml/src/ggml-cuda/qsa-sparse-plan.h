@@ -103,6 +103,15 @@ static inline bool ggml_qsa_h12_match_mask(
         if (why_out) *why_out = "no mask";
         return false;
     }
+    // [TAG_QSA_DIRECT_SPARSE] direct mode: the graph skipped the FILL/SET_ROWS/ADD chain; FA reads the base mask as src[3]==src[6]
+    if (fa->src[5] != nullptr && fa->src[6] != nullptr && mask == fa->src[6] &&
+            fa->op_params[GGML_FLASH_ATTN_EXT_OP_PARAM_N_KV_MAX] == fa->src[5]->ne[0] &&
+            fa->src[5]->type == GGML_TYPE_I32 && mask->type == GGML_TYPE_F16) {
+        m.top_k           = fa->src[5];
+        m.mask            = fa->src[6];
+        m.fused_topk_mask = false;
+        return true;
+    }
     const ggml_tensor * root = ggml_qsa_h12_strip_views_cpy(mask);
     if (!root) {
         if (why_out) *why_out = "empty mask chain";

@@ -1125,6 +1125,88 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
             ext_factor, attn_factor, beta_fast, beta_slow);
     cb(q, "indexer_q", il);
 
+    // [TAG_QSA_TOPK_CHUNK] query-chunked indexer: the whole chain from the score GEMM to TOP_K runs per query chunk, so
+    // no [n_kv, n_tps] (or [n_blocks, n_idx_h, n_tps]) intermediate is ever sized for the full ubatch.
+    // Each chunk builds the exact node sequence of the unchunked graph (W33X expand + W34C top_k match per chunk):
+    //   MUL_MAT RESHAPE | RELU PERMUTE CONT SUM_ROWS RESHAPE ADD(bias) PERMUTE CONT GET_ROWS PERMUTE CONT RESHAPE(mask) ADD | TOP_K
+    // the chunk's q/bias views and its F16->F32 mask cast are expanded first, so they stay outside that run.
+    // LLAMA_QSA_TOPK_CHUNK (default 256, 0 = off), LLAMA_QSA_TOPK_CHUNK_MIN_ELEMS (default 64Mi n_kv*n_tps)
+    static const int64_t q_chunk = [] {
+        const char * v = getenv("LLAMA_QSA_TOPK_CHUNK");
+        return v ? (int64_t) atoll(v) : (int64_t) 256;
+    }();
+    static const uint64_t chunk_min_elems = [] {
+        const char * v = getenv("LLAMA_QSA_TOPK_CHUNK_MIN_ELEMS");
+        return v ? (uint64_t) strtoull(v, nullptr, 10) : (64ULL << 20);
+    }();
+    if (q_chunk > 0 && n_tps > q_chunk && (uint64_t) n_kv * (uint64_t) n_tps > chunk_min_elems) {
+        const int64_t width = std::min<int64_t>(n_kv, (int64_t) hparams.indexer_top_k + r - 1);
+
+        ggml_tensor * q3 = ggml_reshape_3d(ctx0, wave2b && ggml_is_contiguous(q) ? q : ggml_cont(ctx0, q),
+                idx_dim, n_idx_h*n_tps, n_stream);
+
+        ggml_tensor * top_k = nullptr;
+        for (int64_t c = 0; c < n_tps; ) {
+            // a short tail joins the previous chunk: every chunk keeps T*S > 32, the W34C top_k shape
+            int64_t len = std::min<int64_t>(q_chunk, n_tps - c);
+            if (n_tps - c - len < 64) {
+                len = n_tps - c;
+            }
+
+            ggml_tensor * qc = ggml_view_3d(ctx0, q3, idx_dim, n_idx_h*len, n_stream,
+                    q3->nb[1], q3->nb[2], c*n_idx_h*q3->nb[1]);
+            if (!ggml_is_contiguous(qc)) {
+                qc = ggml_cont(ctx0, qc);
+            }
+            ggml_build_forward_expand(gf, qc);
+
+            ggml_tensor * bias_c = ggml_view_3d(ctx0, inp->bias, inp->bias->ne[0], len, n_stream,
+                    inp->bias->nb[1], inp->bias->nb[2], c*inp->bias->nb[1]);
+            if (!ggml_is_contiguous(bias_c)) {
+                bias_c = ggml_cont(ctx0, bias_c);
+            }
+            ggml_build_forward_expand(gf, bias_c);
+
+            ggml_tensor * mask_c = nullptr;
+            if (blk_bias) {
+                // only this chunk's rows of the mask, cast F16->F32 per chunk (never a full-ubatch F32 mask)
+                ggml_tensor * mv = ggml_view_3d(ctx0, kq_mask, n_kv, len, n_stream,
+                        kq_mask->nb[1], kq_mask->nb[3], c*kq_mask->nb[1]);
+                mask_c = kq_mask->type == GGML_TYPE_F32 ? ggml_cont(ctx0, mv) : ggml_cast(ctx0, mv, GGML_TYPE_F32);
+                ggml_build_forward_expand(gf, mask_c);
+            }
+
+            ggml_tensor * sc = ggml_mul_mat(ctx0, pooled, qc);
+            sc = ggml_reshape_4d(ctx0, sc, n_blocks, n_idx_h, len, n_stream);
+            sc = ggml_relu(ctx0, sc);
+            sc = ggml_cont(ctx0, ggml_permute(ctx0, sc, 1, 0, 2, 3));
+            sc = ggml_sum_rows(ctx0, sc);
+            sc = ggml_reshape_3d(ctx0, sc, n_blocks, len, n_stream);
+            cb(sc, "indexer_score", il);
+            if (blk_bias) {
+                sc = ggml_add(ctx0, sc, bias_c);
+            }
+
+            ggml_tensor * ex = ggml_get_rows(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, sc, 1, 0, 2, 3)), inp->cell_blk);
+            ex = ggml_cont(ctx0, ggml_permute(ctx0, ex, 1, 0, 2, 3));
+            ex = ggml_add(ctx0, ex, blk_bias ? ggml_reshape_3d(ctx0, mask_c, n_kv, len, n_stream) : bias_c);
+            cb(ex, "indexer_score_tokens", il);
+
+            ggml_tensor * tk = ggml_top_k(ctx0, ex, width);
+            if (!wave2b) tk = ggml_cont(ctx0, tk);
+            // expand per chunk so ggml_gallocr frees this chunk's mask_c/sc/ex before the next chunk allocates
+            ggml_build_forward_expand(gf, tk);
+            top_k = top_k ? ggml_concat(ctx0, top_k, tk, 1) : tk;
+            ggml_build_forward_expand(gf, top_k);
+
+            c += len;
+        }
+
+        top_k = ggml_reshape_4d(ctx0, top_k, width, n_tps, 1, n_stream);
+        cb(top_k, "indexer_top_k", il);
+        return top_k;
+    }
+
     // rectify each head dot product before the sum, as in the DeepSeek lightning indexer
     // mul_mat matches ne[2], so the queries of stream s only meet the blocks of stream s
     ggml_tensor * score = ggml_mul_mat(ctx0, pooled,
@@ -1223,7 +1305,24 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
     ggml_tensor * top_k_3d = nullptr;
     ggml_tensor * kq_mask_top_k = kq_mask;
-    if (top_k) {
+    // [TAG_QSA_DIRECT_SPARSE] big-prefill GPU layers: the fused qsa-sparse kernel reads only src[5]=top_k and src[6]=base mask,
+    // so do not build FILL(-inf)->SET_ROWS->ADD at all (gallocr would reserve a dead [n_kv,n_tps] F16 mask x2).
+    // FA gets the base mask as src[3] (== src[6]) and op_params[4]=n_kv_max=width; the CUDA backend aborts if it cannot fuse.
+    static const bool direct_on = [] { const char * v = getenv("LLAMA_QSA_DIRECT_SPARSE"); return !v || atoi(v) != 0; }();
+    static const uint64_t direct_min = [] {
+        const char * v = getenv("LLAMA_QSA_DIRECT_SPARSE_MIN_ELEMS");
+        return v ? (uint64_t) strtoull(v, nullptr, 10) : (64ULL << 20);
+    }();
+    bool direct = false;
+    if (top_k && direct_on && cparams.flash_attn && kq_mask && kq_mask->type == GGML_TYPE_F16 && top_k->type == GGML_TYPE_I32 &&
+        model.dev_layer(il) && ggml_backend_dev_type(model.dev_layer(il)) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+        kq_mask->ne[0] >= 8*top_k->ne[0] && top_k->ne[0] < kq_mask->ne[0] &&
+        (uint64_t) kq_mask->ne[0] * (uint64_t) top_k->ne[1] > direct_min) {
+        direct = true;
+        top_k_3d = ggml_view_4d(ctx0, top_k, top_k->ne[0], top_k->ne[1], top_k->ne[3], 1, top_k->nb[1], top_k->nb[2], top_k->ne[3]*top_k->nb[3], 0);
+        // the FA is expanded inside build_attn_mha before src[5] is attached, so pull top_k into the graph here
+        ggml_build_forward_expand(gf, top_k_3d);
+    } else if (top_k) {
         // prepare new kq mask - starts filled with -INFINITY
         ggml_tensor * kq_mask_all = ggml_fill(ctx0, kq_mask, -INFINITY);
 
@@ -1271,6 +1370,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         if (fa && fa->op == GGML_OP_FLASH_ATTN_EXT && fa->src[5] == nullptr && fa->src[6] == nullptr) {
             fa->src[5] = top_k_3d;
             fa->src[6] = kq_mask;
+            if (direct) {
+                fa->op_params[GGML_FLASH_ATTN_EXT_OP_PARAM_N_KV_MAX] = (int32_t) top_k_3d->ne[0];
+            }
         }
     }
     cb(cur, "kqv_out", il);

@@ -1546,7 +1546,11 @@ static bool qsa_dispatch_g(ggml_backend_cuda_context & ctx, const qsa_params & p
 }
 
 bool ggml_cuda_qsa_sparse_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    // [TAG_QSA_DIRECT_SPARSE] direct graphs carry no -inf top-k mask: the dense fallback would be silently wrong
+    const bool direct = dst->op == GGML_OP_FLASH_ATTN_EXT && dst->src[6] && dst->src[3] == dst->src[6] &&
+        dst->src[5] && dst->op_params[GGML_FLASH_ATTN_EXT_OP_PARAM_N_KV_MAX] == dst->src[5]->ne[0];
     if (!qsa_enabled()) {
+        if (direct) GGML_ABORT("QSA direct-sparse graph but qsa sparse is disabled (set LLAMA_QSA_DIRECT_SPARSE=0)");
         return false;
     }
 
@@ -1566,6 +1570,7 @@ bool ggml_cuda_qsa_sparse_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         return false;
     }
     if (plan.status != GGML_QSA_H12_FUSE) {
+        if (direct) GGML_ABORT("QSA direct-sparse graph cannot fuse at %s: %s (set LLAMA_QSA_DIRECT_SPARSE=0)", dst->name, plan.why ? plan.why : "?");
         if (plan.why) {
             qsa_reject(dst, plan.why);
         }
