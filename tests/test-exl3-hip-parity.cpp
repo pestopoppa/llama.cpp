@@ -19,6 +19,7 @@
 
 static const int    KD = 256, ND = 256, E = 4, NU = 2;
 static const double THRESH = 3e-3;
+static const double FUSED_THRESH = 2e-5;
 static const double ORACLE_THRESH = 5e-4;
 
 static uint16_t f2h(float f) { return ggml_fp32_to_fp16(f); }
@@ -104,7 +105,7 @@ int main() {
                            GGML_TYPE_EXL3_4, GGML_TYPE_EXL3M_4, GGML_TYPE_EXL3_5, GGML_TYPE_EXL3M_5,
                            GGML_TYPE_EXL3_6, GGML_TYPE_EXL3M_6 }) {
         for (bool moe : { false, true }) {
-            for (int M : { 1, 2, 3, 4, 5, 8, 16, 32, 64, 65, 128, 512, 2048 }) {
+            for (int M : { 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 17, 32, 64, 65, 128, 512, 2048 }) {
                 // Exercise fractional-width/window fallback once per format/layout.
                 const int nhw = M == 3 && ggml_exl3_bits(type) == 3 ? 40 : 0;
                 const int window = nhw ? 14 : 16;
@@ -146,7 +147,8 @@ int main() {
                 }
                 const double rl2 = (finite && den > 0) ? std::sqrt(num / den) : INFINITY;
                 const double oracle_rms = (finite && oracle_den > 0) ? std::sqrt(oracle_num / oracle_den) : INFINITY;
-                const bool pass = finite && den > 0 && rl2 <= THRESH && oracle_rms <= ORACLE_THRESH;
+                const double cpu_thresh = moe && M <= 16 && !nhw ? FUSED_THRESH : THRESH;
+                const bool pass = finite && den > 0 && rl2 <= cpu_thresh && oracle_rms <= ORACLE_THRESH;
                 n_case++; n_fail += !pass;
                 std::printf("%-8s %-11s M=%-3d native=%d svh=%d nhw=%d window=%d max_abs=%.6e rel_l2=%.6e oracle_rel_rms=%.6e %s\n", ggml_type_name(type),
                             moe ? "MUL_MAT_ID" : "MUL_MAT", M, native, has_svh, nhw, window, max_abs, rl2, oracle_rms, pass ? "PASS" : "FAIL");

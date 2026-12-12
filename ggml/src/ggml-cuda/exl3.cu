@@ -350,7 +350,8 @@ __global__ __launch_bounds__(64) void stage1_xhat(const float* __restrict__ x, c
     unsigned i0 = blk * 128 + l, i1 = i0 + 64;
     float v0 = x[size_t(m) * Kin + i0] * __half2float(suh[i0]), v1 = x[size_t(m) * Kin + i1] * __half2float(suh[i1]);
     fwht128(v0, v1, l);
-    _Float16 h0 = (_Float16)(v0 * (HNORM * 256.f)), h1 = (_Float16)(v1 * (HNORM * 256.f));
+    // Round before scaling so FP16 subnormals agree with the oracle.
+    _Float16 h0 = (_Float16)(half_round(v0 * HNORM) * 256.f), h1 = (_Float16)(half_round(v1 * HNORM) * 256.f);
     for (int q = 0; q < 2; ++q) {
         unsigned i = q ? i1 : i0; _Float16 h = q ? h1 : h0;
         unsigned kb = i >> 4, t = (i & 15) >> 1, e = i & 1;
@@ -678,63 +679,85 @@ __device__ __forceinline__ void local_kblock(const uint32_t* S, const uint32_t* 
 }
 
 
-template<int K,int CB,int M,int NW=8> __global__ __launch_bounds__(NW*64) void moe_small(Moe A) {
- unsigned first=blockIdx.y,l=threadIdx.x&63,w=threadIdx.x>>6;
- int e=__builtin_amdgcn_readfirstlane(expert_at(A,first));
- if(e<0){if(threadIdx.x<128)A.y[size_t(first)*A.N+blockIdx.x*128+threadIdx.x]=0;return;}
- unsigned rank=0;
- for(unsigned s=0;s<first;++s)rank+=expert_at(A,s)==e;
- if(rank%M)return;
- __shared__ unsigned slots[M];
- unsigned n=0;
- for(unsigned s=first;s<A.rows && n<M;++s)if(expert_at(A,s)==e){if(threadIdx.x==0)slots[n]=s;++n;}
- __syncthreads();
- unsigned KI=A.Kin;
- __shared__ union {uint32_t x[NW*64*M/2];float red[NW][M][2][64];} sh;
- uint16_t* hx=reinterpret_cast<uint16_t*>(sh.x);
- float acc[M][2];
- #pragma unroll
- for(int m=0;m<M;++m)acc[m][0]=acc[m][1]=0;
- unsigned t=l>>3,p=l&7,og=blockIdx.x;
- for(unsigned cb=0;cb<KI/64;cb+=NW){
-  for(unsigned job=w;job<M*(NW/2);job+=NW){
-   unsigned m=job/(NW/2),i=(job%(NW/2))*128+l,gi=cb*64+i;float a=0,b=0;
-   if(m<n&&gi<KI){size_t tok=input_row(A,__builtin_amdgcn_readfirstlane(slots[m]));
-    a=A.x[size_t(tok)*KI+gi]*__half2float(A.su[size_t(e)*KI+gi]);
-    b=A.x[size_t(tok)*KI+gi+64]*__half2float(A.su[size_t(e)*KI+gi+64]);}
-   fwht128(a,b,l);
-   hx[(size_t(i/16)*M+m)*16+i%16]=__builtin_bit_cast(uint16_t,_Float16(a*(HNORM*256.f)));
-   hx[(size_t((i+64)/16)*M+m)*16+i%16]=__builtin_bit_cast(uint16_t,_Float16(b*(HNORM*256.f)));
+template <int K, int CB, int M, int O = 0>
+__device__ __forceinline__ void local_kblock_f32(const uint32_t* S, const float* xk, float (&acc)[M][2]) {
+    if constexpr (O < 32) {
+        constexpr int sel = (O >> 2) & 1, t = (O >> 3) + 4 * ((O >> 1) & 1);
+        h2 w = decode_pair<CB, 0>(umul_state<K, O>(S, code_lo<CB>(), code_hi<CB>()),
+                                 umul_state<K, O + 1>(S, code_lo<CB>(), code_hi<CB>()));
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            acc[m][sel] = fmaf(float(w[0]), xk[m * 16 + 2 * t], acc[m][sel]);
+            acc[m][sel] = fmaf(float(w[1]), xk[m * 16 + 2 * t + 1], acc[m][sel]);
+        }
+        local_kblock_f32<K, CB, M, O + 2>(S, xk, acc);
+    }
+}
+template<int K,int CB> __global__ __launch_bounds__(256) void moe_small(Moe A) {
+ const unsigned slot=blockIdx.y,l=threadIdx.x&63,w=threadIdx.x>>6,og=blockIdx.x;
+ const int e=__builtin_amdgcn_readfirstlane(expert_at(A,slot));
+ if(e<0){if(threadIdx.x<128)A.y[size_t(slot)*A.N+og*128+threadIdx.x]=0;return;}
+ const size_t tok=input_row(A,slot);
+ __shared__ union {float x[4*64];float red[4][2][64];} sh;
+ float acc[1][2]={{0,0}};
+ const unsigned begin=blockIdx.z*A.cpb,end=min(begin+A.cpb,A.Kin/64);
+ for(unsigned cb=begin;cb<end;cb+=4){
+  if(w<2){
+   unsigned i=w*128+l,gi=cb*64+i;float a=0,b=0;
+   if(gi<A.Kin){
+    a=A.x[tok*A.Kin+gi]*__half2float(A.su[size_t(e)*A.Kin+gi]);
+    b=A.x[tok*A.Kin+gi+64]*__half2float(A.su[size_t(e)*A.Kin+gi+64]);
+   }
+   fwht128(a,b,l);sh.x[i]=a*HNORM;sh.x[i+64]=b*HNORM;
   }
   __syncthreads();
   unsigned c=cb+w;
-  if(c<KI/64){
-   // Bound decoded-weight live ranges across the four K blocks.
+  if(c<end){
    #pragma unroll 1
    for(unsigned u=0;u<4;++u){
-    const uint32_t* ptr=(A.packed+size_t(e)*A.expert_words)+tile_offset(c*4+u,og,t,A.Kin,A.N,A.native)*(8*K)+p*K;
+    const uint32_t* ptr=A.packed+size_t(e)*A.expert_words+
+        tile_offset(c*4+u,og,l>>3,A.Kin,A.N,A.native)*(8*K)+(l&7)*K;
     uint32_t wd[K],S[K+1];
     #pragma unroll
     for(int j=0;j<K;++j)wd[j]=__builtin_nontemporal_load(ptr+j);
-    S[0]=__shfl(wd[K-1],(l&~7u)|((p-1)&7));
+    S[0]=__shfl(wd[K-1],(l&~7u)|((l-1)&7));
     #pragma unroll
     for(int j=0;j<K;++j)S[j+1]=wd[j];
-    local_kblock<K,CB,M,0>(S,sh.x+size_t(w*4+u)*M*8,acc,code_lo<CB>(),code_hi<CB>());
+    local_kblock_f32<K,CB,1>(S,sh.x+(w*4+u)*16,acc);
    }
   }
-  __syncthreads(); // Complete all reads before replacing the slab or reusing the union.
+  __syncthreads();
  }
- #pragma unroll
- for(int m=0;m<M;++m){sh.red[w][m][0][l]=acc[m][0];sh.red[w][m][1][l]=acc[m][1];}
+ sh.red[w][0][l]=acc[0][0];sh.red[w][1][l]=acc[0][1];
  __syncthreads();
- if(w<n){
+ if(w==0){
   unsigned rl=(l/16)*8+l%8,sel=(l%16)/8;float a=0,b=0;
   #pragma unroll
-  for(int q=0;q<NW;++q){a+=sh.red[q][w][sel][rl];b+=sh.red[q][w][sel][rl+32];}
-  a*=1.f/256;b*=1.f/256;fwht128(a,b,l);unsigned col=og*128+l,slot=slots[w];
-  A.y[size_t(slot)*A.N+col]=a*HNORM*output_scale(A,e,col);
-  A.y[size_t(slot)*A.N+col+64]=b*HNORM*output_scale(A,e,col+64);
+  for(unsigned q=0;q<4;++q){a+=sh.red[q][sel][rl];b+=sh.red[q][sel][rl+32];}
+  unsigned col=og*128+l;
+  if(A.nsplit>1){
+   A.ws[(size_t(blockIdx.z)*A.rows+slot)*A.N+col]=a;
+   A.ws[(size_t(blockIdx.z)*A.rows+slot)*A.N+col+64]=b;
+  }else{
+   fwht128(a,b,l);
+   A.y[size_t(slot)*A.N+col]=a*HNORM*output_scale(A,e,col);
+   A.y[size_t(slot)*A.N+col+64]=b*HNORM*output_scale(A,e,col+64);
+  }
  }
+}
+__global__ __launch_bounds__(256) void moe_small_out(Moe A) {
+ unsigned slot=blockIdx.y*4+(threadIdx.x>>6),l=threadIdx.x&63,col=blockIdx.x*128+l;
+ if(slot>=A.rows)return;
+ int e=expert_at(A,slot);float a=0,b=0;
+ if(e>=0){
+  for(unsigned s=0;s<A.nsplit;++s){
+   const float* p=A.ws+(size_t(s)*A.rows+slot)*A.N+col;
+   a+=p[0];b+=p[64];
+  }
+  fwht128(a,b,l);
+  a*=HNORM*output_scale(A,e,col);b*=HNORM*output_scale(A,e,col+64);
+ }
+ A.y[size_t(slot)*A.N+col]=a;A.y[size_t(slot)*A.N+col+64]=b;
 }
 template <int K, int CB, int M, int NW, bool PRELOAD, int SB=0>
 __device__ __forceinline__ void moe_gemv_body(Moe G,unsigned expert) {
@@ -907,7 +930,8 @@ void launch_dense(ggml_backend_cuda_context & ctx, Matrix base, const float * x,
     const unsigned N=base.padded_outputs, Kin=base.padded_inputs;
     const auto stream=ctx.stream();
     ggml_cuda_pool_alloc<uint16_t> xs(ctx.pool(),size_t(rows)*Kin);
-    const unsigned bk=rows<=2?64:32;
+    // Keep wide MCG on MFMA to avoid SGPR spills.
+    const unsigned bk=rows<=8 && !(CB==fast::CB_MCG && K>=5 && rows==8)?64:32;
     const unsigned bm=rows<=16?16:rows<=32?32:rows<=64?64:128;
     const size_t tiles=size_t(N/128)*((rows+bm-1)/bm);
     const unsigned wanted=tiles<208?(208+tiles-1)/tiles:1;
@@ -931,6 +955,12 @@ void launch_dense(ggml_backend_cuda_context & ctx, Matrix base, const float * x,
         switch(rows){
             case 1:fast::stage2_gemv<K,CB,1,false,0><<<grid,256,0,stream>>>(A);break;
             case 2:fast::stage2_gemv<K,CB,2,false,0><<<grid,256,0,stream>>>(A);break;
+            case 3:fast::stage2_gemv<K,CB,3,false,0><<<grid,256,0,stream>>>(A);break;
+            case 4:fast::stage2_gemv<K,CB,4,false,0><<<grid,256,0,stream>>>(A);break;
+            case 5:fast::stage2_gemv<K,CB,5,false,0><<<grid,256,0,stream>>>(A);break;
+            case 6:fast::stage2_gemv<K,CB,6,false,0><<<grid,256,0,stream>>>(A);break;
+            case 7:fast::stage2_gemv<K,CB,7,false,0><<<grid,256,0,stream>>>(A);break;
+            case 8:if constexpr(CB!=fast::CB_MCG || K<5)fast::stage2_gemv<K,CB,8,false,0><<<grid,256,0,stream>>>(A);break;
         }
     }else{
         fast::MA A{base.packed,xs.get(),ws.get(),y,base.svh,N,Kin,rows,cpb,ns,1,cnt.get(),base.native};
@@ -959,9 +989,16 @@ void launch_grouped(ggml_backend_cuda_context & ctx, Matrix base, const float * 
     A.topk=ids->ne[0];A.channels=channels;A.rows=ids->ne[0]*ids->ne[1];
     A.Kin=base.padded_inputs;A.N=base.padded_outputs;A.native=base.native;
     const auto stream=ctx.stream();
-    if(ids->ne[1]<=4){
-        if(ids->ne[1]==1)fast::moe_small<K,CB,1><<<dim3(A.N/128,A.rows),512,0,stream>>>(A);
-        else fast::moe_small<K,CB,4><<<dim3(A.N/128,A.rows),512,0,stream>>>(A);
+    if(ids->ne[1]<=16){
+        const unsigned tiles=(A.N/128)*A.topk;
+        const unsigned wanted=ids->ne[1]==1?(208+tiles-1)/tiles:1;
+        A.cpb=((A.Kin/64+wanted-1)/wanted+3)/4*4;
+        A.nsplit=(A.Kin/64+A.cpb-1)/A.cpb;
+        ggml_cuda_pool_alloc<float> small_ws(ctx.pool());
+        if(A.nsplit>1){small_ws.alloc(size_t(A.nsplit)*A.rows*A.N);A.ws=small_ws.get();}
+        fast::moe_small<K,CB><<<dim3(A.N/128,A.rows,A.nsplit),256,0,stream>>>(A);
+        CUDA_CHECK(cudaGetLastError());
+        if(A.nsplit>1)fast::moe_small_out<<<dim3(A.N/128,(A.rows+3)/4),256,0,stream>>>(A);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
