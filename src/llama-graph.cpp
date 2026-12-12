@@ -2048,8 +2048,13 @@ ggml_tensor * llm_graph_context::build_lora_mm(
         // EXL3: input/output Hadamard vectors ride on the op (src2 = svh [null if out_scales=none], src3 = suh),
         // and packed (n_halfwords << 16) | (window << 8) | codebook | flags rides in op_params[2]
         // (op_params[0] holds GGML_PREC, op_params[1] holds GGML_HINT).
-        const auto it = exl3_aux ? exl3_aux->find(w) : llama_exl3_aux_map::const_iterator();
-        if (!exl3_aux || it == exl3_aux->end()) {
+        const auto * aux = exl3_aux;
+        if ((!aux || aux->find(w) == aux->end()) && cparams.ctx_other) {
+            // DFlash can borrow the target's output projection at graph construction.
+            aux = &llama_get_model(cparams.ctx_other)->exl3_aux;
+        }
+        const auto it = aux ? aux->find(w) : llama_exl3_aux_map::const_iterator();
+        if (!aux || it == aux->end()) {
             GGML_ABORT("EXL3 weight %s has no suh/svh in the model's aux map", w->name);
         }
         res->src[2] = it->second.svh;
