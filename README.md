@@ -1,3 +1,28 @@
+# PestoPoppa Inference Lab — `llama.cpp` Fork (`production-consolidated-v13.1`)
+
+Custom **AMD EPYC 9655 (96C Zen 5 AVX-512, 1.13 TiB DDR5-5600 NPS4) + Dual AMD Instinct MI210 (2× 64 GiB HBM2e, `gfx90a`)** serving fork of [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp).
+
+- **Live Benchmarks & Hardware Matrices:** [pestopoppa.com/amd-ai-lab/](https://pestopoppa.com/amd-ai-lab/)
+- **Active Immutable Release Branch:** [`production-consolidated-v13.1`](https://github.com/pestopoppa/llama.cpp/tree/production-consolidated-v13.1) (`b50185a54` / `b11518`, promoted `2026-12-13`; prior frozen releases: [`v13`](https://github.com/pestopoppa/llama.cpp/tree/production-consolidated-v13), [`v12`](https://github.com/pestopoppa/llama.cpp/tree/production-consolidated-v12), [`v11`](https://github.com/pestopoppa/llama.cpp/tree/production-consolidated-v11))
+- **Sibling Lab Repos:** [`epyc-root`](https://github.com/pestopoppa/epyc-root) (governance, handoffs, knowledge base) · [`epyc-inference-research`](https://github.com/pestopoppa/epyc-inference-research) (raw JSON receipts & registries) · [`epyc-orchestrator`](https://github.com/pestopoppa/epyc-orchestrator) (multi-tier routing, harness & eval tower) · [`epyc-web`](https://github.com/pestopoppa/epyc-web) (static benchmark portal)
+
+## Key Additions in `production-consolidated-v13.1`
+
+- **Native CDNA2 (`gfx90a`) `EXL3` Dense + MoE HIP Runtime (`K=2..6`, `0` spills):** Activation-folded Hadamard + 4-wave BK32 trellis MFMA + single-launch `moe_small` (`M=1..32`), unlocking **125B `Qwen3.8-Flash-Next-EXL3-3.05bpw + DFlash2`** on a **single 64 GiB MI210** (`120.1 t/s` `4×Short`, `99.2 t/s` `4×128K`, `65.7 t/s` `1×256K`, `9/9` exact NIAH through `245.8K`) and **`Qwen3.8-27B-EXL3-4.00bpw + DFlash2`** through **`1.05M` active unified KV** (`160.0 t/s` `4×Short`, `72.6 t/s` `4×256K`, `0` OOM).
+- **Single-MI210 `1M–1.95M` Resident Sparse Context (`Qwen4-35B-A3B`):** Query-chunked `build_qsa_top_k`, zero-unused-V `mem_idx`, and direct-sparse FA mask elision deliver `9/9` exact `1.0M` NIAH (`89–98 t/s`) and `1.95M` filled-depth decode (`59.0 t/s`) with zero PCIe paging; `np=8` hits `574.4 t/s` (`Q4_K_M`) / `502.3 t/s` (`Q8_0`).
+- **Multi-Slot Correctness, Determinism & Prefix-Cache Wins:** Backend-agnostic `SEV-1` `--kv-unified` QSA cross-slot isolation fix (`4/4` exact vs `1/4` baseline), `(seq_id, block)`-keyed `QSA-MULTI-SEQ-IDXK-CACHE`, `HIPBLAS_ATOMICS_NOT_ALLOWED` determinism, `KPF-42` fork-hole prefill (`+75.9%`), `KPF-50` (`2.02×` `4×80k`), `KPF-64` `DFlash2` `iswa` snapslot (`+10.3%`), and adaptive `LLAMA_DFLASH_NP4_NMAX`.
+- **Dual-MI210 (`2× 64 GiB`) Hybrid & Tensor-Parallel Serving:** CDNA2 internal HIP AllReduce + dynamic `--moe-cache-mib` + `-sm tensor` `DSpark` fix deliver **`468B DeepSeek-V4.1-Flash MXFP4`** at `41.5 t/s` (`4×128K = 512K` KV, `0` OOM) and **`125B Qwen3.8-Flash-Next`** at `147.5 t/s` (`4×Short`) / `124.9 t/s` (`4×128K`).
+- **Zen 5 AVX-512 CPU Kernels:** `#33664` asymmetric quantized Flash Attention prefill (`+37–41%`), `CPU-QSA-ELIDE-ASYM-1`, `iqk_flash_attn` + `iqk_fused_delta_net` (`4.5×` multi-slot dense FA), and cool-NUMA (`Nodes 2+3` `48T`) serving (`18.3 t/s` `Qwen4 Q4_K_M` at `1M` ctx, `30.7 t/s` `468B DS41F` at `4×32K`).
+
+## Required Production Build Flags
+
+- **CPU (`EPYC 9655` Zen 5):** `-DGGML_NATIVE=ON -DGGML_OPENMP=ON -DGGML_CPU_REPACK=ON -DGGML_IQK_FLASH_ATTENTION=ON -DGGML_IQK_Q8_0_PREFILL=ON -DLLAMA_LLGUIDANCE=ON`
+- **GPU (`MI210` `gfx90a`, ROCm 6.2+):** `-DGGML_HIP=ON -DAMDGPU_TARGETS=gfx90a -DGGML_HIP_ROCWMMA_FATTN=ON -DLLAMA_LLGUIDANCE=ON`
+
+> *This rolling `production-consolidated` branch points at the active immutable release (`production-consolidated-v13.1@b50185a54`) plus this fork README banner. Upstream `ggml-org/llama.cpp` documentation follows below.*
+
+---
+
 # llama.cpp
 
 ![llama](https://raw.githubusercontent.com/ggml-org/llama.brand/refs/heads/master/cover/llama-cpp/cover-llama-cpp-dark.svg)
