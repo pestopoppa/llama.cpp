@@ -32,11 +32,11 @@ struct Inputs {
 };
 
 // Build graph on a no_alloc ctx, allocate on backend, upload, compute, download.
-static bool run(ggml_backend_t be, ggml_type type, bool moe, int M, bool native, bool has_svh, int nhw, int window, const Inputs & in, std::vector<float> & y) {
+static bool run(ggml_backend_t be, ggml_type type, bool moe, int M, bool native, bool has_svh, int nhw, int window, const Inputs & in, std::vector<float> & y, int experts = E, int topk = NU) {
     ggml_init_params ip = { 16 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
     ggml_context * ctx = ggml_init(ip);
-    const int ne = moe ? E : 1;
-    const int channels = M == 1 || M >= 128 ? 1 : NU;
+    const int ne = moe ? experts : 1;
+    const int channels = M == 1 || M >= 128 ? 1 : topk;
     ggml_tensor * w   = ggml_new_tensor_3d(ctx, type, KD, ND, ne);
     ggml_tensor * suh = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, KD, ne);
     ggml_tensor * svh = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, ND, ne);
@@ -51,8 +51,8 @@ static bool run(ggml_backend_t be, ggml_type type, bool moe, int M, bool native,
         out->src[3] = suh;
     } else {
         x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, KD, channels, M);
-        ggml_tensor * ids_storage = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, NU + 1, M);
-        ids = ggml_view_2d(ctx, ids_storage, NU, M, ids_storage->nb[1], 0);
+        ggml_tensor * ids_storage = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, topk + 1, M);
+        ids = ggml_view_2d(ctx, ids_storage, topk, M, ids_storage->nb[1], 0);
         out = ggml_mul_mat_id(ctx, w, x, ids);
         out->src[3] = svh;
         out->src[4] = suh;
@@ -77,6 +77,8 @@ static bool run(ggml_backend_t be, ggml_type type, bool moe, int M, bool native,
     ggml_backend_tensor_set(svh, in.svh.data(), 0, ggml_nbytes(svh));
     ggml_backend_tensor_set(x,   in.x.data(),   0, ggml_nbytes(x));
     if (ids) ggml_backend_tensor_set(ids, in.ids.data(), 0, ggml_nbytes(ids));
+    std::vector<float> poison(ggml_nelements(out), NAN);
+    ggml_backend_tensor_set(out, poison.data(), 0, ggml_nbytes(out));
     const bool ok = ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS;
     y.resize(ggml_nelements(out));
     if (ok) ggml_backend_tensor_get(out, y.data(), 0, ggml_nbytes(out));
@@ -91,6 +93,7 @@ int main() {
     // Changing dispatch between identical graphs requires independent launches.
     setenv("GGML_CUDA_DISABLE_GRAPHS", "1", 1);
     unsetenv("GGML_HIP_EXL3_ORACLE");
+    setenv("GGML_HIP_EXL3_MOE_SMALL32", "1", 1);
     // Compare ROCm0 against CPU's exact F32 EXL3 reference (not CPU's small-M Q8 GEMV approximation).
     ggml_cpu_exl3_set_gemv_max_rows(0);
     ggml_backend_t cpu = ggml_backend_cpu_init();
@@ -100,12 +103,16 @@ int main() {
     ggml_backend_cpu_set_n_threads(cpu, 2);
 
     int n_fail = 0, n_case = 0;
+    for (bool wide_moe : { false, true })
     for (bool native : {false, true}) for (bool has_svh : {false, true})
     for (ggml_type type : { GGML_TYPE_EXL3_2, GGML_TYPE_EXL3M_2, GGML_TYPE_EXL3_3, GGML_TYPE_EXL3M_3,
                            GGML_TYPE_EXL3_4, GGML_TYPE_EXL3M_4, GGML_TYPE_EXL3_5, GGML_TYPE_EXL3M_5,
                            GGML_TYPE_EXL3_6, GGML_TYPE_EXL3M_6 }) {
         for (bool moe : { false, true }) {
-            for (int M : { 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 17, 32, 64, 65, 128, 512, 2048 }) {
+            if (wide_moe && (!moe || ggml_exl3_bits(type) < 3 || ggml_exl3_bits(type) > 5)) continue;
+            const int experts = wide_moe ? 128 : E, topk = wide_moe ? 8 : NU;
+            for (int M : { 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 17, 24, 32, 33, 45, 63, 64, 65, 128, 512, 2048 }) {
+                if (wide_moe && M != 1 && M != 4 && M != 8 && M != 16 && M != 24 && M != 32) continue;
                 // Exercise fractional-width/window fallback once per format/layout.
                 const int nhw = M == 3 && ggml_exl3_bits(type) == 3 ? 40 : 0;
                 const int window = nhw ? 14 : 16;
@@ -113,28 +120,40 @@ int main() {
                 std::uniform_real_distribution<float> ud(0.5f, 1.5f);
                 std::normal_distribution<float> nd(0.f, 1.f);
                 Inputs in;
-                const int ne = moe ? E : 1;
+                const int ne = moe ? experts : 1;
                 // EXL3 trellis decodes any bit pattern: random payload is a valid tensor.
                 in.w.resize(ggml_row_size(type, KD) * ND * ne + 64);
                 for (auto & b : in.w) b = uint8_t(rng());
                 for (int i = 0; i < KD * ne; ++i) in.suh.push_back(f2h((rng() & 1 ? -1.f : 1.f) * 0.012f * ud(rng)));
                 for (int i = 0; i < ND * ne; ++i) in.svh.push_back(f2h((rng() & 1 ? -1.f : 1.f) * ud(rng)));
-                const int channels = M == 1 || M >= 128 ? 1 : NU;
+                const int channels = M == 1 || M >= 128 ? 1 : topk;
                 in.x.resize(size_t(KD) * (moe ? channels : 1) * M);
                 for (auto & v : in.x) v = nd(rng);
                 if (moe) for (int t = 0; t < M; ++t) {
-                    for (int u = 0; u < NU; ++u) in.ids.push_back(t % 11 == 10 ? -1 : (t + (t % 3 ? u * 3 : 0)) % E);
+                    for (int u = 0; u < topk; ++u) {
+                        in.ids.push_back(wide_moe ? (t * topk + u) % experts :
+                                         t % 11 == 10 ? -1 : (t + (t % 3 ? u * 3 : 0)) % experts);
+                    }
                     in.ids.push_back(-1); // padding exercises a non-contiguous ID row stride
                 }
 
-                std::vector<float> yc, yg, yo;
-                const bool okc = run(cpu, type, moe, M, native, has_svh, nhw, window, in, yc);
+                std::vector<float> yc, yg, yo, ya;
+                const bool okc = run(cpu, type, moe, M, native, has_svh, nhw, window, in, yc, experts, topk);
                 setenv("GGML_HIP_EXL3_FAST", "0", 1);
-                const bool oko = run(gpu, type, moe, M, native, has_svh, nhw, window, in, yo);
+                const bool oko = run(gpu, type, moe, M, native, has_svh, nhw, window, in, yo, experts, topk);
                 setenv("GGML_HIP_EXL3_FAST", "1", 1);
-                const bool okg = run(gpu, type, moe, M, native, has_svh, nhw, window, in, yg);
+                const bool okg = run(gpu, type, moe, M, native, has_svh, nhw, window, in, yg, experts, topk);
+                const bool ablate = wide_moe && M > 16;
+                bool oka = true;
+                if (ablate) {
+                    setenv("GGML_HIP_EXL3_MOE_SMALL32", "0", 1);
+                    oka = run(gpu, type, moe, M, native, has_svh, nhw, window, in, ya, experts, topk);
+                    setenv("GGML_HIP_EXL3_MOE_SMALL32", "1", 1);
+                }
                 double max_abs = 0, num = 0, den = 0, oracle_num = 0, oracle_den = 0;
-                bool finite = okc && okg && oko && yc.size() == yg.size() && yo.size() == yg.size() && !yc.empty();
+                double ablate_num = 0, ablate_oracle_num = 0;
+                bool finite = okc && okg && oko && oka && yc.size() == yg.size() && yo.size() == yg.size() &&
+                              (!ablate || ya.size() == yg.size()) && !yc.empty();
                 if (finite) {
                     for (size_t i = 0; i < yc.size(); ++i) {
                         if (!std::isfinite(yc[i]) || !std::isfinite(yg[i]) || !std::isfinite(yo[i])) { finite = false; break; }
@@ -143,15 +162,24 @@ int main() {
                         num += d * d; den += double(yc[i]) * yc[i];
                         const double od = double(yg[i]) - yo[i];
                         oracle_num += od * od; oracle_den += double(yo[i]) * yo[i];
+                        if (ablate) {
+                            if (!std::isfinite(ya[i])) { finite = false; break; }
+                            const double ad = double(ya[i]) - yc[i], ao = double(ya[i]) - yo[i];
+                            ablate_num += ad * ad; ablate_oracle_num += ao * ao;
+                        }
                     }
                 }
                 const double rl2 = (finite && den > 0) ? std::sqrt(num / den) : INFINITY;
                 const double oracle_rms = (finite && oracle_den > 0) ? std::sqrt(oracle_num / oracle_den) : INFINITY;
-                const double cpu_thresh = moe && M <= 16 && !nhw ? FUSED_THRESH : THRESH;
-                const bool pass = finite && den > 0 && rl2 <= cpu_thresh && oracle_rms <= ORACLE_THRESH;
+                const double ablate_rl2 = (finite && den > 0) ? std::sqrt(ablate_num / den) : INFINITY;
+                const double ablate_oracle_rms = (finite && oracle_den > 0) ? std::sqrt(ablate_oracle_num / oracle_den) : INFINITY;
+                const double cpu_thresh = moe && (M <= 16 || wide_moe) && !nhw ? FUSED_THRESH : THRESH;
+                const bool pass = finite && den > 0 && rl2 <= cpu_thresh && oracle_rms <= ORACLE_THRESH &&
+                                  ablate_rl2 <= THRESH && ablate_oracle_rms <= ORACLE_THRESH;
                 n_case++; n_fail += !pass;
-                std::printf("%-8s %-11s M=%-3d native=%d svh=%d nhw=%d window=%d max_abs=%.6e rel_l2=%.6e oracle_rel_rms=%.6e %s\n", ggml_type_name(type),
-                            moe ? "MUL_MAT_ID" : "MUL_MAT", M, native, has_svh, nhw, window, max_abs, rl2, oracle_rms, pass ? "PASS" : "FAIL");
+                std::printf("%-8s %-11s M=%-3d E=%d topk=%d native=%d svh=%d nhw=%d window=%d max_abs=%.6e rel_l2=%.6e oracle_rel_rms=%.6e ablate=%d ablate_oracle_rel_rms=%.6e %s\n", ggml_type_name(type),
+                            moe ? "MUL_MAT_ID" : "MUL_MAT", M, ne, moe ? topk : 1, native, has_svh, nhw, window,
+                            max_abs, rl2, oracle_rms, ablate, ablate_oracle_rms, pass ? "PASS" : "FAIL");
             }
         }
     }

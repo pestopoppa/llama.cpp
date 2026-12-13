@@ -31,6 +31,11 @@ std::string common_speculative_type_to_str(enum common_speculative_type type);
 // so a capped draft keeps the rejection-sampling verify path
 void common_speculative_cap_draft(llama_tokens & draft, std::vector<common_speculative_token_dist> * dists, int32_t cap);
 
+// A zero cap preserves the configured DFlash2 width for A/B runs.
+inline int32_t common_speculative_dflash_n_max(int32_t n_max, uint32_t active_slots, int32_t np4_n_max) {
+    return active_slots >= 4 && np4_n_max > 0 ? std::min(n_max, np4_n_max) : n_max;
+}
+
 // return the max number of draft tokens based on the speculative parameters
 int32_t common_speculative_n_max(const common_params_speculative * spec);
 int32_t common_speculative_ngram_mod_width(const common_params_speculative * spec);

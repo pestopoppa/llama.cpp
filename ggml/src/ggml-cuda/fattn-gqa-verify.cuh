@@ -22,5 +22,6 @@ void ggml_cuda_fattn_gqa_verify_rows(
         bool rows_all_full_uniform = false);
 
 // WAVE 25D (GGML_HIP_GV_FWHT64_FUSE=1): optional in-register wave64 FWHT<64> epilogue in gv_merge / gv7_merge.
+float * ggml_cuda_fattn_gqa_verify_get_fwht64_out();
 void ggml_cuda_fattn_gqa_verify_set_fwht64_out(float * dst_fwht64);
 bool ggml_cuda_fattn_gqa_verify_take_fwht64_consumed();

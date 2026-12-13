@@ -483,24 +483,25 @@ struct MA {
  const uint32_t* packed; const uint16_t* xs; float* ws; float* y; const half* svh;
  unsigned N, Kin, M, cpb, nsplit, fuse; unsigned* cnt; bool native;
 };
-template<int K,int CB,int BN,int O=0>
+template<int K,int CB,int BN,int O=0,int END=32>
 __device__ __forceinline__ void decode_lds(const uint32_t* S, uint32_t* dst, unsigned col,
                                           uint32_t cl, uint32_t ch) {
- if constexpr(O<32) {
+ if constexpr(O<END) {
   constexpr int r=2*(O>>3)+8*((O>>1)&1), c=8*((O>>2)&1);
   h2 w=decode_pair<CB,0>(umul_state<K,O>(S,cl,ch),umul_state<K,O+1>(S,cl,ch));
   unsigned cc=col+c;
   unsigned sw=((cc&7)+(cc/16)*8+(cc&8)*(BN/16))^(((r/2>>1)&3)*8);
   dst[(r/2)*BN+sw]=__builtin_bit_cast(uint32_t,w);
   if constexpr((O&3)==2)__builtin_amdgcn_sched_barrier(0);
-  decode_lds<K,CB,BN,O+2>(S,dst,col,cl,ch);
+  decode_lds<K,CB,BN,O+2,END>(S,dst,col,cl,ch);
  }
 }
 template<int K,int CB,int BN,int BK>
 __device__ __forceinline__ void load_tile(MA A, uint32_t* dst, unsigned kb0) {
  unsigned wave=threadIdx.x>>6, l=threadIdx.x&63, p=l&7, tile=l>>3;
- if(wave<BK/16 && l<BN/2 && kb0+wave<A.Kin/16) {
-  const uint32_t* ptr=A.packed+tile_offset(kb0+wave, blockIdx.x, tile, A.Kin, A.N, A.native)*(8*K)+p*K;
+ const unsigned kb=BK==32?wave/2:wave;
+ if(kb<BK/16 && l<BN/2 && kb0+kb<A.Kin/16) {
+  const uint32_t* ptr=A.packed+tile_offset(kb0+kb, blockIdx.x, tile, A.Kin, A.N, A.native)*(8*K)+p*K;
   uint32_t wd[K];
 #pragma unroll
   for(int j=0;j<K;++j) wd[j]=__builtin_nontemporal_load(ptr+j);
@@ -508,7 +509,13 @@ __device__ __forceinline__ void load_tile(MA A, uint32_t* dst, unsigned kb0) {
   S[0]=__shfl(wd[K-1], (l&~7u)|((p-1)&7));
 #pragma unroll
   for(int j=0;j<K;++j) S[j+1]=wd[j];
-  decode_lds<K,CB,BN>(S,dst+wave*8*BN,tile*16+p,code_lo<CB>(),code_hi<CB>());
+  if constexpr(BK==32) {
+   // Two waves share each K16 block, with disjoint decoded pairs.
+   if(wave&1) decode_lds<K,CB,BN,16,32>(S,dst+kb*8*BN,tile*16+p,code_lo<CB>(),code_hi<CB>());
+   else decode_lds<K,CB,BN,0,16>(S,dst+kb*8*BN,tile*16+p,code_lo<CB>(),code_hi<CB>());
+  } else {
+   decode_lds<K,CB,BN>(S,dst+kb*8*BN,tile*16+p,code_lo<CB>(),code_hi<CB>());
+  }
  }
 }
 template<int K,int CB,int BM,int BN,int BK,bool FUSED=true>
@@ -938,13 +945,13 @@ void launch_dense(ggml_backend_cuda_context & ctx, Matrix base, const float * x,
     const unsigned chunks=Kin/bk, cpb=(chunks+wanted-1)/wanted, ns=(chunks+cpb-1)/cpb;
     ggml_cuda_pool_alloc<float> ws(ctx.pool());
     ggml_cuda_pool_alloc<unsigned> cnt(ctx.pool());
-    if(ns>1 || rows>=64){
+    if(ns>1 || bm>=64){
         ws.alloc(size_t(ns)*rows*N);
-        if(rows<64) {
+        if(bm<64) {
             cnt.alloc(size_t(N/128)*((rows+bm-1)/bm));
         }
     }
-    const unsigned ncnt=ns>1 && rows<64?unsigned(tiles):0;
+    const unsigned ncnt=ns>1 && bm<64?unsigned(tiles):0;
     fast::stage1_xhat<<<dim3(std::max(Kin/128,(ncnt+63)/64),rows),64,0,stream>>>(
         x,base.suh,xs.get(),Kin,rows,cnt.get(),ncnt);
     CUDA_CHECK(cudaGetLastError());
@@ -971,7 +978,7 @@ void launch_dense(ggml_backend_cuda_context & ctx, Matrix base, const float * x,
             case 64:fast::stage2_mfma<K,CB,64,128,32,false><<<grid,256,0,stream>>>(A);break;
             case 128:fast::stage2_mfma<K,CB,128,128,32,false><<<grid,256,0,stream>>>(A);break;
         }
-        if(rows>=64) {
+        if(bm>=64) {
             CUDA_CHECK(cudaGetLastError());
             fast::stage3_out<<<dim3(N/128,(rows+3)/4),256,0,stream>>>(ws.get(),y,base.svh,N,rows,ns);
         }
@@ -989,7 +996,10 @@ void launch_grouped(ggml_backend_cuda_context & ctx, Matrix base, const float * 
     A.topk=ids->ne[0];A.channels=channels;A.rows=ids->ne[0]*ids->ne[1];
     A.Kin=base.padded_inputs;A.N=base.padded_outputs;A.native=base.native;
     const auto stream=ctx.stream();
-    if(ids->ne[1]<=16){
+    const char * small32_env=std::getenv("GGML_HIP_EXL3_MOE_SMALL32");
+    const bool small32=(!small32_env || std::atoi(small32_env)!=0) &&
+                       ids->ne[1]<=32 && A.rows<=8*experts;
+    if(ids->ne[1]<=16 || small32){
         const unsigned tiles=(A.N/128)*A.topk;
         const unsigned wanted=ids->ne[1]==1?(208+tiles-1)/tiles:1;
         A.cpb=((A.Kin/64+wanted-1)/wanted+3)/4*4;

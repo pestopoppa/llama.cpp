@@ -19,6 +19,7 @@
 //   D[i][j]  : i = 4*kq + v (v = 0..3), j = l % 16
 
 #include "fattn-gqa-verify.cuh"
+#include "fattn-kv-rows.cuh"
 #include "fattn-common.cuh"
 #include "fattn-gv-minmax-plan.h"
 
@@ -310,8 +311,8 @@ static __device__ __forceinline__ void gv_compute_chunk(
 #endif
 
 // KPF-41 FAROWS-INPLACE: with ROWS the kernel reads the K/V rows of slice `seq` in place from the unified KV cache through
-// the per-slice row list (rows_s = rows + seq*rows_s1, entry i = KV cell of gathered row i; < 0 = padding, read as cell 0
-// and hidden by the gathered -inf mask column, exactly like the zero row of the gather path). Without ROWS it is the
+// the per-slice row list (rows_s = rows + seq*rows_s1, entry i = KV cell of gathered row i; < 0 = zero padding).
+// Padded loads use a safe address but must not consume cell 0. Without ROWS it is the
 // identity, so the non-ROWS instantiations compile to the unchanged code.
 template <bool ROWS>
 static __device__ __forceinline__ int64_t gv_kv_row(const int32_t * __restrict__ rows_s, const int i) {
@@ -609,16 +610,16 @@ static __global__ void __launch_bounds__(ALIAS ? 64 * GV_MIN_WAVES : (PIPE ? 64 
                         const gv_q8_raw * qv = (const gv_q8_raw *) pv;
 #pragma unroll
                         for (int t = 0; t < 8; ++t) {
-                            kw[t] = qk->w[t];
-                            vw[t] = qv->w[t];
+                            kw[t] = (ROWS ? rows_s[kbase + key] : 0) < 0 ? 0 : qk->w[t];
+                            vw[t] = (ROWS ? rows_s[kbase + key] : 0) < 0 ? 0 : qv->w[t];
                         }
-                        kt = qk->tail;
-                        vt = qv->tail;
+                        kt = (ROWS ? rows_s[kbase + key] : 0) < 0 ? 0 : qk->tail;
+                        vt = (ROWS ? rows_s[kbase + key] : 0) < 0 ? 0 : qv->tail;
                     } else {
 #pragma unroll
                     for (int t = 0; t < 1 + QK8_0 / 2; ++t) {
-                        rk[t] = pk[t];
-                        rv[t] = pv[t];
+                        rk[t] = (ROWS ? rows_s[kbase + key] : 0) < 0 ? 0 : pk[t];
+                        rv[t] = (ROWS ? rows_s[kbase + key] : 0) < 0 ? 0 : pv[t];
                     }
                     }
                 }
@@ -628,8 +629,8 @@ static __global__ void __launch_bounds__(ALIAS ? 64 * GV_MIN_WAVES : (PIPE ? 64 
                     const int i = tid + s * nthreads;
                     if (i < GV_KC * (GV_D / 8)) {
                         const int cc = i / GV_KC, key = i % GV_KC;
-                        const uint4 tk = *(const uint4 *) (Kb + gv_kv_row<ROWS>(rows_s, kbase + key) * nb11 + cc * 16);
-                        const uint4 tv = *(const uint4 *) (Vb + gv_kv_row<ROWS>(rows_s, kbase + key) * nb21 + cc * 16);
+                        const uint4 tk = ggml_fattn_kv_row_load((const uint4 *) (Kb + gv_kv_row<ROWS>(rows_s, kbase + key) * nb11 + cc * 16), (ROWS ? rows_s[kbase + key] : 0));
+                        const uint4 tv = ggml_fattn_kv_row_load((const uint4 *) (Vb + gv_kv_row<ROWS>(rows_s, kbase + key) * nb21 + cc * 16), (ROWS ? rows_s[kbase + key] : 0));
                         fk[4 * s + 0] = tk.x; fk[4 * s + 1] = tk.y; fk[4 * s + 2] = tk.z; fk[4 * s + 3] = tk.w;
                         fv[4 * s + 0] = tv.x; fv[4 * s + 1] = tv.y; fv[4 * s + 2] = tv.z; fv[4 * s + 3] = tv.w;
                     }
@@ -748,9 +749,10 @@ static __global__ void __launch_bounds__(ALIAS ? 64 * GV_MIN_WAVES : (PIPE ? 64 
                 const int key = i % GV_KC;
                 {
                     const char * blk = Kb + gv_kv_row<ROWS>(rows_s, kbase + key) * nb11 + b * (int64_t) sizeof(block_q8_0);
-                    const float d = __half2float(*(const half *) blk);
+                    const uint16_t d_bits = *(const uint16_t *) blk & ((ROWS ? rows_s[kbase + key] : 0) < 0 ? 0u : 0xffffu);
+                    const float d = __half2float(__ushort_as_half(d_bits));
                     const uint16_t * qs = (const uint16_t *) (blk + sizeof(half));
-#pragma unroll
+#pragma unroll (ROWS ? 1 : 4)
                     for (int g = 0; g < 4; ++g) {
                         _Float16 tmp[8];
 #pragma unroll
@@ -764,7 +766,8 @@ static __global__ void __launch_bounds__(ALIAS ? 64 * GV_MIN_WAVES : (PIPE ? 64 
                 }
                 {
                     const char * blk = Vb + gv_kv_row<ROWS>(rows_s, kbase + key) * nb21 + b * (int64_t) sizeof(block_q8_0);
-                    const float d = __half2float(*(const half *) blk);
+                    const uint16_t d_bits = *(const uint16_t *) blk & ((ROWS ? rows_s[kbase + key] : 0) < 0 ? 0u : 0xffffu);
+                    const float d = __half2float(__ushort_as_half(d_bits));
                     const uint16_t * qs = (const uint16_t *) (blk + sizeof(half));
 #pragma unroll
                     for (int t = 0; t < QK8_0 / 2; ++t) {
@@ -778,9 +781,9 @@ static __global__ void __launch_bounds__(ALIAS ? 64 * GV_MIN_WAVES : (PIPE ? 64 
             for (int i = tid; i < GV_KC * (GV_D / 8); i += nthreads) {
                 const int cc  = i / GV_KC;
                 const int key = i % GV_KC;
-                const uint4 kv = *(const uint4 *) (Kb + gv_kv_row<ROWS>(rows_s, kbase + key) * nb11 + cc * 16);
+                const uint4 kv = ggml_fattn_kv_row_load((const uint4 *) (Kb + gv_kv_row<ROWS>(rows_s, kbase + key) * nb11 + cc * 16), (ROWS ? rows_s[kbase + key] : 0));
                 *(uint4 *) (sK + key * GV_KSTR + cc * 8) = kv;
-                const uint4 vv = *(const uint4 *) (Vb + gv_kv_row<ROWS>(rows_s, kbase + key) * nb21 + cc * 16);
+                const uint4 vv = ggml_fattn_kv_row_load((const uint4 *) (Vb + gv_kv_row<ROWS>(rows_s, kbase + key) * nb21 + cc * 16), (ROWS ? rows_s[kbase + key] : 0));
                 const _Float16 * vh = (const _Float16 *) &vv;
 #pragma unroll
                 for (int t = 0; t < 8; ++t) {
@@ -1068,16 +1071,16 @@ static __global__ void __launch_bounds__(PIPE ? 64 * GV_PIPE_MAX_WAVES : 64 * GV
                         const gv_q8_raw * qv = (const gv_q8_raw *) pv;
 #pragma unroll
                         for (int t = 0; t < 8; ++t) {
-                            kw[t] = qk->w[t];
-                            vw[t] = qv->w[t];
+                            kw[t] = rows_s[kbase + key] < 0 ? 0 : qk->w[t];
+                            vw[t] = rows_s[kbase + key] < 0 ? 0 : qv->w[t];
                         }
-                        kt = qk->tail;
-                        vt = qv->tail;
+                        kt = rows_s[kbase + key] < 0 ? 0 : qk->tail;
+                        vt = rows_s[kbase + key] < 0 ? 0 : qv->tail;
                     } else {
 #pragma unroll
                         for (int t = 0; t < 1 + QK8_0 / 2; ++t) {
-                            rk[t] = pk[t];
-                            rv[t] = pv[t];
+                            rk[t] = rows_s[kbase + key] < 0 ? 0 : pk[t];
+                            rv[t] = rows_s[kbase + key] < 0 ? 0 : pv[t];
                         }
                     }
                 }
@@ -1087,8 +1090,8 @@ static __global__ void __launch_bounds__(PIPE ? 64 * GV_PIPE_MAX_WAVES : 64 * GV
                     const int i = tid + s * nthreads;
                     if (i < GV_KC * (GV_D / 8)) {
                         const int cc = i / GV_KC, key = i % GV_KC;
-                        const uint4 tk = *(const uint4 *) (Kb + gv_kv_row<true>(rows_s, kbase + key) * nb11 + cc * 16);
-                        const uint4 tv = *(const uint4 *) (Vb + gv_kv_row<true>(rows_s, kbase + key) * nb21 + cc * 16);
+                        const uint4 tk = ggml_fattn_kv_row_load((const uint4 *) (Kb + gv_kv_row<true>(rows_s, kbase + key) * nb11 + cc * 16), rows_s[kbase + key]);
+                        const uint4 tv = ggml_fattn_kv_row_load((const uint4 *) (Vb + gv_kv_row<true>(rows_s, kbase + key) * nb21 + cc * 16), rows_s[kbase + key]);
                         fk[4 * s + 0] = tk.x; fk[4 * s + 1] = tk.y; fk[4 * s + 2] = tk.z; fk[4 * s + 3] = tk.w;
                         fv[4 * s + 0] = tv.x; fv[4 * s + 1] = tv.y; fv[4 * s + 2] = tv.z; fv[4 * s + 3] = tv.w;
                     }
@@ -1201,7 +1204,7 @@ static __global__ void __launch_bounds__(PIPE ? 64 * GV_PIPE_MAX_WAVES : 64 * GV
                     const int key = i % GV_KC;
                     {
                         const char * blk = Kb + gv_kv_row<true>(rows_s, kbase + key) * nb11 + b * (int64_t) sizeof(block_q8_0);
-                        const float d = __half2float(*(const half *) blk);
+                        const float d = __half2float(ggml_fattn_kv_row_load((const half *) blk, rows_s[kbase + key]));
                         const uint16_t * qs = (const uint16_t *) (blk + sizeof(half));
 #pragma unroll
                         for (int g = 0; g < 4; ++g) {
@@ -1217,7 +1220,7 @@ static __global__ void __launch_bounds__(PIPE ? 64 * GV_PIPE_MAX_WAVES : 64 * GV
                     }
                     {
                         const char * blk = Vb + gv_kv_row<true>(rows_s, kbase + key) * nb21 + b * (int64_t) sizeof(block_q8_0);
-                        const float d = __half2float(*(const half *) blk);
+                        const float d = __half2float(ggml_fattn_kv_row_load((const half *) blk, rows_s[kbase + key]));
                         const uint16_t * qs = (const uint16_t *) (blk + sizeof(half));
 #pragma unroll
                         for (int t = 0; t < QK8_0 / 2; ++t) {
@@ -1231,9 +1234,9 @@ static __global__ void __launch_bounds__(PIPE ? 64 * GV_PIPE_MAX_WAVES : 64 * GV
                 for (int i = tid; i < GV_KC * (GV_D / 8); i += nthreads) {
                     const int cc  = i / GV_KC;
                     const int key = i % GV_KC;
-                    const uint4 kv = *(const uint4 *) (Kb + gv_kv_row<true>(rows_s, kbase + key) * nb11 + cc * 16);
+                    const uint4 kv = ggml_fattn_kv_row_load((const uint4 *) (Kb + gv_kv_row<true>(rows_s, kbase + key) * nb11 + cc * 16), rows_s[kbase + key]);
                     *(uint4 *) (sK + key * GV_KSTR + cc * 8) = kv;
-                    const uint4 vv = *(const uint4 *) (Vb + gv_kv_row<true>(rows_s, kbase + key) * nb21 + cc * 16);
+                    const uint4 vv = ggml_fattn_kv_row_load((const uint4 *) (Vb + gv_kv_row<true>(rows_s, kbase + key) * nb21 + cc * 16), rows_s[kbase + key]);
                     const _Float16 * vh = (const _Float16 *) &vv;
 #pragma unroll
                     for (int t = 0; t < 8; ++t) {
@@ -2460,9 +2463,9 @@ static __device__ __forceinline__ void gv7_rows_load_k_only(
     const uint32_t koff = kr * nb11_u32 + koff_inrow;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        r.k[i] = *(const gv7_u32x4_a4 *) (Kh + koff + 16u * i);
+        r.k[i] = rr < 0 ? gv7_u32x4_a4{} : *(const gv7_u32x4_a4 *) (Kh + koff + 16u * i);
     }
-    r.k16 = *(const uint32_t *) (Kh + koff + 64u);
+    r.k16 = ggml_fattn_kv_row_load((const uint32_t *) (Kh + koff + 64u), rr);
 }
 
 static __device__ __forceinline__ void gv7_rows_load_k(
@@ -2473,9 +2476,9 @@ static __device__ __forceinline__ void gv7_rows_load_k(
     const uint32_t koff = kr * nb11_u32 + koff_inrow;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        r.k[i] = *(const gv7_u32x4_a4 *) (Kh + koff + 16u * i);
+        r.k[i] = rr < 0 ? gv7_u32x4_a4{} : *(const gv7_u32x4_a4 *) (Kh + koff + 16u * i);
     }
-    r.k16 = *(const uint32_t *) (Kh + koff + 64u);
+    r.k16 = ggml_fattn_kv_row_load((const uint32_t *) (Kh + koff + 64u), rr);
     r.m   = *(const gv7_u32x2 *) (mc + moff);
 }
 
@@ -2489,9 +2492,9 @@ static __device__ __forceinline__ void gv7_rows_load_v(
     for (int t = 0; t < 4; ++t) {
         const int32_t  rt = __shfl(rr, 4 * kq + t, 16);
         const uint32_t vr = (rt < 0) ? 0u : (uint32_t) rt;
-        r.v[t] = *(const gv7_u32x4_a4 *) (Vh + (vr * nb21_u32 + vwoff_inrow));
+        r.v[t] = rt < 0 ? gv7_u32x4_a4{} : *(const gv7_u32x4_a4 *) (Vh + (vr * nb21_u32 + vwoff_inrow));
     }
-    r.vb = *(const uint32_t *) (Vh + (vr_vb * nb21_u32 + vboff_inrow));
+    r.vb = ggml_fattn_kv_row_load((const uint32_t *) (Vh + (vr_vb * nb21_u32 + vboff_inrow)), r_vb);
 }
 
 static __device__ __forceinline__ void gv7_rows_load_v(
@@ -2503,8 +2506,8 @@ static __device__ __forceinline__ void gv7_rows_load_v(
         const int32_t  rt = __shfl(rr, 4 * kq + t, 16);
         const uint32_t vr = (rt < 0) ? 0u : (uint32_t) rt;
         const char * p = Vh + (vr * nb21_u32 + vwoff_inrow);
-        r.a[t] = *(const gv7_u32x2_a4 *) p;
-        r.c[t] = *(const uint32_t *) (p + 8);
+        r.a[t] = rt < 0 ? gv7_u32x2_a4{} : *(const gv7_u32x2_a4 *) p;
+        r.c[t] = ggml_fattn_kv_row_load((const uint32_t *) (p + 8), rt);
     }
 }
 #endif // defined(GGML_USE_HIP) && defined(AMD_MFMA_AVAILABLE)
@@ -3121,6 +3124,10 @@ static __global__ void __launch_bounds__(GV_D) gv7_merge_fwht64_kernel(
 
 static thread_local float * g_gv_fwht64_out      = nullptr;
 static thread_local bool    g_gv_fwht64_consumed = false;
+
+float * ggml_cuda_fattn_gqa_verify_get_fwht64_out() {
+    return g_gv_fwht64_out;
+}
 
 void ggml_cuda_fattn_gqa_verify_set_fwht64_out(float * dst_fwht64) {
     g_gv_fwht64_out      = dst_fwht64;

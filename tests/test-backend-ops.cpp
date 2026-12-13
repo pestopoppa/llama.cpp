@@ -16595,6 +16595,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_flash_attn_ext_unified(256, 256, 4, 6, 12288, nb_tok, 1, 2800, 9488, 0.0f, 0.0f,
             GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 0, 0, true, true));
     }
+    // Mixed Q8_0/Q4_0 unified rows: compact, head-major gathered V versus a cell-major cache.
+    for (int64_t nb : {4, 45}) {
+        for (int64_t run : {300, 2048}) {
+            test_cases.emplace_back(new test_flash_attn_ext_unified(256, 256, 4, 6, 12288, nb, 4, run, 128, 0.0f, 0.0f,
+                GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 1, 0, true, true, false, 1.0f, true, true));
+        }
+    }
     // KPF-41 FAROWS-INPLACE: run the kv_rows cases with GGML_CUDA_FA_ROWS_INPLACE=1 (in-place GQA-verify read) and =0
     // (gather). Mixed K/V pairs (the #32520 review regression) must never take the in-place read; they are routed by the
     // K==V dispatch check (and GQA-verify's own type check) to the gather/dense path and must still match the reference.

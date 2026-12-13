@@ -1302,7 +1302,8 @@ static bool ggml_cuda_fattn_rows_inplace_applies(const best_fattn_kernel kernel,
     }
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
-    if (K->type != V->type || (K->type != GGML_TYPE_F16 && K->type != GGML_TYPE_Q8_0)) {
+    const bool q8_q4 = K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q4_0;
+    if (!q8_q4 && (K->type != V->type || (K->type != GGML_TYPE_F16 && K->type != GGML_TYPE_Q8_0))) {
         return false;
     }
     if (K->type == GGML_TYPE_F16) {
@@ -1339,7 +1340,7 @@ static bool ggml_cuda_fattn_rows_gqa_verify_applies(
     const ggml_tensor * V = dst->src[2];
     int64_t S = 0;
     ggml_flash_attn_ext_get_rows_key(dst, nullptr, &S);
-    if (S < 2 || Q->ne[1] != S || K->type != GGML_TYPE_Q8_0 || Q->ne[2] > 16*K->ne[2]) {
+    if (S < 2 || Q->ne[1] != S || K->type != GGML_TYPE_Q8_0 || V->type != GGML_TYPE_Q8_0 || Q->ne[2] > 16*K->ne[2]) {
         return false;
     }
     for (const ggml_tensor * t : {K, V}) {
@@ -1905,8 +1906,8 @@ static bool ggml_cuda_fattn_rows_verify_run(ggml_backend_cuda_context & ctx, ggm
         for (int64_t t = s*T; t < (s + 1)*T; ++t) {
             double max_t = 0.0;
             for (int64_t i = t*H*D; i < (t + 1)*H*D; ++i) {
-                if (!std::isfinite(got[i]) != !std::isfinite(ref[i])) {
-                    n_nan++;
+                if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) {
+                    n_nan += std::isfinite(got[i]) != std::isfinite(ref[i]);
                     max_t = INFINITY;
                     continue;
                 }
@@ -1991,8 +1992,26 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     if (ggml_flash_attn_ext_get_rows_key(dst, nullptr, nullptr) != 0) {
         const char * why = ggml_cuda_fattn_rows_gather_why_not(dst);
         if (why == nullptr) {
-            if (ggml_cuda_fattn_rows_inplace_verify_take() ? ggml_cuda_fattn_rows_inplace_verify_run(ctx, dst) :
-                    ggml_cuda_fattn_rows_verify_take() ? ggml_cuda_fattn_rows_verify_run(ctx, dst) : ggml_cuda_fattn_rows_gather_run(ctx, dst)) {
+            const bool verify_inplace = ggml_cuda_fattn_rows_inplace_verify_take();
+            const bool verify_rows = !verify_inplace && ggml_cuda_fattn_rows_verify_take();
+            bool ran;
+            if (verify_inplace || verify_rows) {
+                // Compare native FA outputs, then execute any armed fused epilogue once.
+                const auto sigmoid_epi = g_fa_sigmoid_epi;
+                float * fwht_out = ggml_cuda_fattn_gqa_verify_get_fwht64_out();
+                g_fa_sigmoid_epi = {};
+                ggml_cuda_fattn_gqa_verify_set_fwht64_out(nullptr);
+                ran = verify_inplace ? ggml_cuda_fattn_rows_inplace_verify_run(ctx, dst) :
+                                       ggml_cuda_fattn_rows_verify_run(ctx, dst);
+                g_fa_sigmoid_epi = sigmoid_epi;
+                ggml_cuda_fattn_gqa_verify_set_fwht64_out(fwht_out);
+                if (sigmoid_epi.fa || fwht_out) {
+                    ran = ggml_cuda_fattn_rows_gather_run(ctx, dst);
+                }
+            } else {
+                ran = ggml_cuda_fattn_rows_gather_run(ctx, dst);
+            }
+            if (ran) {
                 return;
             }
         } else {
@@ -2191,11 +2210,8 @@ static bool ggml_cuda_fattn_rows_gather_run(ggml_backend_cuda_context & ctx, ggm
 
     char * base = (char *) dst->data;
 
-    // KPF-41 FAROWS-INPLACE (GGML_CUDA_FA_ROWS_INPLACE=1, default off): the GQA-verify kernel reads the listed K/V rows in
-    // place from the unified cache through the row list instead of from a gathered copy; only the (small) mask is still
-    // gathered. Dispatch gate: same kernel as the gathered call would run (GQA_VERIFY), K type == V type (the #32520
-    // review found mixed K/V pairs regress without this check; GQA-verify itself rejects them, so this is belt and braces),
-    // and the cache strides satisfy the kernel's alignment contract. Anything else keeps the gather.
+    // GQA-verify reads supported K/V pairs through the row list; only the mask is gathered.
+    // Mixed Q8_0/Q4_0 uses the RF7 VQ4 specialization, with the same cache alignment contract.
     if (ggml_cuda_fattn_rows_inplace_applies(kernel, dst)) {
         const ggml_tensor * K = dst->src[1];
         const ggml_tensor * V = dst->src[2];

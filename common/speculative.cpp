@@ -1414,6 +1414,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     std::vector<llama_token> batch_lili_tokens;
 
     bool    is_dflash2     = false;
+    int32_t np4_n_max      = 0;
     // Q8-SERVED-DEV-INJECT-1 (LLAMA_DFLASH_DEV_INJECT=1): encoder output stays on the device; the
     // KV-inject decode reads it from ctx_dft's persistent buffer (no D2H, host copy, H2D or sync)
     bool    dev_inject     = false;
@@ -1629,6 +1630,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     llama_model_meta_val_str(model_dft, "lilicorr.candidate_topk", buf, sizeof(buf)) >= 0) {
                 lilicorr_top_k = std::atoi(buf);
                 is_lilicorr    = lilicorr_top_k > 0;
+            }
+        }
+        if (is_dflash2) {
+            if (const char * env = std::getenv("LLAMA_DFLASH_NP4_NMAX")) {
+                char * end = nullptr;
+                const long cap = std::strtol(env, &end, 10);
+                if (end != env && *end == '\0' && cap > 0) {
+                    np4_n_max = (int32_t) std::min<long>(cap, std::numeric_limits<int32_t>::max());
+                }
             }
         }
         // INF-77 DS41-B13. DeepSeek's tokenizer has no MASK token, so a DSpark draft GGUF
@@ -2481,6 +2491,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         common_batch_clear(batch);
 
+        const uint32_t active_slots = (uint32_t) std::count_if(dparams.begin(), dparams.end(),
+                [](const common_speculative_draft_params & dp) { return dp.drafting; });
+        const int32_t n_draft_max = is_dflash2
+            ? common_speculative_dflash_n_max(params.n_max, active_slots, np4_n_max)
+            : params.n_max;
+
         // build one batch holding every drafting sequence's noise block into a single decode)
         // record where each block starts and its size
         std::vector<int32_t> i_block_beg(n_seq, -1);
@@ -2496,7 +2512,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
             const int32_t n = (int32_t) dp.n_past;
 
-            const int32_t n_draft = params.n_max;
+            const int32_t n_draft = n_draft_max;
 
             const int32_t n_block_tokens = n_draft + (is_dspark ? 0 : 1);
             i_block_beg[seq_id] = batch.n_tokens;
