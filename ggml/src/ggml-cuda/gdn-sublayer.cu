@@ -16,6 +16,7 @@
 // Optional CTAS override: GGML_HIP_GDN_SUBLAYER_CTAS=1|2|4 (4 requires W32H).
 
 #include "gdn-sublayer.cuh"
+#include "ggml-lever-registry.h"
 #include "mmq-q8-m1.cuh"
 #include "q8-preq-emit.cuh"
 
@@ -39,7 +40,7 @@ bool ggml_cuda_gdn_sublayer_enabled() {
     // Literal env name so strings(1) verifies presence in libggml-hip.so.
     // WAVE 20A: default ON on HIP (GGML_HIP_GDN_SUBLAYER=0 disables; read dynamically for parity tests).
     const char * s = getenv("GGML_HIP_GDN_SUBLAYER");
-    return s == nullptr || atoi(s) != 0;
+    return (s == nullptr || atoi(s) != 0) && ggml_lever_enabled(GGML_LEVER_G1_GDN_SUBLAYER);
 #else
     return false;
 #endif

@@ -3,6 +3,7 @@
 #define _USE_MATH_DEFINES // For M_PI on MSVC
 
 #include "ggml-backend-impl.h"
+#include "ggml-lever-registry.h"
 #include "ggml-backend.h"
 #include "traits.h"
 #include "ggml-cpu-impl.h"
@@ -1567,7 +1568,8 @@ static bool ggml_cpu_d6_small_gemv_plan(const struct ggml_tensor * src0, int64_t
         if (e != NULL && e[0] != '\0' && atoi(e) != 1) {
             zr = -1;   // explicit A/B override wins: keep ggml_cpu_q8_0_zmm_rows(nth)
         } else {
-            zr = ggml_cpu_q8_0_zmm_rows(nth) > 0 ? (dr0 <= 256 ? 4 : 2) : 0;
+            zr = (ggml_cpu_q8_0_zmm_rows(nth) > 0 && ggml_lever_enabled(GGML_LEVER_C1_AVX512_ZMM_REPACK)) ? (dr0 <= 256 ? 4 : 2) : 0;
+            if (zr > 0) { ggml_lever_record_fire(GGML_LEVER_C1_AVX512_ZMM_REPACK, 0); }
         }
     }
     *zmm_rows = zr;
@@ -4530,6 +4532,10 @@ static void ggml_cpu_qsa_mask_elide_setup(struct ggml_threadpool * tp, struct gg
         if (tk->type != GGML_TYPE_I32 || tk->nb[0] != sizeof(int32_t)) continue;
         // K and V types may differ (e.g. q8_0/q4_0): same predicate as the sparse path itself
         if (!ggml_cpu_fa_sparse_topk_kv_types_ok_c(k->type, v->type) || k->ne[0] != v->ne[0]) continue;
+        if (k->type != v->type) {
+            if (!ggml_lever_enabled(GGML_LEVER_C5_QSA_ELIDE_ASYM)) continue;
+            ggml_lever_record_fire(GGML_LEVER_C5_QSA_ELIDE_ASYM, 0);
+        }
         const int64_t rows = q->ne[1] * q->ne[3];
         const int rows_cap_lifted = ggml_cpu_fa_sp_prefill_enabled_c() && ggml_cpu_qsa_mask_elide_prefill_enabled();
         // [Wave28C] mirror ops.cpp static declines so elision only happens where sparse FA will engage
@@ -12913,7 +12919,8 @@ void ggml_cpu_init(void) {
         {
             // INF-70 CHAMPION-1: tiny-op barrier elision, DEFAULT ON; set the var to 0 to disable
             const char * env = getenv("GGML_TINY_SOLO");
-            ggml_cpu_tiny_solo = (env == NULL || *env == '\0') ? true : (atoi(env) != 0);
+            ggml_cpu_tiny_solo = ((env == NULL || *env == '\0') ? true : (atoi(env) != 0)) && ggml_lever_enabled(GGML_LEVER_C2_BARRIER_ELISION);
+            if (ggml_cpu_tiny_solo) { ggml_lever_record_fire(GGML_LEVER_C2_BARRIER_ELISION, 0); }
 
             const char * envs = getenv("GGML_CPU_SIBLING_GEMV");
             ggml_cpu_sibling_gemv = (envs == NULL || strcmp(envs, "0") != 0);   // OPT-4, default ON

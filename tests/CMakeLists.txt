@@ -854,3 +854,16 @@ endif()
 llama_build_and_test(test-chunk-kv-selector.cpp)
 llama_build_and_test(test-chunk-kv-kdev-contract.cpp)
 target_include_directories(test-chunk-kv-kdev-contract PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/tools/server)
+
+# Standalone registry contract: no backend or model dependency.
+find_package(Threads REQUIRED)
+add_executable(test-lever-registry test-lever-registry.cpp ../ggml/src/ggml-lever-registry.cpp)
+target_include_directories(test-lever-registry PRIVATE ../ggml/include ../ggml/src)
+target_compile_features(test-lever-registry PRIVATE cxx_std_17)
+target_link_libraries(test-lever-registry PRIVATE Threads::Threads)
+llama_test(test-lever-registry)
+
+add_executable(test-canonical-matcher test-canonical-matcher.cpp)
+target_compile_features(test-canonical-matcher PRIVATE cxx_std_17)
+target_link_libraries(test-canonical-matcher PRIVATE ggml-base)
+llama_test(test-canonical-matcher)

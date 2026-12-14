@@ -5,6 +5,7 @@
 // scale = 1/fmaxf(sqrtf(sum), eps), y = x*scale.
 
 #include "gdn-conv-l2-fuse.h"
+#include "ggml-lever-registry.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
 #include "vec.h"
@@ -31,7 +32,8 @@ static bool gdn_fuse_enabled(void) {
     int v = g_gdn_fuse_flag.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_GDN_CONV_L2_FUSE");
-        v = (e == nullptr || e[0] == 0) ? 1 : (atoi(e) != 0);
+        v = ((e == nullptr || e[0] == 0) ? 1 : (atoi(e) != 0)) && ggml_lever_enabled(GGML_LEVER_C3_HC_GDN_FUSE);
+        if (v != 0) { ggml_lever_record_fire(GGML_LEVER_C3_HC_GDN_FUSE, 0); }
         g_gdn_fuse_flag.store(v, std::memory_order_relaxed);
     }
     return v != 0;

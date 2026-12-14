@@ -17,6 +17,7 @@
 // Mirrors hc-fuse-plan.h (C7R buffer-lifetime guard) + #27301 add_alloc_dep integration in graph_optimize.
 
 #include "ggml.h"
+#include "ggml-lever-registry.h"
 #include "qwen4-wave3b-plan.h"
 #include "../ggml-impl.h"
 
@@ -204,7 +205,8 @@ inline bool elide_getrows_batch(int64_t B) {
 
 inline bool inplace_batch_enabled() {
     const char * e = getenv("GGML_HIP_GDN_INPLACE_BATCH_W31J");
-    return e == nullptr || atoi(e) != 0;
+    const bool on = (e == nullptr || atoi(e) != 0) && ggml_lever_enabled(GGML_LEVER_G5_INPLACE_GDN_CACHE);
+    return on;
 }
 
 inline byte_range identity_read_range(const ggml_tensor * gr, const ggml_tensor * cache,

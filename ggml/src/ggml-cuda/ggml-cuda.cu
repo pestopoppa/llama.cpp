@@ -1,4 +1,5 @@
 #include "ggml-cuda.h"
+#include "ggml-lever-registry.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
@@ -2410,6 +2411,7 @@ static void ggml_cuda_log_mul_mat_route(
 
 static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     if (ggml_type_is_exl3(src0->type)) {
+        if (ggml_lever_enabled(GGML_LEVER_G8_EXL3_TRANSFORM_FOLD)) { ggml_lever_record_fire(GGML_LEVER_G8_EXL3_TRANSFORM_FOLD, 0); }
         ggml_cuda_exl3_mul_mat(ctx, dst);
         return;
     }
@@ -2567,7 +2569,8 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     // EXL3-LB1c-Q4K-MFMA: OPT-IN GGML_HIP_Q4_MF=1 streaming int8 MFMA path for Q4_K / Q5_K / IQ4_XS at
     // M = GGML_HIP_Q4_MF_MIN.._MAX (default 3..32, at most 1..32; CDNA2, K % 256 == 0, N % 64 == 0); everything else falls
     // through to MMVQ / MMQ.
-    if (ggml_cuda_q4_mf_eligible(src0, src1, dst, cc)) {
+    if (ggml_lever_enabled(GGML_LEVER_G12_Q4_MF_INT8_MFMA) && ggml_cuda_q4_mf_eligible(src0, src1, dst, cc)) {
+        ggml_lever_record_fire(GGML_LEVER_G12_Q4_MF_INT8_MFMA, 0);
         ggml_cuda_log_mul_mat_route("Q4_MF", src0, src1, dst, cc, ne11);
         ggml_cuda_mul_mat_q4_mf(ctx, src1, dst);
         return;
@@ -7676,12 +7679,13 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         const int    ink2_m = (ggml_cuda_ink2_fuse_enabled() ? 1 : 0) | (ggml_cuda_q4hc_mode_sig() << 1) |
                               (ggml_cuda_q4_tail_fuse_mode_sig() << 16);
 
-        if (fast_reuse_en && graph->warmup_complete && graph->instance != nullptr &&
+        if (fast_reuse_en && ggml_lever_enabled(GGML_LEVER_G5_GRAPH_FAST_REUSE) && graph->warmup_complete && graph->instance != nullptr &&
             cgraph->uid != 0 && cgraph->uid == graph->uid &&
             (int) graph->node_props.size() == cgraph->n_nodes &&
             graph->fa_asm_sig == 0 &&
             sl_m == graph->gdn_sublayer_mode &&
             ink2_m == graph->ink2_fuse_mode) {
+            ggml_lever_record_fire(GGML_LEVER_G5_GRAPH_FAST_REUSE, 0);
             CUDA_CHECK(cudaGraphLaunch(graph->instance, cuda_ctx->stream()));
             return GGML_STATUS_SUCCESS;
         }
@@ -8104,6 +8108,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         // C26-GDN-SUBLAYER + #27301 add_alloc_dep: keep all dynamic sub-layer inputs (conv_st, qkv_t, alpha,
         // beta, state_in, z_in) live until the fused anchor finishes so gallocr never reuses them prematurely.
         if (ggml_cuda_gdn_sublayer_enabled()) {
+            ggml_lever_record_fire(GGML_LEVER_G1_GDN_SUBLAYER, 0);
             ggml_cuda_gdn_sublayer_plan opt_sl_plan;
             ggml_cuda_gdn_sublayer_build_plan(cgraph, opt_sl_plan, /*check_addresses=*/false);
             for (const auto & kv : opt_sl_plan.anchors) {

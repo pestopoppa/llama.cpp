@@ -6,6 +6,7 @@
 // hc_*_down_inject (#31028) / 2D [n_embd, hc] norm gamma graph.
 
 #include "ggml-cpu-impl.h"
+#include "ggml-lever-registry.h"
 #include "ggml-cpu.h"
 #include "vec.h"
 #include "../ggml-cuda/hc-fuse-plan.h"
@@ -34,7 +35,8 @@ static bool ggml_cpu_hc_fuse_enabled(void) {
     int v = g_cpu_hc_fuse_flag.load(std::memory_order_relaxed);
     if (v < 0) {
         const char * e = getenv("GGML_CPU_HC_FUSE");
-        v = (e == nullptr || e[0] == 0) ? 1 : (atoi(e) != 0);
+        v = ((e == nullptr || e[0] == 0) ? 1 : (atoi(e) != 0)) && ggml_lever_enabled(GGML_LEVER_C3_HC_GDN_FUSE);
+        if (v != 0) { ggml_lever_record_fire(GGML_LEVER_C3_HC_GDN_FUSE, 0); }
         g_cpu_hc_fuse_flag.store(v, std::memory_order_relaxed);
         if (v != 0 && getenv("GGML_CPU_HC_FUSE_VERBOSE") != nullptr && getenv("GGML_CPU_HC_FUSE_QUIET") == nullptr) {
             fprintf(stderr, "[hc-fuse-cpu] GGML_CPU_HC_FUSE enabled\n");

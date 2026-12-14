@@ -1,4 +1,5 @@
 #include "ops.h"
+#include "ggml-lever-registry.h"
 
 #include "ggml-cpu-impl.h"
 #include "ggml-cpu.h"
@@ -16773,7 +16774,9 @@ static inline void ggml_flash_attn_ext_pack_k_f16_16x16(
 // GGML_CPU_FA_QUANT_TILED=0 restores the equal-F16/F32 gate and the previous tile arithmetic.
 static bool ggml_cpu_fa_quant_tiled_enabled(void) {
     static std::atomic<int> cached{-1};
-    return ggml_opt_enabled(cached, "GGML_CPU_FA_QUANT_TILED", true);
+    const bool on = ggml_opt_enabled(cached, "GGML_CPU_FA_QUANT_TILED", true) && ggml_lever_enabled(GGML_LEVER_C5_FA_QUANT_TILED);
+    if (on) { static std::atomic<int> fired{0}; if (!fired.exchange(1, std::memory_order_relaxed)) ggml_lever_record_fire(GGML_LEVER_C5_FA_QUANT_TILED, 0); }
+    return on;
 }
 
 static bool ggml_fa_tiled_type_ok(ggml_type type) {

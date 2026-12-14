@@ -198,6 +198,8 @@ add_library(ggml-base
             ../include/gguf.h
             ggml.c
             ggml.cpp
+            ggml-lever-registry.cpp
+            ggml-canonical-match.cpp
             ggml-alloc.c
             ggml-backend.cpp
             ggml-backend-meta.cpp
