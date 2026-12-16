@@ -642,8 +642,6 @@ class DFlashModel(Qwen3Model):
             )
         logger.info(f"DFlash: Using tokenizer from target model: {self.target_model_dir}")
         original_dir = self.dir_model
-        self.dir_model = self.target_model_dir
-
         # Reuse the target model's own vocab handler (e.g. Gemma-4 needs its
         # own tokenizer logic, not the Qwen default).
         from . import get_model_class
@@ -651,16 +649,32 @@ class DFlashModel(Qwen3Model):
             target_arch = json.load(f)["architectures"][0]
         target_cls = get_model_class(target_arch)
 
-        if target_cls is not type(self):
-            target_cls.set_vocab(self)  # ty: ignore[unresolved-attribute]
-        else:
-            super().set_vocab()
-
-        self.dir_model = original_dir
+        self._target_is_qwen4 = target_cls.model_arch == gguf.MODEL_ARCH.QWEN4EXP
+        self.dir_model = self.target_model_dir
+        try:
+            if self._target_is_qwen4:
+                from .qwen4exp import _set_qwen4_vocab
+                _set_qwen4_vocab(self)
+            elif target_cls in (Qwen3Model, Qwen3MoeModel):
+                Qwen2Model.set_vocab(self)
+            elif target_cls in (Qwen3_5TextModel, Qwen3_5MoeTextModel):
+                TextModel.set_vocab(self)
+            elif target_cls is not type(self):
+                target_cls.set_vocab(self)  # ty: ignore[unresolved-attribute]
+            else:
+                super().set_vocab()
+        finally:
+            self.dir_model = original_dir
 
         mask_token_id = self.hparams.get("dflash_config", {}).get("mask_token_id")
         if mask_token_id is not None:
             self.gguf_writer.add_mask_token_id(mask_token_id)
+
+    def get_vocab_base_pre(self, tokenizer) -> str:
+        if getattr(self, "_target_is_qwen4", False):
+            from .qwen4exp import _get_qwen4_vocab_base_pre
+            return _get_qwen4_vocab_base_pre(self, tokenizer)
+        return super().get_vocab_base_pre(tokenizer)
 
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
