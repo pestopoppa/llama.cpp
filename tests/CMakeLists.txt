@@ -227,6 +227,12 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_link_libraries(test-gdn-conv-l2-fuse PRIVATE ggml)
     add_test(NAME test-gdn-conv-l2-fuse COMMAND $<TARGET_FILE:test-gdn-conv-l2-fuse>)
     set_property(TEST test-gdn-conv-l2-fuse PROPERTY LABELS main)
+    # CPU-TINYBLAS-N67-TAIL-1: tinyBLAS_Q0_AVX column-tail fold == recursive split (bitwise) and == FP32 reference
+    add_executable(test-tinyblas-n67-parity test-tinyblas-n67-parity.cpp)
+    target_include_directories(test-tinyblas-n67-parity PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cpu ${PROJECT_SOURCE_DIR}/ggml/src)
+    target_link_libraries(test-tinyblas-n67-parity PRIVATE ggml ggml-cpu)
+    add_test(NAME test-tinyblas-n67-parity COMMAND $<TARGET_FILE:test-tinyblas-n67-parity> WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+    set_property(TEST test-tinyblas-n67-parity PROPERTY LABELS main)
     # LSA-CPU-SPARSE-REHAB: selection == brute-force top-k, all-keys == dense FA bitwise (CPU only;
     # pass the released map as argv[1] / LLAMA_LSA_CPU_TEST_MAP to also check the loader on it)
     add_executable(test-lsa-cpu test-lsa-cpu.cpp)
