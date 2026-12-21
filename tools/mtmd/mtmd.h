@@ -55,6 +55,24 @@ enum mtmd_input_chunk_type {
     MTMD_INPUT_CHUNK_TYPE_TEXT,
     MTMD_INPUT_CHUNK_TYPE_IMAGE,
     MTMD_INPUT_CHUNK_TYPE_AUDIO,
+    MTMD_INPUT_CHUNK_TYPE_COUNT, // for validation
+};
+
+// how the frames and timestamps of a video are laid out in the prompt
+enum mtmd_video_template {
+    MTMD_VIDEO_TEMPLATE_DEFAULT,      // "Video:" prefix, then a "[XmY.YYs]" timestamp every N ms
+    MTMD_VIDEO_TEMPLATE_LFM3,         // "<X.X seconds>" before every group of 2 frames
+    MTMD_VIDEO_TEMPLATE_LFM3_OMNI,    // same as LFM3, then the soundtrack of each group, as an audio bitmap after its frames
+    MTMD_VIDEO_TEMPLATE_QWEN3VL,      // "<X.X seconds>" before every group of 2 frames, no markers around the whole video
+    MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER, // "<|vid_start|>Time: X.Xs<pair><|vid_frame_separator|>...<|vid_end|>" (first-frame ts, float64 linspace trunc)
+};
+
+struct mtmd_video_config {
+    enum mtmd_video_template tmpl;
+    float fps;
+    int32_t n_frames;
+    int32_t frame_width;
+    int32_t frame_height;
 };
 
 // opaque types
@@ -145,6 +163,9 @@ MTMD_API bool mtmd_support_audio(const mtmd_context * ctx);
 MTMD_API int mtmd_get_audio_sample_rate(const mtmd_context * ctx);
 
 // get the current marker string
+MTMD_API struct mtmd_video_config mtmd_get_video_config(const mtmd_context * ctx,
+    int32_t src_width, int32_t src_height, int32_t src_n_frames, float src_fps);
+
 MTMD_API const char * mtmd_get_marker(const mtmd_context * ctx);
 
 // mtmd_bitmap
@@ -173,6 +194,8 @@ MTMD_API void                  mtmd_bitmap_free       (mtmd_bitmap * bitmap);
 // bitmap ID is optional, but useful for KV cache tracking
 // these getters/setters are dedicated functions, so you can for example calculate the hash of the image based on mtmd_bitmap_get_data()
 MTMD_API const char * mtmd_bitmap_get_id(const mtmd_bitmap * bitmap);
+MTMD_API void mtmd_bitmap_set_is_video(mtmd_bitmap * bitmap, bool is_video);
+
 MTMD_API void         mtmd_bitmap_set_id(mtmd_bitmap * bitmap, const char * id);
 
 // mtmd_bitmap lazy

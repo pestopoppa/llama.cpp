@@ -34,6 +34,8 @@ struct mtmd_image_preprocessor {
 
     virtual ~mtmd_image_preprocessor() = default;
     virtual mtmd_image_preproc_out preprocess(const clip_image_u8 & img) = 0;
+    virtual mtmd_image_preproc_out preprocess_video_frame(const clip_image_u8 & img) { return preprocess(img); }
+    virtual int get_video_max_frames() const { return 0; }
 };
 
 /**
@@ -224,3 +226,14 @@ struct mtmd_image_preprocessor_granite : mtmd_image_preprocessor_llava_uhd {
     mtmd_image_preprocessor_granite(const clip_ctx * ctx) : mtmd_image_preprocessor_llava_uhd(ctx) {}
     mtmd_image_preproc_out preprocess(const clip_image_u8 & img) override;
 };
+
+// pick the patch grid closest to the input aspect ratio under the per-image token cap, stretch-resize.
+struct mtmd_image_preprocessor_muse_glimmer : mtmd_image_preprocessor {
+    mtmd_image_preprocessor_muse_glimmer(const clip_ctx * ctx) : mtmd_image_preprocessor(ctx) {}
+    mtmd_image_preproc_out preprocess(const clip_image_u8 & img) override;
+    mtmd_image_preproc_out preprocess_video_frame(const clip_image_u8 & img) override;
+    int get_video_max_frames() const override;
+};
+
+mtmd_video_config mtmd_video_config_init(mtmd_video_template tmpl, const mtmd_image_preprocessor * preproc,
+    int32_t src_width, int32_t src_height, int32_t src_n_frames, float src_fps);

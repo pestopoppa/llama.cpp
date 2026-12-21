@@ -867,3 +867,8 @@ add_executable(test-canonical-matcher test-canonical-matcher.cpp)
 target_compile_features(test-canonical-matcher PRIVATE cxx_std_17)
 target_link_libraries(test-canonical-matcher PRIVATE ggml-base)
 llama_test(test-canonical-matcher)
+
+llama_build_and_test(test-muse-glimmer-phasea.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+target_link_libraries(test-muse-glimmer-phasea PRIVATE mtmd)
+target_include_directories(test-muse-glimmer-phasea PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_sources(test-muse-glimmer-phasea PRIVATE test-muse-glimmer-phasea-vision.cpp)
