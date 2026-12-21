@@ -357,7 +357,7 @@ struct zos2_process_worker {
             seq_id[i] = seq_id_flat.data() + off;
             off += b.n_seq_id[i];
         }
-        view = { n, token.data(), nullptr, pos.data(), n_seq_id.data(), seq_id.data(), logits.data() };
+        view = { n, token.data(), nullptr, pos.data(), n_seq_id.data(), seq_id.data(), logits.data(), nullptr };
 
         {
             std::lock_guard<std::mutex> lock(mtx);
@@ -574,6 +574,7 @@ struct server_batch {
             batch.n_seq_id + off,
             batch.seq_id   + off,
             batch.logits   + off,
+            nullptr,
         };
 
         if (!parent.empty()) {
@@ -3689,6 +3690,7 @@ private:
         const size_t n_probs_request = slot.task->params.sampling.n_probs;
 
         if (post_sampling) {
+            // Greedy requests report the separate grammar-masked T=1 distribution.
             const auto * cur_p = common_sampler_get_candidates(slot.smpl.get(), true);
             const size_t max_probs = cur_p->size;
             const size_t n_probs = std::min(max_probs, n_probs_request);

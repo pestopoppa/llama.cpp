@@ -19,15 +19,7 @@
 #include <string>
 #include <vector>
 
-// DeepSeek-V4.1-Flash (arch "deepseek41").
-//
-// The serving artifact (antirez/deepseek-v4.1-flash-gguf, converted for antirez/ds4 @ ds4.1flash)
-// publishes its hyperparameters under the raw HuggingFace `text_config` field names. Most of those
-// are mapped back onto the canonical llm_kv ids by LLM_KV_ALIASES in llama-arch.cpp; the ones
-// handled here are the keys whose stored GGUF type does not match what the canonical reader wants,
-// plus the V4.1-only keys.
-//
-// Everything this function does NOT do is deliberate. See the flagged deltas at the bottom.
+// Canonical GGUF metadata takes precedence over the legacy raw-HF aliases.
 
 // engram.encoding is "e4m3_e8m0_32_row<N>": N bytes per packed table row.
 static uint32_t dsv41_engram_row_bytes(const std::string & encoding) {
@@ -99,6 +91,7 @@ void llama_model_deepseek41::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,         hparams.expert_weights_norm);
     ml.get_key_or_arr(LLM_KV_SWIGLU_CLAMP_EXP,     hparams.swiglu_clamp_exp, hparams.n_layer_all);
     hparams.swiglu_clamp_shexp = hparams.swiglu_clamp_exp;
+    ml.get_key_or_arr(LLM_KV_SWIGLU_CLAMP_SHEXP, hparams.swiglu_clamp_shexp, hparams.n_layer_all, false);
 
     ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, hparams.indexer_n_head);
     ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, hparams.indexer_head_size);
@@ -121,7 +114,7 @@ void llama_model_deepseek41::load_arch_hparams(llama_model_loader & ml) {
         throw std::runtime_error("deepseek41: nextn/MTP blocks are not supported yet (DS41-B6)");
     }
 
-    hparams.n_embd_out_impl = hparams.dsv4_hc_mult * hparams.n_embd;
+    hparams.n_embd_out_impl = hparams.n_embd;
 
     // --- keys whose stored type does not match the canonical reader --------------------------
     // rope_theta and compress_rope_theta are UINT32 in this file; the canonical readers want f32
@@ -138,7 +131,9 @@ void llama_model_deepseek41::load_arch_hparams(llama_model_loader & ml) {
     // scoring_func is the string "sqrtsoftplus"; the canonical key is the gating-func enum.
     {
         std::string scoring_func;
-        if (ml.get_key(LLM_KV_EXPERT_GATING_FUNC, scoring_func, false)) {
+        const int kid = gguf_find_key(ml.metadata, ml.kv_name(LLM_KV_EXPERT_GATING_FUNC).c_str());
+        if (kid >= 0 && gguf_get_kv_type(ml.metadata, kid) == GGUF_TYPE_STRING) {
+            ml.get_key(LLM_KV_EXPERT_GATING_FUNC, scoring_func);
             if (scoring_func == "sqrtsoftplus") {
                 hparams.expert_gating_func = LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS;
             } else {
@@ -147,12 +142,17 @@ void llama_model_deepseek41::load_arch_hparams(llama_model_loader & ml) {
         } else {
             ml.get_key(LLM_KV_EXPERT_GATING_FUNC, hparams.expert_gating_func);
         }
+        if (hparams.expert_gating_func != LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS) {
+            throw std::runtime_error("deepseek41: expected sqrtsoftplus MoE scoring");
+        }
     }
 
     // The file has rope_scaling.{factor,beta_fast,beta_slow,original_max_position_embeddings} but
     // no rope_scaling.rope_type, so the generic reader defaulted to "linear". The checkpoint is
     // YaRN (config.json: rope_scaling.rope_type == "yarn").
-    hparams.rope_scaling_type_train = LLAMA_ROPE_SCALING_TYPE_YARN;
+    if (gguf_find_key(ml.metadata, ml.kv_name(LLM_KV_ROPE_SCALING_TYPE).c_str()) < 0) {
+        hparams.rope_scaling_type_train = LLAMA_ROPE_SCALING_TYPE_YARN;
+    }
 
     // --- compression ratios -------------------------------------------------------------------
     uint32_t n_compress_ratios = 0;
@@ -180,8 +180,8 @@ void llama_model_deepseek41::load_arch_hparams(llama_model_loader & ml) {
         std::vector<uint32_t> kv_source_ids;
         std::vector<uint32_t> index_source_ids;
 
-        ml.get_arr(LLM_KV_DSV41_KV_SOURCE_LAYERS,    kv_source_ids);
-        ml.get_arr(LLM_KV_DSV41_INDEX_SOURCE_LAYERS, index_source_ids);
+        ml.get_arr(LLM_KV_ATTENTION_KV_SOURCE_LAYERS,      kv_source_ids);
+        ml.get_arr(LLM_KV_ATTENTION_INDEXER_SOURCE_LAYERS, index_source_ids);
 
         hparams.dsv41_is_kv_source.fill(false);
         hparams.dsv41_is_index_source.fill(false);
@@ -201,9 +201,28 @@ void llama_model_deepseek41::load_arch_hparams(llama_model_loader & ml) {
         }
     }
 
-    ml.get_key(LLM_KV_DSV41_CANDIDATE_SOURCE_LAYER, hparams.dsv41_candidate_source_layer, false);
-    ml.get_key(LLM_KV_DSV41_CANDIDATE_TOPK_BLOCKS,  hparams.dsv41_candidate_topk_blocks,  false);
-    ml.get_key(LLM_KV_DSV41_CANDIDATE_BLOCK_SIZE,   hparams.dsv41_candidate_block_size,   false);
+    int32_t candidate_source_layer = -1;
+    const int candidate_kid = gguf_find_key(ml.metadata, ml.kv_name(LLM_KV_ATTENTION_INDEXER_CANDIDATE_SOURCE_LAYER).c_str());
+    if (candidate_kid >= 0 && gguf_get_kv_type(ml.metadata, candidate_kid) == GGUF_TYPE_UINT32) {
+        uint32_t candidate;
+        ml.get_key(LLM_KV_ATTENTION_INDEXER_CANDIDATE_SOURCE_LAYER, candidate);
+        if (candidate >= hparams.n_layer_all) {
+            throw std::runtime_error("deepseek41: candidate source layer out of range");
+        }
+        candidate_source_layer = (int32_t) candidate;
+    } else {
+        ml.get_key(LLM_KV_ATTENTION_INDEXER_CANDIDATE_SOURCE_LAYER, candidate_source_layer, false);
+    }
+    if (candidate_source_layer >= 0) {
+        hparams.dsv41_candidate_source_layer = (uint32_t) candidate_source_layer;
+        ml.get_key(LLM_KV_ATTENTION_INDEXER_CANDIDATE_TOP_K_BLOCKS, hparams.dsv41_candidate_topk_blocks);
+        ml.get_key(LLM_KV_ATTENTION_INDEXER_CANDIDATE_BLOCK_SIZE, hparams.dsv41_candidate_block_size);
+        if ((uint32_t) candidate_source_layer >= hparams.n_layer_all ||
+                !hparams.dsv41_is_index_source[candidate_source_layer] ||
+                hparams.dsv41_candidate_topk_blocks == 0 || hparams.dsv41_candidate_block_size == 0) {
+            throw std::runtime_error("deepseek41: invalid candidate selection");
+        }
+    }
 
     {
         std::vector<uint32_t> engram_layer_ids;
@@ -212,7 +231,14 @@ void llama_model_deepseek41::load_arch_hparams(llama_model_loader & ml) {
 
         hparams.dsv41_engram_rows.fill(0);
 
-        if (ml.get_arr(LLM_KV_DSV41_ENGRAM_LAYERS, engram_layer_ids, false)) {
+        if (gguf_find_key(ml.metadata, ml.kv_name(LLM_KV_PLE_LAYERS).c_str()) >= 0) {
+            uint32_t n_vocab = 0;
+            ml.get_arr_n(LLM_KV_TOKENIZER_LIST, n_vocab);
+            dsv41_engram.load(ml, n_vocab);
+            for (size_t e = 0; e < dsv41_engram.layer_ids.size(); ++e) {
+                hparams.dsv41_engram_rows[dsv41_engram.layer_ids[e]] = dsv41_engram.rows[e];
+            }
+        } else if (ml.get_arr(LLM_KV_DSV41_ENGRAM_LAYERS, engram_layer_ids, false)) {
             ml.get_arr(LLM_KV_DSV41_ENGRAM_ROWS, engram_rows);
             ml.get_key(LLM_KV_DSV41_ENGRAM_ENCODING, engram_encoding);
 
@@ -281,6 +307,16 @@ void llama_model_deepseek41::load_arch_tensors(llama_model_loader & ml) {
     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
     output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, 0);
 
+    if (dsv41_engram.canonical) {
+        const int64_t n_rows = (int64_t) *std::max_element(dsv41_engram.rows.begin(), dsv41_engram.rows.end());
+        const auto & w = ml.require_weight(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight").str().c_str());
+        if (w.tensor->ne[1] < n_rows) {
+            throw std::runtime_error("deepseek41: per_layer_token_embd has too few Engram rows");
+        }
+        per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
+                {dsv41_engram.head_dim, w.tensor->ne[1]}, TENSOR_READ_LAZY);
+    }
+
     // V4 collapses the hc_mult output streams with a learned head; V4.1's published GGUF has no
     // output_hc_* tensors. Optional here; the graph must not assume they exist (DS41-B11).
     hc_head_fn    = create_tensor(tn(LLM_TENSOR_HC_HEAD_FN,    "weight"), {hc_dim, hc_mult}, TENSOR_NOT_REQUIRED);
@@ -339,7 +375,11 @@ void llama_model_deepseek41::load_arch_tensors(llama_model_loader & ml) {
         // `dsv41_engram_row_bytes` bytes (256 e4m3 values + 8 e8m0 block scales); engram_q_norm /
         // engram_k_norm are the per-stream learned gate vectors, NOT norms. Nothing dereferences
         // them yet: the FP8-row get_rows/dequant op is DS41-B7.
-        if (const uint64_t engram_rows = hparams.dsv41_engram_rows[i]) {
+        if (dsv41_engram.canonical && dsv41_engram.index_of_layer(i) >= 0) {
+            layer.engram_kv = create_tensor(tn(LLM_TENSOR_ENGRAM_KV, "weight", i),
+                    {(int64_t) dsv41_engram.n_col*dsv41_engram.head_dim, n_embd*(hc_mult + 1)}, 0);
+            layer.engram_gate = create_tensor(tn(LLM_TENSOR_ENGRAM_GATE, "weight", i), {n_embd, hc_mult}, 0);
+        } else if (const uint64_t engram_rows = hparams.dsv41_engram_rows[i]) {
             const int64_t row_bytes = hparams.dsv41_engram_row_bytes;
 
             // (max_ngram_size - 1) * engram_n_heads * engram_head_dim is not published as GGUF
@@ -443,10 +483,9 @@ ggml_tensor * llama_model_deepseek4::graph::build_engram(
 
     const auto & layer = model.layers[il];
 
-    GGML_ASSERT(layer.engram_embd   != nullptr);
     GGML_ASSERT(layer.engram_kv     != nullptr);
-    GGML_ASSERT(layer.engram_q_norm != nullptr);
-    GGML_ASSERT(layer.engram_k_norm != nullptr);
+    GGML_ASSERT(spec.canonical ? layer.engram_gate != nullptr :
+            layer.engram_embd && layer.engram_q_norm && layer.engram_k_norm);
 
     const int64_t hc  = hparams.dsv4_hc_mult;
     const float   eps = hparams.f_norm_rms_eps;
@@ -457,17 +496,20 @@ ggml_tensor * llama_model_deepseek4::graph::build_engram(
     // engram_embd is the packed FP8 table, I8 [33*k, rows]. Only the gathered rows are read;
     // the 189 GiB table is never scanned and never forced resident, and there is no LRU --
     // antirez has none either (ds4_engram.c:276-277).
-    ggml_tensor * rows = ggml_gather_rows_e4m3_e8m0(ctx0, layer.engram_embd, inp->ids[e]);
+    ggml_tensor * rows = spec.canonical
+        ? ggml_get_rows(ctx0, model.per_layer_tok_embd, ggml_reshape_1d(ctx0, inp->ids[e], spec.n_col*n_tokens))
+        : ggml_gather_rows_e4m3_e8m0(ctx0, layer.engram_embd, inp->ids[e]);
     cb(rows, "engram_rows", il);
 
     // [head_dim, n_col, n_tokens] -> [n_col*head_dim, n_tokens]; engram.py:353 does the same
     // flatten(-2), so column c occupies [c*head_dim, (c+1)*head_dim).
-    ggml_tensor * flat = ggml_reshape_2d(ctx0, rows, rows->ne[0]*rows->ne[1], n_tokens);
+    ggml_tensor * flat = ggml_reshape_2d(ctx0, rows,
+            spec.canonical ? spec.head_dim*spec.n_col : rows->ne[0]*rows->ne[1], n_tokens);
 
     GGML_ASSERT(flat->ne[0] == layer.engram_kv->ne[0]);
     GGML_ASSERT(layer.engram_kv->ne[1] == n_embd*(hc + 1));
 
-    ggml_tensor * kv = ggml_mul_mat(ctx0, layer.engram_kv, flat); // [n_embd*(hc+1), n_tokens]
+    ggml_tensor * kv = build_lora_mm(layer.engram_kv, flat);
     cb(kv, "engram_kv", il);
 
     // OPT-56: GGML_CPU_DS41_ENGRAM_GATE_FUSED=1 collapses key/val split + gate + write (~21 nodes)
@@ -476,7 +518,7 @@ ggml_tensor * llama_model_deepseek4::graph::build_engram(
         const char * e = std::getenv("GGML_CPU_DS41_ENGRAM_GATE_FUSED");
         return (e == nullptr || strcmp(e, "0") != 0) ? 1 : 0;
     }()};
-    if (engram_gate_fused_env.load(std::memory_order_relaxed) == 1) {
+    if (!spec.canonical && engram_gate_fused_env.load(std::memory_order_relaxed) == 1) {
         ggml_tensor * fused = ds41_engram_gate_fused_build(ctx0, h, kv,
                 layer.engram_q_norm, layer.engram_k_norm, inp->gate_mask, eps);
         if (fused != nullptr) {
@@ -505,7 +547,10 @@ ggml_tensor * llama_model_deepseek4::graph::build_engram(
     ggml_tensor * hn = ggml_rms_norm(ctx0, h,   eps);
     ggml_tensor * kn = ggml_rms_norm(ctx0, key, eps);
 
-    ggml_tensor * w = ggml_mul(ctx0, layer.engram_q_norm, layer.engram_k_norm); // [n_embd, hc]
+    ggml_tensor * w = spec.canonical ? layer.engram_gate : ggml_mul(ctx0, layer.engram_q_norm, layer.engram_k_norm);
+    if (ggml_is_quantized(w->type)) {
+        w = ggml_cast(ctx0, w, GGML_TYPE_F32);
+    }
 
     ggml_tensor * dot = ggml_sum_rows(ctx0, ggml_mul(ctx0, ggml_mul(ctx0, hn, kn), w));
     dot = ggml_scale(ctx0, dot, 1.0f/sqrtf((float) n_embd)); // [1, hc, n_tokens]

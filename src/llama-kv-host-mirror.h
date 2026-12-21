@@ -297,7 +297,7 @@ class io_sink_buffer : public llama_io_write_i {
 public:
     std::vector<uint8_t> buf;
     void   write(const void * src, size_t size) override;
-    void   write_tensor(ggml_tensor *, size_t, size_t) override; // not supported: throws
+    [[noreturn]] void write_tensor(ggml_tensor *, size_t, size_t) override; // not supported: throws
     size_t n_bytes() override { return buf.size(); }
 };
 
@@ -305,7 +305,7 @@ class io_sink_fd : public llama_io_write_i {
 public:
     explicit io_sink_fd(int fd) : fd(fd) {}
     void   write(const void * src, size_t size) override;
-    void   write_tensor(ggml_tensor *, size_t, size_t) override; // not supported: throws
+    [[noreturn]] void write_tensor(ggml_tensor *, size_t, size_t) override; // not supported: throws
     size_t n_bytes() override { return n; }
 private:
     int fd;

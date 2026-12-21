@@ -84,7 +84,7 @@ static bool gdn_fuse_match(
     const ggml_tensor * sx = conv->src[0]; const ggml_tensor * w = conv->src[1];
     if (!sx || !w || sx->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32) return false;
     if (sx->nb[0] != sizeof(float) || w->nb[0] != sizeof(float)) return false;
-    if (sx->nb[1] != sx->ne[0]*(int64_t) sizeof(float) || !sx->data || !w->data) return false;
+    if (sx->nb[1] != (size_t) sx->ne[0]*sizeof(float) || !sx->data || !w->data) return false;
 
     p.conv = conv; p.silu = silu; p.lq = lq; p.lk = lk;
     p.nc = w->ne[0]; p.ncs = sx->ne[0]; p.nr = sx->ne[1];

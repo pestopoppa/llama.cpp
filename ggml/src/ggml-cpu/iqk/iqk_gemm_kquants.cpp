@@ -938,7 +938,7 @@ static void mul_mat_qX_K_q8_2_X4_T(int n, const void * vx, size_t bx, const Data
 
     Dequantizer deq(vx, bx);
 
-    uint32_t utmp[4];
+    [[maybe_unused]] uint32_t utmp[4];
     __m256  accd[nrc_y];
     __m256  scales[2];
     if (nrc_x <= 0) return;

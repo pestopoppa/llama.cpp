@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <vector>
 
+bool llama_gdn_snap_inplace_enabled();
+
 // KPF-DASC: opt-in host-only compression of recurrent S-state checkpoints (LLAMA_RS_CKPT_COMP=bf16|int8)
 enum llama_rs_ckpt_comp_mode { LLAMA_RS_CKPT_COMP_OFF = 0, LLAMA_RS_CKPT_COMP_BF16 = 1, LLAMA_RS_CKPT_COMP_INT8 = 2 };
 llama_rs_ckpt_comp_mode llama_rs_ckpt_comp_from_env();

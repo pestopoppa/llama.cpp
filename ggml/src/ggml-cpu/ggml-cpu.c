@@ -669,7 +669,7 @@ struct ggml_threadpool {
 
     // AK-CPU-CONV-STATE-FWD: forwarded (CONCAT, GET_ROWS) pairs for the graph being computed
     int n_conv_fwd;
-    struct { const struct ggml_tensor * concat, * R; } conv_fwd[GGML_CONV_FWD_MAX];
+    struct { struct ggml_tensor * concat, * R; } conv_fwd[GGML_CONV_FWD_MAX];
     // Wave 20A (GGML_CPU_GDN_STATE_FWD): forwarded (GDN, GET_ROWS, CPY) tuples for ssm_states_all
     int n_gdn_fwd;
     struct {
@@ -4479,8 +4479,8 @@ static void ggml_cpu_conv_fwd_setup(struct ggml_threadpool * tp, struct ggml_cgr
 
 static void ggml_cpu_conv_fwd_teardown(struct ggml_threadpool * tp) {
     for (int k = 0; k < tp->n_conv_fwd; k++) {
-        ((struct ggml_tensor *) tp->conv_fwd[k].R)->flags      &= ~GGML_CPU_TFLAG_CONV_SKIP;
-        ((struct ggml_tensor *) tp->conv_fwd[k].concat)->flags &= ~GGML_CPU_TFLAG_CONV_FWD;
+        tp->conv_fwd[k].R->flags      &= ~GGML_CPU_TFLAG_CONV_SKIP;
+        tp->conv_fwd[k].concat->flags &= ~GGML_CPU_TFLAG_CONV_FWD;
     }
     tp->n_conv_fwd = 0;
 }
@@ -4500,7 +4500,7 @@ static int ggml_cpu_qsa_mask_elide_prefill_enabled(void) {
     return v;
 }
 
-static const struct ggml_tensor * ggml_cpu_strip_views(const struct ggml_tensor * t) {
+static struct ggml_tensor * ggml_cpu_strip_views(struct ggml_tensor * t) {
     while (t != NULL && (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE)) {
         t = t->src[0];
     }
@@ -4551,14 +4551,14 @@ static void ggml_cpu_qsa_mask_elide_setup(struct ggml_threadpool * tp, struct gg
         if (add_n->op != GGML_OP_ADD || (add_n->flags & GGML_TENSOR_FLAG_OUTPUT)) continue;
         const int add_pos = ggml_cpu_graph_find_back(g, i - 1, add_n, 64);
         if (add_pos < 0 || ggml_node_get_use_count(g, add_pos) != 1) continue;
-        const struct ggml_tensor * other = (add_n->src[0] == bm) ? add_n->src[1] : (add_n->src[1] == bm ? add_n->src[0] : NULL);
+        struct ggml_tensor * other = (add_n->src[0] == bm) ? add_n->src[1] : (add_n->src[1] == bm ? add_n->src[0] : NULL);
         if (!other) continue;
-        struct ggml_tensor * sr = (struct ggml_tensor *) ggml_cpu_strip_views(other);
+        struct ggml_tensor * sr = ggml_cpu_strip_views(other);
         if (!sr || sr->op != GGML_OP_SET_ROWS || (sr->flags & GGML_TENSOR_FLAG_OUTPUT)) continue;
         // ggml_set_rows(ctx, dst=kq_mask_all, src=zeros, idxs=top_k_3d): src[0]=zeros, src[1]=top_k_3d, src[2]=kq_mask_all
         if (sr->src[1] != tk) continue;
         struct ggml_tensor * zeros    = sr->src[0];
-        struct ggml_tensor * fill_inf = (struct ggml_tensor *) ggml_cpu_strip_views(sr->src[2]);
+        struct ggml_tensor * fill_inf = ggml_cpu_strip_views(sr->src[2]);
         if (!zeros || zeros->op != GGML_OP_FILL || (zeros->flags & GGML_TENSOR_FLAG_OUTPUT)) continue;
         if (!fill_inf || fill_inf->op != GGML_OP_FILL || (fill_inf->flags & GGML_TENSOR_FLAG_OUTPUT)) continue;
 
@@ -4571,9 +4571,9 @@ static void ggml_cpu_qsa_mask_elide_setup(struct ggml_threadpool * tp, struct gg
         if (tp->n_qsa_skip + 4 > 256) break;
 
         struct ggml_tensor * dead[4] = { fill_inf, zeros, sr, add_n };
-        for (int k = 0; k < 4; k++) {
-            dead[k]->flags |= GGML_CPU_TFLAG_CONV_SKIP;
-            tp->qsa_skip[tp->n_qsa_skip++] = dead[k];
+        for (int j = 0; j < 4; j++) {
+            dead[j]->flags |= GGML_CPU_TFLAG_CONV_SKIP;
+            tp->qsa_skip[tp->n_qsa_skip++] = dead[j];
         }
     }
 }
@@ -5418,7 +5418,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads, bool use_r
                 // thread wake-up cost more than the copy (this is what the old FIXME was about).
                 // INF-70 D8: 175 GET_ROWS/token cost 9.34 ms on one thread, 8.9 ms of it in 72
                 // nodes that gather a single 3 MB / 120 KB f32 row.
-                n_tasks = ggml_nbytes(node) >= ggml_get_rows_min_bytes() ? n_threads : 1;
+                n_tasks = ggml_nbytes(node) >= (size_t) ggml_get_rows_min_bytes() ? n_threads : 1;
                 if (n_tasks > 1 && !use_ref && ggml_cpu_router_cacheline_own_enabled()) {
                     // At most one task per 32 KiB of gathered output.
                     const int64_t useful = (int64_t) (ggml_nbytes(node) / (32*1024));

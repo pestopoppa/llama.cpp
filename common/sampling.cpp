@@ -190,6 +190,9 @@ struct common_sampler {
     int fast_greedy_block = 0;
     llama_token_data fast_greedy_cur = {};
 
+    std::vector<llama_token_data> probs_pre_temp = {};
+    llama_token_data_array probs_pre_temp_p = {};
+
     phase_state phase = {};
 
     // LLAMA_DEVICE_SAMPLED_ACCEPT: copy of the dist sampler's RNG, kept in step with it so that the device verify can
@@ -208,6 +211,7 @@ struct common_sampler {
     }
 
     void reset() {
+        probs_pre_temp.clear();
         prev.clear();
         n_accepted = 0;
 
@@ -249,7 +253,8 @@ struct common_sampler {
             GGML_ASSERT(logits != nullptr);
             // OPT-149: zero-copy fill with exactly the array the chain's leading top_k would leave
             // (sorted, size k); top_k then is a no-op. Falls back on NaN / ties (see sampling-fast-topk.h).
-            if (fast_topk_k > 0 && opt149::enabled() && llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL) {
+            if (!(params.n_probs > 0 && params.temp <= 0.0f) &&
+                fast_topk_k > 0 && opt149::enabled() && llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL) {
                 if (cur.size() < (size_t) fast_topk_k) {
                     cur.resize(fast_topk_k);
                 }
@@ -562,6 +567,11 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
         params.backend_sampling = false;
     }
 
+    if (params.n_probs > 0 && params.temp <= 0.0f && params.backend_sampling) {
+        LOG_WRN("%s: greedy probability reporting requires host logits, disabling backend sampling\n", __func__);
+        params.backend_sampling = false;
+    }
+
     if (phase.enabled && params.backend_sampling) {
         LOG_WRN("%s: backend sampling is not compatible with phase temperatures, disabling\n", __func__);
 
@@ -845,6 +855,12 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .n_accepted       = */ gsmpl->n_accepted,
         /* .fast_topk_k      = */ gsmpl->fast_topk_k,
     };
+    result->cur_p.data = result->cur.data();
+    if (gsmpl->cur_p.data == &gsmpl->fast_greedy_cur) {
+        result->fast_greedy_cur = gsmpl->fast_greedy_cur;
+        result->cur_p.data = &result->fast_greedy_cur;
+    }
+    result->probs_pre_temp = gsmpl->probs_pre_temp;
     result->phase = gsmpl->phase;
     if (gsmpl->dist_rng) {
         result->dist_rng = std::make_unique<std::mt19937>(*gsmpl->dist_rng);
@@ -1004,6 +1020,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     const auto tm = gsmpl->tm();
 
     llama_token id = LLAMA_TOKEN_NULL;
+    gsmpl->probs_pre_temp.clear();
 
     auto & grmr  = gsmpl->grmr;
     auto & rbudget = gsmpl->rbudget;
@@ -1043,6 +1060,33 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     // apply reasoning budget first
     llama_sampler_apply(rbudget, &cur_p);
+
+    // Reporting uses grammar-masked model logits at T=1; the selection chain is untouched.
+    if (gsmpl->params.n_probs > 0 && gsmpl->params.temp <= 0.0f) {
+        auto & probs = gsmpl->probs_pre_temp;
+        probs.assign(cur_p.data, cur_p.data + cur_p.size);
+        llama_token_data_array snapshot = { probs.data(), probs.size(), -1, false };
+        if (grammar_should_apply(gsmpl)) {
+            std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> grammar(
+                llama_sampler_clone(grmr), llama_sampler_free);
+            llama_sampler_apply(grammar.get(), &snapshot);
+        }
+        float max_logit = -INFINITY;
+        for (const auto & token : probs) {
+            if (!std::isnan(token.logit)) {
+                max_logit = std::max(max_logit, token.logit);
+            }
+        }
+        double sum = 0.0;
+        for (auto & token : probs) {
+            token.p = max_logit == INFINITY ? float(token.logit == INFINITY) :
+                (std::isfinite(token.logit) ? std::exp(double(token.logit) - max_logit) : 0.0);
+            sum += token.p;
+        }
+        for (auto & token : probs) {
+            token.p = sum > 0.0 ? token.p / sum : 0.0;
+        }
+    }
 
     if (grammar_first && grammar_should_apply(gsmpl)) {
         llama_sampler_apply(grmr, &cur_p);
@@ -2065,6 +2109,18 @@ llama_token_data_array * common_sampler_get_candidates(struct common_sampler * g
     const auto tm = gsmpl->tm();
 
     auto * res = &gsmpl->cur_p;
+    if (!gsmpl->probs_pre_temp.empty()) {
+        const llama_token id = res->data[res->selected].id;
+        auto & snapshot = gsmpl->probs_pre_temp_p;
+        snapshot = { gsmpl->probs_pre_temp.data(), gsmpl->probs_pre_temp.size(), -1, false };
+        for (size_t i = 0; i < snapshot.size; ++i) {
+            if (snapshot.data[i].id == id) {
+                snapshot.selected = i;
+                break;
+            }
+        }
+        res = &snapshot;
+    }
 
     if (do_sort && !res->sorted) {
         // remember the selected token before sorting

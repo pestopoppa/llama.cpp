@@ -46,6 +46,55 @@ int32_t llama_dsv41_engram_spec::compress(llama_token tok) const {
 }
 
 bool llama_dsv41_engram_spec::load(llama_model_loader & ml, uint32_t n_vocab) {
+    if (ml.get_arr(LLM_KV_PLE_LAYERS, layer_ids, false) && !layer_ids.empty()) {
+        canonical = true;
+        n_engram = (uint32_t) layer_ids.size();
+        std::vector<uint64_t> vocab_sizes;
+        ml.get_key(LLM_KV_PLE_NGRAM_SIZE, n_ngram);
+        ml.get_key(LLM_KV_PLE_HEADS_PER_NGRAM, n_head);
+        ml.get_key(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, head_dim);
+        ml.get_arr(LLM_KV_PLE_LAYER_MULTIPLIERS, multipliers);
+        ml.get_arr(LLM_KV_PLE_HEAD_OFFSETS, offsets);
+        ml.get_arr(LLM_KV_PLE_HEAD_VOCAB_SIZES, vocab_sizes);
+        ml.get_arr(LLM_KV_ENGRAM_TOKEN_MAP, token_map);
+        uint32_t pad_token;
+        ml.get_key(LLM_KV_ENGRAM_PAD_TOKEN_ID, pad_token);
+        if (n_ngram < 2 || n_ngram > LLAMA_DSV41_ENGRAM_MAX_NGRAM || n_head == 0 || head_dim == 0 ||
+                (uint64_t) (n_ngram - 1)*n_head > LLAMA_MAX_PLE_HEADS) {
+            throw std::runtime_error("deepseek41: invalid Engram dimensions");
+        }
+        n_col = (n_ngram - 1)*n_head;
+        if (multipliers.size() != (size_t) n_engram*n_ngram ||
+                vocab_sizes.size() != (size_t) n_engram*n_col || offsets.size() != vocab_sizes.size() ||
+                multipliers.size() > LLAMA_MAX_PLE_NGRAM || vocab_sizes.size() > LLAMA_MAX_PLE_HEADS ||
+                token_map.size() != n_vocab || pad_token >= token_map.size() ||
+                token_map[pad_token] > (uint32_t) INT32_MAX) {
+            throw std::runtime_error("deepseek41: inconsistent Engram metadata");
+        }
+        pad_id = token_map[pad_token];
+        rows.assign(n_engram, 0);
+        primes.resize(vocab_sizes.size());
+        uint32_t n_layer;
+        ml.get_key(LLM_KV_BLOCK_COUNT, n_layer);
+        for (uint32_t e = 0; e < n_engram; ++e) {
+            if (layer_ids[e] >= n_layer || (e > 0 && layer_ids[e] <= layer_ids[e - 1])) {
+                throw std::runtime_error("deepseek41: Engram layer out of range or out of order");
+            }
+            for (uint32_t c = 0; c < n_col; ++c) {
+                const size_t j = (size_t) e*n_col + c;
+                if (vocab_sizes[j] < 2 || vocab_sizes[j] > (uint64_t) INT32_MAX ||
+                        offsets[j] > (uint64_t) INT32_MAX - vocab_sizes[j]) {
+                    throw std::runtime_error("deepseek41: Engram bucket range out of range");
+                }
+                primes[j] = (uint32_t) vocab_sizes[j];
+                rows[e] = std::max(rows[e], offsets[j] + vocab_sizes[j]);
+            }
+        }
+        LLAMA_LOG_INFO("%s: canonical Engram: %u layers, %u-gram x %u heads, head dim %u\n",
+                __func__, n_engram, n_ngram, n_head, head_dim);
+        return true;
+    }
+
     std::vector<uint32_t> engram_layer_ids;
 
     if (!ml.get_arr(LLM_KV_DSV41_ENGRAM_LAYERS, engram_layer_ids, false) || engram_layer_ids.empty()) {

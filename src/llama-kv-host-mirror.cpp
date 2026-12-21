@@ -582,7 +582,7 @@ bool io_to_device::flush() {
     for (const auto & p : pending) {
         const bool dma = ops && dev && on_device(p.t) && tier && tier->registered(p.src, p.size);
         if (dma) {
-            frags.push_back({ (uint8_t *) p.t->data + p.off, (void *) p.src, tier->alias_of(p.src), p.size });
+            frags.push_back({ (uint8_t *) p.t->data + p.off, const_cast<uint8_t *>(p.src), tier->alias_of(p.src), p.size });
         } else {
             slow.push_back(&p);
         }

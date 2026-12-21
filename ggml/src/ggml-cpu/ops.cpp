@@ -10402,6 +10402,22 @@ void ggml_compute_forward_clamp(
         case GGML_TYPE_I32:
         case GGML_TYPE_I64:
         case GGML_TYPE_F64:
+        case GGML_TYPE_EXL3_1:
+        case GGML_TYPE_EXL3_2:
+        case GGML_TYPE_EXL3_3:
+        case GGML_TYPE_EXL3_4:
+        case GGML_TYPE_EXL3_5:
+        case GGML_TYPE_EXL3_6:
+        case GGML_TYPE_EXL3_7:
+        case GGML_TYPE_EXL3_8:
+        case GGML_TYPE_EXL3M_1:
+        case GGML_TYPE_EXL3M_2:
+        case GGML_TYPE_EXL3M_3:
+        case GGML_TYPE_EXL3M_4:
+        case GGML_TYPE_EXL3M_5:
+        case GGML_TYPE_EXL3M_6:
+        case GGML_TYPE_EXL3M_7:
+        case GGML_TYPE_EXL3M_8:
         case GGML_TYPE_COUNT:
             {
                 GGML_ABORT("fatal error");
@@ -13769,9 +13785,9 @@ void ggml_compute_forward_pool_2d_back(
 #if defined(__AVX512F__)
 // AVX-512 bilinear (non-antialias) / bicubic upscale for one (i2,i3) plane.
 // Requires contiguous rows in src (nb00 == 4) and dst (nb0 == 4). x-indices/weights precomputed once per call.
-static void ggml_upscale_plane_avx512(const char * src, int64_t nb01, int64_t ne00, int64_t ne01,
+static void ggml_upscale_plane_avx512(const char * src, int64_t nb01, int64_t /*ne00*/, int64_t ne01,
                                       float * dst, int64_t nb1, int64_t ne0, int64_t ne1,
-                                      float sf0, float sf1, float pixel_offset, bool bicubic,
+                                      float /*sf0*/, float sf1, float pixel_offset, bool bicubic,
                                       const int32_t * xi, const float * xw) {
     if (!bicubic) {
         // xi: [x0[ne0], x1[ne0]], xw: [dx[ne0]]
@@ -20621,7 +20637,7 @@ static void ggml_compute_forward_ssm_scan_f32_m2_shard(
 // Per head and 64-token chunk: L = cumsum(softplus(dt)*A), M = exp(L[t]-L[s]) * (C B^T) (s<=t),
 // Y = M (dt*X) + exp(L) C S, S' = exp(L[q-1]) S + sum_s exp(L[q-1]-L[s]) B[s] (dt_s X[s])^T.
 // Restricted to d_state=128, dim=64, K=1, nt>=64, all A<=0 (so every exponent is <= 0).
-static bool ggml_ssm_scan_mamba2_chunk64(const ggml_compute_params * params, ggml_tensor * dst, int ih0, int ih1) {
+static bool ggml_ssm_scan_mamba2_chunk64(const ggml_compute_params * /*params*/, ggml_tensor * dst, int ih0, int ih1) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
     const ggml_tensor * src2 = dst->src[2];

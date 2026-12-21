@@ -153,6 +153,13 @@ IQK_API bool iqk_fused_delta_net(int head_dim, int n_heads, int gqa_ratio, int r
         const float * q_data, const float * k_data, const float * v_data, const float * g_data, const float * beta_data,
         const float * state_in, float * out_data, float * state_out, int save_all_steps, int state_step_stride, int ith, int nth);
 
+IQK_API bool iqk_moe_fused_up_gate_rows(
+        long Nx, long Ny, long ne00, int ne11, int unary_op,
+        int typeA, const void * Aup, const void * Agate, long strideA,
+        int typeB, const void * B, long strideB,
+        float * C, long nb1, long nb2, const void * vrow_mapping, float limit,
+        long first_x, long nrc_x);
+
 #ifdef __cplusplus
 }
 #endif

@@ -228,7 +228,10 @@ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl);
 
 // helpers
 
-// access the internal list of current candidate tokens
+// Access reporting candidates. For n_probs > 0 and temp <= 0, these are a separate
+// T=1 softmax of model logits after reasoning-budget and grammar masking, before
+// the sampling chain (including truncation, penalties and temperature).
+// Token selection is unaffected. Otherwise returns the post-chain candidates.
 // if do_sort == true, the candidates are guaranteed to be sorted afterwards (in descending order of probability)
 // the .sorted flag of the result indicates whether the returned candidates are sorted
 llama_token_data_array * common_sampler_get_candidates(struct common_sampler * gsmpl, bool do_sort);

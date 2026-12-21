@@ -82,7 +82,7 @@ struct FusedMM {
     }
 };
 
-FusedMM::FusedMM(const struct ggml_tensor * w, const float * x, int n_threads) {
+FusedMM::FusedMM(const struct ggml_tensor * w, const float * x, int /*n_threads*/) {
     qt = ggml_get_type_traits_cpu(w->type);
     qtv = ggml_get_type_traits_cpu(qt->vec_dot_type);
     n_in = w->ne[0];
@@ -522,7 +522,7 @@ static void l2_norm(const float * x, float * y, int64_t n, float eps) {
 //   out    : the layer output [n_embd] (the hc-mixed result of the ffn side)
 //   conv_state, ssm_state : the memory context tensors (row layout)
 // All weights come from the model's layer tensors; every op mirrors the graph.
-void fused_gdn_layer(
+static void fused_gdn_layer(
         const struct llama_layer & L,
         const struct llama_hparams & hp,
         const float * x, float * res_in_out, float * out,
@@ -538,8 +538,6 @@ void fused_gdn_layer(
     const int64_t H_k      = hp.ssm_n_group;          // 16
     const int64_t H_v      = hp.ssm_dt_rank;          // 48
     const int64_t S_v      = hp.ssm_d_state;          // 128
-    const int64_t n_in     = hc_dim;
-    const int64_t low_rank = hp.hc_low_rank;           // 320
 
     (void) n_threads;
 
@@ -835,7 +833,7 @@ static void fused_head(const struct llama_model_qwen4exp & model,
 // The PLE (layer 1) and the full-attention layers still need the memory-context
 // transcription; this skeleton runs the GDN layers and marks the rest.
 // Returns false until every layer type is wired.
-bool fused_decode_token(const struct llama_model_qwen4exp & model,
+static bool fused_decode_token(const struct llama_model_qwen4exp & model,
                         const struct llama_hparams & hp,
                         const float * tok_embd,
                         float * logits,
@@ -1048,7 +1046,7 @@ static void fused_attn_qsa(
 //   n_visible    : the cells this token may attend to (pos < pos)
 //   idx_n_used   : the used indexer cells
 // Returns false when a cache type is unsupported (falls back to the graph).
-bool fused_full_attn_layer(
+static bool fused_full_attn_layer(
         const struct llama_layer & L,
         const struct llama_hparams & hp,
         const FusedRopeParams & rp,
@@ -1431,7 +1429,7 @@ bool fused_full_attn_layer(
 //   tok : the current token; prev : the n_gram-1 predecessors (oldest first)
 //   hidden : the hc-wide input; res : the wide residual (updated in place)
 //   ple_conv_state : the [hist, hc_dim] conv history (updated in place)
-void fused_ple(
+static void fused_ple(
         const struct llama_model_qwen4exp & model,
         const struct llama_hparams & hp,
         const struct llama_layer & L,
@@ -1813,7 +1811,6 @@ bool llama_model_qwen4exp::fused_decode(
     const int64_t hc_dim = hc * n_embd;
     const int32_t tok = ubatch.token[0];
     const int64_t pos = ubatch.pos[0];
-    const int64_t seq = ubatch.seq_id[0][0];
 
     // the rope/YaRN parameters: exactly the members llm_graph_context's ctor
     // takes from the cparams (llama-graph.cpp), so the fused decode ropes the
@@ -1918,7 +1915,7 @@ bool llama_model_qwen4exp::fused_decode(
                    hist * hc_dim * sizeof(float));
             fused_ple(*this, hparams, L, tok, prev, res_hc.data(), res_hc.data(),
                       ple_state_copy.data(), n_threads);
-            memcpy((void *) ((const char *) pl->data + (size_t) head * row_bytes),
+            memcpy((char *) pl->data + (size_t) head * row_bytes,
                    ple_state_copy.data(), hist * hc_dim * sizeof(float));
         } 
         if (hparams.is_recr(il)) {
@@ -1929,8 +1926,8 @@ bool llama_model_qwen4exp::fused_decode(
             const int head = (int) recr->get_head();
             const size_t rrow = ggml_row_size(rl->type, rl->ne[0]);
             const size_t srow = ggml_row_size(sl->type, sl->ne[0]);
-            const float * conv_state = (const float *) ((const char *) rl->data + (size_t) head * rrow);
-            const float * ssm_state  = (const float *) ((const char *) sl->data + (size_t) head * srow);
+            float * conv_state = (float *) ((char *) rl->data + (size_t) head * rrow);
+            float * ssm_state  = (float *) ((char *) sl->data + (size_t) head * srow);
             // the fused layer works on copies for the state (in-place safety);
             // the conv row width is (d_conv-1)*conv_channels == rl->ne[0]
             std::vector<float> conv_c(rl->ne[0]), ssm_c(sl->ne[0]);
@@ -1938,8 +1935,8 @@ bool llama_model_qwen4exp::fused_decode(
             memcpy(ssm_c.data(), ssm_state, sl->ne[0] * sizeof(float));
             fused_gdn_layer(L, hparams, res_hc.data(), res_hc.data(), layer_out.data(),
                             conv_c.data(), ssm_c.data(), n_threads, il);
-            memcpy((void *) conv_state, conv_c.data(), rl->ne[0] * sizeof(float));
-            memcpy((void *) ssm_state, ssm_c.data(), sl->ne[0] * sizeof(float));
+            memcpy(conv_state, conv_c.data(), rl->ne[0] * sizeof(float));
+            memcpy(ssm_state, ssm_c.data(), sl->ne[0] * sizeof(float));
         }
         if (!hparams.is_recr(il)) {
             // the full-attn layer: the KV + indexer cache slices. The cell

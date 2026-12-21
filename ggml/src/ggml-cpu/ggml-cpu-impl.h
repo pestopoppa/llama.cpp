@@ -559,6 +559,16 @@ const struct ggml_tensor * ggml_cpu_ssm_fwd_lookup(const struct ggml_compute_par
 // OPT-131 test hook: SSM_SCAN nodes whose state CPY was forwarded, process lifetime (benches extern it)
 long long ggml_cpu_ssm_state_fwd_count(void);
 // [C25-CPU-HC-FUSE] hyper-connection seam fusion hooks (implemented in hc-fuse-cpu.cpp)
+void ggml_cpu_set_hc_fuse_merged_scale_silu(int on);
+long long ggml_cpu_hc_fuse_barrier_count(void);
+int ggml_cpu_hc_fuse_last_skip_count(void);
+long long ggml_cpu_hc_fuse_unsafe_count(void);
+int ggml_cpu_topk_select_enabled(void);
+int ggml_cpu_topk_exact_enabled(void);
+void ggml_cpu_set_fa_sparse_topk(int on);
+int ggml_cpu_fa_sparse_topk_enabled_c(void);
+int ggml_cpu_fa_sp_prefill_enabled_c(void);
+int ggml_cpu_fa_sparse_topk_kv_types_ok_c(enum ggml_type k_type, enum ggml_type v_type);
 void ggml_cpu_hc_fuse_setup(void ** plan_slot, struct ggml_cgraph * g);
 void ggml_cpu_hc_fuse_teardown(void * plan_ptr);
 void ggml_cpu_hc_fuse_free(void * plan_ptr);

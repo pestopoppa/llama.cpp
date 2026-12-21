@@ -6,7 +6,9 @@
 // cache line
 //
 
-#if defined(__cpp_lib_hardware_interference_size)
+#if defined(__GCC_DESTRUCTIVE_SIZE)
+#define CACHE_LINE_SIZE __GCC_DESTRUCTIVE_SIZE
+#elif defined(__cpp_lib_hardware_interference_size)
 #define CACHE_LINE_SIZE std::hardware_destructive_interference_size
 #else
 #if defined(__POWER9_VECTOR__)

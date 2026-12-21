@@ -5,7 +5,6 @@
 #include "llama-graph.h"
 #include "llama-impl.h"
 
-bool llama_gdn_snap_inplace_enabled(); // [Q38FN-GDN-SNAP] src/models/delta-net-base.cpp
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-ckpt-mt.h"
@@ -2410,9 +2409,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                     if (nd->op == GGML_OP_RMS_NORM && nd->data && ni < 30 && !getenv("GGML_FUSED_NORMSRC")) {
                         // the rms_norm output + its eps + the name + the src0's first values
                         const ggml_tensor * s0 = nd->src[0];
+                        float eps;
+                        memcpy(&eps, nd->op_params, sizeof(eps));
                         fprintf(stderr, "rms_norm[%d] %s eps=%.6g out[0..3]=%.6g %.6g %.6g %.6g src0=%s ne=[%lld,%lld,%lld] src0[0..3]=%.6g %.6g %.6g %.6g\n",
                                 ni, ggml_get_name(nd),
-                                ((const float *) nd->op_params)[0],
+                                eps,
                                 ((const float *) nd->data)[0], ((const float *) nd->data)[1],
                                 ((const float *) nd->data)[2], ((const float *) nd->data)[3],
                                 s0 ? ggml_get_name(s0) : "?",
@@ -4159,7 +4160,7 @@ static bool llama_state_fast_copy(const std::vector<INFO> & infos, bool to_host)
     }
     for (const auto & info : infos) {
         uint8_t * tdata = (uint8_t *) info.tensor->data + info.offset;
-        uint8_t * hdata = (uint8_t *) info.ptr;
+        uint8_t * hdata = const_cast<uint8_t *>(info.ptr);
         uint8_t * dst   = to_host ? hdata : tdata;
         const uint8_t * src = to_host ? tdata : hdata;
         if (info.size >= LLAMA_FAST_CKPT_MIN_CHUNK) {

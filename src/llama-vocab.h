@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama.h"
+#include "llama-vocab-regex.h"
 
 #include <string>
 #include <string_view>
@@ -67,6 +68,14 @@ enum llama_vocab_pre_type {
     LLAMA_VOCAB_PRE_TYPE_MELLUM2           = 55,
     LLAMA_VOCAB_PRE_TYPE_LAGUNA            = 56,
 };
+
+// pre-tokenizer of a BPE vocab
+struct llama_vocab_bpe_pre {
+    std::vector<llama_vocab_regex> regexes; // applied in order
+    bool byte_encode = true;            // GPT-2 byte encoding; false for SPM-style BPE (raw UTF-8)
+};
+
+llama_vocab_bpe_pre llama_vocab_get_bpe_pre(enum llama_vocab_pre_type type);
 
 struct LLM_KV;
 struct llama_model_loader;

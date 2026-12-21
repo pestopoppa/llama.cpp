@@ -42,15 +42,18 @@ struct llama_dsv41_engram_spec {
     uint32_t n_head   = 0; // engram_n_heads                             (8)
     uint32_t n_col    = 0; // (n_ngram - 1) * n_head                     (24)
 
+    bool canonical = false;
+    uint32_t head_dim = 0;
+
     uint32_t pad_id                = 0; // already a COMPRESSED id (engram.py:147)
     uint32_t compressed_vocab_size = 0;
 
     std::vector<uint32_t> layer_ids;   // [n_engram]           engram.layer_ids
-    std::vector<uint64_t> rows;        // [n_engram]           engram.rows
+    std::vector<uint64_t> rows;        // [n_engram]           addressed row limit per module
     std::vector<uint32_t> token_map;   // [n_vocab]            engram.token_map
     std::vector<uint64_t> multipliers; // [n_engram][n_ngram]  engram.multipliers
     std::vector<uint32_t> primes;      // [n_engram][n_col]    engram.primes
-    std::vector<uint64_t> offsets;     // [n_engram][n_col]    derived: exclusive cumsum of primes
+    std::vector<uint64_t> offsets;     // [n_engram][n_col]    global for canonical, per-layer for legacy
 
     bool empty() const { return n_engram == 0; }
 
@@ -60,8 +63,7 @@ struct llama_dsv41_engram_spec {
     // token_map lookup; DEAD for an out-of-range id rather than an out-of-bounds read
     int32_t compress(llama_token tok) const;
 
-    // Read deepseek41.engram.* out of the GGUF and derive n_ngram / n_head / n_col / offsets.
-    // Returns false (leaving the spec empty) when engram.layer_ids is absent.
+    // Read canonical PLE metadata or legacy deepseek41.engram.*; false when neither declares layers.
     bool load(llama_model_loader & ml, uint32_t n_vocab);
 
     // Every invariant the reference relies on. Throws on the first violation.
@@ -69,7 +71,7 @@ struct llama_dsv41_engram_spec {
 
     // ngram[0] is the current token's compressed id (or DEAD); ngram[j] is j positions back
     // (or DEAD when that position is before the sequence start or itself dead). out receives
-    // n_engram * n_col row ids, already offset into each layer's own table.
+    // n_engram * n_col row ids, offset into the shared canonical table or each legacy layer's table.
     void hash(const int32_t * ngram, int32_t * out) const;
 };
 

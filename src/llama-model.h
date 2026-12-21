@@ -567,6 +567,7 @@ struct llama_layer {
     // DeepSeek-V4.1 Engram (see src/models/deepseek41.cpp; the compute op is DS41-B7)
     struct ggml_tensor * engram_embd   = nullptr; // packed FP8 n-gram table, stored as I8 rows
     struct ggml_tensor * engram_kv     = nullptr;
+    struct ggml_tensor * engram_gate   = nullptr;
     struct ggml_tensor * engram_q_norm = nullptr; // learned gate vector, not a norm
     struct ggml_tensor * engram_k_norm = nullptr; // learned gate vector, not a norm
 
@@ -894,7 +895,7 @@ struct llama_model {
 
     virtual bool supports_fused_decode() const { return false; }
     // cparams carries the runtime rope/YaRN parameters (the same values llm_graph_context reads)
-    virtual bool fused_decode(const llama_ubatch & ubatch, const struct llama_memory_context_i * mctx, class llm_graph_result * res, const llama_cparams & cparams, const struct ggml_tensor * const * prev_layer_inp) const { return false; }
+    virtual bool fused_decode(const llama_ubatch & /*ubatch*/, const struct llama_memory_context_i * /*mctx*/, class llm_graph_result * /*res*/, const llama_cparams & /*cparams*/, const struct ggml_tensor * const * /*prev_layer_inp*/) const { return false; }
     virtual void load_stats  (llama_model_loader & ml) = 0;
     virtual void load_hparams(llama_model_loader & ml) = 0;
     virtual void load_vocab  (llama_model_loader & ml) = 0;
