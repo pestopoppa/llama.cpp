@@ -1,5 +1,6 @@
 #include "ggml-lever-registry.h"
 
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -109,8 +110,15 @@ int main(int argc, char ** argv) {
         }
         const std::string path = argc == 2 ? argv[1] :
             "test-lever-registry-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".json";
-        CHECK(ggml_lever_registry_count() == 32);
-        CHECK(sizeof(table) / sizeof(table[0]) == 32);
+        // 32 Stage 4a/v13.1 family levers + 307 V14 sprawl-gate legacy env registrations.
+        CHECK(ggml_lever_registry_count() == 339);
+        CHECK(sizeof(table) / sizeof(table[0]) == 339);
+        {
+            std::set<std::string> envs;
+            for (const metadata & item : table) {
+                CHECK(!*item.legacy || envs.insert(item.legacy).second); // one lever per legacy env
+            }
+        }
         // b50185a54 effective defaults (ZERO silent flips): unset legacy env == default_on.
         const struct { ggml_lever_id id; const char * key; const char * legacy; bool on; const char * substrate; } v13p1[] = {
             {GGML_LEVER_C4_NOHUGEPAGE_NUMA,         "c4_nohugepage_numa",         "GGML_NOHUGEPAGE",         true,  "EPYC"},
@@ -209,6 +217,29 @@ int main(int argc, char ** argv) {
         CHECK(!ggml_lever_enabled(GGML_LEVER_G8_EXL3_TRANSFORM_FOLD) && !ggml_lever_enabled(GGML_LEVER_G9_DISPATCH_FALLBACK_GUARD));
         CHECK(!ggml_lever_enabled(GGML_LEVER_G11_MOE_SINGLE_FLIGHT) && !ggml_lever_enabled(GGML_LEVER_H4_MULTIGPU_INTERNAL_AR));
         CHECK(!ggml_lever_enabled(GGML_LEVER_C5_QSA_ELIDE_ASYM));
+        // V14 sprawl-gate registrations: unset env == b50185a54 call-site default; boolean aliases flip,
+        // "[value]" tunables never parse as booleans (numeric values neither flip nor warn).
+        const struct { ggml_lever_id id; const char * legacy; bool on; const char * value; bool expect; } v14[] = {
+            {GGML_LEVER_ENV_GGML_CPU_SOFTMAX_FUSED,     "GGML_CPU_SOFTMAX_FUSED",     true,  "0",  false},
+            {GGML_LEVER_ENV_GGML_HIP_NO_ATOMICS,        "GGML_HIP_NO_ATOMICS",        true,  "0",  false},
+            {GGML_LEVER_ENV_LLAMA_KV_AM_BETA,           "LLAMA_KV_AM_BETA",           false, "1",  true},
+            {GGML_LEVER_ENV_GGML_IQK_FA_SINKS,          "GGML_IQK_FA_SINKS",          false, "1",  true},
+            {GGML_LEVER_ENV_GGML_CPU_SGEMM_STATIC_JOBS, "GGML_CPU_SGEMM_STATIC_JOBS", true,  "0",  false},
+            {GGML_LEVER_ENV_GGML_HIP_W33J_Q4K_MIN_T,    "GGML_HIP_W33J_Q4K_MIN_T",    false, "0",  false},
+            {GGML_LEVER_ENV_GGML_HIP_Q4_MOE_W39,        "GGML_HIP_Q4_MOE_W39",        true,  "0",  true},
+            {GGML_LEVER_ENV_LLAMA_CAFE3_ALPHA,          "LLAMA_CAFE3_ALPHA",          false, "1",  false},
+        };
+        for (const auto & v : v14) {
+            CHECK(v.id >= 32 && std::string(table[v.id].legacy) == v.legacy && table[v.id].default_on == v.on);
+            CHECK(std::string(ggml_lever_key(v.id)) == std::string("env_") + [](std::string k) {
+                for (char & c : k) { c = (char) std::tolower((unsigned char) c); } return k; }(v.legacy));
+            ggml_lever_registry_reset_for_test("");
+            CHECK(ggml_lever_enabled(v.id) == v.on);
+            env(v.legacy, v.value);
+            ggml_lever_registry_reset_for_test("");
+            CHECK(ggml_lever_enabled(v.id) == v.expect);
+            env(v.legacy, nullptr);
+        }
         // Subpath legacy variables must not kill an umbrella family; the override does.
         const struct { const char * var; ggml_lever_id id; } umbrella[] = {
             {"GGML_HIP_NORM_ROPE_FUSE",      GGML_LEVER_G1_NORM_ROPE_SETROWS},

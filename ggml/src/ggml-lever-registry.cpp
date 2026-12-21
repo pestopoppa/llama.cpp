@@ -17,9 +17,14 @@ struct lever_info {
     const char * substrate;
     const char * depends;
     const char * conflicts;
+    bool value_tunable; // DESC "[value] ...": numeric/string knob, never parsed as a boolean alias
 };
-const lever_info info[] = {
-#define GGML_LEVER(ID, KEY, ENV, DEFAULT, SUBSTRATE, DEPENDS, CONFLICTS, DESC) {KEY, ENV, DEFAULT != 0, SUBSTRATE, DEPENDS, CONFLICTS},
+// constexpr keeps info[] constant-initialized (no static-init-order hazard for early ggml_lever_enabled callers).
+constexpr bool is_value_desc(const char * d) {
+    return d[0] == '[' && d[1] == 'v' && d[2] == 'a' && d[3] == 'l' && d[4] == 'u' && d[5] == 'e' && d[6] == ']';
+}
+constexpr lever_info info[] = {
+#define GGML_LEVER(ID, KEY, ENV, DEFAULT, SUBSTRATE, DEPENDS, CONFLICTS, DESC) {KEY, ENV, DEFAULT != 0, SUBSTRATE, DEPENDS, CONFLICTS, is_value_desc(DESC)},
 #include "ggml-lever-registry.def"
 #undef GGML_LEVER
 };
@@ -69,7 +74,7 @@ void dump_at_exit() {
 void initialize(const char * override_spec) {
     for (int i = 0; i < GGML_LEVER_COUNT; ++i) {
         enabled[i] = info[i].default_on;
-        const char * env = *info[i].legacy_env ? std::getenv(info[i].legacy_env) : nullptr;
+        const char * env = *info[i].legacy_env && !info[i].value_tunable ? std::getenv(info[i].legacy_env) : nullptr;
         if (env) {
             if (!std::strcmp(env, "0") || !std::strcmp(env, "false") || !std::strcmp(env, "off")) {
                 enabled[i] = false;
