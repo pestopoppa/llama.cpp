@@ -682,6 +682,7 @@ if (NOT GGML_BACKEND_DL)
         llama_build_and_test(test-rope-1m-precision-cpu.cpp)
         target_include_directories(test-rope-1m-precision-cpu PRIVATE ${LLAMA_ROPE_FP64_ORACLE_DIR})
     endif()
+    llama_build_and_test(test-tq1-fwht-parity.cpp)
     llama_build_and_test(test-qkv-concat.cpp)    # AK-BW-27B-ATTN-KV-CONCAT arm (b): zero-copy Q|K|V alias == separate
     llama_build_and_test(test-col2im-1d.cpp)
     llama_build_and_test(test-gather-rows-e4m3-e8m0.cpp)
