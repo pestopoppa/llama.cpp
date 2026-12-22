@@ -95,6 +95,10 @@ bool ggml_cuda_op_fwht(ggml_backend_cuda_context & ctx, const ggml_tensor * src,
         case 512:
             ggml_cuda_kernel_launch(fwht_cuda<512>, launch_params, src_d, dst_d, rows, scale);
             return true;
+        case 1024:
+            // wave64 (gfx90a): el_w=16 regs/lane; wave32: el_w=32. Generic butterfly handles both.
+            ggml_cuda_kernel_launch(fwht_cuda<1024>, launch_params, src_d, dst_d, rows, scale);
+            return true;
         default:
             return false;
     }
