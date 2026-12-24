@@ -672,6 +672,12 @@ if (NOT GGML_BACKEND_DL)
     llama_build_and_test(test-quantize-fns.cpp)
     llama_build_and_test(test-quantize-perf.cpp)
     llama_build_and_test(test-rope.cpp)
+    # [ROPE-1M-PHASE-PRECISION-1] CPU GGML_CPU_ROPE_FP64=0/1 vs the shared FP64 oracle at 64K..2M
+    set(LLAMA_ROPE_FP64_ORACLE_DIR "/mnt/raid0/llm/tmp/rope_fp64_oracle" CACHE PATH "dir holding rope_fp64_oracle.h")
+    if (EXISTS "${LLAMA_ROPE_FP64_ORACLE_DIR}/rope_fp64_oracle.h")
+        llama_build_and_test(test-rope-1m-precision-cpu.cpp)
+        target_include_directories(test-rope-1m-precision-cpu PRIVATE ${LLAMA_ROPE_FP64_ORACLE_DIR})
+    endif()
     llama_build_and_test(test-qkv-concat.cpp)    # AK-BW-27B-ATTN-KV-CONCAT arm (b): zero-copy Q|K|V alias == separate
     llama_build_and_test(test-col2im-1d.cpp)
     llama_build_and_test(test-gather-rows-e4m3-e8m0.cpp)

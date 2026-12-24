@@ -10451,6 +10451,44 @@ static void rope_yarn(
     *sin_theta = sinf(theta) * mscale;
 }
 
+// ROPE-1M-PHASE-PRECISION-1 (upstream PR #34498 pattern): double-precision RoPE phase generation.
+// theta recurrence, YaRN ramp/mix and sin/cos are evaluated in IEEE double; narrowing to float happens
+// only at the final store into the cos/sin cache. GGML_CPU_ROPE_FP64=0 restores the legacy float32
+// recurrence (bit-identical to the pre-change path) for ABBA benchmarking / parity proof. Default ON.
+static bool ggml_rope_fp64_enabled() {
+    static std::atomic<int> enabled{-1};
+    int value = enabled.load(std::memory_order_relaxed);
+    if (value < 0) {
+        const char * env = getenv("GGML_CPU_ROPE_FP64");
+        value = (env == nullptr || strcmp(env, "0") != 0);
+        enabled.store(value, std::memory_order_relaxed);
+    }
+    return value != 0;
+}
+
+// theta_scale carried as double; legacy mode reproduces the float powf value exactly.
+static double ggml_rope_theta_scale(float freq_base, int n_dims) {
+    if (ggml_rope_fp64_enabled()) {
+        return std::pow((double) freq_base, -2.0/(double) n_dims);
+    }
+    return (double) powf(freq_base, -2.0f/n_dims);
+}
+
+static inline void rope_yarn_f64(
+    double theta_extrap, double freq_scale, const float corr_dims[2], int64_t i0, double ext_factor, double mscale,
+    float * cos_theta, float * sin_theta, double sin_sign) {
+    const double theta_interp = freq_scale * theta_extrap;
+    double theta = theta_interp;
+    if (ext_factor != 0.0) {
+        const double y = ((double) (i0 / 2) - (double) corr_dims[0]) / std::max(0.001, (double) corr_dims[1] - (double) corr_dims[0]);
+        const double ramp_mix = (1.0 - std::min(1.0, std::max(0.0, y))) * ext_factor;
+        theta = theta_interp * (1.0 - ramp_mix) + theta_extrap * ramp_mix;
+        mscale *= 1.0 + 0.1 * std::log(1.0 / freq_scale);
+    }
+    *cos_theta = (float) (std::cos(theta) * mscale);
+    *sin_theta = (float) (std::sin(theta) * mscale * sin_sign);
+}
+
 // OPT-226: env-gated GGML_CPU_ROPE_SINCOS_AVX512=1 (default OFF) 16-wide AVX-512 rope cache init.
 // theta chain stays scalar (same sequential float products as reference); YaRN mix + mscale hoisted;
 // sin/cos via double-precision pi/2 reduction (accurate for |theta| up to ~1e7) + Cephes polys.
@@ -10574,10 +10612,19 @@ static bool ggml_opt226_fast(const ggml_compute_params * params) {
 
 static void ggml_rope_cache_init(
      float theta_base, float freq_scale, const float * freq_factors, float corr_dims[2], int64_t ne0, float ext_factor, float mscale,
-     float * cache, float sin_sign, float theta_scale, bool fast = false) {
+     float * cache, float sin_sign, double theta_scale, bool fast = false) {
+    if (ggml_rope_fp64_enabled()) {
+        double theta = (double) theta_base;
+        for (int64_t i0 = 0; i0 < ne0; i0 += 2) {
+            const double ff = freq_factors ? (double) freq_factors[i0/2] : 1.0;
+            rope_yarn_f64(theta/ff, freq_scale, corr_dims, i0, ext_factor, mscale, &cache[i0 + 0], &cache[i0 + 1], sin_sign);
+            theta *= theta_scale;
+        }
+        return;
+    }
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
     if (fast) {
-        ggml_rope_cache_init_avx512(theta_base, freq_scale, freq_factors, corr_dims, ne0, ext_factor, mscale, cache, sin_sign, theta_scale);
+        ggml_rope_cache_init_avx512(theta_base, freq_scale, freq_factors, corr_dims, ne0, ext_factor, mscale, cache, sin_sign, (float) theta_scale);
         return;
     }
 #else
@@ -10592,26 +10639,27 @@ static void ggml_rope_cache_init(
         );
         cache[i0 + 1] *= sin_sign;
 
-        theta *= theta_scale;
+        theta *= (float) theta_scale;
     }
 }
 
-static void ggml_mrope_cache_init(
-     float theta_base_t, float theta_base_h, float theta_base_w, float theta_base_e, int sections[4], bool is_imrope, bool indep_sects,
+template <typename R> // R = float (legacy recurrence) or double (GGML_CPU_ROPE_FP64)
+static void ggml_mrope_cache_init_impl(
+     R theta_base_t, R theta_base_h, R theta_base_w, R theta_base_e, int sections[4], bool is_imrope, bool indep_sects,
      float freq_scale, const float * freq_factors, float corr_dims[2], int64_t ne0, float ext_factor, float mscale,
-     float * cache, float sin_sign, float theta_scale) {
+     float * cache, float sin_sign, R theta_scale) {
     // ref: https://github.com/jquesnelle/yarn/blob/master/scaled_rope/LlamaYaRNScaledRotaryEmbedding.py
-    float theta_t = theta_base_t;
-    float theta_h = theta_base_h;
-    float theta_w = theta_base_w;
-    float theta_e = theta_base_e;  // extra position id for vision encoder
+    R theta_t = theta_base_t;
+    R theta_h = theta_base_h;
+    R theta_w = theta_base_w;
+    R theta_e = theta_base_e;  // extra position id for vision encoder
     int sect_dims = sections[0] + sections[1] + sections[2] + sections[3];
     int sec_w = sections[1] + sections[0];
     int sec_e = sections[2] + sec_w;
     GGML_ASSERT(sect_dims <= ne0);
 
     for (int64_t i0 = 0; i0 < ne0; i0 += 2) {
-        const float ff = freq_factors ? freq_factors[i0/2] : 1.0f;
+        const R ff = freq_factors ? (R) freq_factors[i0/2] : (R) 1;
 
         int sector = (i0 / 2) % sect_dims;
         if (indep_sects) {
@@ -10631,7 +10679,7 @@ static void ggml_mrope_cache_init(
             }
         }
 
-        float theta = theta_t;
+        R theta = theta_t;
         if (is_imrope) { // qwen3vl apply interleaved mrope
             if (sector % 3 == 1 && sector < 3 * sections[1]) {
                 theta = theta_h;
@@ -10654,15 +10702,32 @@ static void ggml_mrope_cache_init(
             }
         }
 
-        rope_yarn(
-            theta/ff, freq_scale, corr_dims, i0, ext_factor, mscale, &cache[i0 + 0], &cache[i0 + 1]
-        );
-        cache[i0 + 1] *= sin_sign;
+        if constexpr (std::is_same<R, double>::value) {
+            rope_yarn_f64(theta/ff, freq_scale, corr_dims, i0, ext_factor, mscale, &cache[i0 + 0], &cache[i0 + 1], sin_sign);
+        } else {
+            rope_yarn(
+                theta/ff, freq_scale, corr_dims, i0, ext_factor, mscale, &cache[i0 + 0], &cache[i0 + 1]
+            );
+            cache[i0 + 1] *= sin_sign;
+        }
 
         theta_t *= theta_scale;
         theta_w *= theta_scale;
         theta_h *= theta_scale;
         theta_e *= theta_scale;
+    }
+}
+
+static void ggml_mrope_cache_init(
+     int64_t p_t, int64_t p_h, int64_t p_w, int64_t p_e, int sections[4], bool is_imrope, bool indep_sects,
+     float freq_scale, const float * freq_factors, float corr_dims[2], int64_t ne0, float ext_factor, float mscale,
+     float * cache, float sin_sign, double theta_scale) {
+    if (ggml_rope_fp64_enabled()) {
+        ggml_mrope_cache_init_impl<double>((double) p_t, (double) p_h, (double) p_w, (double) p_e, sections, is_imrope, indep_sects,
+            freq_scale, freq_factors, corr_dims, ne0, ext_factor, mscale, cache, sin_sign, theta_scale);
+    } else {
+        ggml_mrope_cache_init_impl<float>((float) p_t, (float) p_h, (float) p_w, (float) p_e, sections, is_imrope, indep_sects,
+            freq_scale, freq_factors, corr_dims, ne0, ext_factor, mscale, cache, sin_sign, (float) theta_scale);
     }
 }
 
@@ -10827,7 +10892,7 @@ static void ggml_compute_forward_rope_flt(
     // row index used to determine which thread to use
     int ir = 0;
 
-    const float theta_scale = powf(freq_base, -2.0f/n_dims);
+    const double theta_scale = ggml_rope_theta_scale(freq_base, n_dims);
 
     float corr_dims[2];
     ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, corr_dims);
@@ -11012,7 +11077,7 @@ void ggml_compute_forward_rms_norm_mul_rope_fused(
     const int64_t ir0 = (nr * ith) / nth;
     const int64_t ir1 = (nr * (ith + 1)) / nth;
 
-    const float theta_scale = powf(freq_base, -2.0f/n_dims);
+    const double theta_scale = ggml_rope_theta_scale(freq_base, n_dims);
     float corr_dims[2];
     ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, corr_dims);
     const bool rope_avx512 = ggml_rope_avx512_enabled();
@@ -11161,7 +11226,8 @@ static bool ggml_rope_concat_avx512_enabled() {
 }
 
 struct ggml_rope_concat_setup {
-    float freq_scale, ext_factor, attn_factor, theta_scale, sin_sign;
+    float freq_scale, ext_factor, attn_factor, sin_sign;
+    double theta_scale;
     float corr_dims[2];
     int n_dims, mode;
     int64_t pe_ne0, nope_ne0, cache_ne0;
@@ -11184,7 +11250,7 @@ static void ggml_rope_concat_setup_init(ggml_rope_concat_setup & st, const ggml_
     memcpy(&beta_slow,      (const int32_t *) rope_node->op_params + 10, sizeof(float));
     st.pe_ne0      = rope_node->ne[0];
     st.nope_ne0    = nope_src->ne[0];
-    st.theta_scale = powf(freq_base, -2.0f / st.n_dims);
+    st.theta_scale = ggml_rope_theta_scale(freq_base, st.n_dims);
     ggml_rope_yarn_corr_dims(st.n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, st.corr_dims);
     st.freq_factors = rope_node->src[2] ? (const float *) rope_node->src[2]->data : nullptr;
     st.sin_sign     = forward ? 1.0f : -1.0f;
@@ -11365,7 +11431,7 @@ void ggml_compute_forward_rope_set_rows_fused(
     memcpy(&beta_slow,   (const int32_t *) rope->op_params + 10, sizeof(float));
     memcpy(&sections,    (const int32_t *) rope->op_params + 11, sizeof(int)*4);
 
-    const float theta_scale = powf(freq_base, -2.0f/n_dims);
+    const double theta_scale = ggml_rope_theta_scale(freq_base, n_dims);
     float corr_dims[2];
     ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, corr_dims);
 
