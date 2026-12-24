@@ -630,6 +630,42 @@ class Qwen3_5MoeTextModel(_Qwen35MtpMixin, _Qwen35MRopeMixin, _LinearAttentionVR
     model_arch = gguf.MODEL_ARCH.QWEN35MOE
 
 
+def remap_speculators_dflash2(config: dict[str, Any]) -> dict[str, Any]:
+    """Return a detached DFlash2 config for inspection without loading weights."""
+    from copy import deepcopy
+
+    # Opt-in only: preserving non-causal window metadata does not establish
+    # equivalent runtime attention semantics or tensor naming.
+    result = deepcopy(config)
+    if "transformer_layer_config" not in result and "aux_hidden_state_layer_ids" not in result:
+        return result
+
+    body = result.pop("transformer_layer_config", None)
+    taps = result.pop("aux_hidden_state_layer_ids", None)
+    if not isinstance(body, dict) or not body:
+        raise ValueError("expected a Qwen transformer_layer_config")
+    if not isinstance(taps, list) or not taps or any(type(i) is not int or i < 0 for i in taps):
+        raise ValueError("expected nonnegative aux_hidden_state_layer_ids")
+
+    draft = result.setdefault("dflash_config", {})
+    draft["target_layer_ids"] = taps
+    for key in ("conv_kernel_size", "conv_group_size", "selector_rank", "selector_top_k", "block_size"):
+        value = result.pop(key, None)
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"DFlash2 requires a positive {key}")
+        draft[key] = value
+    if "mask_token_id" in result:
+        draft["mask_token_id"] = result.pop("mask_token_id")
+
+    result = {**body, **result}
+    result["architectures"] = ["DFlash2DraftModel"]
+    if "draft_vocab_size" in result:
+        result["vocab_size"] = result["draft_vocab_size"]
+    if result.get("sliding_window") and "sliding_attention" in result.get("layer_types", []):
+        result["use_sliding_window"] = True
+    return result
+
+
 @ModelBase.register("DFlashDraftModel", "DFlash2DraftModel")
 class DFlashModel(Qwen3Model):
     model_arch = gguf.MODEL_ARCH.DFLASH
