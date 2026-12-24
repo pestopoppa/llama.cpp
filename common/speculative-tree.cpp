@@ -322,6 +322,35 @@ llama_token common_dtree_row_argmax(const float * logits, int32_t n_vocab) {
     return (llama_token) std::distance(logits, std::max_element(logits, logits + n_vocab));
 }
 
+void common_dtree_topk_compact(const float * logits, int32_t n_vocab, int32_t k, llama_token * ids, float * vals) {
+    std::vector<llama_token> idx((size_t) n_vocab);
+    for (int32_t i = 0; i < n_vocab; ++i) { idx[i] = i; }
+    k = std::min(k, n_vocab);
+    std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), [&](llama_token a, llama_token b) {
+        return logits[a] > logits[b] || (logits[a] == logits[b] && a < b);
+    });
+    for (int32_t i = 0; i < k; ++i) { ids[i] = idx[i]; vals[i] = logits[idx[i]]; }
+}
+
+llama_token common_dtree_topk_argmax(const llama_token * ids, const float * vals, int32_t k, float eps) {
+    if (k < 2 || !std::isfinite(vals[0])) {
+        return LLAMA_TOKEN_NULL;
+    }
+    const float m = vals[0];
+    if (!(vals[k - 1] < m - eps) || vals[k - 1] == m) {
+        return LLAMA_TOKEN_NULL; // window saturated by (near-)ties: an equal id may sit outside it
+    }
+    llama_token best = LLAMA_TOKEN_NULL;
+    for (int32_t i = 0; i < k; ++i) {
+        if (vals[i] == m) {
+            best = (best == LLAMA_TOKEN_NULL || ids[i] < best) ? ids[i] : best;
+        } else if (m - vals[i] <= eps) {
+            return LLAMA_TOKEN_NULL; // rounding guard
+        }
+    }
+    return best;
+}
+
 int32_t common_dtree_accept_walk(const std::vector<llama_token> & picks, const std::vector<llama_token> & draft) {
     int32_t n = 0;
     for (size_t i = 0; i < draft.size() && i < picks.size(); ++i) {

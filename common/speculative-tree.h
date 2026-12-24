@@ -109,6 +109,19 @@ int32_t common_dtree_greedy_accept_len(
 // host greedy pick over one raw logits row: first maximum (lowest index on ties), exactly the host accept rule
 llama_token common_dtree_row_argmax(const float * logits, int32_t n_vocab);
 
+// DTREE-UNIFIED-GRAPH-AND-TOPK-D2H-1 (b), PR #34666: compact top-K (K=9) verifier history.
+// Instead of copying a full n_vocab logits row D2H, the verifier copies K (id, value) pairs sorted by value desc,
+// ties by lowest id. common_dtree_topk_compact is the host reference of that reduction.
+constexpr int32_t COMMON_DTREE_TOPK_D2H = 9;
+void common_dtree_topk_compact(const float * logits, int32_t n_vocab, int32_t k, llama_token * ids, float * vals);
+// Greedy pick from the compact history with tie + rounding guard. Returns LLAMA_TOKEN_NULL (=> caller must
+// fall back to the full-logits row) when the window cannot prove the exact host argmax:
+//   - non-finite max, or k < 2,
+//   - the K-th value is within eps of the max (a tied/near-tied id could lie outside the window),
+//   - a near-tie (0 < max - v <= eps) inside the window (device rounding may have flipped the order).
+// Otherwise returns the lowest id among the exact maxima == common_dtree_row_argmax.
+llama_token common_dtree_topk_argmax(const llama_token * ids, const float * vals, int32_t k, float eps);
+
 // accept walk over per-row picks (picks[i] = argmax of row i): number of leading i with picks[i] == draft[i]
 int32_t common_dtree_accept_walk(const std::vector<llama_token> & picks, const std::vector<llama_token> & draft);
 
