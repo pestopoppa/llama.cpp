@@ -74,6 +74,44 @@ __device__ void sqrt_softplus_warp_inplace(float (&vals)[experts_per_thread], co
     }
 }
 
+// HIP-TOPK-MOE-BITPACK-SHUFFLE-1 (GGML_HIP_TOPK_MOE_BITPACK=1, compile-time, default off): the per-round butterfly
+// argmax in topk_moe_cuda shuffles one 64-bit packed (ordered value key, expert) word instead of separate
+// float/int registers. Packing: hi = order-preserving key of the value with -0.0f canonicalized to +0.0f,
+// lo = ~((expert << 1) | is_neg_zero). Unsigned u64 max == the reference rule
+// `v > m || (v == m && e < me)` for every non-NaN input (ties -> lowest expert; (-INF, INT_MAX) sentinel loses to
+// every real expert, including real -INF). The is_neg_zero bit never affects order (experts are unique) but lets
+// the winner's value be decoded bit-exactly (-0.0f preserved) without an extra shuffle. With bias, the selected
+// weight wt is fetched once per round from the winning lane's local best. Proof + verifier:
+// /mnt/raid0/llm/tmp/hip_topk_moe_bitpack/. NaN in selection_wt (bias path only) is the sole documented divergence
+// (the reference butterfly is order-dependent on NaN; here NaN ranks as -INF).
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_TOPK_MOE_BITPACK) && GGML_HIP_TOPK_MOE_BITPACK
+#define GGML_TOPK_MOE_BITPACK_ACTIVE 1
+// nan_to_ninf (bias path): selection_wt = wt + bias can be NaN of either sign; a -NaN key would sort below the
+// (-INF, INT_MAX) sentinel and let INT_MAX win a round. NaN is ranked as -INF (ties by lowest expert), so the
+// k ids stay distinct and valid. Unused for has_bias == false, where wt is already NaN-sanitized.
+template <bool nan_to_ninf>
+static __device__ __forceinline__ uint64_t topk_moe_bitpack_pack(const float v, const int expert) {
+    uint32_t       b   = (nan_to_ninf && v != v) ? 0xFF800000u : __float_as_uint(v);
+    const uint32_t nz  = b == 0x80000000u ? 1u : 0u;  // -0.0f == +0.0f must tie -> canonicalize
+    b                  = nz ? 0u : b;
+    const uint32_t key = b ^ ((uint32_t) ((int32_t) b >> 31) | 0x80000000u);
+    const uint32_t lo  = ~(((uint32_t) expert << 1) | nz);
+    return ((uint64_t) key << 32) | lo;
+}
+
+static __device__ __forceinline__ int topk_moe_bitpack_expert(const uint64_t p) {
+    return (int) (~(uint32_t) p >> 1);  // sentinel lo = 1 -> INT_MAX
+}
+
+static __device__ __forceinline__ float topk_moe_bitpack_value(const uint64_t p) {
+    const uint32_t key = (uint32_t) (p >> 32);
+    const uint32_t b   = key ^ (~(uint32_t) ((int32_t) key >> 31) | 0x80000000u);
+    return __uint_as_float(b | ((~(uint32_t) p & 1u) << 31));  // restore -0.0f
+}
+#else
+#define GGML_TOPK_MOE_BITPACK_ACTIVE 0
+#endif
+
 /*
     This kernel does the following:
     1. optionally softmax over the logits per token [n_experts, n_tokens]
@@ -197,6 +235,18 @@ __launch_bounds__(4 * WARP_SIZE, 1) __global__ void topk_moe_cuda(const float * 
                 }
             }
 
+#if GGML_TOPK_MOE_BITPACK_ACTIVE
+            uint64_t best = topk_moe_bitpack_pack<true>(max_val_s, max_expert);
+#pragma unroll
+            for (int mask = WARP_SIZE / 2; mask > 0; mask /= 2) {
+                const uint64_t other = __shfl_xor_sync(0xFFFFFFFF, best, mask, WARP_SIZE);
+                best                 = other > best ? other : best;
+            }
+            max_expert = topk_moe_bitpack_expert(best);
+            // every lane's max_val is the wt of its own local best (or -INF for the sentinel), so the winner lane
+            // holds exactly the wt the 3-register butterfly would have carried along.
+            max_val    = __shfl_sync(0xFFFFFFFF, max_val, max_expert & (WARP_SIZE - 1), WARP_SIZE);
+#else
 #pragma unroll
             for (int mask = WARP_SIZE / 2; mask > 0; mask /= 2) {
                 const float val    = __shfl_xor_sync(0xFFFFFFFF, max_val, mask, WARP_SIZE);
@@ -208,6 +258,7 @@ __launch_bounds__(4 * WARP_SIZE, 1) __global__ void topk_moe_cuda(const float * 
                     max_expert = expert;
                 }
             }
+#endif
         } else {
 #pragma unroll
             for (int i = 0; i < experts_per_thread; i++) {
@@ -219,6 +270,16 @@ __launch_bounds__(4 * WARP_SIZE, 1) __global__ void topk_moe_cuda(const float * 
                 }
             }
 
+#if GGML_TOPK_MOE_BITPACK_ACTIVE
+            uint64_t best = topk_moe_bitpack_pack<false>(max_val, max_expert);
+#pragma unroll
+            for (int mask = WARP_SIZE / 2; mask > 0; mask /= 2) {
+                const uint64_t other = __shfl_xor_sync(0xFFFFFFFF, best, mask, WARP_SIZE);
+                best                 = other > best ? other : best;
+            }
+            max_expert = topk_moe_bitpack_expert(best);
+            max_val    = topk_moe_bitpack_value(best);  // bit-exact incl. -0.0f (wt is NaN-free here)
+#else
 #pragma unroll
             for (int mask = WARP_SIZE / 2; mask > 0; mask /= 2) {
                 const float val    = __shfl_xor_sync(0xFFFFFFFF, max_val, mask, WARP_SIZE);
@@ -228,6 +289,7 @@ __launch_bounds__(4 * WARP_SIZE, 1) __global__ void topk_moe_cuda(const float * 
                     max_expert = expert;
                 }
             }
+#endif
         }
 
         if ((max_expert & (WARP_SIZE - 1)) == threadIdx.x) {
