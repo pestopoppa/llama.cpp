@@ -3,7 +3,8 @@
 // EXL3 (exllamav3 trellis, mul1 codebook) matrix executor for the CPU backend.
 // Runs MUL_MAT / MUL_MAT_ID whose src0 is GGML_TYPE_EXL3_<K>; the per-tensor Hadamard
 // vectors ride on the op as extra sources (MUL_MAT: src2 = svh, src3 = suh;
-// MUL_MAT_ID: src3 = svh, src4 = suh). See EXL3-CPU-DESIGN.md at the repository root.
+// MUL_MAT_ID: src3 = svh, src4 = suh). Merged gate/up experts may use suh [k, experts, 2]
+// for equal, band-aligned output halves. See EXL3-CPU-DESIGN.md at the repository root.
 
 #include "ggml.h"
 #include "ggml-backend.h"

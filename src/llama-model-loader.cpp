@@ -1480,7 +1480,10 @@ void llama_model_loader::create_exl3_aux(ggml_context * ctx, ggml_tensor * w) {
         if (!meta) {
             throw std::runtime_error(format("EXL3 tensor %s has no %s", w->name, name.c_str()));
         }
-        if (meta->type != GGML_TYPE_F16 || meta->ne[0] != widths[i] || meta->ne[1] != w->ne[2] || meta->ne[2] != 1 || meta->ne[3] != 1) {
+        const bool segmented = i == 0 && meta->ne[2] == 2 && w->ne[1] % 256 == 0 &&
+                               name.find(".ffn_gate_up_exps.exl3_suh") != std::string::npos;
+        if (meta->type != GGML_TYPE_F16 || meta->ne[0] != widths[i] || meta->ne[1] != w->ne[2] ||
+            (meta->ne[2] != 1 && !segmented) || meta->ne[3] != 1) {
             throw std::runtime_error(format("EXL3 aux %s: expected f16 [%" PRId64 ", %" PRId64 "]", name.c_str(), widths[i], w->ne[2]));
         }
         ggml_tensor * t = ggml_dup_tensor(ctx, meta);

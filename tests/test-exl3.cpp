@@ -156,27 +156,34 @@ struct Run { std::vector<float> y; };
 
 // dense: x [k, rows] -> y [n, rows];  experts: x [k, nx, T], ids [nu, T] -> y [n, nu, T]
 static std::vector<float> run_ggml(const std::vector<Mat> & ms, const std::vector<float> & x, int rows,
-                                   const std::vector<int32_t> * ids, int nu, int nx, int n_threads) {
+                                   const std::vector<int32_t> * ids, int nu, int nx, int n_threads,
+                                   const std::vector<Mat> * up = nullptr) {
     const Mat & m0 = ms[0];
     const int E = int(ms.size());
     const bool grouped = ids != nullptr;
     size_t mem = 0;
     for (const auto & m : ms) mem += m.native.size() * 2 + (m.k + m.n) * 2;
-    mem += x.size() * 4 * 2 + size_t(m0.n) * (grouped ? nu * rows : rows) * 4 + (ids ? ids->size() * 4 : 0);
+    const int segments = up ? 2 : 1;
+    mem *= segments;
+    mem += x.size() * 4 * 2 + size_t(m0.n) * segments * (grouped ? nu * rows : rows) * 4 + (ids ? ids->size() * 4 : 0);
     mem += 64 * 1024 * 1024;
     ggml_init_params ip = { mem, nullptr, false };
     ggml_context * ctx = ggml_init(ip);
     const ggml_type type = ggml_type((m0.cb ? GGML_TYPE_EXL3M_1 : GGML_TYPE_EXL3_1) + m0.K - 1);
-    ggml_tensor * w   = ggml_new_tensor_3d(ctx, type, m0.k, m0.n, E);
-    ggml_tensor * suh = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, m0.k, E);
-    ggml_tensor * svh = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, m0.n, E);
-    const size_t per = ggml_nbytes(w) / E;
+    ggml_tensor * w   = ggml_new_tensor_3d(ctx, type, m0.k, m0.n * segments, E);
+    ggml_tensor * suh = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, m0.k, E, segments);
+    ggml_tensor * svh = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, m0.n * segments, E);
+    const size_t per = ggml_nbytes(w) / E / segments;
     for (int e = 0; e < E; ++e) {
-        const auto b8 = to_band8(ms[e]);
-        if (b8.size() * 2 != per) { std::printf("size mismatch %zu vs %zu\n", b8.size() * 2, per); std::abort(); }
-        std::memcpy((char *) w->data + e * per, b8.data(), per);
-        std::memcpy((char *) suh->data + e * suh->nb[1], ms[e].suh.data(), m0.k * 2);
-        std::memcpy((char *) svh->data + e * svh->nb[1], ms[e].svh.data(), m0.n * 2);
+        for (int seg = 0; seg < segments; ++seg) {
+            const Mat & m = seg ? (*up)[e] : ms[e];
+            const auto b8 = to_band8(m);
+            if (b8.size() * 2 != per) std::abort();
+            const size_t idx = e * segments + seg;
+            std::memcpy((char *) w->data + idx * per, b8.data(), per);
+            std::memcpy((char *) suh->data + e * suh->nb[1] + seg * suh->nb[2], m.suh.data(), m.k * 2);
+            std::memcpy((char *) svh->data + idx * m.n * 2, m.svh.data(), m.n * 2);
+        }
     }
     ggml_tensor * out;
     if (!grouped) {
@@ -219,6 +226,41 @@ static std::vector<float> ref_dense(const std::vector<float> & W, int k, int n, 
 static const char * ISAS[] = { "scalar", "vnni", "vbmi" };
 
 // ---------------------------------------------------------------- tests
+
+static void test_gate_up(std::mt19937 & rng, int k, int n, int rows) {
+    std::vector<Mat> gate, up;
+    for (int e = 0; e < 3; ++e) {
+        gate.push_back(random_mat(rng, 3, k, n));
+        up.push_back(random_mat(rng, 3, k, n));
+    }
+    std::vector<int32_t> ids;
+    for (int t = 0; t < rows; ++t) {
+        ids.push_back(2);
+        ids.push_back(t == 0 ? -1 : t % 2);
+    }
+    std::vector<float> x(size_t(rows) * k);
+    std::normal_distribution<float> nd;
+    for (float & v : x) v = nd(rng);
+    ggml_cpu_exl3_set_isa("scalar");
+    const auto g = run_ggml(gate, x, rows, &ids, 2, 1, 1);
+    const auto u = run_ggml(up, x, rows, &ids, 2, 1, 1);
+    std::vector<float> ref;
+    for (size_t i = 0; i < g.size(); i += n) {
+        ref.insert(ref.end(), g.begin() + i, g.begin() + i + n);
+        ref.insert(ref.end(), u.begin() + i, u.begin() + i + n);
+    }
+    for (const char * isa : ISAS) {
+        ggml_cpu_exl3_set_isa(isa);
+        if (std::strcmp(ggml_cpu_exl3_isa(), isa)) continue;
+        for (int nth : { 1, 3 }) {
+            const auto y = run_ggml(gate, x, rows, &ids, 2, 1, nth, &up);
+            CHECK(y.size() == ref.size() && !std::memcmp(y.data(), ref.data(), ref.size() * sizeof(float)),
+                  "merged gate/up %dx%d rows%d %s %dT differs from separate scalar", k, n, rows, isa, nth);
+        }
+    }
+    ggml_cpu_exl3_set_isa(nullptr);
+    std::printf("  merged gate/up %dx%d rows%d checked against separate scalar\n", k, n, rows);
+}
 
 static void test_dense(std::mt19937 & rng, int K, int k, int n, int rows, int threads, int cb = 0) {
     Mat m = random_mat(rng, K, k, n, cb);
@@ -518,6 +560,7 @@ int main(int argc, char ** argv) {
             const int it = std::strcmp(isa, "scalar") == 0 ? 3 : 300;
             bench(3, 2560, 640, 1, threads, it);
             bench(3, 640, 2560, 1, threads, it);
+            bench(3, 128, 384, 1, threads, it);
             bench(4, 2560, 640, 1, threads, it);
             bench(5, 2560, 1280, 1, threads, it);
             bench(3, 2560, 640, 4, threads, it);
@@ -585,6 +628,12 @@ int main(int argc, char ** argv) {
     test_experts(rng, 3, 256, 128, 6, 3, 1, 1, 5);
     test_moe_groups(rng, 3, 2560, 128, { 30, 9, 16, 5, 2, 2 }, 2, 6);
     ggml_cpu_exl3_set_splitk_target(64);
+    test_dense(rng, 3, 128, 384, 1, 3);
+    test_dense(rng, 3, 640, 2560, 1, 3);
+    test_dense(rng, 3, 768, 128, 1, 3);
+    test_gate_up(rng, 2560, 640, 1);
+    test_gate_up(rng, 640, 256, 12);
+    test_gate_up(rng, 256, 128, 3);
     g_props.push_back({ "synthetic-k1-k8", "exl3_cpu_isa_tiers",
                         std::string("every enabled ISA tier (") + ggml_cpu_exl3_isa() + " and below) produces bit-identical outputs to the scalar tier on all synthetic dense and expert cases (GEMV and GEMM paths)",
                         double(g_isa_bad), 0.0, g_isa_bad == 0 && g_isa_cmp > 0 });

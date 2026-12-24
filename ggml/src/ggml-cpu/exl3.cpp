@@ -795,6 +795,7 @@ struct Geometry {
     bool grouped;
     const ggml_tensor * w, * x, * ids, * svh, * suh;
     int64_t k, n, n_exp;
+    int segments;
     int bits;
     int codebook;     // 0 = mul1, 1 = mcg
     int64_t n_inst;   // dense: rows; grouped: ids->ne[0]*ids->ne[1]
@@ -809,6 +810,7 @@ Geometry geometry(const ggml_tensor * dst) {
     g.ids = g.grouped ? dst->src[2] : nullptr;
     g.svh = dst->src[g.grouped ? 3 : 2];
     g.suh = dst->src[g.grouped ? 4 : 3];
+    g.segments = g.suh ? int(g.suh->ne[2]) : 1;
     g.k = g.w->ne[0];
     g.n = g.w->ne[1];
     g.n_exp = g.w->ne[2];
@@ -824,33 +826,41 @@ Geometry geometry(const ggml_tensor * dst) {
     return g;
 }
 
-bool aux_ok(const ggml_tensor * t, int64_t width, int64_t experts) {
+bool aux_ok(const ggml_tensor * t, int64_t width, int64_t experts, int segments = 1) {
     return t && t->type == GGML_TYPE_F16 && t->ne[0] == width && t->ne[1] == experts &&
-           t->ne[2] == 1 && t->ne[3] == 1 && ggml_is_contiguous(t);
+           t->ne[2] == segments && t->ne[3] == 1 && ggml_is_contiguous(t);
 }
 
 struct Layout {
     size_t off_xf, off_splat, off_fb, off_cb, off_part, off_thread, per_thread, total;
+    size_t scale_stride;
 };
 
 // upper bound on S for this op (the plan may choose less once routing is known)
 int splitk_cap(const Geometry & g) {
     if (g.n_inst > SPLITK_MAX_INST) return 1;
-    const int64_t bands = g.n / HB;
+    // Match the reduction order of each unmerged projection.
+    const int64_t bands = g.n / HB / g.segments;
     const int64_t kb_n  = g.k / HB;
     if (2 * bands >= g_splitk_target || kb_n < 2) return 1;
     const int64_t s = (g_splitk_target + bands - 1) / bands;
     return int(std::max<int64_t>(1, std::min<int64_t>(s, kb_n / 2)));
 }
 
+bool private_prep(const Geometry & g, int nth) {
+    return !g.grouped && g.n_inst == 1 && g.k <= 640 && nth >= g.k / HB;
+}
+
 Layout layout(const Geometry & g, int nth) {
     auto pad = [](size_t v) { return (v + 63) & ~size_t(63); };
     Layout l{};
     size_t o = 0;
-    l.off_xf    = o; o = pad(o + size_t(g.n_inst) * g.k * sizeof(float));
-    l.off_splat = o; o = pad(o + size_t(g.n_inst) * g.k * sizeof(int32_t));
-    l.off_fb    = o; o = pad(o + size_t(g.n_inst) * (g.k / HB) * sizeof(float));
-    l.off_cb    = o; o = pad(o + size_t(g.n_inst) * (g.k / HB) * sizeof(float));
+    const size_t n_prep = private_prep(g, nth) ? nth : size_t(g.n_inst) * g.segments;
+    l.scale_stride = private_prep(g, nth) ? pad(g.k / HB * sizeof(float)) / sizeof(float) : g.k / HB;
+    l.off_xf    = o; o = pad(o + n_prep * g.k * sizeof(float));
+    l.off_splat = o; o = pad(o + n_prep * g.k * sizeof(int32_t));
+    l.off_fb    = o; o = pad(o + n_prep * l.scale_stride * sizeof(float));
+    l.off_cb    = o; o = pad(o + n_prep * l.scale_stride * sizeof(float));
     const int cap = splitk_cap(g);
     l.off_part  = o; o = pad(o + (cap > 1 ? size_t(g.n_inst) * g.n * cap * sizeof(float) : 0));
     l.off_thread = o;
@@ -944,7 +954,7 @@ int build_plan(const Geometry & g, const ggml_tensor * dst, std::vector<Inst> & 
     const int32_t bands = int32_t(g.n / HB);
     int64_t gemv_units = 0;
     for (const Group & gr : groups) {
-        if (gr.count <= gemv_max) gemv_units += int64_t(bands) * ((gr.count + MAX_M - 1) / MAX_M);
+        if (gr.count <= gemv_max) gemv_units += (int64_t(bands) / g.segments) * ((gr.count + MAX_M - 1) / MAX_M);
     }
     int S = 1;
     const int cap = splitk_cap(g);
@@ -993,7 +1003,9 @@ bool ggml_cpu_exl3_supports(const struct ggml_tensor * dst) {
     }
     // loader placement probes are built before the aux sources are attached
     if (!svh && !suh) return true;
-    return aux_ok(svh, w->ne[1], w->ne[2]) && aux_ok(suh, w->ne[0], w->ne[2]);
+    if (!aux_ok(svh, w->ne[1], w->ne[2])) return false;
+    return aux_ok(suh, w->ne[0], w->ne[2]) ||
+           (grouped && w->ne[1] % (2 * HB) == 0 && aux_ok(suh, w->ne[0], w->ne[2], 2));
 }
 
 size_t ggml_cpu_exl3_work_size(const struct ggml_tensor * dst, int n_threads) {
@@ -1053,22 +1065,28 @@ void ggml_cpu_exl3_compute(const struct ggml_compute_params * params, struct ggm
 
     const int64_t k = g.k;
     const int64_t kb_n = k / HB;
-    auto prep_of = [&](int64_t i) {
-        return Prep { XF + i * k, SPLAT + i * k, FB + i * kb_n, CB + i * kb_n };
+    // Private rows use static scheduling so no shared chunk counter needs initialization.
+    const bool local = private_prep(g, nth);
+    auto prep_of = [&](int64_t i, int segment) {
+        i = local ? ith : i + segment * g.n_inst;
+        return Prep { XF + i * k, SPLAT + i * k, FB + i * L.scale_stride, CB + i * L.scale_stride };
     };
 
-    // ---- phase 1: prepare every (instance, 128-block) ----
+    // ---- phase 1: prepare every (segment, instance, 128-block) ----
     {
         const int64_t n_valid = groups.empty() ? 0 : int64_t(groups.back().first) + groups.back().count;
-        int64_t item = 0;
-        for (const Group & gr : groups) {
-            const bool q8 = gr.count <= gemv_max;
-            const ggml_fp16_t * suh = (const ggml_fp16_t *) ((const char *) g.suh->data + gr.expert * g.suh->nb[1]);
-            for (int32_t j = 0; j < gr.count; ++j) {
-                const int64_t i = int64_t(gr.first) + j;
-                const Prep p = prep_of(i);
-                for (int64_t b = 0; b < kb_n; ++b, ++item) {
-                    if (item % nth == ith) prep_block(inst[i].x, suh, b, q8, p);
+        const int stride = local ? 1 : nth;
+        int64_t b = local ? 0 : ith;
+        for (int seg = 0; seg < g.segments; ++seg) {
+            for (const Group & gr : groups) {
+                const bool q8 = gr.count <= gemv_max;
+                const auto * suh = (const ggml_fp16_t *) ((const char *) g.suh->data +
+                                    seg * g.suh->nb[2] + gr.expert * g.suh->nb[1]);
+                for (int32_t j = 0; j < gr.count; ++j) {
+                    const int64_t i = int64_t(gr.first) + j;
+                    const Prep p = prep_of(i, seg);
+                    for (; b < kb_n; b += stride) prep_block(inst[i].x, suh, b, q8, p);
+                    b -= kb_n;
                 }
             }
         }
@@ -1077,7 +1095,7 @@ void ggml_cpu_exl3_compute(const struct ggml_compute_params * params, struct ggm
             if (i % nth == ith) std::memset(inst[i].y, 0, size_t(g.n) * sizeof(float));
         }
     }
-    if (nth > 1) {
+    if (!local && nth > 1) {
         if (ith == 0) ggml_threadpool_chunk_set(params->threadpool, nth);
         ggml_barrier(params->threadpool);
     }
@@ -1095,6 +1113,7 @@ void ggml_cpu_exl3_compute(const struct ggml_compute_params * params, struct ggm
     while (u < n_units) {
         const Unit & un = units[u];
         const Group & gr = groups[un.group];
+        const int seg = g.segments == 2 && un.band >= g.n / (2 * HB);
         const uint16_t * band = W + size_t(gr.expert) * exp_words + size_t(un.band) * band_words;
         const ggml_fp16_t * svh = (const ggml_fp16_t *) ((const char *) g.svh->data + gr.expert * g.svh->nb[1]) + un.band * HB;
         if (un.chunk >= 0) {
@@ -1102,7 +1121,7 @@ void ggml_cpu_exl3_compute(const struct ggml_compute_params * params, struct ggm
             const int m = std::min<int>(MAX_M, gr.first + gr.count - r0);
             RowsQ8 rq{};
             for (int i = 0; i < m; ++i) {
-                const Prep p = prep_of(r0 + i);
+                const Prep p = prep_of(r0 + i, seg);
                 rq.splat[i] = p.splat;
                 rq.fb[i] = p.fb;
             }
@@ -1113,7 +1132,7 @@ void ggml_cpu_exl3_compute(const struct ggml_compute_params * params, struct ggm
             gemv_band(g.bits, isa, band, kb0, kb1, m, rq, out);
             if (S == 1) {
                 for (int i = 0; i < m; ++i) {
-                    epilogue(out[i], corr_of(prep_of(r0 + i), kb_n), svh, inst[r0 + i].y + un.band * HB);
+                    epilogue(out[i], corr_of(prep_of(r0 + i, seg), kb_n), svh, inst[r0 + i].y + un.band * HB);
                 }
             } else {
                 for (int i = 0; i < m; ++i) {
@@ -1126,13 +1145,13 @@ void ggml_cpu_exl3_compute(const struct ggml_compute_params * params, struct ggm
             for (int kt0 = 0; kt0 < tiles_k; kt0 += KC / 16) {
                 const int nkt = std::min(KC / 16, tiles_k - kt0);
                 decode_band(g.bits, g.codebook, isa, band, kt0, nkt, wbuf);
-                gemm_rows(isa, XF + int64_t(gr.first) * k + kt0 * 16, k, m, nkt * 16, wbuf, abuf);
+                gemm_rows(isa, prep_of(gr.first, seg).xf + kt0 * 16, k, m, nkt * 16, wbuf, abuf);
             }
             for (int i = 0; i < m; ++i) {
                 epilogue(abuf + i * HB, 0.0f, svh, inst[gr.first + i].y + un.band * HB);
             }
         }
-        u = nth > 1 ? ggml_threadpool_chunk_add(params->threadpool, 1) : u + 1;
+        u = local || nth == 1 ? u + nth : ggml_threadpool_chunk_add(params->threadpool, 1);
     }
 
     // ---- phase 3 (split-K only): fixed-order reduction + output epilogue per (instance, band) ----
@@ -1153,7 +1172,8 @@ void ggml_cpu_exl3_compute(const struct ggml_compute_params * params, struct ggm
                         const float * pp = PART + (size_t(ks) * g.n_inst + i) * g.n + b * HB;
                         for (int c = 0; c < HB; ++c) acc[c] = acc[c] + pp[c];
                     }
-                    epilogue(acc, corr_of(prep_of(i), kb_n), svh0 + b * HB, inst[i].y + b * HB);
+                    const int seg = g.segments == 2 && b >= bands / 2;
+                    epilogue(acc, corr_of(prep_of(i, seg), kb_n), svh0 + b * HB, inst[i].y + b * HB);
                 }
             }
         }

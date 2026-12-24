@@ -41,14 +41,21 @@ Artifacts (not in git):
    it already sets `GGML_FUSED_DECODE_OFF=1`, so the UD anchors and EXL3 both run the graph path).
    Note: there is no high-precision Q38FN GGUF on disk (only UD-IQ4_XS, IQ4_XS-uniform, MTP) — a
    KLD comparison needs a base (Q8_0/BF16 logits) or falls back to PPL / relative KLD; disk is 96 %.
-2. Performance (before the speed window, or driven by its profile): (a) each EXL3 op pays one
-   internal barrier (prep), split-K ops two — consider folding prep into the producer op or
-   per-thread redundant prep for tiny-k ops; (b) merged gate|up with per-segment `suh` (one prep,
-   one op); (c) ~~VNNI tier target attributes~~ **verified already done** (2026-12-24): every
+2. Performance (2026-12-24)
+   * (a) **Implemented** private preparation for single-row dense ops with k <= 640
+     and at least one worker per 128-input block.
+     Static band/slice assignment skips the prep barrier and shared chunk counter.
+     Split-K still synchronizes before reduction. Larger and grouped ops stride over prep blocks.
+   * (b) **Opt-in** native importer `--merge-gate-up` packs each expert's gate then up bands
+     and matching `svh`. The loader accepts F16 `suh[k, experts, 2]` on merged experts.
+     One MUL_MAT_ID prepares both transforms in one phase, with the original split-K factor
+     per half. Existing band8-v1 files and the default import are unchanged. Merged files
+     require the updated loader. The existing MoE graph already splits the output by view.
+   * (c) ~~VNNI tier target attributes~~ **verified already done** (2026-12-24): every
    AVX-512 kernel carries `EXL3_T_BW/VNNI/VBMI` function target attributes and the tier is picked
    by `__builtin_cpu_supports`; a `-DGGML_NATIVE=OFF` build (ggml-cpu flags only
    `-mavx -mavx2 -mbmi2 -mf16c -mfma -msse4`) runs the vbmi tier, test-exl3 ALL PASS;
-   (d) prefill 9-30-row MoE groups — **done** (2026-12-24, parity-tested): decode was already
+   * (d) prefill 9-30-row MoE groups — **done** (2026-12-24, parity-tested): decode was already
    once per (group, band, 256-k chunk); the fp32 GEMM now uses balanced row blocks of <= 6
    (9 = 4+5, 30 = 6x5; was 4-row blocks + 1..3-row tails) and the band decoder takes VBMI as a
    template parameter. Per-element fma order unchanged, so bit-identical to scalar (test-exl3
@@ -56,7 +63,19 @@ Artifacts (not in git):
    tier, thread-count checked). 1-thread bench K3 2560x640: rows 12 321->308 us, 16 389->376,
    32 668->660, 128 (K5) 4378->4140. Remaining cost is the decode itself (~125 us intercept, ~12
    vector uops / 16 weights: ~48 % of the op at 9 rows, ~20 % at 30); L1-sized k-slices (32 k)
-   were tried and gave nothing (the GEMM is FMA-bound, not L2-bound); (e) the EXL3 indexer `index_qk_proj` (K3, fused q|k → split by view; ~1 % bytes).
+   were tried and gave nothing (the GEMM is FMA-bound, not L2-bound).
+   * (e) **Opt-in** importer `--indexer` splits K3 `self_attn.indexer.index_qk_proj`
+     at import time. Q (512) and K (128) occupy whole output bands, so each gets its own
+     trellis and `svh` slice and a copy of the input `suh`. Qwen4exp already uses
+     `build_lora_mm` for both. The graph still runs two projections.
+   * Pinned CPU check (24-26, median of three, VBMI K3, us/op before -> after):
+     128x384 decode 1T 2.8 -> 2.8, 3T 2.1 -> 2.1. At 640x2560 the shared path
+     measured 1T 59.8 -> 61.3, 3T 22.0 -> 22.5. No measured speedup on this core set.
+     Scalar/VNNI/VBMI and thread parity passed (180 ISA, 148 thread comparisons),
+     plus 18 merged vs separate checks. Python passed 10 fixtures and 2 importer tests.
+   * Both flags require a new export. Synthetic split and merged GGUF tests pass. The local
+     UD layer 3 shapes match, but the EXL3 model shards are absent (only the index and
+     MTP patch remain), so real import correlation and model-level performance are pending.
 3. Add model-level measurement rows (`epyc.exl3.measurement.v1`) from the booked windows; re-run
    `tools/exl3/emit_verifier.py` after any executor change.
 4. Later: MCG in the importer (the executor has it), padded dims, EXL3 n-gram rows (buun EXL3N), HIP backend

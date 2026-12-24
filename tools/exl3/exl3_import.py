@@ -113,6 +113,17 @@ class Exl3Matrix:
         if not (np.isfinite(self.suh).all() and np.isfinite(self.svh).all()):
             raise ValueError(f"{base}: nonfinite suh/svh")
 
+    def select_indexer(self, hp, query):
+        # Output Hadamards do not cross 128-column boundaries. Both halves use the same suh.
+        nk = hp["indexer_head_dim"]
+        nq = hp["indexer_n_heads"] * nk
+        if self.K != 3 or self.n != nq + nk or nk % 128 or nq % 128:
+            raise ValueError(f"{self.base}: expected band-aligned K3 indexer with {nq}+{nk} outputs")
+        lo, hi = (0, nq) if query else (nq, self.n)
+        self.trellis = self.trellis[:, lo // 16:hi // 16]
+        self.svh = self.svh[lo:hi]
+        self.n = hi - lo
+
     def native(self, vr):
         """band8 bytes + suh + svh with the V-head reorder applied as block permutations."""
         b8 = X.native_to_band8(np.asarray(self.trellis))
@@ -237,6 +248,40 @@ class Plan:
     def add(self, name, byte_shape, raw_type, nbytes, producer):
         self.items.append((name, list(byte_shape), raw_type, nbytes, producer))
 
+    def merge_gate_up(self):
+        by_name = {item[0]: item for item in self.items}
+        merged = []
+        count = 0
+        for item in self.items:
+            name, shape, dtype, size, gate = item
+            if ".ffn_up_exps." in name:
+                if name.replace(".ffn_up_exps.", ".ffn_gate_exps.") not in by_name:
+                    raise ValueError(f"{name}: missing gate")
+                continue
+            if ".ffn_gate_exps." not in name:
+                merged.append(item)
+                continue
+            if not name.endswith((".weight", ".exl3_suh", ".exl3_svh")):
+                raise ValueError(f"{name}: unsupported gate/up tensor")
+            other = by_name.get(name.replace(".ffn_gate_exps.", ".ffn_up_exps."))
+            if other is None or other[1:4] != item[1:4]:
+                raise ValueError(f"{name}: incompatible gate/up shapes or types")
+            count += name.endswith(".weight")
+            experts = shape[0]
+            if name.endswith(".exl3_suh"):
+                shape = [2, *shape]
+
+                def produce(gate=gate, up=other[4]):
+                    return np.stack((gate(), up()))
+            else:
+                shape = [experts, 2 * shape[1], *shape[2:]]
+
+                def produce(gate=gate, up=other[4], experts=experts):
+                    return np.concatenate((gate().reshape(experts, -1), up().reshape(experts, -1)), axis=1)
+            merged.append((name.replace(".ffn_gate_exps.", ".ffn_gate_up_exps."), shape, dtype, 2 * size, produce))
+        self.items = merged
+        return count
+
 
 def write_gguf(path, kv_fn, plan: Plan, split_no: int, split_count: int, tensors_total: int):
     w = gguf.GGUFWriter(path, "qwen4exp")
@@ -275,6 +320,8 @@ def main():
     ap.add_argument("--out", required=True, help="output directory (gets model-0000{1,2}-of-00002.gguf)")
     ap.add_argument("--mode", choices=("native", "materialize"), default="native")
     ap.add_argument("--layers", type=int, default=None, help="truncate to the first N layers (test artifacts)")
+    ap.add_argument("--merge-gate-up", action="store_true", help="pack native expert gate/up with two suh planes")
+    ap.add_argument("--indexer", action="store_true", help="split K3 index_qk_proj into EXL3 indexer Q and K")
     ap.add_argument("--keep-ud-head", action="store_true", help="keep the UD output.weight instead of EXL3 lm_head")
     ap.add_argument("--ple", default="/mnt/raid0/llm/models/exl3-gguf/qwen4exp-ple-table-ud-iq4nl.split2of2.gguf",
                     help="shared split-2 file holding per_layer_token_embd (created if missing)")
@@ -282,6 +329,8 @@ def main():
     ap.add_argument("--check-experts", default="0,511", help="experts sampled by --check")
     ap.add_argument("--check-only", action="store_true", help="build the plan and run --check, write nothing")
     args = ap.parse_args()
+    if args.merge_gate_up and args.mode != "native":
+        ap.error("--merge-gate-up requires --mode native")
 
     cfg = json.load(open(os.path.join(args.exl3, "config.json")))
     hp = cfg["text_config"]
@@ -307,6 +356,9 @@ def main():
         for g, spec in layer_map(il, hp).items():
             if g + ".weight" in ud:       # GDN vs full-attention layers carry different sets
                 repl[g] = spec
+        if args.indexer and f"blk.{il}.attn_q.weight" in ud:
+            for proj in ("q", "k"):
+                repl[f"blk.{il}.indexer.{proj}_proj"] = (f"{HF}layers.{il}.self_attn.indexer.index_qk_proj", None)
     hb = head_base(st)
     if not args.keep_ud_head:
         if hb is None:
@@ -383,6 +435,8 @@ def main():
                 if hfb + ".trellis" not in st:
                     raise SystemExit(f"{name}: {hfb}.trellis missing in the EXL3 checkpoint")
                 mx = Exl3Matrix(st, hfb)
+                if hfb.endswith(".index_qk_proj"):
+                    mx.select_indexer(hp, base.endswith(".q_proj"))
                 if ne_ud != [mx.k, mx.n]:
                     raise SystemExit(f"{name}: UD shape {ne_ud} vs EXL3 [{mx.k},{mx.n}]")
                 if (args.check or args.check_only):
@@ -407,6 +461,9 @@ def main():
 
     if stats["n_exl3"] != len(repl):
         raise SystemExit(f"replaced {stats['n_exl3']} tensors but the map has {len(repl)}")
+
+    if args.merge_gate_up:
+        stats["n_exl3"] -= plan.merge_gate_up()
 
     if args.check_only:
         log(f"check-only: {len(plan.items)} tensors planned, {stats['n_exl3']} EXL3, nothing written")
