@@ -274,6 +274,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-spec-accept-eog.cpp LABEL "model") # SPEC-STALE-1 (a): EOG stop in the accept loops; needs a model arg
     llama_build_and_test(test-cafe3-controller.cpp) # CAFE-3 online chain-width controller (no model)
     llama_build_and_test(test-dsv41-dspark-rollback.cpp)
+    llama_build_and_test(test-kv-cache-dsv4-interleave.cpp) # LLAMA-DSV4-CACHE-CLEAR-COMPRESSED-1: 2-slot q8_0/f16 state_read/clear_compressed/rollback isolation (CPU, synthetic model)
     llama_build_and_test(test-dsv41-dspark-mask.cpp)
     llama_build_and_test(test-dsv41-dspark-width.cpp)
     llama_build_and_test(test-mtp-svd-head.cpp)

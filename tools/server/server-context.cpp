@@ -3294,6 +3294,10 @@ private:
             // cache prompts only for completion tasks
             update_cache = update_cache && task.type == SERVER_TASK_TYPE_COMPLETION;
 
+            // LLAMA-DSV4-CACHE-CLEAR-COMPRESSED-1: a cache_prompt=false request must not save into (nor consume
+            // from) the RAM prompt cache -- its slot state is never reused, so touching the cache only poisons it
+            update_cache = update_cache && task.params.cache_prompt;
+
             if (update_cache) {
                 SRV_TRC("%s", "updating prompt cache\n");
 
