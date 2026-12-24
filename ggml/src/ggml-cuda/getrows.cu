@@ -477,7 +477,7 @@ void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(ne13 == 1);
 
     GGML_ASSERT(src0->nb[0] == ggml_type_size(src0->type));
-    GGML_ASSERT(src1->nb[0] == ggml_type_size(src1->type));
+    GGML_ASSERT(src1->nb[0] % ggml_type_size(src1->type) == 0);
     GGML_ASSERT(dst->nb[0]  == ggml_type_size(dst->type));
 
     const void * src0_d = src0->data;
