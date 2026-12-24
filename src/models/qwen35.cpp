@@ -587,7 +587,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
     const bool skip_kv_write = !write_kv && cparams.dca_chunk_size == 0;
     // AK-BW-27B-ATTN-KV-CONCAT arm (b): one MUL_MAT over the zero-copy [wq|wk|wv] view, Q|gate / K / V split as views
     // (bound only under LLAMA_QKV_CONCAT=1; LoRA adapters see wq/wk/wv by identity, so they keep the separate path)
-    const bool use_cat = !skip_kv_write && L.wqkv_cat != nullptr && (loras == nullptr || loras->empty());
+    const bool use_cat = !skip_kv_write && L.wqkv_cat != nullptr && (!hdmd || !hdmd->qkv_folded(L)) && (loras == nullptr || loras->empty());
 
     ggml_tensor * Qcur_full = nullptr;
     ggml_tensor * Kcur      = nullptr;
@@ -1121,6 +1121,12 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llama_model & model, const llm_gr
         ggml_tensor * tok_embd_w = layer.nextn.embed_tokens ? layer.nextn.embed_tokens : model.tok_embd;
 
         tok_embd = ggml_get_rows(ctx0, tok_embd_w, inp->tokens);
+
+        if (hdmd) {
+            if (const auto it = hdmd->inv.find(tok_embd_w); it != hdmd->inv.end()) {
+                tok_embd = hdmd->apply(ctx0, tok_embd, it->second, true);
+            }
+        }
     } else {
         tok_embd = inp->embd;
     }

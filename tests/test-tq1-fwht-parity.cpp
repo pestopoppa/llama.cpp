@@ -2,6 +2,11 @@
 // vs F32 / BF16 references; 1024-pt normalized FWHT; negative controls (H D x, missing transform).
 #include "ggml.h"
 #include "ggml-cpu.h"
+#include "../src/llama-model.h"
+#include "gguf.h"
+#define GGML_COMMON_DECL_CPP
+#include "../ggml/src/ggml-common.h"
+#include "../ggml/src/ggml-cuda/tq1.cuh"
 
 #include <cmath>
 #include <cstdio>
@@ -46,7 +51,135 @@ static double rel_err(const std::vector<float> & a, const std::vector<float> & b
 static int fails = 0;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL: " __VA_ARGS__); printf("\n"); fails++; } } while (0)
 
+static void test_metadata() {
+    gguf_context * meta = gguf_init_empty();
+    gguf_set_val_str(meta, "general.architecture", "llama");
+    gguf_set_val_str(meta, "tokenizer.ggml.model", "no_vocab");
+    gguf_set_val_u32(meta, "llama.vocab_size", 32);
+    gguf_set_val_u32(meta, "llama.context_length", 64);
+    gguf_set_val_u32(meta, "llama.embedding_length", 256);
+    gguf_set_val_u32(meta, "llama.feed_forward_length", 256);
+    gguf_set_val_u32(meta, "llama.block_count", 1);
+    gguf_set_val_u32(meta, "llama.attention.head_count", 4);
+    gguf_set_val_f32(meta, "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+
+    auto load = [&]() {
+        auto params = llama_model_default_params();
+        params.n_gpu_layers = 0;
+        return llama_model_init_from_user(meta, [](ggml_tensor * t, void *) {
+            ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
+        }, nullptr, params);
+    };
+    llama_model * model = load();
+    CHECK(model && model->hdmd.rot.empty(), "unmarked model");
+    llama_model_free(model);
+
+    const char * names[] = { "blk.0.attn_q.weight" };
+    gguf_set_val_u32(meta, "prism.hadamard.version", 1);
+    gguf_set_val_u32(meta, "prism.hadamard.block_size", 128);
+    gguf_set_val_str(meta, "prism.hadamard.transform", "normalized-sylvester-walsh-hadamard");
+    gguf_set_val_str(meta, "prism.hadamard.axis", "input-last-dimension");
+    gguf_set_val_str(meta, "prism.hadamard.sign_mode", "explicit-post");
+    gguf_set_arr_str(meta, "prism.hadamard.weight_names", names, 1);
+    auto reject = [&](const char * why) {
+        llama_model * bad = load();
+        CHECK(!bad, "accepted %s", why);
+        llama_model_free(bad);
+    };
+    reject("missing signs");
+    int32_t width = 256;
+    std::vector<int32_t> signs(width, 1);
+    gguf_set_arr_data(meta, "prism.hadamard.sign_widths", GGUF_TYPE_INT32, &width, 1);
+    auto set_signs = [&](size_t n) {
+        gguf_set_arr_data(meta, "prism.hadamard.sign_values", GGUF_TYPE_INT32, signs.data(), n);
+    };
+    set_signs(255);
+    reject("short signs");
+    signs[7] = 0;
+    set_signs(256);
+    reject("zero sign");
+    signs[7] = -1;
+    set_signs(256);
+    model = load();
+    CHECK(model && model->hdmd.signs_after && model->hdmd.rot.size() == 1, "explicit-post model");
+    if (model && !model->hdmd.rot.empty()) {
+        auto & h = model->hdmd;
+        const auto & l = model->layers[0];
+        CHECK(h.qkv_folded(l), "folded Q");
+        auto cp = llama_context_default_params();
+        cp.n_ctx = 64;
+        cp.n_threads = cp.n_threads_batch = 4;
+        llama_context * ctx = llama_init_from_model(model, cp);
+        CHECK(ctx, "folded graph verification");
+        llama_free(ctx);
+
+        const auto transform = h.rot.at(l.wq);
+        ggml_context * c = ggml_init({ 1 << 20, nullptr, false });
+        auto * x = ggml_new_tensor_1d(c, GGML_TYPE_F32, width);
+        ggml_set_zero(x);
+        ggml_set_f32_1d(x, 0, 1);
+        auto * y = h.apply(c, x, transform, false);
+        auto * z = h.apply(c, y, transform, true);
+        auto * gf = ggml_new_graph(c);
+        ggml_build_forward_expand(gf, z);
+        ggml_graph_compute_with_ctx(c, gf, 4);
+        for (int i = 0; i < width; ++i) {
+            const float ref = i < 128 ? signs[i] / sqrtf(128.f) : 0;
+            CHECK(fabsf(ggml_get_f32_1d(y, i) - ref) < 1e-6f, "post sign %d", i);
+            CHECK(fabsf(ggml_get_f32_1d(z, i) - (i == 0)) < 1e-6f, "inverse %d", i);
+        }
+        ggml_free(c);
+        h.rot.clear();
+        CHECK(!h.qkv_folded(l), "unfolded QKV");
+        for (auto * w : { l.wq, l.wk, l.wv }) {
+            h.rot.emplace(w, transform);
+            CHECK(h.qkv_folded(l), "folded %s", w->name);
+            h.rot.clear();
+        }
+    }
+    llama_model_free(model);
+    gguf_free(meta);
+}
+
+static void test_tq1_bits(const std::vector<uint8_t> & packed, const std::vector<float> & ref, int m, int n) {
+    // Small integer inputs make the FP16-scaled sums exact in F32, independent of reduction order.
+    std::vector<float> x(n);
+    for (int i = 0; i < n; ++i) {
+        x[i] = (i * 13 % 7) - 3;
+    }
+    for (int r = 0; r < m; ++r) {
+        float lanes[32] = {};
+        float expected = 0;
+        for (int i = 0; i < n; i += QK_K) {
+            block_tq1_0 block;
+            memcpy(&block, packed.data() + (r*n + i)/QK_K * sizeof(block), sizeof(block));
+            const float d = ggml_fp16_to_fp32(block.d);
+            for (int lane = 0; lane < 32; ++lane) {
+                float t[8], sum = 0;
+                tq1_0_lane(&block, lane, t);
+                for (int e = 0; e < 8; ++e) {
+                    const int j = 32*e + lane;
+                    const float w = ref[r*n + i + j];
+                    const float decoded = d * tq1_0_get(&block, j);
+                    const float striped = d * t[e];
+                    CHECK(!memcmp(&decoded, &w, sizeof(w)) && !memcmp(&striped, &w, sizeof(w)), "trit %d", j);
+                    sum += t[e] * x[i + j];
+                    expected += w * x[i + j];
+                }
+                lanes[lane] += d * sum;
+            }
+        }
+        for (int off = 16; off; off /= 2) {
+            for (int i = 0; i < off; ++i) {
+                lanes[i] += lanes[i + off];
+            }
+        }
+        CHECK(!memcmp(lanes, &expected, sizeof(float)), "matvec row %d", r);
+    }
+}
+
 int main() {
+    test_metadata();
     const int n = 1024, m = 64;
     std::mt19937 rng(1234);
     std::normal_distribution<float> nd(0, 1);
@@ -78,6 +211,8 @@ int main() {
     ggml_quantize_chunk(GGML_TYPE_TQ1_0, Wf.data(), q.data(), 0, m, n, nullptr);
     std::vector<float> Wdq(m * n);
     for (int r = 0; r < m; r++) tt->to_float(q.data() + r * ggml_row_size(GGML_TYPE_TQ1_0, n), &Wdq[(size_t) r * n], n);
+
+    test_tq1_bits(q, Wdq, m, n);
 
     // activations
     std::vector<float> hx = x; host_fwht(hx.data(), n);

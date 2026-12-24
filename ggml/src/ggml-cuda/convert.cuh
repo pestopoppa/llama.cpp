@@ -18,6 +18,9 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type);
 
 to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type);
 
+// TQ1_0 weights times up to 8 F32 columns (token generation)
+void ggml_cuda_mul_mat_vec_tq1_0(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+
 // TODO more general support for non-contiguous inputs
 
 template<typename T>

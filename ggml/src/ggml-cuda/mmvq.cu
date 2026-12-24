@@ -873,7 +873,7 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
         return decision;
     };
 
-    if (!ggml_is_quantized(type)) {
+    if (!ggml_is_quantized(type) || type == GGML_TYPE_TQ1_0) {
         return log_decision(false);
     }
     if (GGML_CUDA_CC_IS_CDNA(cc)) {
