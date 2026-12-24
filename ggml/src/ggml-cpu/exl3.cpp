@@ -540,12 +540,12 @@ void gemv_band_simd(const uint16_t * band, int kb0, int kb1, const RowsQ8 & rq, 
 
 // ---- band decode to fp32 (prefill), canonical codebook ----
 
-template <int bits, int CB, int R>
-EXL3_T_VBMI EXL3_INLINE void decode_rows(__m512i p0, __m512i p1, __m512i p2, __m512i p3, bool vbmi, float * dst /* row stride HB */) {
+template <int bits, int CB, bool VBMI, int R>
+EXL3_T_VBMI EXL3_INLINE void decode_rows(__m512i p0, __m512i p1, __m512i p2, __m512i p3, float * dst /* row stride HB */) {
     if constexpr (R < 16) {
         __m512i code;
-        if constexpr (bits < 8) {
-            code = vbmi ? extract_row_byte<bits, R>(p0, p1, p2, p3) : extract_row_dword<bits, R>(p0, p1, p2, p3);
+        if constexpr (VBMI && bits < 8) {
+            code = extract_row_byte<bits, R>(p0, p1, p2, p3);
         } else {
             code = extract_row_dword<bits, R>(p0, p1, p2, p3);
         }
@@ -564,24 +564,25 @@ EXL3_T_VBMI EXL3_INLINE void decode_rows(__m512i p0, __m512i p1, __m512i p2, __m
         }
         const __m512 h = _mm512_cvtph_ps(_mm512_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
         _mm512_storeu_ps(dst + R * HB, h);
-        decode_rows<bits, CB, R + 1>(p0, p1, p2, p3, vbmi, dst);
+        decode_rows<bits, CB, VBMI, R + 1>(p0, p1, p2, p3, dst);
     }
 }
 
 // decode k-tiles [kt0, kt0+nkt) of a band into w[(kt-kt0)*16 + r][128]
-template <int bits, int CB>
-EXL3_T_VBMI void decode_band_simd(const uint16_t * band, int kt0, int nkt, bool vbmi, float * w) {
+template <int bits, int CB, bool VBMI>
+EXL3_T_VBMI void decode_band_simd(const uint16_t * band, int kt0, int nkt, float * w) {
     constexpr int words = 16 * bits;
     for (int kt = kt0; kt < kt0 + nkt; ++kt) {
         for (int b = 0; b < 8; ++b) {
             __m512i p0, p1, p2, p3;
             load_tile<bits>(band + (size_t(kt) * 8 + b) * words, p0, p1, p2, p3);
-            decode_rows<bits, CB, 0>(p0, p1, p2, p3, vbmi, w + size_t(kt - kt0) * 16 * HB + b * 16);
+            decode_rows<bits, CB, VBMI, 0>(p0, p1, p2, p3, w + size_t(kt - kt0) * 16 * HB + b * 16);
         }
     }
 }
 
 // acc[m][128] += x[m][0..kc) . w[0..kc)[128]   (fma chain in ascending k per element)
+// MR <= 6: 4*MR accumulators + 4 weight vectors stay within the 32 zmm registers
 template <int MR>
 EXL3_T_BW void gemm_block(const float * x, int64_t xs, int kc, const float * w, float * acc) {
     for (int c = 0; c < HB; c += 64) {
@@ -724,17 +725,17 @@ void gemv_band(int bits, Isa isa, const uint16_t * band, int kb0, int kb1, int m
 }
 
 #if EXL3_X86
-template <int CB>
-void decode_band_simd_cb(int bits, const uint16_t * band, int kt0, int nkt, bool vbmi, float * w) {
+template <int CB, bool VBMI>
+void decode_band_simd_cb(int bits, const uint16_t * band, int kt0, int nkt, float * w) {
     switch (bits) {
-        case 1: decode_band_simd<1, CB>(band, kt0, nkt, vbmi, w); return;
-        case 2: decode_band_simd<2, CB>(band, kt0, nkt, vbmi, w); return;
-        case 3: decode_band_simd<3, CB>(band, kt0, nkt, vbmi, w); return;
-        case 4: decode_band_simd<4, CB>(band, kt0, nkt, vbmi, w); return;
-        case 5: decode_band_simd<5, CB>(band, kt0, nkt, vbmi, w); return;
-        case 6: decode_band_simd<6, CB>(band, kt0, nkt, vbmi, w); return;
-        case 7: decode_band_simd<7, CB>(band, kt0, nkt, vbmi, w); return;
-        default: decode_band_simd<8, CB>(band, kt0, nkt, vbmi, w); return;
+        case 1: decode_band_simd<1, CB, VBMI>(band, kt0, nkt, w); return;
+        case 2: decode_band_simd<2, CB, VBMI>(band, kt0, nkt, w); return;
+        case 3: decode_band_simd<3, CB, VBMI>(band, kt0, nkt, w); return;
+        case 4: decode_band_simd<4, CB, VBMI>(band, kt0, nkt, w); return;
+        case 5: decode_band_simd<5, CB, VBMI>(band, kt0, nkt, w); return;
+        case 6: decode_band_simd<6, CB, VBMI>(band, kt0, nkt, w); return;
+        case 7: decode_band_simd<7, CB, VBMI>(band, kt0, nkt, w); return;
+        default: decode_band_simd<8, CB, VBMI>(band, kt0, nkt, w); return;
     }
 }
 #endif
@@ -743,8 +744,8 @@ void decode_band(int bits, int cb, Isa isa, const uint16_t * band, int kt0, int 
 #if EXL3_X86
     if (isa != Isa::scalar) {
         const bool vbmi = isa == Isa::vbmi;
-        if (cb == 0) decode_band_simd_cb<0>(bits, band, kt0, nkt, vbmi, w);
-        else         decode_band_simd_cb<1>(bits, band, kt0, nkt, vbmi, w);
+        if (cb == 0) vbmi ? decode_band_simd_cb<0, true>(bits, band, kt0, nkt, w) : decode_band_simd_cb<0, false>(bits, band, kt0, nkt, w);
+        else         vbmi ? decode_band_simd_cb<1, true>(bits, band, kt0, nkt, w) : decode_band_simd_cb<1, false>(bits, band, kt0, nkt, w);
         return;
     }
 #endif
@@ -763,13 +764,22 @@ void decode_band(int bits, int cb, Isa isa, const uint16_t * band, int kt0, int 
 void gemm_rows(Isa isa, const float * x, int64_t xs, int m, int kc, const float * w, float * acc) {
 #if EXL3_X86
     if (isa != Isa::scalar) {
-        int r = 0;
-        for (; r + 4 <= m; r += 4) gemm_block<4>(x + r * xs, xs, kc, w, acc + r * HB);
-        switch (m - r) {
-            case 1: gemm_block<1>(x + r * xs, xs, kc, w, acc + r * HB); break;
-            case 2: gemm_block<2>(x + r * xs, xs, kc, w, acc + r * HB); break;
-            case 3: gemm_block<3>(x + r * xs, xs, kc, w, acc + r * HB); break;
-            default: break;
+        // balanced row blocks of <= 6 (e.g. 9 = 5+4, 13 = 5+4+4, 30 = 5x6): no 1-row tail block
+        // re-streaming w for a single row. Blocking never changes the per-element fma chain.
+        const int nb = (m + 5) / 6;
+        for (int b = 0, r = 0; b < nb; ++b) {
+            const int mr = (m - r) / (nb - b);
+            const float * xb = x + r * xs;
+            float * ab = acc + r * HB;
+            switch (mr) {
+                case 1: gemm_block<1>(xb, xs, kc, w, ab); break;
+                case 2: gemm_block<2>(xb, xs, kc, w, ab); break;
+                case 3: gemm_block<3>(xb, xs, kc, w, ab); break;
+                case 4: gemm_block<4>(xb, xs, kc, w, ab); break;
+                case 5: gemm_block<5>(xb, xs, kc, w, ab); break;
+                default: gemm_block<6>(xb, xs, kc, w, ab); break;
+            }
+            r += mr;
         }
         return;
     }

@@ -311,6 +311,81 @@ static void test_experts(std::mt19937 & rng, int K, int k, int n, int E, int nu,
     ggml_cpu_exl3_set_gemv_max_rows(8);
 }
 
+// MoE prefill with explicit per-expert group sizes (EXL3-6c7 item 4: 9..30-row groups take the
+// fp32 band-decode + GEMM path under the default GEMV cut of 8; smaller groups in the same op take
+// the int8 GEMV path, with split-K when the op is small enough). Routing: each token picks the nu
+// experts with the most rows left, so every expert ends with exactly sizes[e] rows.
+static double g_moe_max_abs = 0, g_moe_max_rel = 0;
+static void test_moe_groups(std::mt19937 & rng, int K, int k, int n, const std::vector<int> & sizes, int nu, int threads, int cb = 0) {
+    const int E = int(sizes.size());
+    int total = 0, T = 0;
+    for (int c : sizes) { total += c; T = std::max(T, c); }
+    if (total % nu) { CHECK(false, "moe_groups: sum(sizes) %% nu != 0"); return; }
+    T = std::max(T, total / nu);
+    if (T * nu != total) { CHECK(false, "moe_groups: infeasible sizes"); return; }
+    std::vector<int> left(sizes);
+    std::vector<int32_t> ids(size_t(nu) * T);
+    for (int t = 0; t < T; ++t) {
+        std::vector<int> order(E);
+        for (int e = 0; e < E; ++e) order[e] = e;
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return left[a] > left[b]; });
+        for (int s = 0; s < nu; ++s) {
+            if (left[order[s]] <= 0) { CHECK(false, "moe_groups: routing infeasible"); return; }
+            ids[size_t(t) * nu + s] = order[s];
+            left[order[s]]--;
+        }
+    }
+    std::vector<Mat> ms;
+    for (int e = 0; e < E; ++e) ms.push_back(random_mat(rng, K, k, n, cb));
+    std::vector<std::vector<float>> Ws;
+    for (auto & m : ms) Ws.push_back(materialize(m));
+    std::normal_distribution<float> nd(0.f, 1.f);
+    const int nx = 1;   // gate/up shape: one input row per token shared by its experts
+    std::vector<float> x(size_t(k) * nx * T);
+    for (auto & v : x) v = nd(rng);
+
+    std::vector<float> y_scalar;
+    for (const char * isa : ISAS) {
+        ggml_cpu_exl3_set_isa(isa);
+        if (std::strcmp(ggml_cpu_exl3_isa(), isa) != 0) continue;
+        const auto y = run_ggml(ms, x, T, &ids, nu, nx, threads);
+        if (y_scalar.empty()) {
+            y_scalar = y;
+            double worst_gemm = 0, worst_gemv = 0, max_abs = 0;
+            for (int t = 0; t < T; ++t) {
+                for (int s = 0; s < nu; ++s) {
+                    const int e = ids[size_t(t) * nu + s];
+                    const auto yr = ref_dense(Ws[e], k, n, x.data() + size_t(t) * nx * k);
+                    const float * yo = y.data() + (size_t(t) * nu + s) * n;
+                    const double rl = rel_l2(yo, yr.data(), n);
+                    const bool gemm = cb != 0 || sizes[e] > 8;
+                    (gemm ? worst_gemm : worst_gemv) = std::max(gemm ? worst_gemm : worst_gemv, rl);
+                    if (gemm) for (int c = 0; c < n; ++c) max_abs = std::max(max_abs, double(std::fabs(yo[c] - yr[c])));
+                }
+            }
+            if (cb == 0) { g_worst[1] = std::max(g_worst[1], worst_gemm); g_worst[0] = std::max(g_worst[0], worst_gemv); }
+            g_moe_max_abs = std::max(g_moe_max_abs, max_abs);
+            g_moe_max_rel = std::max(g_moe_max_rel, worst_gemm);
+            CHECK(worst_gemm <= 2e-3, "moe_groups K%d %dx%d: GEMM-group rel-L2 %.3e > 2e-3", K, k, n, worst_gemm);
+            CHECK(worst_gemv <= 0.02, "moe_groups K%d %dx%d: GEMV-group rel-L2 %.3e > 0.02", K, k, n, worst_gemv);
+            std::printf("  moe groups %s K%d %4dx%-4d nu%d T%2d sizes", cb ? "mcg " : "mul1", K, k, n, nu, T);
+            for (int c : sizes) std::printf(" %d", c);
+            std::printf(": 9-30-row groups rel-L2 %.2e max|abs| %.2e; small groups rel-L2 %.2e\n", worst_gemm, max_abs, worst_gemv);
+        } else {
+            const bool same = std::memcmp(y.data(), y_scalar.data(), y.size() * 4) == 0;
+            g_isa_cmp++; g_isa_bad += !same;
+            double d = 0;
+            for (size_t i = 0; i < y.size(); ++i) d = std::max(d, double(std::fabs(y[i] - y_scalar[i])));
+            CHECK(same, "moe_groups K%d %dx%d: ISA %s differs from scalar (max|diff| %.3e)", K, k, n, isa, d);
+            const auto y1 = run_ggml(ms, x, T, &ids, nu, nx, 1);
+            g_thr_cmp++; g_thr_bad += std::memcmp(y.data(), y1.data(), y.size() * 4) != 0;
+            CHECK(std::memcmp(y.data(), y1.data(), y.size() * 4) == 0,
+                  "moe_groups K%d %dx%d ISA %s: %d threads differs from 1 thread", K, k, n, isa, threads);
+        }
+    }
+    ggml_cpu_exl3_set_isa(nullptr);
+}
+
 // minimal parsing of the EXL3-1 fixture json: "activations" and reference "operator_outputs"
 static std::vector<std::vector<double>> json_matrix(const std::string & s, const std::string & key) {
     std::vector<std::vector<double>> out;
@@ -454,7 +529,7 @@ int main(int argc, char ** argv) {
         for (int r : { 2, 4, 8, 12, 16 }) bench(3, 2560, 640, r, threads, 100);
         ggml_cpu_exl3_set_gemv_max_rows(0);
         std::printf("GEMM fp32 path:\n");
-        for (int r : { 2, 4, 8, 12, 16, 32 }) bench(3, 2560, 640, r, threads, 100);
+        for (int r : { 2, 4, 8, 9, 12, 16, 24, 30, 32 }) bench(3, 2560, 640, r, threads, 100);
         bench(5, 2560, 1280, 128, threads, 5);
         return 0;
     }
@@ -491,12 +566,24 @@ int main(int argc, char ** argv) {
     test_dense(rng, 5, 2560, 128, 2, 5);
     test_experts(rng, 3, 2560, 128, 4, 2, 1, 1, 6);
     test_experts(rng, 3, 2560, 128, 5, 3, 2, 3, 4);
+    // MoE prefill with 9..30-row groups (fp32 band decode + GEMM), mixed with small GEMV groups
+    std::printf("MoE 9..30-row groups:\n");
+    test_moe_groups(rng, 3, 2560, 128, { 30, 9, 16, 5, 2, 2 }, 2, 6);          // n_inst 64: small groups split-K
+    test_moe_groups(rng, 4, 256, 256, { 30, 24, 16, 9, 8, 3 }, 3, 5);
+    test_moe_groups(rng, 5, 640, 384, { 9, 16, 24, 30, 1 }, 2, 4);
+    test_moe_groups(rng, 2, 384, 128, { 9, 9, 13, 17, 30, 12 }, 3, 3);
+    test_moe_groups(rng, 1, 128, 128, { 10, 11, 25, 30, 14 }, 3, 4);
+    test_moe_groups(rng, 6, 256, 128, { 29, 23, 15, 9, 14 }, 3, 4);
+    test_moe_groups(rng, 7, 128, 256, { 30, 30, 9, 21 }, 3, 2);
+    test_moe_groups(rng, 8, 256, 128, { 16, 24, 9, 11 }, 2, 3);
+    test_moe_groups(rng, 4, 512, 128, { 30, 24, 16, 9, 11 }, 3, 4, 1);       // mcg: all fp32
     // the same with split-K disabled (S = 1 path)
     ggml_cpu_exl3_set_splitk_target(1);
     std::printf("split-K disabled:\n");
     test_dense(rng, 3, 384, 256, 1, 4);
     test_dense(rng, 5, 640, 384, 3, 3);
     test_experts(rng, 3, 256, 128, 6, 3, 1, 1, 5);
+    test_moe_groups(rng, 3, 2560, 128, { 30, 9, 16, 5, 2, 2 }, 2, 6);
     ggml_cpu_exl3_set_splitk_target(64);
     g_props.push_back({ "synthetic-k1-k8", "exl3_cpu_isa_tiers",
                         std::string("every enabled ISA tier (") + ggml_cpu_exl3_isa() + " and below) produces bit-identical outputs to the scalar tier on all synthetic dense and expert cases (GEMV and GEMM paths)",
@@ -521,6 +608,8 @@ int main(int argc, char ** argv) {
         std::fprintf(f, "]}\n");
         std::fclose(f);
     }
+    std::printf("MoE 9..30-row groups vs canonical reference: max rel-L2 %.3e, max|abs| %.3e; ISA comparisons %d (bad %d), thread comparisons %d (bad %d)\n",
+                g_moe_max_rel, g_moe_max_abs, g_isa_cmp, g_isa_bad, g_thr_cmp, g_thr_bad);
     if (g_fail) {
         std::printf("%d FAILURES\n", g_fail);
         return 1;
