@@ -249,3 +249,15 @@ struct common_dtree_auto {
     // tree columns for an arm given D draft tokens (0 for the chain)
     static int32_t arm_nodes(int32_t arm, int32_t D);
 };
+
+// Offline ZE opt-in. Rows contain 1..64 distinct token ids with normalized, post-temperature p.
+// Bind the target row and its absolute position in common_dtree_sampled_walk's sample callback.
+using common_ze_row = std::vector<llama_token_data>;
+llama_token common_ze_sample(uint64_t seed, uint64_t pos, const common_ze_row & row);
+double common_ze_log_phi(float u, float q, float beta);
+
+// Return token-id leaves in best-first insertion order. An empty row ends a branch.
+// n_nodes includes the anchor. The callback receives the prefix after the anchor.
+std::vector<std::vector<llama_token>> common_dtree_build_ze(
+        uint64_t seed, uint64_t pos, float beta, int32_t n_nodes,
+        const std::function<common_ze_row(const std::vector<llama_token> &)> & draft);

@@ -2,6 +2,7 @@
 // (github.com/Wallawalla47/Infernix, Apache-2.0, @397f8cd1cc64); see speculative-tree.h.
 
 #include "speculative-tree.h"
+#include "rng-poskey.h"
 
 #include <atomic>
 #include <cstdio>
@@ -698,4 +699,69 @@ void common_dtree_auto::observe(int32_t arm, int32_t n_emit, int64_t t_us_round)
         e[arm] = n_emit;
     }
     observe(arm, e, t_us_round, 1, 0);
+}
+
+double common_ze_log_phi(float u, float q, float beta) {
+    return double(beta) * (std::log(u) / q);
+}
+
+llama_token common_ze_sample(uint64_t seed, uint64_t pos, const common_ze_row & row) {
+    if (row.size() > 64) {
+        return LLAMA_TOKEN_NULL;
+    }
+    llama_token winner = LLAMA_TOKEN_NULL;
+    float best = std::numeric_limits<float>::infinity();
+    for (const auto & c : row) {
+        if (c.p > 0) {
+            const float time = -std::log(llama_rng_ze_u01(seed, pos, c.id)) / c.p;
+            if (time < best || (time == best && c.id < winner)) {
+                best = time;
+                winner = c.id;
+            }
+        }
+    }
+    return winner;
+}
+
+std::vector<std::vector<llama_token>> common_dtree_build_ze(
+        uint64_t seed, uint64_t pos, float beta, int32_t n_nodes,
+        const std::function<common_ze_row(const std::vector<llama_token> &)> & draft) {
+    std::vector<std::vector<llama_token>> leaves;
+    if (!(beta > 0) || n_nodes < 2) {
+        return leaves;
+    }
+    std::priority_queue<greedy_node, std::vector<greedy_node>, greedy_worse> heap;
+    heap.push({ 0.0, {} });
+    for (int32_t i = 0; i < n_nodes && !heap.empty(); ++i) {
+        greedy_node node = heap.top();
+        heap.pop();
+        if (i > 0) {
+            const llama_token id = node.path.back();
+            node.path.pop_back();
+            auto parent = std::find(leaves.begin(), leaves.end(), node.path);
+            if (parent != leaves.end()) {
+                leaves.erase(parent);
+            }
+            node.path.push_back(id);
+            leaves.push_back(node.path);
+        }
+        if (i + 1 == n_nodes) {
+            break;
+        }
+        const auto row = draft(node.path);
+        if (row.size() > 64) {
+            return {};
+        }
+        for (const auto & c : row) {
+            if (c.p > 0) {
+                // Add log Phi to avoid underflow on rare tokens and deep paths.
+                const float u = llama_rng_ze_u01(seed, pos + node.path.size(), c.id);
+                const double score = node.v + common_ze_log_phi(u, c.p, beta);
+                node.path.push_back(c.id);
+                heap.push({ score, node.path });
+                node.path.pop_back();
+            }
+        }
+    }
+    return leaves;
 }

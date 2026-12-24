@@ -14,6 +14,7 @@ enum llama_rng_role : uint64_t {
     LLAMA_RNG_ROLE_DIST     = 1, // target dist sampler draw
     LLAMA_RNG_ROLE_SPEC_ACC = 2, // speculative accept test
     LLAMA_RNG_ROLE_SPEC_RES = 3, // speculative residual draw
+    LLAMA_RNG_ROLE_ZE_BASE  = 1ULL << 32, // low 32 bits hold the token id
 };
 
 static inline uint64_t llama_rng_splitmix64(uint64_t x) {
@@ -35,4 +36,10 @@ static inline double llama_rng_poskey_u01(uint64_t seed, uint64_t pos, uint64_t 
 static inline bool llama_rng_poskey_killed() {
     const char * e = std::getenv("LLAMA_RNG_POSKEY");
     return e && e[0] == '0';
+}
+
+// Midpoints of 2^23 bins are exactly representable in FP32, including both end bins.
+static inline float llama_rng_ze_u01(uint64_t seed, uint64_t pos, uint32_t token) {
+    const double u = llama_rng_poskey_u01(seed, pos, LLAMA_RNG_ROLE_ZE_BASE | token);
+    return ((uint32_t) (u * 8388608.0) + 0.5f) / 8388608.0f;
 }
