@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml.h"
+#include "graph-capture.h"
 #include "ggml-impl.h"
 #include "ggml-cuda.h"
 #include "ggml-c27r6-defaults.h"
@@ -1295,7 +1296,7 @@ struct ggml_cuda_graph {
     size_t num_nodes = 0;
     std::vector<cudaGraphNode_t> nodes;
     bool disable_due_to_gpu_arch = false;
-    bool warmup_complete = false;
+    ggml_cuda_graph_capture capture_state;
     uint64_t uid = 0;
     // AK-ASM-H5-PORT graph mode: signature of the host-side FA asm/CK decisions (mask kind, effective KV length)
     // baked into the captured kernargs; a change forces the same path as a node-property change

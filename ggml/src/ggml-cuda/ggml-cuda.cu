@@ -7612,6 +7612,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         }
         // Launch graph
         CUDA_CHECK(cudaGraphLaunch(graph->instance, cuda_ctx->stream()));
+        graph->capture_state.launched(cuda_graph_update_required);
 #else
         GGML_UNUSED(graph_key);
         graph_evaluated_or_captured = true;
@@ -7679,7 +7680,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         const int    ink2_m = (ggml_cuda_ink2_fuse_enabled() ? 1 : 0) | (ggml_cuda_q4hc_mode_sig() << 1) |
                               (ggml_cuda_q4_tail_fuse_mode_sig() << 16);
 
-        if (fast_reuse_en && ggml_lever_enabled(GGML_LEVER_G5_GRAPH_FAST_REUSE) && graph->warmup_complete && graph->instance != nullptr &&
+        if (fast_reuse_en && ggml_lever_enabled(GGML_LEVER_G5_GRAPH_FAST_REUSE) && graph->capture_state.ready && graph->instance != nullptr &&
             cgraph->uid != 0 && cgraph->uid == graph->uid &&
             (int) graph->node_props.size() == cgraph->n_nodes &&
             graph->fa_asm_sig == 0 &&
@@ -7687,12 +7688,15 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
             ink2_m == graph->ink2_fuse_mode) {
             ggml_lever_record_fire(GGML_LEVER_G5_GRAPH_FAST_REUSE, 0);
             CUDA_CHECK(cudaGraphLaunch(graph->instance, cuda_ctx->stream()));
+            graph->capture_state.launched(false);
             return GGML_STATUS_SUCCESS;
         }
 
         const bool graph_compatible = ggml_cuda_graph_check_compability(cgraph);
         if (graph_compatible) {
-            bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
+            const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
+
+            bool invalidated = false;
 
             // AK-ASM-H5-PORT graph mode: classify every candidate FA node's mask now, outside capture (one stream sync),
             // so capture reuses the cached verdicts; a verdict change invalidates the captured kernargs.
@@ -7700,54 +7704,44 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                 const uint64_t fa_sig = ggml_cuda_fattn_asm_gfx90a_graph_prepass(*cuda_ctx, cgraph);
                 if (fa_sig != graph->fa_asm_sig) {
                     graph->fa_asm_sig  = fa_sig;
-                    properties_changed = true;
+                    invalidated = true;
                 }
             }
             // Invalidate capture when GDN geometry or Qwen4 reuse mode changes.
             if (sl_m != graph->gdn_sublayer_mode) {
                 graph->gdn_sublayer_mode = sl_m;
-                properties_changed       = true;
+                invalidated = true;
             }
             // EVL-02 INK2-FUSE: invalidate captured HIP graph if GGML_CUDA_INK2_FUSE mode changes.
             if (ink2_m != graph->ink2_fuse_mode) {
                 graph->ink2_fuse_mode = ink2_m;
-                properties_changed    = true;
+                invalidated = true;
             }
 
-            if (!graph->warmup_complete) {
-                // Warmup: need at least 2 calls with no property change on the 2nd call
-                if (!properties_changed) {
-                    graph->warmup_complete = true;
-                    GGML_LOG_DEBUG("%s: CUDA graph warmup complete\n", __func__);
-                    use_cuda_graph = true;
-                    cuda_graph_update_required = true;
-                }
-                // else: properties changed or first call - execute directly (use_cuda_graph stays false)
-            } else {
-                // Post-warmup: normal CUDA graph operation
-                if (properties_changed) {
-                    // Properties changed - reset warmup, execute directly until stable again
-                    graph->warmup_complete = false;
-#if defined(GGML_USE_HIP)
-                    // GPU-LEAK-1c: the stale executable can never be launched again (the next launch follows a capture).
-                    // Previously it was kept and patched with cudaGraphExecUpdate at the next capture; on ROCm 6.2 the
-                    // resources of an update/instantiate cycle are suspected not to be returned (E1 shape: +290 MiB per
-                    // request on the v10 store build, 0 with graphs off; mechanism unconfirmed). Release it here, while it
-                    // is idle, and re-instantiate from scratch.
-                    CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
-                    size_t mark = 0;
-                    if (ggml_cuda_graph_memlog_enabled()) { ggml_cuda_graph_memlog("pre-release", &mark); }
-                    graph->release_captured();
-                    if (ggml_cuda_graph_memlog_enabled()) { ggml_cuda_graph_memlog("post-release", &mark); }
-#endif // GGML_USE_HIP
-                    GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
-                } else {
-                    use_cuda_graph = true;
-                    cuda_graph_update_required = graph->instance == nullptr;
-                }
-            }
+            // GGML_CUDA_GRAPH_DIRECT_CAPTURE=0 restores eager-first warmup on every version change.
+            static const bool direct = [] {
+                const char * env = getenv("GGML_CUDA_GRAPH_DIRECT_CAPTURE");
+                return env == nullptr || atoi(env) != 0;
+            }();
+            const auto action = graph->capture_state.decide(properties_changed, invalidated, graph->instance != nullptr, direct);
+            use_cuda_graph = action != ggml_cuda_graph_capture::action::eager;
+            cuda_graph_update_required = action == ggml_cuda_graph_capture::action::capture;
+        } else {
+            graph->capture_state = {};
         }
+    } else {
+        graph->capture_state = {};
     }
+#if defined(GGML_USE_HIP)
+    if (graph->instance != nullptr && (!use_cuda_graph || cuda_graph_update_required)) {
+        // Release stale HIP executables before either eager warmup or direct recapture.
+        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+        size_t mark = 0;
+        if (ggml_cuda_graph_memlog_enabled()) { ggml_cuda_graph_memlog("pre-release", &mark); }
+        graph->release_captured();
+        if (ggml_cuda_graph_memlog_enabled()) { ggml_cuda_graph_memlog("post-release", &mark); }
+    }
+#endif // GGML_USE_HIP
 #endif // USE_CUDA_GRAPH
 
     if (ggml_cuda_q8ip_any() && (!use_cuda_graph || cuda_graph_update_required)) {

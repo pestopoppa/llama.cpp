@@ -873,3 +873,8 @@ llama_test(test-canonical-matcher)
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-unicode.cpp)
 endif()
+
+add_executable(test-cuda-graph-direct-capture test-cuda-graph-direct-capture.cpp)
+target_include_directories(test-cuda-graph-direct-capture PRIVATE ../ggml/src/ggml-cuda)
+target_compile_features(test-cuda-graph-direct-capture PRIVATE cxx_std_17)
+llama_test(test-cuda-graph-direct-capture)
