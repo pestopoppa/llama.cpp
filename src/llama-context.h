@@ -505,6 +505,7 @@ private:
     bool has_evaluated_once = false;
 
     // env: LLAMA_GRAPH_REUSE_DISABLE
+    bool hadamard_verified = false;
     bool graph_reuse_disable = false;
 
     // state of sched_copy_experts, reset before each graph compute
