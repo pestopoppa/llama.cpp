@@ -405,6 +405,14 @@ static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32_cdna2_fast(uint8
     return (x == 0x7Fu) ? 0.0f : res;
 }
 
+static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32_cdna2(uint8_t x) {
+#if defined(GGML_HIP_UE4M3_LDEXPF_AB) && GGML_HIP_UE4M3_LDEXPF_AB
+    return ggml_cuda_ue4m3_to_fp32(x);
+#else
+    return ggml_cuda_ue4m3_to_fp32_cdna2_fast(x);
+#endif
+}
+
 // CDNA2 half-block (32-element = 1 block_q8_1) NVFP4 dot product for WPR / packed-tail MoE kernels.
 // Loads all 16 weight bytes for the half-block in one 128-bit load + 2 UE4M3 scales, factorizing d8 once.
 static __device__ __forceinline__ float vec_dot_nvfp4_q8_1_cdna2_half(
@@ -434,8 +442,8 @@ static __device__ __forceinline__ float vec_dot_nvfp4_q8_1_cdna2_half(
     sumi1     = ggml_cuda_dp4a(v3.x, q8[5], sumi1);
     sumi1     = ggml_cuda_dp4a(v3.y, q8[7], sumi1);
 
-    const float d0 = ggml_cuda_ue4m3_to_fp32_cdna2_fast(bq4->d[is0 + 0]);
-    const float d1 = ggml_cuda_ue4m3_to_fp32_cdna2_fast(bq4->d[is0 + 1]);
+    const float d0 = ggml_cuda_ue4m3_to_fp32_cdna2(bq4->d[is0 + 0]);
+    const float d1 = ggml_cuda_ue4m3_to_fp32_cdna2(bq4->d[is0 + 1]);
     return __low2float(bq8->ds) * (d0 * float(sumi0) + d1 * float(sumi1));
 }
 
@@ -457,8 +465,8 @@ static __device__ __forceinline__ void vec_dot_nvfp4_q8_1_cdna2_half_g4(
     __builtin_memcpy(&aux_q4, bq4->qs + (half_blk << 4), sizeof(aux_q4));
 
     const int is0 = half_blk << 1;
-    const float d0 = ggml_cuda_ue4m3_to_fp32_cdna2_fast(bq4->d[is0 + 0]);
-    const float d1 = ggml_cuda_ue4m3_to_fp32_cdna2_fast(bq4->d[is0 + 1]);
+    const float d0 = ggml_cuda_ue4m3_to_fp32_cdna2(bq4->d[is0 + 0]);
+    const float d1 = ggml_cuda_ue4m3_to_fp32_cdna2(bq4->d[is0 + 1]);
 
     // Sub-block 0 (elements 0..15)
     {

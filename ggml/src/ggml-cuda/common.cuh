@@ -903,6 +903,14 @@ static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32(uint8_t x) {
     const uint32_t bits = x * (x != 0x7F && x != 0xFF); // Convert NaN to 0.0f to match CPU implementation.
     const __nv_fp8_e4m3 xf = *reinterpret_cast<const __nv_fp8_e4m3 *>(&bits);
     return static_cast<float>(xf) / 2;
+#elif defined(GGML_USE_HIP) && (defined(GCN) || defined(CDNA))
+    // Prefer v_ldexp_f32 over 32-bit literals in VGPRs to preserve occupancy.
+    if (x == 0u || x == 0x7Fu) {
+        return 0.0f;
+    }
+    const uint32_t exp = (x >> 3) & 0xFu;
+    const float man = (float) ((x & 7u) | (exp ? 8u : 0u));
+    return ldexpf(man, max((int) exp - 11, -10));
 #else
     if (x == 0 || (x == 0x7F && x != 0xFF)) { // Convert NaN to 0.0f
         return 0.0f;
