@@ -1261,6 +1261,12 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
         ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS, hparams.n_layer_nextn, false);
         GGML_ASSERT(hparams.n_layer_nextn <= hparams.n_layer_all);
     }
+    // Some Qwen3.5 27B exports count the trailing MTP block without declaring it.
+    if (arch == LLM_ARCH_QWEN35 && hparams.n_layer_all == 65 && hparams.n_layer_nextn == 0 &&
+            ml.get_weight("blk.63.attn_norm.weight") != nullptr &&
+            (ml.get_weight("blk.64.attn_norm.weight") == nullptr || ml.get_weight("blk.64.nextn.eh_proj.weight") != nullptr)) {
+        hparams.n_layer_nextn = 1;
+    }
     ml.get_key(LLM_KV_EXPERT_COUNT,            hparams.n_expert,        false);
     // scalar or per-layer array (Nemotron 3 Puzzle / 3.5 Bolt route a different top-k per layer);
     // the scalar keeps the maximum so every validation and uniform-model path is unchanged
