@@ -763,11 +763,9 @@ void llama_model_dflash_build_dspark_markov_head(llm_graph_context & g, const ll
     }
 
     // anchor (committed last) token of every block: token 0 of each block, i.e. a strided view
-    const size_t token_stride = (size_t) block_drafts * tokens->nb[0];
     const size_t base_stride = (size_t) block_drafts * base->nb[1];
 
-    ggml_tensor * prev = ggml_view_2d(ctx0, tokens, 1, n_blocks, token_stride, 0);
-    prev = ggml_cont_1d(ctx0, prev, n_blocks);
+    ggml_tensor * prev = llama_dflash_anchor_ids(ctx0, tokens, n_blocks, block_drafts);
 
     // confidence head input: predicts per-position acceptance
     ggml_tensor * conf_inp = res->t_embd; // [n_embd, n_tok]
@@ -1458,7 +1456,10 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         output_s = model_other->output_s;
     }
 
-    cur = build_lora_mm(output, cur, output_s);
+    auto project = [&](ggml_tensor * rows) { return build_lora_mm(output, rows, output_s); };
+    cur = model.dflash_selector_hidden && hparams.dflash_block_size > 1
+        ? llama_dflash2_project(ctx0, cur, ubatch.n_seqs_unq, project)
+        : project(cur);
 
     if (hparams.f_logit_scale != 0.0f) {
         cur = ggml_scale(ctx0, cur, hparams.f_logit_scale);
@@ -1535,9 +1536,7 @@ void llama_model_dflash::graph<is_enc>::build_post_sampling() const {
 
     ggml_tensor * hidden = build_lora_mm(model.dflash_selector_hidden, res->t_embd);
 
-    ggml_tensor * anchor_ids = ggml_view_2d(ctx0, tokens, 1, n_blocks,
-            tokens_per_block * tokens->nb[0], 0);
-    anchor_ids = ggml_cont_1d(ctx0, anchor_ids, n_blocks);
+    ggml_tensor * anchor_ids = llama_dflash_anchor_ids(ctx0, tokens, n_blocks, tokens_per_block);
 
     // GGML_CUDA_AK_DF2_SELECTOR_FUSE=1 (default off): pin the lattice's external inputs (TOP_K, unary GET_ROWS,
     // selector_hidden matmul, anchor ids) so FILL .. last CONCAT is a contiguous node range the HIP backend can
