@@ -26,22 +26,6 @@ static inline ggml_tensor * llama_dflash_anchor_ids(ggml_context * ctx, ggml_ten
     return strided ? ids : ggml_cont(ctx, ids);
 }
 
-template <typename Project>
-static inline ggml_tensor * llama_dflash2_project(ggml_context * ctx, ggml_tensor * hidden, int64_t blocks, Project project) {
-    GGML_ASSERT(blocks > 0 && hidden->ne[1] % blocks == 0);
-    const int64_t width = hidden->ne[1] / blocks;
-    if (width == 1) {
-        return project(hidden);
-    }
-
-    // Keep the original block stride and restore the unused anchor slot for logits consumers.
-    auto * drafts = ggml_view_3d(ctx, hidden, hidden->ne[0], width - 1, blocks,
-            hidden->nb[1], width * hidden->nb[1], hidden->nb[1]);
-    auto * logits = project(drafts);
-    logits = ggml_pad_ext(ctx, logits, 0, 0, 1, 0, 0, 0, 0, 0);
-    return ggml_reshape_2d(ctx, logits, logits->ne[0], hidden->ne[1]);
-}
-
 enum llama_dflash_dev_select_mode {
     LLAMA_DFLASH_DEV_SELECT_OFF   = 0, // explicit LLAMA_DFLASH_DEV_SELECT=0
     LLAMA_DFLASH_DEV_SELECT_AUTO  = 1, // unset/empty/"auto": default ON when selector weights are on GPU & greedy/no-pmin/no-tree

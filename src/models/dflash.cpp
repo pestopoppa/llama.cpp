@@ -1566,9 +1566,7 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         full = ggml_cont(ctx0, ggml_transpose(ctx0, full));                  // [V, n]
         return ggml_reshape_4d(ctx0, full, output->ne[1], c->ne[1], c->ne[2], c->ne[3]);
     };
-    cur = model.dflash_selector_hidden && hparams.dflash_block_size > 1
-        ? llama_dflash2_project(ctx0, cur, ubatch.n_seqs_unq, project)
-        : project(cur);
+    cur = project(cur);
 
     if (hparams.f_logit_scale != 0.0f) {
         cur = ggml_scale(ctx0, cur, hparams.f_logit_scale);

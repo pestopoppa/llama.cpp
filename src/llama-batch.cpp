@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-vocab.h"
 #include "llama-memory.h"
+#include "llama-dtree-unified.h"
 
 #include <cassert>
 #include <cstring>
@@ -939,7 +940,10 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
             any_branch = res.data->parent[i] != prev;
             last_of_seq[sid] = (int32_t) i;
         }
-        if (any_branch) {
+        if (any_branch ||
+            llama_dtree_keep_chain_parents(llama_dtree_unified_chain_enabled(), any_branch, res.n_seqs_unq, n_tokens,
+                                           res.data->parent.data())) {
+            // DTREE-UNIFIED (opt-in): full-width chain keeps [-1,0,..,W-2] so chain/tree share one target graph
             res.parent = res.data->parent.data();
         }
     }

@@ -260,6 +260,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-phase-sampler-seam.cpp) # HARNESS-PHASE-SAMPLER-SEAM-1 think / answer phase temperatures (no model)
     llama_build_and_test(test-spec-dtree-paths.cpp) # AK-DTREE-1 path decomposition (no model)
     llama_build_and_test(test-dtree-device-accept.cpp) # DTREE-DEVICE-TREE-ACCEPT device vs host tree accept, forced ties (no model)
+    llama_build_and_test(test-dtree-unified-topk.cpp) # DTREE-UNIFIED-GRAPH-AND-TOPK-D2H-1 chain-parent unification + top-9 tie/rounding guard (no model)
     llama_build_and_test(test-dtree-sampled.cpp) # SPEC-DTREE-DICE V2 sampled tree walk: lossless chi-square, W=1 reduction, T=0 greedy equivalence (no model)
     llama_build_and_test(test-dtree-sampled-v2.cpp) # SPEC-DTREE-SAMPLED-V2 recursive rejection-sampling tree walk: lossless chi-square, W=1 == served rejection, siblings/alt-accepted witnesses (no model)
     llama_build_and_test(test-reasoning-budget.cpp)
@@ -384,6 +385,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-kpf-restore-recovery PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build(test-kpf-rs1-state-hash.cpp) # KPF-RS-1: needs a real hybrid GGUF (-m), run manually
     target_include_directories(test-kpf-rs1-state-hash PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    llama_test(test-kpf-rs1-state-hash NAME test-kpf-rs1-state-hash LABEL main ARGS --ns-selftest) # model-free leg only
     llama_build_and_test(test-kpf-rs-refused-ctr.cpp) # KPF-RS-1-REFUSED-CTR: refused recurrent rollback counter API & guards
     target_include_directories(test-kpf-rs-refused-ctr PRIVATE ${PROJECT_SOURCE_DIR}/src)
     # Monitor M4 (KVQ-ROT-SPLIT-KV-1): independent LLAMA_ATTN_ROT_K / LLAMA_ATTN_ROT_V switches + DISABLE=1 precedence (runs on CPU)
@@ -611,6 +613,9 @@ target_include_directories(test-exl3 PRIVATE ${PROJECT_SOURCE_DIR}/src)
 # [CH-LB1] CPU must refuse GATED_DELTA_NET with a BF16 recurrent state (supports_op contract)
 llama_build_and_test(test-gdn-state-guard.cpp)
 llama_build_and_test(test-gdn-replay-identity.cpp)
+llama_build_and_test(test-gdn-replay-np48.cpp)
+target_include_directories(test-gdn-replay-np48 PRIVATE ${PROJECT_SOURCE_DIR}/src)
+set_tests_properties(test-gdn-replay-np48 PROPERTIES ENVIRONMENT "HIP_VISIBLE_DEVICES=-1")
 llama_build_and_test(test-conv-state-fwd.cpp) # AK-CPU-CONV-STATE-FWD: GGML_CONV_STATE_FWD=1 bit-identical vs =0
 llama_build_and_test(test-moe-wsum-fold.cpp) # AK-CPU-MOE-WSUM-FOLD: GGML_MOE_WSUM_FOLD=1 bit-identical vs =0
 llama_build_and_test(test-router-bf16.cpp) # AK-CPU-ROUTER-BF16: GGML_ROUTER_BF16=1 bit-identical vs =0

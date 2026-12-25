@@ -11,44 +11,7 @@
 #include <cstring>
 #include <vector>
 
-static bool check_projection(int64_t width, int64_t blocks) {
-    const int64_t rows = width * blocks;
-    ggml_context * ctx = ggml_init({ 4u * 1024 * 1024, nullptr, false });
-    auto * hidden = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 16, rows);
-    auto * weight = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 16, 32);
-    for (int i = 0; i < ggml_nelements(hidden); ++i) {
-        ggml_set_f32_1d(hidden, i, i % 23);
-    }
-    for (int i = 0; i < ggml_nelements(weight); ++i) {
-        ggml_set_f32_1d(weight, i, i % 13);
-    }
-    auto * ref = ggml_mul_mat(ctx, weight, hidden);
-    auto * got = llama_dflash2_project(ctx, hidden, blocks, [&](ggml_tensor * input) {
-        GGML_ASSERT(ggml_nrows(input) == (width == 1 ? rows : rows - blocks));
-        return ggml_mul_mat(ctx, weight, input);
-    });
-    auto * gf = ggml_new_graph(ctx);
-    ggml_build_forward_expand(gf, ref);
-    ggml_build_forward_expand(gf, got);
-    bool ok = ggml_are_same_shape(ref, got) && ggml_is_contiguous(got) &&
-              ggml_graph_compute_with_ctx(ctx, gf, 2) == GGML_STATUS_SUCCESS;
-    for (int i = 0; ok && i < ggml_nelements(ref); ++i) {
-        const bool anchor = width > 1 && (i / ref->ne[0]) % width == 0;
-        ok = ggml_get_f32_1d(got, i) == (anchor ? 0.0f : ggml_get_f32_1d(ref, i));
-    }
-    ggml_free(ctx);
-    return ok;
-}
-
 int main() {
-    for (int width : { 1, 2, 8 }) {
-        for (int blocks : { 1, 5 }) {
-            if (!check_projection(width, blocks)) {
-                printf("FAIL projection width=%d blocks=%d\n", width, blocks);
-                return 1;
-            }
-        }
-    }
     const int64_t n_embd = 16, n_vocab = 32, block = 8, nb = 5, n_tokens = block * nb;
     ggml_init_params ip = { 64u * 1024 * 1024, nullptr, true };
     ggml_context * ctx = ggml_init(ip);

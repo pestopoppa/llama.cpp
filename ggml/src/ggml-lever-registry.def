@@ -357,3 +357,5 @@ GGML_LEVER(GGML_LEVER_ENV_LLAMA_GDN_KVBUFFER, "env_llama_gdn_kvbuffer", "LLAMA_G
 GGML_LEVER(GGML_LEVER_ENV_LLAMA_GDN_KVBUFFER_M, "env_llama_gdn_kvbuffer_m", "LLAMA_GDN_KVBUFFER_M", 0, "Hybrid", "", "", "[value] numeric tunable; GDN-KVBUFFER-VERIFY-AND-FOLD-1")
 GGML_LEVER(GGML_LEVER_ENV_LLAMA_GDN_KVBUFFER_SCALAR, "env_llama_gdn_kvbuffer_scalar", "LLAMA_GDN_KVBUFFER_SCALAR", 0, "Hybrid", "", "", "opt-in (unset = off); GDN-KVBUFFER-VERIFY-AND-FOLD-1")
 GGML_LEVER(GGML_LEVER_ENV_LLAMA_SHARE_COMPUTE_BUFFERS, "env_llama_share_compute_buffers", "LLAMA_SHARE_COMPUTE_BUFFERS", 0, "Hybrid", "", "", "opt-in (unset = off); DF2-DRAFT-SHARED-COMPUTE-BUF-1")
+GGML_LEVER(GGML_LEVER_ENV_GGML_HIP_TABLE16, "env_ggml_hip_table16", "GGML_HIP_TABLE16", 1, "GPU", "", "", "kill-switch (unset = on); HIP-TABLE16-IQ4XS-CONVERT-1")
+GGML_LEVER(GGML_LEVER_ENV_LLAMA_DTREE_UNIFIED_CHAIN, "env_llama_dtree_unified_chain", "LLAMA_DTREE_UNIFIED_CHAIN", 0, "Hybrid", "", "", "opt-in (unset = off); DTREE-UNIFIED-GRAPH-AND-TOPK-D2H-1")

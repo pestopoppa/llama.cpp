@@ -5,8 +5,126 @@
 #include <algorithm>
 #include <clocale>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <vector>
+
+// ---- SPEC-NS-ROLLBACK-AND-PADBLOCK-DET-1: offline, model-free ring/trim-balance model (Ring.lean mirror) ----
+// A verify of W drafted rows stores the state after each row in a W+1 slot ring (slot 0 = committed).
+// Accepting j rows must trim exactly W-j: live == serial(prefix+j), pos == p0+j, j + trimmed == W.
+namespace ns_ring {
+static uint64_t step(uint64_t h, int32_t tok) {
+    h ^= (uint64_t) (uint32_t) tok + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+    h *= 0x100000001b3ull;
+    return h ^ (h >> 29);
+}
+static uint64_t serial(const std::vector<int32_t> & t, size_t n) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < n; ++i) { h = step(h, t[i]); }
+    return h;
+}
+struct ring {
+    std::vector<uint64_t> slot; int64_t pos = 0; uint32_t W = 0;
+    void verify(uint64_t s0, int64_t p0, const std::vector<int32_t> & t, size_t off, uint32_t w) {
+        W = w; slot.assign(w + 1, 0); slot[0] = s0; pos = p0 + w;
+        for (uint32_t k = 0; k < w; ++k) { slot[k + 1] = step(slot[k], t[off + k]); }
+    }
+    bool trim(uint32_t n, uint64_t & live) { // returns false if the trim exceeds the ring
+        if (n > W) { return false; }
+        pos -= n; live = slot[W - n]; return true;
+    }
+};
+static std::vector<int32_t> toks(size_t n, uint32_t seed) {
+    std::vector<int32_t> t(n); uint64_t x = seed * 0x2545f4914f6cdd1dull + 1;
+    for (auto & v : t) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; v = (int32_t) (x % 151936); }
+    return t;
+}
+// returns #failures; trim_bias=0 is the correct rule (W-j), trim_bias=1 is the off-by-one mutant (W-1-j)
+static int sweep(uint32_t W, uint32_t trim_bias, bool expect_match, const char * tag) {
+    int fails = 0;
+    const size_t p0 = 17;
+    const auto t = toks(p0 + W + 1, 0xC0DE + W);
+    for (uint32_t j = 0; j < W; ++j) {
+        ring r; r.verify(serial(t, p0), (int64_t) p0, t, p0, W);
+        const uint32_t n_trim = W - j - trim_bias;
+        uint64_t live = 0;
+        if (!r.trim(n_trim, live)) { fprintf(stderr, "%s W=%u j=%u: trim %u rejected\n", tag, W, j, n_trim); ++fails; continue; }
+        const uint64_t ref = serial(t, p0 + j);
+        const bool balanced = (j + n_trim == W) && r.pos == (int64_t) (p0 + j);
+        // continuation: the bonus token t[p0+j] must extend the live state exactly like the serial path
+        const bool cont = step(live, t[p0 + j]) == serial(t, p0 + j + 1);
+        const bool match = live == ref && balanced && cont;
+        if (match != expect_match) {
+            fprintf(stderr, "%s W=%u j=%u trim=%u: live=%016llx ref=%016llx balanced=%d cont=%d (expected %s)\n", tag, W, j,
+                    n_trim, (unsigned long long) live, (unsigned long long) ref, balanced, cont, expect_match ? "match" : "divergence");
+            ++fails;
+        }
+        if (!expect_match && live == ref) { ++fails; } // strict hash divergence required for the mutant
+    }
+    return fails;
+}
+} // namespace ns_ring
+
+// ---- 256-cell pad-block boundary sweep (mirror of NeuralSplice verify_rows.h kv_block_rows) ----
+// For W=1..8 and verify starts straddling 256-cell boundaries, split each VERIFY so no batch crosses a pad block,
+// recompute every row batched and memcmp it against the width-1 serial reference. Pure CPU, bit-exact by construction;
+// the same (start, W) grid is the input set for the MI210 HIP determinism suite post-T4.
+namespace ns_pad {
+static constexpr uint32_t PAD = 256, NV = 64;
+static void row(uint64_t h, float * out) { // deterministic "logit row" from a state hash
+    for (uint32_t v = 0; v < NV; ++v) { h = ns_ring::step(h, (int32_t) v); out[v] = (float) (int32_t) (h >> 40) * 0x1p-20f; }
+}
+static std::vector<uint32_t> kv_block_rows(uint32_t start, uint32_t W) {
+    std::vector<uint32_t> chunks;
+    for (uint32_t p = start, left = W; left > 0;) {
+        const uint32_t n = std::min(left, PAD - p % PAD);
+        chunks.push_back(n); p += n; left -= n;
+    }
+    return chunks;
+}
+static int sweep() {
+    int fails = 0, cases = 0;
+    const auto t = ns_ring::toks(3 * PAD + 16, 0x9AD);
+    std::vector<uint64_t> pre(t.size() + 1); pre[0] = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < t.size(); ++i) { pre[i + 1] = ns_ring::step(pre[i], t[i]); }
+    for (uint32_t W = 1; W <= 8; ++W) {
+        for (uint32_t b = PAD; b <= 2 * PAD; b += PAD) {
+            for (uint32_t start = b - 8; start <= b + 1; ++start) {
+                ++cases;
+                const auto chunks = kv_block_rows(start, W);
+                uint32_t p = start, covered = 0;
+                std::vector<float> got(W * NV), ref(W * NV);
+                for (uint32_t n : chunks) {
+                    if (n == 0 || p / PAD != (p + n - 1) / PAD) { fprintf(stderr, "pad: W=%u start=%u chunk straddles\n", W, start); ++fails; }
+                    uint64_t h = pre[p]; // batched: one state carried across the chunk
+                    for (uint32_t k = 0; k < n; ++k) { h = ns_ring::step(h, t[p + k]); row(h, &got[(covered + k) * NV]); }
+                    p += n; covered += n;
+                }
+                for (uint32_t k = 0; k < W; ++k) { row(pre[start + k + 1], &ref[k * NV]); } // width-1 serial reference
+                if (covered != W || memcmp(got.data(), ref.data(), sizeof(float) * W * NV) != 0) {
+                    fprintf(stderr, "pad: W=%u start=%u covered=%u memcmp mismatch\n", W, start, covered); ++fails;
+                }
+                const bool crosses = start / PAD != (start + W - 1) / PAD;
+                if (chunks.size() != (crosses ? 2u : 1u)) { fprintf(stderr, "pad: W=%u start=%u bad split %zu\n", W, start, chunks.size()); ++fails; }
+            }
+        }
+    }
+    fprintf(stderr, "ns_pad: %d cases (W=1..8 x 256-cell boundaries), %d failures\n", cases, fails);
+    return fails;
+}
+} // namespace ns_pad
+
+static int ns_offline_selftest(bool with_pad) {
+    int fails = 0;
+    fails += ns_ring::sweep(8, 0, true, "ring W=8");                    // j=0..7 trim-balance invariants
+    const int mut = ns_ring::sweep(8, 1, false, "mutant W-1-j");       // off-by-one must diverge for every j
+    fails += mut;
+    for (uint32_t W = 1; W <= 8; ++W) { fails += ns_ring::sweep(W, 0, true, "ring W"); }
+    if (with_pad) { fails += ns_pad::sweep(); }
+    fprintf(stderr, "ns_offline_selftest: W=8 j=0..7 sweep + W-1-j mutant%s -> %s\n", with_pad ? " + pad-block" : "", fails ? "FAIL" : "OK");
+    return fails;
+}
 
 static llama_context * make_ctx(const common_params & params, llama_model * model) {
     auto cparams = common_context_params_to_llama(params);
@@ -37,6 +155,10 @@ static bool decode_one(llama_context * ctx, llama_token tok, llama_pos pos) {
 
 int main(int argc, char ** argv) {
     std::setlocale(LC_NUMERIC, "C");
+
+    if (ns_offline_selftest(true) != 0) {
+        return 1;
+    }
 
     common_params params;
     params.sampling.seed = 1234;

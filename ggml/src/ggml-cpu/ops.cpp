@@ -22641,6 +22641,31 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                 const float * g_d    = (const float *) (pgb + t*src_pgb->nb[2]);
                 const float beta_val = *(const float *) (pgb + (n_pend + t)*src_pgb->nb[2]);
 
+#if defined(__AVX512F__)
+                if (gdn_fused_avx512) {
+                    // Match the forward update's accumulation and reduction order.
+                    const __m512 decay = _mm512_set1_ps(expf(g_d[0]));
+                    for (int64_t j = 0; j < S_v; ++j) {
+                        float * row = s_out + j*S_v;
+                        __m512 acc = _mm512_setzero_ps();
+                        for (int64_t i = 0; i < S_v; i += 16) {
+                            const __m512 scaled = _mm512_mul_ps(_mm512_loadu_ps(row + i), decay);
+                            acc = _mm512_fmadd_ps(scaled, _mm512_loadu_ps(k_d + i), acc);
+                        }
+                        __m256 sum = _mm256_add_ps(_mm512_castps512_ps256(acc), _mm512_extractf32x8_ps(acc, 1));
+                        sum = _mm256_hadd_ps(sum, sum);
+                        sum = _mm256_hadd_ps(sum, sum);
+                        const float dot = _mm_cvtss_f32(_mm_add_ss(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1)));
+                        const __m512 d = _mm512_set1_ps((v_d[j] - dot) * beta_val);
+                        for (int64_t i = 0; i < S_v; i += 16) {
+                            const __m512 scaled = _mm512_mul_ps(_mm512_loadu_ps(row + i), decay);
+                            _mm512_storeu_ps(row + i, _mm512_fmadd_ps(_mm512_loadu_ps(k_d + i), d, scaled));
+                        }
+                    }
+                    continue;
+                }
+#endif
+
                 if (kda) {
                     for (int64_t i = 0; i < S_v; ++i) {
                         delta[i] = expf(g_d[i]);

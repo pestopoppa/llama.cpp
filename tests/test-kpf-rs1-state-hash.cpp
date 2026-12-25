@@ -3,6 +3,7 @@
 // "slot k" = row k * size + cell of every R/S/P tensor.
 // Exit: 0 all pass; 1 live/neighbour/reachability failure (incl. a detected mutation);
 //       2 only the strict "every snapshot slot equals the clean re-prefill" check failed.
+// --ns-selftest: model-free W=8 j=0..7 ring trim-balance sweep + W-1-j off-by-one mutant (ctest).
 // --mutate-skip-snapshot: emulate a restore that skips one tensor (put its pre-restore bytes back).
 
 #include "arg.h"
@@ -12,6 +13,7 @@
 #include "llama-memory-hybrid.h"
 #include "llama-memory-recurrent.h"
 
+#include <algorithm>
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
@@ -27,6 +29,73 @@ static bool g_slots_ok = true;
 static std::string g_json;
 static std::string g_ctl;
 static bool g_zeroed = false;
+
+// ---- SPEC-NS-ROLLBACK-AND-PADBLOCK-DET-1: offline, model-free ring/trim-balance model (Ring.lean mirror) ----
+// A verify of W drafted rows stores the state after each row in a W+1 slot ring (slot 0 = committed).
+// Accepting j rows must trim exactly W-j: live == serial(prefix+j), pos == p0+j, j + trimmed == W.
+namespace ns_ring {
+static uint64_t step(uint64_t h, int32_t tok) {
+    h ^= (uint64_t) (uint32_t) tok + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+    h *= 0x100000001b3ull;
+    return h ^ (h >> 29);
+}
+static uint64_t serial(const std::vector<int32_t> & t, size_t n) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < n; ++i) { h = step(h, t[i]); }
+    return h;
+}
+struct ring {
+    std::vector<uint64_t> slot; int64_t pos = 0; uint32_t W = 0;
+    void verify(uint64_t s0, int64_t p0, const std::vector<int32_t> & t, size_t off, uint32_t w) {
+        W = w; slot.assign(w + 1, 0); slot[0] = s0; pos = p0 + w;
+        for (uint32_t k = 0; k < w; ++k) { slot[k + 1] = step(slot[k], t[off + k]); }
+    }
+    bool trim(uint32_t n, uint64_t & live) { // returns false if the trim exceeds the ring
+        if (n > W) { return false; }
+        pos -= n; live = slot[W - n]; return true;
+    }
+};
+static std::vector<int32_t> toks(size_t n, uint32_t seed) {
+    std::vector<int32_t> t(n); uint64_t x = seed * 0x2545f4914f6cdd1dull + 1;
+    for (auto & v : t) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; v = (int32_t) (x % 151936); }
+    return t;
+}
+// returns #failures; trim_bias=0 is the correct rule (W-j), trim_bias=1 is the off-by-one mutant (W-1-j)
+static int sweep(uint32_t W, uint32_t trim_bias, bool expect_match, const char * tag) {
+    int fails = 0;
+    const size_t p0 = 17;
+    const auto t = toks(p0 + W + 1, 0xC0DE + W);
+    for (uint32_t j = 0; j < W; ++j) {
+        ring r; r.verify(serial(t, p0), (int64_t) p0, t, p0, W);
+        const uint32_t n_trim = W - j - trim_bias;
+        uint64_t live = 0;
+        if (!r.trim(n_trim, live)) { fprintf(stderr, "%s W=%u j=%u: trim %u rejected\n", tag, W, j, n_trim); ++fails; continue; }
+        const uint64_t ref = serial(t, p0 + j);
+        const bool balanced = (j + n_trim == W) && r.pos == (int64_t) (p0 + j);
+        // continuation: the bonus token t[p0+j] must extend the live state exactly like the serial path
+        const bool cont = step(live, t[p0 + j]) == serial(t, p0 + j + 1);
+        const bool match = live == ref && balanced && cont;
+        if (match != expect_match) {
+            fprintf(stderr, "%s W=%u j=%u trim=%u: live=%016llx ref=%016llx balanced=%d cont=%d (expected %s)\n", tag, W, j,
+                    n_trim, (unsigned long long) live, (unsigned long long) ref, balanced, cont, expect_match ? "match" : "divergence");
+            ++fails;
+        }
+        if (!expect_match && live == ref) { ++fails; } // strict hash divergence required for the mutant
+    }
+    return fails;
+}
+} // namespace ns_ring
+
+static int ns_offline_selftest(bool with_pad) {
+    int fails = 0;
+    fails += ns_ring::sweep(8, 0, true, "ring W=8");                    // j=0..7 trim-balance invariants
+    const int mut = ns_ring::sweep(8, 1, false, "mutant W-1-j");       // off-by-one must diverge for every j
+    fails += mut;
+    for (uint32_t W = 1; W <= 8; ++W) { fails += ns_ring::sweep(W, 0, true, "ring W"); }
+    (void) with_pad; // pad-block sweep lives in test-recurrent-state-rollback
+    fprintf(stderr, "ns_offline_selftest: W=8 j=0..7 sweep + W-1-j mutant%s -> %s\n", with_pad ? " + pad-block" : "", fails ? "FAIL" : "OK");
+    return fails;
+}
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "setup failed line %d: %s\n", __LINE__, #x); exit(3); } } while (0)
 
@@ -205,6 +274,9 @@ static void judge(const char * name, llama_context * ctx, int seq, llama_context
 
 int main(int argc, char ** argv) {
     std::vector<char *> args;
+    for (int i = 0; i < argc; ++i) {
+        if (strcmp(argv[i], "--ns-selftest") == 0) { return ns_offline_selftest(false) ? 1 : 0; } // offline, model-free
+    }
     for (int i = 0; i < argc; ++i) {
         if (strcmp(argv[i], "--mutate-skip-snapshot") == 0) { g_mutate = true; } else { args.push_back(argv[i]); }
     }

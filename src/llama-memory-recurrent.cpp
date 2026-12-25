@@ -921,8 +921,8 @@ void llama_memory_recurrent::seq_clear_rollback(llama_seq_id seq_id) {
     }
     const int32_t tail_id = cells[seq_id].tail;
     if (tail_id >= 0 && (uint32_t) tail_id < size && cells[tail_id].seq_id.size() == 1) {
-        cells[tail_id].rs_max  = 0;
-        cells[tail_id].rs_pend = 0;
+        // Replay inputs are part of the retained state, even after rollback is disabled.
+        cells[tail_id].rs_max = 0;
     }
 }
 
@@ -1246,16 +1246,11 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             std::swap(dst_cell.rs_max, src_cell.rs_max);
             std::swap(dst_cell.rs_pend, src_cell.rs_pend);
             std::swap(dst_cell.seq_id, src_cell.seq_id);
-            // the cell moved out only gets its final state copied, its rollback snapshots stay behind
+            // Snapshot planes stay behind, but replay histories and logs move with group 0.
             if (!rs_replay) {
+                dst_cell.rs_max = 0;
                 src_cell.rs_max = 0;
             }
-
-            // the rollback snapshots stay in the rows of the old cell (the extra-state copy of build_rs()
-            // moves group 0 only), so neither sequence can roll back. Sequences of this ubatch get a new bound
-            // below. Without this the bound stays with the row and describes some other sequence.
-            dst_cell.rs_max = 0;
-            src_cell.rs_max = 0;
             dst_cell.snap_valid = 0;
             src_cell.snap_valid = 0;
 
