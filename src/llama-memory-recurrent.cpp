@@ -362,20 +362,21 @@ llama_memory_recurrent::llama_memory_recurrent(
                              model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP;
         const uint32_t H_v = hparams.ssm_dt_rank;
         const uint32_t H_k = hparams.ssm_n_group;
-        if (arch_ok && type_s == GGML_TYPE_F32 && H_v > 0 && H_k > 0 && H_v % H_k == 0 && hparams.ssm_d_inner % H_v == 0 &&
+        if (arch_ok && model.devices.empty() && type_s == GGML_TYPE_F32 && H_v > 0 && H_k > 0 && H_v % H_k == 0 && hparams.ssm_d_inner % H_v == 0 &&
             (size_t) hparams.ssm_d_state * hparams.ssm_d_inner == hparams.n_embd_s()) {
             llama_gdn_kvbuffer_dims kd;
             kd.H_k = (int) H_k;
             kd.H_v = (int) H_v;
             kd.dk  = (int) hparams.ssm_d_state;
             kd.dv  = (int) (hparams.ssm_d_inner / H_v);
-            kd.W   = (int) std::max<uint32_t>(1, std::min<uint32_t>(64, n_rs_seq + 1));
+            kd.W   = (int) std::max<uint32_t>(8, std::min<uint32_t>(64, n_rs_seq + 1));
             kd.m   = llama_gdn_kvbuffer_m_from_env();
             gdn_kvb.resize(n_layer);
+            ggml_gated_delta_net_register_kvbuffer_hook(llama_gdn_kvbuffer_cpu_hook);
             size_t bytes = 0;
             for (int il = 0; il < n_layer; ++il) {
                 if (hparams.is_recr(il) && !(filter && !filter(il))) {
-                    gdn_kvb[il] = std::make_unique<llama_gdn_kvbuffer>(kd, (int) mem_size);
+                    gdn_kvb[il] = std::make_unique<llama_gdn_kvbuffer>(kd, 1);
                     bytes += gdn_kvb[il]->pool_bytes();
                 }
             }
@@ -2147,6 +2148,10 @@ bool llama_memory_recurrent_context::s_copy_is_identity(uint32_t n_seqs) const {
         }
     }
     return true;
+}
+
+llama_gdn_kvbuffer * llama_memory_recurrent_context::get_gdn_kvbuffer(int32_t il) const {
+    return mem->gdn_kvbuffer(il);
 }
 
 uint32_t llama_memory_recurrent_context::get_deltalog_row() const {

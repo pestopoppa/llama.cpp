@@ -22,6 +22,9 @@
 
 bool     llama_gdn_kvbuffer_enabled();   // LLAMA_GDN_KVBUFFER=1
 int      llama_gdn_kvbuffer_m_from_env(); // LLAMA_GDN_KVBUFFER_M, default 16, invalid values fall back to 16
+struct ggml_tensor;
+// Return false for unsupported graph nodes.
+bool     llama_gdn_kvbuffer_cpu_hook(int ith, ggml_tensor * dst, void * ctx);
 bool     llama_gdn_kvbuffer_has_avx512(); // runtime-dispatched SIMD path in use
 
 struct llama_gdn_kvbuffer_dims {
@@ -69,11 +72,12 @@ public:
     // keep candidates 0..a-1 (a in [0, pend]); O(1)
     void accept(int s, int a);
     // dense state S_len into out ([H_v][dv][dk]); S_0 untouched
-    void materialize(int s, float * out) const;
+    void materialize(int s, float * out, int prefix = -1) const;
     // S_0 <- S_len, len <- 0
     void fold(int s);
     bool maybe_fold(int s);
 
+    void reset(int s) { lens[s] = 0; pends[s] = 0; } // drop factors, keep memory (base is rewritten by the caller)
     void clear(int s);
     void clear_all();
     void copy(int s_src, int s_dst);

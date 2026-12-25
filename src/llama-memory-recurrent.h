@@ -202,8 +202,7 @@ public:
     std::vector<ggml_tensor *> spv_l;
     std::vector<ggml_tensor *> spgb_l;
 
-    // [GDN-KVBUFFER-VERIFY-AND-FOLD-1] opt-in (LLAMA_GDN_KVBUFFER=1) host factor-buffer pools, one per GDN layer
-    // (nullptr for non-GDN layers), one slot per cell. Empty when OFF: no behavior change.
+    // Opt-in host scratch space for one GDN graph op per layer.
     std::vector<std::unique_ptr<llama_gdn_kvbuffer>> gdn_kvb;
     llama_gdn_kvbuffer * gdn_kvbuffer(int32_t il) const {
         return il >= 0 && (size_t) il < gdn_kvb.size() ? gdn_kvb[il].get() : nullptr;
@@ -284,6 +283,7 @@ public:
     ggml_tensor * get_spv_l (int32_t il) const;
     ggml_tensor * get_spgb_l(int32_t il) const;
 
+    llama_gdn_kvbuffer * get_gdn_kvbuffer(int32_t il) const; // nullptr when LLAMA_GDN_KVBUFFER is off
     uint32_t get_deltalog_row() const; // [GDN-DELTALOG] 0 = disabled
 
     int32_t s_copy(int i) const;

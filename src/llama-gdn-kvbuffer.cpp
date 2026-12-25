@@ -1,6 +1,10 @@
 #include "llama-gdn-kvbuffer.h"
+#include "ggml.h"
+#include "llama-impl.h"
 
+#include <algorithm>
 #include <cmath>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -372,9 +376,11 @@ void llama_gdn_kvbuffer::accept(int s, int a) {
     pends[s] = 0;
 }
 
-void llama_gdn_kvbuffer::materialize(int s, float * out) const {
+void llama_gdn_kvbuffer::materialize(int s, float * out, int prefix) const {
     const kernels & kr = K();
-    const int L = lens[s], dk = d.dk, dv = d.dv;
+    const int L = prefix < 0 ? lens[s] : prefix;
+    const int dk = d.dk, dv = d.dv;
+    GGML_ASSERT(L <= lens[s]);
     std::vector<float> cu((size_t) L * dv + 1);
     std::vector<float> cj(L + 1);
     std::vector<const float *> kp(L + 1);
@@ -480,5 +486,63 @@ bool llama_gdn_kvbuffer::load(int s, const uint8_t * data, size_t size) {
         get(uf(s, j, 0), (size_t) d.H_v * d.dv * sizeof(float));
     }
     lens[s] = L; // may be >= m (saved before the deferred fold): the caller folds before the next verify
+    return true;
+}
+
+// The recurrent cache owns committed state. This buffer holds factors for one graph op.
+static int32_t opi(const ggml_tensor * t, int i) { return t->op_params[i]; }
+
+bool llama_gdn_kvbuffer_cpu_hook(int ith, ggml_tensor * dst, void * ctx) {
+    auto * kvb = static_cast<llama_gdn_kvbuffer *>(ctx);
+    const auto & d = kvb->dims();
+    const ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * g = dst->src[3], * b = dst->src[4], * st = dst->src[5];
+    if (!q || !k || !v || !g || !b || !st || dst->src[6] || opi(dst, 1) != 0 || opi(dst, 5) != 0) return false;
+    const bool raw = opi(dst, 4) == 1;
+    if (dst->type != GGML_TYPE_F32 || st->type != GGML_TYPE_F32 || q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F32 ||
+        v->type != GGML_TYPE_F32 || g->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32) return false;
+    const int64_t T = v->ne[2];
+    if (v->ne[3] != 1 || v->ne[0] != d.dv || d.dv != d.dk || v->ne[1] != d.H_v || q->ne[0] != d.dk || k->ne[0] != d.dk ||
+        q->ne[1] != d.H_k || k->ne[1] != d.H_k || q->ne[3] != 1 || k->ne[3] != 1 || q->ne[2] != T || k->ne[2] != T ||
+        T < 1 || T > d.W) return false;
+    if (g->ne[0] != 1 || b->ne[0] != 1 || g->ne[1] != d.H_v || b->ne[1] != d.H_v || g->ne[2] != T || b->ne[2] != T ||
+        g->ne[3] != 1 || b->ne[3] != 1 || g->nb[0] != 4 || b->nb[0] != 4 ||
+        (!raw && (g->nb[1] != 4 || b->nb[1] != 4))) return false;
+    if (q->nb[0] != 4 || q->nb[1] != (size_t) d.dk * 4 || k->nb[0] != 4 || k->nb[1] != (size_t) d.dk * 4 ||
+        v->nb[0] != 4 || v->nb[1] != (size_t) d.dv * 4) return false;
+    if (!ggml_is_contiguous(st) || (size_t) ggml_nelements(st) != d.state_floats()) return false;
+    const int32_t K = opi(dst, 0);
+    const ggml_tensor * snap = opi(dst, 3) != 0 ? dst->src[7] : nullptr;
+    if (K < 1 || (opi(dst, 3) != 0 && (!snap || snap->type != GGML_TYPE_F32 || snap->nb[0] != 4 ||
+            snap->ne[0] != (int64_t) d.state_floats() || snap->ne[1] != 1 || snap->ne[2] < std::min<int64_t>(T, K)))) return false;
+    if (ith != 0) return true;
+
+    static std::atomic_flag decode_logged = ATOMIC_FLAG_INIT;
+    static std::atomic_flag verify_logged = ATOMIC_FLAG_INIT;
+    if (!(T == 1 ? decode_logged : verify_logged).test_and_set(std::memory_order_relaxed)) {
+        LLAMA_LOG_INFO("%s: CPU graph hook active (tokens = %d, snapshots = %d)\n", __func__, (int) T, K);
+    }
+
+    auto token_row = [](const ggml_tensor * tensor, int64_t t) {
+        return (const float *) ((const char *) tensor->data + t * tensor->nb[2]);
+    };
+    llama_gdn_kvbuffer_tok tokens[64];
+    for (int64_t t = 0; t < T; ++t) {
+        tokens[t] = {token_row(q, t), token_row(k, t), token_row(v, t), token_row(g, t), token_row(b, t)};
+    }
+
+    constexpr int slot = 0;
+    const size_t attn_stride = (size_t) d.H_v * d.dv;
+    float * attn = (float *) dst->data;
+    float * state_out = attn + attn_stride * T;
+    kvb->reset(slot);
+    std::memcpy(kvb->base(slot), st->data, d.state_floats() * sizeof(float));
+
+    kvb->verify(slot, tokens, (int) T, attn);
+    kvb->accept(slot, (int) T);
+    for (int64_t ts = 0; ts < std::min<int64_t>(T, K); ++ts) {
+        float * out = snap ? (float *) ((char *) snap->data + ts * snap->nb[2])
+                           : state_out + ts * d.state_floats();
+        kvb->materialize(slot, out, (int) (T - ts));
+    }
     return true;
 }

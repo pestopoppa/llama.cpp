@@ -24298,6 +24298,44 @@ static void ggml_compute_forward_gated_delta_net_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
 
+    if (dst->extra != nullptr &&
+            (dst->flags & GGML_CPU_TFLAG_GDN_FWD) == 0) {
+        void * ctx = dst->extra;
+        auto hook = ggml_gated_delta_net_kvbuffer_hook(dst);
+        if (hook && hook(-1, dst, ctx)) {
+            if (params->ith == 0) {
+                ggml_gdn_raw_gates raw(params, dst);
+                if (raw.on) {
+                    const int64_t H = dst->src[3]->ne[1];
+                    const int64_t T = dst->src[3]->ne[2];
+                    std::vector<float> gates(H * T), betas(H * T);
+                    for (int64_t h = 0; h < H; ++h) {
+                        raw.load(h, 0);
+                        for (int64_t t = 0; t < T; ++t) {
+                            gates[t * H + h] = raw.g[t];
+                            betas[t * H + h] = raw.beta[t];
+                        }
+                    }
+                    ggml_tensor g = ggml_gdn_raw_f32_tensor(gates.data(), H, T);
+                    ggml_tensor b = ggml_gdn_raw_f32_tensor(betas.data(), H, T);
+                    g.ne[0] = b.ne[0] = 1;
+                    g.ne[1] = b.ne[1] = H;
+                    g.ne[2] = b.ne[2] = T;
+                    g.nb[1] = b.nb[1] = sizeof(float);
+                    g.nb[2] = b.nb[2] = H * sizeof(float);
+                    g.nb[3] = b.nb[3] = H * T * sizeof(float);
+                    ggml_tensor node = *dst;
+                    node.src[3] = &g;
+                    node.src[4] = &b;
+                    GGML_ASSERT(hook(0, &node, ctx));
+                } else {
+                    GGML_ASSERT(hook(0, dst, ctx));
+                }
+            }
+            return;
+        }
+    }
+
     if (ggml_get_op_params_i32(dst, 5) > 0 && ggml_compute_forward_gated_delta_net_deltalog(params, dst)) {
         return;
     }

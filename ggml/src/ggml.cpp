@@ -1,3 +1,5 @@
+#include <atomic>
+
 #include "ggml-impl.h"
 
 #include <cstdlib>
@@ -24,3 +26,18 @@ static bool ggml_uncaught_exception_init = []{
     std::set_terminate(ggml_uncaught_exception);
     return true;
 }();
+
+static std::atomic<ggml_gdn_kvbuffer_hook_t> g_gdn_kvbuffer_hook{nullptr};
+
+void ggml_gated_delta_net_set_kvbuffer(ggml_tensor * gdn, void * ctx) {
+    GGML_ASSERT(gdn->op == GGML_OP_GATED_DELTA_NET && gdn->extra == nullptr);
+    gdn->extra = ctx;
+}
+
+void ggml_gated_delta_net_register_kvbuffer_hook(ggml_gdn_kvbuffer_hook_t hook) {
+    g_gdn_kvbuffer_hook.store(hook, std::memory_order_release);
+}
+
+ggml_gdn_kvbuffer_hook_t ggml_gated_delta_net_kvbuffer_hook(const ggml_tensor * gdn) {
+    return gdn->extra ? g_gdn_kvbuffer_hook.load(std::memory_order_acquire) : nullptr;
+}

@@ -4644,6 +4644,12 @@ static void ggml_cpu_gdn_fwd_setup(struct ggml_threadpool * tp, struct ggml_cgra
             G->type != GGML_TYPE_F32 || G->src[0] == NULL || G->src[2] == NULL || G->src[5] == NULL) {
             continue;
         }
+        if (G->extra != NULL) {
+            ggml_gdn_kvbuffer_hook_t hook = ggml_gated_delta_net_kvbuffer_hook(G);
+            if (hook && hook(-1, G, G->extra)) {
+                continue;
+            }
+        }
         const struct ggml_tensor * T = G->src[5];
         if (T->type != GGML_TYPE_F32 || !ggml_is_contiguous(T)) {
             continue;

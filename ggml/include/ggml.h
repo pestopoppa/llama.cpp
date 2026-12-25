@@ -2782,6 +2782,12 @@ extern "C" {
     // Backends that do not implement it must reject the op (op param 3 != 0).
     GGML_API void ggml_gated_delta_net_set_raw_gates(struct ggml_tensor * dst, struct ggml_tensor * ssm_a, struct ggml_tensor * ssm_dt);
 
+    // A nonzero ith probes eligibility without reading or writing tensor data.
+    typedef bool (*ggml_gdn_kvbuffer_hook_t)(int ith, struct ggml_tensor * dst, void * ctx);
+    GGML_API void ggml_gated_delta_net_set_kvbuffer(struct ggml_tensor * gdn, void * ctx);
+    GGML_API void ggml_gated_delta_net_register_kvbuffer_hook(ggml_gdn_kvbuffer_hook_t hook);
+    GGML_API ggml_gdn_kvbuffer_hook_t ggml_gated_delta_net_kvbuffer_hook(const struct ggml_tensor * gdn);
+
     GGML_API void ggml_gated_delta_net_set_snap_dst(
             struct ggml_tensor  * gdn,
             struct ggml_tensor  * snap_dst);

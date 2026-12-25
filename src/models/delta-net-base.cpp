@@ -817,6 +817,10 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         auto attn_out = build_delta_net(q, k, v, g, b, s, il, raw);
         ggml_tensor * output    = attn_out.first;
         ggml_tensor * new_state = attn_out.second;
+        if (auto * kvb = mctx_cur->get_gdn_kvbuffer(il); kvb && !ubatch.parent &&
+                new_state->op == GGML_OP_VIEW && new_state->src[0]->op == GGML_OP_GATED_DELTA_NET) {
+            ggml_gated_delta_net_set_kvbuffer(new_state->src[0], kvb);
+        }
         cb(output, "attn_output", il);
         cb(new_state, "new_state", il);
 
@@ -883,6 +887,10 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         ssm_states_all->nb[1],
         (size_t) mem_size * row_size,
         (size_t) kv_head * row_size);
+
+    if (auto * kvb = mctx_cur->get_gdn_kvbuffer(il); kvb && !ubatch.parent) {
+        ggml_gated_delta_net_set_kvbuffer(gdn_out, kvb);
+    }
 
     // chain and tree verify alike: the served MTP verify is the AK-DTREE-2 tree op with chain parents
     if (gdn_out->type == GGML_TYPE_F32 && ssm_states_all->type == GGML_TYPE_F32 &&
