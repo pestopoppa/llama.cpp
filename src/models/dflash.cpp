@@ -6,6 +6,8 @@
 #include "ggml-c27r6-defaults.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
 
 #include <atomic>
 #include <cstdio>
@@ -19,6 +21,84 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
+
+// ---- DF2-COMPACT-VOCAB-SUBHEAD-1: packed compact lm_head cache ---------------------------------------------------
+struct llama_dflash_compact_vocab {
+    int64_t k = 0;
+    ggml_tensor * w = nullptr;    // [n_embd, K], output->type, rows bit-identical to output rows ids[i]
+    ggml_tensor * ids = nullptr;  // I32 [K]
+    ggml_context * ctx = nullptr;
+    ggml_backend_buffer_t buf = nullptr;
+};
+
+static const llama_dflash_compact_vocab * llama_dflash_compact_vocab_get(const ggml_tensor * output) {
+    static std::mutex mtx;
+    static std::map<const ggml_tensor *, llama_dflash_compact_vocab *> cache; // lives for process lifetime
+    const char * emap = getenv("LLAMA_DFLASH_COMPACT_VOCAB_MAP");
+    const char * ek   = getenv("LLAMA_DFLASH_COMPACT_VOCAB");
+    if ((!emap || !*emap) && (!ek || atoll(ek) <= 0)) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(mtx);
+    auto it = cache.find(output);
+    if (it != cache.end()) {
+        return it->second;
+    }
+    const int64_t V = output->ne[1];
+    std::vector<int32_t> ids;
+    if (emap && *emap) {
+        FILE * f = fopen(emap, "r");
+        if (!f) { GGML_ABORT("LLAMA_DFLASH_COMPACT_VOCAB_MAP: cannot open %s", emap); }
+        std::vector<uint8_t> seen(V, 0);
+        long long v;
+        while (fscanf(f, "%lld", &v) == 1) {
+            if (v < 0 || v >= V) { GGML_ABORT("LLAMA_DFLASH_COMPACT_VOCAB_MAP: id %lld out of range [0,%lld)", v, (long long) V); }
+            if (seen[v]) { GGML_ABORT("LLAMA_DFLASH_COMPACT_VOCAB_MAP: duplicate id %lld", v); }
+            seen[v] = 1;
+            ids.push_back((int32_t) v);
+        }
+        if (!feof(f)) { GGML_ABORT("LLAMA_DFLASH_COMPACT_VOCAB_MAP: parse error in %s", emap); }
+        fclose(f);
+    } else {
+        const int64_t k = std::min<int64_t>(atoll(ek), V);
+        for (int64_t i = 0; i < k; i++) ids.push_back((int32_t) i);
+    }
+    if (ids.empty() || (int64_t) ids.size() >= V) {
+        cache[output] = nullptr; // nothing to gain: full lm_head
+        return nullptr;
+    }
+    switch (output->type) {
+        case GGML_TYPE_F32: case GGML_TYPE_F16: case GGML_TYPE_BF16:
+        case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1: case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1: case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K: break;
+        default: GGML_ABORT("LLAMA_DFLASH_COMPACT_VOCAB: unsupported lm_head type %s (fail-closed)", ggml_type_name(output->type));
+    }
+    GGML_ASSERT(output->buffer != nullptr && ggml_is_contiguous(output));
+    auto * cv = new llama_dflash_compact_vocab();
+    cv->k = (int64_t) ids.size();
+    ggml_init_params ip = { 2 * ggml_tensor_overhead(), nullptr, true };
+    cv->ctx = ggml_init(ip);
+    cv->w   = ggml_new_tensor_2d(cv->ctx, output->type, output->ne[0], cv->k);
+    cv->ids = ggml_new_tensor_1d(cv->ctx, GGML_TYPE_I32, cv->k);
+    ggml_set_name(cv->w, "dflash_compact_lm_head");
+    ggml_set_name(cv->ids, "dflash_compact_ids");
+    cv->buf = ggml_backend_alloc_ctx_tensors_from_buft(cv->ctx, ggml_backend_buffer_get_type(output->buffer));
+    GGML_ASSERT(cv->buf != nullptr);
+    ggml_backend_buffer_set_usage(cv->buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    const size_t rb = output->nb[1];
+    std::vector<uint8_t> packed(rb * cv->k);
+    for (int64_t i = 0; i < cv->k; i++) {
+        ggml_backend_tensor_get(output, packed.data() + i * rb, (size_t) ids[i] * rb, rb); // raw row bytes
+    }
+    ggml_backend_tensor_set(cv->w, packed.data(), 0, packed.size());
+    ggml_backend_tensor_set(cv->ids, ids.data(), 0, ids.size() * sizeof(int32_t));
+    fprintf(stderr, "[dflash-compact-vocab] ACTIVE: K=%lld / V=%lld (%s, %s, packed %.1f MiB)\n", (long long) cv->k,
+            (long long) V, emap && *emap ? emap : "contiguous", ggml_type_name(output->type), packed.size() / 1048576.0);
+    cache[output] = cv;
+    return cv;
+}
+
 
 // INF-77 DS41-B13. DeepSeek-V4.1-Flash DSpark ships as its own architecture
 // ("deepseek41-dspark", /mnt/raid0/llm/models/deepseek-ai/DeepSeek-V4.1-Flash-DSpark.gguf):
@@ -1456,33 +1536,23 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         output_s = model_other->output_s;
     }
 
-    // DF2-COMPACT-VOCAB-SUBHEAD-1 (default OFF): project onto the first K rows only (contiguous top-K view), then
-    // re-embed into the full-vocab logit row (non-compact ids get a large negative logit) so ids need no remap
-    // and the target verification stays full-vocab/lossless. LLAMA_DFLASH_COMPACT_VOCAB_MAP is NOT yet wired in-graph.
-    int64_t cv_k = 0;
-    if (const char * e = getenv("LLAMA_DFLASH_COMPACT_VOCAB")) {
-        cv_k = atoll(e);
-    }
-    if (cv_k > 0 && cv_k < output->ne[1]) {
-        switch (output->type) {
-            case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1: case GGML_TYPE_Q4_K: case GGML_TYPE_Q8_0:
-            case GGML_TYPE_BF16: case GGML_TYPE_F16: case GGML_TYPE_F32: break;
-            default: GGML_ABORT("LLAMA_DFLASH_COMPACT_VOCAB: unsupported lm_head type %s (fail-closed)", ggml_type_name(output->type));
-        }
-        static bool once = false;
-        if (!once) { once = true; fprintf(stderr, "[dflash-compact-vocab] ACTIVE: K=%lld / V=%lld\n", (long long) cv_k, (long long) output->ne[1]); }
-    } else {
-        cv_k = 0;
-    }
+    // DF2-COMPACT-VOCAB-SUBHEAD-1 (default OFF): project onto K selected lm_head rows only, then scatter the K exact
+    // compact logits into a full-V row pre-filled with -INF (no bias/offset arithmetic -> bit-exact compact logits).
+    // Rows come from LLAMA_DFLASH_COMPACT_VOCAB_MAP=<file of K full-vocab ids> or LLAMA_DFLASH_COMPACT_VOCAB=K
+    // (contiguous [0..K)). Rows are raw-byte-packed once per lm_head into a persistent tensor in the same buffer type.
+    // Non-drafted ids are never proposed; target verification stays full-vocab/lossless.
+    const llama_dflash_compact_vocab * cv = llama_dflash_compact_vocab_get(output);
     auto project = [&](ggml_tensor * rows) {
-        if (cv_k == 0) {
+        if (cv == nullptr) {
             return build_lora_mm(output, rows, output_s);
         }
-        const float BIG = 1024.0f;
-        ggml_tensor * sub = ggml_view_2d(ctx0, output, output->ne[0], cv_k, output->nb[1], 0);
-        ggml_tensor * c   = ggml_scale_bias(ctx0, build_lora_mm(sub, rows, output_s), 1.0f, BIG);
-        c = ggml_pad(ctx0, c, (int) (output->ne[1] - cv_k), 0, 0, 0);
-        return ggml_scale_bias(ctx0, c, 1.0f, -BIG);
+        ggml_tensor * c = build_lora_mm(cv->w, rows, output_s);              // [K, ...]
+        const int64_t n = ggml_nelements(c) / cv->k;
+        ggml_tensor * ct = ggml_cont(ctx0, ggml_transpose(ctx0, ggml_reshape_2d(ctx0, c, cv->k, n))); // [n, K]
+        ggml_tensor * full = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n, output->ne[1]), -INFINITY);
+        full = ggml_set_rows(ctx0, full, ct, cv->ids);                       // [n, V]
+        full = ggml_cont(ctx0, ggml_transpose(ctx0, full));                  // [V, n]
+        return ggml_reshape_4d(ctx0, full, output->ne[1], c->ne[1], c->ne[2], c->ne[3]);
     };
     cur = model.dflash_selector_hidden && hparams.dflash_block_size > 1
         ? llama_dflash2_project(ctx0, cur, ubatch.n_seqs_unq, project)
@@ -1507,6 +1577,7 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         llama_model_dflash_build_dspark_markov_head(*this, model, inp_tokens);
     }
 }
+
 
 template <bool is_enc>
 void llama_model_dflash::graph<is_enc>::build_post_sampling() const {
