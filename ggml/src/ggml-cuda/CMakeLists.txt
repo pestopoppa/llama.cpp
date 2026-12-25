@@ -104,6 +104,7 @@ if (CUDAToolkit_FOUND)
 
     # Includes cafe7-mxfp4.cu, exl3.cu and mmq-q4-mf.cu; HIP also discovers them through its shared-source glob.
     file(GLOB   GGML_SOURCES_CUDA CONFIGURE_DEPENDS "*.cu")
+    list(REMOVE_ITEM GGML_SOURCES_CUDA "${CMAKE_CURRENT_SOURCE_DIR}/gdn-kvbuffer.cu") # HIP only
     # CAFE-7 (P4): opt-in direct-packed MXFP4 exact-parity TU (cafe7-mxfp4.cu, picked up by the glob above):
     # no FMA contraction on device (matches the CPU MXFP4 scale/accumulation order).
     set_source_files_properties(cafe7-mxfp4.cu APPEND PROPERTY COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-fmad=false>")

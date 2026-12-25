@@ -112,7 +112,20 @@ else()
         ../ggml-cuda/template-instances/fattn-vec-instance-bf16-bf16.cu)
 endif()
 
+# Share the wave64 kernels with the standalone verification binary.
+set(GDN_KVBUFFER_SRC ../ggml-cuda/gdn-kvbuffer.cu)
+list(FILTER GGML_SOURCES_ROCM EXCLUDE REGEX "/gdn-kvbuffer[.]cu$")
+if (CXX_IS_HIPCC)
+    set_source_files_properties(${GDN_KVBUFFER_SRC} PROPERTIES LANGUAGE CXX)
+else()
+    set_source_files_properties(${GDN_KVBUFFER_SRC} PROPERTIES LANGUAGE HIP)
+endif()
+add_library(ggml-hip-gdn-kvbuffer OBJECT ${GDN_KVBUFFER_SRC})
+set_target_properties(ggml-hip-gdn-kvbuffer PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_link_libraries(ggml-hip-gdn-kvbuffer PUBLIC hip::host)
+
 ggml_add_backend_library(ggml-hip
+                         $<TARGET_OBJECTS:ggml-hip-gdn-kvbuffer>
                          ${GGML_HEADERS_ROCM}
                          ${GGML_SOURCES_ROCM}
                         )
