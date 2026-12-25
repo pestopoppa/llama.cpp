@@ -359,6 +359,22 @@ extern "C" IQK_API bool iqk_nvfp4_enabled(void) {
     return false;
 #endif
 }
+// AK-IQ1M-GFX90A-MMQ-AND-Q10-IQK-1 (S2 Zen 5 leg): AVX-512 VNNI ZMM iqk GEMV/GEMM for GGML_TYPE_Q1_0
+// (Q8_2_X4_H activations = quantize_row_q8_0 codes + fp16 d). Default ON under HAVE_FANCY_SIMD;
+// GGML_IQK_Q1_0=0 falls back to the stock row-wise ggml_vec_dot_q1_0_q8_0.
+extern "C" IQK_API bool iqk_q1_0_enabled(void) {
+#ifdef HAVE_FANCY_SIMD
+    static const bool enabled = []() {
+        const char * s = getenv("GGML_IQK_Q1_0");
+        const bool on = (s == nullptr || s[0] == '\0') ? true : (atoi(s) != 0);
+        fprintf(stderr, "[iqk] INFO: GGML_IQK_Q1_0=%d (Zen 5 AVX-512 VNNI ZMM Q1_0 GEMV/GEMM)\n", on ? 1 : 0);
+        return on;
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
 // DS41F-C26 #35g: Fused flat-slab MoE up+gate+clamp+SwiGLU (lockstep AVX-512 ZMM for MXFP4,
 // plus direct IQK flat-slab fusion for IQ4_NL/IQ3_S/IQ4_XS). Default ON; set =0 to opt out.
 inline bool iqk_mxfp4_fuse_upgate_enabled() {
@@ -448,7 +464,8 @@ inline bool iqk_typeA_supported_rt(int t) {
     return iqk_typeA_supported(t) ||
         (t == GGML_TYPE_IQ4_NL && iqk_iq4_nl_enabled()) ||
         (t == GGML_TYPE_MXFP4  && iqk_mxfp4_enabled())  ||
-        (t == GGML_TYPE_NVFP4  && iqk_nvfp4_enabled());
+        (t == GGML_TYPE_NVFP4  && iqk_nvfp4_enabled())  ||
+        (t == GGML_TYPE_Q1_0   && iqk_q1_0_enabled());
 }
 
 // Keep rejected types out of both dense and MoE hooks: eligibility is checked
@@ -526,6 +543,7 @@ inline int iqk_activation_type(int weight_type) {
     if (weight_type == GGML_TYPE_IQ4_NL) return GGML_TYPE_Q8_2_X4_H;
     if (weight_type == GGML_TYPE_MXFP4)  return GGML_TYPE_Q8_2_X4_H;
     if (weight_type == GGML_TYPE_NVFP4)  return GGML_TYPE_Q8_2_X4_H;
+    if (weight_type == GGML_TYPE_Q1_0)   return GGML_TYPE_Q8_2_X4_H; // Q1_0 x Q8_0 numerics (fp16 d, q8_0 codes)
 #endif
     return iqk_weight_uses_q8_k(weight_type) ? GGML_TYPE_Q8_K : GGML_TYPE_Q8_2_X4;
 }
@@ -645,7 +663,7 @@ extern "C" bool ggml_iqk_try_mul_mat(const struct ggml_compute_params * params, 
     }
     const int activation_type = iqk_activation_type((int) src0->type);
     if (activation_type == GGML_TYPE_Q8_K ? ne00 % QK_K != 0 :
-            (src0->type == GGML_TYPE_NVFP4 ? ne00 % QK_NVFP4 != 0 : ne00 % 32 != 0)) return false;
+            (src0->type == GGML_TYPE_NVFP4 ? ne00 % QK_NVFP4 != 0 : ne00 % (src0->type == GGML_TYPE_Q1_0 ? QK1_0 : 32) != 0)) return false;
 
     // ggml guarantees ne0==ne01, ne1==ne11, ne2==ne12, ne3==ne13 and unpermuted src0/src1
     const size_t nb01 = src0->nb[1], nb02 = src0->nb[2], nb03 = src0->nb[3];
@@ -824,7 +842,7 @@ extern "C" int ggml_iqk_mul_mat_sibling_act(const struct ggml_compute_params * p
     }
     const int activation_type = iqk_activation_type((int) src0->type);
     if (activation_type == GGML_TYPE_Q8_K ? ne00 % QK_K != 0 :
-            (src0->type == GGML_TYPE_NVFP4 ? ne00 % QK_NVFP4 != 0 : ne00 % 32 != 0)) return -1;
+            (src0->type == GGML_TYPE_NVFP4 ? ne00 % QK_NVFP4 != 0 : ne00 % (src0->type == GGML_TYPE_Q1_0 ? QK1_0 : 32) != 0)) return -1;
     const size_t row_size = iqk_activation_row_size(activation_type, ne00);
     if (params->wsize < (size_t) ne11 * row_size) return -1;
     const int gran = iqk_mul_mat_rows_granularity(ne11, ne00, (int) src0->type, activation_type,
@@ -933,7 +951,7 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
     if (src0->ne[0] != ne10) return false;
     const int activation_type = iqk_activation_type(tA);
     if (activation_type == GGML_TYPE_Q8_K ? ne10 % QK_K != 0 :
-            (tA == GGML_TYPE_NVFP4 ? ne10 % QK_NVFP4 != 0 : ne10 % 32 != 0)) return false;
+            (tA == GGML_TYPE_NVFP4 ? ne10 % QK_NVFP4 != 0 : ne10 % (tA == GGML_TYPE_Q1_0 ? QK1_0 : 32) != 0)) return false;
 
     const int ith = params->ith, nth = params->nth;
     const int64_t n_ids = ids->ne[0];   // n_expert_used
@@ -1719,7 +1737,7 @@ extern "C" bool ggml_iqk_try_moe_up_gate(const struct ggml_compute_params * para
     if (ids->ne[1] != 1 || n_ids <= 0 || n_ids > MAX_IDS) return false;
     const int activation_type = iqk_activation_type(tA);
     if (activation_type == GGML_TYPE_Q8_K ? ne10 % QK_K != 0 :
-            (tA == GGML_TYPE_NVFP4 ? ne10 % QK_NVFP4 != 0 : ne10 % 32 != 0)) return false;
+            (tA == GGML_TYPE_NVFP4 ? ne10 % QK_NVFP4 != 0 : ne10 % (tA == GGML_TYPE_Q1_0 ? QK1_0 : 32) != 0)) return false;
     const int gran = iqk_mul_mat_moe_row_granularity(tA);
     if (gran <= 0 || ne01 % gran != 0) return false;
 
@@ -1882,7 +1900,7 @@ extern "C" bool ggml_iqk_try_moe_up_gate_slab(
     const int activation_type = iqk_activation_type(tA);
     if (activation_type == GGML_TYPE_Q8_K ? ne10 % QK_K != 0 :
             (tA == GGML_TYPE_Q4_K ? ne10 % QK_K != 0 :
-             (tA == GGML_TYPE_NVFP4 ? ne10 % QK_NVFP4 != 0 : ne10 % 32 != 0))) {
+             (tA == GGML_TYPE_NVFP4 ? ne10 % QK_NVFP4 != 0 : ne10 % (tA == GGML_TYPE_Q1_0 ? QK1_0 : 32) != 0))) {
         return false;
     }
     const int64_t base_gran = iqk_mul_mat_moe_row_granularity(tA);
@@ -2442,7 +2460,7 @@ extern "C" bool ggml_iqk_try_dense_up_gate_slab(
     const int activation_type = iqk_activation_type(tA);
     if (activation_type == GGML_TYPE_Q8_K ? ne10 % QK_K != 0 :
             (tA == GGML_TYPE_Q4_K ? ne10 % QK_K != 0 :
-             (tA == GGML_TYPE_NVFP4 ? ne10 % QK_NVFP4 != 0 : ne10 % 32 != 0))) {
+             (tA == GGML_TYPE_NVFP4 ? ne10 % QK_NVFP4 != 0 : ne10 % (tA == GGML_TYPE_Q1_0 ? QK1_0 : 32) != 0))) {
         return false;
     }
     int64_t slab_gran = iqk_mul_mat_moe_row_granularity(tA);
@@ -2664,6 +2682,10 @@ extern "C" IQK_API bool iqk_mxfp4_zmm_enabled(void) {
 }
 
 extern "C" IQK_API bool iqk_nvfp4_enabled(void) {
+    return false;
+}
+
+extern "C" IQK_API bool iqk_q1_0_enabled(void) {
     return false;
 }
 

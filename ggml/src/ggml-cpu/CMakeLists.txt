@@ -62,6 +62,7 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         ggml-cpu/iqk/iqk_gemm_kquants.cpp
         ggml-cpu/iqk/iqk_gemm_iquants.cpp
         ggml-cpu/iqk/iqk_gemm_legacy_quants.cpp
+        ggml-cpu/iqk/iqk_gemm_q1_0.cpp
         ggml-cpu/iqk/iqk_quantize_min.cpp
         ggml-cpu/iqk/iqk_stubs.cpp
         ggml-cpu/iqk/iqk_dispatch.cpp

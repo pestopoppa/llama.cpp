@@ -671,6 +671,7 @@ if (NOT GGML_BACKEND_DL)
     llama_build_and_test(test-cpy-balance.cpp)
     llama_build_and_test(test-quantize-fns.cpp)
     llama_build_and_test(test-quantize-perf.cpp)
+    llama_build_and_test(test-q10-iqk-bench.cpp ARGS --quick) # AK-IQ1M-...-Q10-IQK-1: Q1_0 iqk ZMM parity + Zen 5 speedup
     llama_build_and_test(test-rope.cpp)
     # [ROPE-1M-PHASE-PRECISION-1] CPU GGML_CPU_ROPE_FP64=0/1 vs the shared FP64 oracle at 64K..2M
     set(LLAMA_ROPE_FP64_ORACLE_DIR "/mnt/raid0/llm/tmp/rope_fp64_oracle" CACHE PATH "dir holding rope_fp64_oracle.h")
