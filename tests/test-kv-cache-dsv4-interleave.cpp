@@ -373,6 +373,11 @@ static void test_interleave(llama_model * model, ggml_type type_kv) {
 }
 
 int main() {
+#ifndef _WIN32
+    // Avoid 1-2 ULP fused-vs-unfused sqrt-softplus MoE routing drift between 3-layer reference and replay decodes
+    // so strict byte-exact KV cache equality holds deterministically under GGML_CPU_ROPE_FP64=1.
+    setenv("GGML_CPU_DS41_MOE_ROUTE_FUSE", "0", 0);
+#endif
     ggml_backend_load_all();
     llama_backend_init();
     llama_log_set([](ggml_log_level level, const char * text, void *) {
