@@ -88,8 +88,20 @@ static const llama_dflash_compact_vocab * llama_dflash_compact_vocab_get(const g
     ggml_backend_buffer_set_usage(cv->buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     const size_t rb = output->nb[1];
     std::vector<uint8_t> packed(rb * cv->k);
+    bool contiguous_prefix = true;
     for (int64_t i = 0; i < cv->k; i++) {
-        ggml_backend_tensor_get(output, packed.data() + i * rb, (size_t) ids[i] * rb, rb); // raw row bytes
+        if (ids[i] != i) { contiguous_prefix = false; break; }
+    }
+    if (contiguous_prefix) {
+        // Single bulk transfer for contiguous [0..K) instead of K per-row PCIe D2H calls (>180s on MI210!)
+        ggml_backend_tensor_get(output, packed.data(), 0, rb * (size_t) cv->k);
+    } else {
+        // Single bulk D2H transfer of lm_head + fast host-RAM row gather (<0.1s vs >180s per-row D2H)
+        std::vector<uint8_t> full_raw(ggml_nbytes(output));
+        ggml_backend_tensor_get(output, full_raw.data(), 0, full_raw.size());
+        for (int64_t i = 0; i < cv->k; i++) {
+            memcpy(packed.data() + (size_t) i * rb, full_raw.data() + (size_t) ids[i] * rb, rb);
+        }
     }
     ggml_backend_tensor_set(cv->w, packed.data(), 0, packed.size());
     ggml_backend_tensor_set(cv->ids, ids.data(), 0, ids.size() * sizeof(int32_t));
