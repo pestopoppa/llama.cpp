@@ -68,6 +68,11 @@ struct llama_context {
     //   - etc.
     void sched_reserve();
 
+    // DF2-DRAFT-SHARED-COMPUTE-BUF-1 (LLAMA_SHARE_COMPUTE_BUFFERS=1): this (child, e.g. a draft context) reuses
+    // the compute buffers of parent; the parent must outlive the child. returns true when sharing is active
+    bool attach_shared_compute_buffers(llama_context * parent);
+    bool shared_compute_buffers_active() const;
+
     void synchronize();
 
     const llama_model   & get_model()   const;
@@ -426,6 +431,11 @@ private:
     std::vector<swap_info> output_swaps;
 
     ggml_backend_sched_ptr sched;
+
+    // DF2-DRAFT-SHARED-COMPUTE-BUF-1 links (both null unless LLAMA_SHARE_COMPUTE_BUFFERS=1 and attached)
+    llama_context * share_parent = nullptr; // set on the child
+    llama_context * share_child  = nullptr; // set on the parent
+    int64_t n_share_stale_rebuilds = 0;
 
     bool sched_need_reserve = true;
 

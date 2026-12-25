@@ -73,6 +73,14 @@ GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph
 
 GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
 
+// DF2-DRAFT-SHARED-COMPUTE-BUF-1: share the compute buffers of src with dst (same buffer types required)
+// the users must never run concurrently; buffers only grow, and every grow bumps a generation counter:
+// tensors allocated under an older generation are stale and their graph must be rebuilt/re-allocated
+GGML_API bool     ggml_gallocr_share_buffers(ggml_gallocr_t dst, ggml_gallocr_t src);
+GGML_API uint64_t ggml_gallocr_get_generation(ggml_gallocr_t galloc);
+GGML_API bool     ggml_gallocr_buffers_stale(ggml_gallocr_t galloc);
+GGML_API bool     ggml_gallocr_is_shared(ggml_gallocr_t galloc);
+
 // Utils
 // Create a buffer and allocate all the tensors in a ggml_context
 // ggml_backend_alloc_ctx_tensors_from_buft_size returns the size of the buffer that would be allocated by ggml_backend_alloc_ctx_tensors_from_buft

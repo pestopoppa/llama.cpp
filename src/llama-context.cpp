@@ -763,6 +763,15 @@ static bool llama_device_accept_enabled(); // AK-GAP-1-SAMPLE, defined below
 static bool llama_lazy_verify_argmax_enabled(); // OPT-195, defined below
 
 llama_context::~llama_context() {
+    // DF2-DRAFT-SHARED-COMPUTE-BUF-1: unlink; the pool itself is refcounted in ggml-alloc
+    if (share_parent) {
+        share_parent->share_child = nullptr;
+        share_parent = nullptr;
+    }
+    if (share_child) {
+        share_child->share_parent = nullptr;
+        share_child = nullptr;
+    }
     if (graph_cache_slots > 1) {
         LLAMA_LOG_INFO("%s: graph cache [OPT-146]: slots = %u, prev reused = %d, cache hits = %d, cache misses = %d\n",
                 __func__, graph_cache_slots, n_reused, n_graph_cache_hits, n_graph_cache_miss);
@@ -933,6 +942,18 @@ void llama_context::sched_reserve() {
 
     sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, cparams.pipeline_parallel, cparams.op_offload));
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+
+    // DF2-DRAFT-SHARED-COMPUTE-BUF-1: a child joins the parent's buffer pool before its worst-case reserve,
+    // so the reserve grows the shared buffers once to max(parent, child)
+    if (share_parent != nullptr) {
+        const bool ok = !cparams.pipeline_parallel && graph_cache_slots <= 1 && share_parent->sched &&
+                        ggml_backend_sched_share_buffers(sched.get(), share_parent->sched.get());
+        if (!ok) {
+            LLAMA_LOG_WARN("%s: LLAMA_SHARE_COMPUTE_BUFFERS: cannot share with the parent context, using private buffers\n", __func__);
+            share_parent->share_child = nullptr;
+            share_parent = nullptr;
+        }
+    }
 
     llama_memory_context_ptr mctx;
     if (memory) {
@@ -2151,6 +2172,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         synchronize();
         logits_lazy_flush();
     }
+    // DF2-DRAFT-SHARED-COMPUTE-BUF-1: the peer's work in the shared buffers must be finished before we overwrite them
+    if (share_parent) {
+        share_parent->synchronize();
+    }
+    if (share_child) {
+        share_child->synchronize();
+    }
     if (getenv("GGML_FUSED_DUMP_GLAYERS") != NULL && ubatch.token != nullptr && ubatch.n_tokens == 1) {
         fprintf(stderr, "process_ubatch: ubatch.token[0]=%d (0x%x) pos=%lld n_tokens=%lld\n",
                 ubatch.token[0], (unsigned) ubatch.token[0], (long long) ubatch.pos[0], (long long) ubatch.n_tokens);
@@ -2187,7 +2215,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         kvq_dump->on_ubatch_begin();
     }
 
-    if (llama_fused_decode_env_enabled() && !kvq_dump && !cparams.rs_replay /* [RS-REPLAY] fused decode bypasses the replay graph */ && !moe_cache && model.supports_fused_decode() && model.exl3_aux.empty() && model.hdmd.rot.empty() &&
+    if (llama_fused_decode_env_enabled() && !kvq_dump && !shared_compute_buffers_active() && !cparams.rs_replay /* [RS-REPLAY] fused decode bypasses the replay graph */ && !moe_cache && model.supports_fused_decode() && model.exl3_aux.empty() && model.hdmd.rot.empty() &&
             gtype == LLM_GRAPH_TYPE_DEFAULT && !cparams.embeddings_nextn &&
             ubatch.n_tokens == 1 && ubatch.n_seqs == 1 && ubatch.token != nullptr &&
             llama_fused_decode_prev_logits_ok(res->get_logits(), model.vocab.n_tokens())) {
@@ -2268,10 +2296,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         gparams.sched = sched.get(); // likewise for the active scheduler
     }
 
-    if (cache_hit) {
+    // DF2-DRAFT-SHARED-COMPUTE-BUF-1: a sharer grew (replaced) the shared buffers since this graph was allocated:
+    // its tensors point into freed memory, so can_reuse is overridden and the graph is rebuilt + re-allocated
+    const bool share_stale = sched && ggml_backend_sched_buffers_stale(sched.get());
+    if (share_stale) {
+        n_share_stale_rebuilds++;
+    }
+
+    if (cache_hit && !share_stale) {
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
         n_graph_cache_hits++;
-    } else if (!graph_reuse_disable &&
+    } else if (!share_stale && !graph_reuse_disable &&
                ((active_reuse_verdict == 1 && llama_cpu_sched_output_fast()) || res->can_reuse(gparams))) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
@@ -3255,10 +3290,11 @@ int llama_context::decode(const llama_batch & batch_inp) {
             // rebuild leaves logits_lazy_t pointing at a tensor that no longer has n_outputs rows -> OOB read).
             // Lazy only when this ubatch is the whole batch, i.e. the LAST (and only) ubatch of the decode.
             const bool last_ubatch = n_tokens_prev == 0 && (int64_t) ubatch.n_tokens == (int64_t) n_tokens_all;
-            const bool lazy = llama_device_accept_enabled() && argmax_valid && res->t_argmax != nullptr &&
+            // DF2-DRAFT-SHARED-COMPUTE-BUF-1: no deferred reads from shared buffers (the peer may overwrite them)
+            const bool lazy = !shared_compute_buffers_active() && llama_device_accept_enabled() && argmax_valid && res->t_argmax != nullptr &&
                               n_outputs_prev == 0 && n_outputs == n_outputs_all && last_ubatch;
             // OPT-195: same last/only-ubatch guards, no device argmax needed; host-resident logits only
-            const bool lazy_host = !lazy && llama_lazy_verify_argmax_enabled() && n_outputs > 1 &&
+            const bool lazy_host = !lazy && !shared_compute_buffers_active() && llama_lazy_verify_argmax_enabled() && n_outputs > 1 &&
                                    n_outputs_prev == 0 && n_outputs == n_outputs_all && last_ubatch &&
                                    llama_logits_tensor_host_rows(t_logits, n_vocab) &&
                                    ggml_nrows(t_logits) >= n_outputs;
@@ -5752,6 +5788,45 @@ void llama_set_causal_attn(llama_context * ctx, bool causal_attn) {
 
 void llama_set_warmup(llama_context * ctx, bool warmup) {
     ctx->set_warmup(warmup);
+}
+
+bool llama_context::shared_compute_buffers_active() const {
+    return sched && ggml_backend_sched_buffers_shared(sched.get());
+}
+
+static bool llama_share_compute_buffers_env() {
+    const char * env = getenv("LLAMA_SHARE_COMPUTE_BUFFERS");
+    return env != nullptr && atoi(env) == 1;
+}
+
+bool llama_context::attach_shared_compute_buffers(llama_context * parent) {
+    if (!llama_share_compute_buffers_env() || parent == nullptr || parent == this ||
+            share_parent || share_child || parent->share_parent || parent->share_child ||
+            cparams.pipeline_parallel || parent->cparams.pipeline_parallel ||
+            graph_cache_slots > 1 || parent->graph_cache_slots > 1 || !parent->sched || sched_catchup || parent->sched_catchup) {
+        return false;
+    }
+    // no deferred reads may survive into the shared buffers
+    synchronize();
+    logits_lazy_flush();
+    parent->synchronize();
+    parent->logits_lazy_flush();
+
+    share_parent = parent;
+    parent->share_child = this;
+    sched_need_reserve = true;
+    sched_reserve(); // re-creates our scheduler inside the parent's pool (or unlinks on failure)
+    const bool ok = share_parent != nullptr && shared_compute_buffers_active();
+    if (ok) {
+        // the parent's graph may now be stale (pool grown): its next ubatch rebuilds it
+        LLAMA_LOG_INFO("%s: LLAMA_SHARE_COMPUTE_BUFFERS=1: sharing compute buffers with the parent context (generation %llu)\n",
+                __func__, (unsigned long long) ggml_backend_sched_buffers_generation(sched.get()));
+    }
+    return ok;
+}
+
+bool llama_attach_shared_compute_buffers(llama_context * child, llama_context * parent) {
+    return child != nullptr && child->attach_shared_compute_buffers(parent);
 }
 
 void llama_synchronize(llama_context * ctx) {

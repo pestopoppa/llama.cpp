@@ -4642,6 +4642,10 @@ common_speculative_init_result::common_speculative_init_result(
             LOG_ERR("%s: failed to create MTP context\n", __func__);
             return;
         }
+        // DF2-DRAFT-SHARED-COMPUTE-BUF-1: no-op unless LLAMA_SHARE_COMPUTE_BUFFERS=1
+        if (ctx_tgt != nullptr && llama_attach_shared_compute_buffers(ctx_dft, ctx_tgt)) {
+            LOG_INF("%s: draft context shares the target compute buffers\n", __func__);
+        }
 
         pimpl->context.reset(ctx_dft);
     } else if (spec_mtp) {
@@ -4653,6 +4657,10 @@ common_speculative_init_result::common_speculative_init_result(
         if (ctx_dft == nullptr) {
             LOG_ERR("%s: failed to create MTP context\n", __func__);
             return;
+        }
+        // DF2-DRAFT-SHARED-COMPUTE-BUF-1: no-op unless LLAMA_SHARE_COMPUTE_BUFFERS=1
+        if (ctx_tgt != nullptr && llama_attach_shared_compute_buffers(ctx_dft, ctx_tgt)) {
+            LOG_INF("%s: draft context shares the target compute buffers\n", __func__);
         }
 
         pimpl->context.reset(ctx_dft);

@@ -1244,6 +1244,12 @@ extern "C" {
     // and is not necessary to call it explicitly in most cases
     LLAMA_API void llama_synchronize(struct llama_context * ctx);
 
+    // DF2-DRAFT-SHARED-COMPUTE-BUF-1: let child (e.g. a speculative draft context) reuse the compute buffers of
+    // parent (the target). Only active with env LLAMA_SHARE_COMPUTE_BUFFERS=1 (default 0: no-op, returns false).
+    // Both contexts must be used from the same thread (never concurrently) and parent must outlive child.
+    // Refused (false) with pipeline parallelism, LLAMA_GRAPH_CACHE_SLOTS>1 or mismatched buffer types.
+    LLAMA_API bool llama_attach_shared_compute_buffers(struct llama_context * child, struct llama_context * parent);
+
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
     // in the order they have appeared in the batch.

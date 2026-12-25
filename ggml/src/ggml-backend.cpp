@@ -2393,6 +2393,30 @@ ggml_backend_buffer_type_t ggml_backend_sched_get_buffer_type(ggml_backend_sched
     return sched->bufts[backend_index];
 }
 
+bool ggml_backend_sched_share_buffers(ggml_backend_sched_t dst, ggml_backend_sched_t src) {
+    GGML_ASSERT(dst && src);
+    if (dst->n_copies > 1 || src->n_copies > 1) {
+        return false; // pipeline parallelism keeps several graph copies in flight
+    }
+    if (!ggml_gallocr_share_buffers(dst->galloc, src->galloc)) {
+        return false;
+    }
+    dst->is_alloc = false;
+    return true;
+}
+
+bool ggml_backend_sched_buffers_shared(ggml_backend_sched_t sched) {
+    return ggml_gallocr_is_shared(sched->galloc);
+}
+
+bool ggml_backend_sched_buffers_stale(ggml_backend_sched_t sched) {
+    return ggml_gallocr_buffers_stale(sched->galloc);
+}
+
+uint64_t ggml_backend_sched_buffers_generation(ggml_backend_sched_t sched) {
+    return ggml_gallocr_get_generation(sched->galloc);
+}
+
 size_t ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backend_t backend) {
     GGML_ASSERT(sched);
     int backend_index = ggml_backend_sched_backend_id(sched, backend);

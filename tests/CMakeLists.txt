@@ -784,6 +784,9 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     # Needs non-public ggml{,-backend}-impl.h
     llama_build_and_test(test-alloc.cpp)
 
+    # DF2-DRAFT-SHARED-COMPUTE-BUF-1 parent/child scheduler compute-buffer sharing (LLAMA_SHARE_COMPUTE_BUFFERS)
+    llama_build_and_test(test-shared-compute-buf.cpp)
+
     # AK-ASM-H13b hc seam fusion planner (host-only header from ggml-cuda; runs on the CPU backend)
     llama_build_and_test(test-hc-fuse-plan.cpp)
     # C26-GDN-SUBLAYER planner + C7R buffer-lifetime guard (host-only header from ggml-cuda; runs on CPU)
