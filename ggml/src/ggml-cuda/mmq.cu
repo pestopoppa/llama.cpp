@@ -72,6 +72,9 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
         case GGML_TYPE_IQ1_S:
             mul_mat_q_case<GGML_TYPE_IQ1_S>(ctx, args, stream);
             break;
+        case GGML_TYPE_IQ1_M:
+            mul_mat_q_case<GGML_TYPE_IQ1_M>(ctx, args, stream);
+            break;
         case GGML_TYPE_IQ4_XS:
             mul_mat_q_case<GGML_TYPE_IQ4_XS>(ctx, args, stream);
             break;
@@ -2037,6 +2040,14 @@ void ggml_cuda_mul_mat_q(
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream);
 }
 
+bool ggml_cuda_iq1m_mmq_enabled() {
+    static const bool enabled = []() {
+        const char * e = getenv("GGML_HIP_IQ1M_MMQ");
+        return e == nullptr || e[0] == '\0' || atoi(e) != 0;
+    }();
+    return enabled;
+}
+
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {
 #ifdef GGML_CUDA_FORCE_CUBLAS
     return false;
@@ -2067,6 +2078,10 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
         case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_IQ4_NL:
             mmq_supported = true;
+            break;
+        case GGML_TYPE_IQ1_M:
+            // AK-IQ1M-GFX90A-MMQ-AND-Q10-IQK-1: GGML_HIP_IQ1M_MMQ (default 1; =0 restores the stock non-MMQ fallback).
+            mmq_supported = ggml_cuda_iq1m_mmq_enabled() && !(n_experts >= 32 && ne11 <= 16);
             break;
         default:
             mmq_supported = false;
