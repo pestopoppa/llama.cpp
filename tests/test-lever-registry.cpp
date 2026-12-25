@@ -111,8 +111,8 @@ int main(int argc, char ** argv) {
         const std::string path = argc == 2 ? argv[1] :
             "test-lever-registry-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".json";
         // 32 Stage 4a/v13.1 family levers + 307 V14 sprawl-gate legacy env registrations.
-        CHECK(ggml_lever_registry_count() == 339);
-        CHECK(sizeof(table) / sizeof(table[0]) == 339);
+        CHECK(ggml_lever_registry_count() == 352);
+        CHECK(sizeof(table) / sizeof(table[0]) == 352);
         {
             std::set<std::string> envs;
             for (const metadata & item : table) {
