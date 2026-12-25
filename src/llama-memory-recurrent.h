@@ -3,6 +3,7 @@
 #include "llama-batch.h"
 #include "llama-graph.h"
 #include "llama-memory.h"
+#include "llama-gdn-kvbuffer.h"
 
 #include <atomic>
 #include <map>
@@ -200,6 +201,13 @@ public:
     std::vector<ggml_tensor *> spk_l;
     std::vector<ggml_tensor *> spv_l;
     std::vector<ggml_tensor *> spgb_l;
+
+    // [GDN-KVBUFFER-VERIFY-AND-FOLD-1] opt-in (LLAMA_GDN_KVBUFFER=1) host factor-buffer pools, one per GDN layer
+    // (nullptr for non-GDN layers), one slot per cell. Empty when OFF: no behavior change.
+    std::vector<std::unique_ptr<llama_gdn_kvbuffer>> gdn_kvb;
+    llama_gdn_kvbuffer * gdn_kvbuffer(int32_t il) const {
+        return il >= 0 && (size_t) il < gdn_kvb.size() ? gdn_kvb[il].get() : nullptr;
+    }
 
 private:
     //const llama_model & model;

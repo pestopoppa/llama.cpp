@@ -356,6 +356,36 @@ llama_memory_recurrent::llama_memory_recurrent(
     cells.clear();
     cells.resize(mem_size);
 
+    // [GDN-KVBUFFER-VERIFY-AND-FOLD-1] opt-in factor-buffer pools (default OFF: nothing is allocated)
+    if (llama_gdn_kvbuffer_enabled()) {
+        const bool arch_ok = model.arch == LLM_ARCH_QWEN3NEXT || model.arch == LLM_ARCH_QWEN35 ||
+                             model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP;
+        const uint32_t H_v = hparams.ssm_dt_rank;
+        const uint32_t H_k = hparams.ssm_n_group;
+        if (arch_ok && type_s == GGML_TYPE_F32 && H_v > 0 && H_k > 0 && H_v % H_k == 0 && hparams.ssm_d_inner % H_v == 0 &&
+            (size_t) hparams.ssm_d_state * hparams.ssm_d_inner == hparams.n_embd_s()) {
+            llama_gdn_kvbuffer_dims kd;
+            kd.H_k = (int) H_k;
+            kd.H_v = (int) H_v;
+            kd.dk  = (int) hparams.ssm_d_state;
+            kd.dv  = (int) (hparams.ssm_d_inner / H_v);
+            kd.W   = (int) std::max<uint32_t>(1, std::min<uint32_t>(64, n_rs_seq + 1));
+            kd.m   = llama_gdn_kvbuffer_m_from_env();
+            gdn_kvb.resize(n_layer);
+            size_t bytes = 0;
+            for (int il = 0; il < n_layer; ++il) {
+                if (hparams.is_recr(il) && !(filter && !filter(il))) {
+                    gdn_kvb[il] = std::make_unique<llama_gdn_kvbuffer>(kd, (int) mem_size);
+                    bytes += gdn_kvb[il]->pool_bytes();
+                }
+            }
+            LLAMA_LOG_INFO("%s: LLAMA_GDN_KVBUFFER = 1 (m = %d, W = %d, H_k = %d, H_v = %d, d_k = %d, d_v = %d, avx512 = %d): host pool %.2f MiB\n",
+                    __func__, kd.m, kd.W, kd.H_k, kd.H_v, kd.dk, kd.dv, (int) llama_gdn_kvbuffer_has_avx512(), bytes / (1024.0 * 1024.0));
+        } else {
+            LLAMA_LOG_WARN("%s: LLAMA_GDN_KVBUFFER is set but this model/state type has no GDN state, ignoring\n", __func__);
+        }
+    }
+
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {
         bool operator()(const ggml_backend_buffer_type_t & lhs, const ggml_backend_buffer_type_t & rhs) const {
@@ -489,6 +519,11 @@ llama_memory_recurrent::llama_memory_recurrent(
 }
 
 void llama_memory_recurrent::clear(bool data) {
+    for (auto & kvb : gdn_kvb) {
+        if (kvb) {
+            kvb->clear_all();
+        }
+    }
     for (int32_t i = 0; i < (int32_t) size; ++i) {
         cells[i].pos = -1;
         cells[i].seq_id.clear();

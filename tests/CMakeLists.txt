@@ -187,6 +187,8 @@ llama_build_and_test(test-qwen4-hc-alloc-guard.cpp) # QWEN4-HC-OVERLAP-AND-ALLOC
 llama_build_and_test(test-hip-ple-pinned.cpp) # LLAMA_PLE_PINNED mapped-host GET_ROWS parity (skips without ROCm)
 llama_build(test-multiseq-ubatch.cpp)
 llama_build(test-recurrent-state-rollback.cpp get-model.cpp)
+llama_build_and_test(test-gdn-kvbuffer-cpu.cpp ARGS --bench-iters 100)
+target_include_directories(test-gdn-kvbuffer-cpu PRIVATE ${PROJECT_SOURCE_DIR}/src)
 llama_build(test-kshift-probe.cpp)
 target_include_directories(test-kshift-probe PRIVATE ${PROJECT_SOURCE_DIR}/src)
 llama_build(test-recurrent-rollback-guards.cpp get-model.cpp)
