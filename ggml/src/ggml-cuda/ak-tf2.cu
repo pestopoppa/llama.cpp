@@ -16,7 +16,7 @@ bool ggml_cuda_ak_tf2_enabled(int group) {
         // literal names (not snprintf'd) so each knob is a findable string in the library (content proof / preflight)
         static const char * const names[AK_TF2_NG] = {
             nullptr, nullptr, "GGML_CUDA_AK_TF2_G2", "GGML_CUDA_AK_TF2_G3", nullptr, "GGML_CUDA_AK_TF2_G5",
-            "GGML_CUDA_AK_TF2_G6", nullptr, nullptr };
+            "GGML_CUDA_AK_TF2_G6", "GGML_CUDA_AK_TF2_G7", nullptr };
         for (int g = 0; g < AK_TF2_NG; ++g) {
             if (names[g] != nullptr && ggml_c27r6_default_cuda_ak_tf2_group(g, getenv(names[g]))) {
                 m |= 1 << g;

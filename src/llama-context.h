@@ -29,6 +29,7 @@ struct llama_kv_mirror;
 
 // KVQ-KMEAN-DUMP-HOOK-1 opt-in post-RoPE K/Q dump hook (default OFF, zero overhead when unset)
 class llama_kvq_dump;
+class llama_moer_extract;
 
 class llama_io_read_i;
 class llama_io_write_i;
@@ -562,6 +563,7 @@ private:
 
     // KVQ-KMEAN-DUMP-HOOK-1: null unless LLAMA_DUMP_POST_ROPE_KQ_DIR is set and non-empty.
     std::unique_ptr<llama_kvq_dump> kvq_dump;
+    std::unique_ptr<llama_moer_extract> moer_extract;
 };
 
 // LLAMA_DEVICE_SAMPLED_ACCEPT, called by common/sampling.cpp (which declares it itself: this is not public API)

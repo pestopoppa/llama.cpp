@@ -358,4 +358,8 @@ GGML_LEVER(GGML_LEVER_ENV_LLAMA_GDN_KVBUFFER_M, "env_llama_gdn_kvbuffer_m", "LLA
 GGML_LEVER(GGML_LEVER_ENV_LLAMA_GDN_KVBUFFER_SCALAR, "env_llama_gdn_kvbuffer_scalar", "LLAMA_GDN_KVBUFFER_SCALAR", 0, "Hybrid", "", "", "opt-in (unset = off); GDN-KVBUFFER-VERIFY-AND-FOLD-1")
 GGML_LEVER(GGML_LEVER_ENV_LLAMA_SHARE_COMPUTE_BUFFERS, "env_llama_share_compute_buffers", "LLAMA_SHARE_COMPUTE_BUFFERS", 0, "Hybrid", "", "", "opt-in (unset = off); DF2-DRAFT-SHARED-COMPUTE-BUF-1")
 GGML_LEVER(GGML_LEVER_ENV_GGML_HIP_TABLE16, "env_ggml_hip_table16", "GGML_HIP_TABLE16", 1, "GPU", "", "", "kill-switch (unset = on); HIP-TABLE16-IQ4XS-CONVERT-1")
+GGML_LEVER(GGML_LEVER_ENV_GGML_HIP_TOPK_SELF_SAMPLE, "env_ggml_hip_topk_self_sample", "GGML_HIP_TOPK_SELF_SAMPLE", 0, "MI210", "", "", "opt-in (unset = off)")
 GGML_LEVER(GGML_LEVER_ENV_LLAMA_DTREE_UNIFIED_CHAIN, "env_llama_dtree_unified_chain", "LLAMA_DTREE_UNIFIED_CHAIN", 0, "Hybrid", "", "", "opt-in (unset = off); DTREE-UNIFIED-GRAPH-AND-TOPK-D2H-1")
+GGML_LEVER(GGML_LEVER_ENV_GGML_CUDA_AK_TF2_G7, "env_ggml_cuda_ak_tf2_g7", "GGML_CUDA_AK_TF2_G7", 0, "MI210", "", "", "opt-in (unset = off); SIGMOID gated RMS norm fusion")
+GGML_LEVER(GGML_LEVER_ENV_GGML_CPU_HC_MIXES_Q8_FUSED, "env_ggml_cpu_hc_mixes_q8_fused", "GGML_CPU_HC_MIXES_Q8_FUSED", 1, "EPYC", "", "", "kill-switch (unset = on); Q8_0 hc_mixes RMS norm fusion")
+GGML_LEVER(GGML_LEVER_ENV_LLAMA_MOER_EXTRACT, "env_llama_moer_extract", "LLAMA_MOER_EXTRACT", 0, "Hybrid", "", "", "[value] router logit extraction mode: 1 or prefill (unset = off)")

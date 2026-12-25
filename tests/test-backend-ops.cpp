@@ -5014,14 +5014,16 @@ struct test_ak_tf2_g5 : public test_ak_tf2_base {
     const int64_t ncols, nh, nt, w_rows;
     const bool    z_view;
     const float   eps;
+    const bool    sigmoid;   // G7: SIGMOID gate (qwen4exp); z_view is then a gapped row-strided qkvz-style view
 
-    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "AK_TF2_G5"; }
-    std::string vars() override { return VARS_TO_STR6(ncols, nh, nt, w_rows, z_view, eps); }
-    int  tf2_group() const override { return 5; }
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return sigmoid ? "AK_TF2_G7" : "AK_TF2_G5"; }
+    std::string vars() override { return VARS_TO_STR6(ncols, nh, nt, w_rows, z_view, eps) + (sigmoid ? ",sigmoid=1" : ""); }
+    int  tf2_group() const override { return sigmoid ? 7 : 5; }
     bool tf2_eligible() const override { return ncols != 1536 && w_rows == 1; }
 
-    test_ak_tf2_g5(int64_t ncols, int64_t nh, int64_t nt, int64_t w_rows = 1, bool z_view = false, float eps = 1e-6f)
-        : ncols(ncols), nh(nh), nt(nt), w_rows(w_rows), z_view(z_view), eps(eps) {}
+    test_ak_tf2_g5(int64_t ncols, int64_t nh, int64_t nt, int64_t w_rows = 1, bool z_view = false, float eps = 1e-6f,
+                    bool sigmoid = false)
+        : ncols(ncols), nh(nh), nt(nt), w_rows(w_rows), z_view(z_view), eps(eps), sigmoid(sigmoid) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ncols, nh, nt);
@@ -5029,7 +5031,11 @@ struct test_ak_tf2_g5 : public test_ak_tf2_base {
         ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ncols, w_rows);
         ggml_set_name(w, "w");
         ggml_tensor * z;
-        if (z_view) {
+        if (z_view && sigmoid) {
+            ggml_tensor * zz = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2 * ncols, nh, nt);
+            ggml_set_name(zz, "zz");
+            z = ggml_view_3d(ctx, zz, ncols, nh, nt, zz->nb[1], zz->nb[2], 0);   // gapped view, like Qcur_full's gate half
+        } else if (z_view) {
             // matches qwen35/qwen35moe: z = [ncols*nh, nt] reshaped to [ncols, nh, nt] (empty node before SILU)
             ggml_tensor * zz = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ncols * nh, nt);
             ggml_set_name(zz, "zz");
@@ -5039,7 +5045,7 @@ struct test_ak_tf2_g5 : public test_ak_tf2_base {
             ggml_set_name(z, "z");
         }
         ggml_tensor * nw  = ggml_mul(ctx, ggml_rms_norm(ctx, x, eps), w);
-        ggml_tensor * out = ggml_mul(ctx, nw, ggml_silu(ctx, z));
+        ggml_tensor * out = ggml_mul(ctx, nw, sigmoid ? ggml_sigmoid(ctx, z) : ggml_silu(ctx, z));
         ggml_set_name(out, "out");
         return out;
     }
@@ -15259,6 +15265,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_ak_tf2_g5(2048, 4, nt));
         test_cases.emplace_back(new test_ak_tf2_g5(1536, 4, nt));
         test_cases.emplace_back(new test_ak_tf2_g5(128, 48, nt, 2));
+        // G7 (GGML_CUDA_AK_TF2_G7=1, default off): SIGMOID gate; positives plain + strided z view, negatives ncols 1536 / 2-row w
+        test_cases.emplace_back(new test_ak_tf2_g5(128, 48, nt, 1, false, 1e-6f, true));
+        test_cases.emplace_back(new test_ak_tf2_g5(128, 48, nt, 1, true,  1e-6f, true));
+        test_cases.emplace_back(new test_ak_tf2_g5(2048, 4, nt, 1, true,  1e-6f, true));
+        test_cases.emplace_back(new test_ak_tf2_g5(1536, 4, nt, 1, false, 1e-6f, true));
+        test_cases.emplace_back(new test_ak_tf2_g5(128, 48, nt, 2, false, 1e-6f, true));
     }
     for (float eps : { 0.0f, 1e-5f, 1.0f }) {
         test_cases.emplace_back(new test_ak_tf2_g5(128, 48, 8, 1, false, eps));

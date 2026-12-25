@@ -5740,7 +5740,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     // AK-RF-27B-TAIL-FUSE-2 G5: GDN gated norm RMS_NORM -> MUL(w) -> SILU(z) -> MUL in one launch (GGML_CUDA_AK_TF2_G5=1)
     // (the model emits RESHAPE(z) between the two: no-op view nodes there are skipped, they run nothing on this backend)
-    if (node->op == GGML_OP_RMS_NORM && ggml_cuda_ak_tf2_enabled(5) && i + 3 < cgraph->n_nodes) {
+    // G7 (GGML_CUDA_AK_TF2_G7=1, default off): the same chain with a SIGMOID gate (qwen4exp); supported() checks each knob
+    if (node->op == GGML_OP_RMS_NORM && (ggml_cuda_ak_tf2_enabled(5) || ggml_cuda_ak_tf2_enabled(7)) &&
+        i + 3 < cgraph->n_nodes) {
         int j = i + 2;
         while (j < cgraph->n_nodes && j < i + 6 && ggml_op_is_empty(cgraph->nodes[j]->op)) {
             ++j;

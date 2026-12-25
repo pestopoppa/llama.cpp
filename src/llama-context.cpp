@@ -15,6 +15,7 @@
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
 #include "llama-kvq-dump.h"
+#include "llama-moer-extract.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -364,6 +365,8 @@ llama_context::llama_context(
         cparams.cb_eval           = llama_kvq_dump::eval_callback;
         cparams.cb_eval_user_data = kvq_dump.get();
     }
+
+    moer_extract = llama_moer_extract::create_from_env(hparams.n_layer());
 
     // Initialize backend samplers here so they are part of the sampling graph
     // before the reserve passes run later in this function. This avoids a later
@@ -4046,7 +4049,9 @@ ggml_status llama_context::graph_compute(
         return GGML_STATUS_FAILED;
     }
 
-    // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));
+    if (status == GGML_STATUS_SUCCESS && moer_extract && moer_extract->enabled_for(batched)) {
+        moer_extract->on_graph_done(gf, sched.get(), batched);
+    }
 
     return status;
 }
@@ -4221,6 +4226,10 @@ llm_graph_cb llama_context::graph_get_cb() const {
             ggml_format_name(cur, "%s-%d", name, il);
         } else {
             ggml_set_name(cur, name);
+        }
+
+        if (moer_extract && moer_extract->enabled_for(ubatch.n_tokens > 1)) {
+            moer_extract->mark_output(cur, name, il);
         }
 
         // - norm may be automatically assigned to the backend of the previous layer, increasing data transfer between backends

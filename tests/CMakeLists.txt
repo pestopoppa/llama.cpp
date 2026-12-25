@@ -589,6 +589,10 @@ target_include_directories(test-moe-cache-swiglu-order PRIVATE ${PROJECT_SOURCE_
 llama_build_and_test(test-backend-ops.cpp)
 if (GGML_HIP)
     llama_build_and_test(test-ssm-conv-fusion-hip.cpp)
+    llama_build(test-topk-self-sample-hip.cpp)
+    llama_test(test-topk-self-sample-hip LABEL gpu)
+    llama_test(test-topk-self-sample-hip NAME test-topk-self-sample-unsorted LABEL gpu ARGS --unsorted)
+    set_tests_properties(test-topk-self-sample-hip test-topk-self-sample-unsorted PROPERTIES SKIP_RETURN_CODE 77)
     llama_build_and_test(test-binbcast-size1-stride.cpp)
     add_executable(test-i8pc-f16-direct test-i8pc-f16-direct.cpp)
     target_link_libraries(test-i8pc-f16-direct PRIVATE ggml ggml-hip)
@@ -620,9 +624,17 @@ set_tests_properties(test-gdn-replay-np48 PROPERTIES ENVIRONMENT "HIP_VISIBLE_DE
 llama_build_and_test(test-conv-state-fwd.cpp) # AK-CPU-CONV-STATE-FWD: GGML_CONV_STATE_FWD=1 bit-identical vs =0
 llama_build_and_test(test-moe-wsum-fold.cpp) # AK-CPU-MOE-WSUM-FOLD: GGML_MOE_WSUM_FOLD=1 bit-identical vs =0
 llama_build_and_test(test-router-bf16.cpp) # AK-CPU-ROUTER-BF16: GGML_ROUTER_BF16=1 bit-identical vs =0
+if (GGML_CPU)
+    add_executable(test-moer-extract test-moer-extract.cpp ../src/llama-moer-extract.cpp)
+    target_include_directories(test-moer-extract PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(test-moer-extract PRIVATE ggml)
+    target_compile_features(test-moer-extract PRIVATE cxx_std_17)
+    llama_test(test-moer-extract)
+endif()
 llama_build_and_test(test-cpu-hc-fuse.cpp) # C25-CPU-HC-FUSE: GGML_CPU_HC_FUSE=1 all 4 HC seam patterns vs stock
 llama_build_and_test(test-hc-fuse-cpu.cpp) # qwen4exp old + merged down_inject/2D-gamma HC seam topologies
 llama_build_and_test(test-hc-mixes-norm-pp.cpp) # GGML_CPU_HC_MIXES_NORM_PP: RMS_NORM -> hc_mixes MUL_MAT, 33+ tokens
+llama_build_and_test(test-hc-mixes-q8-fused.cpp) # GGML_CPU_HC_MIXES_Q8_FUSED parity + microbench
 llama_build_and_test(test-p2-sum-rows-mt.cpp) # CPU-SUMROWS-MT-AVX512-1: GGML_CPU_SUM_ROWS_MT=1 parity across short/med/large/non-contig shapes
 llama_build_and_test(test-gdn-fused.cpp)
 # [AKX-ALL-31.NATIVE] native producer of AK_NUMERICS_V1 receipts (run by the AKX row, not by ctest)

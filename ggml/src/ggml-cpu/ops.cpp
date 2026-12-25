@@ -10,6 +10,10 @@
 #include "ggml.h"
 #include "unary-ops.h"
 #include "vec.h"
+extern "C" {
+void quantize_row_q8_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
+void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+}
 #include "get-rows-iq-avx512.h" // OPT-92
 #include "argsort-avx512.h" // OPT-155
 #include "opt168-avx512.h"
@@ -27581,6 +27585,84 @@ void ggml_compute_forward_hc_mixes_norm_fused(
 #else
     const bool direct_f32 = false;
 #endif
+    if (weights->type == GGML_TYPE_Q8_0 && k % QK8_0 == 0 && params->wdata != nullptr) {
+        // GGML_CPU_HC_MIXES_Q8_FUSED (default ON, =0 disables): one-pass K-split sum-of-squares + Q8_0
+        // quantization of src1, a single barrier, then per-row vec_dot scaled by 1/rms.
+        static const bool q8_fused = [] {
+            const char * e = getenv("GGML_CPU_HC_MIXES_Q8_FUSED");
+            return e == nullptr || strcmp(e, "0") != 0;
+        }();
+        const int64_t n_blocks = k / QK8_0;
+        const size_t  q8_bytes = (size_t) (nt * n_blocks) * sizeof(block_q8_0);
+        const size_t  off_part = GGML_PAD(q8_bytes, 64);
+        const size_t  need     = off_part + (size_t) params->nth * nt * sizeof(double);
+        if (q8_fused && params->wsize >= need) {
+            float eps_q;
+            memcpy(&eps_q, norm->op_params, sizeof(eps_q));
+            GGML_ASSERT(eps_q >= 0.0f);
+            block_q8_0 * q8   = (block_q8_0 *) params->wdata;
+            double * partials = (double *) ((char *) params->wdata + off_part);
+            const float * xs  = (const float *) src->data;
+            const int64_t b0 = n_blocks * params->ith / params->nth;
+            const int64_t b1 = n_blocks * (params->ith + 1) / params->nth;
+            for (int64_t t = 0; t < nt; ++t) {
+                double sum = 0.0;
+                for (int64_t b = b0; b < b1; ++b) {
+                    const float * xb = xs + t * k + b * QK8_0;
+#if defined(__AVX512F__)
+                    __m512d a0 = _mm512_cvtps_pd(_mm256_mul_ps(_mm256_loadu_ps(xb), _mm256_loadu_ps(xb)));
+                    __m512d a1 = _mm512_cvtps_pd(_mm256_mul_ps(_mm256_loadu_ps(xb + 8), _mm256_loadu_ps(xb + 8)));
+                    __m512d a2 = _mm512_cvtps_pd(_mm256_mul_ps(_mm256_loadu_ps(xb + 16), _mm256_loadu_ps(xb + 16)));
+                    __m512d a3 = _mm512_cvtps_pd(_mm256_mul_ps(_mm256_loadu_ps(xb + 24), _mm256_loadu_ps(xb + 24)));
+                    sum += _mm512_reduce_add_pd(_mm512_add_pd(_mm512_add_pd(a0, a1), _mm512_add_pd(a2, a3)));
+#else
+                    for (int i = 0; i < QK8_0; ++i) sum += (double) (xb[i] * xb[i]);
+#endif
+                    quantize_row_q8_0(xb, q8 + t * n_blocks + b, QK8_0);
+                }
+                partials[(int64_t) params->ith * nt + t] = sum;
+            }
+            ggml_barrier(params->threadpool);
+            if (r0 == r1) {
+                return;
+            }
+            float sc[32];
+            bool overflow = false;
+            for (int64_t t = 0; t < nt; ++t) {
+                double sum = 0.0;
+                for (int i = 0; i < params->nth; ++i) sum += partials[(int64_t) i * nt + t];
+                const float mean = sum / k;
+                sc[t] = 1.0f / sqrtf(mean + eps_q);
+                // fp16 block scale d = amax/127 overflows for amax > ~8.3e6 (amax^2 <= sum): rare exact fallback
+                overflow = overflow || !(sum < 6.0e13);
+            }
+            if (overflow) {
+                thread_local std::vector<float> nrm;
+                thread_local std::vector<block_q8_0> nq;
+                nrm.resize(k);
+                nq.resize(n_blocks);
+                for (int64_t t = 0; t < nt; ++t) {
+                    for (int64_t i = 0; i < k; ++i) nrm[i] = xs[t * k + i] * sc[t];
+                    quantize_row_q8_0(nrm.data(), nq.data(), k);
+                    for (int64_t r = r0; r < r1; ++r) {
+                        float val;
+                        ggml_vec_dot_q8_0_q8_0((int) k, &val, 0, (const char *) weights->data + r * weights->nb[1], 0, nq.data(), 0, 1);
+                        ((float *) dst->data)[t * m + r] = val;
+                    }
+                }
+                return;
+            }
+            for (int64_t r = r0; r < r1; ++r) {
+                const char * wr = (const char *) weights->data + r * weights->nb[1];
+                for (int64_t t = 0; t < nt; ++t) {
+                    float val;
+                    ggml_vec_dot_q8_0_q8_0((int) k, &val, 0, wr, 0, q8 + t * n_blocks, 0, 1);
+                    ((float *) dst->data)[t * m + r] = val * sc[t];
+                }
+            }
+            return;
+        }
+    }
     if (direct_f32 && r0 == r1) {
         return;
     }

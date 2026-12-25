@@ -7,6 +7,7 @@
 //   GGML_CUDA_AK_TF2_G6=1  attention K prologue: multi-section ROPE -> VIEW -> SET_ROWS into the KV cache in one launch
 // Every fused path computes the same fp32 expressions in the same order as the unfused kernels it replaces, so its
 // outputs are bit-identical to the knob-off graph.
+//   GGML_CUDA_AK_TF2_G7=1  (default OFF) G5 with a SIGMOID gate (qwen4exp build_norm_gated), z may be a strided view
 // Witness: ggml_backend_cuda_ak_tf2_n_calls(group) (proc address) and a one-shot GGML_LOG_INFO per group on its first
 // fused launch: "AK-RF-27B-TAIL-FUSE-2 G<n> <what> fused path ran".
 #include "common.cuh"

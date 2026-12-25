@@ -6017,6 +6017,12 @@ struct ggml_cplan ggml_graph_plan_impl(
                                 cur *= n_tasks;
                             }
                         }
+                        if (node->src[0]->type == GGML_TYPE_Q8_0 && node->src[1]->type == GGML_TYPE_F32 &&
+                                node->src[1]->ne[1] <= 32 && node->src[0]->ne[0] % QK8_0 == 0) {
+                            // hc_mixes RMS_NORM+Q8_0 fused path: q8 src1 + 64B pad + nth*nt partial sums
+                            const size_t q8b = ggml_row_size(GGML_TYPE_Q8_0, ggml_nelements(node->src[1]));
+                            cur = MAX(cur, ((q8b + 63) & ~(size_t) 63) + (size_t) n_tasks * node->src[1]->ne[1] * sizeof(double));
+                        }
                         if (ggml_cpu_f32_ksplit_shape(node, n_tasks)) {
                             cur = MAX(cur, (size_t) n_tasks * GGML_CPU_F32_KSPLIT_SLOT * sizeof(float));
                         }

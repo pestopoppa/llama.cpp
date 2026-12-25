@@ -100,6 +100,9 @@ static inline bool ggml_c27r6_default_cuda_ak_tf2_group(int group, const char * 
     if (group == 2 || group == 3 || group == 5 || group == 6) {
         return ggml_c27r6_env_bool_default_on(e);
     }
+    if (group == 7) {   // G7 = G5 with a SIGMOID gate (qwen4exp), opt-in
+        return ggml_c27r6_env_bool_default_off(e);
+    }
     return false;
 }
 
