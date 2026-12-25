@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -519,7 +520,7 @@ bool llama_gdn_kvbuffer_cpu_hook(int ith, ggml_tensor * dst, void * ctx) {
     static std::atomic_flag decode_logged = ATOMIC_FLAG_INIT;
     static std::atomic_flag verify_logged = ATOMIC_FLAG_INIT;
     if (!(T == 1 ? decode_logged : verify_logged).test_and_set(std::memory_order_relaxed)) {
-        LLAMA_LOG_INFO("%s: CPU graph hook active (tokens = %d, snapshots = %d)\n", __func__, (int) T, K);
+        std::fprintf(stderr, "%s: CPU graph hook active (tokens = %d, snapshots = %d)\n", __func__, (int) T, K);
     }
 
     auto token_row = [](const ggml_tensor * tensor, int64_t t) {
