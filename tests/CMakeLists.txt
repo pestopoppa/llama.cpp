@@ -920,3 +920,8 @@ add_executable(test-df2-compact-vocab test-df2-compact-vocab.cpp)
 target_compile_features(test-df2-compact-vocab PRIVATE cxx_std_17)
 target_link_libraries(test-df2-compact-vocab PRIVATE ggml)
 llama_test(test-df2-compact-vocab)
+
+llama_build_and_test(test-muse-glimmer-phasea.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+target_link_libraries(test-muse-glimmer-phasea PRIVATE mtmd)
+target_include_directories(test-muse-glimmer-phasea PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_sources(test-muse-glimmer-phasea PRIVATE test-muse-glimmer-phasea-vision.cpp)

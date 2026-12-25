@@ -16,6 +16,9 @@
 #include <unordered_set>
 #include <vector>
 
+// Convert device capacities to cumulative split points, rejecting exhausted devices.
+void llama_model_normalize_device_splits(std::vector<float> & splits);
+
 struct llama_cparams;
 struct llama_ubatch;
 struct llama_model_loader;

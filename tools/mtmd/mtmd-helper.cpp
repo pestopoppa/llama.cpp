@@ -9,6 +9,7 @@
 
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#include "mtmd-video.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -570,6 +571,7 @@ mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_buf(mtmd_context * ctx, 
                 *out_text = text; // heap-allocated by read_next; freed automatically by mtmd
                 return ret;
             });
+         mtmd_bitmap_set_is_video(result, true);
          return {result, video_ctx};
     }
 #else
@@ -696,6 +698,17 @@ struct mtmd_helper_video {
 
     subprocess_handle sp;
     int32_t current_frame = 0;
+    int32_t source_frame = 0;
+    float source_fps = 0.0f;
+    std::vector<int32_t> frame_indices;
+    mtmd_bitmap * pending_frame = nullptr;
+
+    ~mtmd_helper_video() {
+        if (pending_frame) {
+            mtmd_bitmap_free(pending_frame);
+        }
+    }
+
 
     std::string prompt_start         = "Video:";
     int32_t     timestamp_interval_ms = 5000; // emit a timestamp text every N ms (0 = disabled)
@@ -785,6 +798,22 @@ struct mtmd_helper_video {
         LOG_DBG("%s: %ux%u fps=%.2f duration=%.2fs n_frames=%d\n",
                 __func__, width, height, fps_target, duration, info.n_frames);
         info.n_frames = duration > 0.0f ? (int32_t)(duration * fps_target + 0.5f) : -1;
+        if (n_frames_orig <= 0 && duration > 0.0f) {
+            n_frames_orig = (int32_t) std::nearbyint((double) duration * orig_fps);
+        }
+        const auto cfg = mtmd_get_video_config(mctx, width, height, n_frames_orig, orig_fps);
+        if (cfg.tmpl == MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER) {
+            if (cfg.n_frames <= 0) {
+                LOG_ERR("%s: Muse Glimmer requires a known source frame count\n", __func__);
+                return false;
+            }
+            source_fps = orig_fps;
+            frame_indices = mtmd_muse_glimmer_frame_indices(n_frames_orig, cfg.n_frames);
+            fps_target = 0.0f; // decode source frames; select exact indices on the host
+            info.n_frames = cfg.n_frames;
+            info.fps = duration > 0.0f ? cfg.n_frames / duration : orig_fps;
+            prompt_start.clear();
+        }
         frame_buf.resize((size_t)width * height * 3);
         return true;
     }
@@ -865,22 +894,27 @@ struct mtmd_helper_video {
         LOG_DBG("%s: reading frame %d, expecting %zu bytes (%ux%u)\n",
                 __func__, current_frame, frame_size, info.width, info.height);
 
-        size_t total_read = 0;
-        while (total_read < frame_size) {
-            size_t n = fread(frame_buf.data() + total_read, 1, frame_size - total_read, fp);
-            if (n == 0) {
-                // clean EOF only if no bytes read yet; partial frame is an error
-                LOG_DBG("%s: fread returned 0 after %zu/%zu bytes (ferror=%d)\n",
-                        __func__, total_read, frame_size, ferror(fp));
-                sp.alive = false;
-                return nullptr;
+        if (!frame_indices.empty() && current_frame >= (int32_t) frame_indices.size()) {
+            return nullptr;
+        }
+        const int32_t selected = frame_indices.empty() ? source_frame : frame_indices[current_frame];
+        while (source_frame <= selected) {
+            size_t total_read = 0;
+            while (total_read < frame_size) {
+                const size_t n = fread(frame_buf.data() + total_read, 1, frame_size - total_read, fp);
+                if (n == 0) {
+                    return nullptr;
+                }
+                total_read += n;
             }
-            total_read += n;
+            source_frame++;
         }
 
         LOG_DBG("%s: frame %d read OK\n", __func__, current_frame);
         current_frame++;
-        return mtmd_bitmap_init(info.width, info.height, frame_buf.data());
+        auto * frame = mtmd_bitmap_init(info.width, info.height, frame_buf.data());
+        mtmd_bitmap_set_is_video(frame, true);
+        return frame;
     }
 
     int32_t read_next(mtmd_bitmap ** out_bitmap, char ** out_text) {
@@ -891,6 +925,12 @@ struct mtmd_helper_video {
             *out_text = strdup(pending_text.c_str());
             pending_text.clear();
             return *out_text ? 0 : -2;
+        }
+
+        if (pending_frame) {
+            *out_bitmap = pending_frame;
+            pending_frame = nullptr;
+            return 0;
         }
 
         LOG_DBG("%s: proc_alive=%d start_emitted=%d current_frame=%d\n",
@@ -910,9 +950,18 @@ struct mtmd_helper_video {
 
         mtmd_bitmap * frame = read_next_frame();
         if (!frame) return -1;
+        if (!frame_indices.empty() && (current_frame - 1) % 2 == 0) {
+            const int32_t idx = current_frame - 1;
+            char ts_buf[96];
+            snprintf(ts_buf, sizeof(ts_buf), idx == 0 ? "Time: %.1fs" : "<|vid_frame_separator|>Time: %.1fs",
+                     (double) frame_indices[idx] / source_fps);
+            pending_frame = frame;
+            *out_text = strdup(ts_buf);
+            return *out_text ? 0 : -2;
+        }
         *out_bitmap = frame;
 
-        if (timestamp_interval_ms > 0) {
+        if (frame_indices.empty() && timestamp_interval_ms > 0) {
             // current_frame was already incremented by read_next_frame(); undo for elapsed calc
             float elapsed_ms = (float)(current_frame - 1) / info.fps * 1000.0f;
             if (elapsed_ms >= next_timestamp_ms) {
