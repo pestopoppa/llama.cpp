@@ -4096,6 +4096,44 @@ struct test_get_rows : public test_case {
     }
 };
 
+// GGML_OP_GET_ROWS with strided 1D src1 (nb[0] = width*4), as llama_dflash_anchor_ids builds (DSPARK-ANCHOR-STRIDED-VIEW-1)
+struct test_get_rows_strided_ids : public test_case {
+    const ggml_type type;
+    const int n, m, r, width;
+
+    std::string vars() override { return VARS_TO_STR5(type, n, m, r, width); }
+
+    test_get_rows_strided_ids(ggml_type type = GGML_TYPE_F32, int n = 64, int m = 16, int r = 5, int width = 4)
+        : type(type), n(n), m(m), r(r), width(width) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * in = ggml_new_tensor_2d(ctx, type, n, m);
+        ggml_set_name(in, "in");
+        ggml_tensor * toks = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) r*width);
+        ggml_set_name(toks, "toks");
+        ggml_tensor * ids = ggml_view_1d(ctx, toks, r, 0);
+        ids->nb[0] = width*toks->nb[0];
+        ids->nb[1] = ids->nb[2] = ids->nb[3] = r*ids->nb[0];
+        ggml_tensor * out = ggml_get_rows(ctx, in, ids);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                if (ggml_is_view_op(t->op)) { continue; }
+                std::mt19937 rng = suite_seed_rng();
+                std::vector<int> data(r*width);
+                for (auto & d : data) { d = rng() % m; }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_GET_ROWS_BACK
 struct test_get_rows_back : public test_case {
     const ggml_type type;
@@ -14505,6 +14543,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_Q4_0}) {
+        test_cases.emplace_back(new test_get_rows_strided_ids(type));
         test_cases.emplace_back(new test_get_rows(type, 300*256,   5,         4,   1,   2, false));
         test_cases.emplace_back(new test_get_rows(type,     256,   80000, 70000,   2,   1, false));
         test_cases.emplace_back(new test_get_rows(type,     256,   5,         4, 700, 100, false));

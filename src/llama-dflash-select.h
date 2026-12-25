@@ -19,9 +19,11 @@
 
 static inline ggml_tensor * llama_dflash_anchor_ids(ggml_context * ctx, ggml_tensor * tokens, int64_t blocks, int64_t width) {
     auto * ids = ggml_view_1d(ctx, tokens, blocks, 0);
+    // LLAMA_DFLASH_ANCHOR_STRIDED (default 1): 0 -> contiguous copy (A/B fallback)
+    static const bool strided = [] { const char * e = std::getenv("LLAMA_DFLASH_ANCHOR_STRIDED"); return !(e && e[0] == '0' && e[1] == 0); }();
     ids->nb[0] = width * tokens->nb[0];
     ids->nb[1] = ids->nb[2] = ids->nb[3] = blocks * ids->nb[0];
-    return ids;
+    return strided ? ids : ggml_cont(ctx, ids);
 }
 
 template <typename Project>
