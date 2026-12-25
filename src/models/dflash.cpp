@@ -1456,7 +1456,34 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         output_s = model_other->output_s;
     }
 
-    auto project = [&](ggml_tensor * rows) { return build_lora_mm(output, rows, output_s); };
+    // DF2-COMPACT-VOCAB-SUBHEAD-1 (default OFF): project onto the first K rows only (contiguous top-K view), then
+    // re-embed into the full-vocab logit row (non-compact ids get a large negative logit) so ids need no remap
+    // and the target verification stays full-vocab/lossless. LLAMA_DFLASH_COMPACT_VOCAB_MAP is NOT yet wired in-graph.
+    int64_t cv_k = 0;
+    if (const char * e = getenv("LLAMA_DFLASH_COMPACT_VOCAB")) {
+        cv_k = atoll(e);
+    }
+    if (cv_k > 0 && cv_k < output->ne[1]) {
+        switch (output->type) {
+            case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1: case GGML_TYPE_Q4_K: case GGML_TYPE_Q8_0:
+            case GGML_TYPE_BF16: case GGML_TYPE_F16: case GGML_TYPE_F32: break;
+            default: GGML_ABORT("LLAMA_DFLASH_COMPACT_VOCAB: unsupported lm_head type %s (fail-closed)", ggml_type_name(output->type));
+        }
+        static bool once = false;
+        if (!once) { once = true; fprintf(stderr, "[dflash-compact-vocab] ACTIVE: K=%lld / V=%lld\n", (long long) cv_k, (long long) output->ne[1]); }
+    } else {
+        cv_k = 0;
+    }
+    auto project = [&](ggml_tensor * rows) {
+        if (cv_k == 0) {
+            return build_lora_mm(output, rows, output_s);
+        }
+        const float BIG = 1024.0f;
+        ggml_tensor * sub = ggml_view_2d(ctx0, output, output->ne[0], cv_k, output->nb[1], 0);
+        ggml_tensor * c   = ggml_scale_bias(ctx0, build_lora_mm(sub, rows, output_s), 1.0f, BIG);
+        c = ggml_pad(ctx0, c, (int) (output->ne[1] - cv_k), 0, 0, 0);
+        return ggml_scale_bias(ctx0, c, 1.0f, -BIG);
+    };
     cur = model.dflash_selector_hidden && hparams.dflash_block_size > 1
         ? llama_dflash2_project(ctx0, cur, ubatch.n_seqs_unq, project)
         : project(cur);

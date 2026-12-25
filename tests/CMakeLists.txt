@@ -890,3 +890,8 @@ llama_test(test-canonical-matcher)
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-unicode.cpp)
 endif()
+
+add_executable(test-df2-compact-vocab test-df2-compact-vocab.cpp)
+target_compile_features(test-df2-compact-vocab PRIVATE cxx_std_17)
+target_link_libraries(test-df2-compact-vocab PRIVATE ggml)
+llama_test(test-df2-compact-vocab)
