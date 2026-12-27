@@ -1156,6 +1156,7 @@ struct llm_graph_context {
 
     // UP-FAROWS-HIP C13: the row-list key/shape of the attention input being built (set around build_attn_mha by
     // build_attn; key 0 = none). Stamped into the FA op_params, never a graph source.
+    mutable ggml_tensor * bms_k_cur = nullptr; // SealKV BMS: post-rotation K of this ubatch (set around build_attn_mha)
     mutable int32_t fa_rows_key      = 0;
     mutable int64_t fa_rows_n_rows   = 0;
     mutable int64_t fa_rows_n_slices = 0;
