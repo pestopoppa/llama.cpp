@@ -416,3 +416,7 @@ GGML_LEVER(GGML_LEVER_ENV_LLAMA_MOE_TOPR_R, "env_llama_moe_topr_r", "LLAMA_MOE_T
 GGML_LEVER(GGML_LEVER_ENV_LLAMA_MOE_TOPR_THRESH, "env_llama_moe_topr_thresh", "LLAMA_MOE_TOPR_THRESH", 0, "EPYC", "", "", "[value] routing threshold (default 0.15)")
 GGML_LEVER(GGML_LEVER_ENV_LLAMA_MOE_TOPR_HIGH, "env_llama_moe_topr_high", "LLAMA_MOE_TOPR_HIGH", 0, "EPYC", "", "", "[value] high precision type (q8_0 or q4_k)")
 GGML_LEVER(GGML_LEVER_ENV_LLAMA_MOE_TOPR_LOW, "env_llama_moe_topr_low", "LLAMA_MOE_TOPR_LOW", 0, "EPYC", "", "", "[value] low precision type (q2_k or q8_0)")
+GGML_LEVER(GGML_LEVER_ENV_LLAMA_SERVER_SWA_REUSE, "env_llama_server_swa_reuse", "LLAMA_SERVER_SWA_REUSE", 1, "Hybrid", "", "", "kill-switch (unset = on); CH-18.b bounded SWA prefix reuse")
+GGML_LEVER(GGML_LEVER_ENV_LLAMA_KPF_REPLAY_LOGITS, "env_llama_kpf_replay_logits", "LLAMA_KPF_REPLAY_LOGITS", 0, "Hybrid", "", "", "opt-in (unset = off); KPF replay logit diagnostic trace")
+GGML_LEVER(GGML_LEVER_ENV_LLAMA_CHECKPOINT_BYTE_BUDGET, "env_llama_checkpoint_byte_budget", "LLAMA_CHECKPOINT_BYTE_BUDGET", 0, "Hybrid", "", "", "[value] per-slot checkpoint byte budget (0 = unbounded)")
+GGML_LEVER(GGML_LEVER_ENV_LLAMA_SERVER_SEQRM_FATAL, "env_llama_server_seqrm_fatal", "LLAMA_SERVER_SEQRM_FATAL", 0, "Hybrid", "", "", "opt-in (unset = off); abort on refused prompt rollback")
