@@ -810,6 +810,7 @@ struct llama_model {
 
     // eagle3
     struct ggml_tensor * fc   = nullptr;  // feature fusion layer
+    struct ggml_tensor * fc_b = nullptr;  // optional fc bias (DraftPort cross-width affine)
     struct ggml_tensor * fc_s = nullptr;  // optional per-tensor scale of fc (NVFP4 dflash drafters)
     struct ggml_tensor * d2t = nullptr;  // draft to target vocabulary mapping
 

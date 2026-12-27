@@ -937,3 +937,9 @@ llama_build_and_test(test-muse-glimmer-phasea.cpp WORKING_DIRECTORY ${PROJECT_SO
 target_link_libraries(test-muse-glimmer-phasea PRIVATE mtmd)
 target_include_directories(test-muse-glimmer-phasea PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_sources(test-muse-glimmer-phasea PRIVATE test-muse-glimmer-phasea-vision.cpp)
+
+add_executable(test-draftport-bridge test-draftport-bridge.cpp) # V141-DRAFTPORT-QWEN4-BRIDGE (pure CPU)
+target_include_directories(test-draftport-bridge PRIVATE ../ggml/include)
+target_compile_features(test-draftport-bridge PRIVATE cxx_std_17)
+target_link_libraries(test-draftport-bridge PRIVATE llama)
+llama_test(test-draftport-bridge)

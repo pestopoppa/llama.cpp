@@ -305,6 +305,21 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     }
     hparams.n_embd_inp_enc_impl = (uint32_t) target_layer_ids.size() * n_embd_tgt;
 
+    // V141-DRAFTPORT: cross-width fc (e.g. 10240 -> 2560). When fc.weight's input width differs from
+    // n_layers * n_embd and divides evenly by the layer count, it is authoritative (as DSpark main_proj).
+    // Same-width checkpoints take no branch here.
+    if (const struct ggml_tensor * fc_meta = ml.get_tensor_meta("fc.weight")) {
+        const int64_t fc_in = fc_meta->ne[0];
+        if (fc_in > 0 && fc_in != (int64_t) hparams.n_embd_inp_enc_impl &&
+                fc_in <= (int64_t) std::numeric_limits<uint32_t>::max() &&
+                fc_in % (int64_t) target_layer_ids.size() == 0) {
+            hparams.n_embd_inp_enc_impl = (uint32_t) fc_in;
+            LLAMA_LOG_INFO("%s: DFlash cross-width fc.weight: %lld -> %u (%zu target layers x %lld)\n", __func__,
+                    (long long) fc_in, hparams.n_embd, target_layer_ids.size(),
+                    (long long) (fc_in / (int64_t) target_layer_ids.size()));
+        }
+    }
+
     LLAMA_LOG_INFO("%s: DFlash extract_layers = [", __func__);
     for (size_t i = 0; i < target_layer_ids.size(); ++i) {
         LLAMA_LOG_INFO("%d%s", target_layer_ids[i], i + 1 < target_layer_ids.size() ? ", " : "");
@@ -619,6 +634,7 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader & ml) {
 
     fc              = create_tensor(tn(LLM_TENSOR_FC,              "weight"), { n_embd_inp, n_embd }, 0);
     fc_s            = create_tensor(tn(LLM_TENSOR_FC,              "scale"),  { 1 }, TENSOR_NOT_REQUIRED);
+    fc_b            = create_tensor(tn(LLM_TENSOR_FC,              "bias"),   { n_embd }, TENSOR_NOT_REQUIRED); // DraftPort affine fc
     output_norm_enc = create_tensor(tn(LLM_TENSOR_ENC_OUTPUT_NORM, "weight"), { n_embd }, 0); // encoder hidden_norm (after fc)
     output_norm     = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,    "weight"), { n_embd }, 0); // decoder final norm
 
@@ -801,6 +817,9 @@ llama_model_dflash::graph<true>::graph(const llama_model & model, const llm_grap
     }
 
     cur = build_lora_mm(model.fc, cur, model.fc_s);
+    if (model.fc_b) {
+        cur = ggml_add(ctx0, cur, model.fc_b);
+    }
     cb(cur, "fc_out", -1);
 
     cur = build_norm(cur, model.output_norm_enc, NULL, LLM_NORM_RMS, -1);
