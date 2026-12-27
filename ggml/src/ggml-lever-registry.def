@@ -406,3 +406,4 @@ GGML_LEVER(GGML_LEVER_ENV_LLAMA_HIDRAFT_ENABLE, "env_llama_hidraft_enable", "LLA
 GGML_LEVER(GGML_LEVER_ENV_LLAMA_HIDRAFT_BUDGET, "env_llama_hidraft_budget", "LLAMA_HIDRAFT_BUDGET", 0, "Hybrid", "", "", "[value] HiDraft token budget (default 2048)")
 GGML_LEVER(GGML_LEVER_ENV_LLAMA_HIDRAFT_RECENT, "env_llama_hidraft_recent", "LLAMA_HIDRAFT_RECENT", 0, "Hybrid", "", "", "[value] HiDraft minimum recent window (default 512)")
 GGML_LEVER(GGML_LEVER_ENV_LLAMA_HIDRAFT_PAGE, "env_llama_hidraft_page", "LLAMA_HIDRAFT_PAGE", 0, "Hybrid", "", "", "[value] HiDraft page size (default 64)")
+GGML_LEVER(GGML_LEVER_ENV_GGML_CPU_IQK_MXFP4_Z1Z2, "env_ggml_cpu_iqk_mxfp4_z1z2", "GGML_CPU_IQK_MXFP4_Z1Z2", 0, "EPYC", "", "", "opt-in (unset = off); Zen 5 0-ULP MXFP4 IQK Z1+Z2 (vpermb LUT, hoisted ny1 up+gate)")
