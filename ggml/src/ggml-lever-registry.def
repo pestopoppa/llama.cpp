@@ -363,3 +363,5 @@ GGML_LEVER(GGML_LEVER_ENV_LLAMA_DTREE_UNIFIED_CHAIN, "env_llama_dtree_unified_ch
 GGML_LEVER(GGML_LEVER_ENV_GGML_CUDA_AK_TF2_G7, "env_ggml_cuda_ak_tf2_g7", "GGML_CUDA_AK_TF2_G7", 0, "MI210", "", "", "opt-in (unset = off); SIGMOID gated RMS norm fusion")
 GGML_LEVER(GGML_LEVER_ENV_GGML_CPU_HC_MIXES_Q8_FUSED, "env_ggml_cpu_hc_mixes_q8_fused", "GGML_CPU_HC_MIXES_Q8_FUSED", 1, "EPYC", "", "", "kill-switch (unset = on); Q8_0 hc_mixes RMS norm fusion")
 GGML_LEVER(GGML_LEVER_ENV_LLAMA_MOER_EXTRACT, "env_llama_moer_extract", "LLAMA_MOER_EXTRACT", 0, "Hybrid", "", "", "[value] router logit extraction mode: 1 or prefill (unset = off)")
+GGML_LEVER(GGML_LEVER_ENV_GGML_CPU_FA_ROW_PREFETCH, "env_ggml_cpu_fa_row_prefetch", "GGML_CPU_FA_ROW_PREFETCH", 0, "EPYC", "", "", "opt-in (unset = off); full-row K/V software prefetch, bit-exact; works with head-major KV via strides")
+GGML_LEVER(GGML_LEVER_ENV_GGML_CPU_FA_PF_DIST, "env_ggml_cpu_fa_pf_dist", "GGML_CPU_FA_PF_DIST", 0, "EPYC", "", "", "[value] row prefetch distance in KV rows (default 8, 1..256)")
