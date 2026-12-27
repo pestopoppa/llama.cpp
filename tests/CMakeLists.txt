@@ -919,6 +919,12 @@ target_compile_features(test-lever-registry PRIVATE cxx_std_17)
 target_link_libraries(test-lever-registry PRIVATE Threads::Threads)
 llama_test(test-lever-registry)
 
+add_executable(test-kvq-sealkv test-kvq-sealkv.cpp)
+target_include_directories(test-kvq-sealkv PRIVATE ../src ../ggml/src)
+target_compile_features(test-kvq-sealkv PRIVATE cxx_std_17)
+target_link_libraries(test-kvq-sealkv PRIVATE ggml-base)
+llama_test(test-kvq-sealkv)
+
 add_executable(test-canonical-matcher test-canonical-matcher.cpp)
 target_compile_features(test-canonical-matcher PRIVATE cxx_std_17)
 target_link_libraries(test-canonical-matcher PRIVATE ggml-base)
