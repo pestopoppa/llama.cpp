@@ -937,3 +937,6 @@ llama_build_and_test(test-muse-glimmer-phasea.cpp WORKING_DIRECTORY ${PROJECT_SO
 target_link_libraries(test-muse-glimmer-phasea PRIVATE mtmd)
 target_include_directories(test-muse-glimmer-phasea PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_sources(test-muse-glimmer-phasea PRIVATE test-muse-glimmer-phasea-vision.cpp)
+
+# V141 clean-room E4M3FN bitwise codec (pure CPU, header-only; no HIP needed)
+llama_build_and_test(test-e4m3fn-bitwise.cpp)
