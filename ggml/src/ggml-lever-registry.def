@@ -399,3 +399,4 @@ GGML_LEVER(GGML_LEVER_ENV_GGML_HIP_QSA_W32X_MIN_ROWS, "env_ggml_hip_qsa_w32x_min
 GGML_LEVER(GGML_LEVER_ENV_GGML_HIP_QSA_W32X_SPLIT_ROUND, "env_ggml_hip_qsa_w32x_split_round", "GGML_HIP_QSA_W32X_SPLIT_ROUND", 0, "MI210", "", "", "opt-in (unset = off); W37C QSA split rounding")
 GGML_LEVER(GGML_LEVER_ENV_GGML_HIP_QSA_W32X_SPLIT_SIG, "env_ggml_hip_qsa_w32x_split_sig", "GGML_HIP_QSA_W32X_SPLIT_SIG", 1, "MI210", "", "", "kill-switch (unset = on); W36B QSA split-KV output gate combine")
 GGML_LEVER(GGML_LEVER_ENV_GGML_HIP_SHEXP_FUSE_W39, "env_ggml_hip_shexp_fuse_w39", "GGML_HIP_SHEXP_FUSE_W39", 1, "MI210", "", "", "[value] default-on=1 (0=off, 1=T=1, 2=T=1..8); Wave 39 shared expert fusion")
+GGML_LEVER(GGML_LEVER_ENV_GGML_HIP_EXL3_REG_FWHT, "env_ggml_hip_exl3_reg_fwht", "GGML_HIP_EXL3_REG_FWHT", 1, "MI210", "", "", "kill-switch (unset = on); EXL3-6 zero-LDS DPP reg_fwht128")

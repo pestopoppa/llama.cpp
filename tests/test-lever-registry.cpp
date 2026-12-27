@@ -110,8 +110,8 @@ int main(int argc, char ** argv) {
         }
         const std::string path = argc == 2 ? argv[1] :
             "test-lever-registry-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".json";
-        CHECK(ggml_lever_registry_count() == 393);
-        CHECK(sizeof(table) / sizeof(table[0]) == 393);
+        CHECK(ggml_lever_registry_count() == 394);
+        CHECK(sizeof(table) / sizeof(table[0]) == 394);
         {
             std::set<std::string> envs;
             for (const metadata & item : table) {
@@ -250,6 +250,7 @@ int main(int argc, char ** argv) {
             {GGML_LEVER_ENV_GGML_HIP_Q38FN_W41,                "GGML_HIP_Q38FN_W41",                true,  "2",     true},
             {GGML_LEVER_ENV_GGML_HIP_QSA_W32X_SPLIT_ROUND,     "GGML_HIP_QSA_W32X_SPLIT_ROUND",     false, "1",     true},
             {GGML_LEVER_ENV_GGML_HIP_QSA_W32X_SPLIT_SIG,       "GGML_HIP_QSA_W32X_SPLIT_SIG",       true,  "0",     false},
+            {GGML_LEVER_ENV_GGML_HIP_EXL3_REG_FWHT,     "GGML_HIP_EXL3_REG_FWHT",     true,  "0",  false},
         };
         // Dependency propagation: disabling GGML_HIP_Q8_M1_OPT also disables GGML_HIP_Q8_M1_BEFORE_MF.
         env("GGML_HIP_Q8_M1_OPT", "0");
