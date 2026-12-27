@@ -110,12 +110,14 @@ int main(int argc, char ** argv) {
         }
         const std::string path = argc == 2 ? argv[1] :
             "test-lever-registry-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".json";
-        CHECK(ggml_lever_registry_count() == 358);
-        CHECK(sizeof(table) / sizeof(table[0]) == 358);
+        CHECK(ggml_lever_registry_count() == 393);
+        CHECK(sizeof(table) / sizeof(table[0]) == 393);
         {
             std::set<std::string> envs;
             for (const metadata & item : table) {
                 CHECK(!*item.legacy || envs.insert(item.legacy).second); // one lever per legacy env
+                const std::string sub(item.substrate);
+                CHECK(sub == "MI210" || sub == "EPYC" || sub == "Hybrid"); // canonical substrates only
             }
         }
         // b50185a54 effective defaults (ZERO silent flips): unset legacy env == default_on.
@@ -227,7 +229,34 @@ int main(int argc, char ** argv) {
             {GGML_LEVER_ENV_GGML_HIP_W33J_Q4K_MIN_T,    "GGML_HIP_W33J_Q4K_MIN_T",    false, "0",  false},
             {GGML_LEVER_ENV_GGML_HIP_Q4_MOE_W39,        "GGML_HIP_Q4_MOE_W39",        true,  "0",  true},
             {GGML_LEVER_ENV_LLAMA_CAFE3_ALPHA,          "LLAMA_CAFE3_ALPHA",          false, "1",  false},
+            // V141-GGML-LEVER-REGISTRY-HYGIENE: reconciled defaults, [value] flags, 11 C27R6 HIP winners & post-7c367be77 wrappers
+            {GGML_LEVER_ENV_GGML_CPU_FA_SPLIT_KV_FIXED_CHUNKS, "GGML_CPU_FA_SPLIT_KV_FIXED_CHUNKS", true,  "192",   true},
+            {GGML_LEVER_ENV_GGML_CPU_GDN_CONV_2SRC,            "GGML_CPU_GDN_CONV_2SRC",            false, "1",     true},
+            {GGML_LEVER_ENV_GGML_IQK_Q8_TINYBLAS_MAX_N,        "GGML_IQK_Q8_TINYBLAS_MAX_N",        true,  "0",     true},
+            {GGML_LEVER_ENV_LLAMA_DFLASH_COMPACT_VOCAB,        "LLAMA_DFLASH_COMPACT_VOCAB",        false, "32768", false},
+            {GGML_LEVER_ENV_GGML_HIP_Q8_M1_OPT,                "GGML_HIP_Q8_M1_OPT",                true,  "0",     false},
+            {GGML_LEVER_ENV_GGML_HIP_Q8_MF,                    "GGML_HIP_Q8_MF",                    true,  "6",     true},
+            {GGML_LEVER_ENV_GGML_HIP_Q8_M1_BEFORE_MF,          "GGML_HIP_Q8_M1_BEFORE_MF",          true,  "0",     false},
+            {GGML_LEVER_ENV_GGML_HIP_Q8_MF_INPLACE,            "GGML_HIP_Q8_MF_INPLACE",            true,  "2",     true},
+            {GGML_LEVER_ENV_GGML_HIP_Q8_MF_DET,                "GGML_HIP_Q8_MF_DET",                true,  "0",     false},
+            {GGML_LEVER_ENV_GGML_HIP_Q8_SKINNY_DET,            "GGML_HIP_Q8_SKINNY_DET",            true,  "0",     false},
+            {GGML_LEVER_ENV_GGML_HIP_Q8IP_NOPACK_GETROWS,      "GGML_HIP_Q8IP_NOPACK_GETROWS",      true,  "0",     false},
+            {GGML_LEVER_ENV_GGML_HIP_LOWQUANT_RPB4,            "GGML_HIP_LOWQUANT_RPB4",            true,  "0",     false},
+            {GGML_LEVER_ENV_GGML_HIP_MMVF_TINY_K,              "GGML_HIP_MMVF_TINY_K",              true,  "0",     false},
+            {GGML_LEVER_ENV_GGML_HIP_TOPK_CAND,                "GGML_HIP_TOPK_CAND",                true,  "0",     false},
+            {GGML_LEVER_ENV_GGML_HIP_VATTN_RF,                 "GGML_HIP_VATTN_RF",                 true,  "7",     true},
+            {GGML_LEVER_ENV_GGML_CUDA_AK_TF2_G6,               "GGML_CUDA_AK_TF2_G6",               true,  "0",     false},
+            {GGML_LEVER_ENV_GGML_HIP_Q4_MOE_W40,               "GGML_HIP_Q4_MOE_W40",               true,  "3",     true},
+            {GGML_LEVER_ENV_GGML_HIP_Q38FN_W41,                "GGML_HIP_Q38FN_W41",                true,  "2",     true},
+            {GGML_LEVER_ENV_GGML_HIP_QSA_W32X_SPLIT_ROUND,     "GGML_HIP_QSA_W32X_SPLIT_ROUND",     false, "1",     true},
+            {GGML_LEVER_ENV_GGML_HIP_QSA_W32X_SPLIT_SIG,       "GGML_HIP_QSA_W32X_SPLIT_SIG",       true,  "0",     false},
         };
+        // Dependency propagation: disabling GGML_HIP_Q8_M1_OPT also disables GGML_HIP_Q8_M1_BEFORE_MF.
+        env("GGML_HIP_Q8_M1_OPT", "0");
+        ggml_lever_registry_reset_for_test("");
+        CHECK(!ggml_lever_enabled(GGML_LEVER_ENV_GGML_HIP_Q8_M1_OPT));
+        CHECK(!ggml_lever_enabled(GGML_LEVER_ENV_GGML_HIP_Q8_M1_BEFORE_MF));
+        env("GGML_HIP_Q8_M1_OPT", nullptr);
         for (const auto & v : v14) {
             CHECK(v.id >= 32 && std::string(table[v.id].legacy) == v.legacy && table[v.id].default_on == v.on);
             CHECK(std::string(ggml_lever_key(v.id)) == std::string("env_") + [](std::string k) {
