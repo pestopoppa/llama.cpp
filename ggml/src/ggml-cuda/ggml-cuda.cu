@@ -802,6 +802,30 @@ static std::mutex ggml_cuda_lock;
 static std::condition_variable ggml_cuda_lock_cv;
 static std::atomic<int> ggml_cuda_lock_counter;
 
+// [V141-CAPTURE-SAFE] number of graph captures the CALLING thread has open (begin..end of ggml_cuda_graph capture).
+static thread_local int ggml_cuda_tls_capture_depth = 0;
+
+// [V141-CAPTURE-SAFE] HIP: a cudaStreamWaitEvent issued from one thread while ANY stream of the process is in graph
+// capture on another thread fails with hipErrorStreamCaptureIsolation (905), even in Relaxed mode and even when neither
+// the waiting stream nor the event belongs to the capture. Cross-stream waits issued outside a capture (cross-backend
+// copies, scheduler event waits, hybrid offload, KV host mirror, 2-GPU allreduce) therefore take ggml_cuda_lock, wait
+// on ggml_cuda_lock_cv until ggml_cuda_lock_counter (captures in flight) is 0, and enqueue the wait while still holding
+// the lock (capture begin increments the counter under the same lock, so no capture can start in between). A thread
+// that is itself capturing (fork/join waits that are part of its own graph) waits directly: blocking it on the counter
+// it holds would self-deadlock. CUDA builds call cudaStreamWaitEvent directly.
+cudaError_t ggml_cuda_stream_wait_event_capture_safe(cudaStream_t stream, cudaEvent_t event, unsigned int flags) {
+#if defined(GGML_USE_HIP)
+    if (ggml_cuda_tls_capture_depth > 0) {
+        return cudaStreamWaitEvent(stream, event, flags);
+    }
+    std::unique_lock<std::mutex> lock(ggml_cuda_lock);
+    ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
+    return cudaStreamWaitEvent(stream, event, flags);
+#else
+    return cudaStreamWaitEvent(stream, event, flags);
+#endif // defined(GGML_USE_HIP)
+}
+
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_GRAPHS)
 void ggml_cuda_mmvq_q8_1_graph_cache_clear(ggml_backend_cuda_context * ctx);
 #endif
@@ -3475,7 +3499,7 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
         CUDA_CHECK(cudaEventRecord(cuda_ctx_src->copy_event, cuda_ctx_src->stream()));
 
         // wait on dst stream for the copy to complete
-        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx_dst->stream(), cuda_ctx_src->copy_event, 0));
+        CUDA_CHECK(ggml_cuda_stream_wait_event_capture_safe(cuda_ctx_dst->stream(), cuda_ctx_src->copy_event, 0));
     } else {
         // src and dst are on the same backend
         CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, cuda_ctx_src->stream()));
@@ -7602,6 +7626,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             graph_evaluated_or_captured = true; // CUDA graph has been captured
 
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
+            ggml_cuda_tls_capture_depth--;
             if (ggml_cuda_lock_counter.fetch_sub(1, std::memory_order_relaxed) == 1) {
                 ggml_cuda_lock_cv.notify_all();
             }
@@ -7781,6 +7806,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         {
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
             ggml_cuda_lock_counter.fetch_add(1, std::memory_order_relaxed);
+            ggml_cuda_tls_capture_depth++;
         }
 
         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
@@ -7801,7 +7827,7 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
     if (ggml_backend_is_cuda(backend)) {
-        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), (cudaEvent_t)event->context, 0));
+        CUDA_CHECK(ggml_cuda_stream_wait_event_capture_safe(cuda_ctx->stream(), (cudaEvent_t)event->context, 0));
     } else {
 #if 0
         // untested
