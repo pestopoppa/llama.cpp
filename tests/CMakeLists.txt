@@ -937,3 +937,10 @@ llama_build_and_test(test-muse-glimmer-phasea.cpp WORKING_DIRECTORY ${PROJECT_SO
 target_link_libraries(test-muse-glimmer-phasea PRIVATE mtmd)
 target_include_directories(test-muse-glimmer-phasea PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_sources(test-muse-glimmer-phasea PRIVATE test-muse-glimmer-phasea-vision.cpp)
+
+add_executable(test-moe-topr test-moe-topr.cpp)
+target_include_directories(test-moe-topr PRIVATE ../src)
+target_link_libraries(test-moe-topr PRIVATE ggml Threads::Threads)
+llama_test(test-moe-topr)
+llama_test(test-moe-topr NAME test-moe-topr-rank ARGS rank)
+llama_test(test-moe-topr NAME test-moe-topr-threshold ARGS threshold)

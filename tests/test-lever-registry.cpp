@@ -1,5 +1,6 @@
 #include "ggml-lever-registry.h"
 
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -12,7 +13,8 @@
 #include <thread>
 #include <vector>
 
-#define CHECK(expr) do { if (!(expr)) { throw std::runtime_error(#expr); } } while (0)
+static std::atomic<int> passed{0};
+#define CHECK(expr) do { if (!(expr)) { throw std::runtime_error(#expr); } ++passed; } while (0)
 
 static void env(const char * key, const char * value) {
 #ifdef _WIN32
@@ -110,8 +112,8 @@ int main(int argc, char ** argv) {
         }
         const std::string path = argc == 2 ? argv[1] :
             "test-lever-registry-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".json";
-        CHECK(ggml_lever_registry_count() == 358);
-        CHECK(sizeof(table) / sizeof(table[0]) == 358);
+        CHECK(ggml_lever_registry_count() == 363);
+        CHECK(sizeof(table) / sizeof(table[0]) == 363);
         {
             std::set<std::string> envs;
             for (const metadata & item : table) {
@@ -227,6 +229,11 @@ int main(int argc, char ** argv) {
             {GGML_LEVER_ENV_GGML_HIP_W33J_Q4K_MIN_T,    "GGML_HIP_W33J_Q4K_MIN_T",    false, "0",  false},
             {GGML_LEVER_ENV_GGML_HIP_Q4_MOE_W39,        "GGML_HIP_Q4_MOE_W39",        true,  "0",  true},
             {GGML_LEVER_ENV_LLAMA_CAFE3_ALPHA,          "LLAMA_CAFE3_ALPHA",          false, "1",  false},
+            {GGML_LEVER_ENV_LLAMA_MOE_TOPR_PROBE, "LLAMA_MOE_TOPR_PROBE", false, "1", true},
+            {GGML_LEVER_ENV_LLAMA_MOE_TOPR_R, "LLAMA_MOE_TOPR_R", false, "1", false},
+            {GGML_LEVER_ENV_LLAMA_MOE_TOPR_THRESH, "LLAMA_MOE_TOPR_THRESH", false, "0.25", false},
+            {GGML_LEVER_ENV_LLAMA_MOE_TOPR_HIGH, "LLAMA_MOE_TOPR_HIGH", false, "q4_k", false},
+            {GGML_LEVER_ENV_LLAMA_MOE_TOPR_LOW, "LLAMA_MOE_TOPR_LOW", false, "q8_0", false},
         };
         for (const auto & v : v14) {
             CHECK(v.id >= 32 && std::string(table[v.id].legacy) == v.legacy && table[v.id].default_on == v.on);
@@ -285,7 +292,7 @@ int main(int argc, char ** argv) {
             check_json(path.c_str(), false, 0, 0);
             CHECK(std::remove(path.c_str()) == 0);
         }
-        std::puts("test-lever-registry: PASS");
+        std::printf("test-lever-registry: PASS (%d checks)\n", passed.load());
     } catch (const std::exception & error) {
         std::fprintf(stderr, "test-lever-registry: FAIL: %s\n", error.what());
         return 1;

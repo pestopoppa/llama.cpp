@@ -363,3 +363,8 @@ GGML_LEVER(GGML_LEVER_ENV_LLAMA_DTREE_UNIFIED_CHAIN, "env_llama_dtree_unified_ch
 GGML_LEVER(GGML_LEVER_ENV_GGML_CUDA_AK_TF2_G7, "env_ggml_cuda_ak_tf2_g7", "GGML_CUDA_AK_TF2_G7", 0, "MI210", "", "", "opt-in (unset = off); SIGMOID gated RMS norm fusion")
 GGML_LEVER(GGML_LEVER_ENV_GGML_CPU_HC_MIXES_Q8_FUSED, "env_ggml_cpu_hc_mixes_q8_fused", "GGML_CPU_HC_MIXES_Q8_FUSED", 1, "EPYC", "", "", "kill-switch (unset = on); Q8_0 hc_mixes RMS norm fusion")
 GGML_LEVER(GGML_LEVER_ENV_LLAMA_MOER_EXTRACT, "env_llama_moer_extract", "LLAMA_MOER_EXTRACT", 0, "Hybrid", "", "", "[value] router logit extraction mode: 1 or prefill (unset = off)")
+GGML_LEVER(GGML_LEVER_ENV_LLAMA_MOE_TOPR_PROBE, "env_llama_moe_topr_probe", "LLAMA_MOE_TOPR_PROBE", 0, "CPU", "", "", "opt-in (unset = off)")
+GGML_LEVER(GGML_LEVER_ENV_LLAMA_MOE_TOPR_R, "env_llama_moe_topr_r", "LLAMA_MOE_TOPR_R", 0, "CPU", "", "", "[value] route count (default 0, negative selects threshold mode)")
+GGML_LEVER(GGML_LEVER_ENV_LLAMA_MOE_TOPR_THRESH, "env_llama_moe_topr_thresh", "LLAMA_MOE_TOPR_THRESH", 0, "CPU", "", "", "[value] routing threshold (default 0.15)")
+GGML_LEVER(GGML_LEVER_ENV_LLAMA_MOE_TOPR_HIGH, "env_llama_moe_topr_high", "LLAMA_MOE_TOPR_HIGH", 0, "CPU", "", "", "[value] high precision type (q8_0 or q4_k)")
+GGML_LEVER(GGML_LEVER_ENV_LLAMA_MOE_TOPR_LOW, "env_llama_moe_topr_low", "LLAMA_MOE_TOPR_LOW", 0, "CPU", "", "", "[value] low precision type (q2_k or q8_0)")

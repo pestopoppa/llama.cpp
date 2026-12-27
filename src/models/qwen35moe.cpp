@@ -1,5 +1,6 @@
 #include "models.h"
 #include "llama-memory-recurrent.h"
+#include "llama-moe-topr.h"
 #include "ggml-backend.h"
 
 #include <cmath>
@@ -225,6 +226,18 @@ llama_model_qwen35moe::graph::graph(const llama_model & model, const llm_graph_p
 
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
+
+    // MOE-TOPR probe: re-quantize the trunk experts once, at the first graph build
+    if (llama_moe_topr::get_config().on) {
+        std::vector<ggml_tensor *> exps;
+        for (int il = 0; il < n_layer; ++il) {
+            for (ggml_tensor * w : { model.layers[il].ffn_gate_exps, model.layers[il].ffn_up_exps, model.layers[il].ffn_down_exps }) {
+                GGML_ASSERT(w && "moe-topr needs separate gate/up/down expert tensors");
+                exps.push_back(w);
+            }
+        }
+        llama_moe_topr::prepare(exps, cparams.n_threads_batch);
+    }
 
     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
     for (int il = 0; il < n_layer; ++il) {
