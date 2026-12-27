@@ -156,6 +156,14 @@ int llama_server(common_params & params, int argc, char ** argv) {
             params.kv_unified = true;
         }
 
+        // V141-HIP-VARSHAPE-VRAM-LEAK-AUDIT-1: bound default fixed HTTP worker pool
+        // (was hardware_concurrency()-1 = 191 on 96C/192T EPYC, faulting fresh stacks
+        // and per-thread glibc tcache across serial short-lived connections).
+        // Keep 4 spare control workers; httplib still spawns up to 1,024 dynamic workers on demand.
+        if (params.n_threads_http < 1) {
+            params.n_threads_http = params.n_parallel + 4;
+        }
+
         const bool spec_dspark = std::find(
                 params.speculative.types.begin(),
                 params.speculative.types.end(),
