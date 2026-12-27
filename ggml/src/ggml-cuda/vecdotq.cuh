@@ -1287,16 +1287,16 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
     return vec_dot_q5_K_q8_1_impl_vmmq(vl, vh, u, sc, m, bq5_K->dm, d8);
 }
 
-static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+#if defined(__gfx90a__)
+struct q6_K_weight {
+    int vi0, vi1, sc0, sc1;
+    float d;
+};
 
-    const block_q6_K * bq6_K = (const block_q6_K *) vbq + kbx;
-
-    const int bq8_offset = 2 * QR6_K * (iqs / (QI6_K/2)) + (iqs % (QI6_K/2)) / (QI6_K/4);
+static __device__ __forceinline__ q6_K_weight load_q6_K_weight(const block_q6_K * bq6_K, int iqs) {
     const int scale_offset = (QI6_K/4) * (iqs / (QI6_K/2)) + (iqs % (QI6_K/2)) / (QI6_K/8);
     const int vh_shift = 2 * ((iqs % (QI6_K/2)) / (QI6_K/4));
 
-#if defined(__gfx90a__)
     const int ql = get_int_b2(bq6_K->ql, iqs);
     const int qh = get_int_b2(
         bq6_K->qh, (QI6_K/4) * (iqs / (QI6_K/2)) + iqs % (QI6_K/4)) >> vh_shift;
@@ -1304,26 +1304,44 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
     const int vil0 = (ql >> 0) & 0x0F0F0F0F;
     const int vih0 = ((qh >> 0) << 4) & 0x30303030;
     const int vi0  = int((uint32_t(vil0 | vih0) << 2) ^ 0x80808080u);
-    const int u0   = get_int_b4(bq8_1[bq8_offset].qs, iqs % QI8_1);
-    const int dot0 = ggml_cuda_dp4a(vi0, u0, 0);
-
     const int vil1 = (ql >> 4) & 0x0F0F0F0F;
     const int vih1 = ((qh >> 4) << 4) & 0x30303030;
     const int vi1  = int((uint32_t(vil1 | vih1) << 2) ^ 0x80808080u);
+    return {vi0, vi1, bq6_K->scales[scale_offset], bq6_K->scales[scale_offset + 4], 0.25f * __half2float(bq6_K->d)};
+}
+
+static __device__ __forceinline__ float dot_q6_K_weight(const q6_K_weight & w, const block_q8_1 * bq8_1, int iqs) {
+    const int bq8_offset = 2 * QR6_K * (iqs / (QI6_K/2)) + (iqs % (QI6_K/2)) / (QI6_K/4);
+    const int u0   = get_int_b4(bq8_1[bq8_offset].qs, iqs % QI8_1);
+    const int dot0 = ggml_cuda_dp4a(w.vi0, u0, 0);
+
     const int u1   = get_int_b4(bq8_1[bq8_offset + 2].qs, iqs % QI8_1);
-    const int dot1 = ggml_cuda_dp4a(vi1, u1, 0);
+    const int dot1 = ggml_cuda_dp4a(w.vi1, u1, 0);
 
     using floatx2_t = __attribute__((ext_vector_type(2))) float;
     const floatx2_t d8_packed = {
         __low2float(bq8_1[bq8_offset].ds), __low2float(bq8_1[bq8_offset + 2].ds)};
     const floatx2_t dot_packed = {
-        float(dot0 * bq6_K->scales[scale_offset]), float(dot1 * bq6_K->scales[scale_offset + 4])};
+        float(dot0 * w.sc0), float(dot1 * w.sc1)};
     floatx2_t sumf = {0.0f, 0.0f};
     sumf = __builtin_elementwise_fma(d8_packed, dot_packed, sumf);
 
-    const float d = 0.25f * __half2float(bq6_K->d);
-    return d * (sumf[0] + sumf[1]);
+    return w.d * (sumf[0] + sumf[1]);
+}
+#endif
+
+static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_q6_K * bq6_K = (const block_q6_K *) vbq + kbx;
+
+#if defined(__gfx90a__)
+    return dot_q6_K_weight(load_q6_K_weight(bq6_K, iqs), bq8_1, iqs);
 #else
+    const int bq8_offset = 2 * QR6_K * (iqs / (QI6_K/2)) + (iqs % (QI6_K/2)) / (QI6_K/4);
+    const int scale_offset = (QI6_K/4) * (iqs / (QI6_K/2)) + (iqs % (QI6_K/2)) / (QI6_K/8);
+    const int vh_shift = 2 * ((iqs % (QI6_K/2)) / (QI6_K/4));
+
     float sumf;
     {
         const int ql  = get_int_b2(bq6_K->ql, iqs);

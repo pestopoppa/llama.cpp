@@ -1384,6 +1384,26 @@ static __device__ __forceinline__ float mmvq_swiglu(float up, float gate, const 
     return up * ggml_cuda_op_silu_single(gate);
 }
 
+#if defined(__gfx90a__)
+// [V141-INFERSSD-Q6K] Surgical Q6_K-only CDNA2 MMVQ weight-hoisting (mxfp4/q2_K dropped after MI210 ABBA showed regression).
+static constexpr __device__ bool mmvq_supports_hoisted_ncols(ggml_type type, int cols, int warps) {
+    return cols >= 2 && cols <= 8 && warps == (cols <= 4 ? 2 : 1) && type == GGML_TYPE_Q6_K;
+}
+
+template<ggml_type type, int cols, int rows, int parts>
+static __device__ __forceinline__ void mmvq_hoisted(
+        const void * vx, int bx, int kqs, const block_q8_1 * y, uint32_t stride,
+        float (&tmp)[cols][rows][parts], int i, int part) {
+    if constexpr (type == GGML_TYPE_Q6_K) {
+        const auto w = load_q6_K_weight((const block_q6_K *) vx + bx, kqs);
+#pragma unroll
+        for (int j = 0; j < cols; ++j) {
+            tmp[j][i][part] += dot_q6_K_weight(w, y + j*stride, kqs);
+        }
+    }
+}
+#endif
+
 template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, int ncols_x_fixed = 0,
           bool gate_only_swiglu = false, bool bias_only = false, bool eight_warp_q8_cdna2 = false>
 __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), ncols_x_fixed == 1536, eight_warp_q8_cdna2)*ggml_cuda_get_physical_warp_size(), 1)
@@ -1645,6 +1665,15 @@ static __global__ void mul_mat_vec_q(
                     // x block quant index when casting the quants to int
                     [[maybe_unused]] const int kqs = vdr * (k_tid % (qi/vdr));
 
+#if defined(__gfx90a__)
+                    if constexpr (!has_fusion && mmvq_supports_hoisted_ncols(type, ncols_dst, nwarps)) {
+#pragma unroll
+                        for (int i = 0; i < rows_per_thread; ++i) {
+                            const int bx = kbx_offset + (row + i)*stride_row_x + kbx;
+                            mmvq_hoisted<type>(vx, bx, kqs, y + kby, stride_col_y, tmp, i, k_part);
+                        }
+                    } else
+#endif
                     if constexpr (type == GGML_TYPE_Q4_K && ncols_dst == 4 && !has_fusion) {
 #pragma unroll
                         for (int i = 0; i < rows_per_thread; ++i) {
