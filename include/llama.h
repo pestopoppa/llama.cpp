@@ -952,6 +952,11 @@ extern "C" {
             llama_memory_t mem,
               llama_seq_id seq_id);
 
+    // Conservative proof of complete full-prefix KV coverage and suffix removal capability.
+    // Does not establish token provenance or speculative draft consistency.
+    LLAMA_API bool llama_context_can_reuse_full_prefix(
+            const struct llama_context * ctx, llama_seq_id seq_id, llama_pos end);
+
     // Check if the memory supports shifting
     LLAMA_API bool llama_memory_can_shift(llama_memory_t mem);
 

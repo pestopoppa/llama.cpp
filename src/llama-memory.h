@@ -141,6 +141,10 @@ struct llama_memory_i {
     virtual void seq_snap_end  (llama_seq_id seq_id) { (void) seq_id; }
     virtual bool set_state_write_pos_cap(llama_pos cap) { (void) cap; return false; }
 
+    // Fail closed unless this memory implementation proves full-prefix coverage
+    // and that removing a suffix is supported without snapshots.
+    virtual bool seq_can_reuse_full_prefix(llama_seq_id, llama_pos) const { return false; }
+
     virtual llama_pos seq_pos_min(llama_seq_id seq_id) const = 0;
     virtual llama_pos seq_pos_max(llama_seq_id seq_id) const = 0;
 

@@ -389,6 +389,7 @@ public:
     ggml_tensor * get_k_storage(int32_t il) const;
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
+    bool seq_has_unique_full_prefix(llama_seq_id seq_id, llama_pos end) const;
 
     // post-prefill pooling (llama-kv-compress.cpp). Rows are [n_embd_gqa] in cache type, for both the standard and the
     // head-major layout. nullptr if the cells of seq_id can be rewritten in place, else the reason they cannot.

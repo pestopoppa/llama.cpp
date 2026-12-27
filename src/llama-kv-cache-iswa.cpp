@@ -47,7 +47,8 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
            llama_memory_t   mem_other,
     const layer_filter_cb & filter,
     const  layer_reuse_cb & reuse,
-    const  layer_share_cb & share) : unified(unified) {
+    const  layer_share_cb & share) : unified(unified),
+        reuse_standard_swa(hparams.swa_type == LLAMA_SWA_TYPE_STANDARD && hparams.n_swa > 0) {
 
     // chain filters
     const layer_filter_cb filter_base = [&](int32_t il) {
@@ -185,6 +186,13 @@ void llama_kv_cache_iswa::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p
 void llama_kv_cache_iswa::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
     kv_base->seq_div(seq_id, p0, p1, d);
     kv_swa ->seq_div(seq_id, p0, p1, d);
+}
+
+bool llama_kv_cache_iswa::seq_can_reuse_full_prefix(llama_seq_id seq_id, llama_pos end) const {
+    // Both caches are ordinary KV caches with non-failing suffix removal.
+    // Full prefix on both is intentionally stronger than the SWA attention window.
+    return reuse_standard_swa && kv_base->seq_has_unique_full_prefix(seq_id, end) &&
+           kv_swa->seq_has_unique_full_prefix(seq_id, end);
 }
 
 llama_pos llama_kv_cache_iswa::seq_pos_min(llama_seq_id seq_id) const {
