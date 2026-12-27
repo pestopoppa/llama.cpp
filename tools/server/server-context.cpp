@@ -1,4 +1,5 @@
 #include "server-pit.h"
+#include "server-swa-reuse.h"
 #include "server-context.h"
 #include "server-chat.h"
 #include "server-common.h"
@@ -687,6 +688,8 @@ struct server_slot {
     slot_state state = SLOT_STATE_IDLE;
 
     server_prompt prompt;
+    // Only a successful cold prefill can arm this; it is consumed at the next task.
+    llama_tokens swa_cold_prefix;
 
 #ifdef LLAMA_LB7_PROBES
     int64_t lb7p_t_launch_us = 0; // UFH14-LB7.1: when process_single_task launched this slot's current task
@@ -759,6 +762,7 @@ struct server_slot {
     }
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens) {
+        swa_cold_prefix.clear();
         bool res = prompt_cache.load(prompt, tokens, ctx_tgt, ctx_dft, id);
         content_changed();
         if (!res) {
@@ -769,6 +773,7 @@ struct server_slot {
     }
 
     void prompt_clear() {
+        swa_cold_prefix.clear();
         SLT_TRC(*this, "clearing prompt with %zu tokens\n", prompt.tokens.size());
 
         common_context_seq_rm(ctx_tgt, id, -1, -1);
@@ -1436,6 +1441,7 @@ struct server_slot {
         other.n_prompt_tokens_cache     = n_prompt_tokens_cache;
         other.n_prompt_tokens_processed = n_prompt_tokens_processed;
 
+        other.swa_cold_prefix.clear();
         other.prompt = prompt.clone();
         other.content_changed();
         other.init_sampler();
@@ -3419,6 +3425,7 @@ private:
             if (!are_lora_equal(task_loras, slot.lora)) {
                 // if lora has changed, check to see if the cache should be cleared
                 if (lora_should_clear_cache(slot.lora, task_loras)) {
+                    slot.swa_cold_prefix.clear();
                     SLT_TRC(slot, "clearing cache for lora change. %zu loras -> %zu loras\n", slot.lora.size(), task.params.lora.size());
                     slot.prompt.clear();
                     slot.content_changed();
@@ -4937,6 +4944,7 @@ private:
                         }
                     }
                     if (nread == 0) {
+                        slot->swa_cold_prefix.clear();
                         nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, tokens.data(), tokens.size(), &token_count);
                     }
                     if (llama_kv_mirror_is_enabled(ctx_tgt)) {
@@ -5096,6 +5104,7 @@ private:
                         }
                     }
 
+                    slot->swa_cold_prefix.clear();
                     int n_evicted   = 0;
                     int n_beta_set  = 0;
                     const bool l4   = task.slot_action.selector == "uniform_l4";
@@ -5635,6 +5644,7 @@ private:
                     return;
                 }
 
+                slot.swa_cold_prefix.clear();
                 // Shift context
                 int n_keep = slot.task->params.n_keep < 0 ? slot.task->n_tokens() : slot.task->params.n_keep;
 
@@ -6097,6 +6107,7 @@ private:
                                 return;
                             }
 
+                            int n_prefix = 0;
                             if (slot.task->params.cache_prompt) {
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
@@ -6112,6 +6123,10 @@ private:
                                     n_past = std::min(n_past, slot.alora_invocation_start - 1);
                                 }
 
+                                // Checkpoints predate any chunk shifting below and can only
+                                // cover the original common prefix (including the alora bound).
+                                n_prefix = n_past;
+
                                 const auto n_cache_reuse = slot.task->params.n_cache_reuse;
 
                                 const bool can_cache_reuse =
@@ -6125,6 +6140,7 @@ private:
                                 // reuse chunks from the cached prompt by shifting their KV cache in the new position
                                 // (never the cells of an approximate chunk-KV state)
                                 if (can_cache_reuse && n_cache_reuse > 0 && !slot.prompt.approx) {
+                                    slot.swa_cold_prefix.clear();
                                     GGML_ASSERT(!slot.prompt.tokens.has_mtmd);
 
                                     size_t head_c = n_past; // cache
@@ -6187,8 +6203,9 @@ private:
                             // ref: https://github.com/ggml-org/llama.cpp/pull/24110
                             const bool has_new_tokens = (n_past < slot.task->n_tokens());
 
-                            // the largest pos_min required for a checkpoint to be useful
-                            const auto pos_min_thold = std::max(0, pos_next - n_swa - (has_new_tokens ? 0 : 1));
+                            // #30580: SWA needs positions strictly above pos_eval - n_swa.
+                            const llama_pos pos_eval = pos_next - (has_new_tokens ? 0 : 1);
+                            const auto pos_min_thold = std::max(0, n_swa > 0 ? pos_eval - n_swa + 2 : pos_eval);
 
                             if (n_past > 0 && n_past <= slot.prompt.n_tokens()) {
                                 const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
@@ -6240,7 +6257,26 @@ private:
                                     SLT_WRN(slot, "%s\n", st1.str().c_str());
                                 }
 
-                                if (pos_min >= pos_min_thold) {
+                                // The snapshot comes only from a completed cold text prefill.
+                                // Restrict to plain target-only causal iSWA with no context
+                                // shifts, adapters, chunk reuse or shared-prompt mutation.
+                                const llama_pos eval_pos = pos_eval;
+                                const server_swa_reuse_gates reuse_gates = {
+                                    n_swa > 0 && server_swa_reuse_env_enabled(),
+                                    !params_base.ctx_shift,
+                                    !ctx_dft && !spec,
+                                    !mctx && !slot.prompt.tokens.has_mtmd,
+                                    slot.lora.empty(),
+                                    !slot.task->is_parent() && !slot.task->is_child(),
+                                    slot.task->params.n_cache_reuse == 0,
+                                    pos_next == n_past,
+                                    eval_pos > 0,
+                                    server_swa_prefix_matches(slot.swa_cold_prefix, slot.prompt.tokens, input_tokens, (size_t) n_past),
+                                    llama_context_can_reuse_full_prefix(ctx_tgt, slot.id, eval_pos),
+                                };
+                                const bool proven_reuse = server_swa_reuse_allowed(reuse_gates);
+
+                                if (pos_min >= pos_min_thold && !proven_reuse) {
                                     // search for a context checkpoint
                                     const auto it = std::find_if(
                                         slot.prompt.checkpoints.rbegin(),
@@ -6249,7 +6285,7 @@ private:
                                             // guarantee that a checkpoint will result in at least one token being processed [TAG_PROMPT_LOGITS]
                                             SLT_TRC(slot, "checking checkpoint with [%d, %d] against %d...\n", cur.pos_min, cur.pos_max, pos_min_thold);
                                             // workaround for [TAG_CHECKPOINTS_FIX_POS_MIN]
-                                            if (cur.pos_max > pos_next) {
+                                            if (!server_checkpoint_within_prefix(cur.pos_max, pos_next, cur.n_tokens, (int64_t) n_prefix)) {
                                                 return false;
                                             }
                                             return cur.pos_min < pos_min_thold || cur.pos_min == 0;
@@ -6290,10 +6326,10 @@ private:
                             }
 
                             {
-                                // erase any checkpoints with pos_max > pos_next
+                                // #30666: discard checkpoints that cover non-shared tokens
                                 for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end();) {
                                     const auto & cur = *it;
-                                    if (cur.pos_max > pos_next) {
+                                    if (cur.pos_max > pos_next || cur.n_tokens > n_prefix) {
                                         SLT_TRC(slot, "erased invalidated context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_swa = %d, pos_next = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, n_swa, pos_next, (float) cur.size() / 1024 / 1024);
                                         it = slot.prompt.checkpoints.erase(it);
                                     } else {
@@ -6302,6 +6338,8 @@ private:
                                 }
                             }
                         }
+
+                        slot.swa_cold_prefix.clear(); // a proof is single-use, including fallback
 
                         // [TAG_PROMPT_LOGITS]
                         if (n_past == slot.task->n_tokens() && n_past > 0) {
@@ -7508,6 +7546,15 @@ private:
                 // [KPF-15] `checkpoint_at: [-1]` (or the prompt length): the state after the whole prompt exists
                 // only now, after its last chunk is decoded
                 maybe_create_end_checkpoint(slot);
+
+                // Only after successful decode of an entirely cold prompt may its
+                // exact text become provenance for one later reuse attempt.
+                if (slot.n_prompt_tokens_cache == 0 && n_swa > 0 && !params_base.ctx_shift &&
+                    !ctx_dft && !spec && !mctx && slot.lora.empty() &&
+                    !slot.task->is_parent() && !slot.task->is_child() &&
+                    slot.task->params.n_cache_reuse == 0 && !slot.prompt.tokens.has_mtmd) {
+                    slot.swa_cold_prefix = slot.prompt.tokens.get_text_tokens();
+                }
 
                 // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;

@@ -519,6 +519,23 @@ public:
         return -1;
     }
 
+    // Prove that every integer position in [p0, p1) occurs exactly once for this sequence.
+    // This is occupancy only: it does not prove token provenance or safe rollback.
+    bool seq_pos_covers_unique(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
+        if (seq_id < 0 || seq_id >= LLAMA_MAX_SEQ || p0 < 0 || p1 < p0) {
+            return false;
+        }
+        const auto & positions = seq_pos[seq_id];
+        auto it = positions.lower_bound(p0);
+        for (llama_pos p = p0; p < p1; ++p) {
+            if (it == positions.end() || it->first != p || it->second != 1) {
+                return false;
+            }
+            ++it;
+        }
+        return true;
+    }
+
     // the minimum position of sequence seq_id currently present in any of the cells
     // return -1 if the sequence is not present
     llama_pos seq_pos_min(llama_seq_id seq_id) const {

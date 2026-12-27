@@ -1980,6 +1980,14 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
     return layers[ikv].k;
 }
 
+bool llama_kv_cache::seq_has_unique_full_prefix(llama_seq_id seq_id, llama_pos end) const {
+    if (other || seq_id < 0 || (size_t) seq_id >= seq_to_stream.size() || end <= 0) {
+        return false;
+    }
+    const auto & cells = v_cells[seq_to_stream[seq_id]];
+    return !cells.get_has_shift() && cells.seq_pos_covers_unique(seq_id, 0, end);
+}
+
 const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
 

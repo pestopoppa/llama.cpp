@@ -114,6 +114,7 @@ class ServerProcess:
     media_path: str | None = None
     sleep_idle_seconds: int | None = None
     cache_ram: int | None = None
+    override_kv: str | None = None
     no_cache_idle_slots: bool = False
     rng_poskey: str | None = None  # SPEC-RNG.1: --rng-poskey on|off
     slot_fork_min_tokens: int | None = None  # [KPF-11]
@@ -280,6 +281,8 @@ class ServerProcess:
             server_args.extend(["--sleep-idle-seconds", self.sleep_idle_seconds])
         if self.cache_ram is not None:
             server_args.extend(["--cache-ram", self.cache_ram])
+        if self.override_kv:
+            server_args.extend(["--override-kv", self.override_kv])
         if self.prefill_budget_decoding is not None:
             server_args.extend(["--prefill-budget-decoding", self.prefill_budget_decoding])
         if self.prefill_budget_target_ms is not None:

@@ -6536,6 +6536,13 @@ bool llama_memory_set_beta(
     return mem ? mem->set_beta(seq_id, pos, beta) : false;
 }
 
+bool llama_context_can_reuse_full_prefix(const llama_context * ctx, llama_seq_id seq_id, llama_pos end) {
+    if (!ctx || !ctx->get_cparams().causal_attn || !ctx->get_memory()) {
+        return false;
+    }
+    return ctx->get_memory()->seq_can_reuse_full_prefix(seq_id, end);
+}
+
 llama_pos llama_memory_seq_pos_min(
         llama_memory_t mem,
           llama_seq_id seq_id) {
