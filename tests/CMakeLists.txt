@@ -919,6 +919,18 @@ target_compile_features(test-lever-registry PRIVATE cxx_std_17)
 target_link_libraries(test-lever-registry PRIVATE Threads::Threads)
 llama_test(test-lever-registry)
 
+# ASTRA-AUDIT-1-2-FITQ2: Zen 5 FITQ 2.0 NB=2 kernel library (x86_64 only; AVX-512 paths are #if-guarded inside).
+# Not linked into ggml-cpu; only the parity test consumes it.
+if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC)
+    add_library(fitq2-zen5 STATIC ../ggml/src/ggml-cpu/fitq2/fitq2_zen5_nb2.c)  # TU includes fitq2_zen5.c
+    target_include_directories(fitq2-zen5 PUBLIC ../ggml/src/ggml-cpu/fitq2)
+    target_compile_options(fitq2-zen5 PRIVATE -O3 -ffp-contract=off -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vnni -mavx512vbmi)
+    set_target_properties(fitq2-zen5 PROPERTIES C_STANDARD 11 POSITION_INDEPENDENT_CODE ON)
+    llama_build_and_test(test-astra-audit-1-2-fitq2.cpp)
+    target_include_directories(test-astra-audit-1-2-fitq2 PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cpu ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cpu/iqk)
+    target_link_libraries(test-astra-audit-1-2-fitq2 PRIVATE fitq2-zen5)
+endif()
+
 add_executable(test-canonical-matcher test-canonical-matcher.cpp)
 target_compile_features(test-canonical-matcher PRIVATE cxx_std_17)
 target_link_libraries(test-canonical-matcher PRIVATE ggml-base)
