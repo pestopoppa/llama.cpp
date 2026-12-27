@@ -407,3 +407,5 @@ GGML_LEVER(GGML_LEVER_ENV_LLAMA_HIDRAFT_BUDGET, "env_llama_hidraft_budget", "LLA
 GGML_LEVER(GGML_LEVER_ENV_LLAMA_HIDRAFT_RECENT, "env_llama_hidraft_recent", "LLAMA_HIDRAFT_RECENT", 0, "Hybrid", "", "", "[value] HiDraft minimum recent window (default 512)")
 GGML_LEVER(GGML_LEVER_ENV_LLAMA_HIDRAFT_PAGE, "env_llama_hidraft_page", "LLAMA_HIDRAFT_PAGE", 0, "Hybrid", "", "", "[value] HiDraft page size (default 64)")
 GGML_LEVER(GGML_LEVER_ENV_GGML_CPU_IQK_MXFP4_Z1Z2, "env_ggml_cpu_iqk_mxfp4_z1z2", "GGML_CPU_IQK_MXFP4_Z1Z2", 0, "EPYC", "", "", "opt-in (unset = off); Zen 5 0-ULP MXFP4 IQK Z1+Z2 (vpermb LUT, hoisted ny1 up+gate)")
+GGML_LEVER(GGML_LEVER_ENV_GGML_CPU_FA_ROW_PREFETCH, "env_ggml_cpu_fa_row_prefetch", "GGML_CPU_FA_ROW_PREFETCH", 0, "EPYC", "", "", "opt-in (unset = off); full-row K/V software prefetch, bit-exact; works with head-major KV via strides")
+GGML_LEVER(GGML_LEVER_ENV_GGML_CPU_FA_PF_DIST, "env_ggml_cpu_fa_pf_dist", "GGML_CPU_FA_PF_DIST", 0, "EPYC", "", "", "[value] row prefetch distance in KV rows (default 8, 1..256)")

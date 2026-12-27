@@ -16240,6 +16240,33 @@ static void __attribute__((noinline)) opt184_fill(const int kind, const int64_t 
 #define OPT184_KQ(s_, ic_, k_data_) kq_vec_dot(DK, &(s_), 0, (k_data_), 0, Q_q, 0, 1)
 #endif
 
+#if defined(__x86_64__)
+// Full-row K/V software prefetch (hint only, bit-exact). Opt-in: GGML_CPU_FA_ROW_PREFETCH=1 (default 0 = previous behavior).
+// GGML_CPU_FA_PF_DIST = prefetch distance in KV rows (default 8). Uses nb1/nb2/nb3 strides, so head-major KV views work unchanged.
+static bool ggml_cpu_fa_row_prefetch_enabled(void) {
+    static const bool v = [] {
+        const char * e = getenv("GGML_CPU_FA_ROW_PREFETCH");
+        return e != nullptr && *e != '\0' && atoi(e) != 0;
+    }();
+    return v;
+}
+
+static int64_t ggml_cpu_fa_pf_dist(void) {
+    static const int64_t v = [] {
+        const char * e = getenv("GGML_CPU_FA_PF_DIST");
+        const long long d = (e && *e) ? atoll(e) : 8;
+        return (int64_t) (d < 1 ? 8 : d > 256 ? 256 : d);
+    }();
+    return v;
+}
+
+static inline void ggml_cpu_fa_prefetch_row(const char * p, const size_t n) {
+    for (size_t o = 0; o < n; o += 64) {
+        _mm_prefetch(p + o, _MM_HINT_T0);
+    }
+}
+#endif
+
 static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const ggml_compute_params * params,
         ggml_tensor * dst,
@@ -16387,6 +16414,13 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     const size_t k4_row_bytes = ggml_row_size(k->type, DK);
 #endif
 
+#if defined(__x86_64__)
+    const bool   q8_row_pf    = k->type == GGML_TYPE_Q8_0 && !params->use_ref && ggml_cpu_fa_row_prefetch_enabled();
+    const size_t q8_pf_kbytes = ggml_row_size(k->type, DK);
+    const size_t q8_pf_vbytes = ggml_row_size(v->type, DV);
+    const int64_t pf_dist     = ggml_cpu_fa_pf_dist();
+#endif
+
     int ith = params->ith;
 
     for (int ir = ir0; ir < ir1; ++ir) {
@@ -16448,6 +16482,13 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
                     ic += GGML_FA_MASK_RUN - 1;
                     continue;
                 }
+
+#if defined(__x86_64__)
+                if (q8_row_pf && ic + pf_dist < ic_end) {
+                    ggml_cpu_fa_prefetch_row((const char *) k->data + ((ic + pf_dist)*nbk1 + ik2*nbk2 + ik3*nbk3), q8_pf_kbytes);
+                    ggml_cpu_fa_prefetch_row((const char *) v->data + ((ic + pf_dist)*nbv1 + iv2*nbv2 + iv3*nbv3), q8_pf_vbytes);
+                }
+#endif
 
                 const float mv = mp ? slope*GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
                 if (mv == -INFINITY) {
@@ -18132,11 +18173,28 @@ static bool ggml_cpu_try_flash_attn_ext_sparse_topk(
         const bool k_q8  = k->type == GGML_TYPE_Q8_0 && DK % 32 == 0;
         GGML_UNUSED(v_f16); GGML_UNUSED(v_q8); GGML_UNUSED(k_q8);
 
+#if defined(__x86_64__)
+        const bool   sp_row_pf    = ggml_cpu_fa_row_prefetch_enabled();
+        const size_t sp_pf_kbytes = ggml_row_size(k->type, DK);
+        const size_t sp_pf_vbytes = ggml_row_size(v->type, DV);
+#else
+        constexpr bool sp_row_pf = false;
+#endif
+
         for (int64_t tb = t0; tb < t1; tb += FA_SP_BLK) {
             const int64_t tend = std::min<int64_t>(tb + FA_SP_BLK, t1);
             int nv = 0;
             for (int64_t t = tb; t < tend; ++t) {
-                if (t + 4 < tend) {
+#if defined(__x86_64__)
+                if (sp_row_pf && t + 4 < t1) {
+                    const int32_t pic = tk_row[t + 4];
+                    if ((uint32_t) pic < (uint32_t) nek1) {
+                        ggml_cpu_fa_prefetch_row(k_base + (int64_t) pic * nbk1, sp_pf_kbytes);
+                        ggml_cpu_fa_prefetch_row(v_base + (int64_t) pic * nbv1, sp_pf_vbytes);
+                    }
+                }
+#endif
+                if (!sp_row_pf && t + 4 < tend) {
                     const int32_t pic = tk_row[t + 4];
                     __builtin_prefetch(k_base + (int64_t) pic * nbk1, 0, 1);
                     __builtin_prefetch(v_base + (int64_t) pic * nbv1, 0, 1);
@@ -19270,6 +19328,11 @@ static void ggml_fa_gqa_unit(
     float s[GGML_FA_GQA_MAXP], ms[GGML_FA_GQA_MAXP], vs[GGML_FA_GQA_MAXP];
     bool  act[GGML_FA_GQA_MAXP], resc[GGML_FA_GQA_MAXP];
 
+    const bool   q8_row_pf    = k->type == GGML_TYPE_Q8_0 && ggml_cpu_fa_row_prefetch_enabled();
+    const size_t q8_pf_kbytes = ggml_row_size(k->type, DK);
+    const size_t q8_pf_vbytes = ggml_row_size(v->type, DV);
+    const int64_t pf_dist     = ggml_cpu_fa_pf_dist();
+
     for (int64_t ic = ic_start; ic < ic_end; ++ic) {
         if (ic % GGML_FA_MASK_RUN == 0 && ic + GGML_FA_MASK_RUN <= ic_end && pr[0].mp != nullptr) {
             bool all = true;
@@ -19280,6 +19343,10 @@ static void ggml_fa_gqa_unit(
                 ic += GGML_FA_MASK_RUN - 1;
                 continue;
             }
+        }
+        if (q8_row_pf && ic + pf_dist < ic_end) {
+            ggml_cpu_fa_prefetch_row((const char *) k->data + (ic + pf_dist)*nbk1 + ik2*nbk2, q8_pf_kbytes);
+            ggml_cpu_fa_prefetch_row((const char *) v->data + (ic + pf_dist)*nbv1 + ik2*nbv2, q8_pf_vbytes);
         }
         float mv[GGML_FA_GQA_MAXP];
         bool any = false;

@@ -179,6 +179,7 @@ endif ()
 
 llama_build_and_test(test-dflash-dev-select.cpp)
 llama_build_and_test(test-kv-fa-rows-unified.cpp)
+llama_build_and_test(test-cpu-fa-prefetch-headmajor.cpp)
 target_include_directories(test-kv-fa-rows-unified PRIVATE ${PROJECT_SOURCE_DIR}/src)
 llama_build_and_test(test-ngram-simple-index.cpp)
 llama_build_and_test(test-spec-suffix-v5.cpp)
