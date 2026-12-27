@@ -363,3 +363,7 @@ GGML_LEVER(GGML_LEVER_ENV_LLAMA_DTREE_UNIFIED_CHAIN, "env_llama_dtree_unified_ch
 GGML_LEVER(GGML_LEVER_ENV_GGML_CUDA_AK_TF2_G7, "env_ggml_cuda_ak_tf2_g7", "GGML_CUDA_AK_TF2_G7", 0, "MI210", "", "", "opt-in (unset = off); SIGMOID gated RMS norm fusion")
 GGML_LEVER(GGML_LEVER_ENV_GGML_CPU_HC_MIXES_Q8_FUSED, "env_ggml_cpu_hc_mixes_q8_fused", "GGML_CPU_HC_MIXES_Q8_FUSED", 1, "EPYC", "", "", "kill-switch (unset = on); Q8_0 hc_mixes RMS norm fusion")
 GGML_LEVER(GGML_LEVER_ENV_LLAMA_MOER_EXTRACT, "env_llama_moer_extract", "LLAMA_MOER_EXTRACT", 0, "Hybrid", "", "", "[value] router logit extraction mode: 1 or prefill (unset = off)")
+GGML_LEVER(GGML_LEVER_ENV_LLAMA_HIDRAFT_ENABLE, "env_llama_hidraft_enable", "LLAMA_HIDRAFT_ENABLE", 0, "Hybrid", "", "", "Opt in to DFlash2 HiDraft pre-stage config")
+GGML_LEVER(GGML_LEVER_ENV_LLAMA_HIDRAFT_BUDGET, "env_llama_hidraft_budget", "LLAMA_HIDRAFT_BUDGET", 0, "Hybrid", "", "", "[value] HiDraft token budget (default 2048)")
+GGML_LEVER(GGML_LEVER_ENV_LLAMA_HIDRAFT_RECENT, "env_llama_hidraft_recent", "LLAMA_HIDRAFT_RECENT", 0, "Hybrid", "", "", "[value] HiDraft minimum recent window (default 512)")
+GGML_LEVER(GGML_LEVER_ENV_LLAMA_HIDRAFT_PAGE, "env_llama_hidraft_page", "LLAMA_HIDRAFT_PAGE", 0, "Hybrid", "", "", "[value] HiDraft page size (default 64)")

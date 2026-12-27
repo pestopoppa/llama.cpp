@@ -15,6 +15,7 @@
 
 #include "../src/llama-ext.h" // staging API: llama_set_embeddings_nextn / llama_get_embeddings_nextn_ith (used by MTP)
 #include "../src/llama-dflash-select.h"
+#include "../src/llama-hidraft.h"
 #include "dflash-tap-source.h"
 #include "../src/llama-sync-plan.h"
 
@@ -1634,6 +1635,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
         }
         if (is_dflash2) {
+            const auto hidraft = llama_hidraft::config_from_env();
+            if (hidraft.enabled) {
+                LOG_INF("%s: - HiDraft pre-stage config: budget=%d, recent=%d, page=%d, block=%d\n",
+                        __func__, hidraft.budget, hidraft.recent, hidraft.page, hidraft.block);
+            }
             if (const char * env = std::getenv("LLAMA_DFLASH_NP4_NMAX")) {
                 char * end = nullptr;
                 const long cap = std::strtol(env, &end, 10);
