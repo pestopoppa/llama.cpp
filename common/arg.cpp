@@ -1579,6 +1579,37 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_AFTER_GEN").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--checkpoint-gen-interval"}, "N",
+        string_format("create a context checkpoint every N generated tokens on hybrid/recurrent/SWA slots so follow-up turns "
+            "diverging mid-output restore instead of recomputing from prompt end (default: %d, 0 = off)", params.checkpoint_gen_interval),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("checkpoint-gen-interval must be non-negative");
+            }
+            params.checkpoint_gen_interval = value;
+        }
+    ).set_env("LLAMA_ARG_CHECKPOINT_GEN_INTERVAL").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--checkpoint-gen-tail-margin"}, "N",
+        string_format("keep a causal template-stable-end boundary checkpoint at least N tokens before generation end on "
+            "hybrid/recurrent/SWA slots so re-rendered tails still restore (default: %d, 0 = off)", params.checkpoint_gen_tail_margin),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("checkpoint-gen-tail-margin must be non-negative");
+            }
+            params.checkpoint_gen_tail_margin = value;
+        }
+    ).set_env("LLAMA_ARG_CHECKPOINT_GEN_TAIL_MARGIN").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--checkpoint-gen-boundaries"},
+        {"--no-checkpoint-gen-boundaries"},
+        string_format("create context checkpoints at assistant/reasoning/tool boundary markers (</think>, <tool_call>, </tool_call>) "
+            "during generation on hybrid/recurrent/SWA slots (default: %s)", params.checkpoint_gen_boundaries ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.checkpoint_gen_boundaries = value;
+        }
+    ).set_env("LLAMA_ARG_CHECKPOINT_GEN_BOUNDARIES").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--prefill-budget-decoding"}, "N",
         string_format("max prompt tokens added per server iteration while any slot is generating, so decoding slots are not "
             "stalled behind a full n_batch prefill chunk (Sarathi-style chunked prefill). With no slot generating, prompts "

@@ -4,6 +4,7 @@
 #include "server-chat.h"
 #include "server-common.h"
 #include "server-http.h"
+#include "server-gen-ckpt.h"
 #include "server-prefill-order.h"
 #include "server-task.h"
 #include "server-queue.h"
@@ -693,6 +694,7 @@ struct server_slot {
     server_prompt prompt;
     // Only a successful cold prefill can arm this; it is consumed at the next task.
     llama_tokens swa_cold_prefix;
+    server_gen_ckpt_state gen_ckpt;
 
 #ifdef LLAMA_LB7_PROBES
     int64_t lb7p_t_launch_us = 0; // UFH14-LB7.1: when process_single_task launched this slot's current task
@@ -789,6 +791,7 @@ struct server_slot {
         kv_altered = false;
 
         content_changed();
+        gen_ckpt.reset();
     }
 
     std::vector<common_adapter_lora_info> lora;
@@ -916,6 +919,7 @@ struct server_slot {
         mbatch.reset();
 
         chunk_report = nullptr;
+        gen_ckpt.reset();
     }
 
     void init_sampler() const {
@@ -2314,8 +2318,10 @@ private:
         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
 
         if (params_base.n_ctx_checkpoints > 0) {
-            SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
-                    params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
+            SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d, gen_interval = %d, gen_tail_margin = %d, gen_boundaries = %s\n",
+                    params_base.n_ctx_checkpoints, params_base.checkpoint_min_step,
+                    params_base.checkpoint_gen_interval, params_base.checkpoint_gen_tail_margin,
+                    params_base.checkpoint_gen_boundaries ? "on" : "off");
         } else {
             SRV_TRC("%s", "context checkpoints disabled\n");
         }
@@ -4153,6 +4159,37 @@ private:
         return true;
     }
 
+    server_gen_ckpt_config gen_ckpt_config() const {
+        server_gen_ckpt_config cfg;
+        cfg.interval    = params_base.checkpoint_gen_interval;
+        cfg.tail_margin = params_base.checkpoint_gen_tail_margin;
+        cfg.boundaries  = params_base.checkpoint_gen_boundaries;
+        return cfg;
+    }
+
+    std::shared_ptr<const common_prompt_checkpoint> make_checkpoint_obj(
+            server_slot & slot,
+            const int64_t n_tokens_cur,
+            llama_pos     pos_min,
+            llama_pos     pos_max) {
+        auto ckpt = std::make_shared<common_prompt_checkpoint>();
+        auto & cur = *ckpt;
+
+        cur.id_task = slot.task ? slot.task->id : -1;
+
+        // [TAG_CHECKPOINTS_FIX_POS_MIN]
+        // TODO: here we incorrectly deterimne that the saved checkpoint data covers the [pos_min, pos_max] range
+        //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
+        cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
+
+        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        // stash the draft's speculative state with the checkpoint
+        common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+
+        return ckpt;
+    }
+
     // [KPF-CKPT-THINNING-25592] policy view of slot.prompt.checkpoints (same order)
     std::vector<server_ckpt_meta> ckpt_metas(const server_slot & slot) const {
         std::vector<server_ckpt_meta> metas;
@@ -4174,7 +4211,7 @@ private:
     // pinned: [KPF-15] requested through `checkpoint_at`; the erase steps below never evict a pinned checkpoint
     // snapslot: [KPF-64] the n-4 checkpoint copied from rollback snapshot slot 4 (kept by the min-step thinning)
     // retention policy (identity / #28302 supersede / #34101 thinning / capacity): server-ckpt-policy.h
-    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, bool pinned = false, bool snapslot = false) {
+    const common_prompt_checkpoint * create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, bool pinned = false, bool snapslot = false) {
         const int id_task = slot.task->id;
         const bool exact = server_ckpt_state_exact((int) ctx_tgt_seq_rm_type);
 
@@ -4193,14 +4230,16 @@ private:
 
         if (plan.action == SERVER_CKPT_PIN_EXISTS) {
             // a checkpoint already taken at this exact point only needs the pin
-            std::next(slot.prompt.checkpoints.begin(), plan.existing)->pinned = true;
+            auto & existing = *std::next(slot.prompt.checkpoints.begin(), plan.existing);
+            existing.pinned = true;
             SLT_TRC(slot, "pinned existing context checkpoint (n_tokens = %" PRId64 ")\n", nw.n_tokens);
-            return;
+            return &existing;
         }
         if (plan.action == SERVER_CKPT_SKIP) {
             // [KPF-15] a pinned checkpoint (checkpoint_at, or inherited through a fork) already holds this exact state
             SLT_TRC(slot, "context checkpoint at n_tokens = %" PRId64 " already held (pinned)\n", nw.n_tokens);
-            return;
+            return plan.existing >= 0 && (size_t) plan.existing < slot.prompt.checkpoints.size()
+                ? &*std::next(slot.prompt.checkpoints.begin(), plan.existing) : nullptr;
         }
 
         // Optional per-slot admission accounting, including spare capacity and the pending copy.
@@ -4238,7 +4277,7 @@ private:
             bytes.in_flight = common_checkpoint_bytes::add(bytes.in_flight, pending.data_spec.capacity());
             if (!common_checkpoint_admit(byte_budget, bytes, pinned, metas.empty(), snapslot)) {
                 SLT_TRC(slot, "%s", "checkpoint byte budget refused unpinned admission\n");
-                return;
+                return nullptr;
             }
             allocations.observe(pending.data_tgt);
             allocations.observe(pending.data_dft);
@@ -4293,6 +4332,7 @@ private:
                 "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB%s, bytes = %zu)\n",
                 (int) slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints, cur.pos_min,
                 cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024, pinned ? ", pinned" : "", cur.size());
+        return &cur;
     }
 
     // [KPF-15] pinned checkpoint at the end of the prompt, for `checkpoint_at` -1 or == n_tokens
@@ -4374,15 +4414,76 @@ private:
                 n_tokens_ck, pos_max - 4, snapslot_stats.n_copied, snapslot_stats.n_refused, snapslot_stats.n_cut_kept);
     }
 
-    // PFXC-A1: checkpoint the state at the end of a generation so the next request of a tool loop reuses the generated
-    // assistant turn instead of rolling back to the end-4 prompt checkpoint. Only for memories that need checkpoints, and
-    // only when the memory holds exactly the slot's tokens (no pending draft / unaccepted positions).
-    void checkpoint_after_generation(server_slot & slot) {
-        if (!params_base.checkpoint_after_gen || params_base.n_ctx_checkpoints <= 0 || !slot.task ||
-            slot.task->type != SERVER_TASK_TYPE_COMPLETION || slot.task->is_child() || slot.n_decoded <= 0) {
+    // UFH14-A7-GENCKPT: periodic, structural-boundary, and causal template-stable-end checkpoints during generation
+    void checkpoint_during_generation(server_slot & slot, const std::string & added_text) {
+        const auto cfg = gen_ckpt_config();
+        if (!cfg.enabled() || params_base.n_ctx_checkpoints <= 0 || !slot.task ||
+            slot.task->type != SERVER_TASK_TYPE_COMPLETION || slot.task->is_child() || slot.rs_rebuild) {
             return;
         }
         if (!(ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL || ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS || n_swa > 0)) {
+            return;
+        }
+
+        const auto act = slot.gen_ckpt.on_tokens(slot.prompt.n_tokens(), added_text, cfg);
+        if (!act.save_permanent && !act.save_tail_roll) {
+            return;
+        }
+
+        const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+        const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+        if (pos_min < 0 || pos_max + 1 != slot.prompt.n_tokens()) {
+            SLT_DBG(slot, "skip mid-generation checkpoint (pos_min = %d, pos_max = %d, n_tokens = %d)\n",
+                    pos_min, pos_max, slot.prompt.n_tokens());
+            return;
+        }
+
+        std::shared_ptr<const common_prompt_checkpoint> ckpt;
+        if (act.save_permanent) {
+            // the copy shares data_tgt/data_dft with the stored checkpoint: no duplicate state capture
+            if (const auto * stored = create_checkpoint(slot, 0, pos_min, pos_max)) {
+                ckpt = std::make_shared<const common_prompt_checkpoint>(*stored);
+            }
+            SLT_DBG(slot, "UFH14-A7-GENCKPT: saved mid-generation checkpoint at n_tokens = %d (periodic = %d, boundary = %d)\n",
+                    slot.prompt.n_tokens(), (int) act.is_periodic, (int) act.is_boundary);
+        } else if (act.save_tail_roll) {
+            ckpt = make_checkpoint_obj(slot, 0, pos_min, pos_max);
+        }
+
+        if (act.save_tail_roll && ckpt) {
+            slot.gen_ckpt.record_tail_roll(std::move(ckpt));
+        }
+    }
+
+    // PFXC-A1 + UFH14-A7-GENCKPT: promote any causal template-stable-end boundary checkpoint and checkpoint the
+    // end-of-generation state so follow-up turns reuse the generated assistant output instead of rolling back to prompt-end - 4.
+    void checkpoint_after_generation(server_slot & slot) {
+        auto reset_guard = [&]() { slot.gen_ckpt.reset(); };
+        if ((!params_base.checkpoint_after_gen && params_base.checkpoint_gen_tail_margin <= 0) ||
+            params_base.n_ctx_checkpoints <= 0 || !slot.task ||
+            slot.task->type != SERVER_TASK_TYPE_COMPLETION || slot.task->is_child() || slot.n_decoded <= 0) {
+            reset_guard();
+            return;
+        }
+        if (!(ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL || ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS || n_swa > 0)) {
+            reset_guard();
+            return;
+        }
+
+        // UFH14-A7-GENCKPT: promote causal template-stable-end checkpoint before the trailing template tokens
+        if (params_base.checkpoint_gen_tail_margin > 0) {
+            auto tse = slot.gen_ckpt.finalize_template_stable_end(
+                    slot.prompt.n_tokens(), params_base.checkpoint_gen_tail_margin);
+            if (tse) {
+                const int64_t tse_tokens = tse->n_tokens;
+                server_gen_ckpt_insert_sorted(slot.prompt.checkpoints, std::move(tse), params_base.n_ctx_checkpoints);
+                SLT_DBG(slot, "UFH14-A7-GENCKPT: promoted template-stable-end checkpoint at n_tokens = %" PRId64 " (end = %d)\n",
+                        tse_tokens, slot.prompt.n_tokens());
+            }
+        }
+        reset_guard();
+
+        if (!params_base.checkpoint_after_gen) {
             return;
         }
         const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
@@ -7895,6 +7996,7 @@ private:
 
                 // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;
+                slot.gen_ckpt.begin_generation(slot.prompt.n_tokens(), gen_ckpt_config());
 
                 if (slot.can_speculate()) {
                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
@@ -7962,6 +8064,8 @@ private:
 
                 return;
             }
+
+            checkpoint_during_generation(slot, result.text_to_send);
 
             slot.print_timings_tg();
         });
@@ -8342,12 +8446,16 @@ private:
                 server_context_impl & ctx;
                 ~stream_batch_guard() { ctx.flush_stream_pending(); ctx.stream_batching = false; }
             } stream_guard{*this};
+            std::string gen_ckpt_round_text;
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;
 
                 result.tok          = ids[i];
                 result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
                 result.prob         = 1.0f; // overwritten below when n_probs > 0 and a capture is available
+                if (params_base.checkpoint_gen_boundaries && i + 1 < ids.size()) {
+                    gen_ckpt_round_text.append(result.text_to_send);
+                }
 
                 // SPEC-PIT.1 diag: PIT masses from the target post-chain dist that verified this token
                 if (pit_diag) {
@@ -8429,6 +8537,7 @@ private:
             }
 
             trim_memory();
+            checkpoint_during_generation(slot, gen_ckpt_round_text);
 
             slot.print_timings_tg();
 

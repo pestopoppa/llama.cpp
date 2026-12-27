@@ -16,6 +16,7 @@ add_library(${TARGET} STATIC
     server-context.cpp
     server-context.h
     server-pit.h
+    server-gen-ckpt.h
     server-prefill-order.h
     server-staged-disk.hpp
     server-stream.cpp
