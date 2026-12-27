@@ -1507,6 +1507,10 @@ struct ggml_cuda_fattn_asm_mask_cache {
     int64_t      len    = 0;        // effective KV length L (the -INF tail beyond it is KV padding)
 };
 
+// [V141-CAPTURE-SAFE] cross-stream wait that never overlaps another thread's HIP graph capture (error 905); defined in
+// ggml-cuda.cu. Direct cudaStreamWaitEvent on CUDA builds and on the thread that is itself capturing.
+cudaError_t ggml_cuda_stream_wait_event_capture_safe(cudaStream_t stream, cudaEvent_t event, unsigned int flags = 0);
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;

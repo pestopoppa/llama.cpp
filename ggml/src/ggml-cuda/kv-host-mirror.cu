@@ -290,7 +290,7 @@ static uint64_t kvm_copy_async(ggml_kv_mirror_dev_t dev, const ggml_kv_mirror_fr
     // order the side stream after everything already queued on the backend stream (the step's graph launch and
     // its output copies). This is issued from the host after the launch returned, never inside a capture.
     CUDA_CHECK(cudaEventRecord(dev->ev_main[slot], kvm_main_stream(dev)));
-    CUDA_CHECK(cudaStreamWaitEvent(dev->side, dev->ev_main[slot], 0));
+    CUDA_CHECK(ggml_cuda_stream_wait_event_capture_safe(dev->side, dev->ev_main[slot], 0));
 
     if (!kfr.empty()) {
         const unsigned bpf = kvm_umbp::blocks_per_fragment_for(kmax);
@@ -378,7 +378,7 @@ static void kvm_backend_wait(ggml_kv_mirror_dev_t dev, uint64_t t) {
     }
     ggml_cuda_set_device(dev->device);
     // issued from the host before the next graph launch, so it is not part of any capture
-    CUDA_CHECK(cudaStreamWaitEvent(kvm_main_stream(dev), dev->ev_done[slot], 0));
+    CUDA_CHECK(ggml_cuda_stream_wait_event_capture_safe(kvm_main_stream(dev), dev->ev_done[slot], 0));
 }
 
 static const ggml_kv_mirror_ops kvm_ops = {
