@@ -3307,6 +3307,65 @@ ggml_tensor * llm_graph_context::build_pos_bias(ggml_tensor * pos_bucket, ggml_t
     return pos_bias;
 }
 
+// ---- SealKV BMS (LLAMA_KV_SEALKV_BMS=1): live CPU causal block-mean subtraction, scoring path ----
+// k_hat[j] = fp16(mu_b) + dequant_q4_0(quant_q4_0(k[j] - fp16(mu_b))) for rows of COMPLETE blocks only (else 0).
+// kq_hat is used for (key j, query i) only when block(j) is complete at i: (b+1)*B-1 <= i (no future leakage);
+// otherwise the exact raw score is used (unsealed tail stays raw). Valid for a single fresh ubatch (positions == rows).
+static void llama_sealkv_khat_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    const ggml_tensor * k = dst->src[0]; // [d, nh, nt] F32
+    const int64_t B = (int64_t)(intptr_t) ud;
+    const int64_t d = k->ne[0], nh = k->ne[1], nt = k->ne[2];
+    const int64_t nb = nt / B;
+    const auto * tr = ggml_get_type_traits(GGML_TYPE_Q4_0);
+    std::vector<float> mu(d), res(d), tmp(d);
+    std::vector<uint8_t> q(ggml_row_size(GGML_TYPE_Q4_0, d));
+    for (int64_t w = ith; w < nh*nb; w += nth) {
+        const int64_t h = w / nb, b = w % nb;
+        for (int64_t c = 0; c < d; ++c) {
+            double sum = 0;
+            for (int64_t t = 0; t < B; ++t) {
+                sum += *(const float *)((const char *) k->data + c*k->nb[0] + h*k->nb[1] + (b*B+t)*k->nb[2]);
+            }
+            mu[c] = ggml_fp16_to_fp32(ggml_fp32_to_fp16((float)(sum / B)));
+        }
+        for (int64_t t = 0; t < B; ++t) {
+            const int64_t j = b*B + t;
+            for (int64_t c = 0; c < d; ++c) {
+                res[c] = *(const float *)((const char *) k->data + c*k->nb[0] + h*k->nb[1] + j*k->nb[2]) - mu[c];
+            }
+            tr->from_float_ref(res.data(), q.data(), d);
+            tr->to_float(q.data(), tmp.data(), d);
+            float * o = (float *)((char *) dst->data + h*dst->nb[2] + j*dst->nb[1]);
+            for (int64_t c = 0; c < d; ++c) o[c] = tmp[c] + mu[c];
+        }
+    }
+    // zero rows of the incomplete tail block
+    for (int64_t h = ith; h < nh; h += nth) {
+        for (int64_t j = nb*B; j < dst->ne[1]; ++j) {
+            memset((char *) dst->data + h*dst->nb[2] + j*dst->nb[1], 0, d*sizeof(float));
+        }
+    }
+}
+
+static void llama_sealkv_sel_op(ggml_tensor * dst, const ggml_tensor * raw, const ggml_tensor * hat, int ith, int nth, void * ud) {
+    const int64_t B = (int64_t)(intptr_t) ud;
+    for (int64_t r = ith; r < raw->ne[1]*raw->ne[2]; r += nth) {
+        const int64_t i = r % raw->ne[1], h = r / raw->ne[1];
+        for (int64_t j = 0; j < raw->ne[0]; ++j) {
+            const bool sealed = ((j / B) + 1)*B - 1 <= i;
+            const ggml_tensor * s = sealed ? hat : raw;
+            *(float *)((char *) dst->data + j*dst->nb[0] + i*dst->nb[1] + h*dst->nb[2]) =
+                *(const float *)((const char *) s->data + j*s->nb[0] + i*s->nb[1] + h*s->nb[2]);
+        }
+    }
+}
+
+static int64_t llama_sealkv_block() {
+    int64_t B = 32;
+    if (const char * e = std::getenv("LLAMA_KV_SEALKV_BLOCK")) { const long v = std::atol(e); if (v > 0) B = v; }
+    return B;
+}
+
 ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * q,
          ggml_tensor * k,
@@ -3414,9 +3473,39 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         ggml_tensor * kq = ggml_mul_mat(ctx0, k, q);
         cb(kq, "kq", il);
 
+        // SealKV BMS live scoring (CPU, FA off, single fresh ubatch)
+        const bool bms_on = bms_k_cur && std::getenv("LLAMA_KV_SEALKV_BMS") && std::atoi(std::getenv("LLAMA_KV_SEALKV_BMS")) != 0;
+        if (bms_on) {
+            ggml_tensor * kc = bms_k_cur;
+            const int64_t B  = llama_sealkv_block();
+            const int64_t nt = kc->ne[2];
+            const bool ok = n_stream == 1 && ubatch.n_seqs_unq <= 1 && kc->type == GGML_TYPE_F32 && kc->ne[3] == 1 &&
+                    kc->ne[0] % 32 == 0 && nt >= B && kq->ne[0] >= nt && kq->ne[1] == nt && ubatch.pos && ubatch.pos[0] == 0 &&
+                    !kq_b && !sinks && v_mla == nullptr;
+            if (ok) {
+                static std::atomic<bool> once{false};
+                if (!once.exchange(true)) {
+                    LLAMA_LOG_WARN("%s: SealKV BMS ACTIVE (block=%lld, non-FA CPU path, in-ubatch reconstruction)\n", __func__, (long long) B);
+                }
+                ggml_tensor * hat_in[1] = { kc };
+                ggml_tensor * k_hat = ggml_custom_4d(ctx0, GGML_TYPE_F32, kc->ne[0], nt, kc->ne[1], 1, hat_in, 1,
+                        llama_sealkv_khat_op, GGML_N_TASKS_MAX, (void *)(intptr_t) B);
+                ggml_tensor * k_raw = ggml_cont(ctx0, ggml_permute(ctx0, kc, 0, 2, 1, 3));
+                ggml_tensor * qq = q;
+                ggml_tensor * s_raw = ggml_mul_mat(ctx0, k_raw, qq);
+                ggml_tensor * s_hat = ggml_mul_mat(ctx0, k_hat, qq);
+                ggml_mul_mat_set_prec(s_raw, GGML_PREC_F32);
+                ggml_mul_mat_set_prec(s_hat, GGML_PREC_F32);
+                ggml_tensor * sel = ggml_map_custom2(ctx0, s_raw, s_hat, llama_sealkv_sel_op, GGML_N_TASKS_MAX, (void *)(intptr_t) B);
+                const int64_t pad = kq->ne[0] - nt;
+                kq = pad > 0 ? ggml_pad(ctx0, sel, (int) pad, 0, 0, 0) : sel;
+                cb(kq, "kq_sealkv", il);
+            }
+        }
+
         // note: this op tends to require high floating point range
         //       while for some models F16 is enough, for others it is not, so we default to F32 here
-        ggml_mul_mat_set_prec(kq, GGML_PREC_F32);
+        if (kq->op == GGML_OP_MUL_MAT) { ggml_mul_mat_set_prec(kq, GGML_PREC_F32); }
 
         if (arch == LLM_ARCH_GROK) {
             // need to do the following:
@@ -3724,7 +3813,9 @@ ggml_tensor * llm_graph_context::build_attn(
     fa_rows_used     = &inp->kv_rows_used;
     fa_sparse_topk   = lsa_topk_3d;
     fa_sparse_mask   = lsa_mask_orig;
+    bms_k_cur = k_cur;
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, kq_scale, il);
+    bms_k_cur = nullptr;
     fa_rows_key      = 0;
     fa_rows_used     = nullptr;
     fa_sparse_topk   = nullptr;
@@ -4155,7 +4246,9 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
 
+    bms_k_cur = k_cur;
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, kq_scale, il);
+    bms_k_cur = nullptr;
     cb(cur, "kqv_out", il);
 
     if (v_rot) {
