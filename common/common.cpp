@@ -2227,6 +2227,7 @@ void common_prompt_checkpoint::clear() {
     n_tokens = 0;
 
     pinned = false;
+    snapslot = false;
 
     pos_min = 0;
     pos_max = 0;

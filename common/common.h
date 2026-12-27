@@ -1219,6 +1219,8 @@ struct common_state_data {
     const uint8_t * data() const { return buf.get(); }
 
     size_t size()  const { return n; }
+    size_t capacity() const { return cap; }
+    std::weak_ptr<uint8_t[]> allocation() const { return buf; }
     bool   empty() const { return n == 0; }
 
     const uint8_t & operator[](size_t i) const { return buf.get()[i]; }
@@ -1272,6 +1274,8 @@ struct common_prompt_checkpoint {
     // [KPF-15] requested through the `checkpoint_at` request field: never evicted by the capacity or
     // min-step erase loops (only invalidation, pos_max > pos_next, removes it)
     bool pinned = false;
+
+    bool snapslot = false; // keep the n-4 rollback checkpoint during min-step thinning
 
     size_t size() const;
 

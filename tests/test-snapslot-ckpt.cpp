@@ -128,8 +128,18 @@ int main(int argc, char ** argv) {
             text += "In the beginning the recurrent state was a summary of everything that came before it, and the "
                     "checkpoint had to be taken four tokens before the end of the prompt. ";
         }
-        std::vector<llama_token> prompt = common_tokenize(ctx_cut, text, true);
-        const std::vector<llama_token> cont = common_tokenize(ctx_cut, " The snapshot slot holds that state already, so no cut is needed.", false);
+        std::vector<llama_token> prompt;
+        std::vector<llama_token> cont;
+        if (llama_vocab_type(vocab) == LLAMA_VOCAB_TYPE_NONE) {
+            // Synthetic fixtures have token IDs but no tokenizer.
+            prompt.resize(cs.reps * 16);
+            cont.resize(16);
+            for (size_t i = 0; i < prompt.size(); ++i) { prompt[i] = (i * 7 + 3) % n_vocab; }
+            for (size_t i = 0; i < cont.size(); ++i) { cont[i] = (i * 11 + 5) % n_vocab; }
+        } else {
+            prompt = common_tokenize(ctx_cut, text, true);
+            cont = common_tokenize(ctx_cut, " The snapshot slot holds that state already, so no cut is needed.", false);
+        }
         const int N = (int) prompt.size();
         std::vector<llama_token> all = prompt;
         all.insert(all.end(), cont.begin(), cont.end());
