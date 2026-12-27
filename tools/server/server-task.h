@@ -3,6 +3,8 @@
 #include "common.h"
 #include "llama.h"
 
+#include <memory>
+#include <atomic>
 #include <string>
 #include <unordered_set>
 #include <list>
@@ -209,6 +211,10 @@ struct server_task {
         int id_slot;
         std::string filename;
         std::string filepath;
+
+        // used by SERVER_TASK_TYPE_SLOT_SAVE / RESTORE: opt-in staged disk persistence (server-staged-disk.hpp)
+        bool staged = false;
+        std::shared_ptr<std::atomic<bool>> cancel; // set when the client disconnects
 
         // used by SERVER_TASK_TYPE_SLOT_COMPACT (Expected Attention KV compaction)
         float keep_ratio       = 0.5f;  // fraction of KV entries to KEEP

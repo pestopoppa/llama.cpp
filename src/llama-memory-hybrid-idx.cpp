@@ -477,7 +477,9 @@ void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id se
     llama_memory_hybrid::state_write(io, seq_id, flags);
 
     // [TAG_HYBRID_IDX_STATE] the indexer section goes last, so it is a pure suffix: an old reader stops early instead of misparsing it
-    // The indexer mirrors the attention cache, so it uses the same PARTIAL_ONLY gate.
+    // The indexer mirrors the context-sized attention cache, not a separate 8K raw-key ring.
+    // PARTIAL_ONLY omits both: restore requires their live prefix cells to remain intact.
+    // Full state includes indexer keys; derived pooled idxk rows are invalidated on read.
     if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
         if (mem_idx) {
             mem_idx->state_write(io, seq_id, flags);
