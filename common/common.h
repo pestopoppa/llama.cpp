@@ -707,6 +707,9 @@ struct common_params {
     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
     int32_t checkpoint_min_step = 1024;  // minimum spacing between context checkpoints (PFXC-A1: 8192 -> 1024 for agentic tool loops)
     bool    checkpoint_after_gen = true; // PFXC-A1: checkpoint the slot state at the end of each generation (hybrid/recurrent/SWA)
+    int32_t checkpoint_gen_interval    = 0;     // UFH14-A7-GENCKPT: periodic context checkpoint every N generated tokens (0 = off)
+    int32_t checkpoint_gen_tail_margin = 0;     // UFH14-A7-GENCKPT: causal template-stable-end rolling boundary margin in tokens (0 = off)
+    bool    checkpoint_gen_boundaries  = false; // UFH14-A7-GENCKPT: checkpoint at assistant/reasoning/tool boundary tags during generation
     int32_t prefill_budget_decoding  = 0; // max prompt tokens per server iteration while any slot is generating (0 = off: fill up to n_batch)
     int32_t prefill_budget_target_ms = 0; // adaptive prefill budget: size it so an iteration with decoding slots takes about this long (0 = off)
     bool    prefill_order_srpf       = false; // fill pending prompts shortest-remaining first instead of by slot index
