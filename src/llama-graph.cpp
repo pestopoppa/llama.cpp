@@ -4,6 +4,7 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-topr.h"
 #include "llama-seqmoe-pool.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
@@ -2980,7 +2981,44 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         return experts;
     };
 
-    ggml_tensor * experts = cache.slots == nullptr ?
+    // MOE-TOPR probe (see llama-moe-topr.h): only layers prepared by the model graph are affected
+    const auto & topr = llama_moe_topr::get_config();
+    ggml_tensor * topr_up_low = topr.on && arch == LLM_ARCH_QWEN35MOE && up_exps ? llama_moe_topr::get(up_exps, topr.low) : nullptr;
+    ggml_tensor * topr_experts = nullptr; // already weighted
+
+    if (topr_up_low) {
+        GGML_ASSERT(all_backends_are_cpu && "moe-topr is CPU-only");
+        GGML_ASSERT(cache.slots == nullptr && gate_exps && !gate_up_exps && !down_exps_b && !weight_before_ffn);
+
+        ggml_tensor * const up = up_exps, * const gate = gate_exps, * const down = down_exps;
+        auto run = [&](ggml_type type, ggml_tensor * w) {
+            up_exps   = llama_moe_topr::get(up,   type);
+            gate_exps = llama_moe_topr::get(gate, type);
+            down_exps = llama_moe_topr::get(down, type);
+            GGML_ASSERT(up_exps && gate_exps && down_exps);
+            ggml_tensor * out = ggml_mul(ctx0, build_experts(cur, selected_experts, nullptr, true), w);
+            up_exps = up; gate_exps = gate; down_exps = down;
+            return out;
+        };
+
+        if (topr.r == 0) {
+            topr_experts = run(topr.low, weights);
+        } else if (topr.r >= n_expert_used) {
+            topr_experts = run(topr.high, weights);
+        } else {
+            ggml_tensor * split = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, weights->ne[1], weights->ne[2], 2,
+                    &weights, 1, llama_moe_topr::split_op, 1, nullptr);
+            ggml_tensor * w_high = ggml_view_3d(ctx0, split, 1, weights->ne[1], weights->ne[2], split->nb[1], split->nb[2], 0);
+            ggml_tensor * w_low  = ggml_view_3d(ctx0, split, 1, weights->ne[1], weights->ne[2], split->nb[1], split->nb[2], split->nb[3]);
+            cb(w_high, "ffn_moe_weights_high", il);
+            cb(w_low,  "ffn_moe_weights_low",  il);
+            ggml_tensor * low  = run(topr.low,  w_low);
+            ggml_tensor * high = run(topr.high, w_high);
+            topr_experts = ggml_add(ctx0, low, high); // per route, before the route sum
+        }
+    }
+
+    ggml_tensor * experts = topr_experts ? topr_experts : cache.slots == nullptr ?
         build_experts(cur, selected_experts, nullptr, true) :
         moe_cache->build_experts(*this, cache, cur, selected_experts,
                 [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
@@ -2996,7 +3034,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(experts, "ffn_moe_down_biased", il);
     }
 
-    if (!weight_before_ffn) {
+    if (!weight_before_ffn && !topr_experts) {
         experts = ggml_mul(ctx0, experts, weights);
         cb(experts, "ffn_moe_weighted", il);
     }

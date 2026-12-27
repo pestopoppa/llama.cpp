@@ -411,3 +411,8 @@ GGML_LEVER(GGML_LEVER_ENV_GGML_CPU_FA_ROW_PREFETCH, "env_ggml_cpu_fa_row_prefetc
 GGML_LEVER(GGML_LEVER_ENV_GGML_CPU_FA_PF_DIST, "env_ggml_cpu_fa_pf_dist", "GGML_CPU_FA_PF_DIST", 0, "EPYC", "", "", "[value] row prefetch distance in KV rows (default 8, 1..256)")
 GGML_LEVER(GGML_LEVER_ENV_LLAMA_KV_SEALKV_BMS, "env_llama_kv_sealkv_bms", "LLAMA_KV_SEALKV_BMS", 0, "EPYC", "", "", "SealKV block-mean subtraction reference cache (unset = off)")
 GGML_LEVER(GGML_LEVER_ENV_LLAMA_KV_SEALKV_BLOCK, "env_llama_kv_sealkv_block", "LLAMA_KV_SEALKV_BLOCK", 0, "EPYC", "", "", "[value] SealKV block size in tokens (unset = 32)")
+GGML_LEVER(GGML_LEVER_ENV_LLAMA_MOE_TOPR_PROBE, "env_llama_moe_topr_probe", "LLAMA_MOE_TOPR_PROBE", 0, "CPU", "", "", "opt-in (unset = off)")
+GGML_LEVER(GGML_LEVER_ENV_LLAMA_MOE_TOPR_R, "env_llama_moe_topr_r", "LLAMA_MOE_TOPR_R", 0, "CPU", "", "", "[value] route count (default 0, negative selects threshold mode)")
+GGML_LEVER(GGML_LEVER_ENV_LLAMA_MOE_TOPR_THRESH, "env_llama_moe_topr_thresh", "LLAMA_MOE_TOPR_THRESH", 0, "CPU", "", "", "[value] routing threshold (default 0.15)")
+GGML_LEVER(GGML_LEVER_ENV_LLAMA_MOE_TOPR_HIGH, "env_llama_moe_topr_high", "LLAMA_MOE_TOPR_HIGH", 0, "CPU", "", "", "[value] high precision type (q8_0 or q4_k)")
+GGML_LEVER(GGML_LEVER_ENV_LLAMA_MOE_TOPR_LOW, "env_llama_moe_topr_low", "LLAMA_MOE_TOPR_LOW", 0, "CPU", "", "", "[value] low precision type (q2_k or q8_0)")
