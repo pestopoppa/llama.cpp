@@ -919,6 +919,12 @@ target_compile_features(test-lever-registry PRIVATE cxx_std_17)
 target_link_libraries(test-lever-registry PRIVATE Threads::Threads)
 llama_test(test-lever-registry)
 
+add_executable(test-q4k-hessian-scale-refit test-q4k-hessian-scale-refit.cpp)
+target_include_directories(test-q4k-hessian-scale-refit PRIVATE ../src ../ggml/src)
+target_compile_features(test-q4k-hessian-scale-refit PRIVATE cxx_std_17)
+target_link_libraries(test-q4k-hessian-scale-refit PRIVATE ggml-base)
+llama_test(test-q4k-hessian-scale-refit)
+
 add_executable(test-canonical-matcher test-canonical-matcher.cpp)
 target_compile_features(test-canonical-matcher PRIVATE cxx_std_17)
 target_link_libraries(test-canonical-matcher PRIVATE ggml-base)
