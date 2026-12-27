@@ -110,8 +110,8 @@ int main(int argc, char ** argv) {
         }
         const std::string path = argc == 2 ? argv[1] :
             "test-lever-registry-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".json";
-        CHECK(ggml_lever_registry_count() == 396);
-        CHECK(sizeof(table) / sizeof(table[0]) == 396);
+        CHECK(ggml_lever_registry_count() == 400);
+        CHECK(sizeof(table) / sizeof(table[0]) == 400);
         {
             std::set<std::string> envs;
             for (const metadata & item : table) {
@@ -146,6 +146,19 @@ int main(int argc, char ** argv) {
             CHECK(std::string(m.legacy) == v.legacy);
             CHECK(m.default_on == v.on);
             CHECK(std::string(m.substrate) == v.substrate);
+        }
+        const struct { ggml_lever_id id; const char * key; const char * legacy; } hidraft[] = {
+            {GGML_LEVER_ENV_LLAMA_HIDRAFT_ENABLE, "env_llama_hidraft_enable", "LLAMA_HIDRAFT_ENABLE"},
+            {GGML_LEVER_ENV_LLAMA_HIDRAFT_BUDGET, "env_llama_hidraft_budget", "LLAMA_HIDRAFT_BUDGET"},
+            {GGML_LEVER_ENV_LLAMA_HIDRAFT_RECENT, "env_llama_hidraft_recent", "LLAMA_HIDRAFT_RECENT"},
+            {GGML_LEVER_ENV_LLAMA_HIDRAFT_PAGE, "env_llama_hidraft_page", "LLAMA_HIDRAFT_PAGE"},
+        };
+        for (const auto & v : hidraft) {
+            const metadata & m = table[v.id];
+            CHECK(m.id == v.id);
+            CHECK(std::string(m.key) == v.key && std::string(ggml_lever_key(v.id)) == v.key);
+            CHECK(std::string(m.legacy) == v.legacy);
+            CHECK(!m.default_on && std::string(m.substrate) == "Hybrid");
         }
         // Stage 4a IDs stay stable; v13.1 families append.
         CHECK(GGML_LEVER_H3_SLOT_UBATCH_MERGE == 22 && GGML_LEVER_G8_EXL3_TRANSFORM_FOLD == 23 && GGML_LEVER_C5_QSA_ELIDE_ASYM == 31);

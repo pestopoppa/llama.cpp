@@ -950,3 +950,7 @@ target_sources(test-muse-glimmer-phasea PRIVATE test-muse-glimmer-phasea-vision.
 
 # V141 clean-room E4M3FN bitwise codec (pure CPU, header-only; no HIP needed)
 llama_build_and_test(test-e4m3fn-bitwise.cpp)
+add_executable(test-hidraft test-hidraft.cpp)
+target_include_directories(test-hidraft PRIVATE ../src)
+target_compile_features(test-hidraft PRIVATE cxx_std_17)
+llama_test(test-hidraft)
