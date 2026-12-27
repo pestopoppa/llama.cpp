@@ -110,14 +110,18 @@ int main(int argc, char ** argv) {
         }
         const std::string path = argc == 2 ? argv[1] :
             "test-lever-registry-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".json";
-        CHECK(ggml_lever_registry_count() == 358);
-        CHECK(sizeof(table) / sizeof(table[0]) == 358);
+        CHECK(ggml_lever_registry_count() == 359);
+        CHECK(sizeof(table) / sizeof(table[0]) == 359);
         {
             std::set<std::string> envs;
             for (const metadata & item : table) {
                 CHECK(!*item.legacy || envs.insert(item.legacy).second); // one lever per legacy env
             }
         }
+        const auto & pagemean = table[GGML_LEVER_ENV_GGML_KV_SEMANTIC_INT4_PAGEMEAN];
+        CHECK(std::string(pagemean.key) == "env_ggml_kv_semantic_int4_pagemean");
+        CHECK(std::string(pagemean.legacy) == "GGML_KV_SEMANTIC_INT4_PAGEMEAN");
+        CHECK(!pagemean.default_on && std::string(pagemean.substrate) == "Hybrid");
         // b50185a54 effective defaults (ZERO silent flips): unset legacy env == default_on.
         const struct { ggml_lever_id id; const char * key; const char * legacy; bool on; const char * substrate; } v13p1[] = {
             {GGML_LEVER_C4_NOHUGEPAGE_NUMA,         "c4_nohugepage_numa",         "GGML_NOHUGEPAGE",         true,  "EPYC"},
