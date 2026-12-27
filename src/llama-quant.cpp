@@ -2,6 +2,7 @@
 #include "llama-model.h"
 #include "llama-model-loader.h"
 #include "llama-ext.h"
+#include "llama-q4k-hessian-refit.h"
 
 #include <algorithm>
 #include <cmath>
@@ -793,10 +794,26 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs, const llama_mod
 // quantization implementation
 //
 
-static size_t llama_tensor_quantize_impl(enum ggml_type new_type, const float * f32_data, void * new_data, const int64_t chunk_size, int64_t nrows, int64_t n_per_row, const float * imatrix, std::vector<std::thread> & workers, const int nthread) {
+static size_t llama_tensor_quantize_impl(enum ggml_type new_type, const float * f32_data, void * new_data, const int64_t chunk_size, int64_t nrows, int64_t n_per_row, const float * imatrix, const float * hessian, bool q4k_refit, std::vector<std::thread> & workers, const int nthread) {
+    const auto quantize = [&](int64_t first_row, int64_t count) {
+        if (q4k_refit && (hessian || imatrix)) {
+            const int64_t blocks_per_row = n_per_row / QK_K;
+            auto * blocks = static_cast<block_q4_K *>(new_data) + first_row * blocks_per_row;
+            for (int64_t row = first_row; row < first_row + count; ++row, blocks += blocks_per_row) {
+                if (hessian) {
+                    refit_row_q4_K_hessian(f32_data + row * n_per_row, hessian, n_per_row, blocks);
+                } else {
+                    refit_row_q4_K_imatrix(f32_data + row * n_per_row, imatrix, n_per_row, blocks);
+                }
+            }
+            return count * ggml_row_size(new_type, n_per_row);
+        }
+        return ggml_quantize_chunk(new_type, f32_data, new_data, first_row * n_per_row, count, n_per_row, imatrix);
+    };
+
     if (nthread < 2) {
         // single-thread
-        size_t new_size = ggml_quantize_chunk(new_type, f32_data, new_data, 0, nrows, n_per_row, imatrix);
+        size_t new_size = quantize(0, nrows);
         if (!ggml_validate_row_data(new_type, new_data, new_size)) {
             throw std::runtime_error("quantized data validation failed");
         }
@@ -807,8 +824,8 @@ static size_t llama_tensor_quantize_impl(enum ggml_type new_type, const float * 
     int64_t counter = 0;
     size_t new_size = 0;
     bool valid = true;
-    auto compute = [&mutex, &counter, &new_size, &valid, new_type, f32_data, new_data, chunk_size,
-            nrows, n_per_row, imatrix]() {
+    auto compute = [&mutex, &counter, &new_size, &valid, &quantize, new_type, new_data, chunk_size,
+            nrows, n_per_row]() {
         const int64_t nrows_per_chunk = chunk_size / n_per_row;
         size_t local_size = 0;
         while (true) {
@@ -822,7 +839,7 @@ static size_t llama_tensor_quantize_impl(enum ggml_type new_type, const float * 
             }
             lock.unlock();
             const int64_t this_nrow = std::min(nrows - first_row, nrows_per_chunk);
-            size_t this_size = ggml_quantize_chunk(new_type, f32_data, new_data, first_row * n_per_row, this_nrow, n_per_row, imatrix);
+            size_t this_size = quantize(first_row, this_nrow);
             local_size += this_size;
 
             // validate the quantized data
@@ -1266,14 +1283,20 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
             } else {
                 const int64_t nelements = ggml_nelements(tensor);
 
+                const bool q4k_refit = params->q4k_hessian_refit && new_type == GGML_TYPE_Q4_K;
                 const float * imatrix = nullptr;
+                const float * hessian = nullptr;
                 if (imatrix_data) {
                     auto it = imatrix_data->find(tm.remapped_imatrix_name);
                     if (it == imatrix_data->end()) {
                         LLAMA_LOG_INFO("\n====== %s: did not find weights for %s\n", __func__, tensor->name);
                     } else {
-                        if (it->second.size() == (size_t)tensor->ne[0]*tensor->ne[2]) {
+                        const size_t diagonal_size = size_t(tensor->ne[0]) * tensor->ne[2];
+                        if (it->second.size() == diagonal_size) {
                             imatrix = it->second.data();
+                        } else if (q4k_refit && it->second.size() % QK_K == 0 &&
+                                it->second.size() / QK_K == diagonal_size) {
+                            hessian = it->second.data();
                         } else {
                             LLAMA_LOG_INFO("\n====== %s: imatrix size %d is different from tensor size %d for %s\n", __func__,
                                     int(it->second.size()), int(tensor->ne[0]*tensor->ne[2]), tensor->name);
@@ -1289,7 +1312,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                         }
                     }
                 }
-                if (!imatrix && tm.requires_imatrix) {
+                if (!imatrix && !hessian && tm.requires_imatrix) {
                     LLAMA_LOG_ERROR("\n\n============================================================\n");
                     LLAMA_LOG_ERROR("Missing importance matrix for tensor %s in a very low-bit quantization\n", tensor->name);
                     LLAMA_LOG_ERROR("The result will be garbage, so bailing out\n");
@@ -1332,8 +1355,10 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                     const float * f32_data_03 = f32_data + i03 * nelements_matrix;
                     void * new_data_03 = (char *)new_data + ggml_row_size(new_type, n_per_row) * i03 * nrows;
                     const float * imatrix_03 = imatrix ? imatrix + i03 * n_per_row : nullptr;
+                    const float * hessian_03 = hessian ? hessian + i03 * n_per_row * QK_K : nullptr;
 
-                    new_size += llama_tensor_quantize_impl(new_type, f32_data_03, new_data_03, chunk_size, nrows, n_per_row, imatrix_03, workers, nthread_use);
+                    new_size += llama_tensor_quantize_impl(new_type, f32_data_03, new_data_03, chunk_size, nrows, n_per_row,
+                            imatrix_03, hessian_03, q4k_refit, workers, nthread_use);
                 }
                 LLAMA_LOG_INFO("size = %8.2f MiB -> %8.2f MiB\n", tensor_size/1024.0/1024.0, new_size/1024.0/1024.0);
             }
@@ -1389,7 +1414,8 @@ llama_model_quantize_params llama_model_quantize_default_params() {
         /*.imatrix                     =*/ nullptr,
         /*.kv_overrides                =*/ nullptr,
         /*.tensor_type                 =*/ nullptr,
-        /*.prune_layers                =*/ nullptr
+        /*.prune_layers                =*/ nullptr,
+        /*.q4k_hessian_refit           =*/ false
     };
 
     return result;
