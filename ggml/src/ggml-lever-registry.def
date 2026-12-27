@@ -401,3 +401,4 @@ GGML_LEVER(GGML_LEVER_ENV_GGML_HIP_QSA_W32X_SPLIT_SIG, "env_ggml_hip_qsa_w32x_sp
 GGML_LEVER(GGML_LEVER_ENV_GGML_HIP_SHEXP_FUSE_W39, "env_ggml_hip_shexp_fuse_w39", "GGML_HIP_SHEXP_FUSE_W39", 1, "MI210", "", "", "[value] default-on=1 (0=off, 1=T=1, 2=T=1..8); Wave 39 shared expert fusion")
 GGML_LEVER(GGML_LEVER_ENV_GGML_HIP_EXL3_REG_FWHT, "env_ggml_hip_exl3_reg_fwht", "GGML_HIP_EXL3_REG_FWHT", 1, "MI210", "", "", "kill-switch (unset = on); EXL3-6 zero-LDS DPP reg_fwht128")
 GGML_LEVER(GGML_LEVER_ENV_GGML_KV_SEMANTIC_INT4_PAGEMEAN, "env_ggml_kv_semantic_int4_pagemean", "GGML_KV_SEMANTIC_INT4_PAGEMEAN", 0, "Hybrid", "", "", "opt-in (unset = off); V141-SEMANTIC-INT4-PAGEMEAN 16-entry semantic page-mean INT4 KV")
+GGML_LEVER(GGML_LEVER_ENV_GGML_FLASHHEAD_GATHER, "env_ggml_flashhead_gather", "GGML_FLASHHEAD_GATHER", 0, "Hybrid", "", "", "opt-in (unset = off); V141-FLASHHEAD-QWEN4-GATHER two-stage lm_head")
