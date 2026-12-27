@@ -33,6 +33,11 @@ struct llama_ubatch {
         return is_pos_2d() && token == nullptr;
     }
 
+    // true when at least one sequence has more than one token
+    bool needs_batch_threads() const {
+        return n_seq_tokens_total > n_seqs_unq;
+    }
+
     uint32_t b_equal_seqs; // note: this is a boolean, but we use an int32_t for alignment
                            //       otherwise address sanitizer complains
     // TODO: whole_seqs for embeddings?
@@ -41,6 +46,7 @@ struct llama_ubatch {
     uint32_t n_seq_tokens; // tokens per sequence set
     uint32_t n_seqs;       // sequence sets in the ubatch
     uint32_t n_seqs_unq;   // unique sequence ids in the ubatch
+    uint32_t n_seq_tokens_total; // sequence-token pairs (sum of n_seq_id); can exceed n_tokens for shared tokens
     uint32_t n_pos;        // number of position inputs for each token/embedding
 
     // seq_id_unq: unique sequence ids in the ubatch

@@ -2429,7 +2429,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             }
         }
     }
-    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    const auto status = graph_compute(res->get_gf(), ubatch.needs_batch_threads());
     if (getenv("GGML_FUSED_DUMP_GLAYERS") != NULL && ubatch.n_tokens == 1) {
         const ggml_tensor * tk = res->get_inp_tokens();
         fprintf(stderr, "after compute:  inp_tokens %02x %02x %02x %02x\n",

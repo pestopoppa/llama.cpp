@@ -459,11 +459,55 @@ static void test_split(testing & t) {
         t.assert_equal(3u, ub.n_seq_tokens);
         t.assert_equal(2u, ub.n_seqs);
         t.assert_equal(2u, ub.n_seqs_unq);
+        t.assert_equal(6u, ub.n_seq_tokens_total);
+        t.assert_true(ub.needs_batch_threads());
         t.assert_true(ub.equal_seqs());
         t.assert_equal(0, ub.seq_id_unq[0]);
         t.assert_equal(1, ub.seq_id_unq[1]);
         t.assert_true(ub.token != nullptr);
         t.assert_true(ub.embd == nullptr);
+    });
+
+    t.test("batch_threads_predicate", [&](testing & t) {
+        auto init = [&](llama_batch_allocr & ba, batch_builder & bb) {
+            t.assert_true(ba.init(bb.make(), vocab, nullptr, bb.n_embd, 4, false));
+        };
+        // mirrors process_ubatch -> graph_compute(batched): pool/threads chosen by the predicate
+        auto route = [](const llama_ubatch & ub, int n_threads, int n_threads_batch) {
+            return ub.needs_batch_threads() ? n_threads_batch : n_threads;
+        };
+        const int NT = 4, NTB = 16;
+
+        auto check = [&](const char * name, const llama_ubatch & ub, uint32_t n_tokens, uint32_t n_unq, uint32_t total, bool batch) {
+            t.assert_equal(n_tokens, ub.n_tokens);
+            t.assert_equal(n_unq,    ub.n_seqs_unq);
+            t.assert_equal(total,    ub.n_seq_tokens_total);
+            t.assert_true(name, ub.needs_batch_threads() == batch);
+            t.assert_equal(batch ? NTB : NT, route(ub, NT, NTB));  // -t != -tb
+            t.assert_equal(route(ub, 8, 8), 8);                    // -t == -tb: no change
+        };
+
+        { batch_builder bb; bb.add(0, {0}, true);
+          llama_batch_allocr ba(1); init(ba, bb);
+          check("single-token decode", ba.split_simple(1), 1, 1, 1, false); }
+        { batch_builder bb; for (int i = 0; i < 3; ++i) bb.add(i, {0}, i == 2);
+          llama_batch_allocr ba(1); init(ba, bb);
+          check("multi-token prefill", ba.split_simple(3), 3, 1, 3, true); }
+        { batch_builder bb; bb.add(0, {0}, false); bb.add(0, {1}, true);
+          llama_batch_allocr ba(1); init(ba, bb);
+          check("two-seq decode", ba.split_simple(2), 2, 2, 2, false); }
+        { batch_builder bb; for (llama_seq_id s = 0; s < 4; ++s) bb.add(0, {s}, s == 3);
+          llama_batch_allocr ba(1); init(ba, bb);
+          check("four-seq decode", ba.split_simple(4), 4, 4, 4, false); }
+        { batch_builder bb; for (llama_seq_id s = 0; s < 2; ++s) { bb.add(0, {s}, false); bb.add(1, {s}, true); }
+          llama_batch_allocr ba(1); init(ba, bb);
+          check("multi-seq prefill", ba.split_equal(4, false, 0), 4, 2, 4, true); }
+        { batch_builder bb; bb.add(0, {0, 1}, false); bb.add(1, {0, 1}, true);
+          llama_batch_allocr ba(1); init(ba, bb);
+          check("shared prefix", ba.split_simple(2), 2, 2, 4, true); }
+        { batch_builder bb; bb.add(0, {0, 1}, false); bb.add(1, {0}, true);
+          llama_batch_allocr ba(1); init(ba, bb);
+          check("seq 0 has two tokens", ba.split_simple(2), 2, 2, 3, true); }
     });
 }
 
