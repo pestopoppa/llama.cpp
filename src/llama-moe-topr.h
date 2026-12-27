@@ -80,6 +80,9 @@ inline void prepare(const std::vector<ggml_tensor *> & ws, int n_threads) {
                 continue;
             }
             GGML_ASSERT(w->type == GGML_TYPE_Q8_0 && "moe-topr needs Q8_0 expert tensors");
+            if (!w->data) {
+                return; // graph built before weights are loaded (load-time probe): stay on the normal path, prepare on a later build
+            }
             GGML_ASSERT(w->buffer && ggml_backend_buffer_is_host(w->buffer) && ggml_is_contiguous(w));
             // repacked tensors do not have the plain Q8_0 layout
             GGML_ASSERT(!std::strstr(ggml_backend_buffer_name(w->buffer), "REPACK") && "moe-topr: disable repacking");
