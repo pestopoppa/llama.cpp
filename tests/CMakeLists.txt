@@ -918,6 +918,10 @@ target_include_directories(test-lever-registry PRIVATE ../ggml/include ../ggml/s
 target_compile_features(test-lever-registry PRIVATE cxx_std_17)
 target_link_libraries(test-lever-registry PRIVATE Threads::Threads)
 llama_test(test-lever-registry)
+add_executable(test-flashhead-gather test-flashhead-gather.cpp)
+target_include_directories(test-flashhead-gather PRIVATE ../ggml/src/ggml-cpu)
+target_compile_features(test-flashhead-gather PRIVATE cxx_std_17)
+llama_test(test-flashhead-gather)
 
 add_executable(test-canonical-matcher test-canonical-matcher.cpp)
 target_compile_features(test-canonical-matcher PRIVATE cxx_std_17)
