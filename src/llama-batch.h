@@ -3,6 +3,7 @@
 #include "llama.h"
 
 #include "llama-cparams.h"
+#include "../ggml/src/ggml-moe-route-group.h"
 
 #include <array>
 #include <vector>
@@ -35,7 +36,7 @@ struct llama_ubatch {
 
     // true when at least one sequence has more than one token
     bool needs_batch_threads() const {
-        return n_seq_tokens_total > n_seqs_unq;
+        return ggml_moe_needs_batch_threads(n_seq_tokens_total, n_seqs_unq);
     }
 
     uint32_t b_equal_seqs; // note: this is a boolean, but we use an int32_t for alignment

@@ -4,6 +4,7 @@
 
 #include "ggml-backend-impl.h"
 #include "ggml-lever-registry.h"
+#include "ggml-moe-route-group.h"
 #include "ggml-backend.h"
 #include "traits.h"
 #include "ggml-cpu-impl.h"
@@ -2613,6 +2614,30 @@ struct mmid_row_mapping {
     int32_t i2;
 };
 
+static void ggml_compute_forward_mul_mat_id_grouped_chunk(
+        struct ggml_tensor * dst, const struct ggml_tensor * weights, const struct ggml_tensor * input,
+        const char * expert_weights, const void * activations, size_t activation_stride,
+        const struct mmid_row_mapping * routes, int64_t route_count, int64_t first, int64_t end) {
+    const ggml_vec_dot_t vec_dot = type_traits_cpu[weights->type].vec_dot;
+    const char * input_rows[GGML_MOE_GROUP_MAX_ROUTES];
+    float * output_rows[GGML_MOE_GROUP_MAX_ROUTES];
+
+    for (int64_t route = 0; route < route_count; ++route) {
+        const int rank = routes[route].i1;
+        const int row = routes[route].i2;
+        const int64_t input_row = row * input->ne[1] + rank % input->ne[1];
+        input_rows[route] = (const char *) activations + input_row * activation_stride;
+        output_rows[route] = (float *) ((char *) dst->data + row * dst->nb[2] + rank * dst->nb[1]);
+    }
+
+    for (int64_t col = first; col < end; ++col) {
+        const char * weight_row = expert_weights + col * weights->nb[1];
+        for (int64_t route = 0; route < route_count; ++route) {
+            vec_dot(weights->ne[0], output_rows[route] + col, 0, weight_row, 0, input_rows[route], 0, 1);
+        }
+    }
+}
+
 static void ggml_compute_forward_mul_mat_id_one_chunk(
     struct ggml_tensor * dst,
     const struct ggml_tensor * src0,
@@ -3200,11 +3225,17 @@ static void ggml_compute_forward_mul_mat_id(
     GGML_ASSERT(nb1 <= nb2);
     GGML_ASSERT(nb2 <= nb3);
 
+    const bool grouped = ids->ne[1] >= 3 && ids->ne[1] <= GGML_MOE_GROUP_MAX_ROWS && !params->use_ref &&
+        ggml_moe_route_group_eligible(ggml_lever_enabled(GGML_LEVER_ENV_GGML_MOE_EXPERT_GROUPING), dst, vec_dot_type);
+
 #if defined(GGML_USE_IQK_MULMAT)
     // iqk port (Stage 2): MoE expert GEMM fast path (ik_llama kernels). Runtime-gated by
     // env GGML_IQK=1; owns its own Q8_2_X4 src1 quantization + row-mapping + per-expert
     // iqk_mul_mat_moe. Returns true if handled (then we're done), false to fall through.
-    if (ggml_iqk_try_mul_mat_id(params, dst)) {
+    if (ggml_iqk_try_mul_mat_id(params, dst, grouped)) {
+        if (grouped && ith == 0) {
+            ggml_lever_record_fire(GGML_LEVER_ENV_GGML_MOE_EXPERT_GROUPING, 0);
+        }
         return;
     }
 #endif
@@ -3471,7 +3502,22 @@ static void ggml_compute_forward_mul_mat_id(
     if (mmid_t0 != 0) mmid_t_quant = ggml_time_us();
 #endif
 
-    if (ith == 0) {
+    if (ith == 0 && grouped) {
+        struct ggml_moe_route_group routes;
+        ggml_moe_route_group_build(&routes, ids->ne[1], n_ids, n_as, ids->data, ids->nb[1], type, NULL);
+        for (int expert = 0; expert < n_as; ++expert) {
+            matrix_row_counts[expert] = routes.expert_offsets[expert + 1] - routes.expert_offsets[expert];
+        }
+        for (int pos = 0; pos < routes.expert_offsets[n_as]; ++pos) {
+            matrix_rows[pos] = (struct mmid_row_mapping) { routes.grouped_ranks[pos], routes.grouped_rows[pos] };
+        }
+        for (int route = 0; route < ids->ne[1] * n_ids; ++route) {
+            if (routes.scatter_index[route] < 0) {
+                memset((char *) dst->data + route % n_ids * nb1 + route / n_ids * nb2, 0, ne0 * sizeof(float));
+            }
+        }
+        ggml_lever_record_fire(GGML_LEVER_ENV_GGML_MOE_EXPERT_GROUPING, 0);
+    } else if (ith == 0) {
         // initialize matrix_row_counts
         memset(matrix_row_counts, 0, n_as*sizeof(int64_t));
 
@@ -3505,6 +3551,7 @@ static void ggml_compute_forward_mul_mat_id(
 #endif
     ggml_barrier(params->threadpool);
 
+    int64_t grouped_offset = 0;
     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
         const int64_t cne1 = matrix_row_counts[cur_a];
 
@@ -3519,20 +3566,26 @@ static void ggml_compute_forward_mul_mat_id(
         const int64_t nr0 = ne01;
         const int64_t nr1 = cne1;
 
-        int chunk_size = 16;
-        if (nr0 == 1 || nr1 == 1) {
-            chunk_size = 64;
-        }
+        int64_t nchunk0, nchunk1;
+        ggml_mul_mat_chunk_plan(nr0, nr1, nth, &nchunk0, &nchunk1);
 
-        // disable for NUMA
-        const bool disable_chunking = ggml_is_numa();
+        const struct mmid_row_mapping * rows = matrix_rows;
+        int64_t row_map_expert = cur_a;
+        const int q8_zmm_rows = !params->use_ref ? ggml_cpu_q8_0_zmm_rows(nth) : 0;
+        bool reuse_weights = false;
+        if (grouped) {
+            rows += grouped_offset;
+            grouped_offset += cne1;
+            row_map_expert = 0;
 
-        int64_t nchunk0 = (nr0 + chunk_size - 1) / chunk_size;
-        int64_t nchunk1 = (nr1 + chunk_size - 1) / chunk_size;
-
-        if (nchunk0 * nchunk1 < nth * 4 || disable_chunking) {
-            nchunk0 = nr0 > nr1 ? nth : 1;
-            nchunk1 = nr0 > nr1 ? 1 : nth;
+            // Preserve the stock chunk sizes wherever they can select a Q8 ZMM kernel.
+            const int64_t stock_dr1 = (nr1 + nchunk1 - 1) / nchunk1;
+            reuse_weights = type != GGML_TYPE_Q8_0 || q8_zmm_rows == 0 ||
+                (stock_dr1 > 1 && nr1 % stock_dr1 != 1 && ggml_cpu_rowexact_n() == 0);
+            if (reuse_weights && nchunk1 > 1) {
+                nchunk0 = MAX(nchunk0, nth);
+                nchunk1 = 1;
+            }
         }
 
         const int64_t dr0 = (nr0 + nchunk0 - 1) / nchunk0;
@@ -3552,12 +3605,16 @@ static void ggml_compute_forward_mul_mat_id(
             const int64_t ir1_start = dr1 * ith1;
             const int64_t ir1_end = MIN(ir1_start + dr1, nr1);
 
-            ggml_compute_forward_mul_mat_id_one_chunk(
-                dst, src0, src1, ids, cur_a,
-                ir0_start, ir0_end, ir1_start, ir1_end,
-                src0_cur, matrix_rows, row_size, src1_cont, wdata,
-                !params->use_ref ? ggml_cpu_q8_0_zmm_rows(params->nth) : 0
-            );
+            if (reuse_weights) {
+                ggml_compute_forward_mul_mat_id_grouped_chunk(dst, src0, src1, src0_cur,
+                        wdata, row_size, rows, cne1, ir0_start, ir0_end);
+            } else {
+                ggml_compute_forward_mul_mat_id_one_chunk(
+                    dst, src0, src1, ids, row_map_expert,
+                    ir0_start, ir0_end, ir1_start, ir1_end,
+                    src0_cur, rows, row_size, src1_cont, wdata, q8_zmm_rows
+                );
+            }
 
             if (nth >= nchunk0 * nchunk1) {
                 break;

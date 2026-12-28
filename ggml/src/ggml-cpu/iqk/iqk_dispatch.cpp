@@ -10,6 +10,7 @@
 #include "ggml.h"
 #include "ggml-c27r6-defaults.h"
 #include "ggml-impl.h"
+#include "ggml-moe-route-group.h"
 #include "ggml-cpu-impl.h"
 #include "quants.h"
 #include "vec.h"
@@ -929,7 +930,7 @@ extern "C" void ggml_iqk_mul_mat_siblings(const struct ggml_compute_params * par
 // ---------------------------------------------------------------------------
 namespace { struct iqk_mmid { int32_t i1; int32_t i2; }; } // layout-matches mmid_row_mapping
 
-extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * params, struct ggml_tensor * dst, bool grouped) {
     if (!iqk_enabled()) return false;
     if (params->use_ref) return false;
     const struct ggml_tensor * src0 = dst->src[0]; // expert weights [ne00, ne01, n_expert]
@@ -1184,19 +1185,38 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
     int32_t * dyn_order = dyn_requested && params->wsize - (size_t) (wc - base) >=
             64 + (size_t) n_as * sizeof(int32_t) ? reinterpret_cast<int32_t *>(wc + 64) : nullptr;
 
-    // v6 stride = n_ids*ids->ne[1]
+    // The compact map stores cumulative bucket ends in the count buffer.
+    const auto count_at = [&](int expert) {
+        return matrix_row_counts[expert] - (grouped && expert > 0 ? matrix_row_counts[expert - 1] : 0);
+    };
+    const auto rows_at = [&](int expert) {
+        return matrix_rows + (grouped ? (expert > 0 ? matrix_row_counts[expert - 1] : 0) :
+                expert * n_ids * ids->ne[1]);
+    };
+
     if (ith == 0) {
         if (dyn_requested) new (dyn_cursor) std::atomic<int64_t>(0);
-        memset(matrix_row_counts, 0, n_as * sizeof(int64_t));
-        for (int64_t iid1 = 0; iid1 < ids->ne[1]; ++iid1) {
-            for (int64_t id = 0; id < n_ids; ++id) {
-                const int32_t i02 = *(const int32_t *)((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
-                if (i02 < 0 || i02 >= n_as) {
-                    continue;
+        if (grouped) {
+            ggml_moe_route_group routes;
+            ggml_moe_route_group_build(&routes, ids->ne[1], n_ids, n_as, ids->data, ids->nb[1], src0->type, nullptr);
+            for (int expert = 0; expert < n_as; ++expert) {
+                matrix_row_counts[expert] = routes.expert_offsets[expert + 1];
+            }
+            for (int pos = 0; pos < routes.expert_offsets[n_as]; ++pos) {
+                matrix_rows[pos] = iqk_mmid{ routes.grouped_ranks[pos], routes.grouped_rows[pos] };
+            }
+        } else {
+            memset(matrix_row_counts, 0, n_as * sizeof(int64_t));
+            for (int64_t iid1 = 0; iid1 < ids->ne[1]; ++iid1) {
+                for (int64_t id = 0; id < n_ids; ++id) {
+                    const int32_t i02 = *(const int32_t *)((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
+                    if (i02 < 0 || i02 >= n_as) {
+                        continue;
+                    }
+                    matrix_rows[(size_t) i02 * n_ids * ids->ne[1] + matrix_row_counts[i02]] =
+                        iqk_mmid{ (int32_t) id, (int32_t) iid1 };
+                    matrix_row_counts[i02] += 1;
                 }
-                matrix_rows[(size_t) i02 * n_ids * ids->ne[1] + matrix_row_counts[i02]] =
-                    iqk_mmid{ (int32_t) id, (int32_t) iid1 };
-                matrix_row_counts[i02] += 1;
             }
         }
         if (active_experts) {
@@ -1204,17 +1224,17 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
             // counts and invalid/SER ids never counted, so empty experts never appear.
             int32_t na = 0;
             for (int cur_a = 0; cur_a < n_as; ++cur_a) {
-                if (matrix_row_counts[cur_a] > 0) active_experts[1 + na++] = cur_a;
+                if (count_at(cur_a) > 0) active_experts[1 + na++] = cur_a;
             }
             active_experts[0] = na;
         }
         if (dyn_order) {
             int n_active = 0;
             for (int e = 0; e < n_as; ++e) {
-                if (matrix_row_counts[e] > 0) dyn_order[n_active++] = e;
+                if (count_at(e) > 0) dyn_order[n_active++] = e;
             }
             std::sort(dyn_order, dyn_order + n_active, [&](int32_t a, int32_t b) {
-                return matrix_row_counts[a] > matrix_row_counts[b];
+                return count_at(a) > count_at(b);
             });
         }
     }
@@ -1232,15 +1252,15 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
         if (active_experts) {
             n_active_dyn = active_experts[0];
         } else {
-            for (int cur_a = 0; cur_a < n_as; ++cur_a) n_active_dyn += matrix_row_counts[cur_a] > 0;
+            for (int cur_a = 0; cur_a < n_as; ++cur_a) n_active_dyn += count_at(cur_a) > 0;
         }
         if (verify_dyn && (n_active_dyn < 8 || !dyn_order)) dyn_ok = false;
         for (int k = 0; dyn_ok && k < n_iter; ++k) {
             const int cur_a = expert_at(k);
-            const int64_t count = matrix_row_counts[cur_a];
+            const int64_t count = count_at(cur_a);
             if (!count) continue;
             const char * A = (const char *) src0->data + (size_t) cur_a * src0->nb[2];
-            const iqk_mmid * rmap = matrix_rows + (size_t) cur_a * n_ids * ids->ne[1];
+            const iqk_mmid * rmap = rows_at(cur_a);
             dyn_ok = iqk_mul_mat_moe(ne01, count, ne10, (int) ne11,
                     tA, A, src0->nb[1], activation_type, qact, act_row,
                     (float *) dst->data, dst->nb[1], dst->nb[2], rmap, mmid_rowexact, 1, 1);
@@ -1257,7 +1277,7 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
                     n_work_experts = active_experts[0];
                 } else {
                     n_work_experts = 0;
-                    for (int e = 0; e < n_as; ++e) n_work_experts += matrix_row_counts[e] > 0;
+                    for (int e = 0; e < n_as; ++e) n_work_experts += count_at(e) > 0;
                 }
             }
             for (;;) {
@@ -1265,12 +1285,12 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
                 if (work >= (int64_t) n_work_experts * tiles) break;
                 const int expert_index = (int) (work / tiles);
                 const int cur_a = dyn_order ? dyn_order[expert_index] : expert_at(expert_index);
-                const int64_t count = matrix_row_counts[cur_a];
+                const int64_t count = count_at(cur_a);
                 if (!count) continue;
                 const int64_t row = (work % tiles) * tile;
                 const int64_t rows = std::min(tile, ne01 - row);
                 const char * A = (const char *) src0->data + (size_t) cur_a * src0->nb[2] + row * src0->nb[1];
-                const iqk_mmid * rmap = matrix_rows + (size_t) cur_a * n_ids * ids->ne[1];
+                const iqk_mmid * rmap = rows_at(cur_a);
                 if (!iqk_mul_mat_moe(rows, count, ne10, (int) ne11,
                         tA, A, src0->nb[1], activation_type, qact, act_row,
                         (float *) dst->data + row, dst->nb[1], dst->nb[2], rmap, mmid_rowexact, 0, 1)) {
@@ -1295,7 +1315,7 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
     unsigned checked_counts = 0;
     for (int k = 0; slab_ok && k < n_iter; ++k) {
         const int cur_a = expert_at(k);
-        const int64_t cne1 = matrix_row_counts[cur_a];
+        const int64_t cne1 = count_at(cur_a);
         if (cne1 == 0) continue;
         if (cne1 > max_cne1) max_cne1 = cne1;
         if (tA != GGML_TYPE_MXFP4 && tA != GGML_TYPE_NVFP4 && cne1 > 8) {
@@ -1304,7 +1324,7 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
         }
         ++n_active;
         const char * A = (const char *) src0->data + (size_t) cur_a * src0->nb[2];
-        const iqk_mmid * rmap = matrix_rows + (size_t) cur_a * n_ids * ids->ne[1];
+        const iqk_mmid * rmap = rows_at(cur_a);
         for (int64_t off = 0; slab_ok && off < cne1; off += 8) {
             const int64_t chunk = (cne1 - off) > 8 ? 8 : (cne1 - off);
             if (iqk_dequant_type(tA, (int) chunk) != tA) {
@@ -1348,7 +1368,7 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
     int64_t work_total = 0;
     for (int k = 0; slab_weighted && k < n_iter; ++k) {
         const int cur_a = expert_at(k);
-        const int64_t cne1 = matrix_row_counts[cur_a];
+        const int64_t cne1 = count_at(cur_a);
         if (cne1 > 0) {
             work_total += slab_expert_weight(cne1) * units_per_expert;
         }
@@ -1374,7 +1394,7 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
     int64_t pf_total = 0;
     for (int k = 0; prefill_slab && k < n_iter; ++k) {
         const int cur_a = expert_at(k);
-        const int64_t cne1 = matrix_row_counts[cur_a];
+        const int64_t cne1 = count_at(cur_a);
         if (cne1 == 0) continue;
         const int64_t g = iqk_mul_mat_moe_granularity_ny(tA, cne1, mmid_rowexact);
         if (g <= 0 || ne01 % g != 0) {
@@ -1391,11 +1411,11 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
     bool engaged = false;
     for (int k = 0; k < n_iter; ++k) {
         const int cur_a = expert_at(k);
-        const int64_t cne1 = matrix_row_counts[cur_a];
+        const int64_t cne1 = count_at(cur_a);
         if (cne1 == 0) continue;
         engaged = true;
         const char * A = (const char *) src0->data + (size_t) cur_a * src0->nb[2];
-        const iqk_mmid * rmap = matrix_rows + (size_t) cur_a * n_ids * ids->ne[1];
+        const iqk_mmid * rmap = rows_at(cur_a);
         if (prefill_slab) {
             const int64_t w  = cne1 + 1;
             const int64_t ew = ne01 * w;
@@ -2729,7 +2749,8 @@ extern "C" void ggml_iqk_mul_mat_siblings(const struct ggml_compute_params * par
     (void) params; (void) sib; (void) k; (void) activation_type;
 }
 
-extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * params, struct ggml_tensor * dst, bool grouped) {
+    GGML_UNUSED(grouped);
     (void) params; (void) dst;
     return false;
 }
