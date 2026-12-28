@@ -8938,6 +8938,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             {
                 struct ggml_tensor * a = op->src[0];
                 struct ggml_tensor * b = op->src[1];
+                // [V141-BF16-ACT] a BF16 result (ggml_set_compute_type) needs the upstream 77e37107f/09c141064 MMQ/MMVQ/MMVF/cuBLAS
+                // write-backs, which are not ported onto the v14.1 HIP kernels yet: every MUL_MAT/MUL_MAT_ID path here writes F32,
+                // so reject it and let llama_context::resolve_act_type fall back to F32 instead of writing F32 into a BF16 buffer
+                if (op->type != GGML_TYPE_F32) {
+                    return false;
+                }
                 if (ggml_type_is_exl3(a->type)) {
                     return ggml_cuda_exl3_supports(op, dev_ctx->device);
                 }

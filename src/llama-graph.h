@@ -1062,6 +1062,9 @@ public:
 
     std::map<std::pair<const ggml_tensor *, const ggml_tensor *>, ggml_tensor *> hdmd_inputs;
 
+    // [V141-BF16-ACT] F32 copies of BF16 activations, see llm_graph_context::build_f32_input()
+    std::map<const ggml_tensor *, ggml_tensor *> f32_inputs;
+
     ggml_context_ptr ctx_compute;
 
     // memory buffers used to evaluate the model
@@ -1095,6 +1098,27 @@ struct llm_graph_qkv {
     ggml_tensor * k; // [n_embd_head, n_head_kv, n_tokens]
     ggml_tensor * v; // [n_embd_head, n_head_kv, n_tokens]
 };
+
+// [V141-BF16-ACT] sets the result type of the matmuls (ggml_set_compute_type) for a scope, restores it at the end
+struct llm_graph_compute_type_scope {
+    ggml_context * ctx;
+    ggml_type      prev;
+
+    llm_graph_compute_type_scope(ggml_context * ctx, ggml_type type) : ctx(ctx), prev(ggml_get_compute_type(ctx)) {
+        ggml_set_compute_type(ctx, type);
+    }
+    ~llm_graph_compute_type_scope() {
+        ggml_set_compute_type(ctx, prev);
+    }
+    llm_graph_compute_type_scope(const llm_graph_compute_type_scope &) = delete;
+    llm_graph_compute_type_scope & operator=(const llm_graph_compute_type_scope &) = delete;
+};
+
+// [V141-BF16-ACT] true if the device of the buffer does not use it in place: a CPU buffer, or a host buffer that the GPU does not accept
+bool llm_graph_buffer_cpu_only(ggml_backend_buffer_t buf);
+
+// [V141-BF16-ACT] true if a matmul with this weight keeps F32 activations also when the graph uses BF16 activations
+bool llm_graph_f32_act(const ggml_tensor * w, bool experts);
 
 struct llm_graph_context {
     const llm_arch arch;
@@ -1193,6 +1217,17 @@ struct llm_graph_context {
     ggml_tensor * build_hadamard_input(
               ggml_tensor * w,
               ggml_tensor * cur) const;
+
+    // [V141-BF16-ACT] F32 copy of a BF16 activation, shared by the matmuls that read it with float weights
+    ggml_tensor * build_f32_input(ggml_tensor * cur) const;
+
+    // [V141-BF16-ACT] a + b and a * b, with a BF16 operand first if the other one is F32: the result takes the type of the first operand
+    // the operands are swapped only if they have the same shape, so that the broadcast does not change
+    ggml_tensor * build_add_act(ggml_tensor * a, ggml_tensor * b) const;
+    ggml_tensor * build_mul_act(ggml_tensor * a, ggml_tensor * b) const;
+
+    // [V141-BF16-ACT] make the logits and embeddings F32 with BF16 activations, and build the rest of the graph in F32
+    void build_out_f32() const;
 
     // do mat_mul, while optionally apply lora and per-tensor scale
     ggml_tensor * build_lora_mm(

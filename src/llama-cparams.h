@@ -60,6 +60,8 @@ struct llama_cparams {
     bool warmup;             // TODO: remove [TAG_LLAMA_GRAPH_NO_WARMUP]
     bool op_offload;
     bool kv_unified;
+    ggml_type act_type_req;  // [V141-BF16-ACT] activation type requested by the user
+    ggml_type act_type;      // activation type of the graph: act_type_req if the checks pass, else F32, see resolve_act_type()
     bool pipeline_parallel;
 
     size_t moe_cache_size;

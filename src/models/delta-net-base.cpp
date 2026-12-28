@@ -509,6 +509,11 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
     conv_states = ggml_reshape_3d(ctx0, conv_states, conv_kernel_size - 1, conv_channels, n_seqs);
     cb(conv_states, "conv_states_reshaped", il);
 
+    // [V141-BF16-ACT] a BF16 input reads a BF16 copy of the F32 conv state
+    if (conv_states->type != qkv_mixed->type) {
+        conv_states = ggml_cast(ctx0, conv_states, qkv_mixed->type);
+    }
+
     // [DTREE-ROUND-OVERHEAD-2] tree ubatch, fused: ssm_conv_tree_fused gathers the taps by parent index straight
     // from conv_states and qkv_mixed and scatters the W rollback conv states itself (replaces concat(transpose),
     // cont(transpose), get_rows, cont(permute) and the strided cpy). LLAMA_DTREE_CONV_FUSED=0 restores the
@@ -677,7 +682,12 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
 
     // [channels, n_conv + n_seq_tokens]: the window after the kept pending tokens, then the new tokens
     // (built channels first, a transposed concat is much slower than a concat and a transpose)
-    ggml_tensor * cols = ggml_concat(ctx0, ggml_get_rows(ctx0, hist, win_cols), x, 1);
+    ggml_tensor * win = ggml_get_rows(ctx0, hist, win_cols);
+    if (win->type != x->type) {
+        // [V141-BF16-ACT] a BF16 input reads a BF16 copy of the F32 window
+        win = ggml_cast(ctx0, win, x->type);
+    }
+    ggml_tensor * cols = ggml_concat(ctx0, win, x, 1);
 
     ggml_tensor * conv_input = ggml_cont(ctx0, ggml_transpose(ctx0, cols));
     cb(conv_input, "conv_input", il);

@@ -19,6 +19,12 @@
 #include <mutex>
 #include <string>
 
+// [V141-BF16-ACT] ported from upstream MIT llama.cpp fa786e7e9 (#33975): with BF16 activations the blocks run in BF16,
+// the hc residual/mixer, the gated delta net, the QSA selection, PLE and the logits stay F32
+static ggml_tensor * qwen4exp_to_f32(ggml_context * ctx, ggml_tensor * x) {
+    return x->type == GGML_TYPE_F32 ? x : ggml_cast(ctx, x, GGML_TYPE_F32);
+}
+
 // WAVE 17A: schedule only single-token siblings; backend validates types/layouts.
 static bool q8mf_quad_w17a_graph_on() {
 #if defined(GGML_USE_HIP)
@@ -344,6 +350,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
     const int64_t hc_dim = hc * n_embd;
     const int64_t nt     = x->ne[2];
 
+    // [V141-BF16-ACT] the hc residual and the hc mixer stay F32 (MEAN_D1 and the hc fusions are F32-only on v14.1),
+    // only the blocks between hc_mix and hc_combine run in the activation type
+    llm_graph_compute_type_scope ct(ctx0, GGML_TYPE_F32);
+    x = qwen4exp_to_f32(ctx0, x);
+
     // grouped RMSNorm: reduce over one stream, then scale all streams with the [n_embd, hc] gamma
     // the converter folded each gamma to (1 + w). RMS_NORM and MUL are adjacent so the backends fuse them.
     ggml_tensor * xn = ggml_mul(ctx0, ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps), w_norm);
@@ -397,6 +408,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
         bool          inject_scaled) {
     const int64_t hc = hparams.dsv4_hc_mult;
     const int64_t nt = residual->ne[2];
+
+    // [V141-BF16-ACT] a BF16 block output joins the F32 residual
+    block_out = block_out->type == residual->type ? block_out : ggml_cast(ctx0, block_out, residual->type);
+    inject    = inject->type    == residual->type ? inject    : ggml_cast(ctx0, inject,    residual->type);
 
     // 2*sigmoid centres the scatter weights on 1, so a zero injection is a plain residual add
     ggml_tensor * w = ggml_sigmoid(ctx0, inject_scaled ? inject : ggml_scale(ctx0, inject, 1.0f / (float) hc));
@@ -951,6 +966,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         int                                     il) {
     const llama_kv_cache_context * mctx_idx = mctx_hyb->get_idx();
 
+    // [V141-BF16-ACT] the indexer keys, scores and selection are F32: the top-k block choice is discrete
+    llm_graph_compute_type_scope ct(ctx0, GGML_TYPE_F32);
+    cur = qwen4exp_to_f32(ctx0, cur);
+
     const int64_t idx_dim  = hparams.indexer_head_size;
     const int64_t n_idx_h  = hparams.indexer_n_head;
     const int64_t r        = hparams.dsv4_compress_ratios[il];
@@ -1272,6 +1291,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         ggml_tensor *             top_k,
         float                     kq_scale,
         int                       il) {
+    // [V141-BF16-ACT] the attention reads Q, K and V as F32, as in build_attn_mha
+    q_cur = qwen4exp_to_f32(ctx0, q_cur);
+    k_cur = qwen4exp_to_f32(ctx0, k_cur);
+    v_cur = qwen4exp_to_f32(ctx0, v_cur);
+
     // rotate q/k/v before they reach a quantized cache, as the dense path does. the indexer
     // has already scored with its own query in build_qsa_top_k, so top_k is unaffected.
     if (inp->self_k_rot) {
@@ -1491,6 +1515,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
         int                  il) {
     const auto * mctx_cur = inp->mctx;
 
+    // [V141-BF16-ACT] the gated delta net (projections, conv, gates, state, gated norm) stays F32, only ssm_out writes the activation type
+    const ggml_type act_type_gdn = ggml_get_compute_type(ctx0);
+    ggml_set_compute_type(ctx0, GGML_TYPE_F32);
+    cur = qwen4exp_to_f32(ctx0, cur);
+
     const int64_t d_inner      = hparams.ssm_d_inner;
     const int64_t n_seqs       = ubatch.n_seqs;
     const int64_t head_k_dim   = hparams.ssm_d_state;
@@ -1677,6 +1706,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     ggml_tensor * final_output = ggml_reshape_3d(ctx0, attn_out_norm, head_v_dim * num_v_heads, n_seq_tokens, n_seqs);
     cb(final_output, "final_output", il);
 
+    ggml_set_compute_type(ctx0, act_type_gdn);
+
     cur = build_lora_mm(model.layers[il].ssm_out, final_output, model.layers[il].ssm_out_s);
     cb(cur, "linear_attn_out", il);
 
@@ -1737,7 +1768,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
         cb(ffn_shexp, "ffn_shexp_gated", il);
 
-        cur = ggml_add(ctx0, moe_out, ffn_shexp);
+        // [V141-BF16-ACT] float experts and experts in host memory write F32, also with BF16 activations
+        cur = build_add_act(moe_out, ffn_shexp);
         cb(cur, "ffn_out", il);
     } else {
         cur = moe_out;
@@ -1914,6 +1946,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     const int64_t hc      = hparams.dsv4_hc_mult;
     const int64_t hc_dim  = hc * n_embd;
     const int64_t n_heads = hparams.ple_n_heads;
+
+    // [V141-BF16-ACT] PLE runs in F32 (SUM_ROWS, the conv state and the conv take F32)
+    llm_graph_compute_type_scope ct(ctx0, GGML_TYPE_F32);
+    hidden = qwen4exp_to_f32(ctx0, hidden);
 
     // the attention cells see every ubatch regardless of the layer types
     auto ple_inp = std::make_unique<llm_graph_input_ple>(

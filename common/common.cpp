@@ -1727,8 +1727,9 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     }
     cparams.cpu_fused_moe_upgate = params.cpu_fused_moe_upgate;
 
-    cparams.type_k = params.cache_type_k;
-    cparams.type_v = params.cache_type_v;
+    cparams.type_k   = params.cache_type_k;
+    cparams.type_v   = params.cache_type_v;
+    cparams.type_act = params.act_type;
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;

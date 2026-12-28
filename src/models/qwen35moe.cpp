@@ -265,7 +265,7 @@ llama_model_qwen35moe::graph::graph(const llama_model & model, const llm_graph_p
         }
 
         // Residual connection
-        cur = ggml_add(ctx0, cur, inpSA);
+        cur = build_add_act(cur, inpSA);
         cb(cur, "attn_residual", il);
 
         // Save the tensor before post-attention norm for residual connection
@@ -280,7 +280,7 @@ llama_model_qwen35moe::graph::graph(const llama_model & model, const llm_graph_p
         cb(cur, "ffn_out", il);
 
         // Residual connection for FFN - add to the tensor from before post_attention_layernorm
-        cur = ggml_add(ctx0, cur, ffn_residual);
+        cur = build_add_act(cur, ffn_residual);
         cb(cur, "post_moe", il);
 
         cur = build_cvec(cur, il);
@@ -347,7 +347,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_norm_gated(
     ggml_tensor * normalized = build_norm(input, weights, nullptr, LLM_NORM_RMS, layer);
     ggml_tensor * gated_silu = ggml_silu(ctx0, gate);
 
-    return ggml_mul(ctx0, normalized, gated_silu);
+    return build_mul_act(normalized, gated_silu);
 }
 
 ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn(
@@ -440,7 +440,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn(
     ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
     cb(gate_sigmoid, "gate_sigmoid", il);
 
-    cur = ggml_mul(ctx0, cur, gate_sigmoid);
+    cur = build_mul_act(cur, gate_sigmoid);
     cb(cur, "attn_gated", il);
 
     cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
@@ -471,6 +471,10 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
     auto qkvz = build_qkvz(cur, il);
     ggml_tensor * qkv_mixed = qkvz.first;
     ggml_tensor * z         = qkvz.second;
+
+    // [V141-BF16-ACT] beta and alpha stay F32: the delta net reads F32 gates
+    const ggml_type act_type = ggml_get_compute_type(ctx0);
+    ggml_set_compute_type(ctx0, GGML_TYPE_F32);
 
     ggml_tensor * beta  = build_lora_mm(model.layers[il].ssm_beta,  cur, model.layers[il].ssm_beta_s);
     ggml_tensor * alpha = build_lora_mm(model.layers[il].ssm_alpha, cur, model.layers[il].ssm_alpha_s);
@@ -593,6 +597,8 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
     ggml_tensor * final_output = ggml_reshape_3d(ctx0, attn_out_norm, head_v_dim * num_v_heads, n_seq_tokens, n_seqs);
     cb(final_output, "final_output", il);
 
+    ggml_set_compute_type(ctx0, act_type);
+
     // Output projection
     cur = build_lora_mm(model.layers[il].ssm_out, final_output, model.layers[il].ssm_out_s);
     cb(cur, "linear_attn_out", il);
@@ -656,7 +662,8 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
         ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
         cb(ffn_shexp, "ffn_shexp_gated", il);
 
-        cur = ggml_add(ctx0, moe_out, ffn_shexp);
+        // [V141-BF16-ACT] float experts and experts in host memory write F32, also with BF16 activations
+        cur = build_add_act(moe_out, ffn_shexp);
         cb(cur, "ffn_out", il);
     } else {
         cur = moe_out;
@@ -792,11 +799,12 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llama_model & model, const llm
             Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
     cb(cur, "mtp_attn_pregate", il);
 
-    cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));
+    ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
+    cur = build_mul_act(cur, gate_sigmoid);
     cur = build_lora_mm(layer.wo, cur, layer.wo_s);
     cb(cur, "mtp_attn_out", il);
 
-    cur = ggml_add(ctx0, cur, inpSA);
+    cur = build_add_act(cur, inpSA);
     cb(cur, "mtp_attn_residual", il);
 
     ggml_tensor * ffn_residual = cur;
@@ -842,13 +850,14 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llama_model & model, const llm
         ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
         cb(ffn_shexp, "mtp_ffn_shexp_gated", il);
 
-        cur = ggml_add(ctx0, moe_out, ffn_shexp);
+        // [V141-BF16-ACT] float experts and experts in host memory write F32, also with BF16 activations
+        cur = build_add_act(moe_out, ffn_shexp);
     } else {
         cur = moe_out;
     }
     cb(cur, "mtp_ffn_out", il);
 
-    cur = ggml_add(ctx0, cur, ffn_residual);
+    cur = build_add_act(cur, ffn_residual);
     cb(cur, "mtp_post_ffn", il);
 
     ggml_tensor * head_norm_w = layer.nextn.shared_head_norm
@@ -863,6 +872,8 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llama_model & model, const llm
     cur = ggml_get_rows(ctx0, cur, inp_out_ids);
     cb(cur, "mtp_shared_head_norm", -1);
 
+    // [V141-BF16-ACT] the logits stay F32: with d2t / the draft top-k the LM head result is scattered before build_out_f32 sees it
+    ggml_set_compute_type(ctx0, GGML_TYPE_F32);
     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
     ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
     GGML_ASSERT(head_w && "QWEN35MOE MTP: missing LM head (nextn.shared_head_head or model.output)");

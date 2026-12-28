@@ -497,6 +497,12 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         return true;
     }
 
+    // [V141-BF16-ACT] a MUL_MAT/MUL_MAT_ID result other than F32 (ggml_set_compute_type) needs the upstream 77e37107f
+    // CPU kernels, which are not ported yet: reject it so that llama_context::resolve_act_type falls back to F32
+    if ((op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID) && op->type != GGML_TYPE_F32) {
+        return false;
+    }
+
     // EXL3 tiles have a matrix executor and no row dequantizer: MUL_MAT / MUL_MAT_ID only
     for (int i = 0; i < GGML_MAX_SRC; i++) {
         if (op->src[i] && ggml_type_is_exl3(op->src[i]->type)) {

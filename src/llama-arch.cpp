@@ -1387,6 +1387,16 @@ bool llm_arch_supports_mixed_batch(const llm_arch & arch) {
     }
 }
 
+// [V141-BF16-ACT] ported from upstream MIT llama.cpp fa786e7e9 (#33975), scoped to the qwen4exp graph ported here
+bool llm_arch_supports_act_bf16(const llm_arch & arch) {
+    switch (arch) {
+        case LLM_ARCH_QWEN4EXP:
+            return true;
+        default:
+            return false;
+    }
+}
+
 bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
     switch (arch) {
         case LLM_ARCH_GROK:
