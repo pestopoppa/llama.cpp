@@ -97,65 +97,133 @@ static inline void dot4x4(const float * x, const float * w, int d_in, int xs, in
 }
 #endif
 
-// ---- optional GPU GEMM path (dlopen libamdhip64 + librocblas; no link-time dependency) ----
+// ---- optional full-GPU path (dlopen libamdhip64 + librocblas + libhiprtc; no link-time dependency) ----
 #include <dlfcn.h>
 #include <mutex>
 namespace {
+static const char * GS_KSRC = R"HIP(
+__device__ __forceinline__ float gs_h2f(unsigned short h) {
+    unsigned s = (h & 0x8000u) << 16, e = (h >> 10) & 0x1f, m = h & 0x3ff, r;
+    if (e == 0) { if (m == 0) r = s; else { e = 113; while (!(m & 0x400)) { m <<= 1; e--; } m &= 0x3ff; r = s | (e << 23) | (m << 13); } }
+    else if (e == 31) r = s | 0x7f800000u | (m << 13);
+    else r = s | ((e + 112) << 23) | (m << 13);
+    return __uint_as_float(r);
+}
+extern "C" __global__ void gs_unpack_clamp_f16(const unsigned short * __restrict__ feats_f16, float * __restrict__ X,
+        const int * __restrict__ prev_layers, const int * __restrict__ perm, int n_prev, int n_tok, int tok_stride, int c0, int nb, int NH) {
+    long idx = (long) blockIdx.x * blockDim.x + threadIdx.x;
+    long total = (long) nb * n_prev * NH;
+    if (idx >= total) return;
+    int j = (int) (idx % NH); long r = idx / NH; int w = (int) (r % n_prev); int t = (int) (r / n_prev);
+    const unsigned short * p = feats_f16 + ((((long) prev_layers[w] * tok_stride + c0 + t) * NH) + perm[j]) * 3;
+    float * xd = X + (long) t * n_prev * NH * 3 + ((long) w * NH + j) * 3;
+    xd[0] = fminf(fmaxf(gs_h2f(p[0]), 0.0f), 1.0f);
+    xd[1] = fminf(gs_h2f(p[1]), 0.0f);
+    xd[2] = fmaxf(gs_h2f(p[2]), 0.0f);
+}
+extern "C" __global__ void gs_gelu_w2_gate_accum(const float * __restrict__ H, const float * __restrict__ b1f, const float * __restrict__ W2,
+        const float * __restrict__ b2, const float * __restrict__ gw, float * __restrict__ out, int nb, int NK, int HID) {
+    __shared__ float sh[64];
+    int t = blockIdx.x, k = threadIdx.x;
+    if (t >= nb) return;
+    float lg = 0.0f;
+    if (k < NK) {
+        const float * z = H + (long) t * NK * HID + (long) k * HID;
+        const float * bb = b1f + (long) k * HID, * w2 = W2 + (long) k * HID;
+        for (int r = 0; r < HID; r++) { float zz = z[r] + bb[r]; lg += w2[r] * (0.5f * zz * (1.0f + erff(zz * 0.70710678118654752f))); }
+        sh[k] = gw[k] * 0.5f * (1.0f + tanhf(0.5f * (lg + b2[k])));
+    }
+    __syncthreads();
+    if (k == 0) { float a = 0.0f; for (int i = 0; i < NK; i++) a += sh[i]; out[t] += a; }
+}
+)HIP";
+
 struct gs_gpu {
-    void *hip = nullptr, *rb = nullptr, *handle = nullptr;
+    void *hip = nullptr, *rb = nullptr, *rtc = nullptr, *handle = nullptr, *mod = nullptr, *k_unpack = nullptr, *k_gelu = nullptr;
     int (*Malloc)(void **, size_t) = nullptr; int (*Free)(void *) = nullptr;
     int (*Memcpy)(void *, const void *, size_t, int) = nullptr; int (*Count)(int *) = nullptr;
+    int (*Memset)(void *, int, size_t) = nullptr; int (*Sync)() = nullptr;
+    int (*ModLoad)(void **, const void *) = nullptr; int (*ModFn)(void **, void *, const char *) = nullptr;
+    int (*Launch)(void *, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void *, void **, void **) = nullptr;
     int (*Sgemm)(void *, int, int, int, int, int, const float *, const float *, int, const float *, int, const float *, float *, int) = nullptr;
     int (*Destroy)(void *) = nullptr;
-    bool ok = false, tried = false;
-    const void * cached_model = nullptr;      // W1s cache owner
-    std::vector<void *> dW1; void * dX = nullptr, * dH = nullptr; size_t cap_x = 0, cap_h = 0;
+    bool ok = false, tried = false, dbg = false;
+    const void * cached_model = nullptr;      // weight cache owner
+    std::vector<void *> dW1, dB1, dW2, dB2, dGw, dPrev; void * dX = nullptr, * dH = nullptr; size_t cap_x = 0, cap_h = 0;
     std::mutex mu;
-    void release_w() { for (void * p : dW1) if (p) Free(p); dW1.clear(); cached_model = nullptr; }
+    static void fr(int (*F)(void *), std::vector<void *> & v) { for (void * p : v) if (p) F(p); v.clear(); }
+    void release_w() { fr(Free, dW1); fr(Free, dB1); fr(Free, dW2); fr(Free, dB2); fr(Free, dGw); fr(Free, dPrev); cached_model = nullptr; }
 };
 gs_gpu & gs_g() { static gs_gpu * g = new gs_gpu(); return *g; }   // leaked on purpose (no teardown-order issues)
 constexpr int GS_B = 8192;
+#define GS_DBG(...) do { if (g.dbg) fprintf(stderr, __VA_ARGS__); } while (0)
 bool gs_gpu_init(gs_gpu & g) {
     if (g.tried) return g.ok;
     g.tried = true;
+    g.dbg = std::getenv("LLAMA_GATESIGHT_DEBUG") != nullptr;
     const char * e = std::getenv("LLAMA_GATESIGHT_GPU");
-    if (e && strcmp(e, "1") != 0) return false;
+    if (e && strcmp(e, "1") != 0) { GS_DBG("[gatesight] backend=CPU (LLAMA_GATESIGHT_GPU=%s)\n", e); return false; }
     const char * hv = std::getenv("HIP_VISIBLE_DEVICES");
-    if (hv && strcmp(hv, "-1") == 0) return false;
-    g.hip = dlopen("libamdhip64.so", RTLD_NOW | RTLD_LOCAL);
-    g.rb  = g.hip ? dlopen("librocblas.so", RTLD_NOW | RTLD_LOCAL) : nullptr;
-    if (!g.hip || !g.rb) { LLAMA_LOG_WARN("gatesight: GPU path unavailable (dlopen failed), using CPU\n"); return false; }
+    if (hv && strcmp(hv, "-1") == 0) { GS_DBG("[gatesight] backend=CPU (HIP_VISIBLE_DEVICES=-1)\n"); return false; }
+    g.hip = dlopen("libamdhip64.so", RTLD_NOW | RTLD_GLOBAL);
+    if (!g.hip) { GS_DBG("[gatesight] backend=CPU (dlopen libamdhip64: %s)\n", dlerror()); return false; }
+    g.rb = dlopen("librocblas.so", RTLD_NOW | RTLD_LOCAL);
+    if (!g.rb) { GS_DBG("[gatesight] backend=CPU (dlopen librocblas: %s)\n", dlerror()); return false; }
+    g.rtc = dlopen("libhiprtc.so", RTLD_NOW | RTLD_LOCAL);
+    if (!g.rtc) { GS_DBG("[gatesight] backend=CPU (dlopen libhiprtc: %s)\n", dlerror()); return false; }
     g.Malloc = (decltype(g.Malloc)) dlsym(g.hip, "hipMalloc");  g.Free = (decltype(g.Free)) dlsym(g.hip, "hipFree");
     g.Memcpy = (decltype(g.Memcpy)) dlsym(g.hip, "hipMemcpy"); g.Count = (decltype(g.Count)) dlsym(g.hip, "hipGetDeviceCount");
+    g.Memset = (decltype(g.Memset)) dlsym(g.hip, "hipMemset"); g.Sync = (decltype(g.Sync)) dlsym(g.hip, "hipDeviceSynchronize");
+    g.ModLoad = (decltype(g.ModLoad)) dlsym(g.hip, "hipModuleLoadData"); g.ModFn = (decltype(g.ModFn)) dlsym(g.hip, "hipModuleGetFunction");
+    g.Launch = (decltype(g.Launch)) dlsym(g.hip, "hipModuleLaunchKernel");
     auto create = (int (*)(void **)) dlsym(g.rb, "rocblas_create_handle");
     g.Destroy = (decltype(g.Destroy)) dlsym(g.rb, "rocblas_destroy_handle");
     g.Sgemm = (decltype(g.Sgemm)) dlsym(g.rb, "rocblas_sgemm");
-    if (!g.Malloc || !g.Free || !g.Memcpy || !g.Count || !create || !g.Sgemm) { LLAMA_LOG_WARN("gatesight: GPU symbols missing, using CPU\n"); return false; }
+    auto rCreate = (int (*)(void **, const char *, const char *, int, const char **, const char **)) dlsym(g.rtc, "hiprtcCreateProgram");
+    auto rCompile = (int (*)(void *, int, const char **)) dlsym(g.rtc, "hiprtcCompileProgram");
+    auto rCSize = (int (*)(void *, size_t *)) dlsym(g.rtc, "hiprtcGetCodeSize");
+    auto rCode = (int (*)(void *, char *)) dlsym(g.rtc, "hiprtcGetCode");
+    auto rDestroy = (int (*)(void **)) dlsym(g.rtc, "hiprtcDestroyProgram");
+    auto rLSize = (int (*)(void *, size_t *)) dlsym(g.rtc, "hiprtcGetProgramLogSize");
+    auto rLog = (int (*)(void *, char *)) dlsym(g.rtc, "hiprtcGetProgramLog");
+    if (!g.Malloc || !g.Free || !g.Memcpy || !g.Count || !g.Memset || !g.Sync || !g.ModLoad || !g.ModFn || !g.Launch || !create || !g.Sgemm ||
+        !rCreate || !rCompile || !rCSize || !rCode || !rDestroy || !rLSize || !rLog) { GS_DBG("[gatesight] backend=CPU (symbols missing)\n"); return false; }
     int n = 0;
-    if (g.Count(&n) != 0 || n <= 0) return false;
-    if (create(&g.handle) != 0) { LLAMA_LOG_WARN("gatesight: rocblas_create_handle failed, using CPU\n"); g.handle = nullptr; return false; }
+    if (g.Count(&n) != 0 || n <= 0) { GS_DBG("[gatesight] backend=CPU (no HIP device)\n"); return false; }
+    void * prog = nullptr;
+    if (rCreate(&prog, GS_KSRC, "gatesight.hip", 0, nullptr, nullptr) != 0) { GS_DBG("[gatesight] backend=CPU (hiprtcCreateProgram failed)\n"); return false; }
+    const int crc = rCompile(prog, 0, nullptr);
+    if (crc != 0 || g.dbg) {
+        size_t ls = 0; rLSize(prog, &ls);
+        if (ls > 1) { std::vector<char> lg(ls + 1, 0); rLog(prog, lg.data()); GS_DBG("[gatesight] hiprtc log: %s\n", lg.data()); }
+    }
+    if (crc != 0) { rDestroy(&prog); GS_DBG("[gatesight] backend=CPU (hiprtc compile failed)\n"); return false; }
+    size_t cs = 0; rCSize(prog, &cs);
+    std::vector<char> code(cs); rCode(prog, code.data()); rDestroy(&prog);
+    if (g.ModLoad(&g.mod, code.data()) != 0 || g.ModFn(&g.k_unpack, g.mod, "gs_unpack_clamp_f16") != 0 || g.ModFn(&g.k_gelu, g.mod, "gs_gelu_w2_gate_accum") != 0) {
+        GS_DBG("[gatesight] backend=CPU (module load failed)\n"); return false;
+    }
+    if (create(&g.handle) != 0) { GS_DBG("[gatesight] backend=CPU (rocblas_create_handle failed)\n"); g.handle = nullptr; return false; }
     g.ok = true;
-    LLAMA_LOG_INFO("gatesight: GPU GEMM path enabled (%d device(s))\n", n);
+    LLAMA_LOG_INFO("gatesight: full-GPU path enabled (%d device(s))\n", n);
     return true;
 }
-// H[B,NR] = X[B,d_in] @ W1s[NR,d_in]^T  (row-major) == col-major H_c[NR,B] = W1_c[d_in,NR]^T * X_c[d_in,B]
-// -> transA=T(112), transB=N(111), m=NR, n=B, k=d_in, lda=d_in, ldb=d_in, ldc=NR
-bool gs_gemm_chunk(gs_gpu & g, const llama_gatesight_model & m, int fi, const float * X, int nb, int d_in, float * H) {
-    const int NR = m.n_kv * m.hidden;
-    const float one = 1.0f, zero = 0.0f;
-    if (g.Memcpy(g.dX, X, (size_t) nb * d_in * 4, 1) != 0) return false;
-    if (g.Sgemm(g.handle, 112, 111, NR, nb, d_in, &one, (const float *) g.dW1[fi], d_in, (const float *) g.dX, d_in, &zero, (float *) g.dH, NR) != 0) return false;
-    return g.Memcpy(H, g.dH, (size_t) nb * NR * 4, 2) == 0;   // D2H implicitly syncs
+bool gs_up(gs_gpu & g, std::vector<void *> & v, const void * src, size_t bytes) {
+    void * p = nullptr;
+    if (g.Malloc(&p, bytes) != 0) return false;
+    v.push_back(p);
+    return g.Memcpy(p, src, bytes, 1) == 0;
 }
 bool gs_gpu_prepare(gs_gpu & g, const llama_gatesight_model & m) {
     if (g.cached_model == &m && (int) g.dW1.size() == m.n_full) return true;
     g.release_w();
     size_t max_d = 0; const size_t NR = (size_t) m.n_kv * m.hidden;
     for (int fi = 0; fi < m.n_full; fi++) max_d = std::max(max_d, m.prev[fi].size() * m.n_heads * 3);
-    g.dW1.assign(m.n_full, nullptr);
     for (int fi = 0; fi < m.n_full; fi++) {
-        const size_t bytes = m.W1s[fi].size() * 4;
-        if (g.Malloc(&g.dW1[fi], bytes) != 0 || g.Memcpy(g.dW1[fi], m.W1s[fi].data(), bytes, 1) != 0) { g.release_w(); return false; }
+        if (!gs_up(g, g.dW1, m.W1s[fi].data(), m.W1s[fi].size() * 4) || !gs_up(g, g.dB1, m.b1f[fi].data(), m.b1f[fi].size() * 4) ||
+            !gs_up(g, g.dW2, m.W2[fi].data(), m.W2[fi].size() * 4) || !gs_up(g, g.dB2, m.b2[fi].data(), m.b2[fi].size() * 4) ||
+            !gs_up(g, g.dGw, &m.gate_weights[(size_t) fi * m.n_kv], (size_t) m.n_kv * 4) ||
+            !gs_up(g, g.dPrev, m.prev[fi].data(), m.prev[fi].size() * 4)) { g.release_w(); return false; }
     }
     const size_t need_x = (size_t) GS_B * max_d * 4, need_h = (size_t) GS_B * NR * 4;
     if (need_x > g.cap_x) { if (g.dX) g.Free(g.dX); g.dX = nullptr; g.cap_x = 0; if (g.Malloc(&g.dX, need_x) != 0) { g.dX = nullptr; g.release_w(); return false; } g.cap_x = need_x; }
@@ -166,61 +234,45 @@ bool gs_gpu_prepare(gs_gpu & g, const llama_gatesight_model & m) {
 } // namespace
 
 static bool gs_score_gpu(const llama_gatesight_model & m, const uint16_t * feats, int n_tok, const std::vector<int> & perm,
-                         int tok_stride, int n_threads, const float * lut, std::vector<float> & out) {
+                         int tok_stride, int /*n_threads*/, const float * /*lut*/, std::vector<float> & out) {
     gs_gpu & g = gs_g();
     std::lock_guard<std::mutex> lk(g.mu);
-    if (!gs_gpu_init(g) || !gs_gpu_prepare(g, m)) return false;
+    if (!gs_gpu_init(g) || !gs_gpu_prepare(g, m)) { if (g.tried && !g.ok) {} else GS_DBG("[gatesight] backend=CPU (prepare failed)\n"); return false; }
     const int NH = m.n_heads, H = m.hidden, NK = m.n_kv, NR = NK * H;
-    const float inv_sqrt2 = 0.70710678118654752f;
-    size_t max_d = 0;
-    for (int fi = 0; fi < m.n_full; fi++) max_d = std::max(max_d, m.prev[fi].size() * NH * 3);
-    std::vector<float> X((size_t) GS_B * max_d), Hh((size_t) GS_B * NR);
-    std::fill(out.begin(), out.end(), 0.0f);
-    auto par = [&](int n, auto && fn) {
-        const int nt = std::max(1, std::min(n_threads, n / 256 + 1));
-        std::vector<std::thread> th;
-        for (int i = 1; i < nt; i++) th.emplace_back([&, i] { fn((int) ((int64_t) n * i / nt), (int) ((int64_t) n * (i + 1) / nt)); });
-        fn(0, (int) ((int64_t) n / nt));
-        for (auto & t : th) t.join();
-    };
-    for (int fi = 0; fi < m.n_full; fi++) {
-        const int d_in = (int) m.prev[fi].size() * NH * 3;
-        for (int c0 = 0; c0 < n_tok; c0 += GS_B) {
+    using clk = std::chrono::steady_clock;
+    auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    const auto t0 = clk::now();
+    void * dF = nullptr, * dPerm = nullptr, * dOut = nullptr;
+    auto cleanup = [&] { if (dF) g.Free(dF); if (dPerm) g.Free(dPerm); if (dOut) g.Free(dOut); };
+    const size_t fbytes = (size_t) m.n_gdn * tok_stride * NH * 3 * 2;
+    bool ok = g.Malloc(&dF, fbytes) == 0 && g.Malloc(&dPerm, perm.size() * 4) == 0 && g.Malloc(&dOut, (size_t) n_tok * 4) == 0 &&
+              g.Memcpy(dF, feats, fbytes, 1) == 0 && g.Memcpy(dPerm, perm.data(), perm.size() * 4, 1) == 0 && g.Memset(dOut, 0, (size_t) n_tok * 4) == 0 && g.Sync() == 0;
+    const auto t1 = clk::now();
+    const float one = 1.0f, zero = 0.0f;
+    for (int fi = 0; ok && fi < m.n_full; fi++) {
+        const int n_prev = (int) m.prev[fi].size(), d_in = n_prev * NH * 3;
+        for (int c0 = 0; ok && c0 < n_tok; c0 += GS_B) {
             const int nb = std::min(GS_B, n_tok - c0);
-            par(nb, [&](int a, int b) {
-                for (int t = a; t < b; t++) {
-                    float * x = &X[(size_t) t * d_in];
-                    for (size_t w = 0; w < m.prev[fi].size(); w++) {
-                        const uint16_t * src = feats + (((size_t) m.prev[fi][w] * tok_stride + c0 + t) * NH) * 3;
-                        for (int j = 0; j < NH; j++) {
-                            const uint16_t * p = src + perm[j] * 3;
-                            float * xd = x + ((size_t) w * NH + j) * 3;
-                            xd[0] = std::min(std::max(lut[p[0]], 0.0f), 1.0f);
-                            xd[1] = std::min(lut[p[1]], 0.0f);
-                            xd[2] = std::max(lut[p[2]], 0.0f);
-                        }
-                    }
-                }
-            });
-            if (!gs_gemm_chunk(g, m, fi, X.data(), nb, d_in, Hh.data())) {
-                LLAMA_LOG_WARN("gatesight: GPU GEMM failed, falling back to CPU permanently\n");
-                g.release_w(); g.ok = false; return false;
-            }
-            par(nb, [&](int a, int b) {
-                for (int t = a; t < b; t++) {
-                    const float * zt = &Hh[(size_t) t * NR]; float acc = 0;
-                    for (int k = 0; k < NK; k++) {
-                        const float * bb = &m.b1f[fi][(size_t) k * H], * w2 = &m.W2[fi][(size_t) k * H];
-                        float lg = 0;
-                        #pragma omp simd reduction(+:lg)
-                        for (int r = 0; r < H; r++) { float zz = zt[(size_t) k * H + r] + bb[r]; lg += w2[r] * (0.5f * zz * (1.0f + erff(zz * inv_sqrt2))); }
-                        acc += m.gate_weights[fi * NK + k] * 0.5f * (1.0f + tanhf(0.5f * (lg + m.b2[fi][k])));
-                    }
-                    out[c0 + t] += acc;
-                }
-            });
+            void * prevp = g.dPrev[fi]; void * Xp = g.dX; int a_nprev = n_prev, a_ntok = n_tok, a_ts = tok_stride, a_c0 = c0, a_nb = nb, a_nh = NH;
+            void * args[] = { &dF, &Xp, &prevp, &dPerm, &a_nprev, &a_ntok, &a_ts, &a_c0, &a_nb, &a_nh };
+            const long total = (long) nb * n_prev * NH;
+            ok = g.Launch(g.k_unpack, (unsigned) ((total + 255) / 256), 1, 1, 256, 1, 1, 0, nullptr, args, nullptr) == 0;
+            if (!ok) break;
+            // H[B,NR] = X[B,d_in] @ W1s[NR,d_in]^T (row-major): transA=T(112), transB=N(111)
+            ok = g.Sgemm(g.handle, 112, 111, NR, nb, d_in, &one, (const float *) g.dW1[fi], d_in, (const float *) g.dX, d_in, &zero, (float *) g.dH, NR) == 0;
+            if (!ok) break;
+            void * Hp = g.dH; void * outp = (float *) dOut + c0; int a_nk = NK, a_hid = H;
+            void * args2[] = { &Hp, &g.dB1[fi], &g.dW2[fi], &g.dB2[fi], &g.dGw[fi], &outp, &a_nb, &a_nk, &a_hid };
+            ok = g.Launch(g.k_gelu, (unsigned) nb, 1, 1, 64, 1, 1, 0, nullptr, args2, nullptr) == 0;
         }
     }
+    ok = ok && g.Sync() == 0;
+    const auto t2 = clk::now();
+    ok = ok && g.Memcpy(out.data(), dOut, (size_t) n_tok * 4, 2) == 0;
+    const auto t3 = clk::now();
+    cleanup();
+    if (!ok) { LLAMA_LOG_WARN("gatesight: GPU path failed, falling back to CPU permanently\n"); g.release_w(); g.ok = false; return false; }
+    GS_DBG("[gatesight] backend=GPU n_tok=%d h2d_ms=%.2f compute_ms=%.2f d2h_ms=%.2f\n", n_tok, ms(t0, t1), ms(t1, t2), ms(t2, t3));
     return true;
 }
 
