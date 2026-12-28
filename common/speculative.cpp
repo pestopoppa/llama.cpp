@@ -2565,6 +2565,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     dev_select_mode, selector_on_gpu,
                     is_dflash2, is_lilicorr, is_dspark,
                     n_blk_tok, max_temp, params.p_min, has_tree);
+            if (use_dev_select && llama_dspruce_is_active()) {
+                use_dev_select = false; // DSpruce needs the extended lattice rows, not the device-chain ids
+            }
             llama_set_dflash_dev_select(ctx_dft, use_dev_select);
         }
 
@@ -2643,6 +2646,37 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     selector_reset[seq_id] = false;
                 }
 
+                if (llama_dspruce_is_active()) {
+                    // COLAB-DSPRUCE-CORRECTION-HEAD-PILOT-1: shortlist-restricted serial correction per step
+                    static std::atomic<bool> logged_dspruce{false};
+                    const int32_t M = llama_dspruce_shortlist_size();
+                    if (!logged_dspruce.exchange(true)) {
+                        LOG_INF("%s: DSpruce correction head ACTIVE (LLAMA_DSPRUCE_HEAD=%s, M=%d, n_embd=%d)\n",
+                                __func__, std::getenv("LLAMA_DSPRUCE_HEAD"), M, n_embd_dec);
+                    }
+                    for (int32_t i = 1; i < n_block_tokens; ++i) {
+                        const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+                        llama_dspruce_pick pk;
+                        const bool keep = llama_dspruce_select_row(row, selector_top_k, M, dp.temperature,
+                                params.p_min, selector_rng[seq_id], pk);
+                        if (!keep) { break; }
+                        if (dp.result_p) { dp.result_p->push_back(pk.prob); }
+                        result.push_back((llama_token) pk.token);
+                        if (dp.temperature > 0.0f) {
+                            common_speculative_token_dist dist;
+                            dist.ids.assign(pk.dist_ids.begin(), pk.dist_ids.end());
+                            dist.probs = pk.dist_probs;
+                            dp.dists->push_back(std::move(dist));
+                        }
+                    }
+                    if (dp.tree_alts) { dp.tree_alts->clear(); }
+                    if (result.size() < (size_t) params.n_min) {
+                        result.clear();
+                        if (dp.dists) { dp.dists->clear(); }
+                        if (dp.result_p) { dp.result_p->clear(); }
+                    }
+                    continue;
+                }
                 int32_t predecessor = 0;
                 std::vector<int32_t> main_idx; // SPEC-DTREE-SAMPLED-V2: sampled candidate index per depth (T > 0)
                 for (int32_t i = 1; i < n_block_tokens; ++i) {

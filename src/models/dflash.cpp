@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-ext.h"
 #include "llama-dflash-select.h"
+#include "llama-dspruce.h"
 #include "ggml-c27r6-defaults.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -1728,6 +1729,71 @@ void llama_model_dflash::graph<is_enc>::build_post_sampling() const {
     packed = ggml_reshape_2d(ctx0, packed, n_embd, block_size * n_blocks);
     packed = df2_lat_maybe_dump(ctx0, packed, unary, anchor_ids, top_k, block_size, tokens_per_block, n_embd);
     cb(packed, "dflash2_lattice", -1);
+
+    // COLAB-DSPRUCE-CORRECTION-HEAD-PILOT-1 (LLAMA_DSPRUCE_HEAD=<gguf>, default OFF -> this block is skipped and the
+    // graph is untouched). Picks = incumbent greedy chain; the serial head corrects the top-M shortlist per step.
+    // Packed row (pos 1..L; row 0 zero): [cand_ids(K) | sel_scores(K) | ext_ids(E) | ext_unary(E) | delta(M) | pad],
+    // E = M+K+1, sel_scores = incumbent selector scores of candidate_ids[pos] given the chosen predecessor.
+    if (llama_dspruce_is_active() && block_size > 1) {
+        ggml_tensor * tok_embd = model.tok_embd;
+        if (tok_embd == nullptr) {
+            GGML_ASSERT(cparams.ctx_other != nullptr);
+            tok_embd = llama_get_model(cparams.ctx_other)->tok_embd;
+        }
+        ggml_backend_buffer_t wbuf = model.dflash_selector_next->buffer;
+        const llama_dspruce_head * head = llama_dspruce_head_get(
+                wbuf ? ggml_backend_buffer_get_type(wbuf) : ggml_backend_cpu_buffer_type(), n_embd);
+        GGML_ASSERT(head && tok_embd && tok_embd->ne[0] == n_embd);
+        const int64_t L = block_size - 1, M = head->M, E = M + top_k + 1;
+        GGML_ASSERT(4 * top_k + 3 * M + 2 <= n_embd);
+
+        ggml_tensor * picks = llama_dflash2_dev_select(ctx0, packed, top_k, block_size, n_blocks); // F32 [L, n_blocks]
+        ggml_tensor * ext_cands = ggml_top_k(ctx0, res->t_logits, E);
+        ggml_tensor * ext_unary = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, logits_rows, ext_cands), E, n_tokens);
+
+        std::vector<ggml_tensor *> pred_ids(L), feats(L), pred_embs(L);
+        for (int64_t j = 0; j < L; ++j) {
+            if (j == 0) {
+                pred_ids[j] = anchor_ids;
+            } else {
+                ggml_tensor * pk = ggml_cont(ctx0, ggml_view_2d(ctx0, picks, 1, n_blocks, L * picks->nb[0], (j - 1) * picks->nb[0]));
+                pred_ids[j] = ggml_reshape_1d(ctx0, ggml_cast(ctx0, pk, GGML_TYPE_I32), n_blocks);
+            }
+            feats[j] = ggml_cont(ctx0, ggml_view_2d(ctx0, res->t_embd, n_embd, n_blocks,
+                    tokens_per_block * res->t_embd->nb[1], (j + 1) * res->t_embd->nb[1]));
+            pred_embs[j] = ggml_get_rows(ctx0, tok_embd, pred_ids[j]); // [H, n_blocks]
+        }
+        std::vector<ggml_tensor *> deltas = llama_dspruce_build_deltas(ctx0, *head, feats, pred_embs);
+
+        ggml_tensor * dpacked = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, 1, n_blocks), 0.0f);
+        for (int64_t pos = 1; pos < block_size; ++pos) {
+            const int64_t j = pos - 1;
+            ggml_tensor * successor = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, model.dflash_selector_next,
+                    ggml_reshape_1d(ctx0, candidate_ids[pos], top_k * n_blocks)), rank, top_k, n_blocks);
+            ggml_tensor * hidden_pos = ggml_reshape_3d(ctx0, ggml_cont(ctx0, ggml_view_2d(ctx0, hidden, rank, n_blocks,
+                    tokens_per_block * hidden->nb[1], pos * hidden->nb[1])), rank, 1, n_blocks);
+            ggml_tensor * pred_cb = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, model.dflash_selector_prev, pred_ids[j]),
+                    rank, 1, n_blocks);
+            ggml_tensor * sel = ggml_reshape_2d(ctx0, ggml_add(ctx0,
+                    ggml_mul_mat(ctx0, successor, ggml_mul(ctx0, pred_cb, hidden_pos)),
+                    ggml_reshape_3d(ctx0, unary_logits[pos], top_k, 1, n_blocks)), top_k, n_blocks);
+            ggml_tensor * eid = ggml_cont(ctx0, ggml_view_2d(ctx0, ext_cands, E, n_blocks,
+                    tokens_per_block * ext_cands->nb[1], pos * ext_cands->nb[1]));
+            ggml_tensor * eun = ggml_cont(ctx0, ggml_view_2d(ctx0, ext_unary, E, n_blocks,
+                    tokens_per_block * ext_unary->nb[1], pos * ext_unary->nb[1]));
+            ggml_tensor * row = ggml_concat(ctx0, ggml_cast(ctx0, candidate_ids[pos], GGML_TYPE_F32), sel, 0);
+            row = ggml_concat(ctx0, row, ggml_cast(ctx0, eid, GGML_TYPE_F32), 0);
+            row = ggml_concat(ctx0, row, eun, 0);
+            row = ggml_concat(ctx0, row, deltas[j], 0);
+            row = ggml_pad(ctx0, row, n_embd - row->ne[0], 0, 0, 0);
+            dpacked = ggml_concat(ctx0, dpacked, ggml_reshape_3d(ctx0, row, n_embd, 1, n_blocks), 1);
+        }
+        dpacked = ggml_reshape_2d(ctx0, dpacked, n_embd, block_size * n_blocks);
+        cb(dpacked, "dspruce_lattice", -1);
+        res->t_h_nextn = dpacked;
+        ggml_build_forward_expand(gf, dpacked);
+        return;
+    }
 
     // Q8-SERVED-DEV-SELECT-1 / Q8-SERVED-IDLE-1 (LLAMA_DFLASH_DEV_SELECT, default auto=ON when selector is on GPU):
     // run the greedy selector argmax chain on the device as a graph tail and emit only the drafted ids, so the host

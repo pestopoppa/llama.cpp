@@ -8,6 +8,8 @@
 
 #include <cstdint>
 #include <map>
+#include <random>
+#include <vector>
 
 // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.
 LLAMA_API struct ggml_cgraph * llama_graph_reserve(
@@ -247,3 +249,19 @@ LLAMA_API bool llama_model_dspark_sample_from_anchor(const struct llama_model * 
 
 // true when the DSpark drafter ships a confidence projection head
 LLAMA_API bool llama_model_dspark_has_confidence_head(const struct llama_model * model);
+
+// COLAB-DSPRUCE-CORRECTION-HEAD-PILOT-1: LLAMA_DSPRUCE_HEAD=<gguf> opts in (unset/empty = off, no change anywhere).
+LLAMA_API bool    llama_dspruce_is_active(void);
+LLAMA_API int32_t llama_dspruce_shortlist_size(void); // M of the head (0 when off); fail-closed load
+struct llama_dspruce_pick {
+    int32_t              token = -1;
+    float                prob  = 0.0f;
+    std::vector<int32_t> dist_ids;   // T > 0 only: shortlist ids / probs (size M)
+    std::vector<float>   dist_probs;
+};
+// Packed row: [cand_ids(K) | sel_scores(K) | ext_ids(E) | ext_unary(E) | delta(M) | pad], E = M+K+1.
+// Scatter selector scores into the extended unary, stable-sort desc (ties: smaller id), add delta to entries [0,M).
+// T <= 0: exact argmax over entries [0,M] (shortlist + best off-shortlist). T > 0: softmax over [0,M) + sample.
+// Returns false when the p_min gate rejects the pick (caller stops the draft chain).
+LLAMA_API bool llama_dspruce_select_row(const float * row, int32_t top_k, int32_t shortlist, float temperature,
+        float p_min, std::mt19937 & rng, llama_dspruce_pick & out);

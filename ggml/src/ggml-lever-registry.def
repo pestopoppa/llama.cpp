@@ -420,3 +420,4 @@ GGML_LEVER(GGML_LEVER_ENV_LLAMA_SERVER_SWA_REUSE, "env_llama_server_swa_reuse", 
 GGML_LEVER(GGML_LEVER_ENV_LLAMA_KPF_REPLAY_LOGITS, "env_llama_kpf_replay_logits", "LLAMA_KPF_REPLAY_LOGITS", 0, "Hybrid", "", "", "opt-in (unset = off); KPF replay logit diagnostic trace")
 GGML_LEVER(GGML_LEVER_ENV_LLAMA_CHECKPOINT_BYTE_BUDGET, "env_llama_checkpoint_byte_budget", "LLAMA_CHECKPOINT_BYTE_BUDGET", 0, "Hybrid", "", "", "[value] per-slot checkpoint byte budget (0 = unbounded)")
 GGML_LEVER(GGML_LEVER_ENV_LLAMA_SERVER_SEQRM_FATAL, "env_llama_server_seqrm_fatal", "LLAMA_SERVER_SEQRM_FATAL", 0, "Hybrid", "", "", "opt-in (unset = off); abort on refused prompt rollback")
+GGML_LEVER(GGML_LEVER_ENV_LLAMA_DSPRUCE_HEAD, "env_llama_dspruce_head", "LLAMA_DSPRUCE_HEAD", 0, "Hybrid", "", "", "[value] path to DSpruce Q8_0 GGUF correction head (unset = off); COLAB-DSPRUCE-CORRECTION-HEAD-PILOT-1")

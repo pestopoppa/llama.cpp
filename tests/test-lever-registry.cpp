@@ -112,8 +112,8 @@ int main(int argc, char ** argv) {
         }
         const std::string path = argc == 2 ? argv[1] :
             "test-lever-registry-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".json";
-        CHECK(ggml_lever_registry_count() == 414);
-        CHECK(sizeof(table) / sizeof(table[0]) == 414);
+        CHECK(ggml_lever_registry_count() == 415);
+        CHECK(sizeof(table) / sizeof(table[0]) == 415);
         {
             std::set<std::string> envs;
             for (const metadata & item : table) {

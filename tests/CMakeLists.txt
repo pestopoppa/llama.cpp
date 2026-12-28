@@ -396,6 +396,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-qwen4-dflash-tap-source PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build_and_test(test-dflash-fc-norm.cpp)
     target_include_directories(test-dflash-fc-norm PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    llama_build_and_test(test-dspruce-hook.cpp) # COLAB-DSPRUCE-CORRECTION-HEAD-PILOT-1 (pure CPU)
+    target_include_directories(test-dspruce-hook PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build_and_test(test-kpf-restore-recovery.cpp)
     target_include_directories(test-kpf-restore-recovery PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build(test-kpf-rs1-state-hash.cpp) # KPF-RS-1: needs a real hybrid GGUF (-m), run manually
