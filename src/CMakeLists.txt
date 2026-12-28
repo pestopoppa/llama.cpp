@@ -28,6 +28,7 @@ add_library(llama
             llama-kv-cache-iswa.cpp
             llama-kv-cache-dsa.cpp
             llama-kv-compress.cpp
+            llama-kv-compress-gatesight.cpp
             llama-kv-cache-dsv4.cpp
             llama-kv-host-mirror.cpp
             llama-kv-host-mirror-bind.cpp
@@ -65,6 +66,11 @@ set_target_properties(llama PROPERTIES
 target_include_directories(llama PRIVATE .)
 target_include_directories(llama PRIVATE ../ggml/src)
 target_include_directories(llama PUBLIC ../include)
+# KVC-GATESIGHT: AVX-512 scorer TU only (runs only when LLAMA_GATESIGHT_MODEL / selector=gatesight is used)
+if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set_source_files_properties(llama-kv-compress-gatesight.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mavx512f;-mfma;-ffast-math;-fopenmp-simd")
+endif()
+
 target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 
 target_link_libraries(llama PUBLIC ggml)

@@ -658,6 +658,7 @@ llama_build_and_test(test-am-beta-injection.cpp)
 # PHOTON/Lux KV pooling: plan, mean-pool/beta and C3 residual math vs the Python reference (model-free)
 llama_build_and_test(test-photon-kv-compress.cpp)
 llama_build_and_test(test-kv-compress-keeplist.cpp) # KVC-GDN-SCORER-REPLAY-1: keep-list/external-score planner + partial-rotary RoPE (CPU, no model)
+llama_build_and_test(test-kv-compress-gatesight.cpp) # KVC-GATESIGHT-FUSED-EXTRACT-1: native GateSight scorer parity+speed (needs on-disk dumps; skips if absent)
 
 if (UNIX AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
     llama_test(test-backend-ops NAME test-backend-ops-iqk

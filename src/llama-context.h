@@ -29,6 +29,7 @@ struct llama_kv_mirror;
 
 // KVQ-KMEAN-DUMP-HOOK-1 opt-in post-RoPE K/Q dump hook (default OFF, zero overhead when unset)
 class llama_kvq_dump;
+struct llama_gatesight_capture;
 class llama_moer_extract;
 
 class llama_io_read_i;
@@ -60,6 +61,8 @@ struct llama_context {
                   llama_context_params params);
 
     ~llama_context();
+
+    llama_gatesight_capture * get_gatesight() const { return gatesight.get(); } // null unless LLAMA_GATESIGHT_MODEL
 
     // reserve a new backend scheduler (if needed)
     // for example, when:
@@ -563,6 +566,8 @@ private:
 
     // KVQ-KMEAN-DUMP-HOOK-1: null unless LLAMA_DUMP_POST_ROPE_KQ_DIR is set and non-empty.
     std::unique_ptr<llama_kvq_dump> kvq_dump;
+    // KVC-GATESIGHT-FUSED-EXTRACT-1: null unless LLAMA_GATESIGHT_MODEL is set (zero overhead otherwise).
+    std::unique_ptr<llama_gatesight_capture> gatesight;
     std::unique_ptr<llama_moer_extract> moer_extract;
 };
 

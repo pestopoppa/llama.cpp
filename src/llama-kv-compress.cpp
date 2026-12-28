@@ -4,6 +4,7 @@
 #include "llama-memory-hybrid.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-impl.h"
+#include "llama-kv-compress-gatesight.h"
 #include "llama-model.h"
 
 #include "ggml.h"
@@ -1516,4 +1517,31 @@ int32_t llama_memory_compact_photon(llama_context * ctx, llama_seq_id seq_id, ll
         params.compressor_path = p.compressor_path;
     }
     return llama_kv_compress_photon_pool(ctx, seq_id, params, nullptr, nullptr);
+}
+
+bool llama_kv_compress_gatesight_keep(llama_context * ctx, llama_seq_id seq_id, float keep_ratio, int keep_first,
+                                      int n_recent, std::vector<int32_t> & keep_positions, double * score_ms) {
+    if (!ctx || !ctx->get_gatesight() || !(keep_ratio >= 0.0f && keep_ratio <= 1.0f)) return false;
+    const llama_pos pmax = llama_memory_seq_pos_max(llama_get_memory(ctx), seq_id);
+    if (pmax < 0) return false;
+    const int n = pmax + 1;
+    std::vector<float> sc = llama_gatesight_capture_score(*ctx->get_gatesight(), seq_id, n, std::max(1, (int) std::thread::hardware_concurrency() / 2), score_ms);
+    if ((int) sc.size() != n) return false;
+    const int sinks = std::min(std::max(keep_first, 0), n), tail0 = std::max(sinks, n - std::max(n_recent, 0));
+    const int budget = std::max(0, (int) std::lround(keep_ratio * n) - sinks - (n - tail0));
+    std::vector<int32_t> mid;
+    for (int p = sinks; p < tail0; p++) mid.push_back(p);
+    const int k = std::min<int>(budget, (int) mid.size());
+    std::partial_sort(mid.begin(), mid.begin() + k, mid.end(), [&](int32_t a, int32_t b) { return sc[a] > sc[b] || (sc[a] == sc[b] && a < b); });
+    mid.resize(k);
+    keep_positions.clear();
+    for (int p = 0; p < sinks; p++) keep_positions.push_back(p);
+    keep_positions.insert(keep_positions.end(), mid.begin(), mid.end());
+    for (int p = tail0; p < n; p++) keep_positions.push_back(p);
+    std::sort(keep_positions.begin(), keep_positions.end());
+    return true;
+}
+
+void llama_kv_compress_gatesight_invalidate(llama_context * ctx, llama_seq_id seq_id) {
+    if (ctx && ctx->get_gatesight()) ctx->get_gatesight()->clear_seq(seq_id);
 }

@@ -693,6 +693,7 @@ struct server_task_result_slot_compact : server_task_result {
     std::string scorer       = "expected_attention";
     float      beta          = 0.0f;
     int        n_beta_set    = 0;
+    double     gatesight_score_ms = -1.0;  // >=0 only with selector "gatesight"
     json       photon;                     // only with selector "photon_pool"
 
     virtual json to_json() override;

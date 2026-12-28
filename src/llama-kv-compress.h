@@ -47,6 +47,16 @@ struct llama_kv_compress_params {
     std::vector<int32_t> keep_positions;
 };
 
+// KVC-GATESIGHT-FUSED-EXTRACT-1: selector "gatesight" (LLAMA_KV_COMPRESS_GATESIGHT). Needs LLAMA_GATESIGHT_MODEL set at
+// context creation. Scores the captured GDN features of seq_id over positions [0, pos_max], protects keep_first sinks and
+// the last n_recent positions, and fills keep_positions (strictly ascending, ~round(keep_ratio*n) total) for use as
+// llama_kv_compress_params::keep_positions. Returns false (out untouched) if capture is off/incomplete. score_ms = scorer time.
+#define LLAMA_KV_COMPRESS_GATESIGHT 3
+bool llama_kv_compress_gatesight_keep(llama_context * ctx, llama_seq_id seq_id, float keep_ratio, int keep_first,
+                                      int n_recent, std::vector<int32_t> & keep_positions, double * score_ms);
+// drop the captured features of seq_id (call after position-renumbering compaction)
+void llama_kv_compress_gatesight_invalidate(llama_context * ctx, llama_seq_id seq_id);
+
 // Partial-rotary RoPE helpers (only the first d_rot of d_head dims rotate; d_rot even, <= d_head).
 // rope_forward(x, pos) rotates by +pos, rope_inverse undoes it; exposed for unit tests.
 void llama_kv_compress_rope_inverse(float * out, const float * x, int d_head, int d_rot, float theta_base, int pos);

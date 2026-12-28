@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "llama-kv-compress-gatesight.h"
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -364,6 +365,16 @@ llama_context::llama_context(
         kvq_dump                  = std::move(dump);
         cparams.cb_eval           = llama_kvq_dump::eval_callback;
         cparams.cb_eval_user_data = kvq_dump.get();
+    }
+
+    // KVC-GATESIGHT-FUSED-EXTRACT-1: opt-in GDN feature capture; chains (preserves) any caller cb_eval.
+    if (auto gs = llama_gatesight_capture::create_from_env((int) GGML_PAD(cparams.n_ctx, 256), cparams.cb_eval, cparams.cb_eval_user_data)) {
+        if (mmap_eviction_enabled || kvq_dump) {
+            throw std::runtime_error("LLAMA_GATESIGHT_MODEL cannot be combined with LLAMA_MMAP_EVICT_LAST_USE=1 / LLAMA_DUMP_POST_ROPE_KQ_DIR");
+        }
+        gatesight                 = std::move(gs);
+        cparams.cb_eval           = llama_gatesight_capture::eval_callback;
+        cparams.cb_eval_user_data = gatesight.get();
     }
 
     moer_extract = llama_moer_extract::create_from_env(hparams.n_layer());
@@ -2216,6 +2227,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // zero-output ubatch does not leave behind; that case takes the graph path
     if (kvq_dump) {
         kvq_dump->on_ubatch_begin();
+    }
+    if (gatesight) {
+        gatesight->on_ubatch_begin(ubatch);
     }
 
     if (llama_fused_decode_env_enabled() && !kvq_dump && !shared_compute_buffers_active() && !cparams.rs_replay /* [RS-REPLAY] fused decode bypasses the replay graph */ && !moe_cache && model.supports_fused_decode() && model.exl3_aux.empty() && model.hdmd.rot.empty() &&

@@ -1797,6 +1797,9 @@ json server_task_result_slot_compact::to_json() {
         { "logical_context_reclaimed",  logical_context_reclaimed },
         { "reclaim_mode",               compact_positions ? "position_compaction" : "evict_only_gapped" },
     };
+    if (gatesight_score_ms >= 0.0) {
+        res["gatesight_score_ms"] = gatesight_score_ms;
+    }
     if (compact_positions) {
         res["prompt_tokens_after"] = kept_positions.size();
         res["kept_positions"]      = kept_positions;

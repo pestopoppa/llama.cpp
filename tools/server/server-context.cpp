@@ -5436,6 +5436,7 @@ private:
                     const size_t n_erased = slot->prompt.tokens.size();
 
                     slot->prompt_clear();
+                    llama_kv_compress_gatesight_invalidate(ctx_tgt, id_slot); // never mix stale GDN capture
 
                     auto res = std::make_unique<server_task_result_slot_erase>();
                     res->id       = task.id;
@@ -5503,6 +5504,16 @@ private:
                     }
 
                     llama_kv_compress_params ea_params = make_server_expected_attention_params(task);
+                    const bool gatesight = task.slot_action.selector == "gatesight";
+                    double gatesight_ms = -1.0;
+                    if (gatesight) {
+                        // KVC-GATESIGHT-FUSED-EXTRACT-1: score captured GDN features -> keep list (same path as keep_positions)
+                        if (!llama_kv_compress_gatesight_keep(ctx_tgt, id_slot, task.slot_action.keep_ratio,
+                                task.slot_action.keep_first, 8, ea_params.keep_positions, &gatesight_ms)) {
+                            send_error(task, "gatesight: capture unavailable/incomplete (set LLAMA_GATESIGHT_MODEL and prefill the slot in this process)", ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
+                    }
 
                     std::vector<llama_pos> kept;
                     if (ea_params.compact_positions) {
@@ -5542,6 +5553,10 @@ private:
                         break;
                     }
 
+                    if (gatesight && ea_params.compact_positions) {
+                        llama_kv_compress_gatesight_invalidate(ctx_tgt, id_slot); // positions renumbered
+                    }
+
                     if (n_evicted > 0) {
                         // [KPF-11] holes in the cells: this slot is no longer a valid fork source
                         if (server_slot * sl = get_slot_by_id(id_slot)) {
@@ -5579,7 +5594,8 @@ private:
                     res->compact_positions = ea_params.compact_positions;
                     res->logical_context_reclaimed = ea_params.compact_positions && n_evicted > 0;
                     res->kept_positions = std::move(kept);
-                    res->scorer        = l4 ? "am_l4_uniform" : "expected_attention";
+                    res->scorer        = l4 ? "am_l4_uniform" : gatesight ? "gatesight" : "expected_attention";
+                    res->gatesight_score_ms = gatesight_ms;
                     res->beta          = l4 ? task.slot_action.beta : 0.0f;
                     res->n_beta_set    = n_beta_set;
                     queue_results.send(std::move(res));
@@ -9997,8 +10013,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_compact(const 
     if (body.is_object() && body.contains("selector") && body["selector"].is_string()) {
         task.slot_action.selector = body["selector"].get<std::string>();
     }
-    if (task.slot_action.selector != "expected_attention" && task.slot_action.selector != "uniform_l4" && task.slot_action.selector != "photon_pool") {
-        res->error(format_error_response("selector must be 'expected_attention', 'uniform_l4' or 'photon_pool'", ERROR_TYPE_INVALID_REQUEST));
+    if (task.slot_action.selector != "expected_attention" && task.slot_action.selector != "uniform_l4" && task.slot_action.selector != "photon_pool" && task.slot_action.selector != "gatesight") {
+        res->error(format_error_response("selector must be 'expected_attention', 'uniform_l4', 'photon_pool' or 'gatesight'", ERROR_TYPE_INVALID_REQUEST));
         return res;
     }
     // "selector":"photon_pool" -> PHOTON/Lux chunk pooling: chunk_size, sink, local, landmark_frac, rung ("C0".."C3"),
