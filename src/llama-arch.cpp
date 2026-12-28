@@ -369,6 +369,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_TARGET_LAYERS,         "%s.target_layers"        },
     { LLM_KV_TARGET_HIDDEN_SIZE,    "%s.target_hidden_size"   },
     { LLM_KV_DFLASH_BLOCK_SIZE,       "%s.block_size"         },
+    { LLM_KV_DFLASH_FC_NORM,          "%s.fc_norm"            },
     { LLM_KV_DFLASH_CONV_KERNEL_SIZE, "%s.conv_kernel_size"   },
     { LLM_KV_DFLASH_CONV_GROUP_SIZE,  "%s.conv_group_size"    },
     { LLM_KV_DFLASH_SELECTOR_RANK,    "%s.selector_rank"      },
