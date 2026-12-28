@@ -244,16 +244,26 @@ static bool gs_score_gpu(const llama_gatesight_model & m, const uint16_t * feats
     const auto t0 = clk::now();
     void * dF = nullptr, * dPerm = nullptr, * dOut = nullptr;
     auto cleanup = [&] { if (dF) g.Free(dF); if (dPerm) g.Free(dPerm); if (dOut) g.Free(dOut); };
-    const size_t fbytes = (size_t) m.n_gdn * tok_stride * NH * 3 * 2;
-    bool ok = g.Malloc(&dF, fbytes) == 0 && g.Malloc(&dPerm, perm.size() * 4) == 0 && g.Malloc(&dOut, (size_t) n_tok * 4) == 0 &&
-              g.Memcpy(dF, feats, fbytes, 1) == 0 && g.Memcpy(dPerm, perm.data(), perm.size() * 4, 1) == 0 && g.Memset(dOut, 0, (size_t) n_tok * 4) == 0 && g.Sync() == 0;
+    const size_t layer_bytes = (size_t) n_tok * NH * 3 * 2;
+    const size_t fbytes = (size_t) m.n_gdn * layer_bytes;
+    bool ok = g.Malloc(&dF, fbytes) == 0 && g.Malloc(&dPerm, perm.size() * 4) == 0 && g.Malloc(&dOut, (size_t) n_tok * 4) == 0;
+    if (ok) {
+        if (tok_stride == n_tok) {
+            ok = g.Memcpy(dF, feats, fbytes, 1) == 0;
+        } else {
+            for (int il = 0; ok && il < m.n_gdn; il++) {
+                ok = g.Memcpy((char *) dF + (size_t) il * layer_bytes, feats + (size_t) il * tok_stride * NH * 3, layer_bytes, 1) == 0;
+            }
+        }
+        ok = ok && g.Memcpy(dPerm, perm.data(), perm.size() * 4, 1) == 0 && g.Memset(dOut, 0, (size_t) n_tok * 4) == 0 && g.Sync() == 0;
+    }
     const auto t1 = clk::now();
     const float one = 1.0f, zero = 0.0f;
     for (int fi = 0; ok && fi < m.n_full; fi++) {
         const int n_prev = (int) m.prev[fi].size(), d_in = n_prev * NH * 3;
         for (int c0 = 0; ok && c0 < n_tok; c0 += GS_B) {
             const int nb = std::min(GS_B, n_tok - c0);
-            void * prevp = g.dPrev[fi]; void * Xp = g.dX; int a_nprev = n_prev, a_ntok = n_tok, a_ts = tok_stride, a_c0 = c0, a_nb = nb, a_nh = NH;
+            void * prevp = g.dPrev[fi]; void * Xp = g.dX; int a_nprev = n_prev, a_ntok = n_tok, a_ts = n_tok, a_c0 = c0, a_nb = nb, a_nh = NH;
             void * args[] = { &dF, &Xp, &prevp, &dPerm, &a_nprev, &a_ntok, &a_ts, &a_c0, &a_nb, &a_nh };
             const long total = (long) nb * n_prev * NH;
             ok = g.Launch(g.k_unpack, (unsigned) ((total + 255) / 256), 1, 1, 256, 1, 1, 0, nullptr, args, nullptr) == 0;
