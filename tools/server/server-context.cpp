@@ -9962,6 +9962,8 @@ static llama_kv_compress_params make_server_expected_attention_params(const serv
     ea_params.n_future          = task.slot_action.n_future;
     ea_params.use_covariance    = task.slot_action.use_covariance;
     ea_params.layer_weights     = task.slot_action.layer_weights;
+    ea_params.external_scores   = task.slot_action.external_scores;
+    ea_params.keep_positions    = task.slot_action.keep_positions;
 
     // Opt-in: the SLOT_COMPACT handler then rewrites the slot prompt and drops its checkpoints.
     // Default is gapped eviction.
@@ -10060,6 +10062,44 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_compact(const 
     if (body.is_object() && body.contains("layer_weights") && body["layer_weights"].is_array()) {
         for (const auto & w : body["layer_weights"]) {
             task.slot_action.layer_weights.push_back(w.get<float>());
+        }
+    }
+
+    // KVC-GDN-SCORER-REPLAY-1: optional strict-typed injection of per-position scores / an explicit keep list
+    if (body.is_object() && (body.contains("external_scores") || body.contains("keep_positions"))) {
+        if (task.slot_action.selector != "expected_attention") {
+            res->error(format_error_response("external_scores / keep_positions require selector 'expected_attention'", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (body.contains("external_scores")) {
+            const json & a = body["external_scores"];
+            if (!a.is_array() || a.empty()) {
+                res->error(format_error_response("external_scores must be a non-empty array of numbers", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            for (const json & v : a) {
+                if (!v.is_number() || !std::isfinite(v.get<double>())) {
+                    res->error(format_error_response("external_scores must contain only finite numbers", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                task.slot_action.external_scores.push_back(v.get<float>());
+            }
+        }
+        if (body.contains("keep_positions")) {
+            const json & a = body["keep_positions"];
+            if (!a.is_array() || a.empty()) {
+                res->error(format_error_response("keep_positions must be a non-empty array of integers", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            int64_t prev = -1;
+            for (const json & v : a) {
+                if (!v.is_number_integer() || v.get<int64_t>() < 0 || v.get<int64_t>() > INT32_MAX || v.get<int64_t>() <= prev) {
+                    res->error(format_error_response("keep_positions must be strictly ascending integers in [0, 2^31)", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                prev = v.get<int64_t>();
+                task.slot_action.keep_positions.push_back((int32_t) prev);
+            }
         }
     }
 

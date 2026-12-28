@@ -222,6 +222,8 @@ struct server_task {
         int   n_future         = 128;   // RoPE averaging window
         bool  use_covariance   = true;  // include covariance term (more accurate)
         std::vector<float> layer_weights; // per-attention-layer scoring weights (empty = uniform)
+        std::vector<float>   external_scores; // KVC-GDN-SCORER-REPLAY-1: per-position scores (empty = stock EA)
+        std::vector<int32_t> keep_positions;  // explicit positions to retain (empty = score-based)
         bool  compact_positions = false;  // renumber surviving positions and rewrite the slot prompt
         int   keep_recent       = 1;      // tail tokens protected when compact_positions (min 1)
 

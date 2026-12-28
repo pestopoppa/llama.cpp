@@ -35,7 +35,22 @@ struct llama_kv_compress_params {
     // Example: deep layers matter more for code → weights = [0.5, 0.5, ..., 2.0, 2.0]
     //          early layers matter more for chat → weights = [2.0, 2.0, ..., 0.5, 0.5]
     std::vector<float> layer_weights;
+
+    // KVC-GDN-SCORER-REPLAY-1 seam (both default empty = stock behaviour, bit-identical).
+    // external_scores: one score per position [0, pos_max] (indexed by position); when non-empty, bypasses EA scoring.
+    //   A wrong length / non-finite value fails closed (score() returns {}, evict*() return -1).
+    // keep_positions: explicit positions to retain (strictly ascending, >= 0, occupied). The sinks (n_sink) and the
+    //   recent tail still survive; every other position is evicted. Overrides compression_ratio / scores.
+    // Eviction is gapped (original RoPE positions + recurrent GDN state untouched) unless compact_positions is set,
+    // so a separate mask_only mode is not needed.
+    std::vector<float>   external_scores;
+    std::vector<int32_t> keep_positions;
 };
+
+// Partial-rotary RoPE helpers (only the first d_rot of d_head dims rotate; d_rot even, <= d_head).
+// rope_forward(x, pos) rotates by +pos, rope_inverse undoes it; exposed for unit tests.
+void llama_kv_compress_rope_inverse(float * out, const float * x, int d_head, int d_rot, float theta_base, int pos);
+void llama_kv_compress_rope_forward(float * out, const float * x, int d_head, int d_rot, float theta_base, int pos);
 
 // Score all KV positions for a sequence across all attention layers.
 // Returns per-position importance scores (higher = more important).
@@ -199,6 +214,62 @@ inline std::vector<llama_pos> llama_kv_compress_plan(
         }
     }
     return kept;
+}
+
+// Keep-list / external-score planner. positions: sorted occupied positions; scores: empty (stock) or one per
+// positions[i]; keep_positions: empty or strictly ascending subset of positions. Survivors = sinks + tail
+// (max(n_recent,0)) + keep_positions, or, without keep_positions, the stock llama_kv_compress_plan().
+// Fails closed (false, err set, kept untouched) on bad lengths, negative / unknown / unsorted positions,
+// non-finite scores or ratio outside [0,1].
+inline bool llama_kv_compress_plan_from_keep_list(
+        const std::vector<llama_pos> & positions,
+        const std::vector<float>     & scores,
+        const std::vector<int32_t>   & keep_positions,
+        float ratio, int n_sink, int n_recent,
+        std::vector<llama_pos>       & kept,
+        std::string                  & err) {
+    const int n = (int) positions.size();
+    if (!scores.empty() && (int) scores.size() != n) {
+        err = "external_scores length does not match the number of positions";
+        return false;
+    }
+    for (const float s : scores) {
+        if (!(s == s) || s > 3.4e38f || s < -3.4e38f) {
+            err = "external_scores contains a non-finite value";
+            return false;
+        }
+    }
+    if (!(ratio >= 0.0f && ratio <= 1.0f)) {
+        err = "compression ratio out of [0,1]";
+        return false;
+    }
+    if (keep_positions.empty()) {
+        if (scores.empty()) {
+            err = "neither scores nor keep_positions given";
+            return false;
+        }
+        kept = llama_kv_compress_plan(positions, scores, ratio, n_sink, n_recent);
+        return true;
+    }
+    std::vector<bool> keep(n, false);
+    int64_t prev = -1;
+    for (const int32_t p : keep_positions) {
+        if (p < 0) { err = "keep_positions contains a negative position"; return false; }
+        if (p <= prev) { err = "keep_positions must be strictly ascending"; return false; }
+        prev = p;
+        const auto it = std::lower_bound(positions.begin(), positions.end(), (llama_pos) p);
+        if (it == positions.end() || *it != p) { err = "keep_positions contains a position that is not in the cache"; return false; }
+        keep[it - positions.begin()] = true;
+    }
+    const int head = std::min(std::max(n_sink, 0), n);
+    const int tail = std::min(std::max(n_recent, 0), n - head);
+    for (int i = 0; i < head; i++) keep[i] = true;
+    for (int i = n - tail; i < n; i++) keep[i] = true;
+    kept.clear();
+    for (int i = 0; i < n; i++) {
+        if (keep[i]) kept.push_back(positions[i]);
+    }
+    return true;
 }
 
 // Remove everything not in kept (sorted) from [0, n_pos) and renumber the survivors to [0, kept.size()).

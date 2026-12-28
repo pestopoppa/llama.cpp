@@ -13,6 +13,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -25,10 +26,12 @@
 // RoPE helpers (inverse + averaged forward)
 // ---------------------------------------------------------------------------
 
-static void rope_inverse(float * out, const float * x, int d_head, float theta_base, int pos) {
-    const int half = d_head / 2;
+// d_rot <= d_head: only the first d_rot dims rotate (partial rotary, e.g. qwen35: 64 of 256); the rest pass through
+void llama_kv_compress_rope_inverse(float * out, const float * x, int d_head, int d_rot, float theta_base, int pos) {
+    const int half = d_rot / 2;
+    for (int i = d_rot; i < d_head; i++) out[i] = x[i];
     for (int i = 0; i < half; i++) {
-        float freq = 1.0f / powf(theta_base, (float)(2 * i) / (float)d_head);
+        float freq = 1.0f / powf(theta_base, (float)(2 * i) / (float)d_rot);
         float angle = (float)pos * freq;
         float cos_a = cosf(angle);
         float sin_a = sinf(angle);
@@ -37,12 +40,26 @@ static void rope_inverse(float * out, const float * x, int d_head, float theta_b
     }
 }
 
-static void rope_avg_cos_sin(float * avg_cos, float * avg_sin, int d_head,
+void llama_kv_compress_rope_forward(float * out, const float * x, int d_head, int d_rot, float theta_base, int pos) {
+    const int half = d_rot / 2;
+    for (int i = d_rot; i < d_head; i++) out[i] = x[i];
+    for (int i = 0; i < half; i++) {
+        float freq = 1.0f / powf(theta_base, (float)(2 * i) / (float)d_rot);
+        float angle = (float)pos * freq;
+        float cos_a = cosf(angle);
+        float sin_a = sinf(angle);
+        const float x0 = x[i], x1 = x[i + half];
+        out[i]        = x0 * cos_a - x1 * sin_a;
+        out[i + half] = x0 * sin_a + x1 * cos_a;
+    }
+}
+
+static void rope_avg_cos_sin(float * avg_cos, float * avg_sin, int d_rot,
                              float theta_base, int pos_start, int n_future) {
-    const int half = d_head / 2;
+    const int half = d_rot / 2;
     for (int i = 0; i < half; i++) {
         float sum_cos = 0.0f, sum_sin = 0.0f;
-        float freq = 1.0f / powf(theta_base, (float)(2 * i) / (float)d_head);
+        float freq = 1.0f / powf(theta_base, (float)(2 * i) / (float)d_rot);
         for (int p = pos_start; p < pos_start + n_future; p++) {
             float angle = (float)p * freq;
             sum_cos += cosf(angle);
@@ -54,13 +71,26 @@ static void rope_avg_cos_sin(float * avg_cos, float * avg_sin, int d_head,
 }
 
 static void rope_apply_avg(float * out, const float * x,
-                           const float * avg_cos, const float * avg_sin, int d_head) {
-    const int half = d_head / 2;
+                           const float * avg_cos, const float * avg_sin, int d_head, int d_rot) {
+    const int half = d_rot / 2;
+    for (int i = d_rot; i < d_head; i++) out[i] = x[i];
     for (int i = 0; i < half; i++) {
         out[i]        = x[i] * avg_cos[i] - x[i + half] * avg_sin[i];
         out[i + half] = x[i] * avg_sin[i] + x[i + half] * avg_cos[i];
     }
 }
+
+// per-layer geometry from hparams: hybrid models (qwen35) have a head dim that is NOT n_embd / n_head and rotate only n_rot dims
+struct kvc_geom { int n_kv_heads, n_q_heads, d_head, d_rot; };
+static bool kvc_layer_geom(const llama_model * model, int il, kvc_geom & g) {
+    const llama_hparams & hp = model->hparams;
+    g.n_kv_heads = (int) hp.n_head_kv(il);
+    g.n_q_heads  = (int) hp.n_head(il);
+    g.d_head     = (int) hp.n_embd_head_k(il);
+    g.d_rot      = std::min(g.d_head, (int) hp.n_rot(il)) & ~1;
+    return g.n_kv_heads > 0 && g.n_q_heads > 0 && g.d_head > 0 && g.d_rot > 0 && (int) hp.n_embd_head_v(il) == g.d_head;
+}
+static float kvc_theta(const llama_model * model);
 
 // ---------------------------------------------------------------------------
 // KV data extraction (any quantized type → f32)
@@ -126,7 +156,7 @@ static void extract_layer_kv_f32(
 
 static std::vector<float> score_layer(
         const float * k_data, const float * v_data, const int * positions,
-        int n_kv, int n_kv_heads, int d_head, float theta_base,
+        int n_kv, int n_kv_heads, int d_head, int d_rot, float theta_base,
         int n_q_heads, const llama_kv_compress_params & cfg) {
 
     const int n_active = n_kv - cfg.n_sink;
@@ -144,7 +174,7 @@ static std::vector<float> score_layer(
         for (int h = 0; h < n_kv_heads; h++) {
             const float * k_pos = k_data + p * stride_pos + h * stride_head;
             float * k_out = k_prerope.data() + idx * stride_pos + h * stride_head;
-            rope_inverse(k_out, k_pos, d_head, theta_base, positions[p]);
+            llama_kv_compress_rope_inverse(k_out, k_pos, d_head, d_rot, theta_base, positions[p]);
             for (int d = 0; d < d_head; d++) {
                 mu[h * d_head + d] += k_out[d];
             }
@@ -153,13 +183,13 @@ static std::vector<float> score_layer(
     for (auto & v : mu) v /= (float)n_active;
 
     // Step 2: Apply averaged forward RoPE to mean
-    std::vector<float> avg_cos(d_head / 2), avg_sin(d_head / 2);
-    rope_avg_cos_sin(avg_cos.data(), avg_sin.data(), d_head, theta_base, n_kv, cfg.n_future);
+    std::vector<float> avg_cos(d_rot / 2), avg_sin(d_rot / 2);
+    rope_avg_cos_sin(avg_cos.data(), avg_sin.data(), d_rot, theta_base, n_kv, cfg.n_future);
 
     std::vector<float> mu_rotated(n_kv_heads * d_head);
     for (int h = 0; h < n_kv_heads; h++) {
         rope_apply_avg(mu_rotated.data() + h * d_head, mu.data() + h * d_head,
-                       avg_cos.data(), avg_sin.data(), d_head);
+                       avg_cos.data(), avg_sin.data(), d_head, d_rot);
     }
 
     // Step 2b: Covariance (optional)
@@ -269,21 +299,34 @@ static float get_theta_base(const llama_model * model) {
     return 1000000.0f;  // fallback
 }
 
+static float kvc_theta(const llama_model * model) {
+    // the model's own training base (the GGUF key list above only knows a few arch names; qwen35 fell back to 1e6)
+    return model->hparams.rope_freq_base_train > 0.0f ? model->hparams.rope_freq_base_train : get_theta_base(model);
+}
+
 std::vector<float> llama_kv_compress_score(
         llama_context * ctx,
         llama_seq_id    seq_id,
         const llama_kv_compress_params & params) {
 
     llama_memory_t mem = llama_get_memory(ctx);
+
+    if (!params.external_scores.empty()) {
+        // injected scores bypass EA: fail closed unless there is exactly one finite score per position
+        const llama_pos pmax = llama_memory_seq_pos_max(mem, seq_id);
+        if (pmax < 0 || (size_t) (pmax + 1) != params.external_scores.size()) return {};
+        for (const float s : params.external_scores) {
+            if (!std::isfinite(s)) return {};
+        }
+        return params.external_scores;
+    }
+
     llama_kv_cache * kvc = get_kv_cache(ctx);
     if (!kvc) return {};
 
     const llama_model * model = llama_get_model(ctx);
     const int n_layers   = llama_model_n_layer(model);
-    const int n_kv_heads = llama_model_n_head_kv(model);
-    const int n_q_heads  = llama_model_n_head(model);
-    const int d_head     = llama_model_n_embd(model) / n_q_heads;
-    const float theta    = get_theta_base(model);
+    const float theta    = kvc_theta(model);
 
     llama_pos pos_max = llama_memory_seq_pos_max(mem, seq_id);
     if (pos_max < 0) return {};
@@ -307,23 +350,56 @@ std::vector<float> llama_kv_compress_score(
 
     std::vector<float> scores(n_kv, 0.0f);
 
+    // KVC-GDN-SCORER-REPLAY-1 opt-in dump (only when EA_DUMP_DIR is set; scoring itself is unchanged)
+    const char * ea_dump_dir = getenv("EA_DUMP_DIR");
+    std::vector<float> dump_ea, dump_kn;
+    std::vector<int> dump_ids;
+    int dump_nkv = 0;
+
     for (size_t li = 0; li < attn_layers.size(); li++) {
         int il = attn_layers[li];
         float w = has_weights ? params.layer_weights[std::min(li, params.layer_weights.size() - 1)] : 1.0f;
+
+        kvc_geom g;
+        if (!kvc_layer_geom(model, il, g)) continue;
         weight_sum += w;
 
         std::vector<float> k_data, v_data;
-        extract_layer_kv_f32(kvc, il, n_kv, n_kv_heads, d_head, k_data, v_data);
+        extract_layer_kv_f32(kvc, il, n_kv, g.n_kv_heads, g.d_head, k_data, v_data);
 
         auto layer_scores = score_layer(
             k_data.data(), v_data.data(), positions.data(),
-            n_kv, n_kv_heads, d_head, theta, n_q_heads, params);
+            n_kv, g.n_kv_heads, g.d_head, g.d_rot, theta, g.n_q_heads, params);
 
         for (int p = 0; p < n_kv; p++) scores[p] += layer_scores[p] * w;
+
+        if (ea_dump_dir && *ea_dump_dir) {
+            dump_ids.push_back(il);
+            dump_nkv = g.n_kv_heads;
+            dump_ea.insert(dump_ea.end(), layer_scores.begin(), layer_scores.begin() + n_kv);
+            for (int p = 0; p < n_kv; p++) {
+                for (int h = 0; h < g.n_kv_heads; h++) {
+                    const float * kr = k_data.data() + ((size_t) p * g.n_kv_heads + h) * g.d_head;
+                    double acc = 0.0;
+                    for (int d = 0; d < g.d_head; d++) acc += (double) kr[d] * kr[d];
+                    dump_kn.push_back((float) std::sqrt(acc));
+                }
+            }
+        }
     }
 
     if (weight_sum > 0.0f) {
         for (auto & s : scores) s /= weight_sum;
+    }
+
+    if (ea_dump_dir && *ea_dump_dir && !dump_ids.empty()) {
+        const std::string d = ea_dump_dir;
+        std::ofstream(d + "/ea_per_layer.bin", std::ios::binary).write((const char *) dump_ea.data(), (std::streamsize) (dump_ea.size() * sizeof(float)));
+        std::ofstream(d + "/knorm_per_layer.bin", std::ios::binary).write((const char *) dump_kn.data(), (std::streamsize) (dump_kn.size() * sizeof(float)));
+        std::ofstream fm(d + "/meta.json");
+        fm << "{\"n_attn_layers\": " << dump_ids.size() << ", \"attn_layer_ids\": [";
+        for (size_t i = 0; i < dump_ids.size(); i++) fm << (i ? ", " : "") << dump_ids[i];
+        fm << "], \"n_tok\": " << n_kv << ", \"n_kv_head\": " << dump_nkv << ", \"dtype\": \"float32\"}\n";
     }
 
     return scores;
@@ -398,11 +474,54 @@ int llama_kv_compress_evict(
         return llama_kv_compress_evict_compact(ctx, seq_id, params, 1, nullptr);
     }
 
+    if (!params.keep_positions.empty()) {
+        // explicit keep list (optionally with external scores, which are only length-checked): gapped eviction of the complement
+        llama_memory_t mem = llama_get_memory(ctx);
+        const llama_pos pmax = llama_memory_seq_pos_max(mem, seq_id);
+        if (pmax < 0) return -1;
+        if (!params.external_scores.empty() && (size_t) (pmax + 1) != params.external_scores.size()) return -1;
+        std::vector<llama_pos> positions(pmax + 1);
+        std::iota(positions.begin(), positions.end(), 0);
+        std::vector<llama_pos> kept;
+        std::string err;
+        if (!llama_kv_compress_plan_from_keep_list(positions, params.external_scores, params.keep_positions,
+                params.compression_ratio, params.n_sink, 0, kept, err)) {
+            LLAMA_LOG_WARN("%s: %s\n", __func__, err.c_str());
+            return -1;
+        }
+        llama_pos next = 0;
+        for (const llama_pos p : kept) {
+            if (p > next) llama_memory_seq_rm(mem, seq_id, next, p);
+            next = p + 1;
+        }
+        if (next < pmax + 1) llama_memory_seq_rm(mem, seq_id, next, pmax + 1);
+        return (int) positions.size() - (int) kept.size();
+    }
+
     auto scores = llama_kv_compress_score(ctx, seq_id, params);
     if (scores.empty()) return -1;
 
     llama_memory_t mem = llama_get_memory(ctx);
     const int n_kv = (int)scores.size();
+
+    if (!params.external_scores.empty()) {
+        // injected scores: exact bottom-k by (score, position), identical to the compact planner; sinks protected
+        std::vector<llama_pos> positions(n_kv);
+        std::iota(positions.begin(), positions.end(), 0);
+        std::vector<llama_pos> kept;
+        std::string err;
+        if (!llama_kv_compress_plan_from_keep_list(positions, scores, {}, params.compression_ratio, params.n_sink, 0, kept, err)) {
+            LLAMA_LOG_WARN("%s: %s\n", __func__, err.c_str());
+            return -1;
+        }
+        llama_pos next = 0;
+        for (const llama_pos p : kept) {
+            if (p > next) llama_memory_seq_rm(mem, seq_id, next, p);
+            next = p + 1;
+        }
+        if (next < n_kv) llama_memory_seq_rm(mem, seq_id, next, n_kv);
+        return n_kv - (int) kept.size();
+    }
 
     // Find eviction threshold
     std::vector<float> sorted(scores.begin() + params.n_sink, scores.end());
@@ -518,11 +637,28 @@ int llama_kv_compress_evict_compact(
     const int n = (int) positions.size();
 
     const llama_model * model = llama_get_model(ctx);
-    const int n_kv_heads = llama_model_n_head_kv(model);
-    const int n_q_heads  = llama_model_n_head(model);
-    const int d_head     = llama_model_n_embd(model) / n_q_heads;
-    const float theta    = get_theta_base(model);
+    const float theta = kvc_theta(model);
 
+    std::vector<llama_pos> kept;
+
+    if (!params.external_scores.empty() || !params.keep_positions.empty()) {
+        // injected scores / explicit keep list: no EA scoring, fail closed before touching the cache
+        std::vector<float> ext;
+        if (!params.external_scores.empty()) {
+            if ((size_t) n_pos != params.external_scores.size()) {
+                return -1;
+            }
+            for (const llama_pos p : positions) {
+                ext.push_back(params.external_scores[p]);
+            }
+        }
+        std::string err;
+        if (!llama_kv_compress_plan_from_keep_list(positions, ext, params.keep_positions,
+                params.compression_ratio, params.n_sink, n_recent, kept, err)) {
+            LLAMA_LOG_WARN("%s: %s\n", __func__, err.c_str());
+            return -1;
+        }
+    } else {
     llama_kv_compress_params score_params = params;
     score_params.n_sink = std::min(std::max(params.n_sink, 0), n);
 
@@ -535,14 +671,18 @@ int llama_kv_compress_evict_compact(
             continue;
         }
         const float w = params.layer_weights.empty() ? 1.0f : params.layer_weights[std::min(li, params.layer_weights.size() - 1)];
+        kvc_geom g;
+        if (!kvc_layer_geom(model, il, g)) {
+            continue;
+        }
         li++;
         weight_sum += w;
 
         std::vector<float> k_data, v_data;
-        extract_layer_kv_f32(kvc, il, n, n_kv_heads, d_head, k_data, v_data, rows.data(), kvc->get_seq_stream(seq_id));
+        extract_layer_kv_f32(kvc, il, n, g.n_kv_heads, g.d_head, k_data, v_data, rows.data(), kvc->get_seq_stream(seq_id));
 
         const auto layer_scores = score_layer(k_data.data(), v_data.data(), positions.data(),
-                n, n_kv_heads, d_head, theta, n_q_heads, score_params);
+                n, g.n_kv_heads, g.d_head, g.d_rot, theta, g.n_q_heads, score_params);
 
         for (int p = 0; p < n; p++) {
             scores[p] += layer_scores[p] * w;
@@ -557,7 +697,8 @@ int llama_kv_compress_evict_compact(
         }
     }
 
-    const auto kept = llama_kv_compress_plan(positions, scores, params.compression_ratio, params.n_sink, n_recent);
+    kept = llama_kv_compress_plan(positions, scores, params.compression_ratio, params.n_sink, n_recent);
+    }
 
     llama_kv_compress_apply(n_pos, kept,
             [&](llama_pos p0, llama_pos p1)              { llama_memory_seq_rm (mem, seq_id, p0, p1); },
