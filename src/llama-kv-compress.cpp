@@ -115,37 +115,56 @@ static void extract_layer_kv_f32(
     const size_t row_bytes_k = ggml_row_size(k_tensor->type, row_size);
     const size_t row_bytes_v = ggml_row_size(v_tensor->type, row_size);
 
-    std::vector<uint8_t> row_buf(std::max(row_bytes_k, row_bytes_v));
+    if (n_kv <= 0) {
+        return;
+    }
+
+    int64_t min_row = rows ? rows[0] : 0;
+    int64_t max_row = rows ? rows[0] : (int64_t) (n_kv - 1);
+    if (rows) {
+        for (int p = 1; p < n_kv; p++) {
+            if (rows[p] < min_row) min_row = rows[p];
+            if (rows[p] > max_row) max_row = rows[p];
+        }
+    }
+    const size_t span_rows = (size_t) (max_row - min_row + 1);
+    const size_t base_k = rows ? (size_t) stream * k_tensor->nb[2] : 0;
+    const size_t base_v = rows ? (size_t) stream * v_tensor->nb[2] : 0;
+
+    std::vector<uint8_t> k_raw(span_rows * row_bytes_k);
+    std::vector<uint8_t> v_raw(span_rows * row_bytes_v);
+    ggml_backend_tensor_get(k_tensor, k_raw.data(), base_k + (size_t) min_row * row_bytes_k, span_rows * row_bytes_k);
+    ggml_backend_tensor_get(v_tensor, v_raw.data(), base_v + (size_t) min_row * row_bytes_v, span_rows * row_bytes_v);
 
     for (int p = 0; p < n_kv; p++) {
+        const size_t rel = (size_t) ((rows ? rows[p] : (int64_t) p) - min_row);
+        const uint8_t * kr = k_raw.data() + rel * row_bytes_k;
+        const uint8_t * vr = v_raw.data() + rel * row_bytes_v;
+
         // K
-        ggml_backend_tensor_get(k_tensor, row_buf.data(),
-            (rows ? stream * k_tensor->nb[2] + rows[p] * row_bytes_k : p * row_bytes_k), row_bytes_k);
         if (k_tensor->type == GGML_TYPE_F32) {
-            memcpy(k_out.data() + p * row_size, row_buf.data(), row_size * sizeof(float));
+            memcpy(k_out.data() + p * row_size, kr, row_size * sizeof(float));
         } else if (k_tensor->type == GGML_TYPE_F16) {
-            const ggml_fp16_t * src = (const ggml_fp16_t *)row_buf.data();
+            const ggml_fp16_t * src = (const ggml_fp16_t *) kr;
             for (size_t i = 0; i < row_size; i++) {
                 k_out[p * row_size + i] = ggml_fp16_to_fp32(src[i]);
             }
         } else {
             ggml_get_type_traits(k_tensor->type)->to_float(
-                row_buf.data(), k_out.data() + p * row_size, row_size);
+                kr, k_out.data() + p * row_size, row_size);
         }
 
         // V
-        ggml_backend_tensor_get(v_tensor, row_buf.data(),
-            (rows ? stream * v_tensor->nb[2] + rows[p] * row_bytes_v : p * row_bytes_v), row_bytes_v);
         if (v_tensor->type == GGML_TYPE_F32) {
-            memcpy(v_out.data() + p * row_size, row_buf.data(), row_size * sizeof(float));
+            memcpy(v_out.data() + p * row_size, vr, row_size * sizeof(float));
         } else if (v_tensor->type == GGML_TYPE_F16) {
-            const ggml_fp16_t * src = (const ggml_fp16_t *)row_buf.data();
+            const ggml_fp16_t * src = (const ggml_fp16_t *) vr;
             for (size_t i = 0; i < row_size; i++) {
                 v_out[p * row_size + i] = ggml_fp16_to_fp32(src[i]);
             }
         } else {
             ggml_get_type_traits(v_tensor->type)->to_float(
-                row_buf.data(), v_out.data() + p * row_size, row_size);
+                vr, v_out.data() + p * row_size, row_size);
         }
     }
 }
@@ -196,24 +215,35 @@ static std::vector<float> score_layer(
     std::vector<float> cov;
     if (cfg.use_covariance) {
         cov.resize(n_kv_heads * d_head * d_head, 0.0f);
+        std::vector<float> diff(d_head);
         for (int p = cfg.n_sink; p < n_kv; p++) {
             int idx = p - cfg.n_sink;
             for (int h = 0; h < n_kv_heads; h++) {
                 const float * k_pre = k_prerope.data() + idx * stride_pos + h * stride_head;
                 const float * mu_h = mu.data() + h * d_head;
                 float * cov_h = cov.data() + h * d_head * d_head;
+                for (int d = 0; d < d_head; d++) diff[d] = k_pre[d] - mu_h[d];
                 for (int i = 0; i < d_head; i++) {
-                    float di = k_pre[i] - mu_h[i];
+                    const float di = diff[i];
+                    float * row = cov_h + i * d_head;
                     for (int j = i; j < d_head; j++) {
-                        float dj = k_pre[j] - mu_h[j];
-                        float v = di * dj;
-                        cov_h[i * d_head + j] += v;
-                        if (i != j) cov_h[j * d_head + i] += v;
+                        row[j] += di * diff[j];
                     }
                 }
             }
         }
-        for (auto & v : cov) v /= (float)n_active;
+        const float inv_n = 1.0f / (float) n_active;
+        for (int h = 0; h < n_kv_heads; h++) {
+            float * cov_h = cov.data() + h * d_head * d_head;
+            for (int i = 0; i < d_head; i++) {
+                cov_h[i * d_head + i] *= inv_n;
+                for (int j = i + 1; j < d_head; j++) {
+                    const float v = cov_h[i * d_head + j] * inv_n;
+                    cov_h[i * d_head + j] = v;
+                    cov_h[j * d_head + i] = v;
+                }
+            }
+        }
     }
 
     // Step 3: Score each KV position
@@ -235,11 +265,14 @@ static std::vector<float> score_layer(
             if (cfg.use_covariance) {
                 const float * cov_h = cov.data() + h * d_head * d_head;
                 for (int i = 0; i < d_head; i++) {
-                    float ki = k_pos[i];
-                    cov_term += ki * ki * cov_h[i * d_head + i];
+                    const float ki = k_pos[i];
+                    const float * row = cov_h + i * d_head;
+                    cov_term += ki * ki * row[i];
+                    float acc = 0.0f;
                     for (int j = i + 1; j < d_head; j++) {
-                        cov_term += 2.0f * ki * k_pos[j] * cov_h[i * d_head + j];
+                        acc += k_pos[j] * row[j];
                     }
+                    cov_term += 2.0f * ki * acc;
                 }
             }
 
@@ -352,39 +385,66 @@ std::vector<float> llama_kv_compress_score(
 
     // KVC-GDN-SCORER-REPLAY-1 opt-in dump (only when EA_DUMP_DIR is set; scoring itself is unchanged)
     const char * ea_dump_dir = getenv("EA_DUMP_DIR");
+    const bool want_dump = (ea_dump_dir && *ea_dump_dir);
     std::vector<float> dump_ea, dump_kn;
     std::vector<int> dump_ids;
     int dump_nkv = 0;
 
+    struct layer_job {
+        int il;
+        float w;
+        kvc_geom g;
+        std::vector<float> k_data, v_data;
+        std::vector<float> layer_scores;
+        std::vector<float> layer_kn;
+    };
+    std::vector<layer_job> jobs;
+    jobs.reserve(attn_layers.size());
     for (size_t li = 0; li < attn_layers.size(); li++) {
         int il = attn_layers[li];
         float w = has_weights ? params.layer_weights[std::min(li, params.layer_weights.size() - 1)] : 1.0f;
-
         kvc_geom g;
         if (!kvc_layer_geom(model, il, g)) continue;
         weight_sum += w;
+        layer_job job;
+        job.il = il;
+        job.w = w;
+        job.g = g;
+        extract_layer_kv_f32(kvc, il, n_kv, g.n_kv_heads, g.d_head, job.k_data, job.v_data);
+        jobs.push_back(std::move(job));
+    }
 
-        std::vector<float> k_data, v_data;
-        extract_layer_kv_f32(kvc, il, n_kv, g.n_kv_heads, g.d_head, k_data, v_data);
-
-        auto layer_scores = score_layer(
-            k_data.data(), v_data.data(), positions.data(),
-            n_kv, g.n_kv_heads, g.d_head, g.d_rot, theta, g.n_q_heads, params);
-
-        for (int p = 0; p < n_kv; p++) scores[p] += layer_scores[p] * w;
-
-        if (ea_dump_dir && *ea_dump_dir) {
-            dump_ids.push_back(il);
-            dump_nkv = g.n_kv_heads;
-            dump_ea.insert(dump_ea.end(), layer_scores.begin(), layer_scores.begin() + n_kv);
-            for (int p = 0; p < n_kv; p++) {
-                for (int h = 0; h < g.n_kv_heads; h++) {
-                    const float * kr = k_data.data() + ((size_t) p * g.n_kv_heads + h) * g.d_head;
-                    double acc = 0.0;
-                    for (int d = 0; d < g.d_head; d++) acc += (double) kr[d] * kr[d];
-                    dump_kn.push_back((float) std::sqrt(acc));
+    std::vector<std::thread> workers;
+    workers.reserve(jobs.size());
+    for (auto & job : jobs) {
+        workers.emplace_back([&, want_dump]() {
+            job.layer_scores = score_layer(
+                job.k_data.data(), job.v_data.data(), positions.data(),
+                n_kv, job.g.n_kv_heads, job.g.d_head, job.g.d_rot, theta, job.g.n_q_heads, params);
+            if (want_dump) {
+                job.layer_kn.resize((size_t) n_kv * job.g.n_kv_heads);
+                for (int p = 0; p < n_kv; p++) {
+                    for (int h = 0; h < job.g.n_kv_heads; h++) {
+                        const float * kr = job.k_data.data() + ((size_t) p * job.g.n_kv_heads + h) * job.g.d_head;
+                        double acc = 0.0;
+                        for (int d = 0; d < job.g.d_head; d++) acc += (double) kr[d] * kr[d];
+                        job.layer_kn[(size_t) p * job.g.n_kv_heads + h] = (float) std::sqrt(acc);
+                    }
                 }
             }
+            job.k_data.clear(); job.k_data.shrink_to_fit();
+            job.v_data.clear(); job.v_data.shrink_to_fit();
+        });
+    }
+    for (auto & th : workers) th.join();
+
+    for (auto & job : jobs) {
+        for (int p = 0; p < n_kv; p++) scores[p] += job.layer_scores[p] * job.w;
+        if (want_dump) {
+            dump_ids.push_back(job.il);
+            dump_nkv = job.g.n_kv_heads;
+            dump_ea.insert(dump_ea.end(), job.layer_scores.begin(), job.layer_scores.begin() + n_kv);
+            dump_kn.insert(dump_kn.end(), job.layer_kn.begin(), job.layer_kn.end());
         }
     }
 

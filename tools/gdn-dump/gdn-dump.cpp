@@ -30,11 +30,31 @@ static int layer_of(const char * name, const char * base) {
 static void read_f32_rows(const ggml_tensor * t, std::vector<float> & out) {
     // honours nb[]: out[(i2*ne1 + i1)*ne0 + i0], supports F32 source only (others rejected by caller)
     const int64_t ne0 = t->ne[0], ne1 = t->ne[1], ne2 = t->ne[2];
-    out.resize((size_t) ne0 * ne1 * ne2);
-    // ne3 > 1 never occurs for the captured nodes; nb[1]/nb[2] are honoured so strided views (and device buffers) copy correctly
+    const size_t total_elems = (size_t) ne0 * ne1 * ne2;
+    out.resize(total_elems);
+    if (total_elems == 0) return;
+    const size_t row_bytes = (size_t) ne0 * sizeof(float);
+    if (ggml_is_contiguous(t)) {
+        ggml_backend_tensor_get(t, out.data(), 0, total_elems * sizeof(float));
+        return;
+    }
+    const size_t span = (size_t) (ne2 - 1) * t->nb[2] + (size_t) (ne1 - 1) * t->nb[1] + row_bytes;
+    if (span <= ggml_nbytes(t)) {
+        static std::vector<uint8_t> raw;
+        raw.resize(span);
+        ggml_backend_tensor_get(t, raw.data(), 0, span);
+        for (int64_t i2 = 0; i2 < ne2; i2++) {
+            for (int64_t i1 = 0; i1 < ne1; i1++) {
+                std::memcpy(out.data() + (i2 * ne1 + i1) * ne0,
+                            raw.data() + (size_t) i2 * t->nb[2] + (size_t) i1 * t->nb[1],
+                            row_bytes);
+            }
+        }
+        return;
+    }
     for (int64_t i2 = 0; i2 < ne2; i2++) {
         for (int64_t i1 = 0; i1 < ne1; i1++) {
-            ggml_backend_tensor_get(t, out.data() + (i2 * ne1 + i1) * ne0, i2 * t->nb[2] + i1 * t->nb[1], ne0 * sizeof(float));
+            ggml_backend_tensor_get(t, out.data() + (i2 * ne1 + i1) * ne0, i2 * t->nb[2] + i1 * t->nb[1], row_bytes);
         }
     }
 }
