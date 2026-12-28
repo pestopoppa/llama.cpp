@@ -242,6 +242,7 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_EMBEDDING_SCALE,              hparams.f_embedding_scale, false);
 
     ml.get_key(LLM_KV_DFLASH_BLOCK_SIZE,        hparams.dflash_block_size,       false);
+    ml.get_key(LLM_KV_DFLASH_FC_NORM,           hparams.dflash_fc_norm,          false);
     ml.get_key(LLM_KV_DFLASH_CONV_KERNEL_SIZE, hparams.dflash_conv_kernel_size, false);
     ml.get_key(LLM_KV_DFLASH_CONV_GROUP_SIZE,  hparams.dflash_conv_group_size,  false);
     ml.get_key(LLM_KV_DFLASH_SELECTOR_RANK,    hparams.dflash_selector_rank,    false);
@@ -275,6 +276,9 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
              ml.get_tensor_meta("markov_w2.bias") != nullptr &&
              ml.get_tensor_meta("token_embd_norm.weight") != nullptr));
     if (hparams.inkling2_dspark) {
+        if (hparams.dflash_fc_norm) {
+            throw std::runtime_error("Inkling2 DSpark does not support dflash.fc_norm");
+        }
         load_hparams_inkling2(ml);
         hparams.n_embd_inp_enc_impl = (uint32_t) target_layer_ids.size() * hparams.n_embd;
         LLAMA_LOG_INFO("%s: Inkling2 DSpark extract_layers = [", __func__);
@@ -312,6 +316,9 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     LLAMA_LOG_INFO("]\n");
     LLAMA_LOG_INFO("%s: DFlash target_hidden_size = %u (draft hidden_size = %u)\n",
             __func__, n_embd_tgt, hparams.n_embd);
+    if (hparams.dflash_fc_norm) {
+        LLAMA_LOG_INFO("%s: DFlash fc_norm = true\n", __func__);
+    }
 
     // DeepSeek-V4 DSpark backbone: stages are full DSV4 blocks, uniform sliding window (the draft KV ring)
     ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT, hparams.dsv4_hc_mult, false);
@@ -367,6 +374,9 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
         }
 
         if (hparams.dspark_v41) {
+            if (hparams.dflash_fc_norm) {
+                throw std::runtime_error("DSpark v41 does not support dflash.fc_norm");
+            }
             // model.py:1020-1029 -- the in-block mask is built for exactly dspark_block_size
             // positions, and the whole draft is one block, so a block size is mandatory here
             // even though plain DFlash defaults it in the driver.
@@ -622,6 +632,23 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader & ml) {
     output_norm_enc = create_tensor(tn(LLM_TENSOR_ENC_OUTPUT_NORM, "weight"), { n_embd }, 0); // encoder hidden_norm (after fc)
     output_norm     = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,    "weight"), { n_embd }, 0); // decoder final norm
 
+    {
+        const int64_t n_taps = (int64_t) target_layer_ids.size();
+        const int64_t n_feat = n_embd_inp / n_taps;
+        const auto aux_norm_tn = tn(LLM_TENSOR_ENC_AUX_NORM, "weight");
+        if (decoder_laguna) {
+            aux_norm = create_tensor(aux_norm_tn, { n_feat, n_taps }, 0);
+        } else if (hparams.dflash_fc_norm) {
+            const std::string nm_s = aux_norm_tn.str();
+            const char * nm = nm_s.c_str();
+            const bool present = ml.files.empty() ? gguf_find_tensor(ml.metadata, nm) >= 0
+                                                  : ml.get_tensor_meta(nm) != nullptr;
+            if (present) {
+                aux_norm = create_tensor(aux_norm_tn, { n_feat, n_taps }, 0);
+            }
+        }
+    }
+
     if (hparams.dsv4_hc_mult > 0) {
         const int64_t q_lora_rank     = hparams.n_lora_q;
         const int64_t n_ff_exp        = hparams.n_ff_exp;
@@ -674,13 +701,6 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader & ml) {
 
     // optional drafter-owned token embedding; when absent the graph shares the target's via ctx_other
     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
-
-    if (decoder_laguna) {
-        aux_norm = create_tensor(
-                tn(LLM_TENSOR_ENC_AUX_NORM, "weight"),
-                { n_embd, (int64_t) target_layer_ids.size() },
-                0);
-    }
 
     for (int i = 0; i < n_layer; ++i) {
         auto & layer = layers[i];
@@ -786,16 +806,21 @@ llama_model_dflash::graph<true>::graph(const llama_model & model, const llm_grap
 
     ggml_tensor * cur = build_inp_embd_enc();
 
-    if (model_df.aux_norm != nullptr) {
-        const int64_t n_aux  = model_df.aux_norm->ne[1];
+    if (model_df.aux_norm != nullptr || hparams.dflash_fc_norm) {
+        const int64_t n_aux = model_df.aux_norm != nullptr ? model_df.aux_norm->ne[1] : (int64_t) model_df.target_layer_ids.size();
         if (n_aux <= 0 || hparams.n_embd_inp_enc() % n_aux != 0) {
             throw std::runtime_error("DFlash aux_norm count must divide the encoder input width");
         }
         const int64_t n_feat = hparams.n_embd_inp_enc() / n_aux;
+        if (model_df.aux_norm != nullptr && model_df.aux_norm->ne[0] != n_feat) {
+            throw std::runtime_error("DFlash aux_norm width must equal target_hidden_size");
+        }
 
         cur = ggml_reshape_3d(ctx0, cur, n_feat, n_aux, n_tokens);
         cur = ggml_rms_norm(ctx0, cur, hparams.f_norm_rms_eps);
-        cur = ggml_mul(ctx0, cur, model_df.aux_norm);
+        if (model_df.aux_norm != nullptr) {
+            cur = ggml_mul(ctx0, cur, model_df.aux_norm);
+        }
         cur = ggml_reshape_2d(ctx0, cur, n_feat * n_aux, n_tokens);
         cb(cur, "enc_aux_norm", -1);
     }

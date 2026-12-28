@@ -1484,7 +1484,8 @@ struct llama_model_dflash : public llama_model_base {
     // Laguna drafters carry target-architecture-specific decoder weights.
     bool decoder_laguna = false;
 
-    // Per-captured-feature RMSNorm weights, stacked as [n_embd, n_aux].
+    // Optional per-tap RMSNorm weights [target_hidden_size, n_taps]: required for Laguna; optional when
+    // dflash.fc_norm = true (absent => unit-scale per-tap RMSNorm).
     ggml_tensor * aux_norm = nullptr;
 
     template <bool is_enc>

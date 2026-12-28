@@ -235,6 +235,7 @@ struct llama_hparams {
     // (model.py:131 dspark_noise_token_id) has to come from GGUF metadata; -1 means "none" and
     // the runtime falls back to the vocabulary's MASK.
     int32_t  dflash_noise_token_id   = -1;
+    bool     dflash_fc_norm          = false; // opt-in per-tap RMSNorm before fc in LLM_ARCH_DFLASH (default false = zero change)
     // "" (V4 DSpark, the legacy graph) or "v41" (DeepSeek-V4.1-Flash DSpark, model.py:1100-1156)
     bool     dspark_v41                 = false;
     // Inkling-2 DSpark drafter (PR #32218 / AtomicChat dspark-Inkling-2-Mini)
