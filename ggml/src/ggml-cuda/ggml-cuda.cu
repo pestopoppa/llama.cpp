@@ -1,5 +1,8 @@
 #include "ggml-cuda.h"
 #include "ggml-lever-registry.h"
+#if defined(GGML_USE_HIP)
+#include "../../../src/llama-hipgraph-boundary.h"
+#endif
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
@@ -922,6 +925,37 @@ static bool ggml_cuda_staged_h2d_enabled() {
     return on;
 }
 
+struct hip_staging_events {
+    hipStream_t reader = nullptr;
+    hipStream_t upload = nullptr;
+    hipEvent_t table = nullptr;
+    std::vector<hipEvent_t> release, ready;
+
+    explicit hip_staging_events(size_t count) : release(count), ready(count) {
+        CUDA_CHECK(hipStreamCreateWithFlags(&upload, hipStreamNonBlocking));
+        CUDA_CHECK(hipEventCreateWithFlags(&table, hipEventDisableTiming));
+        for (size_t i = 0; i < count; ++i) {
+            CUDA_CHECK(hipEventCreateWithFlags(&release[i], hipEventDisableTiming));
+            CUDA_CHECK(hipEventCreateWithFlags(&ready[i], hipEventDisableTiming));
+        }
+    }
+    ~hip_staging_events() {
+        for (auto e : release) { CUDA_CHECK(hipEventDestroy(e)); }
+        for (auto e : ready)   { CUDA_CHECK(hipEventDestroy(e)); }
+        CUDA_CHECK(hipEventDestroy(table));
+        CUDA_CHECK(hipStreamDestroy(upload));
+    }
+    void record_readers()              { CUDA_CHECK(hipEventRecord(table, reader)); }
+    void drain_table()                 { CUDA_CHECK(hipEventSynchronize(table)); }
+    void wait_host(size_t i)           { CUDA_CHECK(hipEventSynchronize(ready[i])); }
+    void last_reader_release(size_t i) { CUDA_CHECK(hipEventRecord(release[i], reader)); }
+    void wait_release(size_t i)        { CUDA_CHECK(hipStreamWaitEvent(upload, release[i], 0)); }
+    void wait_table()                  { CUDA_CHECK(hipStreamWaitEvent(upload, table, 0)); }
+    void device_table_fence()          { CUDA_CHECK(hipEventRecord(table, upload)); }
+    void upload_ready(size_t i)        { CUDA_CHECK(hipEventRecord(ready[i], upload)); }
+    void wait_ready(size_t i)          { CUDA_CHECK(hipStreamWaitEvent(reader, ready[i], 0)); }
+};
+
 struct ggml_cuda_staged_h2d_dev {
     static constexpr size_t RING_BYTES      = 2 * 1024 * 1024;
     static constexpr size_t MAX_STAGE_BYTES = 256 * 1024;
@@ -934,9 +968,26 @@ struct ggml_cuda_staged_h2d_dev {
     size_t       ring_off    = 0;
     bool         init_done   = false;
     bool         init_ok     = false;
+    std::unique_ptr<hip_staging_events> events;
+    std::unique_ptr<llama_hip::EventFenceDomain<hip_staging_events>> fences;
 };
 
 static ggml_cuda_staged_h2d_dev g_staged_h2d[GGML_CUDA_MAX_DEVICES];
+
+static void hip_staging_drain(int device, bool destroy) {
+    if (!ggml_lever_enabled(GGML_LEVER_HIP_KV_OVERLAP_FENCE)) { return; }
+    auto & st = g_staged_h2d[device];
+    std::lock_guard<std::mutex> lock(st.mtx);
+    if (!st.fences) { return; }
+    ggml_cuda_set_device(device);
+    st.fences->drain_on_cancel();
+    if (destroy) {
+        st.fences.reset();
+        st.events.reset();
+        st.last_stream = nullptr;
+        st.ring_off = 0;
+    }
+}
 
 static bool ggml_cuda_staged_h2d_copy_on_stream(int device, cudaStream_t stream, void * dst, const void * src, size_t size, bool expert = false) {
     const size_t max_stage = expert && ggml_cuda_moe_staged_h2d_enabled() ?
@@ -960,6 +1011,31 @@ static bool ggml_cuda_staged_h2d_copy_on_stream(int device, cudaStream_t stream,
     }
     if (!st.init_ok) {
         return false;
+    }
+    if (ggml_lever_enabled(GGML_LEVER_HIP_KV_OVERLAP_FENCE)) {
+        ggml_cuda_set_device(device);
+        constexpr size_t stride = ggml_cuda_staged_h2d_dev::MAX_STAGE_BYTES;
+        const size_t count = st.ring_bytes / stride;
+        if (!st.fences) {
+            st.events.reset(new hip_staging_events(count));
+            st.fences.reset(new llama_hip::EventFenceDomain<hip_staging_events>(*st.events, count));
+        }
+        if (st.last_stream != stream) {
+            st.fences->drain_on_relayout();
+            st.last_stream = stream;
+            st.ring_off = 0;
+        }
+        st.events->reader = stream;
+        for (size_t off = 0; off < size; off += stride) {
+            const size_t len = std::min(stride, size - off);
+            char * host = st.ring + st.ring_off;
+            st.fences->submit(st.ring_off / stride,
+                [&] { memcpy(host, (const char *) src + off, len); },
+                [&] { CUDA_CHECK(hipMemcpyAsync((char *) dst + off, host, len, hipMemcpyHostToDevice, st.events->upload)); });
+            st.ring_off = (st.ring_off + stride) % st.ring_bytes;
+        }
+        ggml_lever_record_fire(GGML_LEVER_HIP_KV_OVERLAP_FENCE, 0);
+        return true;
     }
     const size_t padded = (size + 63u) & ~size_t(63u);
     if (st.last_stream != nullptr && st.last_stream != stream) {
@@ -3351,6 +3427,9 @@ static const char * ggml_backend_cuda_get_name(ggml_backend_t backend) {
 static void ggml_backend_cuda_free(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
+#if defined(GGML_USE_HIP)
+    hip_staging_drain(cuda_ctx->device, true);
+#endif
     delete cuda_ctx;
     delete backend;
 }
@@ -3363,7 +3442,17 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
 
     ggml_cuda_q8ip_before_write(tensor, offset, size, cuda_ctx->stream());
 #if defined(GGML_USE_HIP)
-    if (ggml_cuda_moe_staged_h2d_enabled() &&
+    if (ggml_lever_enabled(GGML_LEVER_HIP_KV_OVERLAP_FENCE) && strncmp(tensor->name, "cache_", 6) == 0) {
+        for (size_t pos = 0; pos < size;) {
+            const size_t len = std::min(size - pos, size_t(ggml_cuda_staged_h2d_dev::MAX_STAGE_BYTES));
+            void * dst = (char *) tensor->data + offset + pos;
+            const void * src = (const char *) data + pos;
+            if (!ggml_cuda_staged_h2d_copy_on_stream(cuda_ctx->device, cuda_ctx->stream(), dst, src, len)) {
+                CUDA_CHECK(cudaMemcpyAsync(dst, src, len, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+            }
+            pos += len;
+        }
+    } else if (ggml_cuda_moe_staged_h2d_enabled() &&
             ggml_backend_buffer_get_usage(buf) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
             strncmp(tensor->name, "moe_cache.", 10) == 0) {
         for (size_t pos = 0; pos < size;) {
@@ -3512,6 +3601,9 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
 
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
 
+#if defined(GGML_USE_HIP)
+    hip_staging_drain(cuda_ctx->device, false);
+#endif
     GGML_UNUSED(backend);
 }
 
@@ -7674,7 +7766,7 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
 }
 #endif // USE_CUDA_GRAPH
 
-static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+static enum ggml_status ggml_cuda_compute_region(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
@@ -7815,6 +7907,54 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
 
     return GGML_STATUS_SUCCESS;
+}
+
+#if defined(GGML_USE_HIP)
+struct hip_staging_graph_scope {
+    ggml_backend_cuda_context * ctx;
+
+    ~hip_staging_graph_scope() {
+        if (!ggml_lever_enabled(GGML_LEVER_HIP_KV_OVERLAP_FENCE)) { return; }
+        auto & st = g_staged_h2d[ctx->device];
+        std::lock_guard<std::mutex> lock(st.mtx);
+        if (st.fences && st.last_stream == ctx->stream()) {
+            st.fences->readers_done();
+        }
+    }
+};
+#endif
+
+static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+#if defined(GGML_USE_HIP)
+    hip_staging_graph_scope staging{(ggml_backend_cuda_context *) backend->context};
+#endif
+#if defined(GGML_USE_HIP) && defined(USE_CUDA_GRAPH)
+    // A fork and its join must stay in the same capture.
+    if (ggml_lever_enabled(GGML_LEVER_HIP_GRAPH_MOE_BOUNDARY) &&
+            staging.ctx->stream_context().concurrent_events.empty()) {
+        // The scheduler already split at the eager host lookup. End the expert
+        // region before the next router. A zero uid forces validation of every
+        // routing, map and accumulator address before graph replay.
+        int first = 0;
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            constexpr char end[] = "moe_cache.region_end-";
+            const bool expert_end = strncmp(cgraph->nodes[i]->name, end, sizeof(end) - 1) == 0;
+            if (!expert_end && i + 1 < cgraph->n_nodes) {
+                continue;
+            }
+            ggml_cgraph region = *cgraph;
+            region.nodes += first;
+            region.n_nodes = i + 1 - first;
+            region.uid = 0;
+            const auto status = ggml_cuda_compute_region(backend, &region);
+            if (status != GGML_STATUS_SUCCESS) { return status; }
+            if (expert_end) { ggml_lever_record_fire(GGML_LEVER_HIP_GRAPH_MOE_BOUNDARY, 0); }
+            first = i + 1;
+        }
+        return GGML_STATUS_SUCCESS;
+    }
+#endif
+    return ggml_cuda_compute_region(backend, cgraph);
 }
 
 static void ggml_backend_cuda_event_record(ggml_backend_t backend, ggml_backend_event_t event) {

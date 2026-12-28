@@ -1,4 +1,6 @@
 #include "llama-moe-cache.h"
+#include "llama-hipgraph-boundary.h"
+#include "ggml-lever-registry.h"
 
 #include "llama-graph.h"
 #include "llama-impl.h"
@@ -34,6 +36,8 @@ namespace {
 // class = floor(log2(CRF)), at most n_class - 1; each slot is in the LRU list of the class, as of its last use
 // victim: an empty slot, or the least recently used slot of each list not in the current plan() with the max age/2^class
 struct moe_cache_lru {
+    std::unique_ptr<llama_hip::SlotPoolState> pool;
+    std::vector<int32_t> readers;
     static constexpr int   n_class  = 8; // floor(log2(1/(1 - 2^(-1/crf_half_life)))) = 7, class of CRF_max for half-life of 128
     static constexpr float crf_half_life = 128.0f; // tokens
 
@@ -154,7 +158,7 @@ struct moe_cache_lru {
     // the least recently used slot of list c that this plan() does not select, -1 if none
     int32_t candidate(int c, int32_t il) const {
         for (int32_t s = head[c]; s >= 0; s = next[s]) {
-            if (!is_selected(il, key_of[s])) {
+            if (!is_selected(il, key_of[s]) && (!pool || pool->reclaimable(s))) {
                 return s;
             }
         }
@@ -282,6 +286,7 @@ struct moe_cache_lru {
         std::sort(misses.begin(), misses.end());
         for (int32_t e : misses) {
             const int32_t s = victim(il);
+            if (pool) { GGML_ASSERT(pool->begin(s)); }
             if (key_of[s] >= 0) {
                 slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
                 n_evicted++;
@@ -375,6 +380,7 @@ struct llama_moe_cache::impl {
         size_t host_bytes = 0;
         int32_t n_slots = 0;
         moe_cache_lru lru;
+        bool boundary = false;
         std::vector<ggml_backend_meta_split_state> splits;
         std::vector<std::vector<ggml_tensor>> shards;
         std::vector<std::vector<host_staging>> staging;
@@ -382,6 +388,8 @@ struct llama_moe_cache::impl {
 
     struct layer {
         int32_t ig = -1;                    // -1 if the layer is not cached
+        ggml_tensor * device_map = nullptr;
+        int32_t anchor = -1;
         ggml_tensor * slot_map = nullptr;   // I32 [1, n_expert] in host memory
         ggml_tensor * slot_map_cpu = nullptr; // looked up in place of slot_map by the graphs with a CPU part, if cpu_share > 0, its data is not used
         ggml_tensor * cpu_map  = nullptr;   // I32 [1, n_expert] in host memory, if cpu_share > 0
@@ -712,6 +720,9 @@ struct llama_moe_cache::impl {
                 continue;
             }
             g.lru.init(model.layers.size(), n_expert, g.n_slots);
+            g.boundary = ggml_lever_enabled(GGML_LEVER_HIP_GRAPH_MOE_BOUNDARY) &&
+                devices[g.id].simple_backends.empty() && strncmp(ggml_backend_name(devices[g.id].backend), "ROCm", 4) == 0;
+            if (g.boundary) { n_tensors[g.id] += g.layers.size(); }
             n_tensors[g.id] += g.ref.size()*(1 + g.layers.size());
             n_tensors_host  += g.layers.size()*(n_zero > 0 ? 3 : 1); // slot maps and CPU map
         }
@@ -765,6 +776,13 @@ struct llama_moe_cache::impl {
                     bindings[l.experts[ip]] = { il, (int32_t) ip, cached };
                 }
                 l.slot_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
+                if (g.boundary) {
+                    l.device_map = ggml_dup_tensor(ctx, l.slot_map);
+                    ggml_format_name(l.device_map, "moe_cache.fixed_map-%d", il);
+                    auto & dev = devices[g.id];
+                    dev.buf_size += GGML_PAD(ggml_backend_buft_get_alloc_size(dev.buft, l.device_map),
+                                             ggml_backend_buft_get_alignment(dev.buft));
+                }
                 ggml_format_name(l.slot_map, "moe_cache.slot_map-%d", il);
                 layer_of[l.slot_map] = { il, false };
                 buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map), alignment_host);
@@ -835,7 +853,13 @@ struct llama_moe_cache::impl {
             buf_host_size = ggml_backend_buffer_get_size(buf_host.get());
 
             for (group & g : groups) {
+                if (g.boundary) {
+                    g.lru.pool.reset(new llama_hip::SlotPoolState(g.n_slots, g.banks.front()->data));
+                }
                 for (int32_t il : g.layers) {
+                    if (g.boundary) {
+                        GGML_ASSERT(g.lru.pool->bind_map(il, layers[il].device_map->data));
+                    }
                     if (layers[il].slot_map != nullptr) {
                         int32_t * slots = (int32_t *) layers[il].slot_map->data;
                         std::fill(slots, slots + layers[il].slot_map->ne[1], g.lru.empty);
@@ -1097,7 +1121,7 @@ struct llama_moe_cache::impl {
         const ggml_tensor * lookup = nullptr;
         for (int i = 0; i < n_nodes && lookup == nullptr; ++i) {
             const ggml_tensor * node = ggml_graph_node(graph, i);
-            if (node->op == GGML_OP_GET_ROWS && node->src[0] == dst) {
+            if (node->op == GGML_OP_GET_ROWS && node->src[g.boundary ? 2 : 0] == dst) {
                 lookup = node;
             }
         }
@@ -1128,6 +1152,17 @@ struct llama_moe_cache::impl {
             ggml_backend_tensor_get_async(d.simple_backends[0], ggml_backend_meta_buffer_simple_tensor(sel, 0), ids.data(), 0, ggml_nbytes(sel));
         }
         ggml_backend_synchronize(backend);
+
+        if (g.boundary) {
+            GGML_ASSERT(g.lru.pool->bank == g.banks.front()->data && lookup->src[0] == l.device_map);
+            GGML_ASSERT(g.lru.pool->bind_map(il, l.device_map->data));
+            for (int32_t s : g.lru.readers) { GGML_ASSERT(g.lru.pool->release(s)); }
+            g.lru.readers.clear();
+            if (l.anchor >= 0) {
+                GGML_ASSERT(g.lru.pool->anchor(l.anchor, false));
+                l.anchor = -1;
+            }
+        }
 
         if (trace != nullptr) {
             write_trace(il, n_used);
@@ -1195,6 +1230,26 @@ struct llama_moe_cache::impl {
 
         // the next copy synchronizes the backend before it changes the slot map again
         if (d.simple_backends.empty()) {
+            if (g.boundary) {
+                dst = l.device_map;
+                for (const auto & f : fills) { GGML_ASSERT(g.lru.pool->finish(f.slot)); }
+                // Reserve anchors only if every other layer can still admit a full route.
+                const bool reserve = g.n_slots >= g.lru.n_expert + (int32_t) g.layers.size() - 1;
+                float hottest = -1.0f;
+                for (int32_t e : g.lru.uniq) {
+                    const int32_t s = g.lru.slot_map[il][e];
+                    if (s >= 0 && s < g.n_slots) {
+                        GGML_ASSERT(g.lru.pool->acquire(s));
+                        g.lru.readers.push_back(s);
+                        const float heat = g.lru.crf[g.lru.make_key(il, e)];
+                        if (reserve && heat > hottest) {
+                            hottest = heat;
+                            l.anchor = s;
+                        }
+                    }
+                }
+                if (l.anchor >= 0) { GGML_ASSERT(g.lru.pool->anchor(l.anchor, true)); }
+            }
             ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
         } else {
             for (size_t j = 0; j < d.simple_backends.size(); ++j) {
@@ -1273,10 +1328,13 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
 
     // the slot map is a host weight, so the scheduler starts a new split here and copies it with the copy callback
     // the callback reads the selected experts, uploads the missing ones and updates the slot map
-    ggml_tensor * slots = ggml_get_rows(ctx0, slot_map, ids); // [1, n_expert_used*n_tokens]
+    ggml_tensor * fixed = pimpl->layers[il].device_map;
+    ggml_tensor * slots = ggml_get_rows(ctx0, fixed ? fixed : slot_map, ids); // [1, n_expert_used*n_tokens]
     if (!ggml_backend_supports_op(pimpl->backend(il), slots)) {
         return {};
     }
+    // GET_ROWS consumes only src[0:2]. Keep the host weight as the split trigger.
+    if (fixed) { slots->src[2] = slot_map; }
     ggml_backend_sched_set_tensor_backend(g.sched, slots, pimpl->backend(il));
     g.cb(slots, "ffn_moe_slots", il);
 
@@ -1325,6 +1383,9 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
         g.cb(experts, "ffn_moe_down_merged", lookup.il);
     }
 
+    if (pimpl->layers[lookup.il].device_map) {
+        ggml_format_name(experts, "moe_cache.region_end-%d", lookup.il);
+    }
     return experts;
 }
 
