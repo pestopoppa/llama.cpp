@@ -99,6 +99,7 @@
 #include "ggml-cuda/fill.cuh"
 #include "ggml-cuda/lightning-indexer.cuh"
 #include "ggml-cuda/cafe7-mxfp4.cuh"
+#include "ggml-cuda/moe-expert-group.cuh"
 #include "ggml.h"
 
 #include <algorithm>
@@ -2111,6 +2112,19 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
     }
 }
 
+// V141-MOE-EXPERT-GROUPING-CLEANROOM-1: opt-in (GGML_MOE_EXPERT_GROUPING=1) expert-keyed grouped MUL_MAT_ID for
+// B in [3, 16]; default 0 never enters the grouped path. See moe-expert-group.cuh.
+static bool ggml_cuda_moe_expert_grouping_enabled() {
+    static const bool on = ggml_moe_expert_group::parse_lever(getenv("GGML_MOE_EXPERT_GROUPING"));
+    return on;
+}
+
+// true when an eligible-width MUL_MAT_ID node may take the (host-synchronizing) grouped path
+static bool ggml_cuda_moe_expert_grouping_claims(const ggml_tensor * node) {
+    return node->op == GGML_OP_MUL_MAT_ID && ggml_cuda_moe_expert_grouping_enabled() &&
+           node->ne[2] >= ggml_moe_expert_group::MIN_ROWS && node->ne[2] <= ggml_moe_expert_group::MAX_ROWS;
+}
+
 static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
                                           const ggml_tensor * ffn_gate,
                                           const ggml_tensor * glu,
@@ -2123,7 +2137,8 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
     // CAFE-7 (opt-in): keep exact MXFP4 matmuls on the unfused direct-packed parity kernel
     if (ggml_cuda_cafe7_mxfp4_exact_applies(ffn_up->src[0], ffn_up->src[1],
             ffn_up->op == GGML_OP_MUL_MAT_ID ? ffn_up->src[2] : nullptr, ffn_up) ||
-            ggml_type_is_exl3(ffn_up->src[0]->type) || ggml_type_is_exl3(ffn_gate->src[0]->type)) {
+            ggml_type_is_exl3(ffn_up->src[0]->type) || ggml_type_is_exl3(ffn_gate->src[0]->type) ||
+            ggml_cuda_moe_expert_grouping_claims(ffn_up)) {
         return false;
     }
     const bool has_bias = ffn_up_bias != nullptr || ffn_gate_bias != nullptr;
@@ -2333,7 +2348,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, cons
     ggml_tensor *       src0 = tensor->src[0];
     // CAFE-7 (opt-in): keep exact MXFP4 matmuls on the unfused direct-packed parity kernel
     if (ggml_cuda_cafe7_mxfp4_exact_applies(src0, tensor->src[1], tensor->op == GGML_OP_MUL_MAT_ID ? tensor->src[2] : nullptr, tensor) ||
-            ggml_type_is_exl3(src0->type)) {
+            ggml_type_is_exl3(src0->type) || ggml_cuda_moe_expert_grouping_claims(tensor)) {
         return false;
     }
     if (ggml_cuda_q8ip_is_packed(src0)) {
@@ -2624,6 +2639,126 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
 }
 
+// V141-MOE-EXPERT-GROUPING-CLEANROOM-1: gather each active expert's routed activation rows once into a contiguous
+// slice, run the existing ggml_cuda_mul_mat dispatch (MMVQ/MMQ/MMF/cuBLAS) once per expert so its weights are
+// streamed once for all rows sharing it, then scatter the results back to their exact (row, rank) slots
+// (-1 slots read a zero row). Returns false -> caller continues on the unchanged default path.
+static bool ggml_cuda_mul_mat_id_expert_grouped(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    namespace meg = ggml_moe_expert_group;
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * ids  = dst->src[2];
+
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    meg::shape sh;
+    sh.n_rows     = ne2;
+    sh.n_used     = ids->ne[0];
+    sh.n_experts  = ne02;
+    sh.contiguous = ne03 == 1 && ne13 == 1 && ne3 == 1 && ids->type == GGML_TYPE_I32 &&
+                    ids->nb[0] == sizeof(int32_t) && ids->nb[1] % sizeof(int32_t) == 0 && ids->ne[1] == ne2 &&
+                    nb10 == sizeof(float) && nb0 == sizeof(float) && nb12 % nb11 == 0 && nb2 % nb1 == 0 &&
+                    ggml_is_contiguous_rows(src0) && ne12 == ne2 && (ne11 == 1 || ne11 == sh.n_used);
+    sh.type_supported = !ggml_cuda_q8ip_is_packed(src0) &&
+                        (ggml_is_quantized(src0->type) || src0->type == GGML_TYPE_F16 ||
+                         src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F32);
+    if (!meg::eligible(sh)) {
+        return false;
+    }
+
+    cudaStream_t stream = ctx.stream();
+    static thread_local std::vector<int32_t> ids_host;
+    static thread_local meg::plan            plan;
+    static thread_local std::vector<int32_t> maps;
+
+    const int64_t ids_stride = ids->nb[1] / sizeof(int32_t);
+    ids_host.resize(size_t(ids_stride*(ne2 - 1) + sh.n_used));
+    CUDA_CHECK(cudaMemcpyAsync(ids_host.data(), ids->data, ids_host.size()*sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    if (!meg::build(plan, ids_host.data(), ne2, sh.n_used, ids_stride, ne02) || !plan.worthwhile()) {
+        return false; // invalid ids or zero overlap (R == U): default path, no packing cost
+    }
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    ggml_cuda_log_mul_mat_route("MOE_EXPERT_GROUPED", src0, src1, dst, cc, ne2);
+    meg::device_maps(plan, ne11, maps);
+
+    const ggml_type type_src1_g = (src0->type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc))
+        || ggml_is_quantized(src0->type) ? GGML_TYPE_F32 : src0->type;
+    const size_t ts_src1_g = ggml_type_size(type_src1_g);
+    const size_t ts_dst_g  = sizeof(float);
+    const int64_t R      = plan.R;
+    const int64_t n_slot = ne2*sh.n_used;
+
+    ggml_cuda_pool_alloc<int32_t> maps_dev(ctx.pool(), maps.size());
+    ggml_cuda_pool_alloc<char>    src1_g(ctx.pool(), R*ne10*ts_src1_g);
+    ggml_cuda_pool_alloc<char>    dst_g (ctx.pool(), (R + 1)*ne0*ts_dst_g); // + 1 zero row for -1 slots
+
+    CUDA_CHECK(cudaMemcpyAsync(maps_dev.ptr, maps.data(), maps.size()*sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    // the host maps are thread_local scratch reused next call: wait until the upload has consumed them
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const int32_t * gather  = maps_dev.ptr;
+    const int32_t * scatter = maps_dev.ptr + R;
+
+    get_rows_cuda(src1->data, src1->type, gather, src1_g.ptr, type_src1_g,
+        ne10, nb11, nb12, nb13,
+        R, 1, 1, sizeof(int32_t), R*sizeof(int32_t), R*sizeof(int32_t),
+        ne10*ts_src1_g, R*ne10*ts_src1_g, R*ne10*ts_src1_g, stream);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaMemsetAsync(dst_g.ptr + R*ne0*ts_dst_g, 0, ne0*ts_dst_g, stream));
+
+    for (int64_t u = 0; u < plan.U; ++u) {
+        const int64_t e     = plan.expert_ids[u];
+        const int64_t begin = plan.expert_offsets[u];
+        const int64_t n     = plan.expert_offsets[u + 1] - begin;
+
+        ggml_tensor src0_slice = *src0;
+        src0_slice.ne[2]    = 1;
+        src0_slice.nb[3]    = src0_slice.nb[2];
+        src0_slice.op       = GGML_OP_VIEW;
+        src0_slice.view_src = dst->src[0];
+        src0_slice.data     = (char *) src0->data + e*nb02;
+
+        ggml_tensor src1_slice;
+        memset(&src1_slice, 0, sizeof(src1_slice));
+        src1_slice.buffer = src1->buffer;
+        src1_slice.type   = type_src1_g;
+        src1_slice.ne[0]  = ne10;
+        src1_slice.ne[1]  = n;
+        src1_slice.ne[2]  = 1;
+        src1_slice.ne[3]  = 1;
+        src1_slice.nb[0]  = ts_src1_g;
+        src1_slice.nb[1]  = ne10*ts_src1_g;
+        src1_slice.nb[2]  = n*src1_slice.nb[1];
+        src1_slice.nb[3]  = src1_slice.nb[2];
+        src1_slice.data   = src1_g.ptr + begin*ne10*ts_src1_g;
+
+        ggml_tensor dst_slice;
+        memset(&dst_slice, 0, sizeof(dst_slice));
+        dst_slice.buffer = dst->buffer;
+        dst_slice.type   = GGML_TYPE_F32;
+        dst_slice.ne[0]  = ne0;
+        dst_slice.ne[1]  = n;
+        dst_slice.ne[2]  = 1;
+        dst_slice.ne[3]  = 1;
+        dst_slice.nb[0]  = ts_dst_g;
+        dst_slice.nb[1]  = ne0*ts_dst_g;
+        dst_slice.nb[2]  = n*dst_slice.nb[1];
+        dst_slice.nb[3]  = dst_slice.nb[2];
+        dst_slice.data   = dst_g.ptr + begin*ne0*ts_dst_g;
+
+        ggml_cuda_mul_mat(ctx, &src0_slice, &src1_slice, &dst_slice);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    get_rows_cuda(dst_g.ptr, GGML_TYPE_F32, scatter, dst->data, dst->type,
+        ne0, ne0*ts_dst_g, (R + 1)*ne0*ts_dst_g, (R + 1)*ne0*ts_dst_g,
+        n_slot, 1, 1, sizeof(int32_t), n_slot*sizeof(int32_t), n_slot*sizeof(int32_t),
+        nb1, nb2, nb3, stream);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     if (ggml_type_is_exl3(dst->src[0]->type)) {
         ggml_cuda_exl3_mul_mat(ctx, dst);
@@ -2644,6 +2779,11 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     // Reads the routed expert rows straight from packed MXFP4 via ids on device (no host sync, graph-safe).
     if (ggml_cuda_cafe7_mxfp4_exact_applies(src0, src1, ids, dst)) {
         ggml_cuda_cafe7_mxfp4_exact_mul_mat(ctx, src0, src1, ids, dst);
+        return;
+    }
+
+    // V141-MOE-EXPERT-GROUPING-CLEANROOM-1: opt-in only; with the lever at 0 this is a single cached-bool branch.
+    if (ggml_cuda_moe_expert_grouping_claims(dst) && ggml_cuda_mul_mat_id_expert_grouped(ctx, dst)) {
         return;
     }
 
@@ -3587,8 +3727,10 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
             const bool cafe7_ok = ggml_cuda_cafe7_mxfp4_exact_applies(src0, src1, node->src[2], node);
             // Wave 41 down never synchronizes the stream either.
             const bool w41_ok = ggml_cuda_q38fn_w41_eligible(src0, src1, node->src[2], node, nullptr, cc);
-            if (!cafe7_ok && !w41_ok && !compact_wpr_ok && !ggml_cuda_mmid_graph_detail::mmid_is_graph_compatible(
-                    src0->type, src1->type, node->type, node->ne[2], mmvq_mmid_max, mmq_ok, hip_graph_max)) {
+            // V141-MOE-EXPERT-GROUPING-CLEANROOM-1: the opt-in grouped path reads ids on the host (stream sync).
+            const bool moe_grouping_sync = ggml_cuda_moe_expert_grouping_claims(node);
+            if (moe_grouping_sync || (!cafe7_ok && !w41_ok && !compact_wpr_ok && !ggml_cuda_mmid_graph_detail::mmid_is_graph_compatible(
+                    src0->type, src1->type, node->type, node->ne[2], mmvq_mmid_max, mmq_ok, hip_graph_max))) {
                 // CUBLAS_MMID or unsupported type/batch would synchronize the stream, so disable CUDA/HIP graphs.
                 use_cuda_graph = false;
 #ifndef NDEBUG
