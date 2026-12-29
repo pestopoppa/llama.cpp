@@ -1,6 +1,7 @@
 #pragma once
 
 #include <functional>
+#include <string>
 #include "common.h"
 #include "llama.h"
 
@@ -782,6 +783,20 @@ struct server_prompt_cache_state {
     size_t size() const;
 };
 
+// KV-PROMPTCACHE-SAVE-AND-KEEP-RESTORE-1: index entry of a state spilled to disk (0 bytes of RAM beyond the tokens).
+// File frame (little-endian host layout): "KVPCSPL1" | u64 n_tok | u64 size_tgt | u64 size_dft | i32 last_user_end |
+// tgt bytes | dft bytes | "KVPCEOF1". Checkpoints are not persisted: a disk-restored prompt starts without them.
+struct server_prompt_disk_entry {
+    server_tokens tokens;
+    int32_t       last_user_end = -1;
+    size_t        size_tgt      = 0;
+    size_t        size_dft      = 0;
+    std::string   path;
+    int64_t       last_used     = 0;
+
+    size_t file_bytes() const { return size_tgt + size_dft; }
+};
+
 struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
@@ -812,6 +827,33 @@ struct server_prompt_cache {
     // the entry load() would pick for this slot prompt (nullptr = none); used as the protected restore entry
     const server_prompt_cache_state * find_restore(const server_prompt & prompt, const server_tokens & tokens_new) const;
 
+    // disk-spill directory ("" = spill disabled). Evicted entries and outgoing states that cannot fit next to the
+    // protected restore entry are written here (tmp + rename) and indexed in `disk`; they take no RAM budget.
+    std::string disk_dir;
+
+    // bytes, 0 = no limit: oldest spill files are pruned beyond it
+    size_t limit_disk_size = 0;
+
+    std::list<server_prompt_disk_entry> disk;
+
+    // set by alloc() when it declined only because the protected entry leaves no RAM headroom and disk_dir is set:
+    // the caller should then hand the outgoing state to spill_state()
+    bool spill_requested = false;
+
+    // test seam: when set, load() restores through this instead of llama_state_seq_set_data_ext (returns bytes restored)
+    std::function<size_t(bool is_draft, const common_state_data &)> restore_hook;
+
+    size_t disk_size() const;
+
+    // write a framed spill file atomically and index it; false = not spilled (no dir / io error)
+    bool spill_state(const server_prompt & prompt, const common_state_data & tgt, const common_state_data & dft);
+
+    // read + validate a spill file into `out` (fail-closed: false on any magic/length/EOF mismatch)
+    static bool read_spill(const server_prompt_disk_entry & e, common_state_data & tgt, common_state_data & dft);
+
+    // drop a disk index entry and its file
+    std::list<server_prompt_disk_entry>::iterator disk_erase(std::list<server_prompt_disk_entry>::iterator it);
+
     // #34873 disk-cache persistence hook: called with each victim right before it is erased (spill to disk)
     std::function<void(const server_prompt_cache_state &)> on_evict;
 
@@ -824,7 +866,9 @@ struct server_prompt_cache {
     // drop an entry returned by alloc(), e.g. because its state could not be written completely
     void erase(const server_prompt_cache_state * state);
 
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_main, llama_context * ctx_drft, int32_t id_slot);
+    // `protect`: a RAM entry that must not be evicted while a disk-indexed best match is reloaded into RAM
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_main, llama_context * ctx_drft, int32_t id_slot,
+              const server_prompt_cache_state * protect = nullptr);
 
     // [KPF-11] the LCP of the entry load() would pick for this slot prompt, without loading it (-1 = none)
     int best_lcp(const server_prompt & prompt, const server_tokens & tokens_new) const;

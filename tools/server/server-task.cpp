@@ -9,6 +9,9 @@
 #include "sampling.h"
 #include "speculative.h"
 #include "server-common.h"
+#include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 
@@ -1910,7 +1913,140 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::evict(std::l
     if (on_evict) {
         on_evict(*it);
     }
+    if (!disk_dir.empty()) {
+        if (!spill_state(it->prompt, it->data.main, it->data.drft)) {
+            SRV_WRN("%s", " - failed to spill the evicted prompt cache entry to disk\n");
+        }
+    }
     return states.erase(it);
+}
+
+
+//
+// disk spill (KV-PROMPTCACHE-SAVE-AND-KEEP-RESTORE-1)
+//
+
+static const char KVPC_MAGIC[8] = {'K','V','P','C','S','P','L','1'};
+static const char KVPC_EOF  [8] = {'K','V','P','C','E','O','F','1'};
+static constexpr size_t KVPC_HDR = 8 + 3*sizeof(uint64_t) + sizeof(int32_t);
+
+size_t server_prompt_cache::disk_size() const {
+    size_t res = 0;
+    for (const auto & e : disk) {
+        res += e.file_bytes();
+    }
+    return res;
+}
+
+std::list<server_prompt_disk_entry>::iterator server_prompt_cache::disk_erase(std::list<server_prompt_disk_entry>::iterator it) {
+    std::remove(it->path.c_str());
+    return disk.erase(it);
+}
+
+bool server_prompt_cache::spill_state(const server_prompt & prompt, const common_state_data & tgt, const common_state_data & dft) {
+    if (disk_dir.empty() || prompt.tokens.size() == 0) {
+        return false;
+    }
+
+    static std::atomic<uint64_t> n_spill{0};
+    const int64_t now = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+
+    std::string dir = disk_dir;
+    if (dir.back() != '/') {
+        dir += '/';
+    }
+    const std::string path = dir + "promptcache-spill-" + std::to_string(now) + "-" + std::to_string(n_spill++) + ".kvpc";
+    const std::string tmp  = path + ".tmp";
+
+    FILE * f = fopen(tmp.c_str(), "wb");
+    if (f == nullptr) {
+        return false;
+    }
+
+    const uint64_t n_tok = prompt.tokens.size();
+    const uint64_t s_tgt = tgt.size();
+    const uint64_t s_dft = dft.size();
+    const int32_t  lue   = prompt.last_user_end;
+
+    bool ok = fwrite(KVPC_MAGIC, 1, 8, f) == 8 &&
+              fwrite(&n_tok, sizeof(n_tok), 1, f) == 1 &&
+              fwrite(&s_tgt, sizeof(s_tgt), 1, f) == 1 &&
+              fwrite(&s_dft, sizeof(s_dft), 1, f) == 1 &&
+              fwrite(&lue,   sizeof(lue),   1, f) == 1 &&
+              (s_tgt == 0 || fwrite(tgt.data(), 1, s_tgt, f) == s_tgt) &&
+              (s_dft == 0 || fwrite(dft.data(), 1, s_dft, f) == s_dft) &&
+              fwrite(KVPC_EOF, 1, 8, f) == 8;
+    ok = (fclose(f) == 0) && ok;
+
+    if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) {
+        std::remove(tmp.c_str());
+        return false;
+    }
+
+    server_prompt_disk_entry e;
+    e.tokens        = prompt.tokens.clone();
+    e.last_user_end = lue;
+    e.size_tgt      = s_tgt;
+    e.size_dft      = s_dft;
+    e.path          = path;
+    e.last_used     = now;
+    disk.push_back(std::move(e));
+
+    // keep the spill directory bounded
+    if (limit_disk_size > 0) {
+        while (disk.size() > 1 && disk_size() > limit_disk_size) {
+            disk_erase(disk.begin());
+        }
+    }
+
+    return true;
+}
+
+bool server_prompt_cache::read_spill(const server_prompt_disk_entry & e, common_state_data & tgt, common_state_data & dft) {
+    FILE * f = fopen(e.path.c_str(), "rb");
+    if (f == nullptr) {
+        return false;
+    }
+
+    bool ok = false;
+    try {
+        char     magic[8];
+        uint64_t n_tok = 0, s_tgt = 0, s_dft = 0;
+        int32_t  lue = 0;
+
+        ok = fread(magic, 1, 8, f) == 8 && memcmp(magic, KVPC_MAGIC, 8) == 0 &&
+             fread(&n_tok, sizeof(n_tok), 1, f) == 1 &&
+             fread(&s_tgt, sizeof(s_tgt), 1, f) == 1 &&
+             fread(&s_dft, sizeof(s_dft), 1, f) == 1 &&
+             fread(&lue,   sizeof(lue),   1, f) == 1 &&
+             n_tok == e.tokens.size() && s_tgt == e.size_tgt && s_dft == e.size_dft;
+
+        if (ok) {
+            // the file must be exactly header + payloads + trailer
+            ok = fseek(f, 0, SEEK_END) == 0 && (size_t) ftell(f) == KVPC_HDR + s_tgt + s_dft + 8 &&
+                 fseek(f, (long) KVPC_HDR, SEEK_SET) == 0;
+        }
+        if (ok) {
+            uint8_t * p_tgt = tgt.resize_for_overwrite(s_tgt);
+            ok = s_tgt == 0 || fread(p_tgt, 1, s_tgt, f) == s_tgt;
+        }
+        if (ok) {
+            uint8_t * p_dft = dft.resize_for_overwrite(s_dft);
+            ok = s_dft == 0 || fread(p_dft, 1, s_dft, f) == s_dft;
+        }
+        if (ok) {
+            ok = fread(magic, 1, 8, f) == 8 && memcmp(magic, KVPC_EOF, 8) == 0;
+        }
+    } catch (const std::bad_alloc &) {
+        ok = false;
+    }
+    fclose(f);
+
+    if (!ok) {
+        tgt = {};
+        dft = {};
+    }
+    return ok;
 }
 
 std::list<server_prompt_cache_state>::iterator server_prompt_cache::oldest_unprotected(const server_prompt_cache_state * protect) {
@@ -1952,12 +2088,20 @@ const server_prompt_cache_state * server_prompt_cache::find_restore(const server
 }
 
 server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft, const server_prompt_cache_state * protect) {
+    spill_requested = false;
+
     // first check if the current state is contained fully in the cache
     for (auto it = states.begin(); it != states.end(); ++it) {
         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
 
         if (cur_lcp_len == (int) prompt.tokens.size()) {
             SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
+            return nullptr;
+        }
+    }
+    for (const auto & e : disk) {
+        if ((int) e.tokens.get_common_prefix(prompt.tokens) == (int) prompt.tokens.size()) {
+            SRV_TRC("%s", " - prompt is already in the disk cache, skipping\n");
             return nullptr;
         }
     }
@@ -2004,7 +2148,12 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             auto victim = oldest_unprotected(protect);
             if (victim == states.end()) {
                 // only the protected restore entry is left: the outgoing state cannot fit without evicting it
-                SRV_WRN("%s", " - cannot make room without evicting the protected restore entry, skipping save\n");
+                if (!disk_dir.empty()) {
+                    SRV_WRN("%s", " - no RAM headroom next to the protected restore entry, spilling the outgoing state to disk\n");
+                    spill_requested = true;
+                } else {
+                    SRV_WRN("%s", " - cannot make room without evicting the protected restore entry, skipping save\n");
+                }
                 return nullptr;
             }
 
@@ -2078,10 +2227,29 @@ int server_prompt_cache::best_lcp(const server_prompt & prompt, const server_tok
         }
     }
 
+    for (const auto & e : disk) {
+        const int lcp_cur = e.tokens.get_common_prefix(tokens_new);
+
+        const float f_keep_cur = float(lcp_cur) / e.tokens.size();
+        const float sim_cur    = float(lcp_cur) / tokens_new.size();
+
+        if (f_keep_cur < 0.25f) {
+            continue;
+        }
+
+        if (f_keep_best < f_keep_cur && sim_best < sim_cur) {
+            f_keep_best = f_keep_cur;
+            sim_best    = sim_cur;
+
+            res = lcp_cur;
+        }
+    }
+
     return res;
 }
 
-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
+bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot,
+                              const server_prompt_cache_state * protect) {
 #ifdef LLAMA_LB7_PROBES
     // UFH14-LB7.1 probe: one line per load. scan_us = LCP scan over the cached entries; tgt_us / dft_us wrap the
     // target / draft llama_state_seq_set_data call (the io_read line printed inside each call splits it);
@@ -2136,6 +2304,73 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
     }
 
+    // disk-indexed states compete with the RAM ones under the same rule
+    auto it_disk = disk.end();
+    for (auto it = disk.begin(); it != disk.end(); ++it) {
+        const int lcp_cur = it->tokens.get_common_prefix(tokens_new);
+
+        const float f_keep_cur = float(lcp_cur) / it->tokens.size();
+        const float sim_cur    = float(lcp_cur) / tokens_new.size();
+
+        if (f_keep_cur < 0.25f) {
+            continue;
+        }
+
+        if (f_keep_best < f_keep_cur && sim_best < sim_cur) {
+            f_keep_best = f_keep_cur;
+            sim_best    = sim_cur;
+
+            it_disk = it;
+            it_best = states.end();
+        }
+    }
+
+    if (it_disk != disk.end()) {
+        // reload the framed payload into RAM: first make room by evicting (spilling) other non-protected entries
+        server_prompt_cache_state loaded;
+        loaded.prompt.tokens        = it_disk->tokens.clone();
+        loaded.prompt.last_user_end = it_disk->last_user_end;
+
+        if (!read_spill(*it_disk, loaded.data.main, loaded.data.drft)) {
+            SRV_ERR(" - corrupt or missing disk cache file '%s', dropping the disk entry\n", it_disk->path.c_str());
+            disk_erase(it_disk);
+            return load(prompt, tokens_new, ctx_tgt, ctx_dft, id_slot, protect);
+        }
+
+        const size_t need = loaded.size();
+        if (limit_size > 0) {
+            if (need > limit_size) {
+                SRV_WRN(" - disk cache entry (%.3f MiB) exceeds the RAM limit, cannot reload\n", need / (1024.0 * 1024.0));
+                return false;
+            }
+            while (size() + need > limit_size) {
+                auto victim = oldest_unprotected(protect);
+                if (victim == states.end()) {
+                    SRV_WRN("%s", " - no RAM headroom to reload the disk cache entry without evicting the protected entry\n");
+                    return false;
+                }
+                evict(victim);
+            }
+        }
+
+        // the index entry may have been invalidated by pruning during evict() spills
+        it_disk = disk.end();
+        for (auto it = disk.begin(); it != disk.end(); ++it) {
+            if (it->tokens.get_common_prefix(loaded.prompt.tokens) == loaded.prompt.tokens.size() && it->size_tgt == loaded.data.main.size() &&
+                    it->size_dft == loaded.data.drft.size() && it->tokens.size() == loaded.prompt.tokens.size()) {
+                it_disk = it;
+                break;
+            }
+        }
+        if (it_disk != disk.end()) {
+            disk_erase(it_disk);
+        }
+
+        states.push_back(std::move(loaded));
+        it_best = std::prev(states.end());
+        SRV_INF(" - reloaded prompt with %d tokens from the disk cache\n", it_best->prompt.n_tokens());
+    }
+
 #ifdef LLAMA_LB7_PROBES
     lb7p_t_scan = ggml_time_us();
 #endif
@@ -2144,7 +2379,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     // "don't trash large prompts" intent holds and the new request still reuses the prefix (hybrid memories then roll
     // back to the entry's checkpoint at or before the divergence).
     bool copy_load = false;
-    if (it_best == states.end() && it_copy != states.end()) {
+    if (it_best == states.end() && it_disk == disk.end() && it_copy != states.end()) {
         it_best   = it_copy;
         copy_load = true;
         SRV_INF(" - copy-loading cached prompt with lcp = %d of %d tokens (f_keep < 0.25)\n", lcp_copy, it_copy->prompt.n_tokens());
@@ -2163,7 +2398,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 #ifdef LLAMA_LB7_PROBES
             const int64_t lb7p_ta = ggml_time_us();
 #endif
-            const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
+            const size_t n = restore_hook ? restore_hook(false, data) : llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
 #ifdef LLAMA_LB7_PROBES
             const int64_t lb7p_tb = ggml_time_us();
             lb7p_b_tgt  = size;
@@ -2186,13 +2421,13 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             auto & data = it_best->data.drft;
 
             if (!data.empty()) {
-                GGML_ASSERT(ctx_dft);
+                GGML_ASSERT(ctx_dft || restore_hook);
 
                 const size_t size = data.size();
 #ifdef LLAMA_LB7_PROBES
                 const int64_t lb7p_ta = ggml_time_us();
 #endif
-                const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
+                const size_t n = restore_hook ? restore_hook(true, data) : llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
 #ifdef LLAMA_LB7_PROBES
                 const int64_t lb7p_tb = ggml_time_us();
                 lb7p_b_dft  = size;

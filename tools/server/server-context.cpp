@@ -728,6 +728,16 @@ struct server_slot {
         const int64_t lb7p_t1 = ggml_time_us();
 #endif
         auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft, protect);
+        if (cur == nullptr && prompt_cache.spill_requested) {
+            // the protected restore entry leaves no RAM headroom: write the outgoing state straight to disk
+            common_state_data d_tgt;
+            common_state_data d_dft;
+            bool ok_spill = llama_state_seq_get_data_ext(ctx_tgt, d_tgt.resize_for_overwrite(cur_size_tgt), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE) == cur_size_tgt;
+            if (ok_spill && ctx_dft) {
+                ok_spill = llama_state_seq_get_data_ext(ctx_dft, d_dft.resize_for_overwrite(cur_size_dft), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) == cur_size_dft;
+            }
+            return ok_spill && prompt_cache.spill_state(prompt, d_tgt, d_dft);
+        }
         if (cur == nullptr) {
 #ifdef LLAMA_LB7_PROBES
             SRV_INF("lb7p: save slot=%d n_tok=%d t0_us=%lld bytes_tgt=%zu bytes_dft=%zu size_us=%lld alloc_us=%lld tgt_us=-1 dft_us=-1 ok=0\n",
@@ -2312,24 +2322,9 @@ private:
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
             prompt_cache->copy_min_lcp = params_base.cache_ram_copy_min;
-            // #34873 disk-cache persistence hook: spill evicted target-state buffers under --slot-save-path
-            if (!params_base.slot_save_path.empty()) {
-                const std::string spill_dir = params_base.slot_save_path;
-                prompt_cache->on_evict = [spill_dir](const server_prompt_cache_state & st) {
-                    static std::atomic<uint64_t> n_spill{0};
-                    const std::string path = spill_dir + "promptcache-spill-" + std::to_string(n_spill++) + ".bin";
-                    FILE * f = fopen(path.c_str(), "wb");
-                    if (f == nullptr) {
-                        return;
-                    }
-                    const uint64_t n_tok = st.prompt.n_tokens();
-                    fwrite(&n_tok, sizeof(n_tok), 1, f);
-                    if (st.data.main.size() > 0) {
-                        fwrite(st.data.main.data(), 1, st.data.main.size(), f);
-                    }
-                    fclose(f);
-                };
-            }
+            // #34873 disk-cache: evicted / no-headroom states are spilled (framed, atomic) under --slot-save-path and
+            // reloaded into RAM by server_prompt_cache::load() when they are the best match
+            prompt_cache->disk_dir = params_base.slot_save_path;
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
         }
