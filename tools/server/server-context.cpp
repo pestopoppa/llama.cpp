@@ -702,7 +702,7 @@ struct server_slot {
     // chunk-KV reuse outcome of the current task (null = the task sent no kv_chunks); reported under timings.kv_chunks
     json chunk_report = nullptr;
 
-    bool prompt_save(server_prompt_cache & prompt_cache) const {
+    bool prompt_save(server_prompt_cache & prompt_cache, const server_prompt_cache_state * protect = nullptr) const {
         if (prompt.tokens.size() == 0) {
             return false;
         }
@@ -727,7 +727,7 @@ struct server_slot {
 #ifdef LLAMA_LB7_PROBES
         const int64_t lb7p_t1 = ggml_time_us();
 #endif
-        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
+        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft, protect);
         if (cur == nullptr) {
 #ifdef LLAMA_LB7_PROBES
             SRV_INF("lb7p: save slot=%d n_tok=%d t0_us=%lld bytes_tgt=%zu bytes_dft=%zu size_us=%lld alloc_us=%lld tgt_us=-1 dft_us=-1 ok=0\n",
@@ -2312,6 +2312,24 @@ private:
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
             prompt_cache->copy_min_lcp = params_base.cache_ram_copy_min;
+            // #34873 disk-cache persistence hook: spill evicted target-state buffers under --slot-save-path
+            if (!params_base.slot_save_path.empty()) {
+                const std::string spill_dir = params_base.slot_save_path;
+                prompt_cache->on_evict = [spill_dir](const server_prompt_cache_state & st) {
+                    static std::atomic<uint64_t> n_spill{0};
+                    const std::string path = spill_dir + "promptcache-spill-" + std::to_string(n_spill++) + ".bin";
+                    FILE * f = fopen(path.c_str(), "wb");
+                    if (f == nullptr) {
+                        return;
+                    }
+                    const uint64_t n_tok = st.prompt.n_tokens();
+                    fwrite(&n_tok, sizeof(n_tok), 1, f);
+                    if (st.data.main.size() > 0) {
+                        fwrite(st.data.main.data(), 1, st.data.main.size(), f);
+                    }
+                    fclose(f);
+                };
+            }
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
         }
@@ -3306,7 +3324,13 @@ private:
                 }
 
                 // if we are about to lose a large portion of the existing context - save it in the prompt cache
-                if (f_keep < 0.5f) {
+                // KV-PROMPTCACHE-SAVE-AND-KEEP-RESTORE-1 (#35898): also save when the new request diverges inside
+                // the last user message of the slot (a different conversation) and >= 256 tokens would be lost.
+                // A normal next turn / reasoning-stripped continuation keeps lcp >= last_user_end: no trigger.
+                const int32_t lcp_tok  = (int32_t) (sim_best*task.tokens.size() + 0.5f);
+                const bool    is_other = ret->prompt.last_user_end > 0 && lcp_tok < ret->prompt.last_user_end;
+                const int32_t lost     = (int32_t) ret->prompt.tokens.size() - lcp_tok;
+                if (f_keep < 0.5f || (is_other && lost >= 256)) {
                     update_cache = true;
                 }
             }
@@ -3357,7 +3381,9 @@ private:
 
                 const int64_t t_start = ggml_time_us();
 
-                ret->prompt_save(*prompt_cache);
+                // #34873: the entry selected to restore must survive the outgoing-slot save
+                const server_prompt_cache_state * protect_restore = prompt_cache->find_restore(ret->prompt, task.tokens);
+                ret->prompt_save(*prompt_cache, protect_restore);
 #ifdef LLAMA_LB7_PROBES
                 const int64_t lb7p_t_saved = ggml_time_us();
                 lb7p_save_us = lb7p_t_saved - t_start;
@@ -3394,6 +3420,7 @@ private:
                 lb7p_load_us = lb7p_t_loaded - lb7p_t_saved;
 #endif
 
+                // load() consumed the restore entry (its address is stale now): no protection needed here
                 prompt_cache->update();
 #ifdef LLAMA_LB7_PROBES
                 lb7p_update_us = ggml_time_us() - lb7p_t_loaded;
@@ -6928,6 +6955,7 @@ private:
 
                     const auto & spans = slot.task->params.message_spans;
                     const auto last_user_pos = spans.last_user_message_pos();
+                    slot.prompt.last_user_end = spans.last_user_message_end();
 
                     // [KPF-15] explicit junction checkpoints: end a chunk exactly at each requested position
                     const auto & ckpt_at = slot.task->params.checkpoint_at;

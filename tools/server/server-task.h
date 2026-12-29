@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include "common.h"
 #include "llama.h"
 
@@ -738,11 +739,15 @@ struct server_prompt {
     bool    approx      = false;
     int32_t approx_from = -1;
 
+    // end of the last user message of the prompt (-1 = unknown); drives the outgoing-slot save (#35898)
+    int32_t last_user_end = -1;
+
     void clear() {
         tokens.clear();
         checkpoints.clear();
-        approx      = false;
-        approx_from = -1;
+        approx        = false;
+        approx_from   = -1;
+        last_user_end = -1;
     }
 
     int n_tokens() const {
@@ -755,6 +760,7 @@ struct server_prompt {
             checkpoints,
             approx,
             approx_from,
+            last_user_end,
         };
     }
 };
@@ -798,7 +804,22 @@ struct server_prompt_cache {
 
     size_t n_tokens() const;
 
-    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
+    // #34873: `protect` (the entry selected to restore for the incoming request) is never evicted by alloc()/update().
+    // std::list keeps element addresses stable across erase of other entries.
+    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft,
+                                      const server_prompt_cache_state * protect = nullptr);
+
+    // the entry load() would pick for this slot prompt (nullptr = none); used as the protected restore entry
+    const server_prompt_cache_state * find_restore(const server_prompt & prompt, const server_tokens & tokens_new) const;
+
+    // #34873 disk-cache persistence hook: called with each victim right before it is erased (spill to disk)
+    std::function<void(const server_prompt_cache_state &)> on_evict;
+
+    // erase a victim: persist via on_evict (if set), then remove
+    std::list<server_prompt_cache_state>::iterator evict(std::list<server_prompt_cache_state>::iterator it);
+
+    // first entry that is not `protect`, or states.end()
+    std::list<server_prompt_cache_state>::iterator oldest_unprotected(const server_prompt_cache_state * protect);
 
     // drop an entry returned by alloc(), e.g. because its state could not be written completely
     void erase(const server_prompt_cache_state * state);
@@ -808,7 +829,7 @@ struct server_prompt_cache {
     // [KPF-11] the LCP of the entry load() would pick for this slot prompt, without loading it (-1 = none)
     int best_lcp(const server_prompt & prompt, const server_tokens & tokens_new) const;
 
-    void update();
+    void update(const server_prompt_cache_state * protect = nullptr);
 };
 
 // used exclusively by router mode
