@@ -336,6 +336,146 @@ static bool ggml_hip_mmvf_wave6g_enabled() {
     return en;
 }
 
+// V142-F32-SSM-AB-OCCUPANCY-1 (GGML_HIP_MMVF_SMALL_M, default ON): CDNA2 small-nrows F32 split-K float4 GEMV.
+// Small-N F32 projections (Qwen3.x ssm_alpha/ssm_beta [K=5120, N=48]) launch only N CTAs on 104 CUs; split K into
+// k_splits slices -> grid (k_splits, nrows) = >= 192 CTAs. Stage 1 writes FP32 partials to pool scratch, stage 2 sums
+// them in fixed split order (deterministic, no atomics). All math in FP32.
+#define MMVF_SMALL_M_BLOCK 256
+template <int ncols_dst>
+__launch_bounds__(MMVF_SMALL_M_BLOCK, 1)
+static __global__ void mul_mat_vec_f32_small_m_splitk(
+        const float * __restrict__ x, const float * __restrict__ y, float * __restrict__ partials,
+        const int ncols4, const int split_len4, const int64_t stride_row, const int64_t stride_col_y) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+    const int split = (int) blockIdx.x;
+    const int row   = (int) blockIdx.y;
+    const int nrows = (int) gridDim.y;
+    const int tid   = (int) threadIdx.x;
+
+    const int k_beg = split * split_len4;
+    const int k_end = min(k_beg + split_len4, ncols4);
+
+    const float4 * x4 = (const float4 *) (x + (int64_t) row * stride_row);
+    const float4 * y4 = (const float4 *) y;
+
+    float acc[ncols_dst];
+#pragma unroll
+    for (int c = 0; c < ncols_dst; ++c) {
+        acc[c] = 0.0f;
+    }
+    for (int k = k_beg + tid; k < k_end; k += MMVF_SMALL_M_BLOCK) {
+        const float4 xv = x4[k];
+#pragma unroll
+        for (int c = 0; c < ncols_dst; ++c) {
+            const float4 yv = y4[(int64_t) c * (stride_col_y / 4) + k];
+            acc[c] = fmaf(xv.x, yv.x, acc[c]);
+            acc[c] = fmaf(xv.y, yv.y, acc[c]);
+            acc[c] = fmaf(xv.z, yv.z, acc[c]);
+            acc[c] = fmaf(xv.w, yv.w, acc[c]);
+        }
+    }
+
+    constexpr int nwarps = MMVF_SMALL_M_BLOCK / 64;
+    __shared__ float red[nwarps][ncols_dst];
+    const int warp = tid / 64;
+    const int lane = tid % 64;
+#pragma unroll
+    for (int c = 0; c < ncols_dst; ++c) {
+        acc[c] = warp_reduce_sum<64>(acc[c]);
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int c = 0; c < ncols_dst; ++c) {
+            red[warp][c] = acc[c];
+        }
+    }
+    __syncthreads();
+    if (tid < ncols_dst) {
+        float s = 0.0f;
+#pragma unroll
+        for (int w = 0; w < nwarps; ++w) {
+            s += red[w][tid];
+        }
+        partials[((int64_t) split * nrows + row) * ncols_dst + tid] = s;
+    }
+#else
+    GGML_UNUSED_VARS(x, y, partials, ncols4, split_len4, stride_row, stride_col_y);
+    NO_DEVICE_CODE;
+#endif
+}
+
+__launch_bounds__(64, 1)
+static __global__ void mul_mat_vec_f32_small_m_reduce(
+        const float * __restrict__ partials, float * __restrict__ dst,
+        const int nrows, const int ncols_dst, const int k_splits, const int64_t stride_col_dst) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
+    const int idx = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (idx >= nrows * ncols_dst) {
+        return;
+    }
+    const int row = idx / ncols_dst;
+    const int col = idx % ncols_dst;
+    float s = 0.0f;
+    for (int sp = 0; sp < k_splits; ++sp) {
+        s += partials[((int64_t) sp * nrows + row) * ncols_dst + col];
+    }
+    dst[(int64_t) col * stride_col_dst + row] = s;
+#else
+    GGML_UNUSED_VARS(partials, dst, nrows, ncols_dst, k_splits, stride_col_dst);
+    NO_DEVICE_CODE;
+#endif
+}
+
+static bool ggml_hip_mmvf_small_m_enabled() {
+    static const bool en = []() {
+        const char * v = getenv("GGML_HIP_MMVF_SMALL_M");
+        return v == nullptr || atoi(v) != 0;
+    }();
+    return en;
+}
+
+static void ggml_hip_mmvf_small_m_launch(
+        ggml_backend_cuda_context & ctx, const float * x, const float * y, float * dst,
+        const int64_t ncols, const int64_t nrows, const int64_t ncols_dst,
+        const int64_t stride_row, const int64_t stride_col_y, const int64_t stride_col_dst) {
+    // Smallest k_splits in {2,4,8} with nrows*k_splits >= 192, capped so each split has >= 64 float4 (256 floats).
+    const int ncols4 = (int) (ncols / 4);
+    int k_splits = 2;
+    while (k_splits < 8 && nrows * k_splits < 192 && ncols4 / (k_splits * 2) >= 64) {
+        k_splits *= 2;
+    }
+    const int split_len4 = (ncols4 + k_splits - 1) / k_splits;
+
+    ggml_cuda_pool_alloc<float> partials(ctx.pool(), (size_t) k_splits * nrows * ncols_dst);
+
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        GGML_LOG_INFO("GGML_HIP_MMVF_SMALL_M: active (F32 split-K float4: K=%lld N=%lld M=%lld k_splits=%d grid=%lld)\n",
+            (long long) ncols, (long long) nrows, (long long) ncols_dst, k_splits, (long long) (nrows * k_splits));
+    }
+
+    cudaStream_t stream = ctx.stream();
+    const dim3 grid1((unsigned) k_splits, (unsigned) nrows, 1);
+    const dim3 block1(MMVF_SMALL_M_BLOCK, 1, 1);
+    float * p = partials.get();
+    switch (ncols_dst) {
+        case 1: mul_mat_vec_f32_small_m_splitk<1><<<grid1, block1, 0, stream>>>(x, y, p, ncols4, split_len4, stride_row, stride_col_y); break;
+        case 2: mul_mat_vec_f32_small_m_splitk<2><<<grid1, block1, 0, stream>>>(x, y, p, ncols4, split_len4, stride_row, stride_col_y); break;
+        case 3: mul_mat_vec_f32_small_m_splitk<3><<<grid1, block1, 0, stream>>>(x, y, p, ncols4, split_len4, stride_row, stride_col_y); break;
+        case 4: mul_mat_vec_f32_small_m_splitk<4><<<grid1, block1, 0, stream>>>(x, y, p, ncols4, split_len4, stride_row, stride_col_y); break;
+        case 5: mul_mat_vec_f32_small_m_splitk<5><<<grid1, block1, 0, stream>>>(x, y, p, ncols4, split_len4, stride_row, stride_col_y); break;
+        case 6: mul_mat_vec_f32_small_m_splitk<6><<<grid1, block1, 0, stream>>>(x, y, p, ncols4, split_len4, stride_row, stride_col_y); break;
+        case 7: mul_mat_vec_f32_small_m_splitk<7><<<grid1, block1, 0, stream>>>(x, y, p, ncols4, split_len4, stride_row, stride_col_y); break;
+        case 8: mul_mat_vec_f32_small_m_splitk<8><<<grid1, block1, 0, stream>>>(x, y, p, ncols4, split_len4, stride_row, stride_col_y); break;
+        default: GGML_ABORT("fatal error");
+    }
+    const int nout = (int) (nrows * ncols_dst);
+    mul_mat_vec_f32_small_m_reduce<<<(nout + 63) / 64, 64, 0, stream>>>(
+        p, dst, (int) nrows, (int) ncols_dst, k_splits, stride_col_dst);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 template <typename T>
 static void ggml_hip_mmvf_cdna_mt_launch(
         const T * x, const float * y, float * dst, const int64_t ncols, const int64_t nrows, const int64_t ncols_dst,
@@ -1137,6 +1277,19 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
             }
             return;
         }
+    }
+    // V142-F32-SSM-AB-OCCUPANCY-1: CDNA2 small-nrows F32 split-K float4 (after W32L, which keeps K == 2048 & N >= 16).
+    if (ggml_hip_mmvf_small_m_enabled() && GGML_CUDA_CC_IS_CDNA2(cc) &&
+        src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        ids == nullptr && fusion == nullptr &&
+        ne01 >= 1 && ne01 <= 128 && ne00 >= 1024 && ne00 <= INT32_MAX && (ne00 & 3) == 0 &&
+        ncols_dst >= 1 && ncols_dst <= 8 && nchannels_dst == 1 && ne3 == 1 &&
+        ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
+        (nb01 & 15) == 0 && (nb11 & 15) == 0 &&
+        (((uintptr_t) src0->data) & 15u) == 0 && (((uintptr_t) src1->data) & 15u) == 0) {
+        ggml_hip_mmvf_small_m_launch(ctx, (const float *) src0->data, src1_d, dst_d, ne00, ne01, ncols_dst,
+            s01, stride_col_y, stride_col_dst);
+        return;
     }
     if (cdna_m1_en && GGML_CUDA_CC_IS_CDNA2(cc) && ncols_dst == 1 && ids == nullptr && fusion == nullptr &&
         ne02 == 1 && ne12 == 1 && ne03 == 1 && ne13 == 1 &&
