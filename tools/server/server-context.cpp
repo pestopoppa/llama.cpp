@@ -1887,6 +1887,13 @@ private:
             params_base.lora_init_without_apply = true;
             params_base.n_parallel = 1;
             params_base.sampling.backend_sampling = false;
+            const int32_t mobius_ub = params_base.n_ctx > 0 ? std::min<int32_t>(params_base.n_ctx, 8192) : 2048;
+            if (params_base.n_ubatch < mobius_ub) {
+                params_base.n_ubatch = mobius_ub;
+            }
+            if (params_base.n_batch < params_base.n_ubatch) {
+                params_base.n_batch = params_base.n_ubatch;
+            }
         }
         params_base.n_outputs_max = server_n_outputs_max(params_base);
 

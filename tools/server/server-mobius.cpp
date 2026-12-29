@@ -220,14 +220,18 @@ json server_mobius_decide(llama_context * ctx, const std::vector<common_adapter_
         ptrs.push_back(a.ptr);
     }
     std::vector<float> scales(ptrs.size(), 1.0f);
-    if (adapted ? llama_set_adapters_lora(ctx, ptrs.data(), ptrs.size(), scales.data())
-                : llama_set_adapters_lora(ctx, nullptr, 0, nullptr)) {
-        throw std::runtime_error("Failed to set Mobius adapters");
-    }
+    auto set_adapted = [&](bool enable) {
+        if (enable ? llama_set_adapters_lora(ctx, ptrs.data(), ptrs.size(), scales.data())
+                   : llama_set_adapters_lora(ctx, nullptr, 0, nullptr)) {
+            throw std::runtime_error("Failed to set Mobius adapters");
+        }
+    };
     const auto memory = llama_get_memory(ctx);
     llama_memory_clear(memory, true);
     std::vector<uint8_t> snapshot;
     if (!prefix.empty()) {
+        // mobius_flash.lora_mode == "branch_local": Pass 1 (state prefix) ALWAYS runs on frozen base core (0 adapters).
+        set_adapted(false);
         decode(ctx, prefix, 0, false);
         if (questions.size() > 1) {
             snapshot.resize(llama_state_seq_get_size(ctx, 0));
@@ -236,6 +240,7 @@ json server_mobius_decide(llama_context * ctx, const std::vector<common_adapter_
             }
         }
     }
+    set_adapted(adapted);
     json results = json::object();
     for (auto & q : questions) {
         const auto begin = ggml_time_us();
@@ -244,13 +249,18 @@ json server_mobius_decide(llama_context * ctx, const std::vector<common_adapter_
             if (!prefix.empty() && (snapshot.empty() ||
                     llama_state_seq_set_data(ctx, snapshot.data(), snapshot.size(), 0) != snapshot.size())) {
                 llama_memory_clear(memory, true);
+                set_adapted(false);
                 decode(ctx, prefix, 0, false);
+                set_adapted(adapted);
             }
         }
         decode(ctx, q.tokens, prefix.size(), true);
         auto result = scores(q, llama_get_logits_ith(ctx, q.tokens.size() - 1));
         result["latency_ms"] = (ggml_time_us() - begin) / 1000.0;
         results[q.id] = std::move(result);
+    }
+    if (adapted) {
+        set_adapted(false);
     }
     return {{"results", results}, {"adapted", adapted}, {"model", "mobius-1-flash"},
             {"total_latency_ms", (ggml_time_us() - start) / 1000.0}};
