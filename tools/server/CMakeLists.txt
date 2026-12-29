@@ -13,6 +13,8 @@ add_library(${TARGET} STATIC
     server-queue.h
     server-common.cpp
     server-common.h
+    server-mobius.cpp
+    server-mobius.h
     server-context.cpp
     server-context.h
     server-pit.h

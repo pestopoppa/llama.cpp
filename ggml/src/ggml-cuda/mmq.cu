@@ -6,8 +6,10 @@
 #include "mmq-q8-mf.cuh"
 
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 
 static const char mmid_ub_ceil_2_fix_build_marker[] __attribute__((used)) =
@@ -2048,6 +2050,20 @@ bool ggml_cuda_iq1m_mmq_enabled() {
     return enabled;
 }
 
+static int64_t ggml_cuda_cdna2_dense_mmq_max_n() {
+    static const int64_t max_n = []() -> int64_t {
+        const char * env = std::getenv("GGML_HIP_MMQ_MAX_N");
+        if (env == nullptr) {
+            return 64;
+        }
+        char * end = nullptr;
+        errno = 0;
+        const auto n = std::strtoll(env, &end, 10);
+        return errno == 0 && end != env && *end == '\0' && n >= 0 ? n : 64;
+    }();
+    return max_n;
+}
+
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {
 #ifdef GGML_CUDA_FORCE_CUBLAS
     return false;
@@ -2114,6 +2130,28 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
         // TODO: Revisit when hipblaslt is fixed on CDNA3
         if (GGML_CUDA_CC_IS_CDNA3(cc)) {
             return true;
+        }
+        if (GGML_CUDA_CC_IS_CDNA2(cc) && n_experts == 0) {
+            switch (type) {
+                case GGML_TYPE_Q2_K:
+                case GGML_TYPE_Q3_K:
+                case GGML_TYPE_Q4_K:
+                case GGML_TYPE_Q5_K:
+                case GGML_TYPE_Q6_K:
+                case GGML_TYPE_Q8_0:
+                case GGML_TYPE_IQ1_S:
+                case GGML_TYPE_IQ1_M:
+                case GGML_TYPE_IQ2_XXS:
+                case GGML_TYPE_IQ2_XS:
+                case GGML_TYPE_IQ2_S:
+                case GGML_TYPE_IQ3_XXS:
+                case GGML_TYPE_IQ3_S:
+                case GGML_TYPE_IQ4_NL:
+                case GGML_TYPE_IQ4_XS:
+                    return ne11 <= ggml_cuda_cdna2_dense_mmq_max_n();
+                default:
+                    break;
+            }
         }
         if (n_experts > 64 || ne11 <= 128) {
             return true;

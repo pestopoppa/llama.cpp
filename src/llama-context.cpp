@@ -456,7 +456,7 @@ llama_context::llama_context(
         }
     }
 
-    if (params.attention_type == LLAMA_ATTENTION_TYPE_UNSPECIFIED) {
+    if (model.arch == LLM_ARCH_MOBIUS_FLASH || params.attention_type == LLAMA_ATTENTION_TYPE_UNSPECIFIED) {
         cparams.causal_attn = hparams.causal_attn;
     } else {
         cparams.causal_attn = params.attention_type == LLAMA_ATTENTION_TYPE_CAUSAL;
@@ -482,6 +482,9 @@ llama_context::llama_context(
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
+    if (model.arch == LLM_ARCH_MOBIUS_FLASH) {
+        cparams.n_ubatch = cparams.n_batch;
+    }
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
 
     cparams.op_offload          = params.op_offload;
@@ -769,6 +772,10 @@ llama_context::llama_context(
             sampling.token_ids_full_vocab[i] = i;
         }
     }
+}
+
+static uint32_t logits_width(const llama_model & model) {
+    return model.arch == LLM_ARCH_MOBIUS_FLASH ? model.hparams.n_cls_out : model.vocab.n_tokens();
 }
 
 static bool llama_device_accept_enabled(); // AK-GAP-1-SAMPLE, defined below
@@ -1357,7 +1364,7 @@ float * llama_context::get_logits_ith(int32_t i) {
         }
 
         const int64_t j = output_resolve_row(i);
-        return logits.data + j*model.vocab.n_tokens();
+        return logits.data + j*logits_width(model);
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: invalid logits id %d, reason: %s\n", __func__, i, err.what());
 #ifndef NDEBUG
@@ -1995,7 +2002,7 @@ void llama_context::set_nextn_layer_offset(int32_t offset) {
 void llama_context::set_causal_attn(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
-    if (cparams.causal_attn == value) {
+    if (model.arch == LLM_ARCH_MOBIUS_FLASH || cparams.causal_attn == value) {
         return;
     }
 
@@ -2690,7 +2697,7 @@ int llama_context::encode(const llama_batch & batch_inp) {
 
     // eagle3/DFlash: features as encoder input, and non-draft paths fall back to model's input dim
     const int64_t n_embd = hparams.n_embd_inp_enc();
-    const int64_t n_vocab = model.vocab.n_tokens();
+    const int64_t n_vocab = logits_width(model);
 
     // note: during encode, we always pass the full sequence starting from pos = 0
     if (!balloc->init(batch_inp, model.vocab, nullptr, n_embd, cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max, true)) {
@@ -3305,7 +3312,8 @@ int llama_context::decode(const llama_batch & batch_inp) {
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
 
-            float * logits_out = logits.data + n_outputs_prev*n_vocab;
+            const int64_t n_logits_row = logits_width(model);
+            float * logits_out = logits.data + n_outputs_prev*n_logits_row;
 
             // AK-GAP-1-SAMPLE: single-ubatch decode with valid device argmax -> defer the download.
             // C17-FIX-LAZY: "all outputs in this ubatch" is NOT "single ubatch" (multi-seq split_equal / multi-slot
@@ -3314,7 +3322,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
             // Lazy only when this ubatch is the whole batch, i.e. the LAST (and only) ubatch of the decode.
             const bool last_ubatch = n_tokens_prev == 0 && (int64_t) ubatch.n_tokens == (int64_t) n_tokens_all;
             // DF2-DRAFT-SHARED-COMPUTE-BUF-1: no deferred reads from shared buffers (the peer may overwrite them)
-            const bool lazy = !shared_compute_buffers_active() && llama_device_accept_enabled() && argmax_valid && res->t_argmax != nullptr &&
+            const bool lazy = t_logits->ne[0] == n_vocab && !shared_compute_buffers_active() && llama_device_accept_enabled() && argmax_valid && res->t_argmax != nullptr &&
                               n_outputs_prev == 0 && n_outputs == n_outputs_all && last_ubatch;
             // OPT-195: same last/only-ubatch guards, no device argmax needed; host-resident logits only
             const bool lazy_host = !lazy && !shared_compute_buffers_active() && llama_lazy_verify_argmax_enabled() && n_outputs > 1 &&
@@ -3329,8 +3337,8 @@ int llama_context::decode(const llama_batch & batch_inp) {
                 n_logits_lazy_skip++;
             } else if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
-                GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                llama_logits_get_rows(backend_res, t_logits, logits_out, n_outputs, n_vocab);
+                GGML_ASSERT((n_outputs_prev + n_outputs)*n_logits_row <= (int64_t) logits.size);
+                llama_logits_get_rows(backend_res, t_logits, logits_out, n_outputs, n_logits_row);
             }
         }
 
@@ -3592,7 +3600,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     size_t backend_token_count = 0;
     size_t embd_layer_inp_float_count = 0;
 
-    logits.size     = has_logits     ? n_vocab*n_outputs_max     : 0;
+    logits.size     = has_logits     ? logits_width(model)*n_outputs_max     : 0;
     embd.size       = has_embd       ? n_embd_out*n_outputs_max  : 0;
     embd_nextn.size = has_embd_nextn ? n_embd_out*n_outputs_max  : 0;
 
@@ -3781,8 +3789,9 @@ void llama_context::output_reorder() {
         const uint64_t i1 = output_swaps[s].i1;
 
         if (logits.size > 0) {
-            for (uint64_t k = 0; k < n_vocab; k++) {
-                std::swap(logits.data[i0*n_vocab + k], logits.data[i1*n_vocab + k]);
+            const auto width = logits_width(model);
+            for (uint64_t k = 0; k < width; k++) {
+                std::swap(logits.data[i0*width + k], logits.data[i1*width + k]);
             }
         }
 
@@ -3856,6 +3865,7 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
             + 16u * cparams.n_rs_seq * model.hparams.n_layer_all;
     } else if (model.arch == LLM_ARCH_QWEN3NEXT ||
         model.arch == LLM_ARCH_KIMI_LINEAR ||
+        model.arch == LLM_ARCH_MOBIUS_FLASH ||
         model.arch == LLM_ARCH_QWEN35 ||
         model.arch == LLM_ARCH_QWEN35MOE ||
         model.arch == LLM_ARCH_QWEN4EXP ||

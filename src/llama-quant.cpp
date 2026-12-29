@@ -729,6 +729,17 @@ static ggml_type qwen4exp_control_tensor_type(const ggml_tensor * tensor, ggml_t
 
 // outer wrapper: determine the ggml_type that this tensor should be quantized to
 static ggml_type llama_tensor_get_type(quantize_state_impl & qs, const llama_model_quantize_params * params, const ggml_tensor * tensor, ggml_type default_type, const tensor_metadata & tm) {
+    if (qs.model.arch == LLM_ARCH_MOBIUS_FLASH &&
+            (params->ftype == LLAMA_FTYPE_MOSTLY_Q8_0 || params->ftype == LLAMA_FTYPE_MOSTLY_Q4_K_M)) {
+        const std::string name(tensor->name);
+        const auto pos = name.find(".ssm_");
+        const auto suffix = pos == std::string::npos ? std::string{} : name.substr(pos + 1);
+        if (name == "cls.output.weight" || name.find("norm.weight") != std::string::npos ||
+                suffix == "ssm_a" || suffix == "ssm_dt.bias" || suffix == "ssm_conv1d.weight" ||
+                suffix == "ssm_alpha.weight" || suffix == "ssm_beta.weight") {
+            return GGML_TYPE_F32;
+        }
+    }
     if (!tensor_allows_quantization(params, qs.model.arch, tensor)) {
         return tensor->type;
     }

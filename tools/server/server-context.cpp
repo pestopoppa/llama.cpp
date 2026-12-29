@@ -1,6 +1,7 @@
 #include "server-pit.h"
 #include "server-swa-reuse.h"
 #include "server-context.h"
+#include "server-mobius.h"
 #include "server-chat.h"
 #include "server-common.h"
 #include "server-http.h"
@@ -1694,6 +1695,7 @@ private:
     // note: accessing these fields outside of this class is not thread-safe
     // use server_context methods instead
 
+    bool mobius = false;
     common_params params_base;
 
     std::unordered_map<int, common_checkpoint_allocations> checkpoint_allocations;
@@ -1879,6 +1881,13 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
+        mobius = server_mobius_model(params_base.model.path);
+        if (mobius) {
+            params_base.attention_type = LLAMA_ATTENTION_TYPE_NON_CAUSAL;
+            params_base.lora_init_without_apply = true;
+            params_base.n_parallel = 1;
+            params_base.sampling.backend_sampling = false;
+        }
         params_base.n_outputs_max = server_n_outputs_max(params_base);
 
         if (params_base.speculative.draft_tree_nodes != 0) {
@@ -2040,7 +2049,7 @@ private:
         model_tgt = llama_init->model();
         ctx_tgt   = llama_init->context();
 
-        if (model_tgt == nullptr) {
+        if (!model_tgt || !ctx_tgt || (mobius && llama_model_n_cls_out(model_tgt) != 255)) {
             SRV_ERR("failed to load model, '%s'\n", params_base.model.path.c_str());
             return false;
         }
@@ -4976,6 +4985,10 @@ private:
             case SERVER_TASK_TYPE_EMBEDDING:
             case SERVER_TASK_TYPE_RERANK:
                 {
+                    if (mobius) {
+                        send_error(task, "Use /v1/mobius/decide for Mobius Flash", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
                     // special case: if input is provided via CLI, tokenize it first
                     // otherwise, no need to tokenize as it's already done inside the HTTP thread
                     if (task.cli) {
@@ -5622,6 +5635,23 @@ private:
                     res->n_beta_set    = n_beta_set;
                     queue_results.send(std::move(res));
                 } break;
+            case SERVER_TASK_TYPE_MOBIUS_DECIDE:
+                try {
+                    if (!mobius) {
+                        throw std::invalid_argument("Expected a mobius-flash model with 255 codes");
+                    }
+                    auto res = std::make_unique<server_task_result_mobius>();
+                    res->id = task.id;
+                    res->data = server_mobius_decide(ctx_tgt, params_base.lora_adapters, task.mobius_request);
+                    queue_results.send(std::move(res));
+                } catch (const json::exception & e) {
+                    send_error(task, e.what(), ERROR_TYPE_INVALID_REQUEST);
+                } catch (const std::invalid_argument & e) {
+                    send_error(task, e.what(), ERROR_TYPE_INVALID_REQUEST);
+                } catch (const std::exception & e) {
+                    send_error(task, e.what(), ERROR_TYPE_SERVER);
+                }
+                break;
             case SERVER_TASK_TYPE_GET_LORA:
                 {
                     // TODO @ngxson : make lora_adapters a dedicated member of server_context
@@ -9797,6 +9827,27 @@ void server_routes::init_routes() {
             top_n);
 
         res->ok(root);
+        return res;
+    };
+
+    this->post_mobius_decide = [this](const server_http_req & req) {
+        auto res = create_response();
+        std::lock_guard<std::mutex> lock(mobius_mutex);
+        server_task task(SERVER_TASK_TYPE_MOBIUS_DECIDE);
+        task.id = res->rd.get_new_id();
+        task.mobius_request = json::parse(req.body, nullptr, false);
+        if (!task.mobius_request.is_object()) {
+            throw std::invalid_argument("Expected a JSON object");
+        }
+        res->rd.post_task(std::move(task));
+        auto result = res->rd.next(req.should_stop);
+        if (result) {
+            if (result->is_error()) {
+                res->error(result->to_json());
+            } else {
+                res->ok(result->to_json());
+            }
+        }
         return res;
     };
 

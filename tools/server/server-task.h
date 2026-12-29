@@ -36,6 +36,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_SLOT_RESTORE,
     SERVER_TASK_TYPE_SLOT_ERASE,
     SERVER_TASK_TYPE_SLOT_COMPACT,
+    SERVER_TASK_TYPE_MOBIUS_DECIDE,
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
 };
@@ -205,6 +206,7 @@ struct server_task {
     std::string             cli_prompt;
     std::vector<raw_buffer> cli_files;
 
+    json mobius_request;
     server_task_type type;
 
     // used by SERVER_TASK_TYPE_SLOT_SAVE, SERVER_TASK_TYPE_SLOT_RESTORE, SERVER_TASK_TYPE_SLOT_ERASE,
@@ -712,6 +714,11 @@ struct server_task_result_control : server_task_result {
         }
         return out;
     }
+};
+
+struct server_task_result_mobius : server_task_result {
+    json data;
+    json to_json() override { return std::move(data); }
 };
 
 struct server_task_result_get_lora : server_task_result {

@@ -5,6 +5,7 @@
 #include <array>
 #include <bitset>
 #include <cassert>
+#include <string_view>
 
 // bump if necessary
 #define LLAMA_MAX_LAYERS  512
@@ -208,6 +209,14 @@ struct llama_hparams {
 
     // for Classifiers
     uint32_t n_cls_out = 1;
+
+    uint32_t mobius_weight_layer_count = 0;
+    std::array<uint32_t, 6> mobius_block_bounds = {};
+    uint32_t mobius_pass_count = 0;
+    std::array<float, 2> mobius_steps = {};
+    std::string_view mobius_lora_mode;
+    uint32_t mobius_max_answer_codes = 0;
+    uint32_t mobius_max_questions = 0;
 
     // input embedding dimension (0 = use n_embd)
     uint32_t n_embd_inp_impl = 0;

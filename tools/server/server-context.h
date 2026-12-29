@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <mutex>
 #include <set>
 
 struct server_context_impl; // private implementation
@@ -155,6 +156,7 @@ struct server_routes {
     server_http_context::handler_t post_embeddings;
     server_http_context::handler_t post_embeddings_oai;
     server_http_context::handler_t post_rerank;
+    server_http_context::handler_t post_mobius_decide;
     server_http_context::handler_t get_lora_adapters;
     server_http_context::handler_t post_lora_adapters;
 
@@ -178,6 +180,7 @@ private:
     // using unique_ptr to allow late initialization of const
     std::unique_ptr<const server_context_meta> meta;
 
+    std::mutex mobius_mutex;
     const common_params & params;
     const server_context_impl & ctx_server;
 
