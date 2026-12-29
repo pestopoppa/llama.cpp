@@ -2054,12 +2054,12 @@ static int64_t ggml_cuda_cdna2_dense_mmq_max_n() {
     static const int64_t max_n = []() -> int64_t {
         const char * env = std::getenv("GGML_HIP_MMQ_MAX_N");
         if (env == nullptr) {
-            return 64;
+            return 512;
         }
         char * end = nullptr;
         errno = 0;
         const auto n = std::strtoll(env, &end, 10);
-        return errno == 0 && end != env && *end == '\0' && n >= 0 ? n : 64;
+        return errno == 0 && end != env && *end == '\0' && n >= 0 ? n : 512;
     }();
     return max_n;
 }
