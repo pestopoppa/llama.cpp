@@ -227,10 +227,104 @@ static void test_single_protected_entry_tight_cap_spills_to_disk() {
     CHECK(c.disk.size() == 1 && c.disk.front().tokens.get_common_prefix(A.tokens) == 100);
 }
 
+static server_prompt make_prompt_ckpts(int base, int n) {
+    server_prompt p = make_prompt(base, n);
+    for (int i = 0; i < 3; i++) {
+        common_prompt_checkpoint ck;
+        ck.n_tokens = 10 * (i + 1);
+        ck.id_task  = 7 + i;
+        ck.pos_min  = i;
+        ck.pos_max  = 10 * (i + 1) - 1;
+        ck.pinned   = i == 1;
+        ck.snapslot = i == 2;
+        fill(ck.data_tgt, 50 + i * 10, (uint8_t) (100 + i));
+        if (i != 1) { fill(ck.data_dft, 20 + i, (uint8_t) (60 + i)); }
+        if (i == 2) { ck.data_spec = {1, 2, 3, 4, 5}; }
+        p.checkpoints.push_back(std::move(ck));
+    }
+    return p;
+}
+
+static void test_checkpoints_survive_spill_and_corruption_is_rejected() {
+    const std::string dir = make_dir();
+    CHECK(!dir.empty());
+    server_prompt A = make_prompt_ckpts(1000, 100);
+    common_state_data t, d;
+    fill(t, 300, 10); fill(d, 100, 11);
+
+    {   // (a) exact round trip
+        server_prompt_cache c(0, 0);
+        c.limit_size = 100000;
+        c.disk_dir   = dir;
+        restored r;
+        hook(c, r);
+        CHECK(c.spill_state(A, t, d));
+        CHECK(c.disk.size() == 1);
+        const size_t ram = 400 + 50 + 60 + 70 + 20 + 22 + 5;
+        CHECK(c.disk.front().size_ckpt > ram - 400);
+        CHECK(c.disk_size() == 400 + c.disk.front().size_ckpt);
+        server_prompt slot;
+        CHECK(c.load(slot, req(1000, 100, 5), nullptr, nullptr, 0));
+        CHECK(r.n_calls == 2 && same(r.tgt, 300, 10) && same(r.dft, 100, 11));
+        CHECK(c.disk.empty());
+        CHECK(c.states.empty());
+        // the restored slot prompt is 100% faithful to the original
+        const auto & got = slot.checkpoints;
+        CHECK(got.size() == 3);
+        auto a = A.checkpoints.begin(); auto b = got.begin();
+        for (; a != A.checkpoints.end() && b != got.end(); ++a, ++b) {
+            CHECK(a->n_tokens == b->n_tokens && a->id_task == b->id_task);
+            CHECK(a->pos_min == b->pos_min && a->pos_max == b->pos_max);
+            CHECK(a->pinned == b->pinned && a->snapslot == b->snapslot);
+            CHECK(a->data_tgt.size() == b->data_tgt.size() && memcmp(a->data_tgt.data(), b->data_tgt.data(), a->data_tgt.size()) == 0);
+            CHECK(a->data_dft.size() == b->data_dft.size() && (a->data_dft.size() == 0 || memcmp(a->data_dft.data(), b->data_dft.data(), a->data_dft.size()) == 0));
+            CHECK(a->data_spec == b->data_spec);
+        }
+        size_t ck_bytes = 0;
+        for (const auto & ck : got) {
+            ck_bytes += ck.data_tgt.size() + ck.data_dft.size() + ck.data_spec.size();
+        }
+        CHECK(ck_bytes == 50 + 60 + 70 + 20 + 22 + 5);
+    }
+
+    // (b) truncated and corrupt checkpoint payloads are dropped cleanly
+    for (int mode = 0; mode < 3; mode++) {
+        server_prompt_cache c(0, 0);
+        c.limit_size = 100000;
+        c.disk_dir   = dir;
+        restored r;
+        hook(c, r);
+        CHECK(c.spill_state(A, t, d));
+        const std::string path = c.disk.front().path;
+        if (mode == 0) {         // truncate inside the checkpoint region
+            std::ifstream in(path, std::ios::binary);
+            std::string all((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            in.close();
+            all.resize(all.size() - 40);
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            out.write(all.data(), all.size());
+        } else if (mode == 1) {  // corrupt the first checkpoint's payload size to a huge value
+            std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+            f.seekp(8 + 5 * 8 + 4 + 400 + 8 + 3 * 4 + 2);
+            const uint64_t huge = ~0ull;
+            f.write((const char *) &huge, 8);
+        } else {                 // corrupt the checkpoint count
+            std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+            f.seekp(8 + 4 * 8);
+            const uint64_t huge = 1ull << 60;
+            f.write((const char *) &huge, 8);
+        }
+        server_prompt s;
+        CHECK(c.load(s, req(1000, 100, 5), nullptr, nullptr, 0));
+        CHECK(r.n_calls == 0 && s.tokens.size() == 0 && c.disk.empty() && c.states.empty());
+    }
+}
+
 int main() {
     test_prompt_cache_save_keeps_the_state_to_restore();
     test_disk_spill_roundtrip_and_fail_closed();
     test_single_protected_entry_tight_cap_spills_to_disk();
+    test_checkpoints_survive_spill_and_corruption_is_rejected();
     fprintf(stderr, "test-prompt-cache-save-keep: %d checks, %d failed\n", n_check, n_fail);
     return n_fail == 0 ? 0 : 1;
 }
