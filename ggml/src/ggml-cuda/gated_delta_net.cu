@@ -846,7 +846,7 @@ gated_delta_net_cuda(const float * q,
 
 // =====================================================================================================
 // [DTREE-0-GDN-ROWS] few-row (verify) gated delta-net: W = n_tokens in 1..16, one launch per op, all W rows of a
-// (head, seq, 32-column slab) in one 512-thread block. The recurrent state is read from HBM once per verify; q/k
+// (head, seq, column slab) in one block. The recurrent state is read from HBM once per verify; q/k
 // of all W rows, exp(g), beta, v and the parent indices are staged in LDS up front, so the serial per-row chain
 // carries no global-memory latency (the recurrent kernel pays one q/k/v/g/beta round trip per row, which is
 // the ~0.155 ms/row the 27B verify measured). 16 lanes own one state column (8 rows each for S_v = 128) and
@@ -858,12 +858,11 @@ gated_delta_net_cuda(const float * q,
 // reloads the parent's snapshot slot, which this same thread stored earlier (F32: exact), and that reload is
 // issued one column ahead so its latency overlaps the previous column's compute. Non-KDA, S_v 64/128 only.
 // GGML_HIP_GDN_ROWS=1 enables it (default off = the recurrent kernel, byte-identical dispatch);
+// GGML_HIP_GDN_ROWS_CPB=16 halves the 32-column tile (256 vs 512 threads).
 // GGML_HIP_GDN_ROWS_MIN (default 1) and GGML_HIP_GDN_ROWS_MAX (default 16, max 16) bound the n_tokens range.
 // =====================================================================================================
 #define GDN_ROWS_WMAX    16
 #define GDN_ROWS_LPC     16
-#define GDN_ROWS_THREADS 512
-#define GDN_ROWS_CPB     (GDN_ROWS_THREADS / GDN_ROWS_LPC)
 #define GDN_ROWS_RSAVE   4
 
 static std::atomic<uint64_t> g_gdn_rows_n_calls{0};
@@ -941,8 +940,8 @@ static __device__ __forceinline__ void gdn_rows_st4(state_t * p, const float * o
     }
 }
 
-template <int S_v, bool keep_rs_t, typename state_t, bool tree_t>
-__global__ void __launch_bounds__(GDN_ROWS_THREADS, 1)
+template <int S_v, bool keep_rs_t, typename state_t, bool tree_t, int CPB>
+__global__ void __launch_bounds__(CPB * GDN_ROWS_LPC, 1)
 gdn_rows_cuda(const float * __restrict__ q, const float * __restrict__ k, const float * __restrict__ v,
               const float * __restrict__ g, const float * __restrict__ beta,
               const state_t * curr_state, state_t * dst, state_t * state,
@@ -953,7 +952,8 @@ gdn_rows_cuda(const float * __restrict__ q, const float * __restrict__ k, const 
               const uint3 neqk1_magic, const uint3 rq3_magic, const float scale,
               const int64_t state_slot_stride, const int K, const int32_t * __restrict__ parent) {
     constexpr int LPC = GDN_ROWS_LPC;
-    constexpr int CPB = GDN_ROWS_CPB;
+    constexpr int TPB = CPB * LPC;
+    static_assert(CPB == 16 || CPB == 32, "unsupported GDN rows tile");
     constexpr int RPL = S_v / LPC;   // state rows per lane
     constexpr int NCH = RPL / 4;     // float4 chunks per lane: row i = c*4*LPC + 4*lane + e
     static_assert(RPL % 4 == 0, "S_v must be a multiple of 4*LPC");
@@ -992,14 +992,14 @@ gdn_rows_cuda(const float * __restrict__ q, const float * __restrict__ k, const 
 
     const float * qh = q + iq3 * sq3 + iq1 * sq1;
     const float * kh = k + iq3 * sq3 + iq1 * sq1;
-    for (int idx = tid; idx < n_tokens * S_v; idx += GDN_ROWS_THREADS) {
+    for (int idx = tid; idx < n_tokens * S_v; idx += TPB) {
         const int t = idx / S_v;
         const int i = idx % S_v;
         q_s[t][i] = qh[t * sq2 + i];
         k_s[t][i] = kh[t * sq2 + i];
     }
     const float * vh = v + sequence * sv3 + h_idx * sv1 + col0;
-    for (int idx = tid; idx < n_tokens * CPB; idx += GDN_ROWS_THREADS) {
+    for (int idx = tid; idx < n_tokens * CPB; idx += TPB) {
         const int t = idx / CPB;
         const int c = idx % CPB;
         v_s[t][c] = vh[t * sv2 + c];
@@ -1190,36 +1190,56 @@ static bool gdn_rows_try(const float * q_d, const float * k_d, const float * v_d
     const bool keep_rs = K > 1;
     const uint3 neqk1_magic = init_fastdiv_values(neqk1);
     const uint3 rq3_magic   = init_fastdiv_values(rq3);
-    const dim3  grid(H, n_seqs, S_v / GDN_ROWS_CPB);
-    const dim3  block(GDN_ROWS_THREADS, 1, 1);
-    const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(grid, block, 0, stream);
+    const auto launch = [&](auto tile) {
+        constexpr int CPB = decltype(tile)::value;
+        const dim3  grid(H, n_seqs, S_v / CPB);
+        const dim3  block(CPB * GDN_ROWS_LPC, 1, 1);
+        const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(grid, block, 0, stream);
 #define GDN_ROWS_ARGS lp, q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, (int) n_tokens, sq1, sq2, sq3, \
-        sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, parent
-    if (parent != nullptr) {
-        GGML_ASSERT(keep_rs);
-        if (S_v == 128) {
-            ggml_cuda_kernel_launch(gdn_rows_cuda<128, true, state_t, true>, GDN_ROWS_ARGS);
+            sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, parent
+        if (parent != nullptr) {
+            GGML_ASSERT(keep_rs);
+            if (S_v == 128) {
+                ggml_cuda_kernel_launch(gdn_rows_cuda<128, true, state_t, true, CPB>, GDN_ROWS_ARGS);
+            } else {
+                ggml_cuda_kernel_launch(gdn_rows_cuda<64, true, state_t, true, CPB>, GDN_ROWS_ARGS);
+            }
+        } else if (keep_rs) {
+            if (S_v == 128) {
+                ggml_cuda_kernel_launch(gdn_rows_cuda<128, true, state_t, false, CPB>, GDN_ROWS_ARGS);
+            } else {
+                ggml_cuda_kernel_launch(gdn_rows_cuda<64, true, state_t, false, CPB>, GDN_ROWS_ARGS);
+            }
         } else {
-            ggml_cuda_kernel_launch(gdn_rows_cuda<64, true, state_t, true>, GDN_ROWS_ARGS);
+            if (S_v == 128) {
+                ggml_cuda_kernel_launch(gdn_rows_cuda<128, false, state_t, false, CPB>, GDN_ROWS_ARGS);
+            } else {
+                ggml_cuda_kernel_launch(gdn_rows_cuda<64, false, state_t, false, CPB>, GDN_ROWS_ARGS);
+            }
         }
-    } else if (keep_rs) {
-        if (S_v == 128) {
-            ggml_cuda_kernel_launch(gdn_rows_cuda<128, true, state_t, false>, GDN_ROWS_ARGS);
-        } else {
-            ggml_cuda_kernel_launch(gdn_rows_cuda<64, true, state_t, false>, GDN_ROWS_ARGS);
-        }
-    } else {
-        if (S_v == 128) {
-            ggml_cuda_kernel_launch(gdn_rows_cuda<128, false, state_t, false>, GDN_ROWS_ARGS);
-        } else {
-            ggml_cuda_kernel_launch(gdn_rows_cuda<64, false, state_t, false>, GDN_ROWS_ARGS);
-        }
-    }
 #undef GDN_ROWS_ARGS
+    };
+#if defined(GGML_USE_HIP)
+    static const bool half_tile = [] {
+        const char * value = getenv("GGML_HIP_GDN_ROWS_CPB");
+        return value != nullptr && value[0] == '1' && value[1] == '6' && value[2] == '\0';
+    }();
+    if (half_tile) {
+        launch(std::integral_constant<int, 16>{});
+    } else
+#endif
+    {
+        launch(std::integral_constant<int, 32>{});
+    }
     // route witness (gate packets grep it; also the build's strings content marker)
     if (g_gdn_rows_n_calls.fetch_add(1) == 0) {
         GGML_LOG_WARN("GDN_ROWS: ggml_cuda_gdn_rows DTREE-0-GDN-ROWS few-row gated delta-net ran (call 1, n_tokens %d, K %d, tree %d,"
                       " GGML_HIP_GDN_ROWS range %d..%d)\n", (int) n_tokens, K, (int) (parent != nullptr), lo, hi);
+#if defined(GGML_USE_HIP)
+        if (half_tile) {
+            GGML_LOG_WARN("GDN_ROWS: GGML_HIP_GDN_ROWS_CPB=16\n");
+        }
+#endif
     }
     return true;
 }
