@@ -368,13 +368,11 @@ llama_context::llama_context(
     }
 
     // KVC-GATESIGHT-FUSED-EXTRACT-1: opt-in GDN feature capture; chains (preserves) any caller cb_eval.
-    if (auto gs = llama_gatesight_capture::create_from_env((int) GGML_PAD(cparams.n_ctx, 256), cparams.cb_eval, cparams.cb_eval_user_data)) {
+    if (auto gs = llama_gatesight_capture::create_from_env((int) GGML_PAD(cparams.n_ctx, 256), hparams.n_layer(), hparams.ssm_d_inner, cparams.cb_eval, cparams.cb_eval_user_data)) {
         if (mmap_eviction_enabled || kvq_dump) {
             throw std::runtime_error("LLAMA_GATESIGHT_MODEL cannot be combined with LLAMA_MMAP_EVICT_LAST_USE=1 / LLAMA_DUMP_POST_ROPE_KQ_DIR");
         }
-        gatesight                 = std::move(gs);
-        cparams.cb_eval           = llama_gatesight_capture::eval_callback;
-        cparams.cb_eval_user_data = gatesight.get();
+        gatesight                 = std::move(gs);  // cb_eval stays untouched; installed per-ubatch in process_ubatch
     }
 
     moer_extract = llama_moer_extract::create_from_env(hparams.n_layer());
@@ -2369,6 +2367,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
         }
+    }
+
+    // KVC-GATESIGHT-HIPGRAPH-SAFE-CAPTURE-1: per-ubatch callback; decode/verify ubatches run with the caller's callback (usually none)
+    if (!mmap_eviction_enabled && gatesight) {
+        const bool gs_cap = gatesight->is_ubatch_active();
+        ggml_backend_sched_set_eval_callback(sched.get(),
+            gs_cap ? llama_gatesight_capture::eval_callback : gatesight->prev_cb,
+            gs_cap ? gatesight.get()                        : gatesight->prev_ud);
     }
 
     // set the input data for the input tensors

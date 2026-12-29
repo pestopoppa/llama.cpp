@@ -373,7 +373,17 @@ std::vector<float> llama_gatesight_score_global(const llama_gatesight_model & m,
 }
 
 // ---- in-context capture ----
-std::unique_ptr<llama_gatesight_capture> llama_gatesight_capture::create_from_env(int n_ctx, bool (*prev_cb)(ggml_tensor *, bool, void *), void * prev_ud) {
+int llama_gatesight_capture::parse_min_capture_tokens(const char * env_val) {
+    if (!env_val || !*env_val) return 16;
+    char * end = nullptr;
+    const long v = strtol(env_val, &end, 10);
+    if (end == env_val || *end != '\0') return 16;
+    if (v < 0) return 0;
+    return v > 1000000000L ? 1000000000 : (int) v;
+}
+
+std::unique_ptr<llama_gatesight_capture> llama_gatesight_capture::create_from_env(int n_ctx, uint32_t model_n_layer, uint32_t model_ssm_d_inner,
+                                                                                  bool (*prev_cb)(ggml_tensor *, bool, void *), void * prev_ud) {
     const char * path = std::getenv("LLAMA_GATESIGHT_MODEL");
     if (!path || !*path) return nullptr;
     auto c = std::make_unique<llama_gatesight_capture>();
@@ -381,17 +391,47 @@ std::unique_ptr<llama_gatesight_capture> llama_gatesight_capture::create_from_en
         LLAMA_LOG_ERROR("%s: failed to load LLAMA_GATESIGHT_MODEL=%s\n", __func__, path);
         return nullptr;
     }
+    bool bad = model_ssm_d_inner == 0;
+    for (int il : c->model.linear_layers) if (il < 0 || il >= (int) model_n_layer) bad = true;
+    for (int il : c->model.full_layers)   if (il < 0 || il >= (int) model_n_layer) bad = true;
+    if (bad) {
+        LLAMA_LOG_INFO("%s: skipping non-matching model (n_layer=%u ssm_d_inner=%u)\n", __func__, model_n_layer, model_ssm_d_inner);
+        return nullptr;
+    }
     setenv("LLAMA_CAFE5_RAW_GATES", "0", 1);  // explicit beta_sigmoid/gate/v_conv graph nodes
     c->cap_tok = n_ctx; c->prev_cb = prev_cb; c->prev_ud = prev_ud;
-    LLAMA_LOG_INFO("%s: gatesight capture enabled (n_gdn=%d heads=%d)\n", __func__, c->model.n_gdn, c->model.n_heads);
+    c->min_capture_tokens = parse_min_capture_tokens(std::getenv("LLAMA_GATESIGHT_MIN_CAPTURE_TOKENS"));
+    LLAMA_LOG_INFO("%s: gatesight capture enabled (n_gdn=%d heads=%d min_capture_tokens=%d)\n", __func__, c->model.n_gdn, c->model.n_heads, c->min_capture_tokens);
     return c;
 }
 
 void llama_gatesight_capture::on_ubatch_begin(const llama_ubatch & ub) {
-    cur_pos.assign(ub.n_tokens, -1); cur_seq.assign(ub.n_tokens, -1);
-    for (uint32_t i = 0; i < ub.n_tokens; i++) {
-        cur_pos[i] = ub.pos[i];
-        cur_seq[i] = ub.n_seq_id[i] == 1 ? ub.seq_id[i][0] : -1;
+    int max_per_seq = 0;
+    if (ub.equal_seqs()) {
+        max_per_seq = (int) ub.n_seq_tokens;
+    } else if (ub.n_seq_id && ub.seq_id) {
+        std::map<int, int> cnt;
+        for (uint32_t i = 0; i < ub.n_tokens; i++) {
+            if (ub.n_seq_id[i] == 1) max_per_seq = std::max(max_per_seq, ++cnt[ub.seq_id[i][0]]);
+        }
+    }
+    active_ubatch = max_per_seq > min_capture_tokens;
+    if (!bufs.empty() && ub.pos && ub.n_seq_id && ub.seq_id) {
+        for (uint32_t i = 0; i < ub.n_tokens; i++) {
+            if (ub.n_seq_id[i] != 1) continue;
+            auto it = bufs.find(ub.seq_id[i][0]);
+            const int pos = (int) ub.pos[i];
+            if (it != bufs.end() && pos >= 0 && pos < cap_tok && pos < (int) it->second.nseen.size()) it->second.nseen[pos] = 0;
+        }
+    }
+    if (active_ubatch) {
+        cur_pos.assign(ub.n_tokens, -1); cur_seq.assign(ub.n_tokens, -1);
+        for (uint32_t i = 0; i < ub.n_tokens; i++) {
+            cur_pos[i] = ub.pos[i];
+            cur_seq[i] = ub.n_seq_id[i] == 1 ? ub.seq_id[i][0] : -1;
+        }
+    } else {
+        cur_pos.clear(); cur_seq.clear();
     }
 }
 
@@ -403,46 +443,53 @@ static int gs_layer_of(const char * name, const char * base) {
 
 bool llama_gatesight_capture::eval_callback(ggml_tensor * t, bool ask, void * ud) {
     auto * c = (llama_gatesight_capture *) ud;
-    auto chain = [&]() { return c->prev_cb ? c->prev_cb(t, ask, c->prev_ud) : true; };
-    int il, kind;
-    const char * nm = t->name;
-    if      ((il = gs_layer_of(nm, "beta_sigmoid")) >= 0) kind = 0;
-    else if ((il = gs_layer_of(nm, "gate")) >= 0) kind = 1;
-    else if ((il = gs_layer_of(nm, "v_conv_predelta")) >= 0) kind = 2;
-    else if ((il = gs_layer_of(nm, "v_conv")) >= 0) kind = 2;
-    else return chain();
-    if (t->type != GGML_TYPE_F32 || (kind < 2 && t->ne[0] != 1) || (kind == 2 && t->ne[0] <= 1)) return chain();
     const auto & M = c->model;
-    int gi = -1;
-    for (int j = 0; j < M.n_gdn; j++) if (M.linear_layers[j] == il) { gi = j; break; }
-    const int64_t n_ub = t->ne[2]; const int nh = (int) t->ne[1];
-    if (gi < 0 || nh != M.n_heads || n_ub != (int64_t) c->cur_pos.size()) return chain();
-    if (ask) { chain(); return true; }
-
-    // SINGLE bulk DMA of the (possibly strided) span, as in gdn-dump
-    const int64_t ne0 = t->ne[0], ne1 = t->ne[1], ne2 = t->ne[2];
-    const size_t span = (size_t) (ne2 - 1) * t->nb[2] + (size_t) (ne1 - 1) * t->nb[1] + (size_t) ne0 * sizeof(float);
-    static thread_local std::vector<uint8_t> raw;
-    raw.resize(span);
-    ggml_backend_tensor_get(t, raw.data(), 0, span);
-    for (int64_t i = 0; i < n_ub; i++) {
-        const int seq = c->cur_seq[i], pos = c->cur_pos[i];
-        if (seq < 0 || pos < 0 || pos >= c->cap_tok) continue;
-        auto & b = c->bufs[seq];
-        if (b.data.empty()) {
-            b.data.assign((size_t) M.n_gdn * c->cap_tok * nh * 3, 0);
-            b.nseen.assign(c->cap_tok, 0); b.valid.assign(c->cap_tok, 0);
+    bool we_want = false;
+    int il = -1, kind = -1, gi = -1;
+    if (c->active_ubatch) {
+        const char * nm = t->name;
+        if      ((il = gs_layer_of(nm, "beta_sigmoid")) >= 0) kind = 0;
+        else if ((il = gs_layer_of(nm, "gate")) >= 0) kind = 1;
+        else if ((il = gs_layer_of(nm, "v_conv_predelta")) >= 0) kind = 2;
+        else if ((il = gs_layer_of(nm, "v_conv")) >= 0) kind = 2;
+        if (kind >= 0 && t->type == GGML_TYPE_F32 && (kind < 2 ? t->ne[0] == 1 : t->ne[0] > 1)) {
+            for (int j = 0; j < M.n_gdn; j++) if (M.linear_layers[j] == il) { gi = j; break; }
+            we_want = gi >= 0 && t->ne[1] == M.n_heads && t->ne[2] > 0 && t->ne[3] > 0 &&
+                      t->ne[2] * t->ne[3] == (int64_t) c->cur_pos.size();
         }
-        for (int h = 0; h < nh; h++) {
-            const float * row = (const float *) (raw.data() + (size_t) i * t->nb[2] + (size_t) h * t->nb[1]);
-            float v;
-            if (kind == 2) { double a = 0; for (int64_t k = 0; k < ne0; k++) a += (double) row[k] * row[k]; v = (float) std::sqrt(a); }
-            else v = row[0];
-            b.data[(((size_t) gi * c->cap_tok + pos) * nh + h) * 3 + kind] = ggml_fp32_to_fp16(v);
-        }
-        b.nseen[pos] |= (uint8_t) (1u << kind);
     }
-    chain();
+    if (ask) {
+        const bool prev_wants = c->prev_cb ? c->prev_cb(t, true, c->prev_ud) : false;
+        c->last_asked = t; c->last_prev_wants = prev_wants;
+        return we_want || prev_wants;
+    }
+    if (we_want) {
+        const int64_t ne0 = t->ne[0], ne1 = t->ne[1], ne2 = t->ne[2], ne3 = t->ne[3];
+        const int nh = (int) ne1;
+        const size_t span = (size_t) (ne3 - 1) * t->nb[3] + (size_t) (ne2 - 1) * t->nb[2] + (size_t) (ne1 - 1) * t->nb[1] + (size_t) ne0 * sizeof(float);
+        static thread_local std::vector<uint8_t> raw;
+        raw.resize(span);
+        ggml_backend_tensor_get(t, raw.data(), 0, span);
+        for (int64_t s = 0; s < ne3; s++) for (int64_t i2 = 0; i2 < ne2; i2++) {
+            const int64_t idx = s * ne2 + i2;
+            const int seq = c->cur_seq[idx], pos = c->cur_pos[idx];
+            if (seq < 0 || pos < 0 || pos >= c->cap_tok) continue;
+            auto & b = c->bufs[seq];
+            if (b.data.empty()) {
+                b.data.assign((size_t) M.n_gdn * c->cap_tok * nh * 3, 0);
+                b.nseen.assign(c->cap_tok, 0); b.valid.assign(c->cap_tok, 0);
+            }
+            for (int h = 0; h < nh; h++) {
+                const float * row = (const float *) (raw.data() + (size_t) s * t->nb[3] + (size_t) i2 * t->nb[2] + (size_t) h * t->nb[1]);
+                float v;
+                if (kind == 2) { double a = 0; for (int64_t k = 0; k < ne0; k++) a += (double) row[k] * row[k]; v = (float) std::sqrt(a); }
+                else v = row[0];
+                b.data[(((size_t) gi * c->cap_tok + pos) * nh + h) * 3 + kind] = ggml_fp32_to_fp16(v);
+            }
+            b.nseen[pos] |= (uint8_t) (1u << kind);
+        }
+    }
+    if (c->prev_cb && c->last_asked == t && c->last_prev_wants) return c->prev_cb(t, false, c->prev_ud);
     return true;
 }
 
@@ -453,11 +500,23 @@ const uint16_t * llama_gatesight_capture::get(int seq, int n_pos) const {
     return it->second.data.data();
 }
 
-std::vector<float> llama_gatesight_capture_score(const llama_gatesight_capture & c, int seq, int n_pos, int n_threads, double * ms) {
-    const uint16_t * f = c.get(seq, n_pos);
-    if (!f) return {};
+const uint16_t * llama_gatesight_capture::get_partial(int seq, int n_pos, std::vector<uint8_t> & captured_out, int & n_captured_out) const {
+    captured_out.clear(); n_captured_out = 0;
+    auto it = bufs.find(seq);
+    if (it == bufs.end() || it->second.data.empty() || n_pos <= 0 || n_pos > cap_tok || n_pos > (int) it->second.nseen.size()) return nullptr;
+    captured_out.assign(n_pos, 0);
+    for (int p = 0; p < n_pos; p++) if ((it->second.nseen[p] & 7) == 7) { captured_out[p] = 1; n_captured_out++; }
+    return it->second.data.data();
+}
+
+std::vector<float> llama_gatesight_capture_score(const llama_gatesight_capture & c, int seq, int n_pos, int n_threads, double * ms,
+                                                 std::vector<uint8_t> * captured_out) {
+    std::vector<uint8_t> mask; int n_cap = 0;
+    const uint16_t * f = c.get_partial(seq, n_pos, mask, n_cap);
+    if (!f || n_pos <= 0 || n_cap <= 0 || n_cap * 2 < n_pos) return {};
     auto t0 = std::chrono::steady_clock::now();
     auto s = llama_gatesight_score_global(c.model, f, n_pos, true, n_threads, c.cap_tok);
     if (ms) *ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (captured_out) *captured_out = std::move(mask);
     return s;
 }

@@ -38,15 +38,26 @@ struct llama_gatesight_capture {
     bool (*prev_cb)(struct ggml_tensor *, bool, void *) = nullptr;
     void * prev_ud = nullptr;
     std::vector<float> scratch;
+    // HIP-graph-safe per-ubatch gating: capture only ubatches with > min_capture_tokens tokens per seq
+    int  min_capture_tokens = 16;
+    bool active_ubatch = false;
+    const ggml_tensor * last_asked = nullptr;
+    bool last_prev_wants = false;
+    bool is_ubatch_active() const { return active_ubatch; }
+    static int parse_min_capture_tokens(const char * env_val);
 
-    static std::unique_ptr<llama_gatesight_capture> create_from_env(int n_ctx, bool (*prev_cb)(struct ggml_tensor *, bool, void *), void * prev_ud);
+    static std::unique_ptr<llama_gatesight_capture> create_from_env(int n_ctx, uint32_t model_n_layer, uint32_t model_ssm_d_inner,
+                                                                    bool (*prev_cb)(struct ggml_tensor *, bool, void *), void * prev_ud);
     static bool eval_callback(struct ggml_tensor * t, bool ask, void * ud);
     void on_ubatch_begin(const llama_ubatch & ub);
     void clear() { bufs.clear(); }
     void clear_seq(int seq) { bufs.erase(seq); }
     // fills `valid` check for positions [0, n_pos); returns pointer or null if any position is missing
     const uint16_t * get(int seq, int n_pos) const;
+    // lenient: returns data if seq exists and n_pos <= cap_tok; captured_out[p]=1 where all 3 features were seen
+    const uint16_t * get_partial(int seq, int n_pos, std::vector<uint8_t> & captured_out, int & n_captured_out) const;
 };
 
 // Score n_pos positions of `seq` from the capture; empty on failure. score_ms (optional) = wall time.
-std::vector<float> llama_gatesight_capture_score(const llama_gatesight_capture & c, int seq, int n_pos, int n_threads, double * score_ms);
+std::vector<float> llama_gatesight_capture_score(const llama_gatesight_capture & c, int seq, int n_pos, int n_threads, double * score_ms,
+                                              std::vector<uint8_t> * captured_out = nullptr);
