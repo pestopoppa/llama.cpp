@@ -481,6 +481,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-server-prompt-cache-sharing PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-prompt-cache-sharing PRIVATE server-context)
 
+    # KV-PROMPTCACHE-SAVE-AND-KEEP-RESTORE-1: protected restore entry, disk spill + disk->RAM reload, tight-cap direct spill
+    llama_build_and_test(test-prompt-cache-save-keep.cpp)
+    target_include_directories(test-prompt-cache-save-keep PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-prompt-cache-save-keep PRIVATE server-context)
+
     # chunk-KV reuse (P1): f32 K/V caches so the shift exactness gates are not confounded by re-quantisation
     llama_build(test-chunk-kv.cpp)
     target_include_directories(test-chunk-kv PRIVATE ${PROJECT_SOURCE_DIR}/src)
