@@ -1926,9 +1926,78 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::evict(std::l
 // disk spill (KV-PROMPTCACHE-SAVE-AND-KEEP-RESTORE-1)
 //
 
-static const char KVPC_MAGIC[8] = {'K','V','P','C','S','P','L','1'};
+static const char KVPC_MAGIC[8] = {'K','V','P','C','S','P','L','2'};
 static const char KVPC_EOF  [8] = {'K','V','P','C','E','O','F','1'};
-static constexpr size_t KVPC_HDR = 8 + 3*sizeof(uint64_t) + sizeof(int32_t);
+static constexpr size_t KVPC_HDR = 8 + 5*sizeof(uint64_t) + sizeof(int32_t);
+static constexpr size_t KVPC_CKPT_HDR = sizeof(int64_t) + 3*sizeof(int32_t) + 2 + 3*sizeof(uint64_t);
+
+static size_t kvpc_ckpt_bytes(const std::list<common_prompt_checkpoint> & ckpts) {
+    size_t res = 0;
+    for (const auto & ck : ckpts) {
+        res += KVPC_CKPT_HDR + ck.data_tgt.size() + ck.data_dft.size() + ck.data_spec.size();
+    }
+    return res;
+}
+
+static bool kvpc_write_ckpts(FILE * f, const std::list<common_prompt_checkpoint> & ckpts) {
+    for (const auto & ck : ckpts) {
+        const int64_t  n_tokens = ck.n_tokens;
+        const int32_t  id_task = ck.id_task, pmin = ck.pos_min, pmax = ck.pos_max;
+        const uint8_t  flags[2] = { (uint8_t) ck.pinned, (uint8_t) ck.snapslot };
+        const uint64_t st = ck.data_tgt.size(), sd = ck.data_dft.size(), ss = ck.data_spec.size();
+        if (!(fwrite(&n_tokens, sizeof(n_tokens), 1, f) == 1 && fwrite(&id_task, sizeof(id_task), 1, f) == 1 &&
+              fwrite(&pmin, sizeof(pmin), 1, f) == 1 && fwrite(&pmax, sizeof(pmax), 1, f) == 1 &&
+              fwrite(flags, 1, 2, f) == 2 && fwrite(&st, sizeof(st), 1, f) == 1 &&
+              fwrite(&sd, sizeof(sd), 1, f) == 1 && fwrite(&ss, sizeof(ss), 1, f) == 1 &&
+              (st == 0 || fwrite(ck.data_tgt.data(), 1, st, f) == st) &&
+              (sd == 0 || fwrite(ck.data_dft.data(), 1, sd, f) == sd) &&
+              (ss == 0 || fwrite(ck.data_spec.data(), 1, ss, f) == ss))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// reads n_ckpt checkpoints that must consume exactly `budget` bytes; bounds-checks every size against the budget
+static bool kvpc_read_ckpts(FILE * f, uint64_t n_ckpt, uint64_t budget, std::list<common_prompt_checkpoint> & out) {
+    for (uint64_t i = 0; i < n_ckpt; i++) {
+        if (budget < KVPC_CKPT_HDR) {
+            return false;
+        }
+        common_prompt_checkpoint ck;
+        int64_t  n_tokens = 0;
+        int32_t  id_task = 0, pmin = 0, pmax = 0;
+        uint8_t  flags[2] = {0, 0};
+        uint64_t st = 0, sd = 0, ss = 0;
+        if (!(fread(&n_tokens, sizeof(n_tokens), 1, f) == 1 && fread(&id_task, sizeof(id_task), 1, f) == 1 &&
+              fread(&pmin, sizeof(pmin), 1, f) == 1 && fread(&pmax, sizeof(pmax), 1, f) == 1 &&
+              fread(flags, 1, 2, f) == 2 && fread(&st, sizeof(st), 1, f) == 1 &&
+              fread(&sd, sizeof(sd), 1, f) == 1 && fread(&ss, sizeof(ss), 1, f) == 1)) {
+            return false;
+        }
+        budget -= KVPC_CKPT_HDR;
+        if (st > budget || sd > budget - st || ss > budget - st - sd) {
+            return false;
+        }
+        budget -= st + sd + ss;
+        ck.n_tokens = n_tokens; ck.id_task = id_task; ck.pos_min = pmin; ck.pos_max = pmax;
+        ck.pinned = flags[0] != 0; ck.snapslot = flags[1] != 0;
+        if (st > 0) {
+            uint8_t * p = ck.data_tgt.resize_for_overwrite(st);
+            if (fread(p, 1, st, f) != st) return false;
+        }
+        if (sd > 0) {
+            uint8_t * p = ck.data_dft.resize_for_overwrite(sd);
+            if (fread(p, 1, sd, f) != sd) return false;
+        }
+        if (ss > 0) {
+            ck.data_spec.resize(ss);
+            if (fread(ck.data_spec.data(), 1, ss, f) != ss) return false;
+        }
+        out.push_back(std::move(ck));
+    }
+    return budget == 0;
+}
 
 size_t server_prompt_cache::disk_size() const {
     size_t res = 0;
@@ -1967,14 +2036,19 @@ bool server_prompt_cache::spill_state(const server_prompt & prompt, const common
     const uint64_t s_tgt = tgt.size();
     const uint64_t s_dft = dft.size();
     const int32_t  lue   = prompt.last_user_end;
+    const uint64_t s_ck  = kvpc_ckpt_bytes(prompt.checkpoints);
+    const uint64_t n_ck  = prompt.checkpoints.size();
 
     bool ok = fwrite(KVPC_MAGIC, 1, 8, f) == 8 &&
               fwrite(&n_tok, sizeof(n_tok), 1, f) == 1 &&
               fwrite(&s_tgt, sizeof(s_tgt), 1, f) == 1 &&
               fwrite(&s_dft, sizeof(s_dft), 1, f) == 1 &&
+              fwrite(&s_ck,  sizeof(s_ck),  1, f) == 1 &&
+              fwrite(&n_ck,  sizeof(n_ck),  1, f) == 1 &&
               fwrite(&lue,   sizeof(lue),   1, f) == 1 &&
               (s_tgt == 0 || fwrite(tgt.data(), 1, s_tgt, f) == s_tgt) &&
               (s_dft == 0 || fwrite(dft.data(), 1, s_dft, f) == s_dft) &&
+              kvpc_write_ckpts(f, prompt.checkpoints) &&
               fwrite(KVPC_EOF, 1, 8, f) == 8;
     ok = (fclose(f) == 0) && ok;
 
@@ -1988,6 +2062,7 @@ bool server_prompt_cache::spill_state(const server_prompt & prompt, const common
     e.last_user_end = lue;
     e.size_tgt      = s_tgt;
     e.size_dft      = s_dft;
+    e.size_ckpt     = s_ck;
     e.path          = path;
     e.last_used     = now;
     disk.push_back(std::move(e));
@@ -2002,7 +2077,8 @@ bool server_prompt_cache::spill_state(const server_prompt & prompt, const common
     return true;
 }
 
-bool server_prompt_cache::read_spill(const server_prompt_disk_entry & e, common_state_data & tgt, common_state_data & dft) {
+bool server_prompt_cache::read_spill(const server_prompt_disk_entry & e, common_state_data & tgt, common_state_data & dft,
+                                    std::list<common_prompt_checkpoint> * ckpts) {
     FILE * f = fopen(e.path.c_str(), "rb");
     if (f == nullptr) {
         return false;
@@ -2011,19 +2087,22 @@ bool server_prompt_cache::read_spill(const server_prompt_disk_entry & e, common_
     bool ok = false;
     try {
         char     magic[8];
-        uint64_t n_tok = 0, s_tgt = 0, s_dft = 0;
+        uint64_t n_tok = 0, s_tgt = 0, s_dft = 0, s_ck = 0, n_ck = 0;
         int32_t  lue = 0;
 
         ok = fread(magic, 1, 8, f) == 8 && memcmp(magic, KVPC_MAGIC, 8) == 0 &&
              fread(&n_tok, sizeof(n_tok), 1, f) == 1 &&
              fread(&s_tgt, sizeof(s_tgt), 1, f) == 1 &&
              fread(&s_dft, sizeof(s_dft), 1, f) == 1 &&
+             fread(&s_ck,  sizeof(s_ck),  1, f) == 1 &&
+             fread(&n_ck,  sizeof(n_ck),  1, f) == 1 &&
              fread(&lue,   sizeof(lue),   1, f) == 1 &&
-             n_tok == e.tokens.size() && s_tgt == e.size_tgt && s_dft == e.size_dft;
+             n_tok == e.tokens.size() && s_tgt == e.size_tgt && s_dft == e.size_dft && s_ck == e.size_ckpt &&
+             (n_ck == 0 ? s_ck == 0 : n_ck <= s_ck / KVPC_CKPT_HDR);
 
         if (ok) {
             // the file must be exactly header + payloads + trailer
-            ok = fseek(f, 0, SEEK_END) == 0 && (size_t) ftell(f) == KVPC_HDR + s_tgt + s_dft + 8 &&
+            ok = fseek(f, 0, SEEK_END) == 0 && (size_t) ftell(f) == KVPC_HDR + s_tgt + s_dft + s_ck + 8 &&
                  fseek(f, (long) KVPC_HDR, SEEK_SET) == 0;
         }
         if (ok) {
@@ -2033,6 +2112,13 @@ bool server_prompt_cache::read_spill(const server_prompt_disk_entry & e, common_
         if (ok) {
             uint8_t * p_dft = dft.resize_for_overwrite(s_dft);
             ok = s_dft == 0 || fread(p_dft, 1, s_dft, f) == s_dft;
+        }
+        if (ok) {
+            std::list<common_prompt_checkpoint> tmp;
+            ok = kvpc_read_ckpts(f, n_ck, s_ck, tmp);
+            if (ok && ckpts != nullptr) {
+                *ckpts = std::move(tmp);
+            }
         }
         if (ok) {
             ok = fread(magic, 1, 8, f) == 8 && memcmp(magic, KVPC_EOF, 8) == 0;
@@ -2045,6 +2131,9 @@ bool server_prompt_cache::read_spill(const server_prompt_disk_entry & e, common_
     if (!ok) {
         tgt = {};
         dft = {};
+        if (ckpts != nullptr) {
+            ckpts->clear();
+        }
     }
     return ok;
 }
@@ -2331,7 +2420,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         loaded.prompt.tokens        = it_disk->tokens.clone();
         loaded.prompt.last_user_end = it_disk->last_user_end;
 
-        if (!read_spill(*it_disk, loaded.data.main, loaded.data.drft)) {
+        if (!read_spill(*it_disk, loaded.data.main, loaded.data.drft, &loaded.prompt.checkpoints)) {
             SRV_ERR(" - corrupt or missing disk cache file '%s', dropping the disk entry\n", it_disk->path.c_str());
             disk_erase(it_disk);
             return load(prompt, tokens_new, ctx_tgt, ctx_dft, id_slot, protect);
@@ -2357,7 +2446,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         it_disk = disk.end();
         for (auto it = disk.begin(); it != disk.end(); ++it) {
             if (it->tokens.get_common_prefix(loaded.prompt.tokens) == loaded.prompt.tokens.size() && it->size_tgt == loaded.data.main.size() &&
-                    it->size_dft == loaded.data.drft.size() && it->tokens.size() == loaded.prompt.tokens.size()) {
+                    it->size_dft == loaded.data.drft.size() && it->size_ckpt == kvpc_ckpt_bytes(loaded.prompt.checkpoints) && it->tokens.size() == loaded.prompt.tokens.size()) {
                 it_disk = it;
                 break;
             }

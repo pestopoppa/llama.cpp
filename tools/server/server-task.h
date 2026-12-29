@@ -784,17 +784,20 @@ struct server_prompt_cache_state {
 };
 
 // KV-PROMPTCACHE-SAVE-AND-KEEP-RESTORE-1: index entry of a state spilled to disk (0 bytes of RAM beyond the tokens).
-// File frame (little-endian host layout): "KVPCSPL1" | u64 n_tok | u64 size_tgt | u64 size_dft | i32 last_user_end |
-// tgt bytes | dft bytes | "KVPCEOF1". Checkpoints are not persisted: a disk-restored prompt starts without them.
+// File frame (little-endian host layout): "KVPCSPL2" | u64 n_tok | u64 size_tgt | u64 size_dft | u64 size_ckpt |
+// u64 n_ckpt | i32 last_user_end | tgt bytes | dft bytes | n_ckpt x { i64 n_tokens | i32 id_task | i32 pos_min |
+// i32 pos_max | u8 pinned | u8 snapslot | u64 tgt | u64 dft | u64 spec | tgt | dft | spec } | "KVPCEOF1".
+// size_ckpt = total serialized checkpoint bytes (headers + payloads).
 struct server_prompt_disk_entry {
     server_tokens tokens;
     int32_t       last_user_end = -1;
     size_t        size_tgt      = 0;
     size_t        size_dft      = 0;
+    size_t        size_ckpt     = 0;
     std::string   path;
     int64_t       last_used     = 0;
 
-    size_t file_bytes() const { return size_tgt + size_dft; }
+    size_t file_bytes() const { return size_tgt + size_dft + size_ckpt; }
 };
 
 struct server_prompt_cache {
@@ -849,7 +852,8 @@ struct server_prompt_cache {
     bool spill_state(const server_prompt & prompt, const common_state_data & tgt, const common_state_data & dft);
 
     // read + validate a spill file into `out` (fail-closed: false on any magic/length/EOF mismatch)
-    static bool read_spill(const server_prompt_disk_entry & e, common_state_data & tgt, common_state_data & dft);
+    static bool read_spill(const server_prompt_disk_entry & e, common_state_data & tgt, common_state_data & dft,
+                           std::list<common_prompt_checkpoint> * ckpts = nullptr);
 
     // drop a disk index entry and its file
     std::list<server_prompt_disk_entry>::iterator disk_erase(std::list<server_prompt_disk_entry>::iterator it);
