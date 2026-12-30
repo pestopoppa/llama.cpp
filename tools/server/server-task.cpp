@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
 
 using json = nlohmann::ordered_json;
 
@@ -1913,7 +1914,7 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::evict(std::l
     if (on_evict) {
         on_evict(*it);
     }
-    if (!disk_dir.empty()) {
+    if (limit_disk_size != 0 && !disk_dir.empty()) {
         if (!spill_state(it->prompt, it->data.main, it->data.drft)) {
             SRV_WRN("%s", " - failed to spill the evicted prompt cache entry to disk\n");
         }
@@ -1999,6 +2000,10 @@ static bool kvpc_read_ckpts(FILE * f, uint64_t n_ckpt, uint64_t budget, std::lis
     return budget == 0;
 }
 
+size_t server_prompt_disk_entry::file_bytes() const {
+    return KVPC_HDR + size_tgt + size_dft + size_ckpt + sizeof(KVPC_EOF);
+}
+
 size_t server_prompt_cache::disk_size() const {
     size_t res = 0;
     for (const auto & e : disk) {
@@ -2007,14 +2012,90 @@ size_t server_prompt_cache::disk_size() const {
     return res;
 }
 
-std::list<server_prompt_disk_entry>::iterator server_prompt_cache::disk_erase(std::list<server_prompt_disk_entry>::iterator it) {
-    std::remove(it->path.c_str());
-    return disk.erase(it);
+bool server_prompt_cache::cleanup_orphan_spills(const std::string & dir) {
+    if (dir.empty()) {
+        return true;
+    }
+
+    namespace fs = std::filesystem;
+    const auto prefix = fs::path("promptcache-spill-").native();
+    size_t count = 0;
+    uintmax_t bytes = 0;
+    bool ok = true;
+    std::error_code scan_error;
+    for (fs::directory_iterator it(fs::u8path(dir), scan_error), end; !scan_error && it != end; it.increment(scan_error)) {
+        const auto & path = it->path();
+        if (path.filename().native().rfind(prefix, 0) != 0 ||
+            (path.extension() != ".kvpc" && (path.extension() != ".tmp" || path.stem().extension() != ".kvpc"))) {
+            continue;
+        }
+
+        std::error_code ec;
+        const auto status = it->symlink_status(ec);
+        if (!ec && !fs::is_regular_file(status)) {
+            continue;
+        }
+        const auto size = ec ? 0 : it->file_size(ec);
+        if (!ec && fs::remove(path, ec)) {
+            ++count;
+            bytes += size;
+        }
+        if (ec) {
+            SRV_WRN("could not clean up prompt cache spill '%s': %s\n",
+                    reinterpret_cast<const char *>(path.u8string().c_str()), ec.message().c_str());
+            ok = false;
+        }
+    }
+    if (scan_error) {
+        SRV_WRN("could not scan prompt cache spill directory '%s': %s\n", dir.c_str(), scan_error.message().c_str());
+        ok = false;
+    }
+    SRV_INF("removed %zu orphan prompt cache spill files (%ju bytes)\n", count, bytes);
+    return ok;
+}
+
+bool server_prompt_cache::disk_erase(std::list<server_prompt_disk_entry>::iterator it) {
+    std::error_code ec;
+    std::filesystem::remove(std::filesystem::u8path(it->path), ec);
+    if (ec) {
+        SRV_WRN("could not remove prompt cache spill '%s': %s\n", it->path.c_str(), ec.message().c_str());
+        return false;
+    }
+    disk.erase(it);
+    return true;
 }
 
 bool server_prompt_cache::spill_state(const server_prompt & prompt, const common_state_data & tgt, const common_state_data & dft) {
-    if (disk_dir.empty() || prompt.tokens.size() == 0) {
+    if (limit_disk_size == 0 || disk_dir.empty() || prompt.tokens.size() == 0) {
         return false;
+    }
+
+    const uint64_t n_tok = prompt.tokens.size();
+    const uint64_t s_tgt = tgt.size();
+    const uint64_t s_dft = dft.size();
+    const int32_t  lue   = prompt.last_user_end;
+    const uint64_t s_ck  = kvpc_ckpt_bytes(prompt.checkpoints);
+    const uint64_t n_ck  = prompt.checkpoints.size();
+
+    server_prompt_disk_entry e;
+    e.last_user_end = lue;
+    e.size_tgt      = s_tgt;
+    e.size_dft      = s_dft;
+    e.size_ckpt     = s_ck;
+
+    if (limit_disk_size != SIZE_MAX) {
+        const size_t bytes = e.file_bytes();
+        if (bytes > limit_disk_size) {
+            return false;
+        }
+        size_t used = disk_size();
+        while (used > limit_disk_size - bytes) {
+            const size_t oldest = disk.front().file_bytes();
+            if (!disk_erase(disk.begin())) {
+                return false;
+            }
+            used -= oldest;
+        }
     }
 
     static std::atomic<uint64_t> n_spill{0};
@@ -2027,17 +2108,16 @@ bool server_prompt_cache::spill_state(const server_prompt & prompt, const common
     const std::string path = dir + "promptcache-spill-" + std::to_string(now) + "-" + std::to_string(n_spill++) + ".kvpc";
     const std::string tmp  = path + ".tmp";
 
+    e.tokens    = prompt.tokens.clone();
+    e.path      = path;
+    e.last_used = now;
+    disk.push_back(std::move(e));
+
     FILE * f = fopen(tmp.c_str(), "wb");
     if (f == nullptr) {
+        disk.pop_back();
         return false;
     }
-
-    const uint64_t n_tok = prompt.tokens.size();
-    const uint64_t s_tgt = tgt.size();
-    const uint64_t s_dft = dft.size();
-    const int32_t  lue   = prompt.last_user_end;
-    const uint64_t s_ck  = kvpc_ckpt_bytes(prompt.checkpoints);
-    const uint64_t n_ck  = prompt.checkpoints.size();
 
     bool ok = fwrite(KVPC_MAGIC, 1, 8, f) == 8 &&
               fwrite(&n_tok, sizeof(n_tok), 1, f) == 1 &&
@@ -2053,25 +2133,12 @@ bool server_prompt_cache::spill_state(const server_prompt & prompt, const common
     ok = (fclose(f) == 0) && ok;
 
     if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) {
-        std::remove(tmp.c_str());
-        return false;
-    }
-
-    server_prompt_disk_entry e;
-    e.tokens        = prompt.tokens.clone();
-    e.last_user_end = lue;
-    e.size_tgt      = s_tgt;
-    e.size_dft      = s_dft;
-    e.size_ckpt     = s_ck;
-    e.path          = path;
-    e.last_used     = now;
-    disk.push_back(std::move(e));
-
-    // keep the spill directory bounded
-    if (limit_disk_size > 0) {
-        while (disk.size() > 1 && disk_size() > limit_disk_size) {
-            disk_erase(disk.begin());
+        if (std::remove(tmp.c_str()) != 0) {
+            SRV_WRN("could not remove temporary prompt cache spill '%s', disabling disk spill\n", tmp.c_str());
+            limit_disk_size = 0;
         }
+        disk.pop_back();
+        return false;
     }
 
     return true;
@@ -2237,7 +2304,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             auto victim = oldest_unprotected(protect);
             if (victim == states.end()) {
                 // only the protected restore entry is left: the outgoing state cannot fit without evicting it
-                if (!disk_dir.empty()) {
+                if (limit_disk_size != 0 && !disk_dir.empty()) {
                     SRV_WRN("%s", " - no RAM headroom next to the protected restore entry, spilling the outgoing state to disk\n");
                     spill_requested = true;
                 } else {
@@ -2422,7 +2489,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
         if (!read_spill(*it_disk, loaded.data.main, loaded.data.drft, &loaded.prompt.checkpoints)) {
             SRV_ERR(" - corrupt or missing disk cache file '%s', dropping the disk entry\n", it_disk->path.c_str());
-            disk_erase(it_disk);
+            if (!disk_erase(it_disk)) {
+                return false;
+            }
             return load(prompt, tokens_new, ctx_tgt, ctx_dft, id_slot, protect);
         }
 

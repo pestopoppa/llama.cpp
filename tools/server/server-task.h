@@ -804,7 +804,7 @@ struct server_prompt_disk_entry {
     std::string   path;
     int64_t       last_used     = 0;
 
-    size_t file_bytes() const { return size_tgt + size_dft + size_ckpt; }
+    size_t file_bytes() const;
 };
 
 struct server_prompt_cache {
@@ -841,12 +841,12 @@ struct server_prompt_cache {
     // protected restore entry are written here (tmp + rename) and indexed in `disk`; they take no RAM budget.
     std::string disk_dir;
 
-    // bytes, 0 = no limit: oldest spill files are pruned beyond it
-    size_t limit_disk_size = 0;
+    // bytes, 0 = disable spill, SIZE_MAX = unlimited
+    size_t limit_disk_size = std::min<uint64_t>(16ULL * 1024 * 1024 * 1024, SIZE_MAX - 1);
 
     std::list<server_prompt_disk_entry> disk;
 
-    // set by alloc() when it declined only because the protected entry leaves no RAM headroom and disk_dir is set:
+    // set by alloc() when it declined only because the protected entry leaves no RAM headroom and spill is enabled:
     // the caller should then hand the outgoing state to spill_state()
     bool spill_requested = false;
 
@@ -855,15 +855,17 @@ struct server_prompt_cache {
 
     size_t disk_size() const;
 
-    // write a framed spill file atomically and index it; false = not spilled (no dir / io error)
+    static bool cleanup_orphan_spills(const std::string & dir);
+
+    // write a framed spill file atomically and index it; false if disabled, over budget, or on I/O error
     bool spill_state(const server_prompt & prompt, const common_state_data & tgt, const common_state_data & dft);
 
     // read + validate a spill file into `out` (fail-closed: false on any magic/length/EOF mismatch)
     static bool read_spill(const server_prompt_disk_entry & e, common_state_data & tgt, common_state_data & dft,
                            std::list<common_prompt_checkpoint> * ckpts = nullptr);
 
-    // drop a disk index entry and its file
-    std::list<server_prompt_disk_entry>::iterator disk_erase(std::list<server_prompt_disk_entry>::iterator it);
+    // drop a disk index entry once its file is gone
+    bool disk_erase(std::list<server_prompt_disk_entry>::iterator it);
 
     // #34873 disk-cache persistence hook: called with each victim right before it is erased (spill to disk)
     std::function<void(const server_prompt_cache_state &)> on_evict;

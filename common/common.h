@@ -716,6 +716,7 @@ struct common_params {
     int32_t prefill_contend_cap      = 512;   // with prefill_order_srpf: max prompt tokens per iteration while >= 2 prompts are pending (0 = off)
     int32_t slot_fork_min_tokens = 0;    // [KPF-11] min shared-prefix tokens for a cross-slot prefix fork (0 = off)
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
+    int32_t cache_disk_mib      = 16384; // -1 = no limit, 0 = disable disk spill
     int32_t cache_ram_copy_min  = 512;   // PFXC-A2: copy-load a cache entry below f_keep 0.25 when its LCP >= N tokens (0 = off)
     int32_t chunk_store_mib     = 0;     // chunk-KV reuse store budget in MiB (experimental, attention-only memory); 0 = feature off
     int32_t chunk_max_tokens    = 8192;  // chunk-KV reuse: longest chunk the isolated encoder accepts (its context size)

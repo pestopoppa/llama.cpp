@@ -2328,6 +2328,8 @@ private:
 
         chunk_init();
 
+        // A model reload also resets the spill index.
+        const bool spill_dir_clean = server_prompt_cache::cleanup_orphan_spills(params_base.slot_save_path);
         if (params_base.cache_ram_mib != 0) {
             if (params_base.cache_ram_mib < 0) {
                 SRV_TRC("prompt cache is enabled, size limit: %s\n", "no limit");
@@ -2341,6 +2343,12 @@ private:
             // #34873 disk-cache: evicted / no-headroom states are spilled (framed, atomic) under --slot-save-path and
             // reloaded into RAM by server_prompt_cache::load() when they are the best match
             prompt_cache->disk_dir = params_base.slot_save_path;
+            prompt_cache->limit_disk_size = params_base.cache_disk_mib < 0 ? SIZE_MAX :
+                std::min<uint64_t>(uint64_t(params_base.cache_disk_mib) * 1024 * 1024, SIZE_MAX - 1);
+            if (!spill_dir_clean) {
+                SRV_WRN("%s", "disabling prompt cache disk spill after orphan cleanup failed\n");
+                prompt_cache->limit_disk_size = 0;
+            }
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
         }

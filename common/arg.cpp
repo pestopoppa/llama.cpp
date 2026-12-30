@@ -1691,6 +1691,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--cache-disk"}, "MiB",
+        string_format("set the prompt cache disk spill limit with --slot-save-path (default: %d MiB, -1 = unlimited, 0 = disable spill)",
+            params.cache_disk_mib),
+        [](common_params & params, int value) {
+            params.cache_disk_mib = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--cache-ram-copy-min"}, "N",
         string_format("when no prompt-cache entry keeps >= 25%% of itself, copy-load (without consuming) the entry with the "
             "longest common prefix if it is >= N tokens (default: %d, 0 = disable)", params.cache_ram_copy_min),

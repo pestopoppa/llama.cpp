@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <unistd.h>
@@ -127,7 +128,7 @@ static void test_disk_spill_roundtrip_and_fail_closed() {
     CHECK(save_ram(c, D, 300, 100, 40, nullptr));  // needs room: A evicted -> spilled
     CHECK(c.disk.size() == 1 && c.size() <= c.limit_size);
     CHECK(!has_state(c, A));
-    CHECK(c.disk_size() == 400);
+    CHECK(c.disk_size() == std::filesystem::file_size(c.disk.front().path));
     CHECK(c.best_lcp(server_prompt(), req(1000, 100, 5)) == 100); // sees the disk entry
 
     // disk -> RAM restore of A: exact bytes, RAM stays within the limit, B (oldest unprotected) is spilled, D is kept
@@ -211,7 +212,7 @@ static void test_single_protected_entry_tight_cap_spills_to_disk() {
     CHECK(c.spill_state(O, t, d));
     CHECK(c.size() == 600 && c.size() <= c.limit_size);
     CHECK(has_state(c, A) && c.states.size() == 1);
-    CHECK(c.disk.size() == 1 && c.disk_size() == 600);
+    CHECK(c.disk.size() == 1 && c.disk_size() == std::filesystem::file_size(c.disk.front().path));
 
     // while A is protected the spilled O cannot be reloaded (would need to evict A) - fail closed, nothing lost
     server_prompt s0;
@@ -262,7 +263,7 @@ static void test_checkpoints_survive_spill_and_corruption_is_rejected() {
         CHECK(c.disk.size() == 1);
         const size_t ram = 400 + 50 + 60 + 70 + 20 + 22 + 5;
         CHECK(c.disk.front().size_ckpt > ram - 400);
-        CHECK(c.disk_size() == 400 + c.disk.front().size_ckpt);
+        CHECK(c.disk_size() == std::filesystem::file_size(c.disk.front().path));
         server_prompt slot;
         CHECK(c.load(slot, req(1000, 100, 5), nullptr, nullptr, 0));
         CHECK(r.n_calls == 2 && same(r.tgt, 300, 10) && same(r.dft, 100, 11));
@@ -320,11 +321,138 @@ static void test_checkpoints_survive_spill_and_corruption_is_rejected() {
     }
 }
 
+static void test_disk_spill_cap() {
+    namespace fs = std::filesystem;
+    server_prompt_cache c(0, 0);
+    c.disk_dir = make_dir();
+    CHECK(!c.disk_dir.empty());
+    if (c.disk_dir.empty()) {
+        return;
+    }
+    CHECK(c.limit_disk_size == std::min<uint64_t>(16ULL * 1024 * 1024 * 1024, SIZE_MAX - 1));
+
+    common_state_data t;
+    fill(t, 400, 1);
+    const bool saved = c.spill_state(make_prompt(1000, 20), t, {});
+    CHECK(saved);
+    if (!saved) {
+        fs::remove_all(c.disk_dir);
+        return;
+    }
+    CHECK(c.disk.size() == 1);
+    const auto oldest = c.disk.front().path;
+    c.limit_disk_size = 2 * fs::file_size(oldest);
+    CHECK(c.spill_state(make_prompt(2000, 20), t, {}));
+    const auto second = c.disk.back().path;
+    CHECK(c.disk_size() == c.limit_disk_size && fs::exists(oldest));
+    CHECK(c.spill_state(make_prompt(3000, 20), t, {}));
+    CHECK(!fs::exists(oldest) && fs::exists(second));
+    CHECK(c.disk.size() == 2);
+
+    fill(t, c.limit_disk_size, 1);
+    CHECK(!c.spill_state(make_prompt(4000, 20), t, {}));
+    CHECK(fs::exists(second));
+
+    size_t files = 0;
+    uintmax_t bytes = 0;
+    for (const auto & file : fs::directory_iterator(c.disk_dir)) {
+        ++files;
+        bytes += file.file_size();
+        CHECK(file.path().extension() == ".kvpc");
+    }
+    CHECK(files == 2 && bytes == c.disk_size() && bytes <= c.limit_disk_size);
+    fs::remove_all(c.disk_dir);
+}
+
+static void test_disk_spill_disabled() {
+    namespace fs = std::filesystem;
+    server_prompt_cache c(0, 0);
+    c.limit_size = 1000;
+    c.limit_disk_size = 0;
+    c.disk_dir = make_dir();
+    CHECK(!c.disk_dir.empty());
+    if (c.disk_dir.empty()) {
+        return;
+    }
+
+    const auto a = make_prompt(1000, 20);
+    const auto b = make_prompt(2000, 20);
+    common_state_data t;
+    fill(t, 600, 1);
+    CHECK(!c.spill_state(a, t, {}));
+    CHECK(save_ram(c, a, 600, 0, 1, nullptr));
+    const auto * keep = c.find_restore(server_prompt(), req(1000, 20, 1));
+    CHECK(keep != nullptr);
+    CHECK(!save_ram(c, b, 600, 0, 1, keep));
+    CHECK(!c.spill_requested && has_state(c, a));
+    CHECK(save_ram(c, b, 600, 0, 1, nullptr));
+    CHECK(!has_state(c, a) && c.disk.empty() && fs::is_empty(c.disk_dir));
+    fs::remove_all(c.disk_dir);
+}
+
+static void test_disk_spill_unlimited() {
+    namespace fs = std::filesystem;
+    server_prompt_cache c(0, 0);
+    c.limit_disk_size = SIZE_MAX;
+    c.disk_dir = make_dir();
+    CHECK(!c.disk_dir.empty());
+    if (c.disk_dir.empty()) {
+        return;
+    }
+
+    common_state_data t;
+    fill(t, 400, 1);
+    for (int i = 0; i < 3; ++i) {
+        CHECK(c.spill_state(make_prompt(1000 * (i + 1), 20), t, {}));
+    }
+    CHECK(c.disk.size() == 3);
+    for (const auto & entry : c.disk) {
+        CHECK(fs::exists(entry.path));
+    }
+    fs::remove_all(c.disk_dir);
+}
+
+static void test_cleanup_orphan_spills() {
+    namespace fs = std::filesystem;
+    const fs::path dir = make_dir();
+    CHECK(!dir.empty());
+    if (dir.empty()) {
+        return;
+    }
+
+    const char * stale[] = {"promptcache-spill-stale.kvpc", "promptcache-spill-stale.kvpc.tmp"};
+    const char * keep[] = {"slot0.bin", "other.kvpc", "promptcache-spill-slot.bin", "promptcache-spill-keep.kvpc.bak",
+                          "promptcache-spill-dir.kvpc/promptcache-spill-nested.kvpc"};
+    fs::create_directory(dir / "promptcache-spill-dir.kvpc");
+    for (const auto * name : stale) {
+        CHECK(std::ofstream(dir / name).put('x').good());
+    }
+    for (const auto * name : keep) {
+        CHECK(std::ofstream(dir / name).put('x').good());
+    }
+    const auto link = dir / "promptcache-spill-link.kvpc";
+    fs::create_symlink("slot0.bin", link);
+
+    CHECK(server_prompt_cache::cleanup_orphan_spills(dir.string()));
+    for (const auto * name : stale) {
+        CHECK(!fs::exists(dir / name));
+    }
+    for (const auto * name : keep) {
+        CHECK(std::ifstream(dir / name).get() == 'x');
+    }
+    CHECK(fs::is_symlink(link));
+    fs::remove_all(dir);
+}
+
 int main() {
     test_prompt_cache_save_keeps_the_state_to_restore();
     test_disk_spill_roundtrip_and_fail_closed();
     test_single_protected_entry_tight_cap_spills_to_disk();
     test_checkpoints_survive_spill_and_corruption_is_rejected();
+    test_disk_spill_cap();
+    test_disk_spill_disabled();
+    test_disk_spill_unlimited();
+    test_cleanup_orphan_spills();
     fprintf(stderr, "test-prompt-cache-save-keep: %d checks, %d failed\n", n_check, n_fail);
     return n_fail == 0 ? 0 : 1;
 }
