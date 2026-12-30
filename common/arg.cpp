@@ -1729,6 +1729,22 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_AFFINE_CHUNK").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BATCHED, LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_PARALLEL}));
     add_opt(common_arg(
+        {"--kv-exact-tail"}, "N",
+        "retain N recent positions in FP16 over Q4_0/Q8_0 KV (0 = off, 128, 512, 1024)",
+        [](common_params & params, int value) {
+            if (value != 0 && value != 128 && value != 512 && value != 1024) {
+                throw std::invalid_argument("kv-exact-tail must be 0, 128, 512 or 1024");
+            }
+            params.kv_exact_tail = value;
+            // common_context_params_to_llama starts from the process defaults.
+#ifdef _WIN32
+            _putenv_s("LLAMA_KV_EXACT_TAIL", std::to_string(value).c_str());
+#else
+            setenv("LLAMA_KV_EXACT_TAIL", std::to_string(value).c_str(), 1);
+#endif
+        }
+    ).set_env("LLAMA_KV_EXACT_TAIL"));
+    add_opt(common_arg(
         {"--cpu-fused-moe-upgate"}, "[on|off]",
         "CPU backend: enable additional Q8_0 MoE up+gate+SwiGLU fusion (needs GGML_IQK=1 and GGML_IQK_Q8_0=1; default: off; existing Q4_K/Q5_K fusion unchanged)",
         [](common_params & params, const std::string & value) {
