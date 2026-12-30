@@ -1500,21 +1500,28 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
     return ret;
 }
 
+bool llama_kv_cache::tail_needs_split(const llama_batch & batch) const {
+    // All queries share one overlay. A sliding window needs a different view per query.
+    if (!tail_len || batch.n_tokens <= 1) {
+        return false;
+    }
+    // A compact SWA cache can wrap while the full-attention prefix is still covered.
+    const bool full_ring = n_swa && tail_len == get_size();
+    for (int32_t i = 0; i < batch.n_tokens; ++i) {
+        if (batch.n_seq_id[i] != 1 || batch.seq_id[i][0] != batch.seq_id[0][0] ||
+                (!full_ring && batch.pos[i] >= (llama_pos) tail_len) || batch.pos[i] != batch.pos[0] + i) {
+            return true;
+        }
+    }
+    return false;
+}
+
 llama_memory_context_ptr llama_kv_cache::init_batch(
             llama_batch_allocr & balloc,
             uint32_t n_ubatch,
             bool embd_all) {
-    if (tail_len) {
-        // A single attention view serves the whole prompt until the first seal.
-        // Once the window slides each query needs a different set of exact rows.
-        const auto & batch = balloc.get_batch();
-        for (int32_t i = 0; i < batch.n_tokens; ++i) {
-            if (batch.n_seq_id[i] != 1 || batch.seq_id[i][0] != batch.seq_id[0][0] ||
-                    batch.pos[i] >= (llama_pos) tail_len || batch.pos[i] != batch.pos[0] + i) {
-                n_ubatch = 1;
-                break;
-            }
-        }
+    if (n_ubatch > 1 && tail_needs_split(balloc.get_batch())) {
+        n_ubatch = 1;
     }
     do {
         balloc.split_reset();
@@ -2679,6 +2686,15 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
     const int64_t n_tokens    = k_cur->ne[2];
 
     const int64_t n_embd_gqa = n_embd_head*n_head;
+
+    // QSA skips get_k() for short prompts. Commit the indexer ring on the write path.
+    if (layers[ikv].tail_k && !layers[ikv].v) {
+        auto * write = ggml_view_1d(ctx, k_idxs, n_tokens, n_tokens*sizeof(int32_t));
+        auto * rows = ggml_view_2d(ctx, k_cur, n_embd_gqa, n_tokens, k_cur->nb[2], 0);
+        auto * ring = ggml_set_rows(ctx, layers[ikv].tail_k, rows, write);
+        k_cur = ggml_reshape_3d(ctx, ggml_get_rows(ctx, ring, write), n_embd_head, n_head, n_tokens);
+        k_idxs = ggml_view_1d(ctx, k_idxs, n_tokens, 0);
+    }
 
     // we can merge dims 0 and 1
     // TODO: add ggml helper function for this?
@@ -5892,7 +5908,7 @@ ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) cons
 }
 
 ggml_tensor * llama_kv_cache_context::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const {
-    if (kv->get_exact_tail() && kv->exact_type(kv->type_k())) {
+    if (kv->get_exact_tail() && kv->exact_type(kv->type_k()) && kv->get_v_layer_raw(il)) {
         tail_k = {k_cur, k_idxs, il};
         k_idxs = ggml_view_1d(ctx, k_idxs, k_idxs->ne[0], 0);
     }

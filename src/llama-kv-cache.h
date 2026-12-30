@@ -528,6 +528,7 @@ public:
     static bool exact_type(ggml_type t) { return t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q8_0; }
     void set_exact_tail(uint32_t n);
     uint32_t get_exact_tail() const { return tail_len; }
+    bool tail_needs_split(const llama_batch & batch) const;
     bool tail_advance(const slot_info & sinfo, const llama_ubatch & ubatch);
     ggml_tensor * tail_view(ggml_context * ctx, int32_t il, bool key, ggml_tensor * base,
                             ggml_tensor * cur, ggml_tensor * idxs) const;
