@@ -42,6 +42,23 @@
 // llama_context
 //
 
+static std::pair<llama_kv_cache *, llama_kv_cache *> attention_caches(llama_memory_t mem) {
+    if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(mem)) {
+        mem = hybrid->get_mem_attn();
+    } else if (auto * hybrid_iswa = dynamic_cast<llama_memory_hybrid_iswa *>(mem)) {
+        mem = hybrid_iswa->get_mem_attn();
+    }
+    if (auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(mem)) {
+        return {iswa->get_base(), iswa->get_swa()};
+    }
+    return {dynamic_cast<llama_kv_cache *>(mem), nullptr};
+}
+
+static bool has_exact_tail(llama_memory_t mem) {
+    const auto [base, swa] = attention_caches(mem);
+    return (base && base->get_exact_tail()) || (swa && swa->get_exact_tail());
+}
+
 // check that each folded weight in the graph gets its Hadamard transform, and each latent lookup gets the inverse
 // without this check, an arch that skips the transform helpers loads and computes wrong results
 static void llama_verify_hadamard_graph(
@@ -485,6 +502,17 @@ llama_context::llama_context(
     if (model.arch == LLM_ARCH_MOBIUS_FLASH) {
         cparams.n_ubatch = cparams.n_batch;
     }
+    const bool exact_tail = params.kv_exact_tail &&
+            (llama_kv_cache::exact_type(params.type_k) || llama_kv_cache::exact_type(params.type_v));
+    if (exact_tail) {
+        if (!cparams.causal_attn || params.kv_exact_tail > 1024) {
+            throw std::runtime_error("exact KV tail requires causal attention and at most 1024 positions");
+        }
+        // Composite memory modules split batches outside llama_kv_cache::init_batch.
+        if (hparams.is_swa_any() || llama_model_is_hybrid(&model)) {
+            cparams.n_ubatch = 1;
+        }
+    }
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
 
     cparams.op_offload          = params.op_offload;
@@ -667,6 +695,18 @@ llama_context::llama_context(
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
+
+        if (exact_tail) {
+            const auto [base, swa] = attention_caches(memory.get());
+            if (!base && !swa) {
+                throw std::runtime_error("exact KV tail requires an ordinary attention cache");
+            }
+            for (auto * kv : {base, swa}) {
+                if (kv) {
+                    kv->set_exact_tail(params.kv_exact_tail);
+                }
+            }
+        }
 
         // KPF-32: affine chunk allocation only for a unified KV cache shared by > 1 sequences
         if (memory && cparams.kv_affine_chunk > 0 && cparams.kv_unified && cparams.n_seq_max > 1) {
@@ -2237,7 +2277,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         gatesight->on_ubatch_begin(ubatch);
     }
 
-    if (llama_fused_decode_env_enabled() && !kvq_dump && !shared_compute_buffers_active() && !cparams.rs_replay /* [RS-REPLAY] fused decode bypasses the replay graph */ && !moe_cache && model.supports_fused_decode() && model.exl3_aux.empty() && model.hdmd.rot.empty() &&
+    if (llama_fused_decode_env_enabled() && !has_exact_tail(memory.get()) && !kvq_dump && !shared_compute_buffers_active() && !cparams.rs_replay /* [RS-REPLAY] fused decode bypasses the replay graph */ && !moe_cache && model.supports_fused_decode() && model.exl3_aux.empty() && model.hdmd.rot.empty() &&
             gtype == LLM_GRAPH_TYPE_DEFAULT && !cparams.embeddings_nextn &&
             ubatch.n_tokens == 1 && ubatch.n_seqs == 1 && ubatch.token != nullptr &&
             llama_fused_decode_prev_logits_ok(res->get_logits(), model.vocab.n_tokens())) {
@@ -3888,6 +3928,10 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         if (model.arch == LLM_ARCH_DFLASH && model.hparams.inkling2_dspark) {
             res = std::max<uint32_t>(res, 2048u + 32u * model.n_tensors());
         }
+    }
+
+    if (has_exact_tail(memory.get())) {
+        res += 32u*model.hparams.n_layer_all;
     }
 
     // the MoE cache adds a lookup to each MoE layer, and a second expert path with a CPU share (up to ~16 tensors per layer),
@@ -5630,6 +5674,7 @@ llama_context_params llama_context_default_params() {
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
+        /*.kv_exact_tail               =*/ 0,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,
@@ -5644,6 +5689,13 @@ llama_context_params llama_context_default_params() {
         /*.ctx_other                   =*/ nullptr,
     };
 
+    if (const char * env = std::getenv("LLAMA_KV_EXACT_TAIL")) {
+        char * end = nullptr;
+        const long n = std::strtol(env, &end, 10);
+        if (end != env && !*end && n >= 0 && n <= 1024) {
+            result.kv_exact_tail = (uint32_t) n;
+        }
+    }
     return result;
 }
 

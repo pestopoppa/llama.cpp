@@ -704,12 +704,183 @@ llama_kv_cache::kv_accounting llama_kv_cache::get_kv_accounting() const {
     return result;
 }
 
+// Keep a speculative suffix beyond the visible window. The ordinary cache always
+// receives every write, so sealing only changes which rows attention overlays.
+static constexpr uint32_t tail_rollback = 64;
+
+void llama_kv_cache::set_exact_tail(uint32_t n) {
+    if (layers.empty() || !n) {
+        return;
+    }
+    if (other || head_major || hparams.is_mla() || !lsa_states.empty() || (v_trans && exact_type(type_v()))) {
+        throw std::runtime_error("exact KV tail requires ordinary row-major attention storage");
+    }
+    tail_len = std::min(n, get_size());
+    const uint32_t capacity = std::min(get_size(), (tail_len + tail_rollback)*(n_seq_max/n_stream));
+    tails.resize(n_stream);
+    for (auto & ring : tails) {
+        ring.slots.resize(capacity);
+    }
+
+    // Match the native F16 attention basis, including the rounding point.
+    attn_rot_k = attn_rot_v = false;
+    std::map<ggml_backend_buffer_type_t, ggml_context_ptr> contexts;
+    auto allocate = [&](ggml_tensor * base) -> ggml_tensor * {
+        if (!base || !exact_type(base->type)) {
+            return nullptr;
+        }
+        auto buft = ggml_backend_buffer_get_type(base->buffer);
+        auto & ctx = contexts[buft];
+        if (!ctx) {
+            ctx.reset(ggml_init({ 2*layers.size()*ggml_tensor_overhead(), nullptr, true }));
+            if (!ctx) {
+                throw std::runtime_error("failed to create exact KV tail context");
+            }
+        }
+        auto * t = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, base->ne[0], int64_t(capacity)*n_stream);
+        ggml_format_name(t, "%s_tail", base->name);
+        return t;
+    };
+    for (auto & layer : layers) {
+        layer.tail_k = allocate(layer.k);
+        layer.tail_v = allocate(layer.v);
+    }
+    for (auto & [buft, ctx] : contexts) {
+        auto * buf = hparams.no_alloc ? ggml_backend_buft_alloc_buffer(buft, 0) :
+                                      ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft);
+        if (!buf) {
+            throw std::runtime_error("failed to allocate exact KV tail");
+        }
+        if (hparams.no_alloc) {
+            for (auto * t = ggml_get_first_tensor(ctx.get()); t; t = ggml_get_next_tensor(ctx.get(), t)) {
+                t->buffer = buf;
+            }
+        } else {
+            ggml_backend_buffer_clear(buf, 0);
+        }
+        ctxs_bufs.emplace_back(std::move(ctx), buf);
+    }
+    LLAMA_LOG_INFO("%s: %u visible positions, %u FP16 rows per stream\n", __func__, tail_len, capacity);
+}
+
+uint32_t llama_kv_cache::tail_claim(uint32_t stream, uint32_t cell) {
+    auto & ring = tails[stream];
+    const auto & cells = v_cells[stream];
+    const uint32_t capacity = ring.slots.size();
+    // Cell reuse can happen at exactly the rejected position.
+    for (auto & slot : ring.slots) {
+        if (slot.cell == cell) {
+            slot.pos = -1;
+        }
+    }
+    for (uint32_t i = 0; i < capacity; ++i) {
+        const uint32_t row = ring.next;
+        ring.next = (row + 1) % capacity;
+        auto & slot = ring.slots[row];
+        if (slot.pos >= 0 && !cells.is_empty(slot.cell) && cells.pos_get(slot.cell) == slot.pos) {
+            // A unified prefix stays exact until every owner has aged past it.
+            bool keep = false;
+            for (llama_seq_id seq = 0; seq < LLAMA_MAX_SEQ && !keep; ++seq) {
+                keep = cells.seq_has(slot.cell, seq) &&
+                       cells.seq_pos_max(seq) - slot.pos < (llama_pos) (tail_len + tail_rollback);
+            }
+            if (keep) {
+                continue;
+            }
+        }
+        slot = {cell, cells.pos_get(cell)};
+        return stream*capacity + row;
+    }
+    return UINT32_MAX;
+}
+
+bool llama_kv_cache::tail_advance(const slot_info & sinfo, const llama_ubatch & ubatch) {
+    GGML_ASSERT(sinfo.n_stream() == 1 && sinfo.size() == ubatch.n_tokens);
+    const uint32_t stream = sinfo.strm[0];
+    auto & written = tails[stream].written;
+    written.resize(ubatch.n_tokens);
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (v_cells[stream].seq_pos_count(ubatch.seq_id[i][0], ubatch.pos[i]) != 1) {
+            LLAMA_LOG_ERROR("%s: exact KV tail requires unique sequence positions\n", __func__);
+            return false;
+        }
+        written[i] = tail_claim(stream, sinfo.idxs[0][i]);
+        if (written[i] == UINT32_MAX) {
+            LLAMA_LOG_ERROR("%s: exact KV tail exhausted (check sequence count and positions)\n", __func__);
+            return false;
+        }
+    }
+    return true;
+}
+
+// Pack the ordinary destination, ring destination, gather and scatter indices
+// into the existing graph input. No mutable host pointers enter the graph.
+void llama_kv_cache::tail_indices(ggml_tensor * dst, const llama_ubatch & ubatch, const slot_info & sinfo) const {
+    const uint32_t stream = sinfo.strm[0];
+    const auto & cells = v_cells[stream];
+    const auto & ring = tails[stream];
+    const llama_seq_id seq = ubatch.seq_id[0][0];
+    const llama_pos first = cells.seq_pos_max(seq) - (llama_pos) tail_len + 1;
+    auto * data = (int32_t *) dst->data;
+    const uint32_t nt = ubatch.n_tokens;
+    for (uint32_t i = 0; i < nt; ++i) {
+        data[i] = stream*get_size() + sinfo.idxs[0][i];
+        data[nt + i] = ring.written[i];
+    }
+    data += 2*nt;
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < ring.slots.size(); ++i) {
+        const auto & slot = ring.slots[i];
+        if (slot.pos < 0 || slot.pos < first || !cells.seq_has(slot.cell, seq) || cells.pos_get(slot.cell) != slot.pos) {
+            continue;
+        }
+        GGML_ASSERT(count < tail_len);
+        data[count] = stream*ring.slots.size() + i;
+        data[tail_len + count++] = slot.cell;
+    }
+    // Unused writes go to distinct scratch rows outside the attention view.
+    const uint32_t n_kv = get_n_kv(sinfo);
+    for (; count < tail_len; ++count) {
+        data[count] = ring.written[0];
+        data[tail_len + count] = n_kv + count;
+    }
+}
+
+ggml_tensor * llama_kv_cache::tail_view(ggml_context * ctx, int32_t il, bool key, ggml_tensor * base,
+                                        ggml_tensor * cur, ggml_tensor * idxs) const {
+    const auto & layer = layers[map_layer_ids.at(il)];
+    auto * ring = key ? layer.tail_k : layer.tail_v;
+    const int64_t width = ring->ne[0];
+    const int64_t nt = idxs->ne[0];
+    auto * write = ggml_view_1d(ctx, idxs, nt, nt*sizeof(int32_t));
+    auto * src = ggml_view_1d(ctx, idxs, tail_len, 2*nt*sizeof(int32_t));
+    auto * dst = ggml_view_1d(ctx, idxs, tail_len, (2*nt + tail_len)*sizeof(int32_t));
+    if (cur) {
+        auto * rows = ggml_view_2d(ctx, cur, width, nt, cur->nb[2], 0);
+        ring = ggml_set_rows(ctx, ring, rows, write);
+    }
+    auto * exact = ggml_get_rows(ctx, ring, src);
+
+    auto * history = ggml_cast(ctx, base, GGML_TYPE_F32);
+    history = ggml_reshape_2d(ctx, history, width, base->ne[2]*base->ne[3]);
+    history = ggml_pad(ctx, history, 0, tail_len, 0, 0);
+    history = ggml_set_rows(ctx, history, exact, dst);
+    history = ggml_view_1d(ctx, history, ggml_nelements(base), 0);
+    return ggml_reshape_4d(ctx, ggml_cast(ctx, history, GGML_TYPE_F16),
+                           base->ne[0], base->ne[1], base->ne[2], base->ne[3]);
+}
+
 void llama_kv_cache::set_affine_chunk(uint32_t n) {
     // unified (single stream) and shared by more than one sequence only; otherwise legacy first-fit
     affine.init(n > 0 && n_stream == 1 && n_seq_max > 1 ? n : 0);
 }
 
 void llama_kv_cache::clear(bool data) {
+    for (auto & ring : tails) {
+        std::fill(ring.slots.begin(), ring.slots.end(), tail_slot{});
+        ring.written.clear();
+        ring.next = 0;
+    }
     if (kv_seq_rm_fast_enabled()) {
         recent_cells.clear();
         for (auto * cache = other; cache; cache = cache->other) {
@@ -768,6 +939,16 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 
     if (p1 < 0) {
         p1 = std::numeric_limits<llama_pos>::max();
+    }
+
+    for (uint32_t s = 0; s < tails.size(); ++s) {
+        const auto & cells = v_cells[s];
+        for (auto & slot : tails[s].slots) {
+            if (slot.pos >= p0 && slot.pos < p1 && (seq_id < 0 ||
+                    (cells.seq_has(slot.cell, seq_id) && cells.seq_count(slot.cell) == 1))) {
+                slot.pos = -1;
+            }
+        }
     }
 
     if (affine.enabled()) {
@@ -1087,6 +1268,9 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
     }
 
     v_heads[s1] = v_heads[s0];
+    if (tail_len) {
+        tails[s1] = tails[s0];
+    }
 
     //for (uint32_t s = 0; s < n_stream; ++s) {
     //    LLAMA_LOG_WARN("%s: seq %d: min = %d, max = %d\n", __func__, s, v_cells[s].seq_pos_min(s), v_cells[s].seq_pos_max(s));
@@ -1178,6 +1362,14 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
         }
     }
 
+    if (tail_len) {
+        for (auto & slot : tails[seq_to_stream[seq_id]].slots) {
+            if (slot.pos >= 0) {
+                slot.pos = cells.is_empty(slot.cell) ? -1 : cells.pos_get(slot.cell);
+            }
+        }
+    }
+
     // If we freed up a slot, set head to it so searching can start there.
     // Otherwise we just start the next search from the beginning.
     head = new_head != cells.size() ? new_head : 0;
@@ -1213,6 +1405,15 @@ void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, in
     // If there is no range then return early to avoid looping over the cache.
     if (p0 == p1) {
         return;
+    }
+
+    // Position compression can merge distinct tokens. Seal the compressed range.
+    if (tail_len) {
+        for (auto & slot : tails[seq_to_stream[seq_id]].slots) {
+            if (slot.pos >= p0 && slot.pos < p1 && cells.seq_has(slot.cell, seq_id)) {
+                slot.pos = -1;
+            }
+        }
     }
 
     for (uint32_t i = 0; i < cells.size(); ++i) {
@@ -1303,6 +1504,18 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
             llama_batch_allocr & balloc,
             uint32_t n_ubatch,
             bool embd_all) {
+    if (tail_len) {
+        // A single attention view serves the whole prompt until the first seal.
+        // Once the window slides each query needs a different set of exact rows.
+        const auto & batch = balloc.get_batch();
+        for (int32_t i = 0; i < batch.n_tokens; ++i) {
+            if (batch.n_seq_id[i] != 1 || batch.seq_id[i][0] != batch.seq_id[0][0] ||
+                    batch.pos[i] >= (llama_pos) tail_len || batch.pos[i] != batch.pos[0] + i) {
+                n_ubatch = 1;
+                break;
+            }
+        }
+    }
     do {
         balloc.split_reset();
 
@@ -1462,6 +1675,14 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
                 const auto & layer = layers[il];
 
                 ggml_backend_tensor_copy(layer.k_stream[ssrc], layer.k_stream[sdst]);
+                for (auto * t : {layer.tail_k, layer.tail_v}) {
+                    if (t) {
+                        const size_t size = ggml_nbytes(t)/n_stream;
+                        std::vector<uint8_t> data(size);
+                        ggml_backend_tensor_get(t, data.data(), size*ssrc, size);
+                        ggml_backend_tensor_set(t, data.data(), size*sdst, size);
+                    }
+                }
 
                 if (layer.v_stream[ssrc]) {
                     ggml_backend_tensor_copy(layer.v_stream[ssrc], layer.v_stream[sdst]);
@@ -1997,6 +2218,9 @@ const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
 const char * llama_kv_cache::rewrite_unsupported(llama_seq_id seq_id) const {
     if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
         return "invalid sequence id";
+    }
+    if (tail_len) {
+        return "exact KV tail";
     }
     if (other || v_cells_impl.use_count() > 1) {
         return "the KV cells are shared with another cache (e.g. an MTP draft context)";
@@ -2554,8 +2778,18 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
     return ggml_set_rows(ctx, v_view, v_cur, v_idxs);
 }
 
+static ggml_tensor * build_tail_idxs(ggml_context * ctx, uint32_t n_tokens, uint32_t tail_len) {
+    // Keep ne[0] equal to n_tokens for the attention graph reuse checks.
+    auto * idxs = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_tokens, 2 + (2*tail_len + n_tokens - 1)/n_tokens);
+    ggml_set_input(idxs);
+    return idxs;
+}
+
 ggml_tensor * llama_kv_cache::build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const {
     const uint32_t n_tokens = ubatch.n_tokens;
+    if (tail_len && exact_type(type_k())) {
+        return build_tail_idxs(ctx, n_tokens, tail_len);
+    }
 
     ggml_tensor * k_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_tokens);
 
@@ -2566,6 +2800,9 @@ ggml_tensor * llama_kv_cache::build_input_k_idxs(ggml_context * ctx, const llama
 
 ggml_tensor * llama_kv_cache::build_input_v_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const {
     const uint32_t n_tokens = ubatch.n_tokens;
+    if (tail_len && exact_type(type_v())) {
+        return build_tail_idxs(ctx, n_tokens, tail_len);
+    }
 
     ggml_tensor * v_idxs;
 
@@ -2626,6 +2863,10 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
     GGML_ASSERT(n_tokens == (int64_t) sinfo.size()*sinfo.n_stream());
 
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+    if (tail_len && dst->type == GGML_TYPE_I32) {
+        tail_indices(dst, *ubatch, sinfo);
+        return;
+    }
     int64_t * data = (int64_t *) dst->data;
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
@@ -2642,6 +2883,10 @@ void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ub
     GGML_ASSERT(n_tokens == (int64_t) sinfo.size()*sinfo.n_stream());
 
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+    if (tail_len && dst->type == GGML_TYPE_I32) {
+        tail_indices(dst, *ubatch, sinfo);
+        return;
+    }
     int64_t * data = (int64_t *) dst->data;
 
     if (!v_trans) {
@@ -2690,6 +2935,14 @@ void llama_kv_cache::set_input_k_shift(ggml_tensor * dst) const {
 
         for (uint32_t i = 0; i < cells.size(); ++i) {
             data[s*cells.size() + i] = cells.is_empty(i) ? 0 : cells.get_shift(i);
+        }
+    }
+    if (dst->ne[0] > int64_t(get_size())*n_stream) {
+        auto * out = data + int64_t(get_size())*n_stream;
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            for (const auto & slot : tails[s].slots) {
+                *out++ = slot.pos < 0 ? 0 : data[s*get_size() + slot.cell];
+            }
         }
     }
 }
@@ -4092,8 +4345,12 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
 
     auto inp = std::make_unique<llm_graph_input_k_shift>(this);
 
-    inp->k_shift = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) get_size()*n_stream);
+    const int64_t n_main = int64_t(get_size())*n_stream;
+    const int64_t n_tail = tail_len && exact_type(type_k()) ? tails[0].slots.size()*n_stream : 0;
+    inp->k_shift = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_main + n_tail);
     ggml_set_input(inp->k_shift);
+    auto * main_shift = n_tail ? ggml_view_1d(ctx, inp->k_shift, n_main, 0) : inp->k_shift;
+    auto * tail_shift = n_tail ? ggml_view_1d(ctx, inp->k_shift, n_tail, n_main*sizeof(int32_t)) : nullptr;
 
     inp->k_rot = build_input_k_rot(ctx);
 
@@ -4133,7 +4390,13 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
                 ggml_row_size(layer.k->type, n_embd_k_gqa),
                 ggml_row_size(layer.k->type, n_embd_nope));
 
-        ggml_tensor * cur = build_rope_shift(cparams, ctx, k, inp->k_shift, inp->k_rot, rope_factors, freq_base_l, freq_scale_l, il);
+        if (layer.tail_k) {
+            auto * tk = ggml_view_3d(ctx, layer.tail_k, n_view, n_head_kv, n_tail,
+                    sizeof(ggml_fp16_t)*n_embd_head_k, layer.tail_k->nb[1], sizeof(ggml_fp16_t)*n_embd_nope);
+            ggml_build_forward_expand(gf, build_rope_shift(cparams, ctx, tk, tail_shift, nullptr,
+                                                        rope_factors, freq_base_l, freq_scale_l, il));
+        }
+        ggml_tensor * cur = build_rope_shift(cparams, ctx, k, main_shift, inp->k_rot, rope_factors, freq_base_l, freq_scale_l, il);
 
         ggml_build_forward_expand(gf, cur);
     }
@@ -4155,6 +4418,9 @@ bool llama_kv_cache::chunk_supported(std::string * why) const {
         return false;
     };
 
+    if (tail_len) {
+        return fail("exact KV tail");
+    }
     if (other) {
         return fail("cache mirrors another cache");
     }
@@ -4647,6 +4913,67 @@ bool llama_kv_cache::chunk_rope_selfcheck(llama_context * lctx, llama_pos delta,
     return true;
 }
 
+// Save cell ordinals, since a sequence restore can land in different physical cells.
+void llama_kv_cache::tail_save(llama_io_write_i & io, const cell_ranges_t & cr) const {
+    const auto & ring = tails[cr.strm];
+    const auto & cells = v_cells[cr.strm];
+    std::map<uint32_t, uint32_t> rows;
+    for (uint32_t i = 0; i < ring.slots.size(); ++i) {
+        const auto & slot = ring.slots[i];
+        if (slot.pos >= 0 && !cells.is_empty(slot.cell) && cells.pos_get(slot.cell) == slot.pos) {
+            rows[slot.cell] = cr.strm*ring.slots.size() + i;
+        }
+    }
+    std::vector<std::pair<uint32_t, uint32_t>> selected;
+    uint32_t offset = 0;
+    for (const auto & [first, end] : cr.data) {
+        for (auto it = rows.lower_bound(first); it != rows.end() && it->first < end; ++it) {
+            selected.emplace_back(offset + it->first - first, it->second);
+        }
+        offset += end - first;
+    }
+    const uint32_t count = selected.size();
+    io.write(&count, sizeof(count));
+    for (const auto & [ordinal, row] : selected) {
+        io.write(&ordinal, sizeof(ordinal));
+        for (const auto & layer : layers) {
+            for (auto * t : {layer.tail_k, layer.tail_v}) {
+                if (t) {
+                    io.write_tensor(t, row*t->nb[1], t->nb[1]);
+                }
+            }
+        }
+    }
+}
+
+void llama_kv_cache::tail_load(llama_io_read_i & io, uint32_t stream, const slot_info & sinfo) {
+    uint32_t count;
+    io.read(&count, sizeof(count));
+    if (count > sinfo.size() || count > tails[stream].slots.size()) {
+        throw std::runtime_error("invalid exact KV tail count");
+    }
+    uint32_t next = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t ordinal;
+        io.read(&ordinal, sizeof(ordinal));
+        if (ordinal < next || ordinal >= sinfo.size()) {
+            throw std::runtime_error("invalid exact KV tail cell");
+        }
+        next = ordinal + 1;
+        const uint32_t row = tail_claim(stream, sinfo.idxs[0][ordinal]);
+        if (row == UINT32_MAX) {
+            throw std::runtime_error("exact KV tail exhausted during restore");
+        }
+        for (const auto & layer : layers) {
+            for (auto * t : {layer.tail_k, layer.tail_v}) {
+                if (t) {
+                    io.read_tensor(t, row*t->nb[1], t->nb[1]);
+                }
+            }
+        }
+    }
+}
+
 void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
@@ -4655,7 +4982,9 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 
     GGML_UNUSED(flags);
 
-    io.write(&n_stream, sizeof(n_stream));
+    // Distinguish the unrotated tail format before modifying any destination cells.
+    const uint32_t format = n_stream | (tail_len << 16);
+    io.write(&format, sizeof(format));
 
     for (uint32_t s = 0; s < n_stream; ++s) {
         cell_ranges_t cr { s, {} };
@@ -4720,6 +5049,9 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 
         state_write_meta(io, cr, seq_id);
         state_write_data(io, cr);
+        if (tail_len) {
+            tail_save(io, cr);
+        }
     }
 }
 
@@ -4752,8 +5084,8 @@ const slot_info_vec_t *   sinfos_in) {
 
     uint32_t n_stream_cur;
     io.read(&n_stream_cur, sizeof(n_stream_cur));
-    if (n_stream_cur != n_stream) {
-        throw std::runtime_error("n_stream mismatch");
+    if (n_stream_cur != (n_stream | (tail_len << 16))) {
+        throw std::runtime_error("KV stream count or exact tail length mismatch");
     }
 
     // a whole-context restore replaces every stream, so the cache is emptied once here
@@ -4791,6 +5123,9 @@ const slot_info_vec_t *   sinfos_in) {
                 throw std::runtime_error("failed to restore kv cache");
             }
 
+            if (tail_len) {
+                tail_load(io, strm, sinfo);
+            }
             if (sinfos_out) {
                 (*sinfos_out)[s] = sinfo;
             }
@@ -5451,6 +5786,9 @@ bool llama_kv_cache_context::apply() {
     }
 
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+    if (kv->get_exact_tail() && !kv->tail_advance(sinfos[i_cur], ubatches[i_cur])) {
+        return false;
+    }
     n_kv = kv->get_n_kv(sinfos[i_cur]);
 
     return true;
@@ -5534,27 +5872,51 @@ ggml_tensor * llama_kv_cache_context::get_k_mean(int32_t il) const {
 }
 
 ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il) const {
-    return kv->get_k(ctx, il, n_kv, sinfos[i_cur]);
+    auto * base = kv->get_k(ctx, il, n_kv, sinfos[i_cur]);
+    if (kv->get_exact_tail() && kv->exact_type(base->type)) {
+        return kv->tail_view(ctx, il, true, base, tail_k.il == il ? tail_k.cur : nullptr, tail_k.idxs);
+    }
+    return base;
 }
 
 ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) const {
-    return kv->get_v(ctx, il, n_kv, sinfos[i_cur]);
+    auto * base = kv->get_v(ctx, il, n_kv, sinfos[i_cur]);
+    if (kv->get_exact_tail() && kv->exact_type(base->type)) {
+        return kv->tail_view(ctx, il, false, base, tail_v.il == il ? tail_v.cur : nullptr, tail_v.idxs);
+    }
+    return base;
 }
 
 ggml_tensor * llama_kv_cache_context::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const {
+    if (kv->get_exact_tail() && kv->exact_type(kv->type_k())) {
+        tail_k = {k_cur, k_idxs, il};
+        k_idxs = ggml_view_1d(ctx, k_idxs, k_idxs->ne[0], 0);
+    }
     return kv->cpy_k(ctx, k_cur, k_idxs, il, sinfos[i_cur]);
 }
 
 ggml_tensor * llama_kv_cache_context::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il) const {
+    if (kv->get_exact_tail() && kv->exact_type(kv->type_v())) {
+        tail_v = {v_cur, v_idxs, il};
+        v_idxs = ggml_view_1d(ctx, v_idxs, v_idxs->ne[0], 0);
+    }
     return kv->cpy_v(ctx, v_cur, v_idxs, il, sinfos[i_cur]);
 }
 
 ggml_tensor * llama_kv_cache_context::build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const {
-    return kv->build_input_k_idxs(ctx, ubatch);
+    auto * idxs = kv->build_input_k_idxs(ctx, ubatch);
+    if (kv->get_exact_tail()) {
+        tail_k = {nullptr, idxs, -1};
+    }
+    return idxs;
 }
 
 ggml_tensor * llama_kv_cache_context::build_input_v_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const {
-    return kv->build_input_v_idxs(ctx, ubatch);
+    auto * idxs = kv->build_input_v_idxs(ctx, ubatch);
+    if (kv->get_exact_tail()) {
+        tail_v = {nullptr, idxs, -1};
+    }
+    return idxs;
 }
 
 ggml_tensor * llama_kv_cache_context::build_input_k_rot(ggml_context * ctx) const {

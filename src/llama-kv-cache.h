@@ -525,6 +525,13 @@ public:
     void set_affine_chunk(uint32_t n);
     uint32_t get_affine_chunk() const { return affine.chunk; }
 
+    static bool exact_type(ggml_type t) { return t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q8_0; }
+    void set_exact_tail(uint32_t n);
+    uint32_t get_exact_tail() const { return tail_len; }
+    bool tail_advance(const slot_info & sinfo, const llama_ubatch & ubatch);
+    ggml_tensor * tail_view(ggml_context * ctx, int32_t il, bool key, ggml_tensor * base,
+                            ggml_tensor * cur, ggml_tensor * idxs) const;
+
     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
     void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
 
@@ -634,7 +641,23 @@ private:
 
         // KVQ-KMEAN-STATIC-SUB-1: static per-channel post-RoPE K mean [head_dim, n_head_kv] F32 (nullptr unless LLAMA_KVQ_KMEAN_FILE enabled)
         ggml_tensor * k_mean = nullptr;
+        ggml_tensor * tail_k = nullptr;
+        ggml_tensor * tail_v = nullptr;
     };
+
+    struct tail_slot {
+        uint32_t cell = 0;
+        llama_pos pos = -1;
+    };
+    struct tail_ring {
+        std::vector<tail_slot> slots;
+        uint32_t next = 0;
+        std::vector<uint32_t> written;
+    };
+    uint32_t tail_len = 0;
+    std::vector<tail_ring> tails;
+    uint32_t tail_claim(uint32_t stream, uint32_t cell);
+    void tail_indices(ggml_tensor * dst, const llama_ubatch & ubatch, const slot_info & sinfo) const;
 
     bool v_trans = true;  // the value tensor is transposed
 
@@ -743,6 +766,8 @@ private:
         std::vector<std::pair<uint32_t, uint32_t>> data; // ranges, from inclusive, to exclusive
     };
 
+    void tail_save(llama_io_write_i & io, const cell_ranges_t & cr) const;
+    void tail_load(llama_io_read_i & io, uint32_t stream, const slot_info & sinfo);
     void state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id = -1) const;
     void state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const;
     void state_write_rows_head_major(llama_io_write_i & io, ggml_tensor * t, uint32_t n_head_kv, uint32_t c0, uint32_t c1) const;
@@ -905,4 +930,12 @@ private:
     // a heuristic, to avoid attending the full cache if it is not yet utilized
     // as the cache gets filled, the benefit from this heuristic disappears
     int32_t n_kv = 0;
+
+    // Graph construction only. Each attention layer builds its writes before its reads.
+    struct tail_input {
+        ggml_tensor * cur = nullptr;
+        ggml_tensor * idxs = nullptr;
+        int32_t il = -1;
+    };
+    mutable tail_input tail_k, tail_v;
 };
