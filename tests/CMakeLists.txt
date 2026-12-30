@@ -228,6 +228,13 @@ llama_build(test-dtree-batch.cpp)
 llama_build_and_test(test-dtree-greedy.cpp ARGS ${PROJECT_SOURCE_DIR}/tests/dtree-greedy-rounds.txt)
 
 if (GGML_CPU)
+    if (UNIX AND NOT GGML_BACKEND_DL)
+        add_executable(test-cpu-gdn-wy2-chain-l2-chunk test-cpu-gdn-wy2-chain-l2-chunk.cpp)
+        target_link_libraries(test-cpu-gdn-wy2-chain-l2-chunk PRIVATE ggml ggml-cpu)
+        llama_test(test-cpu-gdn-wy2-chain-l2-chunk)
+        set_tests_properties(test-cpu-gdn-wy2-chain-l2-chunk PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
+
     add_executable(test-logit-softcap-fuse test-logit-softcap-fuse.cpp)
     target_link_libraries(test-logit-softcap-fuse PRIVATE ggml)
     add_test(NAME test-logit-softcap-fuse COMMAND test-logit-softcap-fuse)
