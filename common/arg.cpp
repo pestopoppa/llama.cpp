@@ -4211,6 +4211,36 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_DFLASH_TAP_SOURCE"));
     add_opt(common_arg(
+        {"--draft-bifocal-far"}, "N",
+        string_format("BIFOCAL CPU prototype: distant target KV slots (0..%d, default: 0 = off)", common_params_bifocal::max_far),
+        [](common_params & params, int value) {
+            if (value < 0 || value > common_params_bifocal::max_far) {
+                throw std::invalid_argument("invalid BIFOCAL far slot count");
+            }
+            params.speculative.draft.bifocal.n_far = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--draft-bifocal-refresh-stride"}, "S",
+        string_format("BIFOCAL CPU prototype: draft steps between selections (default: %d)", params.speculative.draft.bifocal.refresh_stride),
+        [](common_params & params, int value) {
+            if (value < 1) {
+                throw std::invalid_argument("BIFOCAL refresh stride must be positive");
+            }
+            params.speculative.draft.bifocal.refresh_stride = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--draft-bifocal-near"}, "N",
+        string_format("BIFOCAL CPU prototype: private sliding KV window (default: %d)", params.speculative.draft.bifocal.n_near),
+        [](common_params & params, int value) {
+            if (value < 1) {
+                throw std::invalid_argument("BIFOCAL near window must be positive");
+            }
+            params.speculative.draft.bifocal.n_near = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
         {"--spec-conf-budget"}, "N",
         "SPEC-CONF.1: cross-slot draft token budget per step, cut by cumulative drafter confidence\n"
         "(0 = off, default; chain drafts only; env override LLAMA_SPEC_CONF_BUDGET when 0)",

@@ -355,6 +355,14 @@ struct common_params_model {
     }
 };
 
+struct common_params_bifocal {
+    static constexpr int32_t max_far = 496;
+    int32_t n_far = 0;
+    int32_t refresh_stride = 4;
+    int32_t n_near = 2048;
+    int32_t n_queries = 4;
+};
+
 // draft-model-based speculative decoding parameters
 struct common_params_speculative_draft {
     int32_t n_max = 3; // maximum number of tokens to draft during speculative decoding
@@ -366,6 +374,7 @@ struct common_params_speculative_draft {
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
     std::string dflash_tap_source; // auto|mean|attn_mix, empty = not set (see dflash-tap-source.h)
+    common_params_bifocal bifocal;
 
     common_params_model mparams;
 
