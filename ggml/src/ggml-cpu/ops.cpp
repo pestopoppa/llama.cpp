@@ -5759,6 +5759,12 @@ static bool ggml_cpu_rms_norm_zmm_enabled() {
     return v != 0;
 }
 
+// Keep the row reduction order across serial decode and grouped verification.
+static bool ggml_cpu_rms_fixed_order() {
+    static std::atomic<int> cached{-1};
+    return ggml_opt_enabled(cached, "GGML_CPU_RMS_FIXED_ORDER");
+}
+
 // OPT-280 (W59-04): GGML_CPU_RMS_PAD_PARTIALS=1 (default OFF) pads each wide-RMS K-split FP64 partial to its
 // own 64-byte line (stride 8 doubles) to remove 48T cross-CCD false sharing. Same K split / summation order -> bit-exact.
 static bool ggml_cpu_rms_pad_partials_enabled() {
@@ -5855,7 +5861,7 @@ static void ggml_compute_forward_rms_norm_f32(
     // DS41F #35h: K-split wide RMS_NORM (e.g. hc_mixes 20480x4) across all nth cores with AVX-512 FP64 reduction.
     if constexpr (FUSE_OP != GGML_RMS_NORM_FUSE_OP_MUL_SIGMOID_MUL && FUSE_OP != GGML_RMS_NORM_FUSE_OP_MUL_SILU_MUL)
     if (!params->use_ref && ne00 >= 4096 && nr > 0 && nr <= 16 && nth >= 2 * nr &&
-            params->wdata != nullptr && params->wsize >= (size_t) nth * sizeof(double)) {
+            !ggml_cpu_rms_fixed_order() && params->wdata != nullptr && params->wsize >= (size_t) nth * sizeof(double)) {
         const int64_t k_splits = nth / nr;
         const int64_t n_active = nr * k_splits;
         double * partials = (double *) params->wdata;
@@ -6191,7 +6197,7 @@ void ggml_compute_forward_add_rms_norm_mul_fused(
 
 #if defined(__AVX512F__)
     if (!params->use_ref && ne00 >= 4096 && nr > 0 && nr <= 16 && nth >= 2 * nr &&
-            params->wdata != nullptr && params->wsize >= (size_t) nth * sizeof(double)) {
+            !ggml_cpu_rms_fixed_order() && params->wdata != nullptr && params->wsize >= (size_t) nth * sizeof(double)) {
         const int64_t k_splits = nth / nr;
         const int64_t n_active = nr * k_splits;
         double * partials = (double *) params->wdata;
@@ -24889,7 +24895,7 @@ void ggml_compute_forward_dsv4_hc_pre_rms_norm_mul_fused(
     const int64_t nr   = T;
 
     if (!params->use_ref && ne00 >= 4096 && nr > 0 && nr <= 16 && nth >= 2 * nr &&
-            params->wdata != nullptr && params->wsize >= (size_t) nth * sizeof(double)) {
+            !ggml_cpu_rms_fixed_order() && params->wdata != nullptr && params->wsize >= (size_t) nth * sizeof(double)) {
         const int64_t k_splits = nth / nr;
         const int64_t n_active = nr * k_splits;
         double * partials = (double *) params->wdata;
