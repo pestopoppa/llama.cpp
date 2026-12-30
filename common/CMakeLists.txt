@@ -99,6 +99,8 @@ add_library(${TARGET}
     sampling.cpp
     sampling.h
     speculative.cpp
+    speculative-bifocal.cpp
+    speculative-bifocal.h
     speculative-tree.cpp
     speculative-tree.h
     speculative-cafe3.h
