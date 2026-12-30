@@ -11,7 +11,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -321,6 +323,114 @@ static void test_checkpoints_survive_spill_and_corruption_is_rejected() {
     }
 }
 
+static void test_disk_spill_negative_paths() {
+    namespace fs = std::filesystem;
+    const auto dir = make_dir();
+    const auto outside = make_dir();
+    CHECK(!dir.empty() && !outside.empty());
+    if (dir.empty() || outside.empty()) {
+        return;
+    }
+
+    constexpr size_t header_size = 8 + 5 * sizeof(uint64_t) + sizeof(int32_t);
+    const auto prompt = make_prompt_ckpts(1000, 100);
+    const auto retained = make_prompt(2000, 10);
+    common_state_data tgt, dft;
+    fill(tgt, 300, 10);
+    fill(dft, 100, 11);
+
+    for (const std::string name : {"short header", "short payload", "short EOF", "trailing byte",
+            "bad magic", "bad token count", "bad target length", "bad checkpoint count", "bad last user end",
+            "bad EOF", "symlink", "outside symlink", "FIFO"}) {
+        fprintf(stderr, "Case: %s\n", name.c_str());
+        server_prompt_cache cache(0, 0);
+        cache.disk_dir = dir;
+        if (!save_ram(cache, retained, 32, 16, 20, nullptr) || !cache.spill_state(prompt, tgt, dft)) {
+            CHECK(false);
+            break;
+        }
+        const auto & indexed = cache.disk.front();
+        server_prompt_disk_entry entry = {indexed.tokens.clone(), indexed.last_user_end, indexed.size_tgt,
+                                          indexed.size_dft, indexed.size_ckpt, indexed.path, indexed.last_used};
+        const fs::path path = entry.path;
+        const fs::path link_target = fs::path(name == "outside symlink" ? outside : dir) / "valid.kvpc";
+        const bool link = name == "symlink" || name == "outside symlink";
+        if (link) {
+            fs::rename(path, link_target);
+            fs::create_symlink(link_target, path);
+        } else if (name == "FIFO") {
+            fs::remove(path);
+            if (mkfifo(path.c_str(), 0600) != 0) {
+                CHECK(false);
+                break;
+            }
+        } else {
+            std::vector<char> data;
+            {
+                std::ifstream in(path, std::ios::binary);
+                data.assign(std::istreambuf_iterator<char>(in), {});
+            }
+            if (data.size() != entry.file_bytes()) {
+                CHECK(false);
+                break;
+            }
+            if (name == "short header") {
+                data.resize(header_size - 1);
+            } else if (name == "short payload") {
+                data.resize(header_size + tgt.size() / 2);
+            } else if (name == "short EOF") {
+                data.pop_back();
+            } else if (name == "trailing byte") {
+                data.push_back('x');
+            } else if (name == "bad magic") {
+                data.front() ^= 1;
+            } else if (name == "bad token count") {
+                data[8] ^= 1;
+            } else if (name == "bad target length") {
+                data[8 + sizeof(uint64_t)] ^= 1;
+            } else if (name == "bad checkpoint count") {
+                memset(data.data() + 8 + 4 * sizeof(uint64_t), 0xff, sizeof(uint64_t));
+            } else if (name == "bad last user end") {
+                data[header_size - 1] ^= 1;
+            } else if (name == "bad EOF") {
+                data.back() ^= 1;
+            }
+            CHECK(std::ofstream(path, std::ios::binary).write(data.data(), data.size()).good());
+        }
+
+        common_state_data read_tgt, read_dft;
+        fill(read_tgt, 11, 80);
+        fill(read_dft, 12, 81);
+        auto read_ckpts = retained.checkpoints;
+        read_ckpts.emplace_back().n_tokens = 123;
+        CHECK(!server_prompt_cache::read_spill(entry, read_tgt, read_dft, &read_ckpts));
+        CHECK((read_tgt.size() == 0 && read_dft.size() == 0 && read_ckpts.empty()) ||
+              (same(read_tgt, 11, 80) && same(read_dft, 12, 81) &&
+               read_ckpts.size() == 1 && read_ckpts.front().n_tokens == 123));
+
+        restored r;
+        hook(cache, r);
+        auto slot = make_prompt(3000, 8);
+        slot.checkpoints.emplace_back().n_tokens = 42;
+        // load() drops a rejected disk entry and falls back to a cache miss.
+        CHECK(cache.load(slot, req(1000, 100, 5), nullptr, nullptr, 0));
+        CHECK(r.n_calls == 0 && slot.tokens.get_common_prefix(make_prompt(3000, 8).tokens) == 8 &&
+              slot.tokens.size() == 8 && slot.checkpoints.size() == 1 && slot.checkpoints.front().n_tokens == 42);
+        CHECK(cache.disk.empty() && !fs::exists(fs::symlink_status(path)));
+        CHECK(cache.states.size() == 1 && has_state(cache, retained) &&
+              same(cache.states.front().data.main, 32, 20) && same(cache.states.front().data.drft, 16, 21));
+
+        if (link) {
+            entry.path = link_target.string();
+            CHECK(server_prompt_cache::read_spill(entry, read_tgt, read_dft, &read_ckpts));
+            CHECK(same(read_tgt, 300, 10) && same(read_dft, 100, 11) && read_ckpts.size() == 3);
+            fs::remove(link_target);
+        }
+    }
+    fs::remove_all(dir);
+    fs::remove_all(outside);
+}
+
 static void test_disk_spill_cap() {
     namespace fs = std::filesystem;
     server_prompt_cache c(0, 0);
@@ -449,6 +559,7 @@ int main() {
     test_disk_spill_roundtrip_and_fail_closed();
     test_single_protected_entry_tight_cap_spills_to_disk();
     test_checkpoints_survive_spill_and_corruption_is_rejected();
+    test_disk_spill_negative_paths();
     test_disk_spill_cap();
     test_disk_spill_disabled();
     test_disk_spill_unlimited();

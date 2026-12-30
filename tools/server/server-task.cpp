@@ -16,6 +16,12 @@
 #include <ctime>
 #include <filesystem>
 
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 using json = nlohmann::ordered_json;
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -2146,7 +2152,23 @@ bool server_prompt_cache::spill_state(const server_prompt & prompt, const common
 
 bool server_prompt_cache::read_spill(const server_prompt_disk_entry & e, common_state_data & tgt, common_state_data & dft,
                                     std::list<common_prompt_checkpoint> * ckpts) {
+#ifdef _WIN32
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(e.path, ec))) {
+        return false;
+    }
     FILE * f = fopen(e.path.c_str(), "rb");
+#else
+    const int fd = open(e.path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    struct stat st;
+    FILE * f = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) ? fdopen(fd, "rb") : nullptr;
+    if (!f) {
+        close(fd);
+    }
+#endif
     if (f == nullptr) {
         return false;
     }
@@ -2165,6 +2187,7 @@ bool server_prompt_cache::read_spill(const server_prompt_disk_entry & e, common_
              fread(&n_ck,  sizeof(n_ck),  1, f) == 1 &&
              fread(&lue,   sizeof(lue),   1, f) == 1 &&
              n_tok == e.tokens.size() && s_tgt == e.size_tgt && s_dft == e.size_dft && s_ck == e.size_ckpt &&
+             lue == e.last_user_end &&
              (n_ck == 0 ? s_ck == 0 : n_ck <= s_ck / KVPC_CKPT_HDR);
 
         if (ok) {
@@ -2188,7 +2211,8 @@ bool server_prompt_cache::read_spill(const server_prompt_disk_entry & e, common_
             }
         }
         if (ok) {
-            ok = fread(magic, 1, 8, f) == 8 && memcmp(magic, KVPC_EOF, 8) == 0;
+            ok = fread(magic, 1, 8, f) == 8 && memcmp(magic, KVPC_EOF, 8) == 0 &&
+                 fgetc(f) == EOF && !ferror(f);
         }
     } catch (const std::bad_alloc &) {
         ok = false;

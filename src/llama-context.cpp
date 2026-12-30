@@ -38,6 +38,14 @@
 #include <stdexcept>
 #include <string>
 
+#ifdef _WIN32
+#include <filesystem>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 //
 // llama_context
 //
@@ -5089,9 +5097,9 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
         io->read(&seq_id_read, sizeof(seq_id_read));
 
         const size_t n_read = state_seq_read_data(*io, seq_id, flags);
-
-        // Validate and commit all deferred tensor writes inside try/catch so any
-        // buffer mismatch or unconsumed bytes fail cleanly with zero writes.
+        if (n_read != size) {
+            throw std::runtime_error("sequence state buffer was not fully consumed");
+        }
         io->commit();
 
         return n_read;
@@ -5171,7 +5179,38 @@ bool llama_context::state_save_file(const char * filepath, const llama_token * t
 }
 
 size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
-    llama_file file(filepath, "rb");
+    if (seq_id < 0 || (uint32_t) seq_id >= cparams.n_seq_max) {
+        return 0;
+    }
+
+#ifdef _WIN32
+    // Reject reparse-point links and non-files before opening a path on Windows.
+    if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(std::filesystem::u8path(filepath)))) {
+        return 0;
+    }
+    FILE * fp = ggml_fopen(filepath, "rb");
+#else
+    const int fd = open(filepath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        return 0;
+    }
+    struct stat st;
+    FILE * fp = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) ? fdopen(fd, "rb") : nullptr;
+    if (!fp) {
+        close(fd);
+    }
+#endif
+    if (!fp) {
+        return 0;
+    }
+    auto close_file = [](FILE * f) { fclose(f); };
+    const std::unique_ptr<FILE, decltype(close_file)> handle(fp, close_file);
+    llama_file file(handle.get());
+
+    constexpr size_t header_size = 3 * sizeof(uint32_t);
+    if (file.size() < header_size) {
+        throw std::runtime_error("truncated sequence state file header");
+    }
 
     // version checks
     {
@@ -5184,33 +5223,31 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
         }
     }
 
-    // load the prompt
-    {
-        const uint32_t n_token_count = file.read_u32();
-
-        if (n_token_count > n_token_capacity) {
-            LLAMA_LOG_ERROR("%s: token count in sequence state file exceeded capacity! %u > %zu\n", __func__, n_token_count, n_token_capacity);
-            return 0;
-        }
-
-        file.read_raw(tokens_out, sizeof(llama_token) * n_token_count);
-        *n_token_count_out = n_token_count;
+    const uint32_t n_token_count = file.read_u32();
+    if (n_token_count > n_token_capacity || n_token_count > (file.size() - header_size) / sizeof(llama_token)) {
+        throw std::runtime_error("invalid token count in sequence state file");
     }
+    file.read_raw(tokens_out, sizeof(llama_token) * n_token_count);
 
-    // restore the context state
-    {
-        const size_t state_size = file.size() - file.tell();
+    const size_t state_size = file.size() - file.tell();
+    try {
         llama_io_read_file io(&file);
         const size_t nread = state_seq_read_data(io, seq_id, 0);
-        if (!nread) {
-            LLAMA_LOG_ERROR("%s: failed to restore sequence state\n", __func__);
-            return 0;
+        if (!nread || nread != state_size || fgetc(handle.get()) != EOF || ferror(handle.get())) {
+            throw std::runtime_error("sequence state file was not fully consumed");
         }
-        GGML_ASSERT(nread <= state_size);
-        GGML_ASSERT(nread + sizeof(uint32_t) * 3 + sizeof(llama_token) * *n_token_count_out == file.tell());
+    } catch (...) {
+        if (memory) {
+            memory->seq_rm(seq_id, -1, -1);
+        }
+        if (kv_mirror) {
+            kv_mirror->on_state_read(seq_id);
+        }
+        throw;
     }
 
-    return file.tell();
+    *n_token_count_out = n_token_count;
+    return file.size();
 }
 
 size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * filepath, const llama_token * tokens, size_t n_token_count) {
