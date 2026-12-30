@@ -13,6 +13,7 @@
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
 #include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
 #include "llama-kvq-dump.h"
@@ -43,6 +44,9 @@
 //
 
 static std::pair<llama_kv_cache *, llama_kv_cache *> attention_caches(llama_memory_t mem) {
+    if (auto * indexed = dynamic_cast<llama_memory_hybrid_idx *>(mem)) {
+        return {indexed->get_mem_attn(), indexed->get_mem_idx()};
+    }
     if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(mem)) {
         mem = hybrid->get_mem_attn();
     } else if (auto * hybrid_iswa = dynamic_cast<llama_memory_hybrid_iswa *>(mem)) {
@@ -54,9 +58,37 @@ static std::pair<llama_kv_cache *, llama_kv_cache *> attention_caches(llama_memo
     return {dynamic_cast<llama_kv_cache *>(mem), nullptr};
 }
 
+static llama_memory_recurrent * recurrent_memory(const struct llama_context * ctx) {
+    if (!ctx) {
+        return nullptr;
+    }
+    llama_memory_t mem = ctx->get_memory();
+    if (auto * r = dynamic_cast<llama_memory_recurrent *>(mem)) {
+        return r;
+    }
+    if (auto * h = dynamic_cast<llama_memory_hybrid *>(mem)) {
+        return h->get_mem_recr();
+    }
+    if (auto * h = dynamic_cast<llama_memory_hybrid_iswa *>(mem)) {
+        return h->get_mem_recr();
+    }
+    return nullptr;
+}
+
 static bool has_exact_tail(llama_memory_t mem) {
-    const auto [base, swa] = attention_caches(mem);
-    return (base && base->get_exact_tail()) || (swa && swa->get_exact_tail());
+    const auto [base, secondary] = attention_caches(mem);
+    return (base && base->get_exact_tail()) || (secondary && secondary->get_exact_tail());
+}
+
+// Keep incremental QSA inputs out of in-place score operations in both allocation plans.
+static void preserve_qsa_inputs(ggml_cgraph * gf) {
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        for (auto * src : ggml_graph_node(gf, i)->src) {
+            if (src && (src->flags & GGML_TENSOR_FLAG_INPUT_INCREMENTAL)) {
+                ggml_set_output(src);
+            }
+        }
+    }
 }
 
 // check that each folded weight in the graph gets its Hadamard transform, and each latent lookup gets the inverse
@@ -504,14 +536,8 @@ llama_context::llama_context(
     }
     const bool exact_tail = params.kv_exact_tail &&
             (llama_kv_cache::exact_type(params.type_k) || llama_kv_cache::exact_type(params.type_v));
-    if (exact_tail) {
-        if (!cparams.causal_attn || params.kv_exact_tail > 1024) {
-            throw std::runtime_error("exact KV tail requires causal attention and at most 1024 positions");
-        }
-        // Composite memory modules split batches outside llama_kv_cache::init_batch.
-        if (hparams.is_swa_any() || llama_model_is_hybrid(&model)) {
-            cparams.n_ubatch = 1;
-        }
+    if (exact_tail && (!cparams.causal_attn || params.kv_exact_tail > 1024)) {
+        throw std::runtime_error("exact KV tail requires causal attention and at most 1024 positions");
     }
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
 
@@ -697,11 +723,11 @@ llama_context::llama_context(
         memory.reset(model.create_memory(params_mem, cparams));
 
         if (exact_tail) {
-            const auto [base, swa] = attention_caches(memory.get());
-            if (!base && !swa) {
+            const auto [base, secondary] = attention_caches(memory.get());
+            if (!base && !secondary) {
                 throw std::runtime_error("exact KV tail requires an ordinary attention cache");
             }
-            for (auto * kv : {base, swa}) {
+            for (auto * kv : {base, secondary}) {
                 if (kv) {
                     kv->set_exact_tail(params.kv_exact_tail);
                 }
@@ -1231,6 +1257,16 @@ bool llama_context::memory_update(bool optimize) {
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
+        }
+        // The hybrid update only drains the attention stream copies.
+        if (auto * indexed = dynamic_cast<llama_memory_hybrid_idx *>(memory.get())) {
+            auto * idx = indexed->get_mem_idx();
+            if (idx && idx->get_exact_tail() && idx->get_n_stream() > 1) {
+                auto update = idx->init_update(this, optimize);
+                if (update->get_status() == LLAMA_MEMORY_STATUS_SUCCESS && !update->apply()) {
+                    LLAMA_LOG_ERROR("%s: failed to copy indexer keys\n", __func__);
+                }
+            }
         }
     }
 
@@ -1883,9 +1919,9 @@ bool llama_context::set_dflash_dev_inject(bool enable) {
 
 namespace {
 
-ggml_tensor mtp_h_view(ggml_tensor * tensor, int64_t offset, int64_t count) {
-    GGML_ASSERT(tensor && tensor->type == GGML_TYPE_F32 && ggml_is_contiguous(tensor));
-    const size_t row_bytes = tensor->ne[0] * sizeof(float);
+ggml_tensor tensor_row_view(ggml_tensor * tensor, int64_t offset, int64_t count) {
+    GGML_ASSERT(tensor && ggml_is_contiguous(tensor));
+    const size_t row_bytes = tensor->nb[1];
     GGML_ASSERT(offset >= 0 && count > 0 && (offset + count) * row_bytes <= ggml_nbytes(tensor));
     ggml_tensor view = *tensor;
     view.ne[0] = tensor->ne[0];
@@ -1957,12 +1993,12 @@ void llama_context::mtp_copy_h(int32_t dst_row, llama_context & src, int32_t src
     ggml_tensor * dst = dst_row < 0 ? mtp_h : cparams.dflash_dev_inject;
     GGML_ASSERT(dst_row >= -1 && dst_row < (int32_t) cparams.n_batch && src_row >= -2);
     GGML_ASSERT(src_row < 0 || src_row < src.mtp_h_rows);
-    auto dst_view = mtp_h_view(dst, dst_row < 0 ? cparams.n_batch : dst_row, 1);
+    auto dst_view = tensor_row_view(dst, dst_row < 0 ? cparams.n_batch : dst_row, 1);
     if (src_row == -2) {
         ggml_backend_tensor_memset(&dst_view, 0, 0, ggml_nbytes(&dst_view));
         return;
     }
-    auto src_view = mtp_h_view(src.mtp_h, src_row < 0 ? src.cparams.n_batch : src_row, 1);
+    auto src_view = tensor_row_view(src.mtp_h, src_row < 0 ? src.cparams.n_batch : src_row, 1);
     ggml_backend_tensor_copy(&src_view, &dst_view);
 }
 
@@ -2254,6 +2290,21 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const int64_t t_mctx = ggml_time_us();
 #endif
 
+    // A seal or rollback changes the precision of indexer keys without rewriting their cells.
+    if (model.arch == LLM_ARCH_QWEN4EXP && mctx) {
+        auto * indexed = dynamic_cast<llama_memory_hybrid_idx *>(memory.get());
+        auto * idx = indexed ? indexed->get_mem_idx() : nullptr;
+        if (idx && idx->get_exact_tail() && indexed->get_idxk()) {
+            const llama_pos first = ubatch.pos[0] - (llama_pos) idx->get_exact_tail();
+            indexed->get_idxk()->on_write(idx->get_seq_stream(ubatch.seq_id[0][0]), first);
+            if (indexed->qsa_ms_enabled()) {
+                for (const auto & it : indexed->get_idxk()->state) {
+                    indexed->qsa_ms_drop_rows(it.first);
+                }
+            }
+        }
+    }
+
     auto * res = gf_res_prev.get();
     auto * gf  = res->get_gf();
 
@@ -2398,6 +2449,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
             ret = GGML_STATUS_FAILED;
             return nullptr;
+        }
+
+        if (model.arch == LLM_ARCH_QWEN4EXP && has_exact_tail(memory.get())) {
+            preserve_qsa_inputs(gf);
         }
 
         if (mmap_eviction_enabled) {
@@ -3046,6 +3101,48 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
+// A split verification batch must leave the same rollback slots as one recurrent graph.
+static void save_split_snapshot(
+        llama_memory_recurrent & mem,
+        std::map<ggml_tensor *, std::vector<uint8_t>> & conv_rows,
+        uint32_t n_tokens, uint32_t back) {
+    const uint32_t head = mem.head;
+    const uint32_t row = back*mem.size + head;
+    if (back) {
+        // Single-token GDN only writes slot zero. Save directly into its final slot.
+        for (auto * t : mem.s_l) {
+            if (t && t->ne[0]) {
+                auto src = tensor_row_view(t, head, 1);
+                auto dst = tensor_row_view(t, row, 1);
+                ggml_backend_tensor_copy(&src, &dst);
+            }
+        }
+    }
+    // Convolution rewrites every slot on each step. Restore older rows after the last step.
+    for (auto * planes : {&mem.r_l, &mem.p_l}) {
+        for (auto * t : *planes) {
+            if (!t || !t->ne[0]) {
+                continue;
+            }
+            const size_t bytes = t->nb[1];
+            auto & data = conv_rows[t];
+            if (back) {
+                data.resize((n_tokens - 1)*bytes);
+                ggml_backend_tensor_get(t, data.data() + (back - 1)*bytes, head*bytes, bytes);
+            } else {
+                for (uint32_t slot = 1; slot < n_tokens; ++slot) {
+                    ggml_backend_tensor_set(t, data.data() + (slot - 1)*bytes,
+                            (slot*mem.size + head)*bytes, bytes);
+                }
+            }
+        }
+    }
+    if (!back) {
+        auto & cell = mem.cells[head];
+        cell.rs_max = cell.snap_valid = n_tokens - 1;
+    }
+}
+
 int llama_context::decode(const llama_batch & batch_inp) {
     // MTP hook batches carry both token (next-token id) and embd (h_nextn row),
     // so accept either present rather than requiring exactly one.
@@ -3152,8 +3249,23 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
     llama_memory_context_ptr mctx;
 
+    // Choose the split before composite memories prepare their attention and recurrent slots.
+    // split_equal requires more space than the entire rollback group.
+    const bool small_ubatch = cparams.n_rs_seq && cparams.n_ubatch <= cparams.n_rs_seq + 1;
+    bool split_tail = false;
+    bool split_seq = embd_all;
+    if (n_tokens_all > 1 || small_ubatch) {
+        const auto [base, secondary] = attention_caches(memory.get());
+        for (const auto * kv : {base, secondary}) {
+            if (kv && kv->get_exact_tail()) {
+                split_tail |= kv->tail_needs_split(balloc->get_batch());
+                split_seq |= split_tail || small_ubatch;
+            }
+        }
+    }
+
     while (true) {
-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
+        mctx = memory->init_batch(*balloc, split_tail ? 1 : cparams.n_ubatch, split_seq);
         if (!mctx) {
             return -2;
         }
@@ -3233,6 +3345,22 @@ int llama_context::decode(const llama_batch & batch_inp) {
         GGML_ASSERT(llama_dflash_dev_inject_seq_contiguous(batch_seqs.data(), batch_inp.n_tokens) &&
                 "dflash_dev_inject multi-slot requires seq-contiguous rows to avoid cross-slot aliasing");
     }
+
+    auto * snapshots = split_tail && cparams.n_rs_seq && !batch_inp.parent &&
+            n_tokens_all <= cparams.n_rs_seq + 1 ? recurrent_memory(this) : nullptr;
+    if (snapshots && (snapshots->rs_replay || snapshots->dl.row)) {
+        snapshots = nullptr;
+    }
+    if (snapshots) {
+        const auto & batch = balloc->get_batch();
+        for (int32_t i = 0; i < batch.n_tokens; ++i) {
+            if (batch.n_seq_id[i] != 1 || batch.seq_id[i][0] != batch.seq_id[0][0]) {
+                snapshots = nullptr;
+                break;
+            }
+        }
+    }
+    std::map<ggml_tensor *, std::vector<uint8_t>> conv_rows;
 
     argmax_out.assign(n_outputs_all, -1);
     argmax_valid = true;
@@ -3465,7 +3593,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
                 src.nb[0] = sizeof(float);
                 src.nb[1] = width * sizeof(float);
                 src.nb[2] = src.nb[3] = src.nb[1] * n_rows;
-                auto dst = mtp_h_view(mtp_h, offset, n_rows);
+                auto dst = tensor_row_view(mtp_h, offset, n_rows);
                 ggml_backend_tensor_copy(&src, &dst);
                 mtp_h_rows = offset + n_rows;
             } else if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
@@ -3503,6 +3631,11 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
+
+        if (snapshots) {
+            ggml_backend_sched_synchronize(sched.get());
+            save_split_snapshot(*snapshots, conv_rows, n_tokens_all, n_tokens_all - n_tokens_prev);
+        }
     } while (mctx->next());
 
     if (cparams.dflash_dev_inject_offset != 0) {
@@ -3994,6 +4127,9 @@ ggml_cgraph * llama_context::graph_reserve(
     res->reset();
 
     auto * gf = model.build_graph(gparams);
+    if (gf && model.arch == LLM_ARCH_QWEN4EXP && has_exact_tail(memory.get())) {
+        preserve_qsa_inputs(gf);
+    }
 
     // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
     if (!hadamard_verified && gf && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty())) {
@@ -6030,26 +6166,8 @@ void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
     ctx->set_nextn_layer_offset(offset);
 }
 
-// CAFE-4 diagnostic: never use environment state to select a context.
-static llama_memory_recurrent * cafe4_recurrent(const struct llama_context * ctx) {
-    if (!ctx) {
-        return nullptr;
-    }
-    llama_memory_t mem = ctx->get_memory();
-    if (auto * r = dynamic_cast<llama_memory_recurrent *>(mem)) {
-        return r;
-    }
-    if (auto * h = dynamic_cast<llama_memory_hybrid *>(mem)) {
-        return h->get_mem_recr();
-    }
-    if (auto * h = dynamic_cast<llama_memory_hybrid_iswa *>(mem)) {
-        return h->get_mem_recr();
-    }
-    return nullptr;
-}
-
 bool llama_cafe4_target_configure(struct llama_context * ctx, int mode) {
-    auto * r = cafe4_recurrent(ctx);
+    auto * r = recurrent_memory(ctx);
     if (mode < 0 || mode > 2 || !r || r->n_rs_seq == 0) {
         return false;
     }
@@ -6060,7 +6178,7 @@ bool llama_cafe4_target_configure(struct llama_context * ctx, int mode) {
 }
 
 bool llama_cafe4_target_counts(const struct llama_context * ctx, uint64_t * selected, uint64_t * faulted) {
-    auto * r = cafe4_recurrent(ctx);
+    auto * r = recurrent_memory(ctx);
     if (!r || !selected || !faulted) {
         return false;
     }
