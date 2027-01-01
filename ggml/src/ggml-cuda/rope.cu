@@ -2,6 +2,64 @@
 #include "ggml-cuda/common.cuh"
 #include "ggml.h"
 #include "rope.cuh"
+#include "rope-lofar.h"
+
+#if defined(GGML_USE_HIP)
+#include <cmath>
+#include <cstdlib>
+
+static bool rope_lofar_parse_index(const char * value, char ** end, int32_t & result) {
+    if (value == nullptr) {
+        return false;
+    }
+    const long parsed = std::strtol(value, end, 10);
+    if (*end == value || parsed < 0 || parsed > INT32_MAX) {
+        return false;
+    }
+    result = static_cast<int32_t>(parsed);
+    return true;
+}
+#endif
+
+static ggml_hip_rope_lofar_cfg rope_lofar_config() {
+#if defined(GGML_USE_HIP)
+    static const ggml_hip_rope_lofar_cfg cfg = [] {
+        ggml_hip_rope_lofar_cfg config;
+        const char * enabled = std::getenv("GGML_HIP_ROPE_LOFAR");
+        if (enabled == nullptr || enabled[0] != '1' || enabled[1] != '\0') {
+            return config;
+        }
+        config.enabled = true;
+
+        char * end;
+        int32_t index;
+        if (rope_lofar_parse_index(std::getenv("GGML_HIP_ROPE_LOFAR_SINK"), &end, index) && *end == '\0') {
+            config.sink_tokens = index;
+        }
+        if (rope_lofar_parse_index(std::getenv("GGML_HIP_ROPE_LOFAR_NEAR"), &end, index) && *end == '\0') {
+            config.near_window = index;
+        }
+        int32_t lo, hi;
+        if (rope_lofar_parse_index(std::getenv("GGML_HIP_ROPE_LOFAR_BAND"), &end, lo) && *end == ':' &&
+            rope_lofar_parse_index(end + 1, &end, hi) && *end == '\0' && lo < hi) {
+            config.band_lo = lo;
+            config.band_hi = hi;
+        }
+        if (const char * value = std::getenv("GGML_HIP_ROPE_LOFAR_SCALE")) {
+            const float scale = std::strtof(value, &end);
+            if (end != value && *end == '\0' && std::isfinite(scale) && scale >= 0.0f && scale <= 1.0f) {
+                config.band_scale = scale;
+            }
+        }
+        return config;
+    }();
+    if (cfg.enabled && cfg.band_lo < cfg.band_hi && cfg.band_scale != 1.0f &&
+        GGML_CUDA_CC_IS_CDNA2(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+        return cfg;
+    }
+#endif
+    return {};
+}
 
 struct rope_corr_dims {
     float v[2];
@@ -74,7 +132,8 @@ static __global__ void rope_norm(const T *            x,
                                  const float          theta_scale,
                                  const float *        freq_factors,
                                  const int64_t *      row_indices,
-                                 const int            set_rows_stride) {
+                                 const int            set_rows_stride,
+                                 const ggml_hip_rope_lofar_cfg lofar) {
     const int i0 = 2*(blockDim.y*blockIdx.y + threadIdx.y);
 
     if (i0 >= ne00) {
@@ -110,7 +169,8 @@ static __global__ void rope_norm(const T *            x,
         return;
     }
 
-    const float theta_base = pos[i2]*powf(theta_scale, i0/2.0f);
+    float theta_base = pos[i2]*powf(theta_scale, i0/2.0f);
+    theta_base = ggml_hip_rope_lofar_effective_theta(theta_base, pos[i2], i0 / 2, lofar);
 
     const float freq_factor = has_ff ? freq_factors[i0/2] : 1.0f;
 
@@ -146,7 +206,8 @@ static __global__ void rope_neox(const T *            x,
                                  const float          theta_scale,
                                  const float *        freq_factors,
                                  const int64_t *      row_indices,
-                                 const int            set_rows_stride) {
+                                 const int            set_rows_stride,
+                                 const ggml_hip_rope_lofar_cfg lofar) {
     ggml_cuda_pdl_lc();
     const int i0 = 2*(blockDim.y*blockIdx.y + threadIdx.y);
 
@@ -182,7 +243,8 @@ static __global__ void rope_neox(const T *            x,
 #if defined(__gfx90a__)
         if (threadIdx.x == 0) {
 #endif // defined(__gfx90a__)
-            const float theta_base = pos[i2]*powf(theta_scale, i0/2.0f);
+            float theta_base = pos[i2]*powf(theta_scale, i0/2.0f);
+            theta_base = ggml_hip_rope_lofar_effective_theta(theta_base, pos[i2], i0 / 2, lofar);
             const float freq_factor = has_ff ? freq_factors[i0/2] : 1.0f;
             rope_yarn<forward>(theta_base/freq_factor, freq_scale, corr_dims, i0, ext_factor, attn_factor, cos_theta, sin_theta);
 #if defined(__gfx90a__)
@@ -246,8 +308,9 @@ static __global__ void rope_multi(const T *            x,
                                   const float *        freq_factors,
                                   const mrope_sections sections,
                                   const bool           is_imrope,
-                                  const int64_t *      row_indices     = nullptr,
-                                  const int            set_rows_stride = 0) {
+                                  const int64_t *      row_indices,
+                                  const int            set_rows_stride,
+                                  const ggml_hip_rope_lofar_cfg lofar) {
     const int i0 = 2 * (blockDim.y * blockIdx.y + threadIdx.y);
 
     if (i0 >= ne00) {
@@ -280,28 +343,32 @@ static __global__ void rope_multi(const T *            x,
     const int sector = (i0 / 2) % sect_dims;
 
     const float theta_pow = powf(theta_scale, i0 / 2.0f); // hoisted out of the 8 M-RoPE sector branches
-    float theta_base = 0.0;
+    int pos_axis = -1;
     if (is_imrope) {
         if (sector % 3 == 1 && sector < 3 * sections.v[1]) {         // h
-            theta_base = pos[i2 + ne02 * 1] * theta_pow;
+            pos_axis = 1;
         } else if (sector % 3 == 2 && sector < 3 * sections.v[2]) {  // w
-            theta_base = pos[i2 + ne02 * 2] * theta_pow;
+            pos_axis = 2;
         } else if (sector % 3 == 0 && sector < 3 * sections.v[0]) {  // t
-            theta_base = pos[i2] * theta_pow;
+            pos_axis = 0;
         } else {
-            theta_base = pos[i2 + ne02 * 3] * theta_pow;
+            pos_axis = 3;
         }
     } else {
         if (sector < sections.v[0]) {
-            theta_base = pos[i2] * theta_pow;
+            pos_axis = 0;
         } else if (sector >= sections.v[0] && sector < sec_w) {
-            theta_base = pos[i2 + ne02 * 1] * theta_pow;
+            pos_axis = 1;
         } else if (sector >= sec_w && sector < sec_w + sections.v[2]) {
-            theta_base = pos[i2 + ne02 * 2] * theta_pow;
+            pos_axis = 2;
         } else if (sector >= sec_w + sections.v[2]) {
-            theta_base = pos[i2 + ne02 * 3] * theta_pow;
+            pos_axis = 3;
         }
     }
+
+    const int32_t position = pos_axis < 0 ? 0 : pos[i2 + ne02 * pos_axis];
+    float theta_base = pos_axis < 0 ? 0.0f : position * theta_pow;
+    theta_base = ggml_hip_rope_lofar_effective_theta(theta_base, position, i0 / 2, lofar);
 
     const float freq_factor = has_ff ? freq_factors[i0/2] : 1.0f;
 
@@ -412,14 +479,15 @@ static void rope_norm_cuda(const T *            x,
 
     const float theta_scale = powf(freq_base, -2.0f / n_dims);
 
+    const auto lofar = rope_lofar_config();
     if (freq_factors == nullptr) {
         rope_norm<forward, false><<<block_nums, block_dims, 0, stream>>>(
             x, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims, pos, freq_scale, ext_factor,
-            attn_factor, corr_dims, theta_scale, freq_factors, row_indices, set_rows_stride);
+            attn_factor, corr_dims, theta_scale, freq_factors, row_indices, set_rows_stride, lofar);
     } else {
         rope_norm<forward, true><<<block_nums, block_dims, 0, stream>>>(
             x, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims, pos, freq_scale, ext_factor,
-            attn_factor, corr_dims, theta_scale, freq_factors, row_indices, set_rows_stride);
+            attn_factor, corr_dims, theta_scale, freq_factors, row_indices, set_rows_stride, lofar);
     }
 }
 
@@ -458,14 +526,15 @@ static void rope_neox_cuda(const T *            x,
     const float theta_scale = powf(freq_base, -2.0f / n_dims);
     const ggml_cuda_kernel_launch_params launch_params = {block_nums, block_dims, 0, stream};
 
+    const auto lofar = rope_lofar_config();
     if (freq_factors == nullptr) {
         ggml_cuda_kernel_launch(rope_neox<forward, false, T, D>, launch_params,
             x, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims, pos, freq_scale, ext_factor,
-            attn_factor, corr_dims, theta_scale, freq_factors, row_indices, set_rows_stride);
+            attn_factor, corr_dims, theta_scale, freq_factors, row_indices, set_rows_stride, lofar);
     } else {
         ggml_cuda_kernel_launch(rope_neox<forward, true, T, D>, launch_params,
             x, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims, pos, freq_scale, ext_factor,
-            attn_factor, corr_dims, theta_scale, freq_factors, row_indices, set_rows_stride);
+            attn_factor, corr_dims, theta_scale, freq_factors, row_indices, set_rows_stride, lofar);
     }
 }
 
@@ -502,16 +571,17 @@ static void rope_multi_cuda(const T *            x,
 
     const float theta_scale = powf(freq_base, -2.0f / n_dims);
 
+    const auto lofar = rope_lofar_config();
     if (freq_factors == nullptr) {
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
         ggml_cuda_kernel_launch(rope_multi<forward, false, T, D>, launch_params,
             x, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims, pos, freq_scale, ext_factor,
-            attn_factor, corr_dims, theta_scale, freq_factors, sections, is_imrope, row_indices, set_rows_stride);
+            attn_factor, corr_dims, theta_scale, freq_factors, sections, is_imrope, row_indices, set_rows_stride, lofar);
     } else {
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
         ggml_cuda_kernel_launch(rope_multi<forward, true, T, D>, launch_params,
             x, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims, pos, freq_scale, ext_factor,
-            attn_factor, corr_dims, theta_scale, freq_factors, sections, is_imrope, row_indices, set_rows_stride);
+            attn_factor, corr_dims, theta_scale, freq_factors, sections, is_imrope, row_indices, set_rows_stride, lofar);
     }
 }
 
@@ -941,6 +1011,9 @@ bool ggml_cuda_op_rms_norm_mul_rope_multi_256(
     if (!GGML_CUDA_CC_IS_CDNA2(ggml_cuda_info().devices[ctx.device].cc)) {
         return false;
     }
+    if (rope_lofar_config().enabled) {
+        return false;
+    }
     const ggml_tensor * x = rms_norm_node->src[0];
     const ggml_tensor * w = (mul_node->src[0] == rms_norm_node) ? mul_node->src[1] : mul_node->src[0];
     const ggml_tensor * pos_t = rope_node->src[1];
@@ -1250,6 +1323,9 @@ bool ggml_cuda_op_norm_rope_set_rows_w32i(
         ggml_tensor *       set_rows_v) {
 #if defined(GGML_USE_HIP)
     if (!GGML_CUDA_CC_IS_CDNA2(ggml_cuda_info().devices[ctx.device].cc)) {
+        return false;
+    }
+    if (rope_lofar_config().enabled) {
         return false;
     }
     const ggml_tensor * x     = rms_norm_node->src[0];
