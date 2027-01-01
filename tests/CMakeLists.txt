@@ -135,6 +135,9 @@ function(llama_build_and_test source)
     llama_set_test_library_path(${TEST_TARGET} ${TEST_TARGET})
 endfunction()
 
+add_executable(test-krn-hip-fused-radix-topk-wave64 test-krn-hip-fused-radix-topk-wave64.cpp)
+llama_test(test-krn-hip-fused-radix-topk-wave64)
+
 option(LLAMA_GLM_DSA_ORACLE_TESTS "llama: build GLM DSA oracle scaffold tests" OFF)
 
 if (LLAMA_GLM_DSA_ORACLE_TESTS)

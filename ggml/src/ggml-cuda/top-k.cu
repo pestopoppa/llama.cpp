@@ -1,5 +1,6 @@
 #include "argsort.cuh"
 #include "top-k.cuh"
+#include "topk-radix-wave64.h"
 #include "qsa-indexer-fuse.cuh"
 #include "qsa-indexer-fuse-plan.h"
 
@@ -1220,27 +1221,10 @@ static void top_k_cand_w25c_cuda(ggml_cuda_pool & pool, const float * src, int *
 #endif
 
 
-#if defined(GGML_USE_HIP)
-static bool top_k_prefill_w29e_enabled() {
-    static const bool enabled = [] {
-        const char * s = getenv("GGML_HIP_TOPK_PREFILL_W29E");
-        return s == nullptr || atoi(s) != 0;
-    }();
-    return enabled;
-}
-
-static __device__ __forceinline__ float4 top_k_w29e_load(const float * x, const int i, const int n) {
-    if (i + 3 < n && ((uintptr_t) (x + i) & 15u) == 0) {
-        return *reinterpret_cast<const float4 *>(x + i);
-    }
-    return make_float4(i < n ? x[i] : 0.0f, i + 1 < n ? x[i + 1] : 0.0f,
-                      i + 2 < n ? x[i + 2] : 0.0f, i + 3 < n ? x[i + 3] : 0.0f);
-}
-
-// Each thread scans a contiguous slice; only the four wave totals need extra LDS.
-template <int SHIFT, int BITS>
+// Each thread scans a contiguous slice; only the wave totals need extra LDS.
+template <int SHIFT, int BITS, typename Count>
 static __device__ __forceinline__ void top_k_w29e_threshold(
-        int * hist, int * waves, uint32_t & prefix, int & remaining) {
+        Count * hist, int * waves, uint32_t & prefix, int & remaining) {
     constexpr int NT = 256;
     constexpr int WS = ggml_cuda_get_physical_warp_size();
     constexpr int NW = NT / WS;
@@ -1258,7 +1242,11 @@ static __device__ __forceinline__ void top_k_w29e_threshold(
     int suffix = count;
 #pragma unroll
     for (int off = 1; off < WS; off *= 2) {
+#if defined(GGML_USE_HIP)
         const int other = __shfl_down(suffix, off, WS);
+#else
+        const int other = __shfl_down_sync(0xffffffff, suffix, off, WS);
+#endif
         if (lane + off < WS) {
             suffix += other;
         }
@@ -1285,6 +1273,136 @@ static __device__ __forceinline__ void top_k_w29e_threshold(
         above += n;
     }
     __syncthreads();
+}
+
+// Start the first quad before column zero when the row is misaligned.
+static __device__ __forceinline__ float4 top_k_fused_load(const float * x, int64_t i, int n) {
+    if (i >= 0 && i + 3 < n) {
+        return *reinterpret_cast<const float4 *>(x + i);
+    }
+    return make_float4(i >= 0 && i < n ? x[i] : 0.0f,
+                       i + 1 >= 0 && i + 1 < n ? x[i + 1] : 0.0f,
+                       i + 2 >= 0 && i + 2 < n ? x[i + 2] : 0.0f,
+                       i + 3 >= 0 && i + 3 < n ? x[i + 3] : 0.0f);
+}
+
+template <int NT = 256>
+static __global__ void __launch_bounds__(NT) top_k_radix_fused_row_wave64(
+        const float * src, int * dst, int ncols, int k) {
+    static_assert(NT == 256, "threshold scan requires 256 threads");
+    constexpr int WS = ggml_cuda_get_physical_warp_size();
+    constexpr int NW = NT / WS;
+    __shared__ uint32_t s_hist[2048];
+    __shared__ int waves[NW];
+    __shared__ uint32_t prefix;
+    __shared__ int remaining;
+    const int t = threadIdx.x;
+    const float * x = src + (size_t) blockIdx.x * ncols;
+    int * y = dst + (size_t) blockIdx.x * k;
+    const int head = ((uintptr_t) x & 15u) / sizeof(float);
+    if (t == 0) {
+        prefix = 0;
+        remaining = k;
+    }
+    uint32_t mask = 0;
+    bool whole = false;
+    for (int pass = 0; pass < 3; ++pass) {
+        const int shift = topk_radix_shift(pass);
+        const int bins = topk_radix_mask(pass) + 1;
+        for (int b = t; b < bins; b += NT) {
+            s_hist[b] = 0;
+        }
+        __syncthreads();
+        const uint32_t selected = prefix;
+        for (int64_t i = 4 * t - head; i < ncols; i += 4 * NT) {
+            const float4 v = top_k_fused_load(x, i, ncols);
+            const uint32_t key[] = { top_k_radix_key(v.x), top_k_radix_key(v.y),
+                                     top_k_radix_key(v.z), top_k_radix_key(v.w) };
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (i + j >= 0 && i + j < ncols && (key[j] & mask) == selected) {
+                    atomicAdd(&s_hist[topk_radix_bin(key[j], pass)], 1u);
+                }
+            }
+        }
+        __syncthreads();
+        if (pass == 0) top_k_w29e_threshold<21, 11>(s_hist, waves, prefix, remaining);
+        if (pass == 1) top_k_w29e_threshold<10, 11>(s_hist, waves, prefix, remaining);
+        if (pass == 2) top_k_w29e_threshold< 0, 10>(s_hist, waves, prefix, remaining);
+        mask |= (uint32_t) (bins - 1) << shift;
+        whole = s_hist[topk_radix_bin(prefix, pass)] == (uint32_t) remaining;
+        __syncthreads(); // All waves must read the pivot before histogram reuse.
+        if (whole) {
+            break;
+        }
+    }
+
+    const uint32_t threshold = prefix;
+    const int ties = whole ? 0 : remaining;
+    int gt_cursor = 0;
+    int eq_cursor = 0;
+    // Each tile has at most 1024 columns, so both counts fit in separate 16-bit fields.
+    for (int64_t base = -head; base < ncols; base += 4 * NT) {
+        const int64_t i = base + 4 * t;
+        const float4 v = top_k_fused_load(x, i, ncols);
+        const uint32_t key[] = { top_k_radix_key(v.x), top_k_radix_key(v.y),
+                                 top_k_radix_key(v.z), top_k_radix_key(v.w) };
+        unsigned count = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (i + j >= 0 && i + j < ncols) {
+                count += key[j] > threshold || (whole && key[j] == threshold) ? 1u :
+                         key[j] == threshold ? 65536u : 0u;
+            }
+        }
+        const unsigned scan = warp_prefix_inclusive_sum<unsigned, WS>(count);
+        if (t % WS == WS - 1) {
+            waves[t / WS] = (int) scan;
+        }
+        __syncthreads();
+        unsigned before = scan - count;
+        unsigned total = 0;
+#pragma unroll
+        for (int w = 0; w < NW; ++w) {
+            if (w < t / WS) {
+                before += waves[w];
+            }
+            total += waves[w];
+        }
+        int gt = gt_cursor + (int) (before & 65535u);
+        int eq = eq_cursor + (int) (before >> 16);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (i + j < 0 || i + j >= ncols) {
+                continue;
+            }
+            if (key[j] > threshold || (whole && key[j] == threshold)) {
+                y[gt++] = (int) (i + j);
+            } else if (key[j] == threshold && eq < ties) {
+                y[k - ties + eq++] = (int) (i + j);
+            }
+        }
+        gt_cursor += (int) (total & 65535u);
+        eq_cursor += (int) (total >> 16);
+        __syncthreads();
+    }
+}
+
+#if defined(GGML_USE_HIP)
+static bool top_k_prefill_w29e_enabled() {
+    static const bool enabled = [] {
+        const char * s = getenv("GGML_HIP_TOPK_PREFILL_W29E");
+        return s == nullptr || atoi(s) != 0;
+    }();
+    return enabled;
+}
+
+static __device__ __forceinline__ float4 top_k_w29e_load(const float * x, const int i, const int n) {
+    if (i + 3 < n && ((uintptr_t) (x + i) & 15u) == 0) {
+        return *reinterpret_cast<const float4 *>(x + i);
+    }
+    return make_float4(i < n ? x[i] : 0.0f, i + 1 < n ? x[i + 1] : 0.0f,
+                      i + 2 < n ? x[i + 2] : 0.0f, i + 3 < n ? x[i + 3] : 0.0f);
 }
 
 static bool top_k_self_enabled(int64_t ncols, int64_t nrows, int64_t k) {
@@ -2004,6 +2122,12 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t    ncols = src0->ne[0];
     const int64_t    nrows = ggml_nrows(src0);
     const int64_t    k     = dst->ne[0];
+    if (ggml_hip_topk_radix_fused_enabled() && k > 0 && k <= ncols && ncols <= INT32_MAX &&
+        nrows > 0 && nrows <= INT32_MAX && ggml_is_contiguous(dst)) {
+        top_k_radix_fused_row_wave64<256><<<(unsigned) nrows, 256, 0, stream>>>(src0_d, dst_d, (int) ncols, (int) k);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     ggml_cuda_pool & pool  = ctx.pool();
 #ifdef CUB_TOP_K_AVAILABLE
     // TODO: Switch to `DeviceSegmentedTopK` for multi-row TopK once implemented
