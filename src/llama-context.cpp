@@ -1044,6 +1044,7 @@ void llama_context::sched_reserve() {
     gf_res_cache.clear();
     gf_sched_cache.clear();
     graph_cache_max_nodes = max_nodes;
+    graph_cache_slots = 1;
     if (const char * env = getenv("LLAMA_GRAPH_CACHE_SLOTS")) {
         const int v = atoi(env);
         graph_cache_slots = (uint32_t) std::max(1, std::min(4, v));
@@ -1056,6 +1057,18 @@ void llama_context::sched_reserve() {
         }
     }
 
+    // Recompute the slot count and sharing policy together on every reserve.
+    dflash_dual_arena = false;
+    {
+        const uint32_t n = llama_dflash_dual_arena_slots(model.arch == LLM_ARCH_DFLASH, getenv("LLAMA_DFLASH_DUAL_ARENA"),
+                graph_reuse_disable, cparams.pipeline_parallel, getenv("LLAMA_GRAPH_CACHE_SLOTS") != nullptr, backend_ptrs.size());
+        if (n > 1 && !mmap_eviction_enabled) {
+            graph_cache_slots = n;
+            dflash_dual_arena = true;
+            LLAMA_LOG_INFO("%s: DFlash dual arena (inject/draft) slots = %u, shared compute buffers [V15-DFLASH2-DUAL-ARENA-REUSE-1]\n", __func__, n);
+        }
+    }
+
     gf_res_catchup.reset();
     sched_catchup.reset();
 
@@ -1065,7 +1078,7 @@ void llama_context::sched_reserve() {
     // DF2-DRAFT-SHARED-COMPUTE-BUF-1: a child joins the parent's buffer pool before its worst-case reserve,
     // so the reserve grows the shared buffers once to max(parent, child)
     if (share_parent != nullptr) {
-        const bool ok = !cparams.pipeline_parallel && graph_cache_slots <= 1 && share_parent->sched &&
+        const bool ok = !cparams.pipeline_parallel && (graph_cache_slots <= 1 || dflash_dual_arena) && share_parent->sched &&
                         ggml_backend_sched_share_buffers(sched.get(), share_parent->sched.get());
         if (!ok) {
             LLAMA_LOG_WARN("%s: LLAMA_SHARE_COMPUTE_BUFFERS: cannot share with the parent context, using private buffers\n", __func__);
@@ -2406,13 +2419,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     bool cache_hit = false;
     // OPT-318 W67-04: remember the active-result probe verdict; valid only while res/gparams are unchanged
     int active_reuse_verdict = -1;
-    if (graph_cache_slots > 1 && !mmap_eviction_enabled && !graph_reuse_disable) {
+    // A pool grow invalidates every older graph. Check before probing its inputs.
+    bool share_stale = ggml_backend_sched_buffers_stale(sched.get());
+    const bool use_cache = graph_cache_slots > 1 && !mmap_eviction_enabled && !graph_reuse_disable && !share_stale;
+    if (use_cache) {
         active_reuse_verdict = res->can_reuse(gparams) ? 1 : 0;
     }
-    if (graph_cache_slots > 1 && !mmap_eviction_enabled && !(!graph_reuse_disable && active_reuse_verdict == 1)) {
+    if (use_cache && active_reuse_verdict == 0) {
         active_reuse_verdict = -1; // the cache branch may swap res/sched: discard the verdict
         for (size_t i = 0; i < gf_res_cache.size(); ++i) {
-            if (gf_res_cache[i]->can_reuse(gparams)) {
+            if (!ggml_backend_sched_buffers_stale(gf_sched_cache[i].get()) && gf_res_cache[i]->can_reuse(gparams)) {
                 // the hit becomes active, the previous graph + scheduler go to the front of the LRU
                 llm_graph_result_ptr   hit_res   = std::move(gf_res_cache[i]);
                 ggml_backend_sched_ptr hit_sched = std::move(gf_sched_cache[i]);
@@ -2420,6 +2436,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 gf_sched_cache.erase(gf_sched_cache.begin() + i);
                 gf_res_cache  .insert(gf_res_cache  .begin(), std::move(gf_res_prev));
                 gf_sched_cache.insert(gf_sched_cache.begin(), std::move(sched));
+                if (dflash_dual_arena) {
+                    // All slots use the same backends. Drain the outgoing slot once.
+                    ggml_backend_sched_synchronize(gf_sched_cache.front().get());
+                }
                 gf_res_prev = std::move(hit_res);
                 sched       = std::move(hit_sched);
                 cache_hit = true;
@@ -2443,11 +2463,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                     fresh_sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
                                 graph_cache_max_nodes, false, cparams.op_offload));
                     ggml_backend_sched_set_copy_callback(fresh_sched.get(), sched_copy_experts, this);
+                    if (dflash_dual_arena && !ggml_backend_sched_share_buffers(fresh_sched.get(), sched.get())) {
+                        LLAMA_LOG_WARN("%s: DFlash dual arena: cannot share buffers, using private ones\n", __func__);
+                    }
+                }
+                if (dflash_dual_arena) {
+                    // both arenas alias one pool and run on the same stream; drain before switching
+                    ggml_backend_sched_synchronize(sched.get());
                 }
                 gf_res_cache  .insert(gf_res_cache  .begin(), std::move(gf_res_prev));
                 gf_sched_cache.insert(gf_sched_cache.begin(), std::move(sched));
                 gf_res_prev = std::move(fresh_res);
                 sched       = std::move(fresh_sched);
+                share_stale = ggml_backend_sched_buffers_stale(sched.get());
             }
             n_graph_cache_miss++;
         }
@@ -2457,15 +2485,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         gparams.sched = sched.get(); // likewise for the active scheduler
     }
 
-    // DF2-DRAFT-SHARED-COMPUTE-BUF-1: a sharer grew (replaced) the shared buffers since this graph was allocated:
-    // its tensors point into freed memory, so can_reuse is overridden and the graph is rebuilt + re-allocated
-    const bool share_stale = sched && ggml_backend_sched_buffers_stale(sched.get());
-    if (share_stale) {
+    if (share_stale && res->has_inputs()) {
         n_share_stale_rebuilds++;
     }
 
     bool reused = true;
-    if (cache_hit && !share_stale) {
+    if (cache_hit) {
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
         n_graph_cache_hits++;
     } else if (!share_stale && !graph_reuse_disable &&
@@ -2514,6 +2539,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ggml_backend_sched_set_eval_callback(sched.get(), llama_mmap_eviction_callback, this);
         }
 
+        // Split only once. alloc_graph reserves fresh/stale pools from that split.
+        // A separate reserve rewrites src edges to copies destroyed by the next split.
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
@@ -6114,7 +6141,7 @@ bool llama_context::attach_shared_compute_buffers(llama_context * parent) {
     if (!llama_share_compute_buffers_env() || parent == nullptr || parent == this ||
             share_parent || share_child || parent->share_parent || parent->share_child ||
             cparams.pipeline_parallel || parent->cparams.pipeline_parallel ||
-            graph_cache_slots > 1 || parent->graph_cache_slots > 1 || !parent->sched || sched_catchup || parent->sched_catchup) {
+            (graph_cache_slots > 1 && !dflash_dual_arena) || (parent->graph_cache_slots > 1 && !parent->dflash_dual_arena) || !parent->sched || sched_catchup || parent->sched_catchup) {
         return false;
     }
     // no deferred reads may survive into the shared buffers
