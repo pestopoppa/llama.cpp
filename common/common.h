@@ -542,6 +542,11 @@ struct common_params {
     int32_t n_print               =    -1; // print token count every n tokens (-1 = disabled)
     float   rope_freq_base        =  0.0f; // RoPE base frequency
     float   rope_freq_scale       =  0.0f; // RoPE frequency scaling factor
+    int32_t rope_lofar_near          = 0;
+    int32_t rope_lofar_sink          = 128;
+    float   rope_lofar_far_keep_frac = 0.45f;
+    float   rope_lofar_cal_c         = 0.5f;
+    float   rope_lofar_cal_delta     = 0.0f;
     float   yarn_ext_factor       = -1.0f; // YaRN extrapolation mix factor
     float   yarn_attn_factor      = -1.0f; // YaRN magnitude scaling factor
     float   yarn_beta_fast        = -1.0f; // YaRN low correction dim
