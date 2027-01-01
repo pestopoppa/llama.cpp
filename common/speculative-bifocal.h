@@ -50,6 +50,14 @@ struct common_bifocal_anchor_residual {
 
     static common_bifocal_anchor_residual load_gguf(const std::string & path);
 
+    struct slot_cache {
+        int refresh = -1;
+        std::vector<float> k, v;
+    };
+
+    std::vector<int> select_slots(const float * recent, const float * keys, int refresh) const;
+    bool prepare(llama_context * ctx, llama_seq_id seq, int length, slot_cache & cache, float * out) const;
+
     // One sequence, contiguous [tokens, heads, head_dim] inputs and [tokens, hidden] output.
     void apply_residual(const float * q, int n_tokens, const float * near_k, int n_near,
                         const float * far_k, const float * far_v, int n_far, float * out_hidden) const;

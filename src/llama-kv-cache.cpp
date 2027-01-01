@@ -4700,6 +4700,118 @@ size_t llama_kv_cache::chunk_read_layer_k_f32(llama_seq_id seq_id, llama_pos p0,
     return needed;
 }
 
+size_t llama_kv_cache::read_layer_f32(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t il,
+        float * k_out, float * v_out, size_t capacity) const {
+    if (tail_len || head_major || seq_id < 0 || (size_t) seq_id >= seq_to_stream.size() || p0 < 0 || p1 <= p0) {
+        return 0;
+    }
+    const kv_layer * lay = nullptr;
+    for (const auto & layer : layers) {
+        if (layer.il == il) { lay = &layer; break; }
+    }
+    if (!lay || (k_out && !lay->k) || (v_out && !lay->v)) {
+        return 0;
+    }
+    const uint32_t strm  = seq_to_stream[seq_id];
+    const auto &   cells = v_cells[strm];
+    const size_t   n_pos = (size_t) (p1 - p0);
+    const size_t   wk    = hparams.n_embd_k_gqa(il);
+    const size_t   wv    = hparams.n_embd_v_gqa(il);
+    if (n_pos > cells.size() || wk == 0 || wk != wv) {
+        return 0;
+    }
+    const size_t needed = n_pos*wk;
+    if ((k_out || v_out) && capacity < needed) {
+        return 0;
+    }
+    if (!k_out && !v_out) {
+        return needed;
+    }
+    std::vector<int64_t> idx(n_pos, -1);
+    for (uint32_t i = 0; i < cells.size(); ++i) {
+        if (!cells.is_empty(i) && cells.seq_has(i, seq_id) && cells.pos_in(i, p0, p1)) {
+            const size_t k = (size_t) (cells.pos_get(i) - p0);
+            if (idx[k] >= 0) return 0;
+            idx[k] = i;
+        }
+    }
+    for (const int64_t i : idx) {
+        if (i < 0) return 0;
+    }
+    auto to_f32 = [](ggml_type t, const void * src, float * dst, size_t n) {
+        if (t == GGML_TYPE_F32) {
+            memcpy(dst, src, n*sizeof(float));
+        } else if (t == GGML_TYPE_F16) {
+            ggml_fp16_to_fp32_row((const ggml_fp16_t *) src, dst, (int64_t) n);
+        } else if (t == GGML_TYPE_BF16) {
+            ggml_bf16_to_fp32_row((const ggml_bf16_t *) src, dst, (int64_t) n);
+        } else {
+            const auto * tt = ggml_get_type_traits(t);
+            GGML_ASSERT(tt && tt->to_float);
+            tt->to_float(src, dst, (int64_t) n);
+        }
+    };
+    // Copy only the occupied cell span [lo, hi] once (one transfer per tensor or per transposed column).
+    const int64_t lo = *std::min_element(idx.begin(), idx.end());
+    const int64_t hi = *std::max_element(idx.begin(), idx.end());
+    const size_t  span = (size_t) (hi - lo + 1);
+    auto gather = [&](const ggml_tensor * t, bool trans, size_t width, float * out) {
+        if (!trans) {
+            const size_t row = ggml_row_size(t->type, width);
+            std::vector<uint8_t> buf(span*row);
+            ggml_backend_tensor_get(t, buf.data(), (size_t) lo*row, buf.size());
+            for (size_t p = 0; p < n_pos; ++p) {
+                to_f32(t->type, buf.data() + (size_t) (idx[p] - lo)*row, out + p*width, width);
+            }
+        } else {
+            const size_t el = ggml_type_size(t->type);
+            std::vector<uint8_t> buf(span*el);
+            for (size_t j = 0; j < width; ++j) {
+                ggml_backend_tensor_get(t, buf.data(), ((size_t) lo + j*cells.size())*el, buf.size());
+                for (size_t p = 0; p < n_pos; ++p) {
+                    to_f32(t->type, buf.data() + (size_t) (idx[p] - lo)*el, out + p*width + j, 1);
+                }
+            }
+        }
+    };
+    // A normalized Hadamard rotation is its own inverse.
+    auto unrotate = [&](float * data, size_t block) {
+        const float scale = 1.0f / sqrtf(float(block));
+        for (size_t i = 0; i < needed; i += block) {
+            for (size_t step = 1; step < block; step *= 2) {
+                for (size_t j = i; j < i + block; j += 2 * step) {
+                    for (size_t k = j; k < j + step; ++k) {
+                        const float x = data[k], y = data[k + step];
+                        data[k] = x + y;
+                        data[k + step] = x - y;
+                    }
+                }
+            }
+            for (size_t j = i; j < i + block; ++j) {
+                data[j] *= scale;
+            }
+        }
+    };
+    if (k_out) {
+        gather(lay->k_stream[strm], false, wk, k_out);
+        if (attn_rot_k) {
+            size_t block = 64;
+            while (n_embd_head_k_all % (2 * block) == 0) {
+                block *= 2;
+            }
+            unrotate(k_out, block);
+        }
+    }
+    if (v_out) {
+        if (v_trans && ggml_blck_size(lay->v->type) != 1) return 0;
+        gather(lay->v_stream[strm], v_trans, wv, v_out);
+        if (attn_rot_v) {
+            unrotate(v_out, 64);
+        }
+    }
+    return needed;
+}
+
 size_t llama_kv_cache::chunk_read_f32(llama_seq_id seq_id, llama_pos p0, llama_pos p1, float * k_out, float * v_out, size_t * n_v_out) const {
     if (!chunk_supported() || seq_id < 0 || (size_t) seq_id >= seq_to_stream.size() || p0 < 0 || p1 <= p0) {
         return 0;

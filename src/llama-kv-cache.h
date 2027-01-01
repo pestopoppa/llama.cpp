@@ -468,6 +468,12 @@ public:
     // Diagnostic, exact layer identity and caller capacity; 0 on missing layer/range/insufficient capacity.
     size_t chunk_read_layer_k_f32(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t il, float * out, size_t capacity) const;
 
+    // V15-BIFOCAL M1: K and V of ONE layer for seq_id positions [p0, p1) as f32, position-major [pos][n_embd_{k,v}_gqa].
+    // Reads only that layer (no chunk-KV restrictions besides a standard row layout). Returns the number of K floats
+    // (0 on refusal, a missing position or insufficient capacity); null outputs only count. capacity is per output.
+    size_t read_layer_f32(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t il,
+                          float * k_out, float * v_out, size_t capacity) const;
+
     // startup self-check of the K re-rotation: rotate random K by +d then -d through the same graph the shift uses, for
     // every distinct rope configuration of the model. nmse_out = worst NMSE over configurations (f64 accumulation).
     bool chunk_rope_selfcheck(llama_context * lctx, llama_pos delta, double * nmse_out);

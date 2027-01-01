@@ -174,6 +174,25 @@ public:
     const int64_t n_embd = 0;
 };
 
+// V15-BIFOCAL-FARSLOT-CROSSATTN-M1-1: per-token copy of a per-sequence residual row, [n_embd, n_tokens].
+// src is the context-owned host array [n_embd, n_seq_max]; rows of sequences without a residual are zero.
+class llm_graph_input_dflash_bifocal_res : public llm_graph_input_i {
+public:
+    llm_graph_input_dflash_bifocal_res(const float * src, int64_t n_embd, uint32_t n_seq) :
+        src(src), n_embd(n_embd), n_seq(n_seq) {}
+    virtual ~llm_graph_input_dflash_bifocal_res() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * res = nullptr; // F32 [n_embd, n_tokens]
+
+    const float *  src;
+    const int64_t  n_embd;
+    const uint32_t n_seq;
+};
+
 class llm_graph_input_pos : public llm_graph_input_i {
 public:
     llm_graph_input_pos(uint32_t n_pos_per_embd) : n_pos_per_embd(n_pos_per_embd) {}

@@ -317,3 +317,78 @@ void common_bifocal_anchor_residual::apply_residual(const float * q, int n_token
         }
     }
 }
+
+std::vector<int> common_bifocal_anchor_residual::select_slots(const float * recent, const float * keys, int refresh) const {
+    const int far_end = refresh - near_window;
+    if (far_end <= 0) {
+        return {};
+    }
+    const size_t kv = size_t(n_kv_heads) * head_dim;
+    const int count = std::min(refresh_stride, refresh);
+    std::vector<float> mass(far_end), scores(refresh);
+    for (int a = 0; a < count; ++a) {
+        const int end = refresh - count + a + 1;
+        for (int h = 0; h < n_kv_heads * group; ++h) {
+            const float * q = recent + (size_t(a) * n_kv_heads * group + h) * head_dim;
+            for (int t = 0; t < end; ++t) {
+                const float * k = keys + t * kv + (h / group) * head_dim;
+                scores[t] = attention_scale * std::inner_product(q, q + head_dim, k, 0.0f);
+            }
+            const float peak = *std::max_element(scores.begin(), scores.begin() + end);
+            double sum = 0;
+            for (int t = 0; t < end; ++t) {
+                sum += scores[t] = std::exp(scores[t] - peak);
+            }
+            for (int t = 0; t < std::min(end, far_end); ++t) {
+                mass[t] += scores[t] / sum;
+            }
+        }
+    }
+    std::vector<int> slots(far_end);
+    std::iota(slots.begin(), slots.end(), 0);
+    const int n = std::min(far_end, far_slots);
+    std::partial_sort(slots.begin(), slots.begin() + n, slots.end(), [&](int a, int b) {
+        return mass[a] > mass[b] || (mass[a] == mass[b] && a < b);
+    });
+    slots.resize(n);
+    std::sort(slots.begin(), slots.end());
+    return slots;
+}
+
+bool common_bifocal_anchor_residual::prepare(llama_context * ctx, llama_seq_id seq, int length,
+        slot_cache & cache, float * out) const {
+    const int refresh = length - length % refresh_stride;
+    if (refresh <= near_window) {
+        cache = {};
+        std::fill_n(out, hidden, 0.0f);
+        return false;
+    }
+    const size_t kv = size_t(n_kv_heads) * head_dim;
+    const size_t width = kv * group;
+    const int first = std::max(0, refresh - refresh_stride);
+    const bool update = cache.refresh != refresh;
+    const int start = update ? 0 : length - near_window;
+    const int q_start = update ? first : length - 1;
+    std::vector<float> q((length - q_start) * width), k((length - start) * kv);
+    if (!llama_bifocal_read_q(ctx, seq, q_start, length, q.data(), q.size()) ||
+        !llama_bifocal_read_kv(ctx, seq, start, length, k.data(), nullptr, k.size())) {
+        return false;
+    }
+    if (update) {
+        const auto slots = select_slots(q.data(), k.data(), refresh);
+        std::vector<float> v((refresh - near_window) * kv);
+        if (!llama_bifocal_read_kv(ctx, seq, 0, refresh - near_window, nullptr, v.data(), v.size())) {
+            return false;
+        }
+        cache.k.resize(slots.size() * kv);
+        cache.v.resize(slots.size() * kv);
+        for (size_t i = 0; i < slots.size(); ++i) {
+            std::copy_n(k.data() + slots[i] * kv, kv, cache.k.data() + i * kv);
+            std::copy_n(v.data() + slots[i] * kv, kv, cache.v.data() + i * kv);
+        }
+        cache.refresh = refresh;
+    }
+    apply_residual(q.data() + q.size() - width, 1, k.data() + k.size() - near_window * kv, near_window,
+            cache.k.data(), cache.v.data(), int(cache.k.size() / kv), out);
+    return true;
+}

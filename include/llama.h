@@ -1257,6 +1257,18 @@ extern "C" {
     // Refused (false) with pipeline parallelism, LLAMA_GRAPH_CACHE_SLOTS>1 or mismatched buffer types.
     LLAMA_API bool llama_attach_shared_compute_buffers(struct llama_context * child, struct llama_context * parent);
 
+    // Retain recent post-RoPE Q rows on the target. A negative layer disables capture.
+    LLAMA_API bool llama_bifocal_capture(struct llama_context * ctx, int32_t layer, uint32_t history,
+            uint32_t heads, uint32_t kv_heads, uint32_t head_dim);
+    // Position-major F32 rows in [p0, p1). Capacity is in floats per output. Missing rows return false.
+    LLAMA_API bool llama_bifocal_read_q(struct llama_context * ctx, llama_seq_id seq, llama_pos p0, llama_pos p1,
+            float * q, size_t capacity);
+    LLAMA_API bool llama_bifocal_read_kv(struct llama_context * ctx, llama_seq_id seq, llama_pos p0, llama_pos p1,
+            float * k, float * v, size_t capacity);
+    // Copy one post-norm residual per sequence ID, broadcast across its draft block. NULL clears all rows.
+    LLAMA_API bool llama_set_dflash_bifocal_residual(struct llama_context * ctx, const float * rows,
+            uint32_t n_seq, uint32_t n_embd);
+
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
     // in the order they have appeared in the batch.

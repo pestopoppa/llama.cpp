@@ -1572,6 +1572,16 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
     cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
     cb(cur, "result_norm", -1);
 
+    if (is_block && cparams.dflash_bifocal_res) {
+        auto inp = std::make_unique<llm_graph_input_dflash_bifocal_res>(
+                cparams.dflash_bifocal_res, n_embd, cparams.n_seq_max);
+        inp->res = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_set_input(inp->res);
+        ggml_set_name(inp->res, "inp_bifocal_res");
+        cur = ggml_add(ctx0, cur, inp->res);
+        res->add_input(std::move(inp));
+    }
+
     res->t_embd = cur;
 
     // lm_head from the target model (shared via ctx_other)
