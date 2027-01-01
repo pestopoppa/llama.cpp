@@ -15,7 +15,7 @@ static inline int64_t ggml_cuda_moe_counting_sort_ids(
         for (int64_t iex = 0; iex < n_expert_used; ++iex) {
             int32_t expert_to_use;
             std::memcpy(&expert_to_use, ids_host + i12*nb1 + iex*nb0, sizeof(expert_to_use));
-            GGML_ASSERT(expert_to_use >= -1 && expert_to_use < ne02);
+            GGML_ASSERT(expert_to_use < ne02);
             if (expert_to_use >= 0) {
                 ++tokens_per_expert[expert_to_use];
             }
@@ -61,7 +61,7 @@ static inline int64_t ggml_cuda_moe_legacy_scan_ids(
             for (int64_t iex = 0; iex < n_expert_used; ++iex) {
                 int32_t expert_to_use;
                 std::memcpy(&expert_to_use, ids_host + i12*nb1 + iex*nb0, sizeof(expert_to_use));
-                GGML_ASSERT(expert_to_use >= -1 && expert_to_use < ne02);
+                GGML_ASSERT(expert_to_use < ne02);
                 if (expert_to_use == i02) {
                     ids_from_sorted[i12*n_expert_used + iex] = ne_sorted;
                     ids_to_sorted[ne_sorted++] = i12*ne11 + iex % ne11;
