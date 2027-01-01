@@ -12,19 +12,240 @@
 //                             existing pinned, new unpinned -> no new copy (the pinned one already holds the state)
 //   2. supersede    [#28302]  every UNPINNED checkpoint with the new n_tokens is replaced by the new one
 //                             (a pinned checkpoint is never discarded or overwritten by an unpinned insert)
-//   3. thinning     [#34101]  reverse scan: keep current-task, pinned [KPF-15], oldest (PFXC-A2 shared-prefix
-//                             anchor), snapslot [KPF-64] and the last min_step tokens; older ones keep at most the
-//                             newest checkpoint of every min_step span
-//   4. capacity               evict the oldest unpinned non-anchor checkpoint until there is room (PFXC-A2 / KPF-15)
+//   3. thinning     [#36375]  walk forward from the last retained checkpoint. Preserve branch points,
+//                             current-task checkpoints, recent checkpoints, and pinned/snapslot states.
+//   4. capacity               prefer evicting close checkpoints, preserving pinned states and end anchors.
 //
 // Restore selection [#25592]: a hybrid/recurrent ("exact") checkpoint holds a state that is valid only at its
 // saved position. It is usable only when all of its tokens are a prefix of the new prompt and at least one token is
 // left to process; it is never used to stand for an earlier position (no trimming of a later recurrent state, the
 // #24797 approach is rejected). Non-exact (attention/SWA) keeps the legacy range rule unchanged.
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+
+struct server_checkpoint_candidate {
+    int64_t n_tokens = 0;
+    int id_task = -1;
+    bool is_user = false;
+    bool keep_for_spacing = false;
+    bool required = false;
+};
+
+// Candidates are ordered by token count. Returns retained indices in that same order.
+// Required checkpoints can exceed capacity. Based on upstream llama.cpp PR #36375.
+inline std::vector<size_t> server_checkpoint_select(
+        const std::vector<server_checkpoint_candidate> & candidates,
+        int32_t max_checkpoints,
+        int64_t min_step,
+        bool preserve_tail,
+        size_t * n_evicted = nullptr) {
+    if (n_evicted) {
+        *n_evicted = 0;
+    }
+    if (candidates.empty() || max_checkpoints <= 0) {
+        return {};
+    }
+
+    const size_t n_candidates = candidates.size();
+    std::vector<bool> anchor(n_candidates, false);
+    size_t latest_user = n_candidates;
+
+    for (size_t i = 0; i < n_candidates; ++i) {
+        if (candidates[i].is_user) {
+            latest_user = i;
+        }
+    }
+
+    anchor[0] = true;
+    anchor[n_candidates - 1] = true;
+    if (latest_user < n_candidates) {
+        anchor[latest_user] = true;
+    }
+    if (preserve_tail && n_candidates > 1 &&
+        (candidates[n_candidates - 2].id_task == candidates[n_candidates - 1].id_task ||
+         candidates[n_candidates - 2].id_task == -1) &&
+        candidates[n_candidates - 1].n_tokens - candidates[n_candidates - 2].n_tokens < min_step) {
+        anchor[n_candidates - 2] = true;
+    }
+
+    const int64_t span = candidates.back().n_tokens - candidates.front().n_tokens;
+    const auto required = [&](size_t i) { return candidates[i].required; };
+    const size_t capacity = (size_t) max_checkpoints;
+    std::vector<size_t> selected;
+    if (span < min_step && n_candidates > capacity) {
+        std::vector<bool> chosen(n_candidates, false);
+        const auto add = [&](size_t i) {
+            if (!chosen[i] && (selected.size() < capacity || required(i) || (capacity > 1 && i == n_candidates - 1))) {
+                chosen[i] = true;
+                selected.push_back(i);
+            }
+        };
+        if (capacity > 1) {
+            add(0);
+        }
+        for (size_t i = 0; i < n_candidates; ++i) {
+            if (required(i)) {
+                add(i);
+            }
+        }
+        if (capacity > 1 || selected.empty()) {
+            add(n_candidates - 1);
+        }
+        for (size_t i = 1; i + 1 < n_candidates; ++i) {
+            if (anchor[i]) {
+                add(i);
+            }
+        }
+        for (size_t k = 1; k + 1 < capacity && selected.size() < capacity; ++k) {
+            const int64_t target = candidates.front().n_tokens + span * (int64_t) k / (max_checkpoints - 1);
+            size_t best = n_candidates;
+            int64_t best_distance = 0;
+            for (size_t i = 0; i < n_candidates; ++i) {
+                if (chosen[i]) {
+                    continue;
+                }
+                const int64_t distance = candidates[i].n_tokens > target
+                    ? candidates[i].n_tokens - target
+                    : target - candidates[i].n_tokens;
+                if (best == n_candidates || distance < best_distance ||
+                    (distance == best_distance && candidates[i].is_user && !candidates[best].is_user)) {
+                    best = i;
+                    best_distance = distance;
+                }
+            }
+            add(best);
+        }
+        std::sort(selected.begin(), selected.end());
+        if (n_evicted) {
+            *n_evicted = n_candidates - selected.size();
+        }
+        return selected;
+    }
+
+    if (span < min_step) {
+        for (size_t i = 0; i < n_candidates; ++i) {
+            selected.push_back(i);
+        }
+        return selected;
+    }
+
+    {
+        const auto select_spaced = [&]() {
+            std::vector<size_t> result;
+            result.push_back(0);
+            for (size_t i = 1; i + 1 < n_candidates; ++i) {
+                if (anchor[i] || candidates[i].keep_for_spacing || required(i)) {
+                    result.push_back(i);
+                    continue;
+                }
+
+                const size_t last = result.back();
+                const int64_t gap = candidates[i].n_tokens - candidates[last].n_tokens;
+                if (gap >= min_step) {
+                    result.push_back(i);
+                } else if (candidates[i].is_user && !candidates[last].is_user &&
+                           !anchor[last] && !candidates[last].keep_for_spacing && !required(last)) {
+                    result.back() = i;
+                }
+            }
+            if (n_candidates > 1) {
+                result.push_back(n_candidates - 1);
+            }
+            return result;
+        };
+
+        selected = select_spaced();
+        const bool needs_coverage = selected.size() < 3 ||
+            (n_candidates > (size_t) max_checkpoints && selected.size() == 3);
+        if (min_step > 0 && needs_coverage && max_checkpoints >= 3 &&
+            std::count(anchor.begin(), anchor.end(), true) < max_checkpoints && n_candidates > 2) {
+            const int64_t midpoint = candidates.front().n_tokens + span / 2;
+            size_t best = n_candidates;
+            int64_t best_distance = 0;
+            for (size_t i = 1; i + 1 < n_candidates; ++i) {
+                if (anchor[i] || candidates[i].keep_for_spacing || required(i)) {
+                    continue;
+                }
+                const int64_t distance = candidates[i].n_tokens > midpoint
+                    ? candidates[i].n_tokens - midpoint
+                    : midpoint - candidates[i].n_tokens;
+                if (best == n_candidates || distance < best_distance) {
+                    best = i;
+                    best_distance = distance;
+                }
+            }
+            if (best != n_candidates) {
+                anchor[best] = true;
+                selected = select_spaced();
+            }
+        }
+    }
+
+    auto evict = [&]() {
+        size_t victim = selected.size();
+        size_t victim_checkpoint = 0;
+        int64_t victim_gap = 0;
+
+        for (size_t j = 1; j < selected.size(); ++j) {
+            const size_t left = selected[j - 1];
+            const size_t right = selected[j];
+            const int64_t gap = candidates[right].n_tokens - candidates[left].n_tokens;
+            for (int endpoint = 0; endpoint < 2; ++endpoint) {
+                const size_t candidate = endpoint == 0 ? left : right;
+                const size_t other = endpoint == 0 ? right : left;
+                if (anchor[candidate] || required(candidate) || (candidates[candidate].is_user && !candidates[other].is_user)) {
+                    continue;
+                }
+                if (victim == selected.size() ||
+                    candidates[candidate].is_user < candidates[victim_checkpoint].is_user ||
+                    (candidates[candidate].is_user == candidates[victim_checkpoint].is_user && gap < victim_gap)) {
+                    victim = j - 1 + (size_t) endpoint;
+                    victim_checkpoint = candidate;
+                    victim_gap = gap;
+                }
+            }
+        }
+
+        if (victim == selected.size()) {
+            for (size_t j = 0; j < selected.size(); ++j) {
+                const size_t candidate = selected[j];
+                if (anchor[candidate] || required(candidate)) {
+                    continue;
+                }
+                if (victim == selected.size() || candidates[candidate].is_user < candidates[victim_checkpoint].is_user) {
+                    victim = j;
+                    victim_checkpoint = candidate;
+                }
+            }
+        }
+
+        if (victim == selected.size()) {
+            return false;
+        }
+        selected.erase(selected.begin() + victim);
+        return true;
+    };
+
+    while (selected.size() > (size_t) max_checkpoints) {
+        if (!evict()) {
+            const auto victim = std::find_if(selected.begin(), selected.end(), [&](size_t i) {
+                return !required(i) && (max_checkpoints == 1 || i != 0) && i != n_candidates - 1;
+            });
+            if (victim == selected.end()) {
+                break;
+            }
+            selected.erase(victim);
+        }
+        if (n_evicted) {
+            ++*n_evicted;
+        }
+    }
+
+    return selected;
+}
 
 struct server_ckpt_meta {
     int64_t n_tokens = 0;
@@ -33,6 +254,7 @@ struct server_ckpt_meta {
     int     id_task  = -1;
     bool    pinned   = false; // [KPF-15]
     bool    snapslot = false; // [KPF-64] n-4 checkpoint copied from rollback snapshot slot 4
+    bool    is_user  = false;
 };
 
 enum server_ckpt_action {
@@ -47,7 +269,7 @@ struct server_ckpt_plan {
     bool insert_front = false; // replacing the shared-prefix anchor keeps it at the front
     std::vector<size_t> erase; // original indices, ascending
     size_t n_superseded = 0;   // #28302
-    size_t n_thinned    = 0;   // #34101
+    size_t n_thinned    = 0;   // #36375
     size_t n_evicted    = 0;   // capacity
 };
 
@@ -56,6 +278,8 @@ struct server_ckpt_new {
     int32_t pos_max  = 0;
     int     id_task  = -1;
     bool    pinned   = false;
+    bool    is_user  = false;
+    bool    preserve_tail = false;
 };
 
 // hybrid/recurrent memory: the state is valid only at its exact final position
@@ -96,78 +320,52 @@ inline server_ckpt_plan server_ckpt_plan_create(
         }
     }
 
-    // working list: original indices still alive
-    std::vector<size_t> live(ckpts.size());
-    for (size_t i = 0; i < ckpts.size(); ++i) {
-        live[i] = i;
-    }
+    std::vector<size_t> indices;
+    indices.reserve(ckpts.size() + 1);
     std::vector<bool> erased(ckpts.size(), false);
 
     // 2. supersede unpinned same-n_tokens [#28302]
-    for (size_t k = 0; k < live.size(); ) {
-        const auto & c = ckpts[live[k]];
+    for (size_t i = 0; i < ckpts.size(); ++i) {
+        const auto & c = ckpts[i];
         if (!c.pinned && c.n_tokens == nw.n_tokens) {
-            if (live[k] == 0) {
-                plan.insert_front = true;
-            }
-            erased[live[k]] = true;
-            live.erase(live.begin() + k);
+            plan.insert_front = plan.insert_front || i == 0;
+            erased[i] = true;
             plan.n_superseded++;
-            continue;
-        }
-        ++k;
-    }
-
-    // 3. reverse-scan thinning [#34101]
-    {
-        int64_t next = nw.n_tokens;
-        for (size_t k = live.size(); k-- > 0; ) {
-            const auto & c = ckpts[live[k]];
-            const bool keep =
-                c.id_task == nw.id_task ||
-                c.pinned ||
-                c.snapslot ||
-                (k == 0 && !plan.insert_front) ||
-                c.n_tokens + min_step >= nw.n_tokens ||
-                c.n_tokens + min_step <= next;
-            if (!keep) {
-                erased[live[k]] = true;
-                live.erase(live.begin() + k);
-                plan.n_thinned++;
-                continue;
-            }
-            next = c.n_tokens;
+        } else {
+            indices.push_back(i);
         }
     }
 
-    // 4. capacity: oldest unpinned, never the PFXC-A2 anchor (index 0) while n_max > 1
-    while (n_max >= 0 && live.size() >= (size_t) n_max) {
-        size_t v = live.size();
-        for (size_t k = 0; k < live.size(); ++k) {
-            if (!ckpts[live[k]].pinned) {
-                v = k;
-                break;
-            }
+    // 3. forward spacing and capacity, with the pending checkpoint included.
+    const size_t pending = ckpts.size();
+    indices.insert(plan.insert_front ? indices.begin() : indices.end(), pending);
+    const auto tokens = [&](size_t i) { return i == pending ? nw.n_tokens : ckpts[i].n_tokens; };
+    std::stable_sort(indices.begin(), indices.end(), [&](size_t a, size_t b) { return tokens(a) < tokens(b); });
+
+    std::vector<server_checkpoint_candidate> candidates;
+    candidates.reserve(indices.size());
+    for (const size_t i : indices) {
+        if (i == pending) {
+            candidates.push_back({ nw.n_tokens, nw.id_task, nw.is_user, true, true });
+        } else {
+            const auto & c = ckpts[i];
+            const bool recent = nw.n_tokens - c.n_tokens <= min_step;
+            const bool keep_for_spacing = c.id_task == nw.id_task || c.snapslot || c.is_user || recent;
+            candidates.push_back({ c.n_tokens, c.id_task, c.is_user, keep_for_spacing, c.pinned });
         }
-        if (v == live.size()) {
-            break; // only pinned left: bounded by the requests' checkpoint_at
+    }
+
+    // The pending checkpoint is required even if capacity is one.
+    const int32_t capacity = n_max < 0 ? INT32_MAX : std::max(1, n_max);
+    const auto selected = server_checkpoint_select(candidates, capacity, min_step, nw.preserve_tail, &plan.n_evicted);
+    plan.n_thinned = candidates.size() - selected.size() - plan.n_evicted;
+    size_t kept = 0;
+    for (size_t j = 0; j < indices.size(); ++j) {
+        if (kept < selected.size() && selected[kept] == j) {
+            ++kept;
+        } else {
+            erased[indices[j]] = true;
         }
-        if (v == 0 && live.size() > 1 && n_max > 1 && !plan.insert_front) {
-            size_t w = live.size();
-            for (size_t k = 1; k < live.size(); ++k) {
-                if (!ckpts[live[k]].pinned) {
-                    w = k;
-                    break;
-                }
-            }
-            if (w == live.size()) {
-                break; // all non-anchor checkpoints are pinned: keep the anchor
-            }
-            v = w;
-        }
-        erased[live[v]] = true;
-        live.erase(live.begin() + v);
-        plan.n_evicted++;
     }
 
     for (size_t i = 0; i < ckpts.size(); ++i) {
