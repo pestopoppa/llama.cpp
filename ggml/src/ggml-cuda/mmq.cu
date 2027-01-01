@@ -225,16 +225,16 @@ static __device__ __forceinline__ void w32w_fetch_x(
     const int wave = threadIdx.y;
     const char * base = x + (c.e*stride_expert + int64_t(c.it)*W32W_I*stride_row + c.kb)*int64_t(sizeof(block_q8_0));
 
-    const int64_t row_bytes = stride_row*sizeof(block_q8_0);
-    const int64_t off_qs = (wave*4 + lane/16)*row_bytes + ((lane % 16)/2)*sizeof(block_q8_0) + sizeof(ggml_half) + (lane % 2)*16;
-    const int64_t off_d  = (wave*8 + lane/ 8)*row_bytes +  (lane %  8)   *sizeof(block_q8_0);
+    const uint32_t row_bytes = stride_row*sizeof(block_q8_0);
+    const uint32_t off_qs = (wave*4 + lane/16)*row_bytes + ((lane % 16)/2)*sizeof(block_q8_0) + sizeof(ggml_half) + (lane % 2)*16;
+    const uint32_t off_d  = (wave*8 + lane/ 8)*row_bytes +  (lane %  8)   *sizeof(block_q8_0);
 #pragma unroll
     for (int n = 0; n < W32W_I/32; ++n) {
-        r.qs[n] = *(const w32w_i4_a2 *) (base + n*32*row_bytes + off_qs);
+        r.qs[n] = *(const w32w_i4_a2 *) (base + n*32*int64_t(row_bytes) + off_qs);
     }
 #pragma unroll
     for (int n = 0; n < W32W_I/64; ++n) {
-        r.d[n] = *(const uint16_t *) (base + n*64*row_bytes + off_d);
+        r.d[n] = *(const uint16_t *) (base + n*64*int64_t(row_bytes) + off_d);
     }
     r.id = ids_dst[c.col_low + int64_t(c.jt)*W32W_J + lane]; // ids_dst is padded by J - 1
 }
@@ -521,8 +521,7 @@ typedef float w33j_f2 __attribute__((ext_vector_type(2)));
 // Byte offsets of a thread, computed once. Everything else that depends on the thread is not kept in the main loop: it has
 // to fit into 128 VGPRs.
 struct w33j_offsets {
-    int64_t  x, dx;
-    uint32_t y, aux;                   // global memory
+    uint32_t x, dx, y, aux;            // global memory
     uint32_t y_wr, aux_wr, y_rd, d_rd; // w33j_tile_y
     uint32_t x_wr, x_rd;               // w33j_shared::x
     int      wave;                     // uniform
@@ -531,7 +530,7 @@ struct w33j_offsets {
         const uint32_t lane = threadIdx.x;
         const uint32_t tid  = threadIdx.y*64 + lane;
         const uint32_t row0 = threadIdx.y*16;
-        const int64_t row_bytes = stride_row*sizeof(block_q8_0);
+        const uint32_t row_bytes = stride_row*sizeof(block_q8_0);
         wave   = w32w_uniform(threadIdx.y);
         x      = (row0 + lane/4)*row_bytes + ((lane % 4)/2)*sizeof(block_q8_0) + sizeof(ggml_half) + (lane % 2)*16;
         dx     = (row0 + (lane/16)*4 + lane % 4)*row_bytes + ((lane % 16)/4)*sizeof(block_q8_0);
@@ -565,8 +564,7 @@ static __device__ __forceinline__ void w33j_wave_fence() {
 
 // Hides that an offset is constant. Otherwise the uniform part of the address is split up and added to the offset outside
 // of the main loop, which takes more VGPRs than global_load with an SGPR base.
-template <typename T>
-static __device__ __forceinline__ T w33j_opaque(T v) {
+static __device__ __forceinline__ uint32_t w33j_opaque(uint32_t v) {
     __asm__ volatile("" : "+v"(v));
     return v;
 }
@@ -575,7 +573,7 @@ static __device__ __forceinline__ void w33j_fetch(
         w33j_regs & r, const w33j_offsets & o, const char * __restrict__ x, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
         const w32w_cursor & c, const int stride_row, const int64_t stride_expert, const int ncols_y) {
     const char * base_x = x + (c.e*stride_expert + int64_t(c.it)*W32W_I*stride_row + c.kb)*int64_t(sizeof(block_q8_0));
-    const int64_t off_x = w33j_opaque(o.x);
+    const uint32_t off_x = w33j_opaque(o.x);
     r.x[0] = *(const w32w_i4_a2 *) (base_x + off_x);
     r.x[1] = *(const w32w_i4_a2 *) (base_x + off_x + 2*sizeof(block_q8_0));
     r.dx   = *(const uint16_t   *) (base_x + w33j_opaque(o.dx));
