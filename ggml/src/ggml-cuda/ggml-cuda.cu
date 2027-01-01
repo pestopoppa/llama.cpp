@@ -37,6 +37,7 @@
 #include "ggml-cuda/kv-host-mirror.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/mmf.cuh"
+#include "ggml-cuda/mmid-counting-sort.h"
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/mmq-q8-skinny.cuh"
 #include "ggml-cuda/mmq-q8-wvsk.cuh"
@@ -2737,9 +2738,9 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int64_t n_expert_used = ids->ne[0];
     const int64_t ne_get_rows = ne12 * n_expert_used;
 
-    std::vector<int32_t> ids_to_sorted_host;
-    ids_to_sorted_host.reserve(2*ne_get_rows);
-    std::vector<int32_t> ids_from_sorted_host(ne_get_rows, -1);
+    std::vector<int32_t> ids_buf_host(2*ne_get_rows);
+    int32_t * ids_to_sorted_host   = ids_buf_host.data();
+    int32_t * ids_from_sorted_host = ids_buf_host.data() + ne_get_rows;
 
     ggml_cuda_pool_alloc<int32_t> ids_buf_dev(ctx.pool(), 2*ne_get_rows);
 
@@ -2752,42 +2753,23 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     CUDA_CHECK(cudaMemcpyAsync(ids_host.data(), ids->data, ggml_nbytes(ids), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
-    for (int64_t i02 = 0; i02 < ne02; ++i02) { // expert matrices
-        for (int64_t i12 = 0; i12 < ne12; ++i12) { // tokens
-            for (int64_t iex = 0; iex < n_expert_used; ++iex) {
-                const int32_t expert_to_use = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
-                if (expert_to_use < 0) {
-                    continue; // negative ids select no expert: the output row is zero
-                }
-                assert(expert_to_use < ne02);
-                if (expert_to_use == i02) {
-                    ids_from_sorted_host[i12*n_expert_used + iex] = ids_to_sorted_host.size();
-                    ids_to_sorted_host.push_back(i12*ne11 + iex % ne11);
-                    tokens_per_expert[i02]++;
-                    break;
-                }
-            }
-        }
-    }
-    const int64_t ne_valid = ids_to_sorted_host.size();
+    static const bool use_counting_sort = [] {
+        const char * value = getenv("GGML_HIP_MOE_COUNTING_SORT");
+        return value == nullptr || strcmp(value, "0") != 0;
+    }();
+    const auto sort_ids = use_counting_sort ? ggml_cuda_moe_counting_sort_ids : ggml_cuda_moe_legacy_scan_ids;
+    const int64_t ne_valid = sort_ids(ids_host.data(), ne02, ne11, ne12, n_expert_used, ids->nb[0], ids->nb[1],
+            ids_to_sorted_host, ids_from_sorted_host, tokens_per_expert.data());
     if (ne_valid == 0) {
         CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), stream));
         return;
     }
-    // unassigned slots gather from a single zeroed row placed right after the valid ones
-    for (int32_t & id : ids_from_sorted_host) {
-        if (id < 0) {
-            id = ne_valid;
-        }
-    }
 
-    ids_to_sorted_host.insert(ids_to_sorted_host.end(), ids_from_sorted_host.begin(), ids_from_sorted_host.end());
-
-    CUDA_CHECK(cudaMemcpyAsync(ids_buf_dev.ptr, ids_to_sorted_host.data(), (ne_valid + ne_get_rows)*sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(ids_buf_dev.ptr, ids_buf_host.data(), 2*ne_get_rows*sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
     const int32_t * ids_to_sorted   = ids_buf_dev.ptr;
-    const int32_t * ids_from_sorted = ids_buf_dev.ptr + ne_valid;
+    const int32_t * ids_from_sorted = ids_buf_dev.ptr + ne_get_rows;
 
     get_rows_cuda(src1->data, src1->type, ids_to_sorted, src1_sorted.ptr, type_src1_sorted,
         ne10, nb11, nb12, nb13,
