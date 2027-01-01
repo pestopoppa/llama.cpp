@@ -147,6 +147,36 @@ int main() {
     printf("[5] C API gate\n");
     CHECK(!llama_attach_shared_compute_buffers(nullptr, nullptr));
 
+    printf("[6] duplicate-buft shared-pool attach, grow, and teardown\n");
+    {
+        // Two backends sharing the same CPU buffer type alias pool->buffers[0] == pool->buffers[1].
+        // Exercise both pre-allocated dst teardown inside share_buffers() and final pool teardown.
+        ggml_backend_t bes[2] = { be_p, be_c };
+        ggml_backend_buffer_type_t bufts[2] = {
+            ggml_backend_get_default_buffer_type(be_p),
+            ggml_backend_get_default_buffer_type(be_c),
+        };
+        side A, B, C;
+        A.sched = ggml_backend_sched_new(bes, bufts, 2, 2048, false, false);
+        B.sched = ggml_backend_sched_new(bes, bufts, 2, 2048, false, false);
+        C.sched = ggml_backend_sched_new(bes, bufts, 2, 2048, false, false);
+        // Pre-allocate both A and B privately so share_buffers() frees B's aliased duplicate-buft slots.
+        auto ra = A.run(1024, 1);
+        auto rb0 = B.run(512, 2);
+        CHECK(ra.size() == 1024 && rb0.size() == 512);
+        CHECK(ggml_backend_sched_share_buffers(B.sched, A.sched));
+        CHECK(ggml_backend_sched_share_buffers(C.sched, A.sched));
+        // Grow shared pool through C, then run A and B and free all three in non-creation order.
+        auto rc = C.run(4096, 3);
+        auto ra2 = A.run(1024, 4);
+        auto rb2 = B.run(2048, 5);
+        CHECK(rc.size() == 4096 && ra2.size() == 1024 && rb2.size() == 2048);
+        CHECK(buf_size(A.sched, be_p) > 0 && buf_size(A.sched, be_c) == 0);
+        ggml_backend_sched_free(B.sched);
+        ggml_backend_sched_free(A.sched);
+        ggml_backend_sched_free(C.sched);
+    }
+
     ggml_backend_free(be_p);
     ggml_backend_free(be_c);
     printf(n_fail == 0 ? "ALL PASS\n" : "FAILED (%d)\n", n_fail);

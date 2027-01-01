@@ -525,14 +525,17 @@ struct ggml_gallocr_pool {
 
 static void ggml_gallocr_pool_free_buffers(struct vbuffer ** buffers, int n) {
     for (int i = 0; i < n; i++) {
-        bool freed = false;
-        for (int j = 0; j < i; j++) {
-            if (buffers[j] == buffers[i]) { freed = true; break; }
+        struct vbuffer * buf = buffers[i];
+        if (buf == NULL) {
+            continue;
         }
-        if (!freed) {
-            ggml_vbuffer_free(buffers[i]);
+        // Clear all aliased slots before freeing so duplicate buffer types are freed once.
+        for (int j = i; j < n; j++) {
+            if (buffers[j] == buf) {
+                buffers[j] = NULL;
+            }
         }
-        buffers[i] = NULL;
+        ggml_vbuffer_free(buf);
     }
 }
 
@@ -1133,7 +1136,11 @@ static bool ggml_gallocr_reserve_n_impl(
                 struct vbuffer * buf  = ggml_vbuffer_alloc_grow(galloc->bufts[i], galloc->buf_tallocs[i], prev);
                 // free the previous buffer before failing too: a failed grow leaves the slot empty (the next reserve retries)
                 ggml_vbuffer_free(prev);
-                galloc->buffers[i] = pool->buffers[i] = buf;
+                for (int k = i; k < galloc->n_buffers; k++) {
+                    if (galloc->buf_tallocs[k] == galloc->buf_tallocs[i]) {
+                        galloc->buffers[k] = pool->buffers[k] = buf;
+                    }
+                }
                 pool->generation++; // every tensor allocated in prev (by any pool user) is now stale
                 if (buf == NULL) {
                     GGML_LOG_ERROR("%s: failed to grow shared %s buffer\n", __func__, ggml_backend_buft_name(galloc->bufts[i]));
