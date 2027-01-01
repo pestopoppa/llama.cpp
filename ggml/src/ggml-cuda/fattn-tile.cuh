@@ -649,7 +649,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
     float KQ_max_new[cpw];
 #pragma unroll
     for (int jc0 = 0; jc0 < cpw; ++jc0) {
-        KQ_max_new[jc0] = KQ_max[jc0];
+        KQ_max_new[jc0] = fattn_limit_KQ_sum(KQ_max[jc0], warp_size*KQ_sum[jc0]);
     }
 
     float KQ_acc[nbatch_fa/(np*warp_size) * cpw] = {0.0f}; // Accumulators for KQ matrix multiplication.
@@ -767,6 +767,12 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
     constexpr int nbatch_V = (DV % nbatch_K == 0 ? nbatch_K : nbatch_K*2/3) * nbatch_fa / DV; // Number of V columns that fit in SRAM for K.
     static_assert(nbatch_fa % nbatch_V == 0, "bad nbatch_V");
     static_assert(nbatch_V % np == 0, "bad nbatch_V");
+
+#ifdef FAST_FP16_AVAILABLE
+    // Sum each batch before adding it to the larger running total.
+    __align__(16) half2 VKQ_batch[cpw * ((DVp/2)/warp_size)] = {{0.0f, 0.0f}};
+#endif
+
 #pragma unroll
     for (int k0 = 0; k0 < nbatch_fa; k0 += nbatch_V) {
         flash_attn_tile_load_tile<warp_size, nwarps, nbatch_V, DV, 0, oob_check>
@@ -801,7 +807,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
             for (int i0 = 0; i0 < DVp/2; i0 += warp_size) {
 #pragma unroll
                 for (int jc_VKQ_0 = 0; jc_VKQ_0 < cpw; ++jc_VKQ_0) {
-                    VKQ[jc_VKQ_0*((DVp/2)/warp_size) + i0/warp_size] += V_k[i0/warp_size]*KQ_k[jc_VKQ_0];
+                    VKQ_batch[jc_VKQ_0*((DVp/2)/warp_size) + i0/warp_size] += V_k[i0/warp_size]*KQ_k[jc_VKQ_0];
                 }
             }
         }
@@ -837,6 +843,13 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
 
         __syncthreads();
     }
+
+#ifdef FAST_FP16_AVAILABLE
+#pragma unroll
+    for (int i = 0; i < cpw * ((DVp/2)/warp_size); ++i) {
+        VKQ[i] += VKQ_batch[i];
+    }
+#endif
 }
 
 template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap> // D == head size

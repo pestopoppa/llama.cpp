@@ -79,8 +79,8 @@ static __global__ void mul_mat_vec_f16_cdna_m1(
     const int64_t sample  = blockIdx.z;
     const int     lane    = (int) threadIdx.x;
 
-    const uint4  * x8 = (const uint4  *) (x + sample*stride_sample_x + channel*stride_channel_x + row*stride_row);
-    const float4 * y4 = (const float4 *) (y + sample*stride_sample_y + channel*stride_channel_y);
+    const uint4  * x8 = (const uint4  *) (x + int64_t(sample)*stride_sample_x + int64_t(channel)*stride_channel_x + int64_t(row)*stride_row);
+    const float4 * y4 = (const float4 *) (y + int64_t(sample)*stride_sample_y + int64_t(channel)*stride_channel_y);
 
     const int n8 = ncols >> 3;
 
@@ -120,7 +120,7 @@ static __global__ void mul_mat_vec_f16_cdna_m1(
 
     sum = warp_reduce_sum<64, true>(sum);
     if (lane == 0) {
-        dst[sample*stride_sample_dst + channel*stride_channel_dst + row] = sum;
+        dst[int64_t(sample)*stride_sample_dst + int64_t(channel)*stride_channel_dst + row] = sum;
     }
 #else
     GGML_UNUSED_VARS(x, y, dst, ncols, stride_row, stride_channel_x, stride_channel_y, stride_channel_dst,
@@ -161,7 +161,7 @@ static __global__ void mul_mat_vec_f_cdna_mt(
             xr[u] = x2[col2];
 #pragma unroll
             for (int j = 0; j < ncols_dst; ++j) {
-                yr[u][j] = y2[j*stride_col_y2 + col2];
+                yr[u][j] = y2[int64_t(j)*stride_col_y2 + col2];
             }
         }
 #pragma unroll
@@ -200,7 +200,7 @@ static __global__ void mul_mat_vec_f_cdna_mt(
     if (tid >= ncols_dst) {
         return;
     }
-    dst[tid*stride_col_dst + row] = buf_iw[tid] + buf_iw[ncols_dst + tid];
+    dst[int64_t(tid)*stride_col_dst + row] = buf_iw[tid] + buf_iw[ncols_dst + tid];
 #else
     GGML_UNUSED_VARS(x, y, dst, ncols2, stride_row, stride_col_y2, stride_col_dst);
     NO_DEVICE_CODE;
@@ -409,8 +409,8 @@ static __global__ void mul_mat_vec_f32_small_m_reduce(
         const float * __restrict__ partials, float * __restrict__ dst,
         const int nrows, const int ncols_dst, const int k_splits, const int64_t stride_col_dst) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(CDNA2)
-    const int idx = (int) (blockIdx.x * blockDim.x + threadIdx.x);
-    if (idx >= nrows * ncols_dst) {
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= int64_t(nrows) * ncols_dst) {
         return;
     }
     const int row = idx / ncols_dst;
@@ -470,7 +470,7 @@ static void ggml_hip_mmvf_small_m_launch(
         case 8: mul_mat_vec_f32_small_m_splitk<8><<<grid1, block1, 0, stream>>>(x, y, p, ncols4, split_len4, stride_row, stride_col_y); break;
         default: GGML_ABORT("fatal error");
     }
-    const int nout = (int) (nrows * ncols_dst);
+    const int64_t nout = nrows * ncols_dst;
     mul_mat_vec_f32_small_m_reduce<<<(nout + 63) / 64, 64, 0, stream>>>(
         p, dst, (int) nrows, (int) ncols_dst, k_splits, stride_col_dst);
     CUDA_CHECK(cudaGetLastError());
@@ -523,12 +523,12 @@ static __global__ void mul_mat_vec_f(
     if constexpr (is_multi_token_id) {
         // Multi-token MUL_MAT_ID path, adding these in the normal path causes a perf regression for n_tokens=1 case
         token_idx  = blockIdx.z;
-        channel_x  = ids[channel_dst + token_idx * ids_stride];
+        channel_x  = ids[channel_dst + int64_t(token_idx) * ids_stride];
         channel_y  = fastmodulo(channel_dst, nchannels_y);
         sample_dst = 0;
     } else {
         token_idx  = ids ? blockIdx.z                                          : 0;
-        channel_x  = ids ? ids[blockIdx.y + token_idx * ids_stride]            : fastdiv((uint32_t) channel_dst, channel_ratio);
+        channel_x  = ids ? ids[blockIdx.y + int64_t(token_idx) * ids_stride]            : fastdiv((uint32_t) channel_dst, channel_ratio);
         channel_y  = ids ? fastmodulo(blockIdx.y, nchannels_y)                 : channel_dst;
         sample_dst = ids ? 0                                                   : blockIdx.z;
     }
@@ -540,18 +540,18 @@ static __global__ void mul_mat_vec_f(
 
     dst += int64_t(sample_dst)*stride_sample_dst + int64_t(channel_dst)*stride_channel_dst;
     if constexpr (is_multi_token_id) {
-        dst += token_idx*stride_col_dst;
+        dst += int64_t(token_idx)*stride_col_dst;
     }
     if (ids && channel_x < 0) {
         if (tid < ncols_dst) {
-            dst[tid*stride_col_dst + row] = 0.0f;
+            dst[int64_t(tid)*stride_col_dst + row] = 0.0f;
         }
         return;
     }
-    x   += int64_t(sample_x)  *stride_sample_x   + int64_t(channel_x)  *stride_channel_x   + row*stride_row;
+    x   += int64_t(sample_x)  *stride_sample_x   + int64_t(channel_x)  *stride_channel_x   + int64_t(row)*stride_row;
     y   += int64_t(sample_y)  *stride_sample_y   + int64_t(channel_y)  *stride_channel_y;
     if constexpr (is_multi_token_id) {
-        y += token_idx*stride_col_y2*2;
+        y += int64_t(token_idx)*stride_col_y2*2;
     }
 
     bool use_gate = false;
@@ -583,7 +583,7 @@ static __global__ void mul_mat_vec_f(
     }
 
     if (use_gate) {
-        gate_x += int64_t(sample_x)  *stride_sample_x   + int64_t(channel_x)  *stride_channel_x   + row*stride_row;
+        gate_x += int64_t(sample_x)  *stride_sample_x   + int64_t(channel_x)  *stride_channel_x   + int64_t(row)*stride_row;
     }
 
     if constexpr (has_fusion) {
@@ -646,7 +646,7 @@ static __global__ void mul_mat_vec_f(
 
 #pragma unroll
             for (int j = 0; j < ncols_dst; ++j) {
-                const float2 tmpy = y2[j*stride_col_y2 + col2];
+                const float2 tmpy = y2[int64_t(j)*stride_col_y2 + col2];
                 ggml_cuda_mad(sumf[j], tmpx.x, tmpy.x);
                 ggml_cuda_mad(sumf[j], tmpx.y, tmpy.y);
 
@@ -678,7 +678,7 @@ static __global__ void mul_mat_vec_f(
                 }
 #pragma unroll
                 for (int j = 0; j < ncols_dst; ++j) {
-                    const float2 tmpy = y2[j*stride_col_y2 + col2];
+                    const float2 tmpy = y2[int64_t(j)*stride_col_y2 + col2];
                     ggml_cuda_mad(sumf[j], tmpx.x, tmpy.x);
                     ggml_cuda_mad(sumf[j], tmpx.y, tmpy.y);
 
@@ -705,7 +705,7 @@ static __global__ void mul_mat_vec_f(
                 }
 #pragma unroll
                 for (int j = 0; j < ncols_dst; ++j) {
-                    const float2 tmpy = y2[j*stride_col_y2 + col2];
+                    const float2 tmpy = y2[int64_t(j)*stride_col_y2 + col2];
                     sumh2[j] += tmpx * make_half2(tmpy.x, tmpy.y);
 
                     if constexpr (has_fusion) {
@@ -753,7 +753,7 @@ static __global__ void mul_mat_vec_f(
             }
 #pragma unroll
             for (int j = 0; j < ncols_dst; ++j) {
-                const float2 tmpy = y2[j*stride_col_y2 + col2];
+                const float2 tmpy = y2[int64_t(j)*stride_col_y2 + col2];
                 const float tmpx0 = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&tmpx)[0]);
                 const float tmpx1 = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&tmpx)[1]);
                 ggml_cuda_mad(sumf[j], tmpx0, tmpy.x);
@@ -787,7 +787,7 @@ static __global__ void mul_mat_vec_f(
             }
 #pragma unroll
             for (int j = 0; j < ncols_dst; ++j) {
-                const float2 tmpy = y2[j*stride_col_y2 + col2];
+                const float2 tmpy = y2[int64_t(j)*stride_col_y2 + col2];
                 ggml_cuda_mad(sumf[j], tmpx.x, tmpy.x);
                 ggml_cuda_mad(sumf[j], tmpx.y, tmpy.y);
 
@@ -887,12 +887,12 @@ static __global__ void mul_mat_vec_f(
 
     if constexpr (has_fusion) {
         if (use_bias) {
-            value += x_bias[tid*stride_col_dst + row];
+            value += x_bias[int64_t(tid)*stride_col_dst + row];
         }
 
         if (use_gate) {
             if (use_gate_bias) {
-                gate_value += gate_bias[tid*stride_col_dst + row];
+                gate_value += gate_bias[int64_t(tid)*stride_col_dst + row];
             }
             switch (glu_op) {
                 case GGML_GLU_OP_SWIGLU:
@@ -911,7 +911,7 @@ static __global__ void mul_mat_vec_f(
         }
     }
 
-    dst[tid*stride_col_dst + row] = value;
+    dst[int64_t(tid)*stride_col_dst + row] = value;
 
     if constexpr (!has_fusion) {
         GGML_UNUSED_VARS(use_gate, use_bias, use_gate_bias, glu_op, gate_x, x_bias, gate_bias, sumf_gate, gate_value);

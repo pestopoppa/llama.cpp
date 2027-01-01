@@ -298,7 +298,7 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q8_0_16_q8_1_
 #define VDR_MXFP4_Q8_1_MMQ  4
 
 static __device__ __forceinline__ float vec_dot_mxfp4_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
 
     const block_mxfp4 * bq4 = (const block_mxfp4 *) vbq + kbx;
 
@@ -338,7 +338,7 @@ static __device__ __forceinline__ float vec_dot_mxfp4_q8_1(
 // Full-block VDR=4 MXFP4 dot product for ncols_dst==1 and mul_mat_vec_q_moe (Occ=8 on gfx90a):
 // loads all 16 weight bytes in one unaligned 128-bit global_load_dwordx4 + 1x ubyte scale.
 static __device__ __forceinline__ float vec_dot_mxfp4_q8_1_vdr4(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx) {
 
     const block_mxfp4 * bq4 = (const block_mxfp4 *) vbq + kbx;
     const int * q8 = (const int *) bq8_1->qs;
@@ -368,7 +368,7 @@ static __device__ __forceinline__ float vec_dot_mxfp4_q8_1_vdr4(
 static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
                                         const void * __restrict__ vbq,
                                         const block_q8_1 * __restrict__ bq8_1,
-                                        const int32_t & kbx,
+                                        const int64_t & kbx,
                                         const int32_t & iqs) {
 
     const block_nvfp4 * bq4 = (const block_nvfp4 *) vbq + kbx;
@@ -410,7 +410,7 @@ static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32_cdna2_fast(uint8
 static __device__ __forceinline__ float vec_dot_nvfp4_q8_1_cdna2_half(
         const void * __restrict__ vbq,
         const block_q8_1 * __restrict__ bq8,
-        const int kbx_row,
+        const int64_t kbx_row,
         const int half_blk) {
     const block_nvfp4 * bq4 = (const block_nvfp4 *) vbq + kbx_row;
     const int * q8 = (const int *) bq8->qs;
@@ -448,7 +448,7 @@ static __device__ __forceinline__ void vec_dot_nvfp4_q8_1_cdna2_half_g4(
         const block_q8_1 * __restrict__ y2,
         const block_q8_1 * __restrict__ y3,
         const uint32_t count,
-        const int kbx_row,
+        const int64_t kbx_row,
         const int half_blk,
         float & acc0, float & acc1, float & acc2, float & acc3) {
     const block_nvfp4 * bq4 = (const block_nvfp4 *) vbq + kbx_row;
@@ -845,7 +845,7 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmq(
 }
 
 static __device__ __forceinline__ float vec_dot_q1_0_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
 
     const block_q1_0 * bq1_0 = (const block_q1_0 *) vbq + kbx;
 
@@ -911,7 +911,7 @@ template <uint32_t sel> static __device__ __forceinline__ uint32_t q2_0_byte_per
 //   sum_j (q_j - 1)*y_j = sum_j q_j*y_j - sum_j y_j
 // A call covers all 32 values of its q8_1 block, so the sum is subtracted exactly once per q8_1 block.
 static __device__ __forceinline__ float vec_dot_q2_0_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
     static_assert(QK2_0 == 2*QK8_1 && QI2_0 == 2 && VDR_Q2_0_Q8_1_MMVQ == 1, "one thread per q8_1 block");
 
     const block_q2_0 * bq2_0       = (const block_q2_0 *) vbq + kbx;
@@ -955,7 +955,7 @@ static __device__ __forceinline__ float vec_dot_q2_0_q8_1(
 }
 
 static __device__ __forceinline__ float vec_dot_q4_0_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
 
     const block_q4_0 * bq4_0 = (const block_q4_0 *) vbq + kbx;
 
@@ -991,7 +991,7 @@ static __device__ __forceinline__ float vec_dot_q4_0_q8_1(
 // eliminating duplicate d/ds loads and 8x global_load_ushort per block. Exact integer centering (ds_mode=0).
 template <bool c_full_unroll = true>
 static __device__ __forceinline__ float vec_dot_q4_0_q8_1_vdr4(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx) {
 
     const block_q4_0 * bq4_0 = (const block_q4_0 *) vbq + kbx;
     const int * q8 = (const int *) bq8_1->qs;
@@ -1050,7 +1050,7 @@ static __device__ __forceinline__ float vec_dot_q4_0_q8_1_vdr4(
 
 
 static __device__ __forceinline__ float vec_dot_q4_1_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
 
     const block_q4_1 * bq4_1 = (const block_q4_1 *) vbq + kbx;
 
@@ -1068,7 +1068,7 @@ static __device__ __forceinline__ float vec_dot_q4_1_q8_1(
 }
 
 static __device__ __forceinline__ float vec_dot_q5_0_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
 
     const block_q5_0 * bq5_0 = (const block_q5_0 *) vbq + kbx;
 
@@ -1088,7 +1088,7 @@ static __device__ __forceinline__ float vec_dot_q5_0_q8_1(
 }
 
 static __device__ __forceinline__ float vec_dot_q5_1_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
 
     const block_q5_1 * bq5_1 = (const block_q5_1 *) vbq + kbx;
 
@@ -1108,7 +1108,7 @@ static __device__ __forceinline__ float vec_dot_q5_1_q8_1(
 }
 
 static __device__ __forceinline__ float vec_dot_q8_0_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
 
     const block_q8_0 * bq8_0 = (const block_q8_0 *) vbq + kbx;
 
@@ -1125,7 +1125,7 @@ static __device__ __forceinline__ float vec_dot_q8_0_q8_1(
 }
 
 static __device__ __forceinline__ float vec_dot_q2_K_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
 
     const block_q2_K * bq2_K = (const block_q2_K *) vbq + kbx;
 
@@ -1148,7 +1148,7 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1(
 }
 
 static __device__ __forceinline__ float vec_dot_q3_K_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
 
     const block_q3_K * bq3_K = (const block_q3_K *) vbq + kbx;
 
@@ -1175,7 +1175,7 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1(
 }
 
 static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
 
     const block_q4_K * bq4_K = (const block_q4_K *) vbq + kbx;
 
@@ -1242,7 +1242,7 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
 }
 
 static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
 
     const block_q5_K * bq5_K = (const block_q5_K *) vbq + kbx;
 
@@ -1331,7 +1331,7 @@ static __device__ __forceinline__ float dot_q6_K_weight(const q6_K_weight & w, c
 #endif
 
 static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
 
     const block_q6_K * bq6_K = (const block_q6_K *) vbq + kbx;
 
@@ -1401,7 +1401,7 @@ static __device__ __forceinline__ uint32_t iq_unpack_ksigns_8b_hip(const uint8_t
 
 template <int c_hip_unroll = 2>
 static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1_grid(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs,
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs,
     const uint2 * __restrict__ grid) {
 
     const block_iq2_xxs * bq2 = (const block_iq2_xxs *) vbq + kbx;
@@ -1457,7 +1457,7 @@ static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1_grid(
 }
 
 static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
     return vec_dot_iq2_xxs_q8_1_grid<1>(vbq, bq8_1, kbx, iqs, (const uint2 *) iq2xxs_grid);
 }
 
@@ -1465,7 +1465,7 @@ static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
 #define VDR_IQ2_XS_Q8_1_MMQ  2
 
 static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1_grid(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs,
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs,
     const uint2 * __restrict__ grid) {
 
     const block_iq2_xs * bq2 = (const block_iq2_xs *) vbq + kbx;
@@ -1517,7 +1517,7 @@ static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1_grid(
 }
 
 static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
 
     const block_iq2_xs * bq2 = (const block_iq2_xs *) vbq + kbx;
 
@@ -1558,7 +1558,7 @@ static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
 #define VDR_IQ2_S_Q8_1_MMQ  2
 
 static __device__ __forceinline__ float vec_dot_iq2_s_q8_1_grid(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs,
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs,
     const uint2 * __restrict__ grid) {
 
     const block_iq2_s * bq2 = (const block_iq2_s *) vbq + kbx;
@@ -1622,7 +1622,7 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1_grid(
 }
 
 static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
 
     const block_iq2_s * bq2 = (const block_iq2_s *) vbq + kbx;
 
@@ -1670,7 +1670,7 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
 #define VDR_IQ3_XXS_Q8_1_MMQ  2
 
 static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1_grid(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs,
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs,
     const uint32_t * __restrict__ grid) {
 
     const block_iq3_xxs * bq3 = (const block_iq3_xxs *) vbq + kbx;
@@ -1720,7 +1720,7 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1_grid(
 }
 
 static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
     return vec_dot_iq3_xxs_q8_1_grid(vbq, bq8_1, kbx, iqs, iq3xxs_grid);
 }
 
@@ -1728,7 +1728,7 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
 #define VDR_IQ3_S_Q8_1_MMQ  2
 
 static __device__ __forceinline__ float vec_dot_iq3_s_q8_1_grid(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs,
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs,
     const uint32_t * __restrict__ grid) {
 
     const block_iq3_s * bq3 = (const block_iq3_s *) vbq + kbx;
@@ -1786,7 +1786,7 @@ static __device__ __forceinline__ float vec_dot_iq3_s_q8_1_grid(
 }
 
 static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
     return vec_dot_iq3_s_q8_1_grid(vbq, bq8_1, kbx, iqs, iq3s_grid);
 }
 
@@ -1794,7 +1794,7 @@ static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
 #define VDR_IQ1_S_Q8_1_MMQ  1
 
 static __device__ __forceinline__ float vec_dot_iq1_s_q8_1_grid(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs,
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs,
     const uint32_t * __restrict__ grid_tbl) {
     const block_iq1_s * bq1 = (const block_iq1_s *) vbq + kbx;
 
@@ -1831,7 +1831,7 @@ static __device__ __forceinline__ float vec_dot_iq1_s_q8_1_grid(
 }
 
 static __device__ __forceinline__ float vec_dot_iq1_s_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
     return vec_dot_iq1_s_q8_1_grid(vbq, bq8_1, kbx, iqs, iq1s_grid_gpu);
 }
 
@@ -1839,7 +1839,7 @@ static __device__ __forceinline__ float vec_dot_iq1_s_q8_1(
 #define VDR_IQ1_M_Q8_1_MMQ  1
 
 static __device__ __forceinline__ float vec_dot_iq1_m_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
 
     const block_iq1_m * bq1 = (const block_iq1_m *) vbq + kbx;
 
@@ -1886,7 +1886,7 @@ static __device__ __forceinline__ float vec_dot_iq1_m_q8_1(
 #define VDR_IQ4_NL_Q8_1_MMQ  4
 
 static __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
 
     const block_iq4_nl * bq4 = (const block_iq4_nl *) vbq + kbx;
 
@@ -1923,7 +1923,7 @@ static __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(
 // loads all 16 weight bytes in one unaligned 128-bit global_load_dwordx4 + 1x f16 scale,
 // eliminating duplicate d/ds reads and replacing 8x global_load_ushort per block.
 static __device__ __forceinline__ float vec_dot_iq4_nl_q8_1_vdr4(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx) {
 
     const block_iq4_nl * bq4 = (const block_iq4_nl *) vbq + kbx;
     const int * q8 = (const int *) bq8_1->qs;
@@ -1951,7 +1951,7 @@ static __device__ __forceinline__ float vec_dot_iq4_nl_q8_1_vdr4(
 #define VDR_IQ4_XS_Q8_1_MMQ  4
 
 static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int64_t & kbx, const int & iqs) {
 
     const block_iq4_xs * bq4 = (const block_iq4_xs *) vbq + kbx;
 
