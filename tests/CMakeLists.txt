@@ -63,6 +63,28 @@ function(llama_test target)
     llama_set_test_library_path(${TEST_NAME} ${TEST_TARGET})
 endfunction()
 
+if (GGML_NATIVE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC)
+    include(CheckCXXSourceCompiles)
+    include(CMakePushCheckState)
+    cmake_push_check_state(RESET)
+    set(CMAKE_REQUIRED_FLAGS "-march=native")
+    check_cxx_source_compiles("
+        #if !defined(__AVX512VBMI__) || !defined(__AVX512VBMI2__) || !defined(__AVX512VNNI__) || !defined(__AVX512BW__) || !defined(__F16C__)
+        #error Unsupported CPU
+        #endif
+        int main() { return 0; }" FROST_ZEN5_NATIVE)
+    cmake_pop_check_state()
+    if (FROST_ZEN5_NATIVE)
+        find_package(Threads REQUIRED)
+        add_executable(test-krn-frost-zen5-parity test-krn-frost-zen5-parity.cpp)
+        target_compile_features(test-krn-frost-zen5-parity PRIVATE cxx_std_14)
+        target_compile_options(test-krn-frost-zen5-parity PRIVATE -march=native)
+        target_include_directories(test-krn-frost-zen5-parity PRIVATE ../ggml/src)
+        target_link_libraries(test-krn-frost-zen5-parity PRIVATE Threads::Threads)
+        llama_test(test-krn-frost-zen5-parity)
+    endif()
+endif()
+
 function(llama_test_cmd target)
     include(CMakeParseArguments)
     set(options)
