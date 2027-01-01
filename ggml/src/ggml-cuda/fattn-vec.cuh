@@ -46,7 +46,7 @@ static __device__ __forceinline__ void ggml_cuda_fattn_dot2_nv(float & acc, cons
 #endif
 
 template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool fuse_combine = false,
-         bool dead_skip_d256 = false, bool mlp_d256 = false, bool sig_epi = false> // D == head size
+         bool dead_skip_d256 = false, bool mlp_d256 = false, bool sig_epi = false, bool inplace = false> // D == head size
 __launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device(), 1)
 static __global__ void flash_attn_ext_vec(
         const char * Q_ptr,
@@ -87,6 +87,8 @@ static __global__ void flash_attn_ext_vec(
 
     if constexpr (fuse_combine) {
         static_assert(D == 128 && ncols == 1, "fused combine requires D == 128 and ncols == 1");
+    }
+    if constexpr (fuse_combine || inplace) {
         const size_t nrows = size_t(ne01.z)*ne02*ne03;
         dst      = (float *) dst_meta_ptr;
         dst_meta = (float2 *) (dst + nrows*gridDim.y*D);
@@ -804,6 +806,14 @@ static __global__ void flash_attn_ext_vec(
             atomicExch(completion + j_dst_unrolled, 0u);
         }
     }
+#ifdef GGML_USE_HIP
+    if constexpr (inplace) {
+        unsigned int * counters = (unsigned int *) (dst_meta + size_t(ne01.z)*ne02*ne03*gridDim.y);
+        for (int j = 0; j < ncols && ic0 + j < int(ne01.z); ++j) {
+            ggml_hip_wavefit_combine<D>(dst, dst_meta, counters, dst_ptr, (sequence*int(ne01.z) + ic0 + j)*ne02 + head);
+        }
+    }
+#endif
 #else
     GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_live_ptr, dst_ptr, dst_meta_ptr, scale,
         max_bias, m0, m1, n_head_log2, logit_softcap,
@@ -852,7 +862,7 @@ static __global__ void flash_attn_ext_vec(
 #define FATTN_VEC_W23B_Q8_V_CELLS 4
 #endif
 
-template<int G, bool use_logit_softcap, ggml_type type_KV = GGML_TYPE_F16>
+template<int G, bool use_logit_softcap, ggml_type type_KV = GGML_TYPE_F16, bool inplace = false>
 __launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device(), 1)
 static __global__ void flash_attn_ext_vec_gqa_d256(
         const char * Q_ptr,
@@ -890,6 +900,11 @@ static __global__ void flash_attn_ext_vec_gqa_d256(
     float2     * GGML_CUDA_RESTRICT dst_meta = dst_meta_ptr;
 
     constexpr int D        = 256;
+    if constexpr (inplace) {
+        dst      = (float *) dst_meta_ptr;
+        dst_meta = (float2 *) (dst + size_t(ne01.z)*ne02*ne03*gridDim.y*D);
+    }
+
     constexpr int cpy_nb   = ggml_cuda_get_max_cpy_bytes();
     constexpr int cpy_ne   = cpy_nb / 4;
     constexpr int nthreads = ggml_cuda_fattn_vec_get_nthreads_device();
@@ -1301,6 +1316,14 @@ static __global__ void flash_attn_ext_vec_gqa_d256(
             dst_meta[((sequence*int(ne01.z) + ic0)*ne02 + head0 + g)*gridDim.y + blockIdx.y] = make_float2(KQ_max[g], KQ_sum[g]);
         }
     }
+#ifdef GGML_USE_HIP
+    if constexpr (inplace) {
+        unsigned int * counters = (unsigned int *) (dst_meta + size_t(ne01.z)*ne02*ne03*gridDim.y);
+        for (int g = 0; g < G; ++g) {
+            ggml_hip_wavefit_combine<D>(dst, dst_meta, counters, dst_ptr, (sequence*int(ne01.z) + ic0)*ne02 + head0 + g);
+        }
+    }
+#endif
 #else
     GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_live_ptr, dst_ptr, dst_meta_ptr, scale,
         max_bias, m0, m1, n_head_log2, logit_softcap,
@@ -1342,27 +1365,11 @@ static bool launch_flash_attn_ext_vec_fused_combine(ggml_backend_cuda_context & 
 
     const int ntiles_dst = Q->ne[1]*Q->ne[2]*Q->ne[3];
     const int ntiles_KV  = (K->ne[1] + D - 1)/D;
-    int parallel_blocks = std::min(max_blocks_per_sm, ntiles_KV);
+    const int parallel_blocks = ggml_cuda_fattn_parallel_blocks(ntiles_dst, ntiles_KV, max_blocks_per_sm, nsm);
 
-    const int blocks_per_wave = nsm*max_blocks_per_sm;
-    int nwaves_best = 0;
-    int efficiency_percent_best = 0;
-    for (int parallel_blocks_test = parallel_blocks; parallel_blocks_test <= ntiles_KV; ++parallel_blocks_test) {
-        const int nblocks_total = ntiles_dst*parallel_blocks_test;
-        const int nwaves = (nblocks_total + blocks_per_wave - 1)/blocks_per_wave;
-        const int efficiency_percent = 100*nblocks_total/(nwaves*blocks_per_wave);
-
-        if (efficiency_percent_best >= 95 && nwaves > nwaves_best) {
-            break;
-        }
-        if (efficiency_percent > efficiency_percent_best) {
-            nwaves_best = nwaves;
-            efficiency_percent_best = efficiency_percent;
-            parallel_blocks = parallel_blocks_test;
-        }
-    }
-
-    if (parallel_blocks <= 2 || parallel_blocks > 128) {
+    // Keep the legacy fused path when WaveFit is off. Its shared metadata holds at most 128 splits.
+    if (parallel_blocks <= 2 || parallel_blocks > 128 ||
+            (ggml_hip_fattn_wavefit_enabled() && !ggml_hip_fattn_wavefit_merge(dst, parallel_blocks))) {
         return false;
     }
 
@@ -1503,11 +1510,13 @@ static bool launch_flash_attn_ext_vec_gqa_d256(
     switch (G) {
         case 4:
             launch_fattn<D, 1, 4>(ctx, dst, flash_attn_ext_vec_gqa_d256<4, use_logit_softcap, type_KV>, nwarps, 0, nbatch_fa,
-                need_f16, need_f16, false, WARP_SIZE, true, parallel_blocks_fixed);
+                need_f16, need_f16, false, WARP_SIZE, true, parallel_blocks_fixed, nullptr,
+                flash_attn_ext_vec_gqa_d256<4, use_logit_softcap, type_KV, true>);
             break;
         default:
             launch_fattn<D, 1, 2>(ctx, dst, flash_attn_ext_vec_gqa_d256<2, use_logit_softcap, type_KV>, nwarps, 0, nbatch_fa,
-                need_f16, need_f16, false, WARP_SIZE, true, parallel_blocks_fixed);
+                need_f16, need_f16, false, WARP_SIZE, true, parallel_blocks_fixed, nullptr,
+                flash_attn_ext_vec_gqa_d256<2, use_logit_softcap, type_KV, true>);
             break;
     }
     return true;
@@ -1537,6 +1546,8 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
     const int nwarps   = nthreads / WARP_SIZE;
     fattn_kernel_t fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap>;
 #ifdef GGML_USE_HIP
+    fattn_kernel_t inplace_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap,
+                                                     false, false, false, false, true>;
     // Wave 6C: D = 256 single-column decode skips fully masked 32-cell KV chunks (GGML_HIP_Q4_WAVE6C=0 disables).
     // Instantiated for the same-type F16 and Q8_0 caches only, to bound the extra template instances.
     if constexpr (D == 256 && cols_per_block == 1 && type_K == type_V &&
@@ -1547,6 +1558,7 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
         }();
         if (wave6c && dst->src[3] != nullptr) {
             fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, false, true>;
+            inplace_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, false, true, false, false, true>;
         }
     }
     // Wave 10C: F16 K/V D = 256 single-column decode issues all K/V loads of a 128-cell chunk before consuming them
@@ -1559,6 +1571,7 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
         }();
         if (wave10c && GGML_CUDA_CC_IS_CDNA(cc)) {
             fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, false, false, true>;
+            inplace_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, false, false, true, false, true>;
         }
     }
     // Wave 11A: G query heads sharing one KV head per CTA -> K/V streamed once per G heads (GGML_HIP_FA256_GQA=0 off).
@@ -1594,7 +1607,7 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
     constexpr size_t nbytes_shared = 0;
 #ifdef GGML_USE_HIP
     launch_fattn<D, cols_per_block, 1>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false,
-        WARP_SIZE, true, 0, sig_epi_kernel);
+        WARP_SIZE, true, 0, sig_epi_kernel, inplace_kernel);
 #else
     launch_fattn<D, cols_per_block, 1>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false);
 #endif // GGML_USE_HIP
@@ -1660,7 +1673,7 @@ typedef void (* fattn_vec_kvrows_kernel_t)(
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wpass-failed"
 #endif // __clang__
-template<int D, ggml_type type_K, ggml_type type_V, bool use_logit_softcap>
+template<int D, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool inplace = false>
 __launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device(), 1)
 static __global__ void flash_attn_ext_vec_kvrows(
         const char    * Q_ptr,
@@ -1692,6 +1705,11 @@ static __global__ void flash_attn_ext_vec_kvrows(
     float2        * GGML_CUDA_RESTRICT dst_meta = dst_meta_ptr;
 
     static_assert(!use_logit_softcap || D == 128 || D == 256, "softcap only compiled for D=128/256");
+
+    if constexpr (inplace) {
+        dst      = (float *) dst_meta_ptr;
+        dst_meta = (float2 *) (dst + size_t(gridDim.z)*gridDim.y*D);
+    }
 
     constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
     constexpr int cpy_ne = cpy_nb / 4;
@@ -2050,6 +2068,12 @@ static __global__ void flash_attn_ext_vec_kvrows(
     if (gridDim.y != 1 && tid == 0) {
         dst_meta[(sequence*ne02 + head)*gridDim.y + blockIdx.y] = make_float2(KQ_max, KQ_sum);
     }
+#ifdef GGML_USE_HIP
+    if constexpr (inplace) {
+        unsigned int * counters = (unsigned int *) (dst_meta + size_t(gridDim.z)*gridDim.y);
+        ggml_hip_wavefit_combine<D>(dst, dst_meta, counters, dst_ptr, sequence*ne02 + head);
+    }
+#endif
 #else
     GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, kv_rows_ptr, dst_ptr, dst_meta_ptr,
         scale, logit_softcap, ne02, nb02, nb03, n_rows, kv_rows_s1, ne12, nb11, nb12, nb21, nb22, nb33);
@@ -2091,30 +2115,21 @@ static void ggml_cuda_flash_attn_ext_vec_kvrows_case_impl(
     const int ntiles_dst = (int) (Q->ne[2] * Q->ne[3]);
     const int ntiles_KV  = std::max(1, (n_rows + nthreads - 1) / nthreads);
 
-    int parallel_blocks = std::min(max_blocks_per_sm, ntiles_KV);
-    const int blocks_per_wave = nsm * max_blocks_per_sm;
-    int nwaves_best = 0;
-    int efficiency_percent_best = 0;
-    for (int parallel_blocks_test = parallel_blocks; parallel_blocks_test <= ntiles_KV; ++parallel_blocks_test) {
-        const int nblocks_total = ntiles_dst * parallel_blocks_test;
-        const int nwaves = (nblocks_total + blocks_per_wave - 1) / blocks_per_wave;
-        const int efficiency_percent = 100 * nblocks_total / (nwaves * blocks_per_wave);
-
-        if (efficiency_percent_best >= 95 && nwaves > nwaves_best) {
-            break;
-        }
-        if (efficiency_percent > efficiency_percent_best) {
-            nwaves_best = nwaves;
-            efficiency_percent_best = efficiency_percent;
-            parallel_blocks = parallel_blocks_test;
-        }
-    }
+    const int parallel_blocks = ggml_cuda_fattn_parallel_blocks(ntiles_dst, ntiles_KV, max_blocks_per_sm, nsm);
 
     ggml_cuda_pool & pool = ctx.pool();
     cudaStream_t main_stream = ctx.stream();
     ggml_cuda_pool_alloc<float>  dst_tmp(pool);
     ggml_cuda_pool_alloc<float2> dst_tmp_meta(pool);
-    if (parallel_blocks > 1) {
+    bool inplace = false;
+#ifdef GGML_USE_HIP
+    inplace = ggml_hip_fattn_wavefit_merge(dst, parallel_blocks);
+    if (inplace) {
+        kernel = flash_attn_ext_vec_kvrows<D, type_K, type_V, use_logit_softcap, true>;
+        ggml_hip_wavefit_alloc(dst_tmp_meta, dst, parallel_blocks, main_stream);
+    }
+#endif
+    if (parallel_blocks > 1 && !inplace) {
         dst_tmp.alloc(parallel_blocks * ggml_nelements(dst));
         dst_tmp_meta.alloc(parallel_blocks * ggml_nrows(dst));
     }
@@ -2137,7 +2152,7 @@ static void ggml_cuda_flash_attn_ext_vec_kvrows_case_impl(
         mask  ? (const char *) mask->data  : nullptr,
         sinks ? (const char *) sinks->data : nullptr,
         kv_rows,
-        parallel_blocks > 1 ? dst_tmp.ptr : (float *) dst->data,
+        parallel_blocks > 1 && !inplace ? dst_tmp.ptr : (float *) dst->data,
         dst_tmp_meta.ptr,
         scale, logit_softcap,
         (int32_t) Q->ne[2],
@@ -2149,7 +2164,7 @@ static void ggml_cuda_flash_attn_ext_vec_kvrows_case_impl(
         mask ? (int64_t) mask->nb[3] : int64_t(0));
     CUDA_CHECK(cudaGetLastError());
 
-    if (parallel_blocks > 1) {
+    if (parallel_blocks > 1 && !inplace) {
         const dim3 block_dim_combine(D, 1, 1);
         const dim3 blocks_num_combine((unsigned int) Q->ne[1], (unsigned int) Q->ne[2], (unsigned int) Q->ne[3]);
         const size_t nbytes_shared_combine = parallel_blocks * sizeof(float2);

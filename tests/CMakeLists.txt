@@ -218,6 +218,10 @@ llama_build(test-dflash-dev-inject.cpp) # Q8-SERVED-DEV-INJECT-1 ON vs OFF draft
 llama_build_and_test(test-mmap-evict.cpp LABEL "main")
 target_include_directories(test-mmap-evict PRIVATE ${PROJECT_SOURCE_DIR}/src)
 
+add_executable(test-kv-wavefit-splitkv test-kv-wavefit-splitkv.cpp)
+add_test(NAME test-kv-wavefit-splitkv COMMAND test-kv-wavefit-splitkv)
+set_property(TEST test-kv-wavefit-splitkv PROPERTY LABELS main)
+
 # SPEC-GRAM.1 grammar cost microbenchmark (measurement tool, not a test; experimental)
 llama_build(bench-grammar-sampler.cpp)
 
