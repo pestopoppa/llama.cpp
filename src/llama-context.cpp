@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "llama-kv-oarskv.h"
 #include "llama-kv-compress-gatesight.h"
 
 #include "ggml.h"
@@ -734,7 +735,22 @@ llama_context::llama_context(
             /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
         };
 
-        memory.reset(model.create_memory(params_mem, cparams));
+        {
+            // V15-OARSKV: default off; the scope is only armed by a non-empty kv_oars_mask
+            llama_oarskv_config oars_cfg;
+            if (params.kv_oars_mask && params.kv_oars_mask[0]) {
+                oars_cfg.mask_path = params.kv_oars_mask;
+                if (params.kv_oars_profile && params.kv_oars_profile[0]) {
+                    oars_cfg.profile = params.kv_oars_profile;
+                }
+                if (params.kv_oars_tail) {
+                    oars_cfg.tail = params.kv_oars_tail;
+                }
+                oars_cfg.n_ubatch = cparams.n_ubatch;
+            }
+            llama_oarskv_config_scope oars_scope(oars_cfg.mask_path.empty() ? nullptr : &oars_cfg);
+            memory.reset(model.create_memory(params_mem, cparams));
+        }
 
         if (exact_tail) {
             const auto [base, secondary] = attention_caches(memory.get());
@@ -5979,6 +5995,9 @@ llama_context_params llama_context_default_params() {
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
         /*.kv_exact_tail               =*/ 0,
+        /*.kv_oars_mask                =*/ nullptr,
+        /*.kv_oars_profile             =*/ nullptr,
+        /*.kv_oars_tail                =*/ 0,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,

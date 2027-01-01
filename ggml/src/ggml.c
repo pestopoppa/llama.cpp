@@ -1348,6 +1348,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_PRE",
     "DSV4_HC_POST",
     "GATHER_ROWS_E4M3_E8M0",
+    "OARSKV",
 
     "UNARY",
 
@@ -1365,7 +1366,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GLU",
 };
 
-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1466,6 +1467,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_pre(x, weights)",
     "dsv4_hc_post(x, residual, post, comb)",
     "gather_rows_e4m3_e8m0(table, ids)",
+    "oarskv(packed, ring, ctl, order)",
 
     "unary(x)",
 
@@ -1483,7 +1485,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "glu(x)",
 };
 
-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -7051,6 +7053,71 @@ struct ggml_tensor * ggml_gather_rows_e4m3_e8m0(
     result->src[1] = ids;
 
     return result;
+}
+
+// ggml_oarskv_*
+
+static void ggml_oarskv_check(const struct ggml_tensor * packed, const struct ggml_tensor * ring,
+                              const struct ggml_tensor * ctl, const struct ggml_tensor * order) {
+    GGML_ASSERT(packed->type == GGML_TYPE_I8 && ggml_is_contiguous(packed));
+    GGML_ASSERT(ring->type == GGML_TYPE_F16 && ggml_is_contiguous(ring));
+    GGML_ASSERT(ctl->type == GGML_TYPE_I32 && ggml_is_contiguous(ctl));
+    GGML_ASSERT(ring->ne[0] % 256 == 0 && ring->ne[1] % 32 == 0 && ring->ne[2] == 1 && ring->ne[3] == 1);
+    const int64_t n_head = ring->ne[0]/256;
+    if (order) {
+        GGML_ASSERT(order->type == GGML_TYPE_I32 && ggml_is_contiguous(order));
+        GGML_ASSERT(order->ne[0] == 2 + 2*256 && order->ne[1] == n_head);
+    } else {
+        GGML_ASSERT(packed->ne[0] == 96*n_head);
+    }
+}
+
+static struct ggml_tensor * ggml_oarskv_impl(
+        struct ggml_context * ctx, struct ggml_tensor * result, enum ggml_oarskv_mode mode,
+        struct ggml_tensor * a, struct ggml_tensor * b, struct ggml_tensor * ctl, struct ggml_tensor * order) {
+    ggml_set_op_params_i32(result, 0, mode);
+    result->op     = GGML_OP_OARSKV;
+    result->src[0] = a;
+    result->src[1] = b;
+    result->src[2] = ctl;
+    result->src[3] = order;
+    return result;
+}
+
+struct ggml_tensor * ggml_oarskv_pack(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * packed,
+        struct ggml_tensor  * ring,
+        struct ggml_tensor  * ctl,
+        struct ggml_tensor  * order) {
+    ggml_oarskv_check(packed, ring, ctl, order);
+    return ggml_oarskv_impl(ctx, ggml_view_tensor(ctx, packed), GGML_OARSKV_PACK, packed, ring, ctl, order);
+}
+
+struct ggml_tensor * ggml_oarskv_read(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * packed,
+        struct ggml_tensor  * ring,
+        struct ggml_tensor  * ctl,
+        struct ggml_tensor  * order,
+        int64_t               n_kv) {
+    ggml_oarskv_check(packed, ring, ctl, order);
+    GGML_ASSERT(ggml_nelements(ctl) >= 1 && n_kv > 0);
+    const int64_t n_head = ring->ne[0]/256;
+    GGML_ASSERT(order ? n_kv <= 32*packed->ne[1] : n_kv <= packed->ne[1]);
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 256, n_head, n_kv);
+    return ggml_oarskv_impl(ctx, result, GGML_OARSKV_READ, packed, ring, ctl, order);
+}
+
+struct ggml_tensor * ggml_oarskv_restore(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * ring,
+        struct ggml_tensor  * packed,
+        struct ggml_tensor  * ctl,
+        struct ggml_tensor  * order) {
+    ggml_oarskv_check(packed, ring, ctl, order);
+    GGML_ASSERT(ggml_nelements(ctl) >= 2);
+    return ggml_oarskv_impl(ctx, ggml_view_tensor(ctx, ring), GGML_OARSKV_RESTORE, ring, packed, ctl, order);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

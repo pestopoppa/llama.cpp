@@ -162,6 +162,7 @@ void ggml_compute_forward_dsv4_hc_pre_rms_norm_mul_fused(const struct ggml_compu
 void ggml_compute_forward_dsv4_hc_post_add(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_dsv4_hc_post(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_gather_rows_e4m3_e8m0(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_oarskv(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_map_custom1(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_map_custom2(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_map_custom3(const struct ggml_compute_params * params, struct ggml_tensor * dst);

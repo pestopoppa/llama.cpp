@@ -611,6 +611,7 @@ extern "C" {
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
         GGML_OP_GATHER_ROWS_E4M3_E8M0,
+        GGML_OP_OARSKV,
 
         GGML_OP_UNARY,
 
@@ -2886,6 +2887,46 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * table,
             struct ggml_tensor  * ids);
+
+    // OARSKV packed KV cache (2/4-bit keys in 32-token groups with a static per-head channel split,
+    // 2-bit values in 32-channel groups). Byte layout and codec: ggml/src/ggml-oarskv.h.
+    //
+    //   packed K: I8 [k_group_bytes, n_groups]   packed V: I8 [n_head*96, n_cells]
+    //   ring:     F16 [256*n_head, n_ring]; cell c keeps its native row at c % n_ring
+    //   order:    I32 [2 + 2*256, n_head] per-head (n_prot, byte offset, slot->channel, channel->slot);
+    //             NULL selects the value layout
+    //
+    // pack:    ctl = I32 group ids (-1 = skip); quantizes ring rows of each group into packed (in place)
+    // read:    ctl = I32 [n_sealed]; F16 [256, n_head, n_kv]: cell c < 32*n_sealed is dequantized,
+    //          the rest are ring rows
+    // restore: ctl = I32 [group, n_rows]; writes dequantized cells 32*group .. +n_rows-1 into the ring (in place)
+    enum ggml_oarskv_mode {
+        GGML_OARSKV_PACK    = 0,
+        GGML_OARSKV_READ    = 1,
+        GGML_OARSKV_RESTORE = 2,
+    };
+
+    GGML_API struct ggml_tensor * ggml_oarskv_pack(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * packed,
+            struct ggml_tensor  * ring,
+            struct ggml_tensor  * ctl,
+            struct ggml_tensor  * order);
+
+    GGML_API struct ggml_tensor * ggml_oarskv_read(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * packed,
+            struct ggml_tensor  * ring,
+            struct ggml_tensor  * ctl,
+            struct ggml_tensor  * order,
+            int64_t               n_kv);
+
+    GGML_API struct ggml_tensor * ggml_oarskv_restore(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * ring,
+            struct ggml_tensor  * packed,
+            struct ggml_tensor  * ctl,
+            struct ggml_tensor  * order);
 
     // custom operators
 

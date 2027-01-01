@@ -665,6 +665,9 @@ struct common_params {
     bool kv_unified        = false; // enable unified KV cache
     uint32_t kv_affine_chunk = 0;   // KPF-32: affine KV chunk size in cells (0 = off)
     uint32_t kv_exact_tail = 0;     // recent FP16 positions over Q4_0/Q8_0 KV
+    std::string kv_oars_mask;       // V15-OARSKV: static-mask safetensors path (empty = off)
+    std::string kv_oars_profile = "post_rope.uniform.2.50";
+    uint32_t    kv_oars_tail    = 128;
     bool cpu_fused_moe_upgate = false; // CH-19: Q8_0-only MoE up+gate+SwiGLU extension; Q4_K/Q5_K unchanged
 
     bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix

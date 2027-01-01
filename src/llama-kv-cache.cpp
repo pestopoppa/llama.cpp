@@ -3,6 +3,8 @@
 #include "llama-kv-rot-plan.h"
 #include "llama-kv-prev-tokens.h"
 #include "llama-kvq-kmean.h"
+#include "llama-kv-oarskv.h"
+#include "ggml-oarskv.h"
 #include "llama-kv-find-slot-bitmap.h"
 
 #include "llama-impl.h"
@@ -248,7 +250,7 @@ llama_kv_cache::llama_kv_cache(
         auto it = kmean_ctx_map.find(buft);
         if (it == kmean_ctx_map.end()) {
             ggml_init_params params = {
-                /*.mem_size   =*/ size_t((n_layer + 1u)*ggml_tensor_overhead()),
+                /*.mem_size   =*/ size_t((2u*n_layer + 1u)*ggml_tensor_overhead()),
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -374,6 +376,50 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
+    // V15-OARSKV-PACKED-2P5BIT-KV-1: default off; only a non-empty --kv-oars-mask reaches this
+    llama_oarskv_masks oars_masks;
+    std::map<uint32_t, std::vector<int32_t>> oars_orders; // il -> order table to upload
+    {
+        const llama_oarskv_config * oc = llama_oarskv_config_current();
+        if (oc && !oc->mask_path.empty() && name_tag[0] == '\0') {
+            bool eligible = false;
+            std::string err;
+            if (!llama_oarskv_load_masks(oc->mask_path, oc->profile, oars_masks, err)) {
+                throw std::runtime_error("kv-oars-mask: " + err);
+            }
+            for (uint32_t il = 0; il < n_layer; ++il) {
+                eligible |= hparams.has_kv(il) && (!filter || filter(il)) && oars_masks.layers.count(il) &&
+                    hparams.n_embd_head_k(il) == LLAMA_OARSKV_HEAD_DIM && hparams.n_embd_head_v(il) == LLAMA_OARSKV_HEAD_DIM &&
+                    oars_masks.layers.at(il).n_head == hparams.n_head_kv(il);
+            }
+            const char * why = nullptr;
+            if (!eligible) {
+                why = nullptr; // nothing to pack in this cache
+            } else if (other) {
+                why = "shared KV cells";
+            } else if (n_stream != 1 || n_seq_max != 1) {
+                why = "more than one sequence (use -np 1)";
+            } else if (v_trans) {
+                why = "transposed V cache (enable flash attention)";
+            } else if (head_major) {
+                why = "LLAMA_KV_HEAD_MAJOR";
+            } else if (is_mla) {
+                why = "MLA cache";
+            } else if (oc->tail == 0 || oc->tail % LLAMA_OARSKV_GROUP != 0) {
+                why = "kv-oars-tail must be a positive multiple of 32";
+            }
+            if (why) {
+                throw std::runtime_error(std::string("kv-oars-mask: unsupported configuration: ") + why);
+            }
+            if (eligible) {
+                oars      = true;
+                oars_tail = oc->tail;
+                oars_ring = std::min(llama_oarskv_ring_rows(oc->tail, oc->n_ubatch),
+                                     (kv_size + LLAMA_OARSKV_GROUP - 1)/LLAMA_OARSKV_GROUP*LLAMA_OARSKV_GROUP);
+            }
+        }
+    }
+
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
@@ -439,6 +485,44 @@ llama_kv_cache::llama_kv_cache(
             throw std::runtime_error("failed to create ggml context for kv cache");
         }
 
+        const bool oars_layer = oars && oars_masks.layers.count(il) &&
+            hparams.n_embd_head_k(il) == LLAMA_OARSKV_HEAD_DIM && hparams.n_embd_head_v(il) == LLAMA_OARSKV_HEAD_DIM &&
+            oars_masks.layers.at(il).n_head == hparams.n_head_kv(il) && n_embd_v_gqa > 0;
+
+        if (oars_layer) {
+            const uint32_t n_head   = hparams.n_head_kv(il);
+            const int64_t  n_groups = (kv_size + LLAMA_OARSKV_GROUP - 1)/LLAMA_OARSKV_GROUP;
+            const auto &   mask     = oars_masks.layers.at(il);
+            std::vector<int32_t> ord((size_t) LLAMA_OARSKV_ORDER_N*n_head);
+            int32_t group_bytes = 0;
+            for (uint32_t h = 0; h < n_head; ++h) {
+                llama_oarskv_build_order(mask.prot.data() + (size_t) h*LLAMA_OARSKV_HEAD_DIM, group_bytes,
+                                         ord.data() + (size_t) h*LLAMA_OARSKV_ORDER_N);
+                group_bytes += (int32_t) llama_oarskv_k_head_bytes(ord[(size_t) h*LLAMA_OARSKV_ORDER_N]);
+            }
+            kv_layer layer { il, nullptr, nullptr, std::vector<ggml_tensor *>(n_stream, nullptr),
+                             std::vector<ggml_tensor *>(n_stream, nullptr), nullptr };
+            layer.oars_k_pack = ggml_new_tensor_2d(ctx, GGML_TYPE_I8,  group_bytes, n_groups);
+            layer.oars_v_pack = ggml_new_tensor_2d(ctx, GGML_TYPE_I8,  96*n_head, LLAMA_OARSKV_GROUP*n_groups);
+            layer.oars_k_ring = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, LLAMA_OARSKV_HEAD_DIM*n_head, oars_ring);
+            layer.oars_v_ring = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, LLAMA_OARSKV_HEAD_DIM*n_head, oars_ring);
+            ggml_format_name(layer.oars_k_pack, "cache_%soars_kp_l%d", name_tag, il);
+            ggml_format_name(layer.oars_v_pack, "cache_%soars_vp_l%d", name_tag, il);
+            ggml_format_name(layer.oars_k_ring, "cache_%soars_kr_l%d", name_tag, il);
+            ggml_format_name(layer.oars_v_ring, "cache_%soars_vr_l%d", name_tag, il);
+            ggml_context * octx = kmean_ctx_for_buft(buft);
+            if (!octx) {
+                throw std::runtime_error("failed to create ggml context for the oarskv order table");
+            }
+            layer.oars_order = ggml_new_tensor_2d(octx, GGML_TYPE_I32, LLAMA_OARSKV_ORDER_N, n_head);
+            ggml_format_name(layer.oars_order, "cache_%soars_ord_l%d", name_tag, il);
+            oars_orders[il] = std::move(ord);
+
+            map_layer_ids[il] = layers.size();
+            layers.push_back(std::move(layer));
+            continue;
+        }
+
         const bool has_k = true;
         const bool has_v = !is_mla && n_embd_v_gqa > 0;
 
@@ -484,7 +568,7 @@ llama_kv_cache::llama_kv_cache(
 
         if (const auto * lsa_map = llama_lsa_cpu::get_map()) {
             const bool native_qsa = il < (uint32_t) hparams.dsv4_compress_ratios.size() && hparams.dsv4_compress_ratios[il] > 0;
-            if (n_stream == 1 && has_k && !native_qsa &&
+            if (n_stream == 1 && has_k && k && !native_qsa &&
                     llama_lsa_cpu::layer_supported(*lsa_map, (int) il, (int) hparams.n_head(il), (int) hparams.n_head_kv(il), (int) hparams.n_embd_head_k(il))) {
                 auto st = std::make_unique<llama_lsa_cpu::layer_state>();
                 st->init(*lsa_map, (int) il, kv_size);
@@ -567,6 +651,24 @@ llama_kv_cache::llama_kv_cache(
         }
         ggml_backend_buffer_clear(kbuf, 0);
         kmean_ctxs_bufs.emplace_back(std::move(kctx), kbuf);
+    }
+
+    if (oars) {
+        size_t bytes = 0;
+        for (const auto & layer : layers) {
+            if (!layer.oars_order) {
+                continue;
+            }
+            if (!hparams.no_alloc) {
+                const auto & ord = oars_orders.at(layer.il);
+                ggml_backend_tensor_set(layer.oars_order, ord.data(), 0, ord.size()*sizeof(int32_t));
+            }
+            bytes += ggml_nbytes(layer.oars_k_pack) + ggml_nbytes(layer.oars_v_pack) +
+                     ggml_nbytes(layer.oars_k_ring) + ggml_nbytes(layer.oars_v_ring);
+        }
+        LLAMA_LOG_INFO("%s: OARSKV packed K/V on %zu layer(s) from %s [%s], exact tail %u, ring %u rows, %.2f MiB\n",
+                __func__, oars_orders.size(), oars_masks.path.c_str(), oars_masks.profile.c_str(), oars_tail, oars_ring,
+                bytes/1024.0/1024.0);
     }
 
     if (kmean_active && kmean_layers_applied > 0) {
@@ -711,6 +813,9 @@ static constexpr uint32_t tail_rollback = 64;
 void llama_kv_cache::set_exact_tail(uint32_t n) {
     if (layers.empty() || !n) {
         return;
+    }
+    if (oars) {
+        throw std::runtime_error("exact KV tail cannot be combined with the OARSKV packed cache");
     }
     if (other || head_major || hparams.is_mla() || !lsa_states.empty() || (v_trans && exact_type(type_v()))) {
         throw std::runtime_error("exact KV tail requires ordinary row-major attention storage");
@@ -895,6 +1000,10 @@ void llama_kv_cache::clear(bool data) {
     if (affine.enabled()) {
         affine.reset_all();
     }
+
+    oars_n_sealed = 0;
+    oars_pend_g   = -1;
+    oars_pend_n   = 0;
 
     for (auto & [_, st] : lsa_states) {
         st->invalidate_all();
@@ -1101,7 +1210,128 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
             }
         }
     }
+    oars_cells_changed();
     return true;
+}
+
+// V15-OARSKV: cells were removed; unseal packed groups above the new end and queue a restore of the kept rows of
+// the last (partial) group, which the next graph performs before it writes new rows
+void llama_kv_cache::oars_cells_changed() {
+    if (!oars) {
+        return;
+    }
+    const uint32_t c_hi = v_cells[0].used_max_p1();
+    if (c_hi < LLAMA_OARSKV_GROUP*oars_n_sealed) {
+        oars_n_sealed = c_hi/LLAMA_OARSKV_GROUP;
+        oars_pend_g   = c_hi % LLAMA_OARSKV_GROUP ? (int32_t) oars_n_sealed : -1;
+        oars_pend_n   = (int32_t) (c_hi % LLAMA_OARSKV_GROUP);
+    } else if (oars_pend_g >= 0) {
+        oars_pend_n = std::min<int32_t>(oars_pend_n, (int32_t) c_hi - LLAMA_OARSKV_GROUP*oars_pend_g);
+        if (oars_pend_n <= 0) {
+            oars_pend_g = -1;
+            oars_pend_n = 0;
+        }
+    }
+}
+
+bool llama_kv_cache::is_oars_layer(int32_t il) const {
+    if (!oars) {
+        return false;
+    }
+    auto it = map_layer_ids.find(il);
+    return it != map_layer_ids.end() && layers[it->second].oars_k_pack != nullptr;
+}
+
+// called once per applied ubatch (after the cells were updated)
+bool llama_kv_cache::oars_advance(const slot_info & sinfo) {
+    if (!oars) {
+        return true;
+    }
+    const uint32_t lim = LLAMA_OARSKV_GROUP*oars_n_sealed;
+    for (uint32_t idx : sinfo.idxs[0]) {
+        if (idx < lim && !(oars_pend_g >= 0 && idx >= (uint32_t) LLAMA_OARSKV_GROUP*oars_pend_g)) {
+            LLAMA_LOG_ERROR("%s: OARSKV: write into packed cell %u (sealed below %u); holes are not supported\n", __func__, idx, lim);
+            return false;
+        }
+    }
+    const uint32_t c_hi   = v_cells[0].used_max_p1();
+    const uint32_t target = c_hi > oars_tail ? (c_hi - oars_tail)/LLAMA_OARSKV_GROUP : 0;
+    const size_t   n_max  = sinfo.idxs[0].size()/LLAMA_OARSKV_GROUP + 2;
+
+    oars_cur_rg = oars_pend_g;
+    oars_cur_rn = oars_pend_n;
+    oars_pend_g = -1;
+    oars_pend_n = 0;
+
+    oars_cur_pack.clear();
+    for (uint32_t g = oars_n_sealed; g < target; ++g) {
+        oars_cur_pack.push_back((int32_t) g);
+    }
+    if (oars_cur_pack.size() > n_max || c_hi - LLAMA_OARSKV_GROUP*oars_n_sealed > oars_ring) {
+        LLAMA_LOG_ERROR("%s: OARSKV: %zu groups to pack (max %zu), %u live ring rows (ring %u)\n", __func__,
+                oars_cur_pack.size(), n_max, c_hi - LLAMA_OARSKV_GROUP*oars_n_sealed, oars_ring);
+        return false;
+    }
+    oars_n_sealed   = std::max(oars_n_sealed, target);
+    oars_cur_sealed = (int32_t) oars_n_sealed;
+    return true;
+}
+
+// I32 [n_tokens, rows]: row 0 cell ids, row 1 ring rows, then read n_sealed, restore (g, n), pack group ids
+static int64_t oars_idx_rows(int64_t n_tokens) {
+    const int64_t n_ctl = 3 + n_tokens/LLAMA_OARSKV_GROUP + 2;
+    return 2 + (n_ctl + n_tokens - 1)/n_tokens;
+}
+
+void llama_kv_cache::oars_fill_idxs(ggml_tensor * dst, const slot_info & sinfo) const {
+    const int64_t nt = dst->ne[0];
+    int32_t * data = (int32_t *) dst->data;
+    std::fill(data, data + ggml_nelements(dst), -1);
+    for (int64_t i = 0; i < nt; ++i) {
+        data[i]      = (int32_t) sinfo.idxs[0][i];
+        data[nt + i] = (int32_t) (sinfo.idxs[0][i] % oars_ring);
+    }
+    int32_t * ctl = data + 2*nt;
+    ctl[0] = oars_cur_sealed;
+    ctl[1] = oars_cur_rg;
+    ctl[2] = oars_cur_rg >= 0 ? oars_cur_rn : 0;
+    const size_t n_pack = (size_t) (nt/LLAMA_OARSKV_GROUP + 2);
+    GGML_ASSERT(oars_cur_pack.size() <= n_pack);
+    for (size_t i = 0; i < oars_cur_pack.size(); ++i) {
+        ctl[3 + i] = oars_cur_pack[i];
+    }
+}
+
+ggml_tensor * llama_kv_cache::oars_cpy(ggml_context * ctx, int32_t il, bool key, ggml_tensor * cur, ggml_tensor * idxs,
+                                       ggml_tensor ** ring_out) const {
+    const auto & layer = layers[map_layer_ids.at(il)];
+    const int64_t nt = idxs->ne[0];
+    ggml_tensor * packed = key ? layer.oars_k_pack : layer.oars_v_pack;
+    ggml_tensor * ring   = key ? layer.oars_k_ring : layer.oars_v_ring;
+    ggml_tensor * order  = key ? layer.oars_order  : nullptr;
+
+    ggml_tensor * ring_idx = ggml_view_1d(ctx, idxs, nt, nt*sizeof(int32_t));
+    ggml_tensor * ctl_rst  = ggml_view_1d(ctx, idxs, 2, (2*nt + 1)*sizeof(int32_t));
+    ggml_tensor * ctl_pack = ggml_view_1d(ctx, idxs, nt/LLAMA_OARSKV_GROUP + 2, (2*nt + 3)*sizeof(int32_t));
+
+    ring = ggml_oarskv_restore(ctx, ring, packed, ctl_rst, order);
+    cur  = ggml_view_2d(ctx, cur, cur->ne[0]*cur->ne[1], cur->ne[2], cur->nb[2], 0);
+    ring = ggml_set_rows(ctx, ring, cur, ring_idx);
+    *ring_out = ring;
+    return ggml_oarskv_pack(ctx, packed, ring, ctl_pack, order);
+}
+
+ggml_tensor * llama_kv_cache::oars_get(ggml_context * ctx, int32_t il, bool key, uint32_t n_kv, ggml_tensor * idxs,
+                                       ggml_tensor * packed, ggml_tensor * ring) const {
+    const auto & layer = layers[map_layer_ids.at(il)];
+    if (!packed || !ring) {
+        packed = key ? layer.oars_k_pack : layer.oars_v_pack;
+        ring   = key ? layer.oars_k_ring : layer.oars_v_ring;
+    }
+    ggml_tensor * ctl = ggml_view_1d(ctx, idxs, 1, 2*idxs->ne[0]*sizeof(int32_t));
+    ggml_tensor * res = ggml_oarskv_read(ctx, packed, ring, ctl, key ? layer.oars_order : nullptr, n_kv);
+    // [256, n_head, n_kv] -> [256, n_head, n_kv, 1]
+    return ggml_reshape_4d(ctx, res, res->ne[0], res->ne[1], res->ne[2], 1);
 }
 
 // [KPF-12] zero-copy share of the attention cells in [p0, p1): adds the dst bit to every src cell in range.
@@ -2141,6 +2371,10 @@ void llama_kv_cache::get_mirror_tensors(std::vector<ggml_tensor *> & out) const 
 }
 
 bool llama_kv_cache::get_can_shift() const {
+    // OARSKV keys are packed post-RoPE: no in-place K-shift
+    if (oars) {
+        return false;
+    }
     // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
     if (model.arch == LLM_ARCH_STEP35) {
         return false;
@@ -2172,11 +2406,11 @@ bool llama_kv_cache::get_has_shift() const {
 }
 
 ggml_type llama_kv_cache::type_k() const {
-    return layers[0].k->type;
+    return layers[0].k ? layers[0].k->type : GGML_TYPE_F16;
 }
 
 ggml_type llama_kv_cache::type_v() const {
-    return layers[0].v ? layers[0].v->type : layers[0].k->type;
+    return layers[0].v ? layers[0].v->type : layers[0].k ? layers[0].k->type : GGML_TYPE_F16;
 }
 
 ggml_tensor * llama_kv_cache::get_k_layer_raw(int32_t il) const {
@@ -2229,6 +2463,9 @@ const char * llama_kv_cache::rewrite_unsupported(llama_seq_id seq_id) const {
     if (tail_len) {
         return "exact KV tail";
     }
+    if (oars) {
+        return "OARSKV packed KV cache";
+    }
     if (other || v_cells_impl.use_count() > 1) {
         return "the KV cells are shared with another cache (e.g. an MTP draft context)";
     }
@@ -2268,6 +2505,9 @@ const char * llama_kv_cache::rewrite_unsupported(llama_seq_id seq_id) const {
 }
 
 bool llama_kv_cache::has_plain_kv_basis() const {
+    if (oars) {
+        return false;
+    }
     for (const auto & layer : layers) {
         if (layer.k_mean) {
             return false;
@@ -2803,6 +3043,11 @@ static ggml_tensor * build_tail_idxs(ggml_context * ctx, uint32_t n_tokens, uint
 
 ggml_tensor * llama_kv_cache::build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const {
     const uint32_t n_tokens = ubatch.n_tokens;
+    if (oars) {
+        auto * idxs = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_tokens, oars_idx_rows(n_tokens));
+        ggml_set_input(idxs);
+        return idxs;
+    }
     if (tail_len && exact_type(type_k())) {
         return build_tail_idxs(ctx, n_tokens, tail_len);
     }
@@ -2816,6 +3061,11 @@ ggml_tensor * llama_kv_cache::build_input_k_idxs(ggml_context * ctx, const llama
 
 ggml_tensor * llama_kv_cache::build_input_v_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const {
     const uint32_t n_tokens = ubatch.n_tokens;
+    if (oars) {
+        auto * idxs = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_tokens, oars_idx_rows(n_tokens));
+        ggml_set_input(idxs);
+        return idxs;
+    }
     if (tail_len && exact_type(type_v())) {
         return build_tail_idxs(ctx, n_tokens, tail_len);
     }
@@ -2879,6 +3129,10 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
     GGML_ASSERT(n_tokens == (int64_t) sinfo.size()*sinfo.n_stream());
 
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+    if (oars) {
+        oars_fill_idxs(dst, sinfo);
+        return;
+    }
     if (tail_len && dst->type == GGML_TYPE_I32) {
         tail_indices(dst, *ubatch, sinfo);
         return;
@@ -2899,6 +3153,10 @@ void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ub
     GGML_ASSERT(n_tokens == (int64_t) sinfo.size()*sinfo.n_stream());
 
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+    if (oars) {
+        oars_fill_idxs(dst, sinfo);
+        return;
+    }
     if (tail_len && dst->type == GGML_TYPE_I32) {
         tail_indices(dst, *ubatch, sinfo);
         return;
@@ -4242,7 +4500,8 @@ size_t llama_kv_cache::size_k_bytes() const {
     size_t size_k_bytes = 0;
 
     for (const auto & layer : layers) {
-        size_k_bytes += ggml_nbytes(layer.k);
+        size_k_bytes += layer.k ? ggml_nbytes(layer.k) :
+            layer.oars_k_pack ? ggml_nbytes(layer.oars_k_pack) + ggml_nbytes(layer.oars_k_ring) : 0;
     }
 
     return size_k_bytes;
@@ -4252,7 +4511,8 @@ size_t llama_kv_cache::size_v_bytes() const {
     size_t size_v_bytes = 0;
 
     for (const auto & layer : layers) {
-        size_v_bytes += layer.v ? ggml_nbytes(layer.v) : 0;
+        size_v_bytes += layer.v ? ggml_nbytes(layer.v) :
+            layer.oars_v_pack ? ggml_nbytes(layer.oars_v_pack) + ggml_nbytes(layer.oars_v_ring) : 0;
     }
 
     return size_v_bytes;
@@ -4436,6 +4696,9 @@ bool llama_kv_cache::chunk_supported(std::string * why) const {
 
     if (tail_len) {
         return fail("exact KV tail");
+    }
+    if (oars) {
+        return fail("OARSKV packed KV cache");
     }
     if (other) {
         return fail("cache mirrors another cache");
@@ -5806,6 +6069,9 @@ bool llama_kv_cache_context::apply() {
     }
 
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+    if (kv->get_oarskv() && !kv->oars_advance(sinfos[i_cur])) {
+        return false;
+    }
     if (kv->get_exact_tail() && !kv->tail_advance(sinfos[i_cur], ubatches[i_cur])) {
         return false;
     }
@@ -5892,6 +6158,10 @@ ggml_tensor * llama_kv_cache_context::get_k_mean(int32_t il) const {
 }
 
 ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il) const {
+    if (kv->is_oars_layer(il)) {
+        const bool own = oars_k.il == il;
+        return kv->oars_get(ctx, il, true, n_kv, oars_k.idxs, own ? oars_k.packed : nullptr, own ? oars_k.ring : nullptr);
+    }
     auto * base = kv->get_k(ctx, il, n_kv, sinfos[i_cur]);
     if (kv->get_exact_tail() && kv->exact_type(base->type)) {
         return kv->tail_view(ctx, il, true, base, tail_k.il == il ? tail_k.cur : nullptr, tail_k.idxs);
@@ -5900,6 +6170,10 @@ ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il) cons
 }
 
 ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) const {
+    if (kv->is_oars_layer(il)) {
+        const bool own = oars_v.il == il;
+        return kv->oars_get(ctx, il, false, n_kv, oars_v.idxs, own ? oars_v.packed : nullptr, own ? oars_v.ring : nullptr);
+    }
     auto * base = kv->get_v(ctx, il, n_kv, sinfos[i_cur]);
     if (kv->get_exact_tail() && kv->exact_type(base->type)) {
         return kv->tail_view(ctx, il, false, base, tail_v.il == il ? tail_v.cur : nullptr, tail_v.idxs);
@@ -5908,6 +6182,15 @@ ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) cons
 }
 
 ggml_tensor * llama_kv_cache_context::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const {
+    if (kv->get_oarskv()) {
+        if (kv->is_oars_layer(il)) {
+            ggml_tensor * ring = nullptr;
+            ggml_tensor * pack = kv->oars_cpy(ctx, il, true, k_cur, k_idxs, &ring);
+            oars_k = {il, pack, ring, k_idxs};
+            return pack;
+        }
+        k_idxs = ggml_view_1d(ctx, k_idxs, k_idxs->ne[0], 0);
+    }
     if (kv->get_exact_tail() && kv->exact_type(kv->type_k()) && kv->get_v_layer_raw(il)) {
         tail_k = {k_cur, k_idxs, il};
         k_idxs = ggml_view_1d(ctx, k_idxs, k_idxs->ne[0], 0);
@@ -5916,6 +6199,15 @@ ggml_tensor * llama_kv_cache_context::cpy_k(ggml_context * ctx, ggml_tensor * k_
 }
 
 ggml_tensor * llama_kv_cache_context::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il) const {
+    if (kv->get_oarskv()) {
+        if (kv->is_oars_layer(il)) {
+            ggml_tensor * ring = nullptr;
+            ggml_tensor * pack = kv->oars_cpy(ctx, il, false, v_cur, v_idxs, &ring);
+            oars_v = {il, pack, ring, v_idxs};
+            return pack;
+        }
+        v_idxs = ggml_view_1d(ctx, v_idxs, v_idxs->ne[0], 0);
+    }
     if (kv->get_exact_tail() && kv->exact_type(kv->type_v())) {
         tail_v = {v_cur, v_idxs, il};
         v_idxs = ggml_view_1d(ctx, v_idxs, v_idxs->ne[0], 0);
@@ -5925,6 +6217,9 @@ ggml_tensor * llama_kv_cache_context::cpy_v(ggml_context * ctx, ggml_tensor * v_
 
 ggml_tensor * llama_kv_cache_context::build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const {
     auto * idxs = kv->build_input_k_idxs(ctx, ubatch);
+    if (kv->get_oarskv()) {
+        oars_k = {-1, nullptr, nullptr, idxs};
+    }
     if (kv->get_exact_tail()) {
         tail_k = {nullptr, idxs, -1};
     }
@@ -5933,6 +6228,9 @@ ggml_tensor * llama_kv_cache_context::build_input_k_idxs(ggml_context * ctx, con
 
 ggml_tensor * llama_kv_cache_context::build_input_v_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const {
     auto * idxs = kv->build_input_v_idxs(ctx, ubatch);
+    if (kv->get_oarskv()) {
+        oars_v = {-1, nullptr, nullptr, idxs};
+    }
     if (kv->get_exact_tail()) {
         tail_v = {nullptr, idxs, -1};
     }

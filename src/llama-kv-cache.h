@@ -536,6 +536,16 @@ public:
     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
     void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
 
+    // V15-OARSKV-PACKED-2P5BIT-KV-1: packed 2/4-bit K + 2-bit V with an exact FP16 ring (default off)
+    bool get_oarskv() const { return oars; }
+    bool is_oars_layer(int32_t il) const;
+    bool oars_advance(const slot_info & sinfo);
+    // key: restore -> set_rows(ring) -> pack; returns the pack node, ring_out = the written ring
+    ggml_tensor * oars_cpy(ggml_context * ctx, int32_t il, bool key, ggml_tensor * cur, ggml_tensor * idxs,
+                           ggml_tensor ** ring_out) const;
+    ggml_tensor * oars_get(ggml_context * ctx, int32_t il, bool key, uint32_t n_kv, ggml_tensor * idxs,
+                           ggml_tensor * packed, ggml_tensor * ring) const;
+
     //
     // input API
     //
@@ -644,7 +654,30 @@ private:
         ggml_tensor * k_mean = nullptr;
         ggml_tensor * tail_k = nullptr;
         ggml_tensor * tail_v = nullptr;
+
+        // OARSKV (k == v == nullptr when set)
+        ggml_tensor * oars_k_pack  = nullptr; // I8  [k_group_bytes, n_groups]
+        ggml_tensor * oars_v_pack  = nullptr; // I8  [96*n_head, 32*n_groups]
+        ggml_tensor * oars_k_ring  = nullptr; // F16 [256*n_head, n_ring]
+        ggml_tensor * oars_v_ring  = nullptr; // F16 [256*n_head, n_ring]
+        ggml_tensor * oars_order   = nullptr; // I32 [2 + 2*256, n_head], persistent
     };
+
+    bool     oars          = false;
+    uint32_t oars_tail     = 0;
+    uint32_t oars_ring     = 0;
+    uint32_t oars_n_sealed = 0;        // groups [0, n_sealed) live in the packed buffers
+    int32_t  oars_pend_g   = -1;       // pending rollback restore (group, rows) for the next graph
+    int32_t  oars_pend_n   = 0;
+    // controls of the ubatch being applied: read n_sealed, restore (g, n), groups to pack
+    int32_t              oars_cur_sealed = 0;
+    int32_t              oars_cur_rg     = -1;
+    int32_t              oars_cur_rn     = 0;
+    std::vector<int32_t> oars_cur_pack;
+    void oars_cells_changed();
+    void oars_fill_idxs(ggml_tensor * dst, const slot_info & sinfo) const;
+    void oars_state_write(llama_io_write_i & io, const kv_layer & layer) const;
+    bool oars_state_read (llama_io_read_i  & io, const kv_layer & layer, const slot_info & sinfo);
 
     struct tail_slot {
         uint32_t cell = 0;
@@ -939,4 +972,12 @@ private:
         int32_t il = -1;
     };
     mutable tail_input tail_k, tail_v;
+
+    struct oars_input {
+        int32_t       il     = -1;
+        ggml_tensor * packed = nullptr;
+        ggml_tensor * ring   = nullptr;
+        ggml_tensor * idxs   = nullptr;
+    };
+    mutable oars_input oars_k, oars_v;
 };

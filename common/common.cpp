@@ -1726,6 +1726,9 @@ struct llama_context_params common_context_params_to_llama(const common_params &
         cparams.kv_unified = true;
     }
     cparams.cpu_fused_moe_upgate = params.cpu_fused_moe_upgate;
+    cparams.kv_oars_mask    = params.kv_oars_mask.empty() ? nullptr : params.kv_oars_mask.c_str();
+    cparams.kv_oars_profile = params.kv_oars_profile.c_str();
+    cparams.kv_oars_tail    = params.kv_oars_tail;
 
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;
