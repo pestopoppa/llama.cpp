@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-ext.h"
 #include "llama-dflash-select.h"
+#include "llama-dflash-arena.h"
 #include "ggml-c27r6-defaults.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -750,6 +751,15 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader & ml) {
             layer.dflash_ffn_conv_proj  = create_tensor(tn(LLM_TENSOR_DFLASH_FFN_CONV_PROJ,  "weight", i), { n_embd, projected }, 0);
         }
     }
+}
+
+bool llama_model_dflash::is_draft_block(const llm_graph_context & g) {
+    return llama_dflash_is_block(g.n_tokens, g.ubatch.n_seqs_unq, g.hparams.dflash_block_size);
+}
+
+ggml_tensor * llama_model_dflash::output_rows(const llm_graph_context & g, ggml_tensor * cur, bool is_block) {
+    ggml_tensor * inp_out_ids = is_block ? nullptr : g.build_inp_out_ids();
+    return inp_out_ids ? ggml_get_rows(g.ctx0, cur, inp_out_ids) : cur;
 }
 
 std::unique_ptr<llm_graph_context> llama_model_dflash::build_arch_graph(const llm_graph_params & params) const {
@@ -1557,7 +1567,9 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         inpL = cur;
     }
 
-    ggml_tensor * cur = build_norm(inpL, model.output_norm, NULL, LLM_NORM_RMS, -1);
+    const bool is_block = is_draft_block(*this);
+    ggml_tensor * cur = output_rows(*this, inpL, is_block);
+    cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
     cb(cur, "result_norm", -1);
 
     res->t_embd = cur;
@@ -1608,7 +1620,7 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
     ggml_build_forward_expand(gf, cur);
 
     // DSpark: bias the draft logits with the Markov head
-    if (model.dspark_markov_w1) {
+    if (is_block && model.dspark_markov_w1) {
         llama_model_dflash_build_dspark_markov_head(*this, model, inp_tokens);
     }
 }
@@ -1617,6 +1629,10 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
 template <bool is_enc>
 void llama_model_dflash::graph<is_enc>::build_post_sampling() const {
     if constexpr (is_enc) {
+        return;
+    }
+
+    if (!is_draft_block(*this)) {
         return;
     }
 
@@ -1901,6 +1917,9 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llama_model & model, const llm_
     ggml_tensor * cur = build_hc_head(inpL, model.hc_head_fn, model.hc_head_scale, model.hc_head_base);
     cb(cur, "hc_head", -1);
 
+    const bool is_block = is_draft_block(*this);
+    cur = output_rows(*this, cur, is_block);
+
     // confidence head input: the reference scores the pre-norm collapsed hidden state
     res->t_embd = cur;
 
@@ -1922,7 +1941,7 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llama_model & model, const llm_
 
     ggml_build_forward_expand(gf, cur);
 
-    if (model.dspark_markov_w1) {
+    if (is_block && model.dspark_markov_w1) {
         llama_model_dflash_build_dspark_markov_head(*this, model, inp_tokens);
     }
 }

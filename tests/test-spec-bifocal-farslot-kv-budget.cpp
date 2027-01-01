@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -30,12 +31,15 @@ static void test_args(testing & t) {
     t.assert_equal(4, p.refresh_stride);
     t.assert_equal(4, p.n_queries);
     std::vector<std::string> args = {"test", "-m", "unused.gguf", "--draft-bifocal-far", "496", "--draft-bifocal-near", "32",
-                                     "--draft-bifocal-refresh-stride", "7"};
+                                     "--draft-bifocal-refresh-stride", "7", "--draft-bifocal-gguf", "anchor.gguf",
+                                     "--spec-draft-full-block", "--spec-draft-adaptive", "tundra"};
     std::vector<char *> argv;
     for (auto & a : args) {
         argv.push_back(a.data());
     }
     t.assert_true(common_params_parse(int(argv.size()), argv.data(), params, LLAMA_EXAMPLE_SPECULATIVE));
+    t.assert_true(p.gguf_path == "anchor.gguf");
+    t.assert_true(params.speculative.spec_draft_full_block && params.speculative.spec_draft_adaptive == "tundra");
     t.assert_equal(496, p.n_far);
     t.assert_equal(32, p.n_near);
     t.assert_equal(7, p.refresh_stride);
@@ -311,12 +315,98 @@ static void test_budget(testing & t, ggml_type type) {
     }
 }
 
+static void test_residual(testing & t) {
+    ggml_context_ptr ctx(ggml_init({ 16384, nullptr, false }));
+    gguf_context_ptr file(gguf_init_empty());
+    gguf_set_val_str(file.get(), "general.architecture", "dflash2-bifocal-anchor");
+    gguf_set_val_u32(file.get(), "bifocal.near_window", 4);
+    gguf_set_val_u32(file.get(), "bifocal.far_slots", 2);
+    gguf_set_val_u32(file.get(), "bifocal.refresh_stride", 3);
+    gguf_set_val_u32(file.get(), "bifocal.n_kv_heads", 2);
+    gguf_set_val_u32(file.get(), "bifocal.group", 2);
+    gguf_set_val_u32(file.get(), "bifocal.head_dim", 2);
+    gguf_set_val_u32(file.get(), "bifocal.target_layer", 0);
+    gguf_set_val_f32(file.get(), "bifocal.attention_scale", 0.5f);
+    auto * a = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_BF16, 2, 2, 2);
+    auto * w = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_BF16, 8, 3);
+    ggml_set_name(a, "bifocal.anchor.k_adapter");
+    ggml_set_name(w, "bifocal.anchor.res_out");
+    for (auto * tensor : { a, w }) {
+        for (int i = 0; i < ggml_nelements(tensor); ++i) {
+            static_cast<ggml_bf16_t *>(tensor->data)[i] = ggml_fp32_to_bf16((i % 9 - 3) * 0.25f);
+        }
+        gguf_add_tensor(file.get(), tensor);
+    }
+    const auto path = (std::filesystem::temp_directory_path() /
+            ("bifocal-" + std::to_string(std::random_device{}()) + ".gguf")).string();
+    t.assert_true(gguf_write_to_file(file.get(), path.c_str(), false));
+    const auto r = common_bifocal_anchor_residual::load_gguf(path);
+    std::remove(path.c_str());
+    t.assert_true(r.near_window == 4 && r.far_slots == 2 && r.refresh_stride == 3 && r.target_layer == 0);
+    t.assert_true(r.n_kv_heads == 2 && r.group == 2 && r.head_dim == 2 && r.hidden == 3 && r.attention_scale == 0.5f);
+    t.assert_true(r.k_adapter.size() == 8 && r.res_out.size() == 24);
+    float out[6];
+    std::fill_n(out, 6, 1.0f);
+    r.apply_residual(nullptr, 2, nullptr, 0, nullptr, nullptr, 0, out);
+    for (float v : out) {
+        t.assert_true(v == 0.0f);
+    }
+
+    const float q[] = { 1, 2, 0, -1, 2, 1, 0, 3, -1, 3, 2, -2, 1, 0, 1, 1 };
+    const float nk[] = { 1, 0, 1, -1, 0, 2, -2, 1 };
+    const float fk[] = { 0, 1, -1, 2, 2, 0, 1, 1 };
+    const float fv[] = { 3, -1, 0, 1, 2, 1, 0, -2 };
+    r.apply_residual(q, 2, nk, 2, fk, fv, 2, out);
+    for (int b = 0; b < 2; ++b) {
+        double ref[3] = {};
+        for (int h = 0; h < 4; ++h) {
+            const int k = h / 2;
+            double den = 0, num[2] = {};
+            for (int i = 0; i < 2; ++i) {
+                double sn = 0, sf = 0;
+                for (int e = 0; e < 2; ++e) {
+                    const double x = q[8*b + 2*h + e];
+                    sn += x * nk[4*i + 2*k + e];
+                    for (int d = 0; d < 2; ++d) {
+                        sf += x * fk[4*i + 2*k + d] * ((4*k + 2*d + e - 3) * 0.25);
+                    }
+                }
+                den += std::exp(0.5 * sn) + std::exp(0.5 * sf);
+                for (int e = 0; e < 2; ++e) {
+                    num[e] += std::exp(0.5 * sf) * fv[4*i + 2*k + e];
+                }
+            }
+            for (int m = 0; m < 3; ++m) {
+                for (int e = 0; e < 2; ++e) {
+                    ref[m] += num[e] / den * (((8*m + 2*h + e) % 9 - 3) * 0.25);
+                }
+            }
+        }
+        for (int m = 0; m < 3; ++m) {
+            t.assert_true(std::abs(ref[m] - out[3*b + m]) < 1e-4);
+        }
+    }
+}
+
+static void test_real_residual(testing & t) {
+    const char * path = "/mnt/raid0/llm/artifacts/bifocal_anchor_residual_df2_v1/bifocal_drafter.gguf";
+    if (std::filesystem::exists(path)) {
+        const auto r = common_bifocal_anchor_residual::load_gguf(path);
+        t.assert_true(r.near_window == 2048 && r.far_slots == 496 && r.refresh_stride == 4);
+        t.assert_true(r.attention_scale == 0.0625f && r.n_kv_heads == 2 && r.group == 8);
+        t.assert_true(r.head_dim == 256 && r.target_layer == 39 && r.hidden == 2048);
+        t.assert_true(r.k_adapter.size() == 2*256*256 && r.res_out.size() == 2048*4096);
+    }
+}
+
 int main(int argc, char ** argv) {
     testing t;
     if (argc > 1) {
         t.set_filter(argv[1]);
     }
     t.test("draft arguments", test_args);
+    t.test("synthetic anchor residual", test_residual);
+    t.test("real anchor residual", test_real_residual);
     t.test("top K, refresh and rollback", test_selector);
     t.test("GQA 32/8", [](testing & s) { test_parity(s, 32, kv_heads); });
     t.test("GQA 12/4", [](testing & s) { test_parity(s, 12, 4); });

@@ -1478,6 +1478,8 @@ struct llama_model_dflash : public llama_model_base {
     llama_model_dflash(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
+    static bool is_draft_block(const llm_graph_context & g);
+    static ggml_tensor * output_rows(const llm_graph_context & g, ggml_tensor * cur, bool is_block);
     void load_hparams_inkling2(llama_model_loader & ml);
     void load_tensors_inkling2(llama_model_loader & ml);
 

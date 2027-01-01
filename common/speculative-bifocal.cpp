@@ -1,6 +1,8 @@
 #include "speculative-bifocal.h"
 
 #include "ggml-backend.h"
+#include "ggml-cpp.h"
+#include "gguf.h"
 
 #include <algorithm>
 #include <cmath>
@@ -200,4 +202,118 @@ std::vector<float> common_bifocal::attend(const ggml_tensor * q, const ggml_tens
         }
     }
     return far_mass;
+}
+
+common_bifocal_anchor_residual common_bifocal_anchor_residual::load_gguf(const std::string & path) {
+    ggml_context * raw = nullptr;
+    gguf_context_ptr file(gguf_init_from_file(path.c_str(), { false, &raw }));
+    ggml_context_ptr ctx(raw);
+    if (!file || !ctx || gguf_get_version(file.get()) != 3) {
+        throw std::runtime_error("invalid BIFOCAL GGUF v3: " + path);
+    }
+    const auto key = [&](const char * name, gguf_type type) {
+        const auto id = gguf_find_key(file.get(), name);
+        if (id < 0 || gguf_get_kv_type(file.get(), id) != type) {
+            throw std::runtime_error(std::string("missing or invalid GGUF key: ") + name);
+        }
+        return id;
+    };
+    if (std::string(gguf_get_val_str(file.get(), key("general.architecture", GGUF_TYPE_STRING))) != "dflash2-bifocal-anchor") {
+        throw std::runtime_error("unexpected BIFOCAL architecture");
+    }
+    const auto integer = [&](const char * name, uint32_t minimum = 1) {
+        const auto v = gguf_get_val_u32(file.get(), key(name, GGUF_TYPE_UINT32));
+        if (v < minimum || v > INT32_MAX) {
+            throw std::runtime_error(std::string("invalid BIFOCAL dimension: ") + name);
+        }
+        return (int) v;
+    };
+    common_bifocal_anchor_residual r;
+    r.near_window     = integer("bifocal.near_window");
+    r.far_slots       = integer("bifocal.far_slots");
+    r.refresh_stride  = integer("bifocal.refresh_stride");
+    r.n_kv_heads      = integer("bifocal.n_kv_heads");
+    r.group           = integer("bifocal.group");
+    r.head_dim        = integer("bifocal.head_dim");
+    r.target_layer    = integer("bifocal.target_layer", 0);
+    r.attention_scale = gguf_get_val_f32(file.get(), key("bifocal.attention_scale", GGUF_TYPE_FLOAT32));
+    if (!std::isfinite(r.attention_scale) || r.attention_scale <= 0 ||
+            r.n_kv_heads > INT32_MAX / r.group / r.head_dim) {
+        throw std::runtime_error("invalid BIFOCAL attention geometry");
+    }
+
+    const auto * a = ggml_get_tensor(ctx.get(), "bifocal.anchor.k_adapter");
+    const auto * w = ggml_get_tensor(ctx.get(), "bifocal.anchor.res_out");
+    if (!a || a->type != GGML_TYPE_BF16 || a->ne[0] != r.head_dim || a->ne[1] != r.head_dim ||
+            a->ne[2] != r.n_kv_heads || a->ne[3] != 1 ||
+            !w || w->type != GGML_TYPE_BF16 || w->ne[0] != r.n_kv_heads * r.group * r.head_dim ||
+            w->ne[1] <= 0 || w->ne[1] > INT32_MAX || w->ne[2] != 1 || w->ne[3] != 1) {
+        throw std::runtime_error("invalid BIFOCAL anchor tensor type or shape");
+    }
+    r.hidden = (int) w->ne[1];
+    const auto unpack = [](const ggml_tensor * t, std::vector<float> & dst) {
+        const auto * data = static_cast<const ggml_bf16_t *>(t->data);
+        dst.resize(ggml_nelements(t));
+        for (size_t i = 0; i < dst.size(); ++i) {
+            dst[i] = ggml_bf16_to_fp32(data[i]);
+            if (!std::isfinite(dst[i])) {
+                throw std::runtime_error("non-finite BIFOCAL anchor weight");
+            }
+        }
+    };
+    unpack(a, r.k_adapter);
+    unpack(w, r.res_out);
+    return r;
+}
+
+void common_bifocal_anchor_residual::apply_residual(const float * q, int n_tokens, const float * near_k, int n_near,
+        const float * far_k, const float * far_v, int n_far, float * out_hidden) const {
+    if (n_tokens <= 0) {
+        return;
+    }
+    if (n_far <= 0) {
+        std::fill_n(out_hidden, size_t(n_tokens) * hidden, 0.0f);
+        return;
+    }
+    if (n_near < 0 || !q || (n_near && !near_k) || !far_k || !far_v) {
+        throw std::invalid_argument("invalid BIFOCAL attention inputs");
+    }
+    const size_t d = head_dim;
+    const size_t kv = n_kv_heads * d;
+    const size_t width = kv * group;
+    std::vector<float> fk(n_far * kv), o(width), scores(size_t(n_near) + n_far);
+    for (int t = 0; t < n_far; ++t) {
+        for (size_t i = 0; i < kv; ++i) {
+            const float x = far_k[t * kv + i];
+            for (size_t e = 0; e < d; ++e) {
+                fk[t * kv + i / d * d + e] += x * k_adapter[i * d + e];
+            }
+        }
+    }
+    for (int b = 0; b < n_tokens; ++b) {
+        std::fill(o.begin(), o.end(), 0.0f);
+        for (size_t h = 0; h < width; h += d) {
+            const size_t k = h / d / group * d;
+            const float * query = q + b * width + h;
+            for (size_t t = 0; t < scores.size(); ++t) {
+                const float * key = t < size_t(n_near) ? near_k + t * kv : fk.data() + (t - n_near) * kv;
+                scores[t] = attention_scale * std::inner_product(query, query + d, key + k, 0.0f);
+            }
+            const float peak = *std::max_element(scores.begin(), scores.end());
+            float sum = 0.0f;
+            for (float s : scores) {
+                sum += std::exp(s - peak);
+            }
+            const float lse = peak + std::log(sum);
+            for (int t = 0; t < n_far; ++t) {
+                const float weight = std::exp(scores[size_t(n_near) + t] - lse);
+                for (size_t e = 0; e < d; ++e) {
+                    o[h + e] += weight * far_v[t * kv + k + e];
+                }
+            }
+        }
+        for (int m = 0; m < hidden; ++m) {
+            out_hidden[size_t(b) * hidden + m] = std::inner_product(o.begin(), o.end(), res_out.data() + m * width, 0.0f);
+        }
+    }
 }

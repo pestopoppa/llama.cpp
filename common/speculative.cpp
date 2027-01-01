@@ -2,6 +2,8 @@
 #include "speculative-mtp.h"
 #include "speculative-tree.h"
 #include "speculative-cafe3.h"
+#include "speculative-bifocal.h"
+#include "speculative-tundra-width.h"
 
 #include "common.h"
 #include "ggml.h"
@@ -1385,6 +1387,9 @@ static const char * k_ink2_dspark_v3_batch_marker =
 // DFlash: block-diffusion drafting with a draft-side KV cache injection
 struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     common_params_speculative_draft params;
+    std::unique_ptr<common_bifocal_anchor_residual> bifocal;
+    std::vector<common_tundra::Est> tundra;
+    bool full_block = false;
 
     llama_batch batch;        // noise tokens
     llama_batch batch_inject; // target features for KV cache injection
@@ -1633,6 +1638,21 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 lilicorr_top_k = std::atoi(buf);
                 is_lilicorr    = lilicorr_top_k > 0;
             }
+        }
+        if (!this->params.bifocal.gguf_path.empty()) {
+            bifocal = std::make_unique<common_bifocal_anchor_residual>(
+                    common_bifocal_anchor_residual::load_gguf(this->params.bifocal.gguf_path));
+            const auto & r = *bifocal;
+            if (!is_dflash2 || r.hidden != n_embd_dec || r.target_layer >= n_layer_tgt) {
+                throw std::runtime_error("BIFOCAL residual is incompatible with the draft or target model");
+            }
+            LOG_INF("%s: dflash2-bifocal-anchor kv=%d group=%d head_dim=%d hidden=%d layer=%d weights=%.2f MiB\n",
+                    __func__, r.n_kv_heads, r.group, r.head_dim, r.hidden, r.target_layer,
+                    (r.k_adapter.size() + r.res_out.size()) * sizeof(float) / 1048576.0);
+        }
+        full_block = params.spec_draft_full_block && !is_dspark;
+        if (is_dflash2 && params.spec_draft_adaptive == "tundra") {
+            tundra.resize(n_seq);
         }
         if (is_dflash2) {
             const auto hidraft = llama_hidraft::config_from_env();
@@ -1977,6 +1997,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             return;
         }
 
+        if (!tundra.empty()) {
+            tundra[seq_id] = common_tundra::Est();
+        }
         const int32_t N = (int32_t) prompt.size();
         if (N <= 0) {
             return;
@@ -2513,6 +2536,27 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             ? common_speculative_dflash_n_max(params.n_max, active_slots, np4_n_max)
             : params.n_max;
 
+        // A batched selector needs equal strides, even when slots request different widths.
+        int32_t width = n_draft_max;
+        if (!tundra.empty()) {
+            width = 0;
+            for (llama_seq_id id = 0; id < (llama_seq_id) n_seq; ++id) {
+                const auto & dp = dparams[id];
+                if (dp.drafting) {
+                    auto & est = tundra[id];
+                    const int cap = dp.n_max >= 0 ? std::min(n_draft_max, dp.n_max) : n_draft_max;
+                    est.prev = common_tundra::tundra_width(est.p, est.prev, 6.0, cap);
+                    width = std::max(width, est.prev);
+                }
+            }
+            if (width == 0) {
+                return;
+            }
+        }
+        const bool pad = full_block && block_size > width + 1 &&
+                uint64_t(block_size) * active_slots <= llama_n_batch(ctx_dft) &&
+                uint32_t(block_size) <= llama_n_ubatch(ctx_dft);
+
         // build one batch holding every drafting sequence's noise block into a single decode)
         // record where each block starts and its size
         std::vector<int32_t> i_block_beg(n_seq, -1);
@@ -2528,7 +2572,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
             const int32_t n = (int32_t) dp.n_past;
 
-            const int32_t n_draft = n_draft_max;
+            const int32_t n_draft = pad ? block_size - 1 : width;
 
             const int32_t n_block_tokens = n_draft + (is_dspark ? 0 : 1);
             i_block_beg[seq_id] = batch.n_tokens;
@@ -2591,7 +2635,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             auto & dp = dparams[seq_id];
 
             const int32_t beg            = i_block_beg[seq_id];
-            const int32_t n_block_tokens = n_block[seq_id];
+            const int32_t stride         = n_block[seq_id];
+            const int32_t n_block_tokens = tundra.empty() ? n_draft_max + (is_dspark ? 0 : 1) : tundra[seq_id].prev + 1;
 
             auto * smpl = smpls[seq_id].get();
 
@@ -2611,12 +2656,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 if (params.p_min > 0.0f) {
                     GGML_ABORT("LLAMA_DFLASH_DEV_SELECT=1 does not support --draft-p-min > 0 (%.3f); set LLAMA_DFLASH_DEV_SELECT=0", params.p_min);
                 }
-                GGML_ASSERT(n_block_tokens <= (int32_t) llama_n_ubatch(ctx_dft) && "DEV_SELECT needs n_block_tokens <= n_ubatch");
+                GGML_ASSERT(stride <= (int32_t) llama_n_ubatch(ctx_dft) && "DEV_SELECT needs n_block_tokens <= n_ubatch");
                 const float * ids = dflash2_nextn;
                 GGML_ASSERT(ids && "DFlash2 dev-select produced no ids");
-                const int32_t blk = beg / n_block_tokens;
+                const int32_t blk = beg / stride;
                 for (int32_t i = 1; i < n_block_tokens; ++i) {
-                    result.push_back((llama_token) ids[(size_t) blk * (n_block_tokens - 1) + (i - 1)]);
+                    result.push_back((llama_token) ids[(size_t) blk * (stride - 1) + (i - 1)]);
                 }
                 if (dp.tree_alts) {
                     dp.tree_alts->clear();
@@ -3145,8 +3190,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
     }
 
-    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
-        // noop
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (!tundra.empty() && !is_other) {
+            tundra[seq_id].update((int) n_last_proposed[seq_id], n_accepted);
+        }
     }
 
     bool need_embd() const override {

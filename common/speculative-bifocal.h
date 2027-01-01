@@ -42,3 +42,15 @@ private:
 
     void rotate(const float * src, float * dst, int32_t delta) const;
 };
+
+struct common_bifocal_anchor_residual {
+    int near_window, far_slots, refresh_stride, n_kv_heads, group, head_dim, target_layer, hidden;
+    float attention_scale;
+    std::vector<float> k_adapter, res_out;
+
+    static common_bifocal_anchor_residual load_gguf(const std::string & path);
+
+    // One sequence, contiguous [tokens, heads, head_dim] inputs and [tokens, hidden] output.
+    void apply_residual(const float * q, int n_tokens, const float * near_k, int n_near,
+                        const float * far_k, const float * far_v, int n_far, float * out_hidden) const;
+};

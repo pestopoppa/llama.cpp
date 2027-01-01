@@ -447,6 +447,9 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llama_model & model, const ll
     ggml_tensor * cur = build_hc_pre(inpL, pre_mix, -1);
     cb(cur, "hc_head", -1);
 
+    const bool is_block = is_draft_block(*this);
+    cur = output_rows(*this, cur, is_block);
+
     // model.py:1154 -- the confidence head scores the PRE-norm collapsed hidden state.
     res->t_embd = cur;
 
@@ -470,5 +473,7 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llama_model & model, const ll
     // model.py:1145-1155 -- the sequential Markov-bias chain and the confidence head. Shared
     // verbatim with the V4 DSpark graph; see build_dspark_markov_head in dflash.cpp.
     GGML_ASSERT(model.dspark_markov_w1 && "DSpark v41 draft is missing markov_w1");
-    llama_model_dflash_build_dspark_markov_head(*this, model, inp_tokens);
+    if (is_block) {
+        llama_model_dflash_build_dspark_markov_head(*this, model, inp_tokens);
+    }
 }

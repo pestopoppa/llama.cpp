@@ -639,6 +639,8 @@ llama_model_dflash::graph_inkling2::graph_inkling2(const llama_model & model, co
         cb(cur, "dspark_layer", il);
     }
 
+    const bool is_block = is_draft_block(*this);
+    cur = output_rows(*this, cur, is_block);
     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
     res->t_embd = cur;
 
@@ -719,10 +721,10 @@ llama_model_dflash::graph_inkling2::graph_inkling2(const llama_model & model, co
     cb(cur, "dspark_lm_head_inp", -1);
     ggml_mul_mat_set_prec(base, GGML_PREC_F32);
     if (base->ne[0] > (int64_t) hparams.n_vocab_unpadded) {
-        base = ggml_view_2d(ctx0, base, hparams.n_vocab_unpadded, n_tokens, base->nb[1], 0);
+        base = ggml_view_2d(ctx0, base, hparams.n_vocab_unpadded, base->ne[1], base->nb[1], 0);
     }
 
-    if (block > (int64_t) hparams.dflash_block_size) {
+    if (!is_block) {
         res->t_logits = ggml_cont(ctx0, base);
         ggml_build_forward_expand(gf, res->t_logits);
         return;

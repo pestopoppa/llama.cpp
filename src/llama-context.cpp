@@ -276,6 +276,12 @@ llama_context::llama_context(
     //     may need to be backend-dependent
     LLAMA_LOG_INFO("%s: constructing llama_context\n", __func__);
 
+    if (model.arch == LLM_ARCH_DFLASH) {
+        const char * stats = getenv("LLAMA_DFLASH_ARENA_STATS");
+        if (stats && strcmp(stats, "1") == 0) {
+            dflash_stats = std::make_unique<llama_dflash_arena_stats>();
+        }
+    }
     t_start_us = model.t_start_us;
     t_load_us  = model.t_load_us;
 
@@ -856,6 +862,17 @@ static bool llama_device_accept_enabled(); // AK-GAP-1-SAMPLE, defined below
 static bool llama_lazy_verify_argmax_enabled(); // OPT-195, defined below
 
 llama_context::~llama_context() {
+    if (dflash_stats) {
+        const auto & i = dflash_stats->inject;
+        const auto & d = dflash_stats->draft;
+        size_t bytes = 0;
+        for (size_t size : backend_buf_exp_size) {
+            bytes += size;
+        }
+        LLAMA_LOG_INFO("dflash: inject_calls=%" PRIu64 " inject_reuses=%" PRIu64 " inject_rebuilds=%" PRIu64
+                       " draft_calls=%" PRIu64 " draft_reuses=%" PRIu64 " draft_rebuilds=%" PRIu64 " draft_reserve_mib=%.2f\n",
+                       i.calls, i.reuses, i.rebuilds, d.calls, d.reuses, d.rebuilds, bytes / 1048576.0);
+    }
     // DF2-DRAFT-SHARED-COMPUTE-BUF-1: unlink; the pool itself is refcounted in ggml-alloc
     if (share_parent) {
         share_parent->share_child = nullptr;
@@ -989,6 +1006,14 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
     }
 }
 
+static uint32_t decoder_reserve_tokens(const llama_model & model, const llama_cparams & cparams) {
+    const uint32_t n = std::min(cparams.n_ctx, cparams.n_ubatch);
+    if (model.arch == LLM_ARCH_DFLASH && model.hparams.dflash_block_size > 0) {
+        return std::min<uint64_t>(n, uint64_t(model.hparams.dflash_block_size) * cparams.n_seq_max);
+    }
+    return n;
+}
+
 void llama_context::sched_reserve() {
     if (!sched_need_reserve) {
         return;
@@ -1003,9 +1028,10 @@ void llama_context::sched_reserve() {
     const int64_t t_start_us = ggml_time_us();
 
     const uint32_t n_seqs = cparams.n_seq_max;
-    const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+    const uint32_t n_full = std::min(cparams.n_ctx, cparams.n_ubatch);
+    const uint32_t n_tokens = decoder_reserve_tokens(model, cparams);
 
-    const size_t max_nodes = this->graph_max_nodes(n_tokens);
+    const size_t max_nodes = this->graph_max_nodes(n_full);
 
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
@@ -1073,6 +1099,17 @@ void llama_context::sched_reserve() {
 
     const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
 
+    // Feature fusion still processes full prompt ubatches.
+    std::vector<size_t> encoder_sizes;
+    if (n_tokens < n_full && llama_model_has_encoder(&model)) {
+        if (model.hparams.no_alloc) {
+            encoder_sizes.resize(backend_ptrs.size());
+        }
+        if (!graph_reserve(n_full, 1, n_full, nullptr, model.hparams.no_alloc, encoder_sizes.data(), true)) {
+            throw std::runtime_error("failed to reserve DFlash encoder buffers");
+        }
+    }
+
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
     {
         auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(),
@@ -1122,6 +1159,9 @@ void llama_context::sched_reserve() {
         ggml_backend_buffer_type_t buft    = backend_buft[i];
         if (!model.hparams.no_alloc) {
             backend_buf_exp_size[i] = ggml_backend_sched_get_buffer_size(sched.get(), backend);
+        }
+        if (!encoder_sizes.empty()) {
+            backend_buf_exp_size[i] = std::max(backend_buf_exp_size[i], encoder_sizes[i]);
         }
         if (backend_buf_exp_size[i] > 1) {
             LLAMA_LOG_INFO("%s: %10s compute buffer size = %8.2f MiB\n", __func__,
@@ -1286,7 +1326,7 @@ bool llama_context::memory_update(bool optimize) {
         }
 
         const uint32_t n_seqs = cparams.n_seq_max;
-        const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+        const uint32_t n_tokens = decoder_reserve_tokens(model, cparams);
 
         const uint32_t n_outputs_max = std::min(n_tokens, cparams.n_outputs_max);
 
@@ -2424,6 +2464,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         n_share_stale_rebuilds++;
     }
 
+    bool reused = true;
     if (cache_hit && !share_stale) {
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
         n_graph_cache_hits++;
@@ -2440,6 +2481,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         n_reused++;
     } else {
+        reused = false;
         res->reset();
 
         ggml_backend_sched_reset(sched.get());
@@ -2477,6 +2519,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
         }
+    }
+
+    if (dflash_stats && gtype != LLM_GRAPH_TYPE_ENCODER) {
+        dflash_stats->record(!ubatch.token, reused);
     }
 
     // KVC-GATESIGHT-HIPGRAPH-SAFE-CAPTURE-1: per-ubatch callback; decode/verify ubatches run with the caller's callback (usually none)
@@ -4089,7 +4135,7 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
 }
 
 ggml_cgraph * llama_context::graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes, bool encoder) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
     GGML_ASSERT(n_outputs >= 1);
 
@@ -4130,7 +4176,8 @@ ggml_cgraph * llama_context::graph_reserve(
 
     auto * res = gf_res_reserve.get();
 
-    const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
+    auto gparams = graph_params(res, ubatch, mctx, encoder ? LLM_GRAPH_TYPE_ENCODER : ctx_type_to_graph_type(cparams.ctx_type));
+    gparams.is_reserve = true;
 
     res->reset();
 

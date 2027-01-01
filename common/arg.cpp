@@ -4235,6 +4235,30 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_DFLASH_TAP_SOURCE"));
     add_opt(common_arg(
+        {"--draft-bifocal-gguf"}, "PATH",
+        "load BIFOCAL anchor residual weights (default: disabled)",
+        [](common_params & params, const std::string & value) {
+            params.speculative.draft.bifocal.gguf_path = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-draft-full-block"},
+        "use the full trained DFlash block for drafting (default: off)",
+        [](common_params & params) {
+            params.speculative.spec_draft_full_block = true;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-draft-adaptive"}, "none|tundra",
+        "adaptive DFlash2 draft width (default: none)",
+        [](common_params & params, const std::string & value) {
+            if (value != "none" && value != "tundra") {
+                throw std::invalid_argument("invalid adaptive draft policy");
+            }
+            params.speculative.spec_draft_adaptive = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
         {"--draft-bifocal-far"}, "N",
         string_format("BIFOCAL CPU prototype: distant target KV slots (0..%d, default: 0 = off)", common_params_bifocal::max_far),
         [](common_params & params, int value) {

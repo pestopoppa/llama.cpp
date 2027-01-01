@@ -356,6 +356,7 @@ struct common_params_model {
 };
 
 struct common_params_bifocal {
+    std::string gguf_path;
     static constexpr int32_t max_far = 496;
     int32_t n_far = 0;
     int32_t refresh_stride = 4;
@@ -417,6 +418,9 @@ struct common_params_speculative_ngram_cache {
 };
 
 struct common_params_speculative {
+    bool spec_draft_full_block = false;
+    std::string spec_draft_adaptive = "none";
+
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
 
     // used by Simple, MTP, Eagle3, etc. - all methods that require some kind of draft model

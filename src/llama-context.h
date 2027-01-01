@@ -3,6 +3,7 @@
 #include "llama.h"
 #include "llama-ext.h"
 #include "llama-cparams.h"
+#include "llama-dflash-arena.h"
 #include "llama-graph.h"
 #include "llama-adapter.h"
 #include "llama-sync-plan.h"
@@ -306,7 +307,8 @@ public:
 
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr,
+        bool encoder = false);
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
@@ -554,6 +556,7 @@ private:
     mutable int32_t n_p_eval = 0; // number of tokens in eval calls for the prompt (with batch size > 1)
     mutable int32_t n_eval   = 0; // number of eval calls
 
+    std::unique_ptr<llama_dflash_arena_stats> dflash_stats;
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
     mutable int64_t n_fused_decode = 0; // number of ubatches served by model.fused_decode (no graph)
 
