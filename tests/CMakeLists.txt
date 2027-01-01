@@ -1023,3 +1023,7 @@ target_link_libraries(test-moe-topr PRIVATE ggml Threads::Threads)
 llama_test(test-moe-topr)
 llama_test(test-moe-topr NAME test-moe-topr-rank ARGS rank)
 llama_test(test-moe-topr NAME test-moe-topr-threshold ARGS threshold)
+
+add_executable(test-krn-frost-gfx90a-overflow test-krn-frost-gfx90a-overflow.cpp)
+target_compile_features(test-krn-frost-gfx90a-overflow PRIVATE cxx_std_17)
+llama_test(test-krn-frost-gfx90a-overflow)
