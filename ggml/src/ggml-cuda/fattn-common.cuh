@@ -6,6 +6,9 @@
 #include "vecdotq.cuh"
 #include "q8-preq-emit.cuh"
 #include "fattn.cuh"
+#ifdef GGML_USE_HIP
+#include "fattn-wavefit.h"
+#endif
 
 #include <cstdint>
 
@@ -1380,9 +1383,72 @@ static __global__ void flash_attn_combine_results(
     }
 }
 
+#ifdef GGML_USE_HIP
+static inline bool ggml_hip_fattn_wavefit_merge(const ggml_tensor * dst, int splits) {
+    const bool epi_sig = g_fa_sigmoid_epi.fa == dst && !g_fa_sigmoid_epi.consumed;
+    return splits > 1 && !epi_sig && ggml_hip_fattn_wavefit_inplace_enabled();
+}
+
+// As in the D=128 fused kernel, dst_meta carries parts, float2 metadata and row counters.
+static inline void ggml_hip_wavefit_alloc(ggml_cuda_pool_alloc<float2> & scratch, const ggml_tensor * dst,
+                                         int splits, cudaStream_t stream) {
+    const size_t rows = ggml_nrows(dst);
+    const size_t offset = splits*(ggml_nelements(dst)/2 + rows);
+    scratch.alloc(offset + (rows + 1)/2);
+    CUDA_CHECK(cudaMemsetAsync(scratch.ptr + offset, 0, rows*sizeof(unsigned int), stream));
+}
+
+template<int D>
+static __device__ __forceinline__ void ggml_hip_wavefit_combine(
+        const float * parts, const float2 * meta, unsigned int * counters, float * dst, size_t row) {
+    const int tid = threadIdx.y*blockDim.x + threadIdx.x;
+    const int splits = gridDim.y;
+    __shared__ bool last;
+
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        last = atomicAdd(counters + row, 1u) == gridDim.y - 1;
+    }
+    __syncthreads();
+    if (last) {
+        __threadfence();
+        parts += row*splits*D;
+        meta  += row*splits;
+        dst   += row*D;
+        float kqmax = meta[0].x;
+        for (int l = 1; l < splits; ++l) {
+            kqmax = max(kqmax, meta[l].x);
+        }
+        for (int i = tid; i < D; i += blockDim.x*blockDim.y) {
+            float numerator = 0.0f;
+            float denominator = 0.0f;
+            for (int l = 0; l < splits; ++l) {
+                const float scale = fattn_combine_scale(meta[l].x, kqmax);
+                numerator   += scale * parts[l*D + i];
+                denominator += scale * meta[l].y;
+            }
+            dst[i] = fattn_div_rowsum(numerator, denominator);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            atomicExch(counters + row, 0u);
+        }
+    }
+    // A grouped CTA may reuse last for the next head or column.
+    __syncthreads();
+}
+#endif
+
 // KV split count (gridDim.y) for the non-stream-k kernels: start at the occupancy limit and grow while the tail
 // efficiency of the last wave of blocks improves. Shared by launch_fattn and the Wave 11A exact-split mode.
 static int ggml_cuda_fattn_parallel_blocks(const int ntiles_dst, const int ntiles_KV, const int max_blocks_per_sm, const int nsm) {
+#ifdef GGML_USE_HIP
+    if (ggml_hip_fattn_wavefit_enabled()) {
+        static const auto params = ggml_hip_wavefit_params::from_env();
+        return ggml_hip_wavefit_parallel_blocks(ntiles_dst, ntiles_KV, max_blocks_per_sm, nsm, params);
+    }
+#endif
     // parallel_blocks must not be larger than what the tensor size allows:
     int parallel_blocks = std::min(max_blocks_per_sm, ntiles_KV);
 
@@ -1416,7 +1482,8 @@ void launch_fattn(
     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const int warp_size = WARP_SIZE,
     const bool kv_skip_supported = true, // false if the kernel cannot skip dead KV blocks (see flash_attn_mask_to_KV_live)
     const int parallel_blocks_fixed = 0, // > 0: use this KV split count (clamped to ntiles_KV) instead of the heuristic
-    fattn_kernel_t sig_epi_kernel = nullptr // WAVE 26A: gate-epilogue twin of fattn_kernel, used only if parallel_blocks == 1
+    fattn_kernel_t sig_epi_kernel = nullptr, // WAVE 26A: gate-epilogue twin of fattn_kernel, used only if parallel_blocks == 1
+    fattn_kernel_t inplace_kernel = nullptr
 ) {
     constexpr int ncols = ncols1 * ncols2;
 
@@ -1575,6 +1642,10 @@ void launch_fattn(
 
     const int ntiles_KV = (K->ne[1] + nbatch_fa - 1) / nbatch_fa; // Max. number of parallel blocks limited by KV cache length.
 
+    bool inplace = false;
+#ifndef GGML_USE_HIP
+    GGML_UNUSED(inplace_kernel);
+#endif
     dim3 blocks_num;
     if (stream_k) {
         // For short contexts it can be faster to have the SMs work on whole tiles because this lets us skip the fixup.
@@ -1643,7 +1714,14 @@ void launch_fattn(
         blocks_num.y = parallel_blocks;
         blocks_num.z = ntiles_z_gqa*K->ne[2]*Q->ne[3];
 
-        if (parallel_blocks > 1) {
+#ifdef GGML_USE_HIP
+        inplace = inplace_kernel && ggml_hip_fattn_wavefit_merge(dst, parallel_blocks);
+        if (inplace) {
+            ggml_hip_wavefit_alloc(dst_tmp_meta, dst, parallel_blocks, main_stream);
+            fattn_kernel = inplace_kernel;
+        }
+#endif
+        if (parallel_blocks > 1 && !inplace) {
             dst_tmp.alloc(parallel_blocks*ggml_nelements(KQV));
             dst_tmp_meta.alloc(parallel_blocks*ggml_nrows(KQV));
         }
@@ -1683,7 +1761,7 @@ void launch_fattn(
         // epilogue to ride on, so launch the single-head kernel's sig_epi twin instead: it writes sigmoid(gate) * attn
         // straight into the MUL output (+ Q8_1 out-proj preq). The otherwise-unused dst_meta/sinks args carry gate/aq.
         fattn_kernel_t launch_kernel = fattn_kernel;
-        float *        launch_dst    = !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data;
+        float *        launch_dst    = !stream_k && parallel_blocks > 1 && !inplace ? dst_tmp.ptr : (float *) KQV->data;
         float2 *       launch_meta   = dst_tmp_meta.ptr;
         const char *   launch_sinks  = sinks ? ((const char *) sinks->data) : nullptr;
 #if defined(GGML_USE_HIP)
@@ -1771,7 +1849,7 @@ void launch_fattn(
                  Q->ne[1], Q->ne[2], gqa_ratio, total_work,
                  fd_k_j_z_ne12, fd_k_j_z, fd_k_j, fd_k);
         }
-    } else if (parallel_blocks > 1) {
+    } else if (parallel_blocks > 1 && !inplace) {
         const dim3 block_dim_combine(DV, 1, 1);
         const dim3 blocks_num_combine(Q->ne[1], Q->ne[2], Q->ne[3]);
         const size_t nbytes_shared_combine = parallel_blocks*sizeof(float2);
