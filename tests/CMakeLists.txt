@@ -229,6 +229,16 @@ llama_build_and_test(test-dtree-greedy.cpp ARGS ${PROJECT_SOURCE_DIR}/tests/dtre
 
 if (GGML_CPU)
     if (UNIX AND NOT GGML_BACKEND_DL)
+        if (GGML_NATIVE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+            find_package(Threads REQUIRED)
+            add_executable(test-cpu-leannative-narrow-acc test-cpu-leannative-narrow-acc.cpp)
+            target_include_directories(test-cpu-leannative-narrow-acc PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+            target_compile_options(test-cpu-leannative-narrow-acc PRIVATE -march=native)
+            target_link_libraries(test-cpu-leannative-narrow-acc PRIVATE ggml ggml-cpu Threads::Threads)
+            llama_test(test-cpu-leannative-narrow-acc)
+            set_tests_properties(test-cpu-leannative-narrow-acc PROPERTIES SKIP_RETURN_CODE 77)
+        endif()
+
         add_executable(test-cpu-gdn-wy2-chain-l2-chunk test-cpu-gdn-wy2-chain-l2-chunk.cpp)
         target_link_libraries(test-cpu-gdn-wy2-chain-l2-chunk PRIVATE ggml ggml-cpu)
         llama_test(test-cpu-gdn-wy2-chain-l2-chunk)
