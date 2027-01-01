@@ -8,6 +8,7 @@
 #include "llama.h"
 #include "sampling.h"
 #include "speculative.h"
+#include "stopharm-probe.h"
 #include "server-common.h"
 #include <atomic>
 #include <chrono>
@@ -33,6 +34,31 @@ static const char k_spec_pit_build_marker[] =
 //
 // task_params
 //
+
+void task_params::parse_stopharm(const json & data) {
+    if (data.contains("stopharm_mode")) {
+        const auto & mode = data.at("stopharm_mode");
+        common_stopharm_mode parsed;
+        if (!mode.is_string() || !common_stopharm_mode_parse(mode.get<std::string>(), parsed)) {
+            throw std::invalid_argument("stopharm_mode must be off, shadow or enforce");
+        }
+        stopharm_mode = mode.get<std::string>();
+    }
+    if (data.contains("stopharm_alpha")) {
+        const auto & alpha = data.at("stopharm_alpha");
+        if (!alpha.is_string() && !alpha.is_number()) {
+            throw std::invalid_argument("stopharm_alpha must be a string or number");
+        }
+        stopharm_alpha = alpha.is_string() ? alpha.get<std::string>() : alpha.dump();
+    }
+    if (data.contains("stopharm_tau")) {
+        const auto & tau = data.at("stopharm_tau");
+        if (!tau.is_number()) {
+            throw std::invalid_argument("stopharm_tau must be a number");
+        }
+        stopharm_tau = tau.get<float>();
+    }
+}
 
 json task_params::format_logit_bias(const std::vector<llama_logit_bias> & logit_bias) const {
     json data = json::array();

@@ -46,6 +46,7 @@
 #include <memory>
 #include <filesystem>
 #include <utility>
+#include <cmath>
 #include <fstream>
 #include <condition_variable>
 #include <mutex>
@@ -600,6 +601,8 @@ struct server_batch {
 
 struct server_slot {
     int id;
+    common_stopharm_mode stopharm_mode = COMMON_STOPHARM_OFF;
+    double stopharm_tau = -1;
     std::unique_ptr<common_stopharm_slot_state> stopharm;
 
     llama_context * ctx_tgt = nullptr;
@@ -923,6 +926,8 @@ struct server_slot {
 
         task_prev = std::move(task);
         stopharm.reset();
+        stopharm_mode = COMMON_STOPHARM_OFF;
+        stopharm_tau = -1;
         task.reset();
 
         llama_set_sampler(ctx_tgt, id, nullptr);
@@ -1024,7 +1029,7 @@ struct server_slot {
     }
 
     bool can_speculate() const {
-        return !!spec;
+        return spec && !stopharm;
     }
 
     void add_token(const completion_token_output & token) {
@@ -1678,7 +1683,9 @@ public:
     common_stopharm_mode stopharm_mode = COMMON_STOPHARM_OFF;
     common_stopharm_probe stopharm_probe;
     llama_tokens stopharm_suffix;
-    double stopharm_tau = 0;
+    double stopharm_tau = -1;
+    common_stopharm_manifest stopharm_manifest;
+    bool stopharm_loaded = false;
 
     server_queue    queue_tasks;
     server_response queue_results;
@@ -1891,14 +1898,7 @@ private:
 
         params_base = params;
         common_stopharm_mode_parse(params.stopharm_mode, stopharm_mode);
-        if (params.stopharm_probe.empty()) {
-            stopharm_mode = COMMON_STOPHARM_OFF;
-        }
-        if (stopharm_mode != COMMON_STOPHARM_OFF) {
-            // A boundary must be decoded before accepting any following token.
-            params_base.speculative = {};
-            params_base.sampling.backend_sampling = false;
-        }
+        stopharm_loaded = false;
         mobius = server_mobius_model(params_base.model.path);
         if (mobius) {
             params_base.attention_type = LLAMA_ATTENTION_TYPE_NON_CAUSAL;
@@ -2081,8 +2081,8 @@ private:
 
         vocab = llama_model_get_vocab(model_tgt);
 
-        if (stopharm_mode != COMMON_STOPHARM_OFF) {
-            common_stopharm_manifest manifest;
+        if (!params.stopharm_probe.empty()) {
+            auto & manifest = stopharm_manifest;
             std::string err;
             const auto & weights = params.stopharm_probe;
             const auto path = params.stopharm_manifest.empty()
@@ -2097,19 +2097,27 @@ private:
                 SRV_ERR("%s", "StopHarm weights checksum mismatch\n");
                 return false;
             }
+            // The common loader retains tau values but drops certification flags.
+            const auto metadata = json::parse(std::ifstream(path), nullptr, false);
+            auto & thresholds = manifest.thresholds;
+            thresholds.erase(std::remove_if(thresholds.begin(), thresholds.end(), [&](const auto & entry) {
+                return !metadata.contains("thresholds") || !metadata["thresholds"].contains(entry.first) ||
+                       !metadata["thresholds"][entry.first].contains("certified") ||
+                       metadata["thresholds"][entry.first]["certified"] != true;
+            }), thresholds.end());
+
             stopharm_tau = params.stopharm_tau;
-            if (stopharm_tau < 0 && !manifest.tau_for_alpha(params.stopharm_alpha, stopharm_tau)) {
-                SRV_ERR("missing StopHarm threshold for alpha %s\n", params.stopharm_alpha.c_str());
-                return false;
+            if (stopharm_tau < 0) {
+                manifest.tau_for_alpha(params.stopharm_alpha, stopharm_tau);
             }
             stopharm_suffix = common_tokenize(vocab, manifest.close_suffix, false, true);
             // HF hidden_states[0] is the embedding, block indices start at zero.
             if (manifest.hidden_size != stopharm_probe.d_hidden || llama_model_n_embd(model_tgt) != manifest.hidden_size ||
-                stopharm_suffix.empty() || manifest.layer_index < 1 ||
-                !llama_set_stopharm_tap_layer(ctx_tgt, manifest.layer_index - 1)) {
+                stopharm_suffix.empty() || manifest.layer_index < 1 || manifest.layer_index > llama_model_n_layer(model_tgt)) {
                 SRV_ERR("%s", "incompatible StopHarm model, layer or suffix\n");
                 return false;
             }
+            stopharm_loaded = true;
         }
 
         n_ctx = llama_n_ctx(ctx_tgt);
@@ -2344,6 +2352,10 @@ private:
             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
             slot.callback_on_release = [this](int id_slot) {
+                if (stopharm_loaded && llama_get_stopharm_tap_layer(ctx_tgt) >= 0 &&
+                        std::none_of(slots.begin(), slots.end(), [](const server_slot & s) { return s.stopharm != nullptr; })) {
+                    llama_set_stopharm_tap_layer(ctx_tgt, -1);
+                }
                 queue_tasks.pop_deferred_task(id_slot);
             };
 
@@ -3561,6 +3573,32 @@ private:
         return output;
     }
 
+    void resolve_stopharm(server_slot & slot, const task_params & params) const {
+        slot.stopharm_mode = COMMON_STOPHARM_OFF;
+        slot.stopharm_tau = -1;
+        auto mode = stopharm_mode;
+        if (!stopharm_loaded || (!params.stopharm_mode.empty() && !common_stopharm_mode_parse(params.stopharm_mode, mode)) ||
+                mode == COMMON_STOPHARM_OFF) {
+            return;
+        }
+
+        double tau = stopharm_tau;
+        if (std::isfinite(params.stopharm_tau) && params.stopharm_tau >= 0) {
+            tau = params.stopharm_tau;
+        } else if (!params.stopharm_alpha.empty()) {
+            char * end = nullptr;
+            std::strtod(params.stopharm_alpha.c_str(), &end);
+            if (end != params.stopharm_alpha.c_str() + params.stopharm_alpha.size() ||
+                    !stopharm_manifest.tau_for_alpha(params.stopharm_alpha, tau)) {
+                return;
+            }
+        }
+        if (std::isfinite(tau) && tau >= 0) {
+            slot.stopharm_mode = mode;
+            slot.stopharm_tau = tau;
+        }
+    }
+
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
         // process per-request lora adapters
         if (!task.params.lora.empty()) {
@@ -3638,6 +3676,10 @@ private:
 
         // initialize samplers
         if (task.need_sampling()) {
+            resolve_stopharm(slot, task.params);
+            if (slot.stopharm_mode != COMMON_STOPHARM_OFF) {
+                task.params.sampling.backend_sampling = false;
+            }
             try {
                 slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
             } catch (std::exception & e) {
@@ -3648,7 +3690,8 @@ private:
 
             const bool need_pre_sample_logits = task.params.sampling.n_probs > 0 && !task.params.post_sampling_probs;
 
-            if (stopharm_mode != COMMON_STOPHARM_OFF) {
+            if (slot.stopharm_mode != COMMON_STOPHARM_OFF) {
+                llama_set_stopharm_tap_layer(ctx_tgt, stopharm_manifest.layer_index - 1);
                 slot.stopharm = std::make_unique<common_stopharm_slot_state>();
                 slot.stopharm->inside_think = common_stopharm_text_inside_think(task.tokens.detokenize(ctx_tgt, true));
             }
@@ -8144,9 +8187,9 @@ private:
                         slot.release();
                         return;
                     }
-                    sh->eval_checkpoint(stopharm_probe, hidden, stopharm_tau);
+                    sh->eval_checkpoint(stopharm_probe, hidden, slot.stopharm_tau);
                 }
-                id = sh->next_suffix_token(stopharm_mode, stopharm_suffix);
+                id = sh->next_suffix_token(slot.stopharm_mode, stopharm_suffix);
                 const float * logits = llama_get_logits_ith(ctx_tgt, tok_idx);
                 if (!logits) {
                     send_error(*slot.task, "StopHarm logits unavailable");
@@ -8895,6 +8938,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     meta->slot_n_ctx,
                     meta->logit_bias_eog,
                     data);
+            task.params.parse_stopharm(data);
             common_params_sampling_phase_from_json(task.params.sampling, data, llama_vocab_n_tokens(ctx_server.vocab));
 
             task.params.message_spans = task.tokens.find_message_spans(delimiters);

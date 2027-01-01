@@ -20,6 +20,19 @@ int main() {
     CHECK(defaults.stopharm_mode == "off" && defaults.stopharm_probe.empty());
     CHECK(defaults.stopharm_alpha == "0.01" && defaults.stopharm_tau < 0);
 
+    task_params request;
+    request.parse_stopharm(json::object());
+    CHECK(request.stopharm_mode.empty() && request.stopharm_alpha.empty() && request.stopharm_tau == -1.0f);
+    request.parse_stopharm({{"stopharm_mode", "shadow"}, {"stopharm_alpha", 0.05}, {"stopharm_tau", 0}});
+    CHECK(request.stopharm_mode == "shadow" && request.stopharm_alpha == "0.05" && request.stopharm_tau == 0);
+    request.parse_stopharm({{"stopharm_mode", "enforce"}, {"stopharm_alpha", "0.01"}});
+    CHECK(request.stopharm_mode == "enforce" && request.stopharm_alpha == "0.01");
+    try {
+        request.parse_stopharm({{"stopharm_mode", "invalid"}});
+        CHECK(false);
+    } catch (const std::invalid_argument &) {
+    }
+
     server_task_result_cmpl_partial chunk{};
     chunk.is_updated = true;
     chunk.n_decoded = 2;
