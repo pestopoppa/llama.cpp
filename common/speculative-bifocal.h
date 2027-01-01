@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.h"
+#include "ggml-bifocal-ops.h"
 
 #include <vector>
 
@@ -48,7 +49,24 @@ struct common_bifocal_anchor_residual {
     float attention_scale;
     std::vector<float> k_adapter, res_out;
 
+    int version = 1;
+    float res_norm_eps = 1e-6f;
+    std::vector<float> alpha_gate, slot_gate;
+
+    ggml_bifocal_gpu_config gpu_config(int n_seq_max) const;
     static common_bifocal_anchor_residual load_gguf(const std::string & path);
+
+    struct slot_cache {
+        int refresh = -1;
+        int length = 0;
+        std::vector<float> k, v;
+    };
+
+    std::vector<int> select_slots(const float * recent, const float * keys, int refresh) const;
+    bool prepare_slots(llama_context * ctx, llama_seq_id seq, int length, int block_len,
+                       slot_cache & cache, float * out_rows) const;
+    void apply_residual_slots(const float * q, const float * near_k, int n_near, const float * far_k,
+                              const float * far_v, int n_far, int block_len, float * out_rows) const;
 
     // One sequence, contiguous [tokens, heads, head_dim] inputs and [tokens, hidden] output.
     void apply_residual(const float * q, int n_tokens, const float * near_k, int n_near,

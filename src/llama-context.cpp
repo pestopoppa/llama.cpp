@@ -3,6 +3,7 @@
 #include "llama-kv-compress-gatesight.h"
 
 #include "ggml.h"
+#include "ggml-bifocal-ops.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
@@ -51,6 +52,36 @@
 //
 // llama_context
 //
+
+struct llama_context::bifocal_gpu_context {
+    struct sequence {
+        struct entry {
+            int32_t slot;
+            int32_t src_row;
+        };
+        std::map<llama_pos, entry> ring;
+        std::vector<int32_t> cells;
+        int32_t cached_refresh = -1;
+    };
+
+    const ggml_bifocal_ops * ops = nullptr;
+    ggml_bifocal_gpu_state * state = nullptr;
+    ggml_tensor * residual = nullptr;
+    ggml_backend_t target_backend = nullptr;
+    ggml_backend_t draft_backend = nullptr;
+    ggml_backend_event_ptr ready;
+    ggml_backend_event_ptr consumed;
+    std::vector<sequence> seqs;
+    int32_t near_window;
+    int32_t refresh_stride;
+    int32_t ring_cap;
+
+    ~bifocal_gpu_context() {
+        if (state) {
+            ops->destroy(state);
+        }
+    }
+};
 
 static std::pair<llama_kv_cache *, llama_kv_cache *> attention_caches(llama_memory_t mem) {
     if (auto * indexed = dynamic_cast<llama_memory_hybrid_idx *>(mem)) {
@@ -2079,6 +2110,332 @@ void llama_context::mtp_copy_h(int32_t dst_row, llama_context & src, int32_t src
     ggml_backend_tensor_copy(&src_view, &dst_view);
 }
 
+bool llama_context::set_bifocal_residual(const float * rows, uint32_t n_tokens_total, uint32_t n_embd) {
+    if (model.arch != LLM_ARCH_DFLASH || cparams.dflash_bifocal_res_dev ||
+            (rows && (!n_tokens_total || n_tokens_total > cparams.n_batch || n_embd != model.hparams.n_embd))) {
+        return false;
+    }
+    if (rows) {
+        bifocal_res.resize(size_t(cparams.n_batch) * n_embd);
+        std::copy_n(rows, size_t(n_tokens_total) * n_embd, bifocal_res.begin());
+    }
+    cparams.dflash_bifocal_res = rows ? bifocal_res.data() : nullptr;
+    return true;
+}
+
+static const ggml_bifocal_ops * bifocal_backend_ops(ggml_backend_t backend) {
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto get_ops = reg ? (ggml_backend_bifocal_get_ops_t)
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_bifocal_get_ops") : nullptr;
+    return get_ops ? get_ops() : nullptr;
+}
+
+bool llama_context::bifocal_gpu_attach(llama_context & draft, int32_t layer, const ggml_bifocal_gpu_config & cfg) {
+    const auto & hp = model.hparams;
+    if (bifocal_gpu || draft.cparams.dflash_bifocal_res_dev || draft.cparams.dflash_bifocal_res ||
+            draft.model.arch != LLM_ARCH_DFLASH || cfg.hidden <= 0 || uint32_t(cfg.hidden) != draft.model.hparams.n_embd ||
+            layer < 0 || uint32_t(layer) >= hp.n_layer() || cfg.n_kv_heads <= 0 || cfg.head_dim <= 0 || cfg.group <= 0 ||
+            hp.n_head(layer) != int64_t(cfg.n_kv_heads) * cfg.group || hp.n_head_kv(layer) != uint32_t(cfg.n_kv_heads) ||
+            hp.n_embd_head_k(layer) != uint32_t(cfg.head_dim) || hp.n_embd_head_v(layer) != uint32_t(cfg.head_dim) ||
+            cfg.n_seq_max <= 0 || uint32_t(cfg.n_seq_max) > std::min(cparams.n_seq_max, draft.cparams.n_seq_max) ||
+            cfg.near_window <= 0 || cfg.far_slots <= 0 || cfg.refresh_stride <= 0 || cfg.q_ring_cap != 64 ||
+            2LL * cfg.refresh_stride - 1 > cfg.q_ring_cap || !cfg.k_adapter || !cfg.res_out ||
+            !(cfg.attention_scale > 0) || !std::isfinite(cfg.attention_scale) ||
+            (cfg.version != 1 && cfg.version != 2) ||
+            (cfg.version == 2 && (!cfg.alpha_gate || !cfg.slot_gate || cfg.max_slots_gate < 1 ||
+             cfg.max_slots_gate > 64 || !(cfg.res_norm_eps > 0) || !std::isfinite(cfg.res_norm_eps)))) {
+        return false;
+    }
+    auto * kv = attention_caches(memory.get()).first;
+    ggml_bifocal_kv_view view;
+    if (!kv || !kv->get_layer_device_view(0, layer, view) ||
+            cfg.head_dim % ggml_blck_size(view.k_tensor->type) != 0 ||
+            cfg.head_dim % ggml_blck_size(view.v_tensor->type) != 0 ||
+            (view.attn_rot_k && cfg.head_dim % view.rot_block_k != 0) ||
+            (view.attn_rot_v && cfg.head_dim % view.rot_block_v != 0)) {
+        return false;
+    }
+    auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(view.k_tensor->buffer));
+    if (!dev || (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU &&
+                 ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_IGPU) ||
+            dev != ggml_backend_buft_get_device(ggml_backend_buffer_get_type(view.v_tensor->buffer))) {
+        return false;
+    }
+    auto gpu = std::make_unique<bifocal_gpu_context>();
+    for (auto & b : backends) {
+        if (ggml_backend_get_device(b.get()) == dev) {
+            gpu->target_backend = b.get();
+            break;
+        }
+    }
+    for (auto & b : draft.backends) {
+        if (ggml_backend_get_device(b.get()) == dev) {
+            gpu->draft_backend = b.get();
+            break;
+        }
+    }
+    if (!gpu->target_backend || !gpu->draft_backend) {
+        return false;
+    }
+    gpu->ops = bifocal_backend_ops(gpu->target_backend);
+    if (!gpu->ops || !bifocal_backend_ops(gpu->draft_backend) || !gpu->ops->create || !gpu->ops->destroy ||
+            !gpu->ops->reset_seq || !gpu->ops->capture_q_async || !gpu->ops->update_cells_async ||
+            !gpu->ops->compute_step_async) {
+        return false;
+    }
+    gpu->ready.reset(ggml_backend_event_new(dev));
+    gpu->consumed.reset(ggml_backend_event_new(dev));
+    if (!gpu->ready || !gpu->consumed) {
+        return false;
+    }
+    ggml_context_ptr ctx(ggml_init({ 2 * ggml_tensor_overhead(), nullptr, true }));
+    if (!ctx) {
+        return false;
+    }
+    auto * res = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, cfg.hidden, draft.cparams.n_batch);
+    ggml_set_name(res, "dflash_bifocal_res_dev");
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(),
+            ggml_backend_get_default_buffer_type(gpu->draft_backend)));
+    if (!buf || ggml_backend_buffer_is_host(buf.get())) {
+        return false;
+    }
+    gpu->residual = res;
+    gpu->seqs.resize(cfg.n_seq_max);
+    gpu->near_window = cfg.near_window;
+    gpu->refresh_stride = cfg.refresh_stride;
+    gpu->ring_cap = cfg.q_ring_cap;
+    gpu->state = gpu->ops->create(gpu->target_backend, &cfg);
+    if (!gpu->state || !set_bifocal_capture(layer, cfg.q_ring_cap, hp.n_head(layer), cfg.n_kv_heads, cfg.head_dim)) {
+        return false;
+    }
+    bifocal_gpu = std::move(gpu);
+    draft.bifocal_res_dev_ctx = std::move(ctx);
+    draft.bifocal_res_dev_buf = std::move(buf);
+    draft.cparams.dflash_bifocal_res_dev = res;
+    draft.cparams.dflash_bifocal_res_offset = 0;
+    return true;
+}
+
+void llama_context::bifocal_gpu_detach(llama_context & draft) {
+    if (!bifocal_gpu || draft.cparams.dflash_bifocal_res_dev != bifocal_gpu->residual) {
+        return;
+    }
+    ggml_backend_synchronize(bifocal_gpu->target_backend);
+    ggml_backend_synchronize(bifocal_gpu->draft_backend);
+    bifocal_gpu.reset();
+    set_bifocal_capture(-1, 0, 0, 0, 0);
+    draft.graph_cache_reset();
+    draft.cparams.dflash_bifocal_res_dev = nullptr;
+    draft.cparams.dflash_bifocal_res_offset = 0;
+    draft.bifocal_res_dev_buf.reset();
+    draft.bifocal_res_dev_ctx.reset();
+}
+
+void llama_context::bifocal_gpu_reset_seq(llama_seq_id seq) {
+    if (bifocal_gpu && size_t(seq) < bifocal_gpu->seqs.size()) {
+        bifocal_gpu->ops->reset_seq(bifocal_gpu->state, seq);
+        bifocal_gpu->seqs[seq] = {};
+    }
+}
+
+int32_t llama_context::bifocal_gpu_debug_get_slots(llama_seq_id seq, int32_t * out, int32_t capacity) {
+    if (!bifocal_gpu || size_t(seq) >= bifocal_gpu->seqs.size() || !bifocal_gpu->ops->debug_get_slots ||
+            !out || capacity < 1) {
+        return 0;
+    }
+    return bifocal_gpu->ops->debug_get_slots(bifocal_gpu->state, bifocal_gpu->target_backend, seq, out, capacity);
+}
+
+bool llama_context::bifocal_gpu_prepare_batch(llama_context & draft, const llama_seq_id * ids,
+        const int32_t * lengths, const int32_t * offsets, const int32_t * blocks, int32_t count) {
+    auto * dst = draft.cparams.dflash_bifocal_res_dev;
+    auto * kv = attention_caches(memory.get()).first;
+    if (!bifocal_gpu || dst != bifocal_gpu->residual || !kv || !ids || !lengths || !offsets || !blocks || count <= 0 ||
+            size_t(count) > bifocal_gpu->seqs.size()) {
+        return false;
+    }
+    auto & gpu = *bifocal_gpu;
+    auto * backend = gpu.target_backend;
+    // The target produces the residual. The previous draft must finish reading it before reuse.
+    ggml_backend_event_record(gpu.consumed.get(), gpu.draft_backend);
+    ggml_backend_event_wait(backend, gpu.consumed.get());
+    for (int i = 0; i < count; ++i) {
+        const auto id = ids[i];
+        const int32_t length = lengths[i];
+        if (size_t(id) >= gpu.seqs.size() || length < 0 || offsets[i] < 0 || blocks[i] <= 0 ||
+                int64_t(offsets[i]) + blocks[i] > dst->ne[1]) {
+            return false;
+        }
+        auto & seq = gpu.seqs[id];
+        const int32_t refresh = length - length % gpu.refresh_stride;
+        const bool zero_only = refresh <= gpu.near_window;
+        ggml_bifocal_kv_view view = {};
+        int32_t recent[64];
+        int32_t n_recent = 0;
+        int32_t anchor = -1;
+        if (zero_only) {
+            if (!seq.cells.empty()) {
+                bifocal_gpu_reset_seq(id);
+            }
+            seq.cached_refresh = -1;
+        } else {
+            const int32_t prev_len = seq.cells.size();
+            int32_t dirty;
+            if (!kv->get_layer_device_view(id, bifocal_il, view) ||
+                    !kv->read_layer_pos_cells(id, length, seq.cells, dirty)) {
+                seq.cached_refresh = -1;
+                return false;
+            }
+            if (length <= prev_len || dirty < seq.cached_refresh) {
+                seq.cached_refresh = -1;
+            }
+            if (dirty < length && !gpu.ops->update_cells_async(gpu.state, backend, id, seq.cells.data(), dirty, length)) {
+                seq.cells.clear();
+                seq.cached_refresh = -1;
+                return false;
+            }
+            auto it = seq.ring.find(length - 1);
+            if (it == seq.ring.end()) {
+                return false;
+            }
+            anchor = it->second.slot;
+            for (int p = std::max(0, refresh - gpu.refresh_stride); p < refresh; ++p) {
+                it = seq.ring.find(p);
+                if (it == seq.ring.end()) {
+                    return false;
+                }
+                recent[n_recent++] = it->second.slot;
+            }
+        }
+        if (!gpu.ops->compute_step_async(gpu.state, backend, id, &view, zero_only,
+                !zero_only && seq.cached_refresh != refresh, length, refresh, recent, n_recent, anchor,
+                dst, offsets[i], blocks[i])) {
+            seq.cached_refresh = -1;
+            return false;
+        }
+        if (!zero_only) {
+            seq.cached_refresh = refresh;
+        }
+    }
+    ggml_backend_event_record(gpu.ready.get(), backend);
+    ggml_backend_event_wait(gpu.draft_backend, gpu.ready.get());
+    return true;
+}
+
+bool llama_context::set_bifocal_capture(int32_t layer, uint32_t history, uint32_t heads, uint32_t kv_heads, uint32_t dim) {
+    if (bifocal_gpu) {
+        return false;
+    }
+    const auto & hp = model.hparams;
+    if (layer >= 0 && (!history || uint32_t(layer) >= hp.n_layer() || hp.n_head(layer) != heads ||
+            hp.n_head_kv(layer) != kv_heads || hp.n_embd_head_k(layer) != dim || hp.n_embd_head_v(layer) != dim ||
+            !attention_caches(memory.get()).first)) {
+        return false;
+    }
+    bifocal_il = layer;
+    bifocal_history = history;
+    bifocal_q_name = "Qcur-" + std::to_string(layer);
+    bifocal_q.clear();
+    if (layer >= 0) {
+        bifocal_q.resize(cparams.n_seq_max);
+    }
+    graph_cache_reset();
+    return true;
+}
+
+void llama_context::capture_bifocal_q(ggml_cgraph * gf, const llama_ubatch & ubatch) {
+    auto * t = ggml_graph_get_tensor(gf, "bifocal_query");
+    if (!t || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || t->ne[2] != ubatch.n_tokens) {
+        return;
+    }
+    if (bifocal_gpu) {
+        auto & gpu = *bifocal_gpu;
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            for (int j = 0; j < ubatch.n_seq_id[i]; ++j) {
+                const auto id = ubatch.seq_id[i][j];
+                if (size_t(id) >= gpu.seqs.size()) {
+                    continue;
+                }
+                auto & seq = gpu.seqs[id];
+                const llama_pos pos = ubatch.pos[i];
+                if (pos == 0 || pos < seq.cached_refresh - gpu.near_window) {
+                    // Rewritten far keys can reuse physical cells with old projections.
+                    bifocal_gpu_reset_seq(id);
+                } else if (size_t(pos) < seq.cells.size()) {
+                    // A near rollback keeps the committed Q prefix needed by the next refresh.
+                    seq.cached_refresh = -1;
+                }
+                auto & ring = seq.ring;
+                ring.erase(ring.lower_bound(pos), ring.end());
+                const int32_t slot = ring.empty() ? 0 : (ring.rbegin()->second.slot + 1) % gpu.ring_cap;
+                if (ring.size() == size_t(gpu.ring_cap)) {
+                    ring.erase(ring.begin());
+                }
+                ring[pos] = { slot, int32_t(i) };
+            }
+        }
+        // Emit each destination once, even for long prefills and repeated positions.
+        std::vector<int32_t> rows, ids, slots;
+        for (size_t id = 0; id < gpu.seqs.size(); ++id) {
+            for (auto & item : gpu.seqs[id].ring) {
+                auto & entry = item.second;
+                if (entry.src_row >= 0) {
+                    rows.push_back(entry.src_row);
+                    ids.push_back(id);
+                    slots.push_back(entry.slot);
+                    entry.src_row = -1;
+                }
+            }
+        }
+        if (!rows.empty() && (ggml_backend_sched_get_tensor_backend(sched.get(), t) != gpu.target_backend ||
+                !gpu.ops->capture_q_async(gpu.state, gpu.target_backend, t, rows.data(), ids.data(),
+                        slots.data(), int32_t(rows.size())))) {
+            for (auto id : ids) {
+                gpu.seqs[id].ring.clear();
+            }
+            LLAMA_LOG_ERROR("%s: BIFOCAL device Q capture failed\n", __func__);
+        }
+        return;
+    }
+    const size_t width = t->ne[0] * t->ne[1];
+    std::vector<float> rows(ggml_nelements(t));
+    ggml_backend_sched_synchronize(sched.get());
+    ggml_backend_tensor_get(t, rows.data(), 0, ggml_nbytes(t));
+    // Keep the previous committed suffix even when verification later rejects the entire draft.
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        for (int j = 0; j < ubatch.n_seq_id[i]; ++j) {
+            const auto seq = ubatch.seq_id[i][j];
+            if (size_t(seq) >= bifocal_q.size()) {
+                continue;
+            }
+            auto & cache = bifocal_q[seq];
+            const llama_pos pos = ubatch.pos[i];
+            cache.erase(cache.lower_bound(pos), cache.end());
+            cache[pos].assign(rows.data() + i * width, rows.data() + (i + 1) * width);
+            while (cache.size() > size_t(bifocal_history) + cparams.n_batch) {
+                cache.erase(cache.begin());
+            }
+        }
+    }
+}
+
+bool llama_context::read_bifocal_q(llama_seq_id seq, llama_pos p0, llama_pos p1, float * q, size_t capacity) const {
+    if (!q || size_t(seq) >= bifocal_q.size() || p0 < 0 || p1 <= p0) {
+        return false;
+    }
+    const auto & cache = bifocal_q[seq];
+    for (auto pos = p0; pos < p1; ++pos) {
+        auto it = cache.find(pos);
+        if (it == cache.end() || it->second.size() > capacity) {
+            return false;
+        }
+        q = std::copy(it->second.begin(), it->second.end(), q);
+        capacity -= it->second.size();
+    }
+    return true;
+}
+
 void llama_context::set_dflash_dev_select(bool enable) {
     if (cparams.dflash_dev_select == enable) {
         return;
@@ -2542,6 +2899,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
+        if (bifocal_il >= 0) {
+            for (int i = ggml_graph_n_nodes(gf) - 1; i >= 0; --i) {
+                auto * q = ggml_graph_node(gf, i);
+                if (q->op == GGML_OP_ROPE && bifocal_q_name == q->name) {
+                    ggml_set_name(q, "bifocal_query");
+                    ggml_set_output(q);
+                    break;
+                }
+            }
+        }
+
         if (model.arch == LLM_ARCH_QWEN4EXP && has_exact_tail(memory.get())) {
             preserve_qsa_inputs(gf);
         }
@@ -2659,6 +3027,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
+    }
+    if (bifocal_il >= 0) {
+        capture_bifocal_q(res->get_gf(), ubatch);
     }
 #ifdef GGML_CPU_PROF
     const int64_t t_graph = ggml_time_us();
@@ -3434,6 +3805,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
     int64_t n_outputs_prev = 0;
     int64_t n_tokens_prev  = 0;
+    cparams.dflash_bifocal_res_offset = 0;
     size_t  embd_nextn_floats_prev = 0;
     mtp_h_rows = 0;
 
@@ -3737,6 +4109,9 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
+        if (cparams.dflash_bifocal_res_dev || cparams.dflash_bifocal_res) {
+            cparams.dflash_bifocal_res_offset += ubatch.n_tokens;
+        }
 
         if (snapshots) {
             ggml_backend_sched_synchronize(sched.get());
@@ -3744,6 +4119,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
         }
     } while (mctx->next());
 
+    cparams.dflash_bifocal_res_offset = 0;
     if (cparams.dflash_dev_inject_offset != 0) {
         cparams.dflash_dev_inject_offset = 0;
         graph_cache_reset();
@@ -6366,6 +6742,57 @@ void llama_mtp_copy_h(llama_context * dst, int32_t dst_row, llama_context * src,
 
 bool llama_get_dflash_dev_inject(const llama_context * ctx) {
     return ctx->get_dflash_dev_inject();
+}
+
+bool llama_set_dflash_bifocal_residual(llama_context * ctx, const float * rows, uint32_t n_tokens_total, uint32_t n_embd) {
+    return ctx->set_bifocal_residual(rows, n_tokens_total, n_embd);
+}
+
+bool llama_bifocal_capture(llama_context * ctx, int32_t layer, uint32_t history, uint32_t heads, uint32_t kv_heads, uint32_t dim) {
+    return ctx->set_bifocal_capture(layer, history, heads, kv_heads, dim);
+}
+
+bool llama_bifocal_read_q(llama_context * ctx, llama_seq_id seq, llama_pos p0, llama_pos p1, float * q, size_t capacity) {
+    return ctx->read_bifocal_q(seq, p0, p1, q, capacity);
+}
+
+bool llama_bifocal_read_kv(llama_context * ctx, llama_seq_id seq, llama_pos p0, llama_pos p1,
+        float * k, float * v, size_t capacity) {
+    auto * kv = attention_caches(ctx->get_memory()).first;
+    if (!kv || ctx->bifocal_layer() < 0 || (!k && !v)) {
+        return false;
+    }
+    ctx->synchronize();
+    return !kv->get_has_shift() && kv->read_layer_f32(seq, p0, p1, ctx->bifocal_layer(), k, v, capacity) != 0;
+}
+
+bool llama_bifocal_gpu_attach(llama_context * ctx_tgt, llama_context * ctx_dft, int32_t target_layer,
+        const ggml_bifocal_gpu_config * cfg) {
+    return ctx_tgt && ctx_dft && cfg && ctx_tgt->bifocal_gpu_attach(*ctx_dft, target_layer, *cfg);
+}
+
+void llama_bifocal_gpu_detach(llama_context * ctx_tgt, llama_context * ctx_dft) {
+    if (ctx_tgt && ctx_dft) {
+        ctx_tgt->bifocal_gpu_detach(*ctx_dft);
+    }
+}
+
+void llama_bifocal_gpu_reset_seq(llama_context * ctx_tgt, llama_seq_id seq_id) {
+    if (ctx_tgt) {
+        ctx_tgt->bifocal_gpu_reset_seq(seq_id);
+    }
+}
+
+bool llama_bifocal_gpu_prepare_batch(llama_context * ctx_tgt, llama_context * ctx_dft,
+        const llama_seq_id * seq_ids, const int32_t * lengths, const int32_t * tok_offsets,
+        const int32_t * block_lens, int32_t n_active_seqs) {
+    return ctx_tgt && ctx_dft && ctx_tgt->bifocal_gpu_prepare_batch(*ctx_dft, seq_ids, lengths,
+            tok_offsets, block_lens, n_active_seqs);
+}
+
+int32_t llama_bifocal_gpu_debug_get_slots(llama_context * ctx_tgt, llama_seq_id seq_id,
+        int32_t * out_slots, int32_t capacity) {
+    return ctx_tgt ? ctx_tgt->bifocal_gpu_debug_get_slots(seq_id, out_slots, capacity) : 0;
 }
 
 void llama_set_dflash_dev_select(llama_context * ctx, bool enable) {

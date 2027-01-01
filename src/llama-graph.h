@@ -174,6 +174,17 @@ public:
     const int64_t n_embd = 0;
 };
 
+class llm_graph_input_dflash_bifocal_res : public llm_graph_input_i {
+public:
+    explicit llm_graph_input_dflash_bifocal_res(const float * src) : src(src) {}
+
+    void set_input(const llama_ubatch * ubatch) override;
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * res = nullptr;
+    const float * src;
+};
+
 class llm_graph_input_pos : public llm_graph_input_i {
 public:
     llm_graph_input_pos(uint32_t n_pos_per_embd) : n_pos_per_embd(n_pos_per_embd) {}
@@ -949,6 +960,9 @@ struct llm_graph_params {
             cparams.causal_attn             == other.cparams.causal_attn             &&
             cparams.dflash_dev_inject       == other.cparams.dflash_dev_inject       &&
             cparams.dflash_dev_inject_offset == other.cparams.dflash_dev_inject_offset &&
+            cparams.dflash_bifocal_res_dev    == other.cparams.dflash_bifocal_res_dev    &&
+            cparams.dflash_bifocal_res_offset == other.cparams.dflash_bifocal_res_offset &&
+            cparams.dflash_bifocal_res        == other.cparams.dflash_bifocal_res        &&
             arch  == other.arch  &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&

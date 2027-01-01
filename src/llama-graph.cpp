@@ -135,6 +135,15 @@ bool llm_graph_input_embd_h::can_reuse(const llm_graph_params & params) {
     return res;
 }
 
+void llm_graph_input_dflash_bifocal_res::set_input(const llama_ubatch * ubatch) {
+    GGML_ASSERT(res && res->ne[1] == ubatch->n_tokens);
+    ggml_backend_tensor_set(res, src, 0, ggml_nbytes(res));
+}
+
+bool llm_graph_input_dflash_bifocal_res::can_reuse(const llm_graph_params & params) {
+    return res && res->ne[1] == params.ubatch.n_tokens;
+}
+
 void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
     // the buffer is unset when no node reads the positions (e.g. Dual Chunk Attention ropes from its own input)
     if (ubatch->pos && pos && pos->buffer) {

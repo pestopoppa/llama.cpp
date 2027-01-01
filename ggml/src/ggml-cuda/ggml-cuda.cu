@@ -35,6 +35,7 @@
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/getrows-kquant.h"
 #include "ggml-cuda/kv-host-mirror.cuh"
+#include "ggml-cuda/bifocal.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mmq.cuh"
@@ -9559,6 +9560,10 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     // HSF-5.P host KV mirror (experimental); only looked up when the mirror is enabled
     if (strcmp(name, "ggml_backend_kv_mirror_get_ops") == 0) {
         return (void *)ggml_backend_cuda_kv_mirror_get_ops;
+    }
+    // V15-BIFOCAL-GPU-RESIDENT: GPU-resident BIFOCAL engine (ggml_backend_bifocal_get_ops_t)
+    if (strcmp(name, "ggml_backend_bifocal_get_ops") == 0) {
+        return (void *)ggml_backend_cuda_bifocal_get_ops;
     }
 #ifdef GGML_CUDA_FA_ASM_GFX90A_AVAILABLE
     // AK-ASM-H5-PORT test witnesses (NULL = the build has no gfx90a FA asm fast path)
