@@ -4,6 +4,7 @@
 #include "ggml-common.h"
 
 #include "ggml.h"
+#include "ggml-backend.h"
 
 // GGML CPU internal header
 
@@ -48,6 +49,8 @@ void ggml_vec_dot_q5_1_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const voi
 void ggml_gemv_q8_0_q8_0_avx512(int n, int nrows, float * GGML_RESTRICT dst, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy);
 void ggml_gemv_q8_0_q8_0_2row_avx512(int n, int nrows, float * GGML_RESTRICT dst, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy);
 void ggml_gemv_q8_0_q8_0_1row_avx512(int n, int nrows, float * GGML_RESTRICT dst, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy);
+GGML_BACKEND_API bool ggml_vec_dot_q8_0_q8_0_4row_vnni512(int n, float * GGML_RESTRICT dst,
+        const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy);
 void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 
 void ggml_vec_dot_mxfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);

@@ -889,6 +889,11 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     # KVQ-KMEAN-DUMP-HOOK-1: Opt-in zero-overhead post-RoPE K/Q full-attention .npy dump hook
     llama_build_and_test(test-kvq-kmean-dump-hook.cpp)
     target_include_directories(test-kvq-kmean-dump-hook PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    add_executable(test-cpu-mmid-compact-worksteal-vnni4 test-cpu-mmid-compact-worksteal-vnni4.cpp)
+    target_link_libraries(test-cpu-mmid-compact-worksteal-vnni4 PRIVATE ggml ggml-cpu)
+    target_include_directories(test-cpu-mmid-compact-worksteal-vnni4 PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+    llama_test(test-cpu-mmid-compact-worksteal-vnni4)
+
     add_executable(test-mmid-inactive-skip test-mmid-inactive-skip.cpp)
     target_link_libraries(test-mmid-inactive-skip PRIVATE ggml ggml-cpu)
     foreach(iqk IN ITEMS 0 1)
