@@ -96,11 +96,45 @@ static bool check_attention(int tokens) {
     return true;
 }
 
+static bool check_q8_inplace_packed_advance() {
+    // Regression guard for GGML_HIP_Q8_MF_INPLACE=1 (stride_row_x = -nblk < 0):
+    // hoisting x += adv_blocks * sizeof(block_q8_0) must advance FORWARD into the packed 64-row tiles
+    // and produce the exact same block index as unhoisted ggml_cuda_mmq_q8_0_blk(x, offset_x + b + i*stride, stride).
+    for (int tile_I : {32, 64, 128}) {
+        for (int nblk : {32, 160, 256}) {
+            const int stride = -nblk;
+            for (int it = 0; it < 16; ++it) {
+                const int64_t offset_x = int64_t(it)*tile_I*stride;
+                const auto adv = mmq_q8_0_tile_advance(offset_x, stride, tile_I);
+                if (adv.adv_blocks < 0) {
+                    std::fprintf(stderr, "negative adv_blocks=%lld for I=%d nblk=%d it=%d\n",
+                        (long long) adv.adv_blocks, tile_I, nblk, it);
+                    return false;
+                }
+                for (int i : {0, 1, 31, tile_I - 1}) {
+                    for (int b : {0, 7, 8, nblk - 1}) {
+                        const int64_t expected = mmq_q8_0_blk_offset(offset_x + b + int64_t(i)*stride, stride);
+                        const int64_t actual   = adv.adv_blocks + mmq_q8_0_blk_offset(int64_t(adv.kb0_off + b) + int64_t(i)*stride, stride);
+                        if (actual != expected) {
+                            std::fprintf(stderr, "q8ip mismatch I=%d nblk=%d it=%d i=%d b=%d: actual=%lld expected=%lld\n",
+                                tile_I, nblk, it, i, b, (long long) actual, (long long) expected);
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Natural layout (stride > 0) stays unchanged.
+    const auto nat = mmq_q8_0_tile_advance(123456789LL, 160, 128);
+    return nat.adv_blocks == 123456789LL && nat.kb0_off == 0;
+}
+
 int main() {
     static_assert(fattn_limit_KQ_sum(0, 2) == 0);
     static_assert(fattn_limit_KQ_sum(0, 3) == 0.69314718f);
-    if (!check_offsets() || !check_padding()) {
-        std::fprintf(stderr, "Offset or MMQ padding check failed\n");
+    if (!check_offsets() || !check_padding() || !check_q8_inplace_packed_advance()) {
+        std::fprintf(stderr, "Offset, MMQ padding, or Q8_MF_INPLACE advance check failed\n");
         return 1;
     }
     for (int tokens : {4096, 8192, 16384, 32768, 65536, 131072, 262144, 380160}) {
