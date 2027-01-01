@@ -1023,3 +1023,8 @@ target_link_libraries(test-moe-topr PRIVATE ggml Threads::Threads)
 llama_test(test-moe-topr)
 llama_test(test-moe-topr NAME test-moe-topr-rank ARGS rank)
 llama_test(test-moe-topr NAME test-moe-topr-threshold ARGS threshold)
+
+add_executable(test-kv-lofar-rope-hip test-kv-lofar-rope-hip.cpp)
+target_include_directories(test-kv-lofar-rope-hip PRIVATE ../ggml/src/ggml-cuda)
+target_compile_features(test-kv-lofar-rope-hip PRIVATE cxx_std_17)
+llama_test(test-kv-lofar-rope-hip)
