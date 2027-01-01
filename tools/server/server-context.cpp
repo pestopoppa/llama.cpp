@@ -4257,8 +4257,10 @@ private:
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     // pinned: [KPF-15] requested through `checkpoint_at`; the erase steps below never evict a pinned checkpoint
     // snapslot: [KPF-64] the n-4 checkpoint copied from rollback snapshot slot 4 (kept by the min-step thinning)
-    // retention policy (identity / #28302 supersede / #34101 thinning / capacity): server-ckpt-policy.h
-    const common_prompt_checkpoint * create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, bool pinned = false, bool snapslot = false) {
+    // retention policy (identity / #28302 supersede / #36375 thinning / capacity): server-ckpt-policy.h
+    const common_prompt_checkpoint * create_checkpoint(
+            server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max,
+            bool pinned = false, bool snapslot = false, bool preserve_tail = false) {
         const int id_task = slot.task->id;
         const bool exact = server_ckpt_state_exact((int) ctx_tgt_seq_rm_type);
 
@@ -4272,6 +4274,12 @@ private:
         nw.pos_max  = pos_max;
         nw.id_task  = id_task;
         nw.pinned   = pinned;
+        const auto & spans = slot.task->params.message_spans;
+        for (auto & m : metas) {
+            m.is_user = spans.is_user_start((int32_t) m.n_tokens);
+        }
+        nw.is_user = spans.is_user_start((int32_t) nw.n_tokens);
+        nw.preserve_tail = preserve_tail || snapslot;
 
         server_ckpt_plan plan = server_ckpt_plan_create(metas, nw, params_base.checkpoint_min_step, params_base.n_ctx_checkpoints);
 
@@ -4363,7 +4371,7 @@ private:
         // hybrid/recurrent: pos_min == pos_max (normalized above)
         // TODO: for SWA models the saved range can still claim more than it actually covers:
         //       https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
-        cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
+        cur.update_pos(nw.n_tokens, pos_min, pos_max);
 
         if (byte_budget) {
             cur.data_tgt = std::move(pending.data_tgt);
@@ -7141,7 +7149,7 @@ private:
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
                     //       yet processed and therefore it is not part of the checkpoint.
                     if (do_checkpoint) {
-                        create_checkpoint(slot, n_tokens_cur, pos_min, pos_max, ckpt_pinned);
+                        create_checkpoint(slot, n_tokens_cur, pos_min, pos_max, ckpt_pinned, false, near_prompt_end);
                     }
                 }
 

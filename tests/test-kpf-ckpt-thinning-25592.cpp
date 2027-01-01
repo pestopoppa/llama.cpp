@@ -1,7 +1,7 @@
 // [KPF-CKPT-THINNING-25592] deterministic tests for the server checkpoint policy (tools/server/server-ckpt-policy.h),
 // the exact functions server-context.cpp calls in create_checkpoint() and in the prompt-cache restore path:
 //   #28302 unpinned same-n_tokens supersede + KPF-15 pinned identity
-//   #34101 reverse-scan min-step thinning (current task, pinned, PFXC-A2 anchor, KPF-64 snapslot, recent window)
+//   #36375 forward min-step thinning (current task, pinned, PFXC-A2 anchor, KPF-64 snapslot, recent window)
 //   #25592 exact-position hybrid/recurrent restore selection + invalidation (no #24797 trimming)
 // No model needed.
 
@@ -342,12 +342,12 @@ static void test_snapslot() {
         CHECK(lo2 == 3000 && hi2 == 5995);
         CHECK(server_ckpt_state_exact(2) && server_ckpt_state_exact(3) && !server_ckpt_state_exact(1) && !server_ckpt_state_exact(0));
     }
-    // #34101 thinning keeps the snapslot checkpoint (it would drop it otherwise)
+    // Keep the following checkpoint one step beyond the snapslot, so only 5996 depends on the flag.
     for (int flag = 0; flag <= 1; ++flag) {
-        metas_t v = { mk(100, 1), mk(5000, 1), mk(5996, 1, false, flag == 1), mk(6500, 1) };
+        metas_t v = { mk(100, 1), mk(5000, 1), mk(5996, 1, false, flag == 1), mk(7100, 1) };
         create(v, 9000, 2, step, 32);
         CHECK(has(v, 5996) == (flag == 1));
-        CHECK(has(v, 100) && has(v, 6500));
+        CHECK(has(v, 100) && has(v, 7100));
         if (flag == 1) {
             // edit at 6000: exact restore at N-4
             auto r = reuse(v, true, 6000, 7000, 8999);
