@@ -482,6 +482,7 @@ private:
     // belongs to gf_res_cache[i]); a hit swaps both in as gf_res_prev/sched, skipping build_graph AND
     // sched reset/split/alloc - the graph's tensors still point into its own scheduler's compute buffer
     uint32_t                            graph_cache_slots = 1;
+    bool                                dflash_dual_arena = false; // V15-DFLASH2-DUAL-ARENA-REUSE-1
     std::vector<llm_graph_result_ptr>   gf_res_cache;
     std::vector<ggml_backend_sched_ptr> gf_sched_cache;
     size_t                            graph_cache_max_nodes = 0;
