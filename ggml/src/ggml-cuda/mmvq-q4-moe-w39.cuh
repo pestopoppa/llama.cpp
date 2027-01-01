@@ -196,7 +196,7 @@ static __device__ __forceinline__ void w39_rows(
                     if (c < count) {
                         const int token = mmid_compact_entry_token(entries[c]);
                         const int slot = mmid_compact_entry_slot(entries[c]);
-                        const block_q8_1 * yc = y + (token * nch_y + slot % nch_y) * sy + 8 * k;
+                        const block_q8_1 * yc = y + (int64_t(token) * nch_y + slot % nch_y) * sy + 8 * k;
                         u[c] += w39_dot<type>(a, yc, lane, j);
                         if constexpr (fused) { g[c] += w39_dot<type>(b, yc, lane, j); }
                     }
@@ -213,7 +213,7 @@ static __device__ __forceinline__ void w39_rows(
             if (lane == 0 && c < count && row < N) {
                 const int token = mmid_compact_entry_token(entries[c]);
                 const int slot = mmid_compact_entry_slot(entries[c]);
-                dst[token * dy + slot * dc + row] = fused ? u[c] * ggml_cuda_op_silu_single(g[c]) : u[c];
+                dst[int64_t(token) * dy + int64_t(slot) * dc + row] = fused ? u[c] * ggml_cuda_op_silu_single(g[c]) : u[c];
             }
         }
     }
@@ -269,7 +269,7 @@ void mmvq_q4_moe_w39(const char * up, const char * gate, const block_q8_1 * y, c
                 const int t = mmid_compact_entry_token(entries[c]);
                 const int first = mmid_compact_entry_slot(entries[c]);
 #pragma unroll 1
-                for (int s = first + 1; s < used; ++s) { duplicate |= ids[t * ids_stride + s] == expert; }
+                for (int s = first + 1; s < used; ++s) { duplicate |= ids[int64_t(t) * ids_stride + s] == expert; }
             }
         }
         // The compact bitmask keeps one slot per token. Revisit all slots for duplicate IDs.
@@ -280,7 +280,7 @@ void mmvq_q4_moe_w39(const char * up, const char * gate, const block_q8_1 * y, c
                     const int t = mmid_compact_entry_token(entries[c]);
 #pragma unroll 1
                     for (int s = mmid_compact_entry_slot(entries[c]); s < used; ++s) {
-                        if (ids[t * ids_stride + s] == expert) {
+                        if (ids[int64_t(t) * ids_stride + s] == expert) {
                             const uint32_t entry = mmid_compact_pack_entry(t, s);
                             w39_rows<type, fused, direct, 1>(up, gate, y, dst, &entry, expert, 1,
                                 K, N, nch_y, sy, dy, dc, row_bytes, expert_bytes);

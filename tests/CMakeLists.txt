@@ -1031,3 +1031,7 @@ target_link_libraries(test-moe-topr PRIVATE ggml Threads::Threads)
 llama_test(test-moe-topr)
 llama_test(test-moe-topr NAME test-moe-topr-rank ARGS rank)
 llama_test(test-moe-topr NAME test-moe-topr-threshold ARGS threshold)
+
+add_executable(test-krn-hip-int64-oob-fa-f16-safety test-krn-hip-int64-oob-fa-f16-safety.cpp)
+target_compile_features(test-krn-hip-int64-oob-fa-f16-safety PRIVATE cxx_std_17)
+llama_test(test-krn-hip-int64-oob-fa-f16-safety)

@@ -276,8 +276,8 @@ q8m1_gemv(const char * __restrict__ W, const char * __restrict__ W_gate,
         for (int yi = 0; yi < YT; ++yi) {
             const int  row = row0 + yi;
             const bool ok  = (row < N);
-            const uint32_t rb = (uint32_t) row * (uint32_t) nb01;
-            voff_x4[yi] = ok ? (rb + x4_off) : Q8M1_OOB;
+            const int64_t rb = int64_t(row) * nb01;
+            voff_x4[yi] = ok ? uint32_t(rb + x4_off) : Q8M1_OOB;
         }
 
         float acc[NROW];
@@ -646,7 +646,7 @@ q8m1_gemv_pair(const char * __restrict__ W0, const char * __restrict__ W1,
         int lane_r = lane;
         asm volatile("" : "+v"(lane_r));
         const uint32_t x4_off  = q8m1_lane_x4_off(lane_r);
-        const uint32_t voff_x4 = (row < N) ? ((uint32_t) row * (uint32_t) nb01 + x4_off) : Q8M1_OOB;
+        const uint32_t voff_x4 = (row < N) ? uint32_t(int64_t(row) * nb01 + x4_off) : Q8M1_OOB;
 
         float acc = 0.0f;
 
@@ -899,7 +899,7 @@ static __device__ __forceinline__ void q8moe_tile(
 #pragma unroll
     for (int yi = 0; yi < YT; ++yi) {
         const int row = row0 + yi;
-        voff_x4[yi] = (row < N) ? ((uint32_t) row * (uint32_t) nb01 + x4_off) : Q8M1_OOB;
+        voff_x4[yi] = (row < N) ? uint32_t(int64_t(row) * nb01 + x4_off) : Q8M1_OOB;
     }
 
     float acc[NACC];
@@ -1167,8 +1167,8 @@ q8_moe_pair_gemv(const char * __restrict__ W, const char * __restrict__ W_gate,
                 const uint32_t ent  = pp->entries[c0 + (c < nvalid ? c : 0)];
                 const uint64_t tok  = (uint32_t) mmid_compact_entry_token(ent);
                 const uint64_t slot = (uint32_t) mmid_compact_entry_slot(ent);
-                ys[c]   = (const float *) (src1 + (size_t) (tok * nb12 + slot * nb11));
-                doff[c] = (size_t) (tok * dst_nb2 + slot * dst_nb1);
+                ys[c]   = (const float *) (src1 + size_t(tok) * nb12 + size_t(slot) * nb11);
+                doff[c] = size_t(tok) * dst_nb2 + size_t(slot) * dst_nb1;
             }
             q8moe_tile<2, YT, FUSED_SWIGLU, AUX>(Wup, Wgt, nb01, nblk, N, wbytes, row_tile,
                 ys, doff, dst, s_yq + c0 * Q8MOE_KPG * 8, s_yd + c0 * Q8MOE_KPG, nvalid, dq, lds_used);
@@ -1283,7 +1283,7 @@ static __device__ __forceinline__ void q8moe_tile_hw16(
 #pragma unroll
     for (int yi = 0; yi < NROW; ++yi) {
         const int row = row_base + yi;
-        voff[yi] = (row < N) ? ((uint32_t) row * (uint32_t) (Q8HW_NBLK * 34) + x4_off) : Q8M1_OOB;
+        voff[yi] = (row < N) ? uint32_t(int64_t(row) * (Q8HW_NBLK * 34) + x4_off) : Q8M1_OOB;
     }
 
     float acc[NACC];
@@ -1481,8 +1481,8 @@ q8_moe_pair_hw16_gemv(const char * __restrict__ W, const int N, const uint32_t w
                 const uint32_t ent  = pp->entries[c0 + (c < nvalid ? c : 0)];
                 const uint64_t tok  = (uint32_t) mmid_compact_entry_token(ent);
                 const uint64_t slot = (uint32_t) mmid_compact_entry_slot(ent);
-                ys[c]   = (const float *) (src1 + (size_t) (tok * nb12 + slot * nb11));
-                doff[c] = (size_t) (tok * dst_nb2 + slot * dst_nb1);
+                ys[c]   = (const float *) (src1 + size_t(tok) * nb12 + size_t(slot) * nb11);
+                doff[c] = size_t(tok) * dst_nb2 + size_t(slot) * dst_nb1;
             }
             q8moe_tile_hw16<2, AUX>(Wup, N, wbytes, row_tile, ys, doff, dst,
                 s_yq + c0 * Q8HW_NBLK * 8, s_yd + c0 * Q8HW_NBLK, nvalid, dq, lds_used);
@@ -1936,7 +1936,7 @@ q8_moe_m1_w64_preq(const char * __restrict__ W, const char * __restrict__ W_gate
 #pragma unroll
     for (int yi = 0; yi < YT; ++yi) {
         const int row = row0 + yi;
-        voff_x4[yi] = (row < N) ? ((uint32_t) row * (uint32_t) nb01 + x4_off) : Q8M1_OOB;
+        voff_x4[yi] = (row < N) ? uint32_t(int64_t(row) * nb01 + x4_off) : Q8M1_OOB;
     }
 
     float acc[NROW];
@@ -2189,7 +2189,7 @@ q8_moe_m1_hw16_w64_preq(const char * __restrict__ W, const int nblk_pad, const i
 #pragma unroll
     for (int yi = 0; yi < NROW; ++yi) {
         const int row = row_base + yi;
-        voff[yi] = (row < N) ? ((uint32_t) row * (uint32_t) (Q8HW_NBLK * 34) + x4_off) : Q8M1_OOB;
+        voff[yi] = (row < N) ? uint32_t(int64_t(row) * (Q8HW_NBLK * 34) + x4_off) : Q8M1_OOB;
     }
 
     const int vec = src1_bcast ? tok : (tok * n_used + slot);
