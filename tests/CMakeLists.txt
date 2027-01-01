@@ -625,6 +625,8 @@ if (GGML_HIP)
     llama_test(test-topk-self-sample-hip NAME test-topk-self-sample-unsorted LABEL gpu ARGS --unsorted)
     set_tests_properties(test-topk-self-sample-hip test-topk-self-sample-unsorted PROPERTIES SKIP_RETURN_CODE 77)
     llama_build_and_test(test-binbcast-size1-stride.cpp)
+    add_executable(test-gv-swa-parity test-gv-swa-parity.cpp)
+    target_link_libraries(test-gv-swa-parity PRIVATE ggml ggml-hip)
     add_executable(test-i8pc-f16-direct test-i8pc-f16-direct.cpp)
     target_link_libraries(test-i8pc-f16-direct PRIVATE ggml ggml-hip)
     llama_test_cmd(${CMAKE_COMMAND} NAME test-i8pc-f16-direct LABEL gpu ARGS
