@@ -1260,6 +1260,30 @@ extern "C" {
     // Refused (false) with pipeline parallelism, LLAMA_GRAPH_CACHE_SLOTS>1 or mismatched buffer types.
     LLAMA_API bool llama_attach_shared_compute_buffers(struct llama_context * child, struct llama_context * parent);
 
+    // Retain recent post-RoPE Q rows on the target. A negative layer disables capture.
+    LLAMA_API bool llama_bifocal_capture(struct llama_context * ctx, int32_t layer, uint32_t history,
+            uint32_t heads, uint32_t kv_heads, uint32_t head_dim);
+    // Position-major F32 rows in [p0, p1). Capacity is in floats per output. Missing rows return false.
+    LLAMA_API bool llama_bifocal_read_q(struct llama_context * ctx, llama_seq_id seq, llama_pos p0, llama_pos p1,
+            float * q, size_t capacity);
+    LLAMA_API bool llama_bifocal_read_kv(struct llama_context * ctx, llama_seq_id seq, llama_pos p0, llama_pos p1,
+            float * k, float * v, size_t capacity);
+    // Copy contiguous post-norm residual rows [n_embd, n_tokens_total]. NULL disables injection.
+    LLAMA_API bool llama_set_dflash_bifocal_residual(struct llama_context * ctx, const float * rows,
+            uint32_t n_tokens_total, uint32_t n_embd);
+
+    struct ggml_bifocal_gpu_config;
+    LLAMA_API bool llama_bifocal_gpu_attach(struct llama_context * ctx_tgt, struct llama_context * ctx_dft,
+            int32_t target_layer, const struct ggml_bifocal_gpu_config * cfg);
+    LLAMA_API void llama_bifocal_gpu_detach(struct llama_context * ctx_tgt, struct llama_context * ctx_dft);
+    LLAMA_API void llama_bifocal_gpu_reset_seq(struct llama_context * ctx_tgt, llama_seq_id seq_id);
+    LLAMA_API bool llama_bifocal_gpu_prepare_batch(struct llama_context * ctx_tgt, struct llama_context * ctx_dft,
+            const llama_seq_id * seq_ids, const int32_t * lengths, const int32_t * tok_offsets,
+            const int32_t * block_lens, int32_t n_active_seqs);
+    // Diagnostic only. Synchronizes the target stream.
+    LLAMA_API int32_t llama_bifocal_gpu_debug_get_slots(struct llama_context * ctx_tgt, llama_seq_id seq_id,
+            int32_t * out_slots, int32_t capacity);
+
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
     // in the order they have appeared in the batch.

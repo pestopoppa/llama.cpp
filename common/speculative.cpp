@@ -1388,6 +1388,8 @@ static const char * k_ink2_dspark_v3_batch_marker =
 struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     common_params_speculative_draft params;
     std::unique_ptr<common_bifocal_anchor_residual> bifocal;
+    std::vector<common_bifocal_anchor_residual::slot_cache> bifocal_slots;
+    bool bifocal_gpu_active = false;
     std::vector<common_tundra::Est> tundra;
     bool full_block = false;
 
@@ -1939,9 +1941,30 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
         }
         llama_set_causal_attn(ctx_dft, causal);
+        if (bifocal) {
+            const auto & r = *bifocal;
+            const auto gpu_cfg = r.gpu_config(n_seq);
+            bifocal_gpu_active = llama_bifocal_gpu_attach(ctx_tgt, ctx_dft, r.target_layer, &gpu_cfg);
+            if (!bifocal_gpu_active) {
+                bifocal_slots.resize(n_seq);
+                if (!llama_bifocal_capture(ctx_tgt, r.target_layer, 2u * r.refresh_stride,
+                        r.n_kv_heads * r.group, r.n_kv_heads, r.head_dim)) {
+                    throw std::runtime_error("BIFOCAL target attention geometry mismatch");
+                }
+            }
+            LOG_INF("%s: BIFOCAL v%d %s (layer=%d, near=%d, far=%d, stride=%d)\n", __func__, r.version,
+                    bifocal_gpu_active ? "GPU-resident" : "CPU fallback", r.target_layer,
+                    r.near_window, r.far_slots, r.refresh_stride);
+        }
     }
 
     ~common_speculative_impl_draft_dflash() override {
+        if (bifocal_gpu_active) {
+            llama_bifocal_gpu_detach(params.ctx_tgt, params.ctx_dft);
+        } else if (bifocal) {
+            llama_bifocal_capture(params.ctx_tgt, -1, 0, 0, 0, 0);
+            llama_set_dflash_bifocal_residual(params.ctx_dft, nullptr, 0, 0);
+        }
         if (log_sync_stats && params.ctx_dft && params.ctx_tgt) {
             int64_t dft_exec = 0, dft_skip = 0, tgt_exec = 0, tgt_skip = 0;
             llama_sync_stats(params.ctx_dft, &dft_exec, &dft_skip);
@@ -1997,6 +2020,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             return;
         }
 
+        if (bifocal_gpu_active) {
+            // begin() also runs after prefill, when the prompt Q rows are already live.
+            if (prompt.empty()) {
+                llama_bifocal_gpu_reset_seq(params.ctx_tgt, seq_id);
+            }
+        } else if (bifocal) {
+            bifocal_slots[seq_id] = {};
+        }
         if (!tundra.empty()) {
             tundra[seq_id] = common_tundra::Est();
         }
@@ -2610,6 +2641,39 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     is_dflash2, is_lilicorr, is_dspark,
                     n_blk_tok, max_temp, params.p_min, has_tree);
             llama_set_dflash_dev_select(ctx_dft, use_dev_select);
+        }
+
+        if (bifocal_gpu_active) {
+            std::vector<int32_t> ids, lengths, offsets, blocks;
+            for (llama_seq_id id = 0; id < (llama_seq_id) n_seq; ++id) {
+                if (i_block_beg[id] >= 0) {
+                    ids.push_back(id);
+                    lengths.push_back(dparams[id].n_past);
+                    offsets.push_back(i_block_beg[id]);
+                    blocks.push_back(n_block[id]);
+                }
+            }
+            if (!llama_bifocal_gpu_prepare_batch(params.ctx_tgt, ctx_dft, ids.data(), lengths.data(),
+                    offsets.data(), blocks.data(), int32_t(ids.size()))) {
+                LOG_WRN("%s: BIFOCAL device rows unavailable, skipping draft\n", __func__);
+                return;
+            }
+        } else if (bifocal) {
+            std::vector<float> rows(size_t(batch.n_tokens) * bifocal->hidden);
+            for (llama_seq_id id = 0; id < (llama_seq_id) n_seq; ++id) {
+                if (i_block_beg[id] < 0) {
+                    continue;
+                }
+                const int length = dparams[id].n_past;
+                if (!bifocal->prepare_slots(params.ctx_tgt, id, length, n_block[id], bifocal_slots[id],
+                        rows.data() + size_t(i_block_beg[id]) * bifocal->hidden) &&
+                        length - length % bifocal->refresh_stride > bifocal->near_window) {
+                    LOG_WRN("%s: BIFOCAL target rows unavailable for seq %d at %d\n", __func__, id, length);
+                }
+            }
+            if (!llama_set_dflash_bifocal_residual(ctx_dft, rows.data(), batch.n_tokens, bifocal->hidden)) {
+                throw std::runtime_error("BIFOCAL residual shape mismatch");
+            }
         }
 
         // decode all sequence's noise block in a single batch

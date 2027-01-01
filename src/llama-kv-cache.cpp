@@ -1,4 +1,5 @@
 #include "llama-kv-cache.h"
+#include "ggml-bifocal-ops.h"
 #include "llama-kv-block-observer.h"
 #include "llama-kv-rot-plan.h"
 #include "llama-kv-prev-tokens.h"
@@ -22,6 +23,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <stdexcept>
 #include <type_traits>
 #include <unordered_map>
@@ -4960,6 +4962,187 @@ size_t llama_kv_cache::chunk_read_layer_k_f32(llama_seq_id seq_id, llama_pos p0,
     std::vector<float> all(total);
     if (chunk_read_f32(seq_id, p0, p1, all.data(), nullptr) != total) return 0;
     std::copy(all.begin() + offset, all.begin() + offset + needed, out);
+    return needed;
+}
+
+bool llama_kv_cache::get_layer_device_view(llama_seq_id seq_id, uint32_t il, ggml_bifocal_kv_view & view) const {
+    if (tail_len || head_major || oars || get_has_shift() || size_t(seq_id) >= seq_to_stream.size()) {
+        return false;
+    }
+    const auto strm = seq_to_stream[seq_id];
+    const auto it = std::find_if(layers.begin(), layers.end(), [il](const kv_layer & l) { return l.il == il; });
+    if (it == layers.end() || strm >= it->k_stream.size() || strm >= it->v_stream.size()) {
+        return false;
+    }
+    const auto * k = it->k_stream[strm];
+    const auto * v = it->v_stream[strm];
+    const auto supported = [](const ggml_tensor * t, bool trans) {
+        return t && t->buffer && !ggml_backend_buffer_is_host(t->buffer) && ggml_is_contiguous(t) &&
+            (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16 ||
+             (!trans && (t->type == GGML_TYPE_Q8_0 || t->type == GGML_TYPE_Q4_0)));
+    };
+    if (!supported(k, false) || !supported(v, v_trans) || k->ne[0] != v->ne[0] ||
+            k->ne[0] != hparams.n_embd_k_gqa(il) || k->ne[1] != v->ne[1] || k->ne[1] != v_cells[strm].size()) {
+        return false;
+    }
+    int32_t block = 64;
+    while (attn_rot_k && n_embd_head_k_all % (2 * block) == 0) {
+        block *= 2;
+    }
+    view = { k, v, v_trans, int32_t(k->ne[1]), attn_rot_k, attn_rot_v, block, 64 };
+    return true;
+}
+
+bool llama_kv_cache::read_layer_pos_cells(llama_seq_id seq_id, llama_pos length,
+        std::vector<int32_t> & pos_to_cell, int32_t & dirty_start) const {
+    if (size_t(seq_id) >= seq_to_stream.size() || length < 0) {
+        return false;
+    }
+    const auto & cells = v_cells[seq_to_stream[seq_id]];
+    if (size_t(length) > cells.size()) {
+        return false;
+    }
+    if (cells.qsa_dense_prefix(seq_id) >= uint32_t(length)) {
+        dirty_start = 0;
+        if (pos_to_cell.size() <= size_t(length)) {
+            while (size_t(dirty_start) < pos_to_cell.size() && pos_to_cell[dirty_start] == dirty_start) {
+                ++dirty_start;
+            }
+        }
+        pos_to_cell.resize(length);
+        std::iota(pos_to_cell.begin() + dirty_start, pos_to_cell.end(), dirty_start);
+        return true;
+    }
+    std::vector<int32_t> next(length, -1);
+    for (uint32_t i = cells.used_min(), end = cells.used_max_p1(); i < end; ++i) {
+        if (!cells.is_empty(i) && cells.seq_has(i, seq_id) && cells.pos_in(i, 0, length)) {
+            auto & cell = next[cells.pos_get(i)];
+            if (cell >= 0) {
+                return false;
+            }
+            cell = i;
+        }
+    }
+    if (std::find(next.begin(), next.end(), -1) != next.end()) {
+        return false;
+    }
+    dirty_start = 0;
+    if (pos_to_cell.size() <= next.size()) {
+        dirty_start = std::mismatch(pos_to_cell.begin(), pos_to_cell.end(), next.begin()).second - next.begin();
+    }
+    pos_to_cell.swap(next);
+    return true;
+}
+
+size_t llama_kv_cache::read_layer_f32(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t il,
+        float * k_out, float * v_out, size_t capacity) const {
+    if (tail_len || head_major || oars || get_has_shift() || seq_id < 0 || (size_t) seq_id >= seq_to_stream.size() || p0 < 0 || p1 <= p0) {
+        return 0;
+    }
+    const kv_layer * lay = nullptr;
+    for (const auto & layer : layers) {
+        if (layer.il == il) { lay = &layer; break; }
+    }
+    if (!lay || (k_out && !lay->k) || (v_out && !lay->v)) {
+        return 0;
+    }
+    const uint32_t strm  = seq_to_stream[seq_id];
+    const auto &   cells = v_cells[strm];
+    const size_t   n_pos = (size_t) (p1 - p0);
+    const size_t   wk    = hparams.n_embd_k_gqa(il);
+    const size_t   wv    = hparams.n_embd_v_gqa(il);
+    if (n_pos > cells.size() || wk == 0 || wk != wv) {
+        return 0;
+    }
+    const size_t needed = n_pos*wk;
+    if ((k_out || v_out) && capacity < needed) {
+        return 0;
+    }
+    if (!k_out && !v_out) {
+        return needed;
+    }
+    std::vector<int64_t> idx(n_pos, -1);
+    for (uint32_t i = 0; i < cells.size(); ++i) {
+        if (!cells.is_empty(i) && cells.seq_has(i, seq_id) && cells.pos_in(i, p0, p1)) {
+            const size_t k = (size_t) (cells.pos_get(i) - p0);
+            if (idx[k] >= 0) return 0;
+            idx[k] = i;
+        }
+    }
+    for (const int64_t i : idx) {
+        if (i < 0) return 0;
+    }
+    auto to_f32 = [](ggml_type t, const void * src, float * dst, size_t n) {
+        if (t == GGML_TYPE_F32) {
+            memcpy(dst, src, n*sizeof(float));
+        } else if (t == GGML_TYPE_F16) {
+            ggml_fp16_to_fp32_row((const ggml_fp16_t *) src, dst, (int64_t) n);
+        } else if (t == GGML_TYPE_BF16) {
+            ggml_bf16_to_fp32_row((const ggml_bf16_t *) src, dst, (int64_t) n);
+        } else {
+            const auto * tt = ggml_get_type_traits(t);
+            GGML_ASSERT(tt && tt->to_float);
+            tt->to_float(src, dst, (int64_t) n);
+        }
+    };
+    // Copy only the occupied cell span [lo, hi] once (one transfer per tensor or per transposed column).
+    const int64_t lo = *std::min_element(idx.begin(), idx.end());
+    const int64_t hi = *std::max_element(idx.begin(), idx.end());
+    const size_t  span = (size_t) (hi - lo + 1);
+    auto gather = [&](const ggml_tensor * t, bool trans, size_t width, float * out) {
+        if (!trans) {
+            const size_t row = ggml_row_size(t->type, width);
+            std::vector<uint8_t> buf(span*row);
+            ggml_backend_tensor_get(t, buf.data(), (size_t) lo*row, buf.size());
+            for (size_t p = 0; p < n_pos; ++p) {
+                to_f32(t->type, buf.data() + (size_t) (idx[p] - lo)*row, out + p*width, width);
+            }
+        } else {
+            const size_t el = ggml_type_size(t->type);
+            std::vector<uint8_t> buf(span*el);
+            for (size_t j = 0; j < width; ++j) {
+                ggml_backend_tensor_get(t, buf.data(), ((size_t) lo + j*cells.size())*el, buf.size());
+                for (size_t p = 0; p < n_pos; ++p) {
+                    to_f32(t->type, buf.data() + (size_t) (idx[p] - lo)*el, out + p*width + j, 1);
+                }
+            }
+        }
+    };
+    // A normalized Hadamard rotation is its own inverse.
+    auto unrotate = [&](float * data, size_t block) {
+        const float scale = 1.0f / sqrtf(float(block));
+        for (size_t i = 0; i < needed; i += block) {
+            for (size_t step = 1; step < block; step *= 2) {
+                for (size_t j = i; j < i + block; j += 2 * step) {
+                    for (size_t k = j; k < j + step; ++k) {
+                        const float x = data[k], y = data[k + step];
+                        data[k] = x + y;
+                        data[k + step] = x - y;
+                    }
+                }
+            }
+            for (size_t j = i; j < i + block; ++j) {
+                data[j] *= scale;
+            }
+        }
+    };
+    if (k_out) {
+        gather(lay->k_stream[strm], false, wk, k_out);
+        if (attn_rot_k) {
+            size_t block = 64;
+            while (n_embd_head_k_all % (2 * block) == 0) {
+                block *= 2;
+            }
+            unrotate(k_out, block);
+        }
+    }
+    if (v_out) {
+        if (v_trans && ggml_blck_size(lay->v->type) != 1) return 0;
+        gather(lay->v_stream[strm], v_trans, wv, v_out);
+        if (attn_rot_v) {
+            unrotate(v_out, 64);
+        }
+    }
     return needed;
 }
 

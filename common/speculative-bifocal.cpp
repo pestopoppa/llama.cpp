@@ -218,7 +218,8 @@ common_bifocal_anchor_residual common_bifocal_anchor_residual::load_gguf(const s
         }
         return id;
     };
-    if (std::string(gguf_get_val_str(file.get(), key("general.architecture", GGUF_TYPE_STRING))) != "dflash2-bifocal-anchor") {
+    const std::string arch = gguf_get_val_str(file.get(), key("general.architecture", GGUF_TYPE_STRING));
+    if (arch != "dflash2-bifocal-anchor" && arch != "bifocal") {
         throw std::runtime_error("unexpected BIFOCAL architecture");
     }
     const auto integer = [&](const char * name, uint32_t minimum = 1) {
@@ -229,6 +230,12 @@ common_bifocal_anchor_residual common_bifocal_anchor_residual::load_gguf(const s
         return (int) v;
     };
     common_bifocal_anchor_residual r;
+    if (gguf_find_key(file.get(), "bifocal.version") >= 0) {
+        r.version = integer("bifocal.version");
+        if (r.version > 2) {
+            throw std::runtime_error("unsupported BIFOCAL version");
+        }
+    }
     r.near_window     = integer("bifocal.near_window");
     r.far_slots       = integer("bifocal.far_slots");
     r.refresh_stride  = integer("bifocal.refresh_stride");
@@ -261,6 +268,27 @@ common_bifocal_anchor_residual common_bifocal_anchor_residual::load_gguf(const s
             }
         }
     };
+    if (r.version == 2) {
+        if (gguf_find_key(file.get(), "bifocal.res_norm_eps") >= 0) {
+            r.res_norm_eps = gguf_get_val_f32(file.get(), key("bifocal.res_norm_eps", GGUF_TYPE_FLOAT32));
+            if (!std::isfinite(r.res_norm_eps) || r.res_norm_eps <= 0) {
+                throw std::runtime_error("invalid BIFOCAL residual norm epsilon");
+            }
+        }
+        const auto gate = [&](const char * name, int min_len, int max_len) {
+            const auto * t = ggml_get_tensor(ctx.get(), name);
+            if (!t || t->type != GGML_TYPE_F32 || !ggml_is_vector(t) || t->ne[0] < min_len || t->ne[0] > max_len) {
+                throw std::runtime_error(std::string("invalid BIFOCAL gate: ") + name);
+            }
+            const auto * data = static_cast<const float *>(t->data);
+            if (!std::all_of(data, data + t->ne[0], [](float x) { return std::isfinite(x); })) {
+                throw std::runtime_error(std::string("non-finite BIFOCAL gate: ") + name);
+            }
+            return std::vector<float>(data, data + t->ne[0]);
+        };
+        r.alpha_gate = gate("bifocal.anchor.alpha_gate", r.hidden, r.hidden);
+        r.slot_gate  = gate("bifocal.anchor.slot_gate", 1, 64);
+    }
     unpack(a, r.k_adapter);
     unpack(w, r.res_out);
     return r;
@@ -316,4 +344,118 @@ void common_bifocal_anchor_residual::apply_residual(const float * q, int n_token
             out_hidden[size_t(b) * hidden + m] = std::inner_product(o.begin(), o.end(), res_out.data() + m * width, 0.0f);
         }
     }
+}
+
+ggml_bifocal_gpu_config common_bifocal_anchor_residual::gpu_config(int n_seq_max) const {
+    return { version, near_window, far_slots, refresh_stride, n_kv_heads, group, head_dim, hidden,
+             int(slot_gate.size()), n_seq_max, 64, attention_scale, res_norm_eps, k_adapter.data(), res_out.data(),
+             version == 2 ? alpha_gate.data() : nullptr, version == 2 ? slot_gate.data() : nullptr };
+}
+
+void common_bifocal_anchor_residual::apply_residual_slots(const float * q, const float * near_k, int n_near,
+        const float * far_k, const float * far_v, int n_far, int block_len, float * out_rows) const {
+    if (block_len <= 0) {
+        return;
+    }
+    std::vector<float> raw(hidden);
+    apply_residual(q, 1, near_k, n_near, far_k, far_v, n_far, raw.data());
+    if (version == 1) {
+        for (int j = 0; j < block_len; ++j) {
+            std::copy_n(raw.data(), hidden, out_rows + size_t(j) * hidden);
+        }
+        return;
+    }
+    double sum_sq = 0;
+    for (float x : raw) {
+        sum_sq += double(x) * double(x);
+    }
+    const float inv_rms = 1.0f / std::sqrt(float(sum_sq / hidden) + res_norm_eps);
+    for (int j = 0; j < block_len; ++j) {
+        const float sg = std::tanh(slot_gate[std::min(j, int(slot_gate.size()) - 1)]);
+        for (int m = 0; m < hidden; ++m) {
+            out_rows[size_t(j) * hidden + m] = raw[m] * inv_rms * std::tanh(alpha_gate[m]) * sg;
+        }
+    }
+}
+
+std::vector<int> common_bifocal_anchor_residual::select_slots(const float * recent, const float * keys, int refresh) const {
+    const int far_end = refresh - near_window;
+    if (far_end <= 0) {
+        return {};
+    }
+    const size_t kv = size_t(n_kv_heads) * head_dim;
+    const int count = std::min(refresh_stride, refresh);
+    std::vector<float> mass(far_end), scores(refresh);
+    for (int a = 0; a < count; ++a) {
+        const int end = refresh - count + a + 1;
+        for (int h = 0; h < n_kv_heads * group; ++h) {
+            const float * q = recent + (size_t(a) * n_kv_heads * group + h) * head_dim;
+            for (int t = 0; t < end; ++t) {
+                const float * k = keys + t * kv + (h / group) * head_dim;
+                scores[t] = attention_scale * std::inner_product(q, q + head_dim, k, 0.0f);
+            }
+            const float peak = *std::max_element(scores.begin(), scores.begin() + end);
+            double sum = 0;
+            for (int t = 0; t < end; ++t) {
+                sum += scores[t] = std::exp(scores[t] - peak);
+            }
+            for (int t = 0; t < std::min(end, far_end); ++t) {
+                mass[t] += scores[t] / sum;
+            }
+        }
+    }
+    std::vector<int> slots(far_end);
+    std::iota(slots.begin(), slots.end(), 0);
+    const int n = std::min(far_end, far_slots);
+    std::partial_sort(slots.begin(), slots.begin() + n, slots.end(), [&](int a, int b) {
+        return mass[a] > mass[b] || (mass[a] == mass[b] && a < b);
+    });
+    slots.resize(n);
+    std::sort(slots.begin(), slots.end());
+    return slots;
+}
+
+bool common_bifocal_anchor_residual::prepare_slots(llama_context * ctx, llama_seq_id seq, int length, int block_len,
+        slot_cache & cache, float * out) const {
+    if (block_len <= 0 || !out) {
+        return false;
+    }
+    std::fill_n(out, size_t(block_len) * hidden, 0.0f);
+    const int refresh = length - length % refresh_stride;
+    if (refresh <= near_window) {
+        cache = {};
+        return false;
+    }
+    const size_t kv = size_t(n_kv_heads) * head_dim;
+    const size_t width = kv * group;
+    const int first = std::max(0, refresh - refresh_stride);
+    const bool update = cache.refresh != refresh || length <= cache.length;
+    if (update) {
+        cache.refresh = -1;
+    }
+    const int start = update ? 0 : length - near_window;
+    const int q_start = update ? first : length - 1;
+    std::vector<float> q((length - q_start) * width), k((length - start) * kv);
+    if (!llama_bifocal_read_q(ctx, seq, q_start, length, q.data(), q.size()) ||
+        !llama_bifocal_read_kv(ctx, seq, start, length, k.data(), nullptr, k.size())) {
+        return false;
+    }
+    if (update) {
+        const auto slots = select_slots(q.data(), k.data(), refresh);
+        std::vector<float> v((refresh - near_window) * kv);
+        if (!llama_bifocal_read_kv(ctx, seq, 0, refresh - near_window, nullptr, v.data(), v.size())) {
+            return false;
+        }
+        cache.k.resize(slots.size() * kv);
+        cache.v.resize(slots.size() * kv);
+        for (size_t i = 0; i < slots.size(); ++i) {
+            std::copy_n(k.data() + slots[i] * kv, kv, cache.k.data() + i * kv);
+            std::copy_n(v.data() + slots[i] * kv, kv, cache.v.data() + i * kv);
+        }
+        cache.refresh = refresh;
+    }
+    cache.length = length;
+    apply_residual_slots(q.data() + q.size() - width, k.data() + k.size() - near_window * kv, near_window,
+            cache.k.data(), cache.v.data(), int(cache.k.size() / kv), block_len, out);
+    return true;
 }

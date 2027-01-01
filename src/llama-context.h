@@ -165,6 +165,17 @@ struct llama_context {
     bool mtp_zerocopy_init(llama_context & draft);
     void mtp_copy_h(int32_t dst_row, llama_context & src, int32_t src_row);
     bool get_dflash_dev_inject() const { return cparams.dflash_dev_inject != nullptr; }
+    bool set_bifocal_residual(const float * rows, uint32_t n_tokens_total, uint32_t n_embd);
+    bool set_bifocal_capture(int32_t layer, uint32_t history, uint32_t heads, uint32_t kv_heads, uint32_t dim);
+    bool read_bifocal_q(llama_seq_id seq, llama_pos p0, llama_pos p1, float * q, size_t capacity) const;
+    bool bifocal_gpu_attach(llama_context & draft, int32_t layer, const ggml_bifocal_gpu_config & cfg);
+    void bifocal_gpu_detach(llama_context & draft);
+    void bifocal_gpu_reset_seq(llama_seq_id seq);
+    bool bifocal_gpu_prepare_batch(llama_context & draft, const llama_seq_id * ids, const int32_t * lengths,
+                                   const int32_t * offsets, const int32_t * blocks, int32_t count);
+    int32_t bifocal_gpu_debug_get_slots(llama_seq_id seq, int32_t * out, int32_t capacity);
+    int32_t bifocal_layer() const { return bifocal_il; }
+
     void set_dflash_dev_select(bool enable);
     bool get_dflash_dev_select() const { return cparams.dflash_dev_select; }
     bool set_ink2_dev_ring(bool enable, uint32_t ring_rows);
@@ -501,6 +512,17 @@ private:
 
     bool mtp_catchup_begin(const llama_ubatch & ubatch); // true if the catch-up pair is now active
     void mtp_catchup_swap();
+
+    struct bifocal_gpu_context;
+    std::unique_ptr<bifocal_gpu_context> bifocal_gpu;
+    ggml_context_ptr bifocal_res_dev_ctx;
+    ggml_backend_buffer_ptr bifocal_res_dev_buf;
+    int32_t bifocal_il = -1;
+    uint32_t bifocal_history = 0;
+    std::string bifocal_q_name;
+    std::vector<std::map<llama_pos, std::vector<float>>> bifocal_q;
+    std::vector<float> bifocal_res;
+    void capture_bifocal_q(ggml_cgraph * gf, const llama_ubatch & ubatch);
 
     // drop the cached graphs, so that the next ubatch rebuilds them
     void graph_cache_reset();
