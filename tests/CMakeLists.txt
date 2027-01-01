@@ -227,6 +227,13 @@ llama_build(test-spec-dtree-verify.cpp)
 llama_build(test-dtree-batch.cpp)
 llama_build_and_test(test-dtree-greedy.cpp ARGS ${PROJECT_SOURCE_DIR}/tests/dtree-greedy-rounds.txt)
 
+add_executable(test-krn-hip-moe-counting-sort test-krn-hip-moe-counting-sort.cpp)
+target_include_directories(test-krn-hip-moe-counting-sort PRIVATE
+    ${PROJECT_SOURCE_DIR}/ggml/include
+    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+add_test(NAME test-krn-hip-moe-counting-sort COMMAND test-krn-hip-moe-counting-sort)
+set_property(TEST test-krn-hip-moe-counting-sort PROPERTY LABELS main)
+
 if (GGML_CPU)
     if (UNIX AND NOT GGML_BACKEND_DL)
         add_executable(test-cpu-gdn-wy2-chain-l2-chunk test-cpu-gdn-wy2-chain-l2-chunk.cpp)
