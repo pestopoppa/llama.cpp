@@ -2393,6 +2393,59 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_ROPE_FREQ_SCALE"));
     add_opt(common_arg(
+        {"--rope-lofar-near"}, "N",
+        "LoFaR: exact near window (default: 0 = off) [experimental, reference only]",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid LoFaR near");
+            }
+            params.rope_lofar_near = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--rope-lofar-sink"}, "N",
+        "LoFaR: sink token count (default: 128) [experimental, reference only]",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid LoFaR sink");
+            }
+            params.rope_lofar_sink = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--rope-lofar-far-keep-frac"}, "F",
+        "LoFaR: fraction of low-frequency rotary dimensions to keep (default: 0.45) [experimental, reference only]",
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (!std::isfinite(v) || v <= 0 || v > 1) {
+                throw std::invalid_argument("invalid LoFaR far-keep-frac");
+            }
+            params.rope_lofar_far_keep_frac = v;
+        }
+    ));
+    add_opt(common_arg(
+        {"--rope-lofar-cal-c"}, "F",
+        "LoFaR: calibration strength (default: 0.5) [experimental, reference only]",
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (!std::isfinite(v) || v < 0) {
+                throw std::invalid_argument("invalid LoFaR cal-c");
+            }
+            params.rope_lofar_cal_c = v;
+        }
+    ));
+    add_opt(common_arg(
+        {"--rope-lofar-cal-delta"}, "F",
+        "LoFaR: sink pivot offset (default: 0.0) [experimental, reference only]",
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (!std::isfinite(v)) {
+                throw std::invalid_argument("invalid LoFaR cal-delta");
+            }
+            params.rope_lofar_cal_delta = v;
+        }
+    ));
+    add_opt(common_arg(
         {"--yarn-orig-ctx"}, "N",
         string_format("YaRN: original context size of model (default: %d = model training context size)", params.yarn_orig_ctx),
         [](common_params & params, int value) {
