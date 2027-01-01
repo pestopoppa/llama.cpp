@@ -881,8 +881,6 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         const int stride_row_x, const int ncols_y, const int stride_col_dst,
         const int tile_x_max_i, const int tile_y_max_j, const int kb0_start, const int kb0_stop) {
 
-    x = mmq_adv_x<type>(x, offset_x);
-
     constexpr int              warp_size  = ggml_cuda_get_physical_warp_size();
     constexpr int              nwarps     = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
     constexpr int              qk         = ggml_cuda_type_traits<type>::qk;
@@ -890,6 +888,27 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     [[maybe_unused]] constexpr ggml_cuda_mmq_load_tiles_t load_tiles = ggml_cuda_mmq_get_load_tiles<type, J, fallback>();
     constexpr ggml_cuda_mmq_vec_dot_t    vec_dot    = ggml_cuda_mmq_get_vec_dot<type, J, fallback>();
     constexpr ggml_cuda_mmq_write_back_t write_back = ggml_cuda_mmq_get_write_back<type, J, fallback>();
+
+    int kb0_off = 0;
+    if constexpr (type == GGML_TYPE_Q8_0) {
+        if (stride_row_x < 0) {
+            // DTREE-0-Q8MF-PACKED-CONSUMERS: stride_row_x = -nblk < 0 marks the in-place packed Q8_0 layout
+            // [row_tile_64][k_stage_8][64 rows][8 blocks], so offset_x = -(it * I) * nblk <= 0.
+            // Advance x forward to the enclosing 64-row packed tile rather than backwards by negative offset_x.
+            if constexpr (I % 64 == 0) {
+                x = mmq_adv_x<type>(x, -offset_x);
+            } else {
+                const int64_t nblk     = -int64_t(stride_row_x);
+                const int64_t base_row = (-offset_x) / nblk;
+                x = mmq_adv_x<type>(x, (base_row & ~int64_t(63)) * nblk);
+                kb0_off = -int(base_row & 63) * int(nblk);
+            }
+        } else {
+            x = mmq_adv_x<type>(x, offset_x);
+        }
+    } else {
+        x = mmq_adv_x<type>(x, offset_x);
+    }
 
     extern __shared__ int data_mul_mat_q[];
     constexpr int iq3s_grid_offset = ggml_cuda_mmq_use_iq3s_lds(type) ? 512 : 0;
@@ -916,7 +935,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
             ggml_cuda_mmq_load_tiles_iq3_s_grid<type, J, fallback>(
                 x, tile_x, kb0, tile_x_max_i, stride_row_x, s_iq3s_grid);
         } else {
-            load_tiles(x, tile_x, kb0, tile_x_max_i, stride_row_x);
+            load_tiles(x, tile_x, kb0_off + kb0, tile_x_max_i, stride_row_x);
         }
         {
             const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
