@@ -740,6 +740,13 @@ struct common_params {
     int32_t chunk_store_mib     = 0;     // chunk-KV reuse store budget in MiB (experimental, attention-only memory); 0 = feature off
     int32_t chunk_max_tokens    = 8192;  // chunk-KV reuse: longest chunk the isolated encoder accepts (its context size)
 
+    // V15-STOPHARM-IN-SERVER-PROBE-HOOK-1 (default OFF: empty probe path / mode "off")
+    std::string stopharm_probe    = "";      // --stopharm-probe: stopharm_predictor.safetensors           // NOLINT
+    std::string stopharm_manifest = "";      // --stopharm-manifest: stopharm_threshold_manifest.json      // NOLINT
+    std::string stopharm_alpha    = "0.01";  // --stopharm-alpha: 0.01 | 0.02 | 0.05                       // NOLINT
+    float       stopharm_tau      = -1.0f;   // --stopharm-tau: explicit tau (< 0 = manifest tau for alpha)
+    std::string stopharm_mode     = "off";   // --stopharm-mode: off | shadow | enforce                    // NOLINT
+
     std::string hostname      = "127.0.0.1";
     std::string public_path   = "";                                                                         // NOLINT
     std::string api_prefix    = "";                                                                         // NOLINT

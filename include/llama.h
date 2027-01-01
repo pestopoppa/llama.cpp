@@ -1294,6 +1294,17 @@ extern "C" {
     // returns NULL for invalid ids.
     LLAMA_API float * llama_get_embeddings_ith(struct llama_context * ctx, int32_t i);
 
+    // V15-STOPHARM-IN-SERVER-PROBE-HOOK-1: single-layer hidden tap (default OFF).
+    // layer_idx = -1 disables the tap: no graph mutation, no extra copy. layer_idx >= 0 marks the per-layer
+    // "l_out-<layer_idx>" tensor (output of decoder block layer_idx, == HF hidden_states[layer_idx + 1]) as a
+    // graph output and copies its rows for output tokens (batch.logits[i] != 0) to host after each decode.
+    // Returns false if layer_idx is out of range. Changing the tap resets the graph cache.
+    LLAMA_API bool llama_set_stopharm_tap_layer(struct llama_context * ctx, int32_t layer_idx);
+    LLAMA_API int32_t llama_get_stopharm_tap_layer(const struct llama_context * ctx);
+    // F32 [n_embd] hidden of batch token i (same indexing as llama_get_logits_ith; negative = from last output).
+    // Returns NULL if the tap is off, i is not an output, or the layer tensor was not found in the last graph.
+    LLAMA_API const float * llama_get_stopharm_tap_hidden(struct llama_context * ctx, int32_t i);
+
     // Get the embeddings for a sequence id
     // Returns NULL if pooling_type is LLAMA_POOLING_TYPE_NONE
     // when pooling_type == LLAMA_POOLING_TYPE_RANK, returns float[n_cls_out] with the rank(s) of the sequence

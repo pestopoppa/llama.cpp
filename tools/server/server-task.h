@@ -544,6 +544,11 @@ struct server_task_result_cmpl_partial : server_task_result {
     result_timings timings;
     result_prompt_progress progress;
 
+    // V15-STOPHARM: serialized as stop_harm_prob / stop_harm_triggered only when has_stop_harm
+    bool  has_stop_harm       = false;
+    bool  stop_harm_triggered = false;
+    float stop_harm_prob      = -1.0f;
+
     // response formatting
     bool               verbose  = false;
     task_response_type res_type = TASK_RESPONSE_TYPE_NONE;
@@ -573,6 +578,8 @@ struct server_task_result_cmpl_partial : server_task_result {
     virtual void update(task_result_state & state) override;
 
     virtual json to_json() override;
+
+    json to_json_dispatch();
 
     json to_json_non_oaicompat();
 

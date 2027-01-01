@@ -124,6 +124,11 @@ struct llama_context {
 
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
+
+    // V15-STOPHARM-IN-SERVER-PROBE-HOOK-1 single-layer hidden tap (-1 = off)
+    bool          stopharm_tap_set(int32_t il);
+    int32_t       stopharm_tap_layer() const { return stopharm_tap_il; }
+    const float * stopharm_tap_ith(int32_t i);
     float * get_embeddings_seq(llama_seq_id seq_id);
 
     float * get_embeddings_nextn();
@@ -572,6 +577,12 @@ private:
     // KVC-GATESIGHT-FUSED-EXTRACT-1: null unless LLAMA_GATESIGHT_MODEL is set (zero overhead otherwise).
     std::unique_ptr<llama_gatesight_capture> gatesight;
     std::unique_ptr<llama_moer_extract> moer_extract;
+
+    // V15-STOPHARM-IN-SERVER-PROBE-HOOK-1: -1 = off (no graph mutation, no copy)
+    int32_t              stopharm_tap_il = -1;
+    std::vector<float>   stopharm_tap;        // [n_outputs * n_embd], row order == logits rows
+    std::vector<uint8_t> stopharm_tap_ok;     // [n_outputs] row was captured in the last decode
+    void stopharm_tap_extract(ggml_cgraph * gf, const llama_ubatch & ubatch, int64_t n_outputs_prev, int64_t n_outputs_ub);
 };
 
 // LLAMA_DEVICE_SAMPLED_ACCEPT, called by common/sampling.cpp (which declares it itself: this is not public API)
