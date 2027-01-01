@@ -60,6 +60,12 @@ enum stop_type {
 };
 
 struct task_params {
+    std::string stopharm_mode;
+    std::string stopharm_alpha;
+    float stopharm_tau = -1.0f;
+
+    void parse_stopharm(const json & data);
+
     bool stream          = false;
     bool include_usage   = false;
     bool cache_prompt    = true; // remember the prompt to avoid reprocessing all prompt
