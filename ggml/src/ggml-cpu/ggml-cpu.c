@@ -3165,6 +3165,19 @@ static void * incr_ptr_aligned(void ** p, size_t size, size_t align) {
     return ptr;
 }
 
+static inline bool ggml_mmid_row_active(const struct ggml_tensor * ids, int64_t n_as,
+                                        int64_t ne11, int64_t i12, int64_t i11) {
+    // The dot kernel maps route id to activation row id % ne11.
+    const char * row = (const char *) ids->data + i12*ids->nb[1];
+    for (int64_t id = i11; id < ids->ne[0]; id += ne11) {
+        const int32_t expert = *(const int32_t *) (row + id*ids->nb[0]);
+        if (expert >= 0 && expert < n_as) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void ggml_compute_forward_mul_mat_id(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -3208,6 +3221,9 @@ static void ggml_compute_forward_mul_mat_id(
         return;
     }
 #endif
+
+    const char * skip_env = getenv("GGML_CPU_MMID_SKIP_INACTIVE");
+    const bool skip_inactive = skip_env == NULL || strcmp(skip_env, "0") != 0;
 
     // row groups
     const int n_ids = ids->ne[0]; // n_expert_used
@@ -3264,6 +3280,9 @@ static void ggml_compute_forward_mul_mat_id(
 
             for (int64_t i12 = 0; i12 < ne12; ++i12) {
                 for (int64_t i11 = 0; i11 < ne11; ++i11) {
+                    if (skip_inactive && !ggml_mmid_row_active(ids, n_as, ne11, i12, i11)) {
+                        continue;
+                    }
                     from_float((const float *)((const char *) src1->data + i12*nb12 + i11*nb11),
                                (void *)               (wdata_priv      + i12*nbw2 + i11*nbw1),
                                ne10);
@@ -3456,6 +3475,9 @@ static void ggml_compute_forward_mul_mat_id(
         for (int64_t i13 = 0; i13 < ne13; ++i13) {
             for (int64_t i12 = 0; i12 < ne12; ++i12) {
                 for (int64_t i11 = 0; i11 < ne11; ++i11) {
+                    if (skip_inactive && !ggml_mmid_row_active(ids, n_as, ne11, i12, i11)) {
+                        continue;
+                    }
                     size_t bs = ggml_blck_size(vec_dot_type);
                     int64_t ne10_block_start = (ith * ne10/bs) / nth;
                     int64_t ne10_block_end   = ((ith + 1) * ne10/bs) / nth;

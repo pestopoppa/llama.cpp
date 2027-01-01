@@ -889,6 +889,13 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     # KVQ-KMEAN-DUMP-HOOK-1: Opt-in zero-overhead post-RoPE K/Q full-attention .npy dump hook
     llama_build_and_test(test-kvq-kmean-dump-hook.cpp)
     target_include_directories(test-kvq-kmean-dump-hook PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    add_executable(test-mmid-inactive-skip test-mmid-inactive-skip.cpp)
+    target_link_libraries(test-mmid-inactive-skip PRIVATE ggml ggml-cpu)
+    foreach(iqk IN ITEMS 0 1)
+        set(test_name test-mmid-inactive-skip-iqk-${iqk})
+        llama_test(test-mmid-inactive-skip NAME ${test_name})
+        set_tests_properties(${test_name} PROPERTIES ENVIRONMENT "GGML_IQK=${iqk}")
+    endforeach()
     # MMID-UB-CEIL-2-FIX: CDNA2 MUL_MAT_ID expert MMQ + tiled-Stream-K dispatch & fast-skip planner suite
     llama_build_and_test(test-mmid-tile-dispatch.cpp)
     target_include_directories(test-mmid-tile-dispatch PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)

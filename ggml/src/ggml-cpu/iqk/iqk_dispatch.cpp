@@ -1139,6 +1139,20 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
         return true;
     }
 
+    const char * skip_env = getenv("GGML_CPU_MMID_SKIP_INACTIVE");
+    const bool skip_inactive = skip_env == nullptr || strcmp(skip_env, "0") != 0;
+    auto row_active = [&](int64_t i12, int64_t i11) {
+        // All routes with id % ne11 == i11 share this activation.
+        const char * row = (const char *) ids->data + i12*ids->nb[1];
+        for (int64_t id = i11; id < n_ids; id += ne11) {
+            const int32_t expert = *(const int32_t *) (row + id*ids->nb[0]);
+            if (expert >= 0 && expert < n_as) {
+                return true;
+            }
+        }
+        return false;
+    };
+
     // Keep Q8_2_X4 groups intact, including the final unpacked remainder.
     const int64_t grain = activation_type == GGML_TYPE_Q8_K ? 256 : 128;
     const int64_t ngrain_row = (ne10 + grain - 1) / grain;
@@ -1154,11 +1168,14 @@ extern "C" bool ggml_iqk_try_mul_mat_id(const struct ggml_compute_params * param
         const int64_t e1 = (ge * grain < ne10) ? ge * grain : ne10;
         const int64_t i12 = r / ne11;
         const int64_t i11 = r - i12 * ne11;
+        u = r * ngrain_row + ge;
+        if (skip_inactive && !row_active(i12, i11)) {
+            continue;
+        }
         iqk_quantize_activation(
                 activation_type,
                 (const float *)((const char *) src1->data + i12*src1->nb[2] + i11*src1->nb[1]) + e0,
                 qact + i12*nbw2 + i11*nbw1 + iqk_activation_row_size(activation_type, e0), e1 - e0);
-        u = r * ngrain_row + ge;
     }
     // 2) Zero inactive SER rows and build the valid per-expert row mapping.
     for (int64_t iid1 = ith; iid1 < ids->ne[1]; iid1 += nth) {
