@@ -11,7 +11,7 @@
 #define MMQ_ITER_K_FP4         512
 #define MMQ_NWARPS               8
 
-typedef void (*ggml_cuda_mmq_load_tiles_t)(const char * __restrict__ x, int * x_tile, const int64_t kbx0, const int i_max, const int stride);
+typedef void (*ggml_cuda_mmq_load_tiles_t)(const char * __restrict__ x, int * x_tile, const int kbx0, const int i_max, const int stride);
 typedef void (*ggml_cuda_mmq_vec_dot_t)(const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00);
 typedef void (*ggml_cuda_mmq_write_back_t)(const float * __restrict__ sum, const int32_t * __restrict__ get_rows_to_sorted,
     float * __restrict__ dst, const int stride, const int i_max, const int j_max);
@@ -842,12 +842,46 @@ static __host__ bool ggml_cuda_mmq_use_iq3s_lds(ggml_type type, int cc) {
 #endif
 }
 
+// Block byte size per weight type; used to advance the x base pointer by an int64 block offset ONCE per tile
+// so the K-loop tile loaders stay int32 (no gfx90a VGPR spills) while still covering >=2^31-block expert banks.
+template <ggml_type type>
+static __device__ __forceinline__ const char * mmq_adv_x(const char * x, const int64_t blocks) {
+    size_t bytes;
+    if constexpr      (type == GGML_TYPE_Q4_0)    bytes = sizeof(block_q4_0);
+    else if constexpr (type == GGML_TYPE_Q1_0)    bytes = sizeof(block_q1_0);
+    else if constexpr (type == GGML_TYPE_Q2_0)    bytes = sizeof(block_q2_0);
+    else if constexpr (type == GGML_TYPE_Q4_1)    bytes = sizeof(block_q4_1);
+    else if constexpr (type == GGML_TYPE_Q5_0)    bytes = sizeof(block_q5_0);
+    else if constexpr (type == GGML_TYPE_Q5_1)    bytes = sizeof(block_q5_1);
+    else if constexpr (type == GGML_TYPE_Q8_0)    bytes = sizeof(block_q8_0);
+    else if constexpr (type == GGML_TYPE_MXFP4)   bytes = sizeof(block_mxfp4);
+    else if constexpr (type == GGML_TYPE_NVFP4)   bytes = sizeof(block_nvfp4);
+    else if constexpr (type == GGML_TYPE_Q2_K)    bytes = sizeof(block_q2_K);
+    else if constexpr (type == GGML_TYPE_Q3_K)    bytes = sizeof(block_q3_K);
+    else if constexpr (type == GGML_TYPE_Q4_K)    bytes = sizeof(block_q4_K);
+    else if constexpr (type == GGML_TYPE_Q5_K)    bytes = sizeof(block_q5_K);
+    else if constexpr (type == GGML_TYPE_Q6_K)    bytes = sizeof(block_q6_K);
+    else if constexpr (type == GGML_TYPE_IQ2_XXS) bytes = sizeof(block_iq2_xxs);
+    else if constexpr (type == GGML_TYPE_IQ2_XS)  bytes = sizeof(block_iq2_xs);
+    else if constexpr (type == GGML_TYPE_IQ2_S)   bytes = sizeof(block_iq2_s);
+    else if constexpr (type == GGML_TYPE_IQ3_XXS) bytes = sizeof(block_iq3_xxs);
+    else if constexpr (type == GGML_TYPE_IQ3_S)   bytes = sizeof(block_iq3_s);
+    else if constexpr (type == GGML_TYPE_IQ1_S)   bytes = sizeof(block_iq1_s);
+    else if constexpr (type == GGML_TYPE_IQ1_M)   bytes = sizeof(block_iq1_m);
+    else if constexpr (type == GGML_TYPE_IQ4_NL)  bytes = sizeof(block_iq4_nl);
+    else if constexpr (type == GGML_TYPE_IQ4_XS)  bytes = sizeof(block_iq4_xs);
+    else                                          static_assert(type == GGML_TYPE_Q4_0, "mmq_adv_x: unsupported type");
+    return x + blocks * (int64_t) bytes;
+}
+
 template <ggml_type type, int J, bool fallback, bool fixup>
 static __device__ __forceinline__ void mul_mat_q_process_tile(
         const char * __restrict__ x, const int64_t offset_x, const int * __restrict__ y,
         const int * __restrict__ ids_dst, float * __restrict__ dst, float * __restrict__ tmp_fixup,
         const int stride_row_x, const int ncols_y, const int stride_col_dst,
         const int tile_x_max_i, const int tile_y_max_j, const int kb0_start, const int kb0_stop) {
+
+    x = mmq_adv_x<type>(x, offset_x);
 
     constexpr int              warp_size  = ggml_cuda_get_physical_warp_size();
     constexpr int              nwarps     = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
@@ -880,12 +914,12 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         if constexpr (ggml_cuda_mmq_use_iq3s_lds(type)) {
             const uint32_t * s_iq3s_grid = (const uint32_t *) (data_mul_mat_q + J);
             ggml_cuda_mmq_load_tiles_iq3_s_grid<type, J, fallback>(
-                x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x, s_iq3s_grid);
+                x, tile_x, kb0, tile_x_max_i, stride_row_x, s_iq3s_grid);
         } else {
-            load_tiles(x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x);
+            load_tiles(x, tile_x, kb0, tile_x_max_i, stride_row_x);
         }
         {
-            const int * by0 = y + int64_t(ncols_y) * (kb0 * qk / ne_block) * sz;
+            const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
 #pragma unroll
             for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
                 int l = l0 + threadIdx.y*warp_size + threadIdx.x;
@@ -901,7 +935,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         __syncthreads();
 
         {
-            const int * by0 = y + int64_t(ncols_y) * ((kb0 * qk / ne_block) * sz + sz);
+            const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
 #pragma unroll
             for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
                 int l = l0 + threadIdx.y*warp_size + threadIdx.x;
