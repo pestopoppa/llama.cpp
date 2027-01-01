@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "mmq.cuh"
+#include "safety-int64-f16-check.h"
 #include "quantize.cuh"
 #include "mmid.cuh"
 #include "mmid-tile-dispatch.h"
@@ -224,24 +225,24 @@ static __device__ __forceinline__ void w32w_fetch_x(
     const int wave = threadIdx.y;
     const char * base = x + (c.e*stride_expert + int64_t(c.it)*W32W_I*stride_row + c.kb)*int64_t(sizeof(block_q8_0));
 
-    const uint32_t row_bytes = stride_row*sizeof(block_q8_0);
-    const uint32_t off_qs = (wave*4 + lane/16)*row_bytes + ((lane % 16)/2)*sizeof(block_q8_0) + sizeof(ggml_half) + (lane % 2)*16;
-    const uint32_t off_d  = (wave*8 + lane/ 8)*row_bytes +  (lane %  8)   *sizeof(block_q8_0);
+    const int64_t row_bytes = stride_row*sizeof(block_q8_0);
+    const int64_t off_qs = (wave*4 + lane/16)*row_bytes + ((lane % 16)/2)*sizeof(block_q8_0) + sizeof(ggml_half) + (lane % 2)*16;
+    const int64_t off_d  = (wave*8 + lane/ 8)*row_bytes +  (lane %  8)   *sizeof(block_q8_0);
 #pragma unroll
     for (int n = 0; n < W32W_I/32; ++n) {
-        r.qs[n] = *(const w32w_i4_a2 *) (base + n*32*int64_t(row_bytes) + off_qs);
+        r.qs[n] = *(const w32w_i4_a2 *) (base + n*32*row_bytes + off_qs);
     }
 #pragma unroll
     for (int n = 0; n < W32W_I/64; ++n) {
-        r.d[n] = *(const uint16_t *) (base + n*64*int64_t(row_bytes) + off_d);
+        r.d[n] = *(const uint16_t *) (base + n*64*row_bytes + off_d);
     }
-    r.id = ids_dst[c.col_low + c.jt*W32W_J + lane]; // ids_dst is padded by J - 1
+    r.id = ids_dst[c.col_low + int64_t(c.jt)*W32W_J + lane]; // ids_dst is padded by J - 1
 }
 
 static __device__ __forceinline__ void w32w_fetch_y(
         w32w_regs_y & r, const int * __restrict__ y, const w32w_cursor & c, const int half, const int ncols_y) {
     const int tid = threadIdx.y*64 + threadIdx.x;
-    const int * base = y + (int64_t(ncols_y)*(c.kb/4 + half) + c.col_low + c.jt*W32W_J)*W32W_Y_INTS;
+    const int * base = y + (int64_t(ncols_y)*(c.kb/4 + half) + c.col_low + int64_t(c.jt)*W32W_J)*W32W_Y_INTS;
     // 64 columns * 144 bytes = 576 * 16 bytes, the last 64 are read redundantly by all waves
     r.v[0] = *(const w32w_i4_a4 *) (base + uint32_t(4*tid));
     r.v[1] = *(const w32w_i4_a4 *) (base + W32W_NTHREADS*4 + uint32_t(4*threadIdx.x));
@@ -448,7 +449,7 @@ static __global__ void w32w_mul_mat_q8_0_moe(
         w32w_vec_dot(s, sum, 1, ngroups);
 
         if (tile_done) {
-            float * dst_tile = dst + cur.it*W32W_I + threadIdx.y*16 + (lane/16)*4;
+            float * dst_tile = dst + int64_t(cur.it)*W32W_I + threadIdx.y*16 + (lane/16)*4;
             const int ncols  = cur.ncols - cur.jt*W32W_J;
 #pragma unroll
             for (int g = 0; g < W32W_J/W32W_GROUP; ++g) {
@@ -520,7 +521,8 @@ typedef float w33j_f2 __attribute__((ext_vector_type(2)));
 // Byte offsets of a thread, computed once. Everything else that depends on the thread is not kept in the main loop: it has
 // to fit into 128 VGPRs.
 struct w33j_offsets {
-    uint32_t x, dx, y, aux;            // global memory
+    int64_t  x, dx;
+    uint32_t y, aux;                   // global memory
     uint32_t y_wr, aux_wr, y_rd, d_rd; // w33j_tile_y
     uint32_t x_wr, x_rd;               // w33j_shared::x
     int      wave;                     // uniform
@@ -529,7 +531,7 @@ struct w33j_offsets {
         const uint32_t lane = threadIdx.x;
         const uint32_t tid  = threadIdx.y*64 + lane;
         const uint32_t row0 = threadIdx.y*16;
-        const uint32_t row_bytes = stride_row*sizeof(block_q8_0);
+        const int64_t row_bytes = stride_row*sizeof(block_q8_0);
         wave   = w32w_uniform(threadIdx.y);
         x      = (row0 + lane/4)*row_bytes + ((lane % 4)/2)*sizeof(block_q8_0) + sizeof(ggml_half) + (lane % 2)*16;
         dx     = (row0 + (lane/16)*4 + lane % 4)*row_bytes + ((lane % 16)/4)*sizeof(block_q8_0);
@@ -563,7 +565,8 @@ static __device__ __forceinline__ void w33j_wave_fence() {
 
 // Hides that an offset is constant. Otherwise the uniform part of the address is split up and added to the offset outside
 // of the main loop, which takes more VGPRs than global_load with an SGPR base.
-static __device__ __forceinline__ uint32_t w33j_opaque(uint32_t v) {
+template <typename T>
+static __device__ __forceinline__ T w33j_opaque(T v) {
     __asm__ volatile("" : "+v"(v));
     return v;
 }
@@ -572,12 +575,12 @@ static __device__ __forceinline__ void w33j_fetch(
         w33j_regs & r, const w33j_offsets & o, const char * __restrict__ x, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
         const w32w_cursor & c, const int stride_row, const int64_t stride_expert, const int ncols_y) {
     const char * base_x = x + (c.e*stride_expert + int64_t(c.it)*W32W_I*stride_row + c.kb)*int64_t(sizeof(block_q8_0));
-    const uint32_t off_x = w33j_opaque(o.x);
+    const int64_t off_x = w33j_opaque(o.x);
     r.x[0] = *(const w32w_i4_a2 *) (base_x + off_x);
     r.x[1] = *(const w32w_i4_a2 *) (base_x + off_x + 2*sizeof(block_q8_0));
     r.dx   = *(const uint16_t   *) (base_x + w33j_opaque(o.dx));
 
-    const int64_t col = c.col_low + c.jt*W32W_J;
+    const int64_t col = c.col_low + int64_t(c.jt)*W32W_J;
     const char * base_y = (const char *) (y + (int64_t(ncols_y)*(c.kb/4) + col)*W32W_Y_INTS);
     r.y = *(const w32w_i4_a4 *) (base_y + w33j_opaque(o.y));
     if (o.wave <= 4) {
@@ -739,7 +742,7 @@ static __device__ __forceinline__ void w33j_fetch(
         }
     }
 
-    const int64_t col = c.col_low + c.jt*W32W_J;
+    const int64_t col = c.col_low + int64_t(c.jt)*W32W_J;
     const char * base_y = (const char *) (y + (int64_t(ncols_y)*(c.kb/4) + col)*W32W_Y_INTS);
     r.base.y = *(const w32w_i4_a4 *) (base_y + w33j_opaque(o.y));
     if (o.wave <= 4) {
@@ -823,7 +826,7 @@ static __device__ __forceinline__ void w33j_fetch(
         }
     }
 
-    const int64_t col = c.col_low + c.jt*W32W_J;
+    const int64_t col = c.col_low + int64_t(c.jt)*W32W_J;
     const char * base_y = (const char *) (y + (int64_t(ncols_y)*(c.kb/4) + col)*W32W_Y_INTS);
     r.base.y = *(const w32w_i4_a4 *) (base_y + w33j_opaque(o.y));
     if (o.wave <= 4) {
@@ -870,7 +873,7 @@ static __device__ __forceinline__ void w33j_fetch(
         }
     }
 
-    const int64_t col = c.col_low + c.jt*W32W_J;
+    const int64_t col = c.col_low + int64_t(c.jt)*W32W_J;
     const char * base_y = (const char *) (y + (int64_t(ncols_y)*(c.kb/4) + col)*W32W_Y_INTS);
     r.base.y = *(const w32w_i4_a4 *) (base_y + w33j_opaque(o.y));
     if (o.wave <= 4) {
@@ -962,7 +965,7 @@ static __device__ __forceinline__ void w33j_fetch(
         }
     }
 
-    const int64_t col = c.col_low + c.jt*W32W_J;
+    const int64_t col = c.col_low + int64_t(c.jt)*W32W_J;
     const char * base_y = (const char *) (y + (int64_t(ncols_y)*(c.kb/4) + col)*W32W_Y_INTS);
     r.base.y = *(const w32w_i4_a4 *) (base_y + w33j_opaque(o.y));
     if (o.wave <= 4) {
@@ -1188,7 +1191,7 @@ static __device__ __forceinline__ void w33j_mul_mat_moe(
         uint32_t lane = threadIdx.x;
         __asm__ volatile("" : "+v"(lane)); // keeps the addresses below out of the main loop
         const int * ids  = s.y[buf ^ 1].qs + 32;
-        float * dst_tile = dst + tile.it*W32W_I + o.wave*16 + (lane/16)*4;
+        float * dst_tile = dst + int64_t(tile.it)*W32W_I + o.wave*16 + (lane/16)*4;
         const int ncols  = tile.ncols - tile.jt*W32W_J;
 #pragma unroll
         for (int g = 0; g < ngroups; ++g) {
@@ -1714,8 +1717,7 @@ bool ggml_cuda_mmq_compute_scratch_layout(
     const size_t y_values_per_block = use_native_fp4 ? QK_FP4_MMQ            : QK8_1_MMQ;
     const int64_t ne10_padded = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
     const size_t src1_load_chunk_size = (size_t) nthreads_best * sizeof(int);
-    const size_t src1_q8_1_padding = ((J_best * sizeof(block_q8_1_mmq) + src1_load_chunk_size - 1) / src1_load_chunk_size)
-        * src1_load_chunk_size;
+    const size_t src1_q8_1_padding = ggml_cuda_safety::mmq_tail_bytes(J_best, y_block_size, src1_load_chunk_size);
 
     if (!ids) {
         off_ids_dst    = 0;
@@ -1728,8 +1730,8 @@ bool ggml_cuda_mmq_compute_scratch_layout(
     }
     const int64_t n_expert_used = ids->ne[0];
     const int64_t ne_get_rows   = src1->ne[2] * n_expert_used;
-    const int64_t ids_fixup_padding = ((src1->ne[2] + J_best - 1)/J_best)*J_best + J_best - 1;
-    const size_t  ids_dst_bytes = GGML_PAD((size_t) (ne_get_rows + ids_fixup_padding) * sizeof(int32_t), 256);
+    const int64_t nids_dst = ggml_cuda_safety::mmq_ids_count(ne_get_rows, src1->ne[2], J_best);
+    const size_t  ids_dst_bytes = GGML_PAD((size_t) nids_dst * sizeof(int32_t), 256);
     const size_t  exp_bytes     = GGML_PAD((size_t) (src0->ne[2] + 1) * sizeof(int32_t), 256);
     const size_t  q8_1_bytes    = GGML_PAD((size_t) src1->ne[2] * n_expert_used * ne10_padded * y_block_size / y_values_per_block
         + src1_q8_1_padding, 256);
@@ -1838,8 +1840,7 @@ void ggml_cuda_mul_mat_q(
     // A tile of size J can read in at most J - 1 extra columns.
     // For simplicity, round up the padding of a full tile to a multiple of the number of bytes that nthreads can load in parallel.
     const size_t src1_load_chunk_size = nthreads_best * sizeof(int);
-    const size_t src1_q8_1_padding = ((J_best * sizeof(block_q8_1_mmq) + src1_load_chunk_size - 1) / src1_load_chunk_size)
-        * src1_load_chunk_size;
+    const size_t src1_q8_1_padding = ggml_cuda_safety::mmq_tail_bytes(J_best, y_block_size, src1_load_chunk_size);
 
     // C26-MMQ-SCRATCH (#31898 add_scratch): check if graph_optimize reserved a shared scratch tensor for sibling MMQ / MMQ_MMID nodes
     const ggml_backend_cuda_context::mmq_scratch_plan * splan = nullptr;
@@ -1920,8 +1921,7 @@ void ggml_cuda_mul_mat_q(
 
     const int64_t n_expert_used = ids->ne[0];
     const int64_t ne_get_rows = ne12 * n_expert_used;
-    // Stream-K fixup reads the tile's IDs before rejecting an empty expert tile.
-    const int64_t nids_dst = ne_get_rows + ((ne12 + J_best - 1)/J_best)*J_best + J_best - 1;
+    const int64_t nids_dst = ggml_cuda_safety::mmq_ids_count(ne_get_rows, ne12, J_best);
     GGML_ASSERT(ne1 == n_expert_used);
 
     const size_t nbytes_src1_q8_1 = ne12*n_expert_used*ne10_padded * y_block_size/y_values_per_block + src1_q8_1_padding;

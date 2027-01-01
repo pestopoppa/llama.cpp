@@ -11,7 +11,7 @@
 #define MMQ_ITER_K_FP4         512
 #define MMQ_NWARPS               8
 
-typedef void (*ggml_cuda_mmq_load_tiles_t)(const char * __restrict__ x, int * x_tile, const int kbx0, const int i_max, const int stride);
+typedef void (*ggml_cuda_mmq_load_tiles_t)(const char * __restrict__ x, int * x_tile, const int64_t kbx0, const int i_max, const int stride);
 typedef void (*ggml_cuda_mmq_vec_dot_t)(const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00);
 typedef void (*ggml_cuda_mmq_write_back_t)(const float * __restrict__ sum, const int32_t * __restrict__ get_rows_to_sorted,
     float * __restrict__ dst, const int stride, const int i_max, const int j_max);
@@ -431,7 +431,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                 continue;
             }
 
-            dst[ids_dst[j]*stride + i] = sum[(j0/nwarps) * (I/warp_size) + i0/warp_size];
+            dst[int64_t(ids_dst[j])*stride + i] = sum[(j0/nwarps) * (I/warp_size) + i0/warp_size];
         }
     }
 }
@@ -472,7 +472,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back_mma(
                     continue;
                 }
 
-                dst[ids_dst[j]*stride + i] = sum[(j0/tile_C::J + n)*tile_C::ne + l];
+                dst[int64_t(ids_dst[j])*stride + i] = sum[(j0/tile_C::J + n)*tile_C::ne + l];
             }
         }
     }
@@ -844,7 +844,7 @@ static __host__ bool ggml_cuda_mmq_use_iq3s_lds(ggml_type type, int cc) {
 
 template <ggml_type type, int J, bool fallback, bool fixup>
 static __device__ __forceinline__ void mul_mat_q_process_tile(
-        const char * __restrict__ x, const int offset_x, const int * __restrict__ y,
+        const char * __restrict__ x, const int64_t offset_x, const int * __restrict__ y,
         const int * __restrict__ ids_dst, float * __restrict__ dst, float * __restrict__ tmp_fixup,
         const int stride_row_x, const int ncols_y, const int stride_col_dst,
         const int tile_x_max_i, const int tile_y_max_j, const int kb0_start, const int kb0_stop) {
@@ -885,7 +885,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
             load_tiles(x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x);
         }
         {
-            const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
+            const int * by0 = y + int64_t(ncols_y) * (kb0 * qk / ne_block) * sz;
 #pragma unroll
             for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
                 int l = l0 + threadIdx.y*warp_size + threadIdx.x;
@@ -901,7 +901,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         __syncthreads();
 
         {
-            const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
+            const int * by0 = y + int64_t(ncols_y) * ((kb0 * qk / ne_block) * sz + sz);
 #pragma unroll
             for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
                 int l = l0 + threadIdx.y*warp_size + threadIdx.x;
@@ -918,7 +918,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     }
 
     if (fixup) {
-        write_back(sum, ids_dst, tmp_fixup + blockIdx.x*(J*I), I, I, J);
+        write_back(sum, ids_dst, tmp_fixup + int64_t(blockIdx.x)*(J*I), I, I, J);
     } else {
         write_back(sum, ids_dst, dst, stride_col_dst, tile_x_max_i, tile_y_max_j);
     }
@@ -1006,8 +1006,8 @@ static __global__ void mul_mat_q(
         int col_low    = 0;
         int col_high   = ncols_dst;
         int col_diff   = ncols_dst;
-        int offset_y   = wt*stride_sample_y   + zt*stride_channel_y;
-        int offset_dst = wt*stride_sample_dst + zt*stride_channel_dst + jt*J*stride_col_dst;
+        int64_t offset_y   = int64_t(wt)*stride_sample_y   + int64_t(zt)*stride_channel_y;
+        int64_t offset_dst = int64_t(wt)*stride_sample_dst + int64_t(zt)*stride_channel_dst + int64_t(jt)*J*stride_col_dst;
 
         if (ids_dst) {
             col_low  = expert_bounds[zt + 0];
@@ -1030,18 +1030,18 @@ static __global__ void mul_mat_q(
                     break;
                 }
 
-                ids_dst_shared[j] = ids_dst[col_low + jt*J + j];
+                ids_dst_shared[j] = int64_t(jt)*J + j < col_diff ? ids_dst[col_low + int64_t(jt)*J + j] : 0;
             }
             __syncthreads();
         }
 
-        offset_y   += (col_low + jt*J)*(sizeof(block_q8_1_mmq)/sizeof(int));
-        offset_dst += it*I;
+        offset_y   += (col_low + int64_t(jt)*J)*(sizeof(block_q8_1_mmq)/sizeof(int));
+        offset_dst += int64_t(it)*I;
 
         const int tile_x_max_i = nrows_x  - it*I - 1;
         const int tile_y_max_j = col_diff - jt*J - 1;
 
-        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
+        const int64_t offset_x = int64_t(fastdiv(wt, sample_ratio))*stride_sample_x + int64_t(fastdiv(zt, channel_ratio))*stride_channel_x + int64_t(it)*I*stride_row_x;
 
         constexpr bool fixup = false;
         mul_mat_q_process_tile<type, J, fallback, fixup>
@@ -1079,8 +1079,8 @@ static __global__ void mul_mat_q(
         int col_low    = 0;
         int col_high   = ncols_dst;
         int col_diff   = ncols_dst;
-        int offset_y   = wt*stride_sample_y   + zt*stride_channel_y;
-        int offset_dst = wt*stride_sample_dst + zt*stride_channel_dst + jt*J*stride_col_dst;
+        int64_t offset_y   = int64_t(wt)*stride_sample_y   + int64_t(zt)*stride_channel_y;
+        int64_t offset_dst = int64_t(wt)*stride_sample_dst + int64_t(zt)*stride_channel_dst + int64_t(jt)*J*stride_col_dst;
 
         if (ids_dst) {
             col_low  = expert_bounds[zt + 0];
@@ -1109,18 +1109,18 @@ static __global__ void mul_mat_q(
                     break;
                 }
 
-                ids_dst_shared[j] = ids_dst[col_low + jt*J + j];
+                ids_dst_shared[j] = int64_t(jt)*J + j < col_diff ? ids_dst[col_low + int64_t(jt)*J + j] : 0;
             }
             __syncthreads();
         }
 
-        offset_y += (col_low + jt * J) * (sizeof(block_q8_1_mmq) / sizeof(int));
-        offset_dst += it*I;
+        offset_y += (col_low + int64_t(jt) * J) * (sizeof(block_q8_1_mmq) / sizeof(int));
+        offset_dst += int64_t(it)*I;
 
         const int tile_x_max_i = nrows_x  - it*I - 1;
         const int tile_y_max_j = col_diff - jt*J - 1;
 
-        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
+        const int64_t offset_x = int64_t(fastdiv(wt, sample_ratio))*stride_sample_x + int64_t(fastdiv(zt, channel_ratio))*stride_channel_x + int64_t(it)*I*stride_row_x;
 
         constexpr bool fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
         mul_mat_q_process_tile<type, J, fallback, fixup>
@@ -1153,8 +1153,8 @@ static __global__ void mul_mat_q(
     int col_low    = 0;
     int col_high   = ncols_dst;
     int col_diff   = ncols_dst;
-    int offset_y   = wt*stride_sample_y   + zt*stride_channel_y;
-    int offset_dst = wt*stride_sample_dst + zt*stride_channel_dst + jt*J*stride_col_dst;
+    int64_t offset_y   = int64_t(wt)*stride_sample_y   + int64_t(zt)*stride_channel_y;
+    int64_t offset_dst = int64_t(wt)*stride_sample_dst + int64_t(zt)*stride_channel_dst + int64_t(jt)*J*stride_col_dst;
 
     if (ids_dst) {
         col_low  = expert_bounds[zt + 0];
@@ -1183,13 +1183,13 @@ static __global__ void mul_mat_q(
         __syncthreads();
     }
 
-    offset_y += (col_low + jt * J) * (sizeof(block_q8_1_mmq) / sizeof(int));
-    offset_dst += it*I;
+    offset_y += (col_low + int64_t(jt) * J) * (sizeof(block_q8_1_mmq) / sizeof(int));
+    offset_dst += int64_t(it)*I;
 
     const int tile_x_max_i = nrows_x  - it*I - 1;
     const int tile_y_max_j = col_diff - jt*J - 1;
 
-    const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
+    const int64_t offset_x = int64_t(fastdiv(wt, sample_ratio))*stride_sample_x + int64_t(fastdiv(zt, channel_ratio))*stride_channel_x + int64_t(it)*I*stride_row_x;
 
     constexpr bool fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
     mul_mat_q_process_tile<type, J, fallback, fixup>
@@ -1255,7 +1255,7 @@ static __global__ void mul_mat_q_stream_k_fixup(
         for (int j0 = 0; j0 < J; j0 += nwarps) {
             const int j = j0 + threadIdx.y;
 
-            sum[j0/nwarps] += tmp_last_tile[bidx*(J*I) + j*I + i];
+            sum[j0/nwarps] += tmp_last_tile[int64_t(bidx)*(J*I) + j*I + i];
         }
 
         // If this block started in a previous tile we are done and don't need to combine additional partial results.
@@ -1282,7 +1282,7 @@ static __global__ void mul_mat_q_stream_k_fixup(
     const int it = tmp2.x;
 
     if (!ids_dst) {
-        const int offset_dst = wt*stride_sample_dst + zt*stride_channel_dst + jt*J*stride_col_dst + it*I;
+        const int64_t offset_dst = int64_t(wt)*stride_sample_dst + int64_t(zt)*stride_channel_dst + int64_t(jt)*J*stride_col_dst + int64_t(it)*I;
         dst += offset_dst;
 
         const int i_max = nrows_x   - it*I - 1;
@@ -1299,7 +1299,7 @@ static __global__ void mul_mat_q_stream_k_fixup(
                 return;
             }
 
-            dst[j*stride_col_dst + i] += sum[j0/nwarps];
+            dst[int64_t(j)*stride_col_dst + i] += sum[j0/nwarps];
         }
         return;
     }
@@ -1310,11 +1310,11 @@ static __global__ void mul_mat_q_stream_k_fixup(
     const int col_diff = col_high - col_low;
 
     for (int j = threadIdx.y*warp_size + threadIdx.x; j < J; j += nwarps*warp_size) {
-        ids_dst_shared[j] = ids_dst[col_low + jt*J + j];
+        ids_dst_shared[j] = int64_t(jt)*J + j < col_diff ? ids_dst[col_low + int64_t(jt)*J + j] : 0;
     }
     __syncthreads();
 
-    const int offset_dst = it*I;
+    const int64_t offset_dst = int64_t(it)*I;
     dst += offset_dst;
 
     const int i_max = nrows_x  - it*I - 1;
@@ -1331,7 +1331,7 @@ static __global__ void mul_mat_q_stream_k_fixup(
             return;
         }
 
-        dst[ids_dst_shared[j]*stride_col_dst + i] += sum[j0/nwarps];
+        dst[int64_t(ids_dst_shared[j])*stride_col_dst + i] += sum[j0/nwarps];
     }
 }
 

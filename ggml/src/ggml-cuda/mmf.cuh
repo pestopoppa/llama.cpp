@@ -110,16 +110,16 @@ static __global__ void mul_mat_f(
     const int sample_x    = sample_dst / sample_ratio;
     const int sample_y    = sample_dst;
 
-    x   += int64_t(sample_x)  *stride_sample_x   + channel_x  *stride_channel_x  + row0*stride_row ;
-    y   += int64_t(sample_y)  *stride_sample_y   + (has_ids ? 0 : channel_y  *stride_channel_y);
-    dst += int64_t(sample_dst)*stride_sample_dst + (has_ids ? 0 : channel_dst*stride_channel_dst);
+    x   += int64_t(sample_x)  *stride_sample_x   + int64_t(channel_x)  *stride_channel_x  + int64_t(row0)*stride_row ;
+    y   += int64_t(sample_y)  *stride_sample_y   + (has_ids ? 0 : int64_t(channel_y)  *stride_channel_y);
+    dst += int64_t(sample_dst)*stride_sample_dst + (has_ids ? 0 : int64_t(channel_dst)*stride_channel_dst);
 
     if constexpr (has_ids) {
         constexpr int y_stride_scale = std::is_same_v<T, float> ? 1 : 2;
         const int64_t col_offset = col_base;
-        y   += col_offset * stride_col_y * y_stride_scale;
-        dst += col_offset * stride_col_dst;
-        ids += col_offset * stride_row_id;
+        y   += int64_t(col_offset) * stride_col_y * y_stride_scale;
+        dst += int64_t(col_offset) * stride_col_dst;
+        ids += int64_t(col_offset) * stride_row_id;
     }
 
     [[maybe_unused]] const float2 * y2 = (const float2 *) y;
@@ -148,10 +148,10 @@ static __global__ void mul_mat_f(
                 continue;
             }
 
-            const int32_t * __restrict__ id_row = ids + j*stride_row_id;
+            const int32_t * __restrict__ id_row = ids + int64_t(j)*stride_row_id;
 
             for (int k = threadIdx.x; k < nchannels_dst; k += warp_size) {
-                int match = id_row[k*stride_col_id] == expert_idx;
+                int match = id_row[int64_t(k)*stride_col_id] == expert_idx;
 
                 if (match) {
                     slot_map[j] = k;
@@ -173,7 +173,7 @@ static __global__ void mul_mat_f(
         for (int itA = 0; itA < ntA; ++itA) {
 #pragma unroll
             for (int i = 0; i < tile_A::I; ++i) {
-                tile_xy[i*tile_k_padded + threadIdx.x] = x[(itA*tile_A::I + i)*stride_row  + col];
+                tile_xy[i*tile_k_padded + threadIdx.x] = x[(itA*tile_A::I + i)*int64_t(stride_row)  + col];
             }
 #pragma unroll
             for (int k0 = 0; k0 < warp_size; k0 += tile_A::J) {
@@ -189,10 +189,10 @@ static __global__ void mul_mat_f(
                     const int j = j0 + itB*tile_B::I;
 
                     if constexpr (!has_ids) {
-                        tile_xy[j0*tile_k_padded + threadIdx.x] = j < cols_per_block ? y[j*stride_col_y + col] : 0.0f;
+                        tile_xy[j0*tile_k_padded + threadIdx.x] = j < cols_per_block ? y[int64_t(j)*stride_col_y + col] : 0.0f;
                     } else {
                         const bool valid = j < cols_per_block && (col_base + j) < ncols_dst_total && slot_map[j] >= 0;
-                        tile_xy[j0*tile_k_padded + threadIdx.x] = valid ? y[slot_map[j]*stride_channel_y + j*stride_col_y + col] : 0.0f;
+                        tile_xy[j0*tile_k_padded + threadIdx.x] = valid ? y[int64_t(slot_map[j])*stride_channel_y + int64_t(j)*stride_col_y + col] : 0.0f;
                     }
                 }
             } else if constexpr (std::is_same_v<T, half2> || std::is_same_v<T, nv_bfloat162>) {
@@ -201,11 +201,11 @@ static __global__ void mul_mat_f(
                     const int j = j0 + itB*tile_B::I;
 
                     if constexpr (!has_ids) {
-                        const float2 tmp = j < cols_per_block ? y2[j*stride_col_y + col] : make_float2(0.0f, 0.0f);
+                        const float2 tmp = j < cols_per_block ? y2[int64_t(j)*stride_col_y + col] : make_float2(0.0f, 0.0f);
                         tile_xy[j0*tile_k_padded + threadIdx.x] = ggml_cuda_cast<T>(tmp);
                     } else {
                         const bool valid = j < cols_per_block && (col_base + j) < ncols_dst_total && slot_map[j] >= 0;
-                        float2 tmp = valid ? *(const float2*) &y[slot_map[j]*stride_channel_y + 2*(j*stride_col_y + col)] : make_float2(0.0f, 0.0f);
+                        float2 tmp = valid ? *(const float2*) &y[int64_t(slot_map[j])*stride_channel_y + 2*(int64_t(j)*stride_col_y + col)] : make_float2(0.0f, 0.0f);
                         tile_xy[j0*tile_k_padded + threadIdx.x] = ggml_cuda_cast<T>(tmp);
                     }
                 }
@@ -270,14 +270,14 @@ static __global__ void mul_mat_f(
         if constexpr (!has_ids) {
 #pragma unroll
             for (int i0 = 0; i0 < sizeof(sum)/sizeof(sum[0]); ++i0) {
-                dst[j*stride_col_dst + row0 + i0*warp_size + threadIdx.x] = sum[i0];
+                dst[int64_t(j)*stride_col_dst + row0 + i0*warp_size + threadIdx.x] = sum[i0];
             }
         } else {
             const int slot = (j < cols_per_block) ? slot_map[j] : -1;
             if (slot >= 0 && (col_base + j) < ncols_dst_total) {
 #pragma unroll
                 for (int i0 = 0; i0 < sizeof(sum)/sizeof(sum[0]); ++i0) {
-                    dst[slot*stride_channel_dst + j*stride_col_dst + row0 + i0*warp_size + threadIdx.x] = sum[i0];
+                    dst[int64_t(slot)*stride_channel_dst + int64_t(j)*stride_col_dst + row0 + i0*warp_size + threadIdx.x] = sum[i0];
                 }
             }
         }
@@ -362,7 +362,7 @@ static __global__ void mul_mat_f_ids(
     const int sample_x    = sample_dst / sample_ratio;
     const int sample_y    = sample_dst;
 
-    x   += int64_t(sample_x)  *stride_sample_x   + channel_x  *stride_channel_x  + row0*stride_row;
+    x   += int64_t(sample_x)  *stride_sample_x   + int64_t(channel_x)  *stride_channel_x  + int64_t(row0)*stride_row;
     y   += int64_t(sample_y)  *stride_sample_y;
     dst += int64_t(sample_dst)*stride_sample_dst;
 
@@ -384,7 +384,7 @@ static __global__ void mul_mat_f_ids(
         for (int itA = 0; itA < ntA; ++itA) {
 #pragma unroll
             for (int i = 0; i < tile_A::I; ++i) {
-                tile_xy[i*tile_k_padded + threadIdx.x] = x[(itA*tile_A::I + i)*stride_row  + col];
+                tile_xy[i*tile_k_padded + threadIdx.x] = x[(itA*tile_A::I + i)*int64_t(stride_row)  + col];
             }
 #pragma unroll
             for (int k0 = 0; k0 < warp_size; k0 += tile_A::J) {
@@ -406,7 +406,7 @@ static __global__ void mul_mat_f_ids(
                         const int token   = (int) qrm.x;
                         const int channel = (int) qrm.y;
                         if (token < ncols_dst_total) {
-                            val = y[channel*stride_channel_y + token*stride_col_y + col];
+                            val = y[int64_t(channel)*stride_channel_y + int64_t(token)*stride_col_y + col];
                         }
                     }
                     vals[j0] = val;
@@ -457,7 +457,7 @@ static __global__ void mul_mat_f_ids(
                         const int token   = (int) qrm.x;
                         const int channel = (int) qrm.y;
                         if (token < ncols_dst_total) {
-                            tmp = *(const float2*) &y[channel*stride_channel_y + 2*(token*stride_col_y + col)];
+                            tmp = *(const float2*) &y[int64_t(channel)*stride_channel_y + 2*(int64_t(token)*stride_col_y + col)];
                         }
                     }
                     vals[j0] = tmp;
@@ -554,7 +554,7 @@ static __global__ void mul_mat_f_ids(
                 const int slot = (int) qrm.y;
 #pragma unroll
                 for (int i0 = 0; i0 < sizeof(sum)/sizeof(sum[0]); ++i0) {
-                    dst[slot * stride_channel_dst + token * stride_col_dst + row0 + i0*warp_size + threadIdx.x] = sum[i0];
+                    dst[int64_t(slot) * stride_channel_dst + int64_t(token) * stride_col_dst + row0 + i0*warp_size + threadIdx.x] = sum[i0];
                 }
             }
         }
