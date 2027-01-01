@@ -1614,7 +1614,8 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     const int64_t ir1_start,
     const int64_t ir1_end,
     const void * src1_wdata,
-    const int d6_zmm_rows) {
+    const int d6_zmm_rows,
+    const bool vnni4) {
 
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
@@ -1695,7 +1696,10 @@ static void ggml_compute_forward_mul_mat_one_chunk(
         (ir1_end - ir1_start == 1 || ggml_cpu_rowexact_batch(params, ne11)))
         ? (d6_zmm_rows >= 0 ? d6_zmm_rows : ggml_cpu_q8_0_zmm_rows(params->nth)) : 0;
     const bool q8_narrow = q8_zmm_rows > 0 && d6_zmm_rows < 0 && ggml_cpu_q8_0_narrow(params, src0);
-    if (q8_zmm_rows > 0) {
+    // The packed ZMM kernels use a different reduction. Replace only their vec_dot fallbacks.
+    const int packed_min = q8_zmm_rows == 1 ? 96 : q8_zmm_rows == 2 ? 8 : 16;
+    const bool packed = !q8_narrow && ir0_end - ir0_start >= packed_min && ne00/QK8_0 <= 1024;
+    if (q8_zmm_rows > 0 && (!vnni4 || packed)) {
         for (int64_t ir1 = ir1_start; ir1 < ir1_end; ++ir1) {
             const int64_t i13 = (ir1 / (ne12 * ne1));
             const int64_t i12 = (ir1 - i13 * ne12 * ne1) / ne1;
@@ -1764,6 +1768,20 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                     }
                 } else {
                     int64_t ir0 = iir0;
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                    if (vnni4) {
+                        for (; ir0 + 4 <= MIN(iir0 + blck_0, ir0_end); ir0 += 4) {
+                            if (!ggml_vec_dot_q8_0_q8_0_4row_vnni512(ne00, tmp + (ir0 - iir0),
+                                    src0_row + ir0*nb01, nb01, src1_col)) {
+                                for (int r = 0; r < 4; ++r) {
+                                    vec_dot(ne00, tmp + (ir0 - iir0) + r, 0, src0_row + (ir0 + r)*nb01, 0, src1_col, 0, 1);
+                                }
+                            }
+                        }
+                    }
+#else
+                    GGML_UNUSED(vnni4);
+#endif
                     if (float_dot_4) {
                         for (; ir0 + 4 <= MIN(iir0 + blck_0, ir0_end); ir0 += 4) {
                             float_dot_4(ne00, &tmp[ir0 - iir0], 0, src0_row + ir0 * nb01, nb01, src1_col, 0, 4);
@@ -2508,6 +2526,14 @@ UseGgmlGemm2:;
         nchunk0 == nth && vec_dot_num_rows == 1 && bf16_gemv;
     const bool balanced = bf16_balanced || (!d6 && nr1 == 1 && ggml_cpu_q8_0_narrow(params, src0));
 
+    bool vnni4 = false;
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+    if (!params->use_ref && nr1 == 1 && src0->type == GGML_TYPE_Q8_0 && vec_dot_type == GGML_TYPE_Q8_0) {
+        const char * e = getenv("GGML_CPU_Q8_0_VNNI4");
+        vnni4 = e && strcmp(e, "1") == 0;
+    }
+#endif
+
     // The first chunk comes from our thread_id, the rest will get auto-assigned.
     int current_chunk = ith;
 
@@ -2515,8 +2541,14 @@ UseGgmlGemm2:;
         const int64_t ith0 = current_chunk % nchunk0;
         const int64_t ith1 = current_chunk / nchunk0;
 
-        const int64_t ir0_start = balanced ? (nr0 * ith0) / nchunk0 : dr0 * ith0;
-        const int64_t ir0_end   = balanced ? (nr0 * (ith0 + 1)) / nchunk0 : ((d6 && ith0 == nchunk0 - 1) ? nr0 : MIN(ir0_start + dr0, nr0));
+        int64_t ir0_start = balanced ? (nr0 * ith0) / nchunk0 : dr0 * ith0;
+        int64_t ir0_end   = balanced ? (nr0 * (ith0 + 1)) / nchunk0 : ((d6 && ith0 == nchunk0 - 1) ? nr0 : MIN(ir0_start + dr0, nr0));
+
+        if (vnni4 && balanced) {
+            // Split full groups between workers, with the tail on the last chunk.
+            ir0_start = 4*((nr0/4)*ith0/nchunk0);
+            ir0_end = ith0 + 1 == nchunk0 ? nr0 : 4*((nr0/4)*(ith0 + 1)/nchunk0);
+        }
 
         const int64_t ir1_start = dr1 * ith1;
         const int64_t ir1_end = MIN(ir1_start + dr1, nr1);
@@ -2529,7 +2561,7 @@ UseGgmlGemm2:;
         if ((nr0 % 2 != 0) || (ne11 % 2 != 0) || ((ir0_end - ir0_start) % 2 != 0) || ((ir1_end - ir1_start) % 2 != 0)) {
             num_rows_per_vec_dot = 1;
         }
-        ggml_compute_forward_mul_mat_one_chunk(params, dst, src0->type, num_rows_per_vec_dot, ir0_start, ir0_end, ir1_start, ir1_end, src1_wdata, d6 ? d6_zmm_rows : -1);
+        ggml_compute_forward_mul_mat_one_chunk(params, dst, src0->type, num_rows_per_vec_dot, ir0_start, ir0_end, ir1_start, ir1_end, src1_wdata, d6 ? d6_zmm_rows : -1, vnni4);
 
         if (nth >= nchunk0 * nchunk1) {
             break;
@@ -2612,6 +2644,15 @@ struct mmid_row_mapping {
     int32_t i1;
     int32_t i2;
 };
+
+static bool ggml_mmid_csr_enabled(void) {
+    const char * e = getenv("GGML_CPU_MMID_CSR");
+    return e == NULL || strcmp(e, "0") != 0;
+}
+
+static size_t ggml_mmid_map_size(size_t n_as, size_t routes, bool csr) {
+    return (n_as + csr) * sizeof(int64_t) + (csr ? 1 : n_as) * routes * sizeof(struct mmid_row_mapping);
+}
 
 static void ggml_compute_forward_mul_mat_id_one_chunk(
     struct ggml_tensor * dst,
@@ -3439,11 +3480,15 @@ static void ggml_compute_forward_mul_mat_id(
         incr_ptr_aligned(&wdata_cur, ggml_row_size(vec_dot_type, ggml_nelements(src1)), sizeof(int64_t));
     }
 
-    int64_t * matrix_row_counts = // [n_as]
-        incr_ptr_aligned(&wdata_cur, n_as*sizeof(int64_t), sizeof(int64_t));
-
-    struct mmid_row_mapping * matrix_rows = // [n_as][ids->ne[0]*ids->ne[1]]
-        incr_ptr_aligned(&wdata_cur, n_as*ids->ne[0]*ids->ne[1]*sizeof(struct mmid_row_mapping), sizeof(int64_t));
+    const char * steal_env = getenv("GGML_CPU_MMID_WORKSTEAL");
+    const bool steal = steal_env && strcmp(steal_env, "1") == 0;
+    const size_t routes = (size_t) n_ids * ids->ne[1];
+    // A cached compact plan may still be in use after the switch is turned off.
+    const size_t used = (char *) wdata_cur - (char *) params->wdata;
+    const bool csr = ggml_mmid_csr_enabled() ||
+        params->wsize < used + ggml_mmid_map_size(n_as, routes, false) + (size_t) (n_as + 1)*CACHE_LINE_SIZE + sizeof(int64_t);
+    int64_t * matrix_row_counts = incr_ptr_aligned(&wdata_cur, ggml_mmid_map_size(n_as, routes, csr), sizeof(int64_t));
+    struct mmid_row_mapping * matrix_rows = (struct mmid_row_mapping *) (matrix_row_counts + n_as + csr);
 
     char (*atomic_current_chunk)[CACHE_LINE_SIZE] = // [n_as]
         incr_ptr_aligned(&wdata_cur, CACHE_LINE_SIZE * n_as, CACHE_LINE_SIZE);
@@ -3510,8 +3555,27 @@ static void ggml_compute_forward_mul_mat_id(
                     continue;
                 }
 
-                MMID_MATRIX_ROW(i02, matrix_row_counts[i02]) = (struct mmid_row_mapping) {id, iid1};
-                matrix_row_counts[i02] += 1;
+                if (!csr) {
+                    MMID_MATRIX_ROW(i02, matrix_row_counts[i02]) = (struct mmid_row_mapping) {id, iid1};
+                }
+                ++matrix_row_counts[i02];
+            }
+        }
+
+        if (csr) {
+            // Scatter backwards from exclusive ends, leaving stable starts in the same array.
+            for (int a = 1; a < n_as; ++a) {
+                matrix_row_counts[a] += matrix_row_counts[a - 1];
+            }
+            matrix_row_counts[n_as] = matrix_row_counts[n_as - 1];
+            for (int64_t t = ids->ne[1]; t-- > 0;) {
+                const char * row = (const char *) ids->data + t*ids->nb[1];
+                for (int id = n_ids; id-- > 0;) {
+                    const int32_t a = *(const int32_t *) (row + id*ids->nb[0]);
+                    if (a >= 0 && a < n_as) {
+                        matrix_rows[--matrix_row_counts[a]] = (struct mmid_row_mapping) {id, t};
+                    }
+                }
             }
         }
     }
@@ -3519,7 +3583,7 @@ static void ggml_compute_forward_mul_mat_id(
     // reset current_chunk
     for (int cur_a = ith; cur_a < n_as; cur_a += nth) {
         atomic_int * current_chunk_ctr = (atomic_int *)(atomic_current_chunk + cur_a);
-        *current_chunk_ctr = nth;
+        atomic_store_explicit(current_chunk_ctr, steal ? 0 : nth, memory_order_relaxed);
     }
 
 #ifdef GGML_CPU_PROF
@@ -3528,7 +3592,8 @@ static void ggml_compute_forward_mul_mat_id(
     ggml_barrier(params->threadpool);
 
     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
-        const int64_t cne1 = matrix_row_counts[cur_a];
+        const int64_t start = csr ? matrix_row_counts[cur_a] : 0;
+        const int64_t cne1 = csr ? matrix_row_counts[cur_a + 1] - start : matrix_row_counts[cur_a];
 
         if (cne1 == 0) {
             continue;
@@ -3541,28 +3606,14 @@ static void ggml_compute_forward_mul_mat_id(
         const int64_t nr0 = ne01;
         const int64_t nr1 = cne1;
 
-        int chunk_size = 16;
-        if (nr0 == 1 || nr1 == 1) {
-            chunk_size = 64;
-        }
-
-        // disable for NUMA
-        const bool disable_chunking = ggml_is_numa();
-
-        int64_t nchunk0 = (nr0 + chunk_size - 1) / chunk_size;
-        int64_t nchunk1 = (nr1 + chunk_size - 1) / chunk_size;
-
-        if (nchunk0 * nchunk1 < nth * 4 || disable_chunking) {
-            nchunk0 = nr0 > nr1 ? nth : 1;
-            nchunk1 = nr0 > nr1 ? 1 : nth;
-        }
+        int64_t nchunk0, nchunk1;
+        ggml_mul_mat_chunk_plan(nr0, nr1, nth, &nchunk0, &nchunk1);
 
         const int64_t dr0 = (nr0 + nchunk0 - 1) / nchunk0;
         const int64_t dr1 = (nr1 + nchunk1 - 1) / nchunk1;
 
-        int current_chunk = ith;
-
         atomic_int * current_chunk_ctr = (atomic_int *)(atomic_current_chunk + cur_a);
+        int current_chunk = steal ? atomic_fetch_add_explicit(current_chunk_ctr, 1, memory_order_relaxed) : ith;
 
         while (current_chunk < nchunk0 * nchunk1) {
             const int64_t ith0 = current_chunk % nchunk0;
@@ -3575,13 +3626,13 @@ static void ggml_compute_forward_mul_mat_id(
             const int64_t ir1_end = MIN(ir1_start + dr1, nr1);
 
             ggml_compute_forward_mul_mat_id_one_chunk(
-                dst, src0, src1, ids, cur_a,
+                dst, src0, src1, ids, csr ? 0 : cur_a,
                 ir0_start, ir0_end, ir1_start, ir1_end,
-                src0_cur, matrix_rows, row_size, src1_cont, wdata,
+                src0_cur, matrix_rows + start, row_size, src1_cont, wdata,
                 !params->use_ref ? ggml_cpu_q8_0_zmm_rows(params->nth) : 0
             );
 
-            if (nth >= nchunk0 * nchunk1) {
+            if (!steal && nth >= nchunk0 * nchunk1) {
                 break;
             }
 
@@ -6158,13 +6209,23 @@ struct ggml_cplan ggml_graph_plan_impl(
                                 cur += (size_t) (n_tasks - 1) * ggml_row_size(vec_dot_type, ggml_nelements(src1));
                             }
                         }
-                        // matrix_row_counts
-                        cur += n_as * sizeof(int64_t) + sizeof(int64_t);
-                        // matrix_rows
-                        cur += n_as*ids->ne[0]*ids->ne[1]*sizeof(struct mmid_row_mapping) + sizeof(int64_t);
-                        // atomic_current_chunk
+                        bool csr = ggml_mmid_csr_enabled();
+#if defined(GGML_USE_IQK_MULMAT)
+                        // IQK has its own dense map. Keep its original reservation for F32 inputs.
+                        const char * iqk = getenv("GGML_IQK");
+                        const bool plan_iqk = !use_ref && src1->type == GGML_TYPE_F32 &&
+                            (iqk == NULL || strcmp(iqk, "0") != 0);
+                        if (plan_iqk && (vec_dot_type == GGML_TYPE_Q8_K || vec_dot_type == GGML_TYPE_Q8_1 ||
+                                src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q5_0)) {
+                            csr = false;
+                        }
+#endif
+                        cur += ggml_mmid_map_size(n_as, (size_t) ids->ne[0]*ids->ne[1], csr) + 2*sizeof(int64_t);
                         cur += CACHE_LINE_SIZE*n_as + CACHE_LINE_SIZE;
 #if defined(GGML_USE_IQK_MULMAT)
+                        if (!plan_iqk) {
+                            break;
+                        }
                         // Option R planner fix: ggml_iqk_try_mul_mat_id carves a Q8_K-sized
                         // activation region (36.5 B / 32) + row counts + row map from wdata and
                         // fell back when that exceeded the Q8_0-sized (34 B / 32) reservation.

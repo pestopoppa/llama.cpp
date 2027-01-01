@@ -2166,6 +2166,81 @@ void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     *s = sumf;
 }
 
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+static inline __m512i q8_0_load_pair(const block_q8_0 * p) {
+    return _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *) p[0].qs)),
+            _mm256_loadu_si256((const __m256i *) p[1].qs), 1);
+}
+#endif
+
+bool ggml_vec_dot_q8_0_q8_0_4row_vnni512(int n, float * GGML_RESTRICT dst,
+        const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy) {
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+    assert(n % QK8_0 == 0);
+    const int nb = n / QK8_0;
+    const block_q8_0 * y = vy;
+    const block_q8_0 * x[4];
+    __m256 acc[4];
+    for (int r = 0; r < 4; ++r) {
+        x[r] = (const block_q8_0 *) ((const char *) vx + r*bx);
+        acc[r] = _mm256_setzero_ps();
+    }
+
+    const __m512i zero = _mm512_setzero_si512();
+    __m512i min_q = zero;
+    int ib = 0;
+    for (; ib + 1 < nb; ib += 2) {
+        const __m512i qy = q8_0_load_pair(y + ib);
+        const __m512i ay = _mm512_abs_epi8(qy);
+        const __mmask64 neg = _mm512_movepi8_mask(qy);
+        const float dy0 = GGML_CPU_FP16_TO_FP32(y[ib].d);
+        const float dy1 = GGML_CPU_FP16_TO_FP32(y[ib + 1].d);
+        min_q = _mm512_min_epi8(min_q, qy);
+
+        for (int r = 0; r < 4; ++r) {
+            const block_q8_0 * p = x[r] + ib;
+            const __m512i qx = q8_0_load_pair(p);
+            min_q = _mm512_min_epi8(min_q, qx);
+            const __m512i sx = _mm512_mask_sub_epi8(qx, neg, zero, qx);
+            const __m512i dot = _mm512_dpbusd_epi32(zero, ay, sx);
+            const __m256 d0 = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(p[0].d) * dy0);
+            const __m256 d1 = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(p[1].d) * dy1);
+            // Preserve the single-row kernel's two ordered FMAs and horizontal reduction.
+            acc[r] = _mm256_fmadd_ps(d0, _mm256_cvtepi32_ps(_mm512_castsi512_si256(dot)), acc[r]);
+            acc[r] = _mm256_fmadd_ps(d1, _mm256_cvtepi32_ps(_mm512_extracti64x4_epi64(dot, 1)), acc[r]);
+        }
+    }
+
+    if (ib < nb) {
+        const __m256i qy = _mm256_loadu_si256((const __m256i *) y[ib].qs);
+        const float dy = GGML_CPU_FP16_TO_FP32(y[ib].d);
+        min_q = _mm512_min_epi8(min_q, _mm512_zextsi256_si512(qy));
+        for (int r = 0; r < 4; ++r) {
+            const __m256i qx = _mm256_loadu_si256((const __m256i *) x[r][ib].qs);
+            min_q = _mm512_min_epi8(min_q, _mm512_zextsi256_si512(qx));
+            const __m256 d = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[r][ib].d) * dy);
+            acc[r] = _mm256_fmadd_ps(d, mul_sum_i8_pairs_float(qx, qy), acc[r]);
+        }
+    }
+
+    // Negating INT8_MIN wraps. Leave all four outputs untouched for the caller to retry.
+    if (_mm512_cmpeq_epi8_mask(min_q, _mm512_set1_epi8(INT8_MIN))) {
+        return false;
+    }
+    for (int r = 0; r < 4; ++r) {
+        dst[r] = hsum_float_8(acc[r]);
+    }
+    return true;
+#else
+    UNUSED(n);
+    UNUSED(dst);
+    UNUSED(vx);
+    UNUSED(bx);
+    UNUSED(vy);
+    return false;
+#endif
+}
+
 // Zen5 AVX-512 VNNI multi-row Q8_0 x Q8_0 GEMV: dst[r] = dot(x_row r, y), r in [0, nrows).
 // y is packed once (aligned codes, fp32 scales, per-block bias); 4 weight rows share one y load.
 // Weight codes are XORed with 0x80 (int8 -> uint8 = q+128): dpbusd is exact for any int8, the
