@@ -1745,6 +1745,30 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_KV_EXACT_TAIL"));
     add_opt(common_arg(
+        {"--kv-oars-mask"}, "PATH",
+        "OARSKV packed 2.5-bit KV: safetensors with static protected-channel masks (default: off; needs -fa on, -np 1, 256-dim heads)",
+        [](common_params & params, const std::string & value) {
+            params.kv_oars_mask = value;
+        }
+    ).set_env("LLAMA_ARG_KV_OARS_MASK").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BENCH}));
+    add_opt(common_arg(
+        {"--kv-oars-tail"}, "N",
+        "OARSKV exact FP16 tail tokens, multiple of 32 (default: 128)",
+        [](common_params & params, int value) {
+            if (value <= 0 || value % 32 != 0) {
+                throw std::invalid_argument("kv-oars-tail must be a positive multiple of 32");
+            }
+            params.kv_oars_tail = value;
+        }
+    ).set_env("LLAMA_ARG_KV_OARS_TAIL").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BENCH}));
+    add_opt(common_arg(
+        {"--kv-oars-profile"}, "PREFIX",
+        "OARSKV mask profile prefix inside the safetensors (default: post_rope.uniform.2.50)",
+        [](common_params & params, const std::string & value) {
+            params.kv_oars_profile = value;
+        }
+    ).set_env("LLAMA_ARG_KV_OARS_PROFILE").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BENCH}));
+    add_opt(common_arg(
         {"--cpu-fused-moe-upgate"}, "[on|off]",
         "CPU backend: enable additional Q8_0 MoE up+gate+SwiGLU fusion (needs GGML_IQK=1 and GGML_IQK_Q8_0=1; default: off; existing Q4_K/Q5_K fusion unchanged)",
         [](common_params & params, const std::string & value) {

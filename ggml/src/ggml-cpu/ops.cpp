@@ -28293,3 +28293,109 @@ void ggml_compute_forward_sigmoid_mul_strided_f32(const ggml_compute_params * pa
         i += c1 - c0;
     }
 }
+
+// ggml_compute_forward_oarskv (V15-OARSKV-PACKED-2P5BIT-KV-1)
+
+#include "ggml-oarskv.h"
+
+static void oarskv_ring_rows_f32(float * x, const ggml_tensor * ring, int64_t cell0, int64_t n, int64_t h) {
+    const int64_t n_ring = ring->ne[1];
+    for (int64_t t = 0; t < n; ++t) {
+        const ggml_fp16_t * row = (const ggml_fp16_t *) ((const char *) ring->data + ((cell0 + t) % n_ring)*ring->nb[1]) + h*OARSKV_HEAD_DIM;
+        for (int c = 0; c < OARSKV_HEAD_DIM; ++c) {
+            x[t*OARSKV_HEAD_DIM + c] = GGML_CPU_FP16_TO_FP32(row[c]);
+        }
+    }
+}
+
+// dequantize cells [cell0, cell0 + n) of head h, n <= 32 and the range inside one key group
+static void oarskv_unpack_cells(float * y, const ggml_tensor * packed, const int32_t * order, int64_t cell0, int64_t n, int64_t h) {
+    if (order) {
+        const int32_t * ord = order + h*OARSKV_ORDER_N;
+        const int64_t g = cell0 / OARSKV_GROUP;
+        float full[OARSKV_GROUP*OARSKV_HEAD_DIM];
+        oarskv_ref_unpack_k_head(full, (const uint8_t *) packed->data + g*packed->nb[1] + ord[OARSKV_ORD_OFFSET], ord);
+        memcpy(y, full + (cell0 - g*OARSKV_GROUP)*OARSKV_HEAD_DIM, n*OARSKV_HEAD_DIM*sizeof(float));
+    } else {
+        for (int64_t t = 0; t < n; ++t) {
+            oarskv_ref_unpack_v_head(y + t*OARSKV_HEAD_DIM, (const uint8_t *) packed->data + (cell0 + t)*packed->nb[1] + h*OARSKV_V_HEAD_B);
+        }
+    }
+}
+
+void ggml_compute_forward_oarskv(const ggml_compute_params * params, ggml_tensor * dst) {
+    const int mode = ggml_get_op_params_i32(dst, 0);
+    const ggml_tensor * ring   = mode == GGML_OARSKV_RESTORE ? dst->src[0] : dst->src[1];
+    const ggml_tensor * packed = mode == GGML_OARSKV_RESTORE ? dst->src[1] : dst->src[0];
+    const ggml_tensor * ctl    = dst->src[2];
+    const int32_t     * order  = dst->src[3] ? (const int32_t *) dst->src[3]->data : nullptr;
+    const int32_t     * c      = (const int32_t *) ctl->data;
+    const int64_t n_head = ring->ne[0]/OARSKV_HEAD_DIM;
+    const int64_t n_ring = ring->ne[1];
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    float x[OARSKV_GROUP*OARSKV_HEAD_DIM];
+
+    switch (mode) {
+        case GGML_OARSKV_PACK: {
+            const int64_t n_items = ggml_nelements(ctl)*n_head;
+            for (int64_t it = ith; it < n_items; it += nth) {
+                const int64_t g = c[it / n_head];
+                const int64_t h = it % n_head;
+                if (g < 0) {
+                    continue;
+                }
+                oarskv_ring_rows_f32(x, ring, g*OARSKV_GROUP, OARSKV_GROUP, h);
+                if (order) {
+                    const int32_t * ord = order + h*OARSKV_ORDER_N;
+                    oarskv_ref_pack_k_head((uint8_t *) packed->data + g*packed->nb[1] + ord[OARSKV_ORD_OFFSET], ord, x);
+                } else {
+                    for (int t = 0; t < OARSKV_GROUP; ++t) {
+                        oarskv_ref_pack_v_head((uint8_t *) packed->data + (g*OARSKV_GROUP + t)*packed->nb[1] + h*OARSKV_V_HEAD_B,
+                                               x + t*OARSKV_HEAD_DIM);
+                    }
+                }
+            }
+        } break;
+        case GGML_OARSKV_READ: {
+            const int64_t n_kv     = dst->ne[2];
+            const int64_t n_sealed = std::min<int64_t>(c[0]*(int64_t) OARSKV_GROUP, n_kv);
+            const int64_t n_items  = ((n_kv + OARSKV_GROUP - 1)/OARSKV_GROUP)*n_head;
+            for (int64_t it = ith; it < n_items; it += nth) {
+                const int64_t cell0 = (it / n_head)*OARSKV_GROUP;
+                const int64_t h     = it % n_head;
+                const int64_t n     = std::min<int64_t>(OARSKV_GROUP, n_kv - cell0);
+                if (cell0 < n_sealed) {
+                    oarskv_unpack_cells(x, packed, order, cell0, n, h);
+                } else {
+                    oarskv_ring_rows_f32(x, ring, cell0, n, h);
+                }
+                for (int64_t t = 0; t < n; ++t) {
+                    ggml_fp16_t * out = (ggml_fp16_t *) ((char *) dst->data + h*dst->nb[1] + (cell0 + t)*dst->nb[2]);
+                    for (int ch = 0; ch < OARSKV_HEAD_DIM; ++ch) {
+                        out[ch] = GGML_CPU_FP32_TO_FP16(x[t*OARSKV_HEAD_DIM + ch]);
+                    }
+                }
+            }
+        } break;
+        case GGML_OARSKV_RESTORE: {
+            const int64_t g = c[0];
+            const int64_t n = std::min<int64_t>(c[1], OARSKV_GROUP);
+            if (g < 0 || n <= 0) {
+                break;
+            }
+            for (int64_t h = ith; h < n_head; h += nth) {
+                oarskv_unpack_cells(x, packed, order, g*OARSKV_GROUP, n, h);
+                for (int64_t t = 0; t < n; ++t) {
+                    ggml_fp16_t * row = (ggml_fp16_t *) ((char *) ring->data + ((g*OARSKV_GROUP + t) % n_ring)*ring->nb[1]) + h*OARSKV_HEAD_DIM;
+                    for (int ch = 0; ch < OARSKV_HEAD_DIM; ++ch) {
+                        row[ch] = GGML_CPU_FP32_TO_FP16(x[t*OARSKV_HEAD_DIM + ch]);
+                    }
+                }
+            }
+        } break;
+        default:
+            GGML_ABORT("unknown oarskv mode");
+    }
+}

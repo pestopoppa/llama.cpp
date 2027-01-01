@@ -366,6 +366,8 @@ endif()
 # CAFE-7 (P4, DS41-VERIFY-3-HYBRID-STATIC-PARITY-1): the opt-in direct-packed MXFP4 exact-parity TU must never
 # contract mul+add into FMA (it already uses __fmul_rn/__fadd_rn; this pins the remaining host/device code too).
 set_source_files_properties(../ggml-cuda/cafe7-mxfp4.cu APPEND PROPERTY COMPILE_OPTIONS "-ffp-contract=off")
+# V15-OARSKV: the packed KV codec must stay bit-identical to the CPU reference (explicit fmaf only).
+set_source_files_properties(../ggml-cuda/oarskv.cu APPEND PROPERTY COMPILE_OPTIONS "-ffp-contract=off")
 
 # Fast math for HIP, like CUDA's -use_fast_math. Not -ffast-math: that implies -ffinite-math-only, which breaks ggml's INFINITY masking and produces NaNs.
 

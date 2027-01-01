@@ -424,6 +424,9 @@ extern "C" {
         size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
         uint32_t kv_exact_tail;     // recent FP16 positions over Q4_0/Q8_0 KV (0 = off) [EXPERIMENTAL]
+        const char * kv_oars_mask;    // OARSKV packed 2.5-bit KV: static-mask safetensors path (nullptr/"" = off) [EXPERIMENTAL]
+        const char * kv_oars_profile; // OARSKV mask profile prefix (nullptr = "post_rope.uniform.2.50")
+        uint32_t     kv_oars_tail;    // OARSKV exact FP16 tail tokens, multiple of 32 (0 = 128)
 
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
