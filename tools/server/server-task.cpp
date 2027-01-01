@@ -1168,6 +1168,19 @@ json server_task_result_cmpl_partial::to_json() {
     if (is_begin) {
         return nullptr; // simply signal to HTTP handler to send the headers and status code
     }
+    if (!has_stop_harm) {
+        return to_json_dispatch(); // default: schema unchanged
+    }
+    json res = to_json_dispatch();
+    json * tgt = res.is_array() ? (res.empty() ? nullptr : &res.back()) : (res.is_object() ? &res : nullptr);
+    if (tgt != nullptr) {
+        (*tgt)["stop_harm_prob"]      = stop_harm_prob;
+        (*tgt)["stop_harm_triggered"] = stop_harm_triggered;
+    }
+    return res;
+}
+
+json server_task_result_cmpl_partial::to_json_dispatch() {
     switch (res_type) {
         case TASK_RESPONSE_TYPE_NONE:
             return to_json_non_oaicompat();
@@ -1282,6 +1295,9 @@ json server_task_result_cmpl_partial::to_json_oaicompat_chat() {
         add_delta(server_chat_msg_diff_to_json_oaicompat(diff));
     }
 
+    if (has_stop_harm && deltas.empty()) {
+        add_delta(json::object());
+    }
     if (!deltas.empty()) {
         auto & last_json = deltas[deltas.size() - 1];
         GGML_ASSERT(last_json.at("choices").size() >= 1);
@@ -1316,7 +1332,7 @@ bool server_task_result_cmpl_partial::to_sse_direct(std::string & out) {
 // Anything else (or invalid UTF-8 needing replacement) returns false -> nlohmann::json fallback.
 bool server_task_result_cmpl_partial::to_sse_oaicompat_chat_direct(std::string & out) {
     const bool first = n_decoded == 1;
-    if (first || is_progress || !prob_output.probs.empty() || timings.prompt_n >= 0 || oaicompat_msg_diffs.empty()) {
+    if (first || is_progress || has_stop_harm || !prob_output.probs.empty() || timings.prompt_n >= 0 || oaicompat_msg_diffs.empty()) {
         return false;
     }
     size_t need = 0;

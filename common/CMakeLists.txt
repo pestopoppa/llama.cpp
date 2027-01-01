@@ -96,6 +96,8 @@ add_library(${TARGET}
     preset.h
     reasoning-budget.cpp
     reasoning-budget.h
+    stopharm-probe.cpp
+    stopharm-probe.h
     sampling.cpp
     sampling.h
     speculative.cpp

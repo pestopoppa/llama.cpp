@@ -3863,6 +3863,47 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_THINK_BUDGET"));
     add_opt(common_arg(
+        {"--stopharm-probe"}, "PATH",
+        "StopHarm MLP probe weights (stopharm_predictor.safetensors); empty = feature off (default: empty)",
+        [](common_params & params, const std::string & value) {
+            params.stopharm_probe = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--stopharm-manifest"}, "PATH",
+        "StopHarm threshold manifest (stopharm_threshold_manifest.json); default: sibling of --stopharm-probe",
+        [](common_params & params, const std::string & value) {
+            params.stopharm_manifest = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--stopharm-alpha"}, "ALPHA",
+        "StopHarm certified risk level selecting the manifest tau: 0.01, 0.02 or 0.05 (default: 0.01)",
+        [](common_params & params, const std::string & value) {
+            if (value != "0.01" && value != "0.02" && value != "0.05") {
+                throw std::invalid_argument("--stopharm-alpha must be one of 0.01, 0.02, 0.05");
+            }
+            params.stopharm_alpha = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--stopharm-tau"}, "TAU",
+        "StopHarm explicit stop threshold on P(stop_harm); < 0 uses the manifest tau for --stopharm-alpha (default: -1.0)",
+        [](common_params & params, const std::string & value) {
+            params.stopharm_tau = std::stof(value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--stopharm-mode"}, "{off,shadow,enforce}",
+        "StopHarm probe mode: off, shadow (report stop_harm_prob only) or enforce (close thinking on trigger) (default: off)",
+        [](common_params & params, const std::string & value) {
+            if (value != "off" && value != "shadow" && value != "enforce") {
+                throw std::invalid_argument("--stopharm-mode must be one of off, shadow, enforce");
+            }
+            params.stopharm_mode = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--reasoning-budget-message"}, "MESSAGE",
         "message injected before the end-of-thinking tag when reasoning budget is exhausted (default: none)",
         [](common_params & params, const std::string & value) {
