@@ -1,4 +1,5 @@
 #include "convert.cuh"
+#include "fp16-clamp.h"
 
 #include <atomic>
 #include "dequantize.cuh"
@@ -847,7 +848,7 @@ static void dequantize_row_nvfp4_cuda(
     const int nb = k / QK_NVFP4;
     dequantize_block_nvfp4<<<nb, 32, 0, stream>>>(vx, y, k);
 }
-template <typename src_t, typename dst_t>
+template <typename src_t, typename dst_t, bool clamp = false>
 static __global__ void convert_unary(
         const void * __restrict__ vx, dst_t * __restrict__ y, const int64_t ne00, const int64_t ne01,
         const int64_t ne0203, const uint3 ne02,
@@ -868,19 +869,25 @@ static __global__ void convert_unary(
 
             const int64_t ix = i03*s03 + i02*s02 + i01*s01 + i00;
             const int64_t iy = (i0203*ne01 + i01)*ne00 + i00;
+#if defined(GGML_USE_HIP)
+            if constexpr (clamp) {
+                y[iy] = ggml_cuda_cast<dst_t>(ggml_hip_clamp_fp16_val(x[ix]));
+                continue;
+            }
+#endif
             y[iy] = ggml_cuda_cast<dst_t>(x[ix]);
         }
     }
 }
 
-template <typename src_t, typename dst_t>
+template <typename src_t, typename dst_t, bool clamp = false>
 static void convert_unary_cuda(const void * vx, dst_t * y,
         const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
         const int64_t s01, const int64_t s02, const int64_t s03, cudaStream_t stream) {
     const int64_t ne0203 = ne02*ne03;
     const uint3 ne02_fdv = init_fastdiv_values(ne02);
     const dim3 num_blocks((ne00 + CUDA_DEQUANTIZE_BLOCK_SIZE - 1) / CUDA_DEQUANTIZE_BLOCK_SIZE, (int)std::min(ne01, (int64_t)65535), (int)std::min(ne0203, (int64_t)65535));
-    convert_unary<src_t><<<num_blocks, CUDA_DEQUANTIZE_BLOCK_SIZE, 0, stream>>>
+    convert_unary<src_t, dst_t, clamp><<<num_blocks, CUDA_DEQUANTIZE_BLOCK_SIZE, 0, stream>>>
         (vx, y, ne00, ne01, ne0203, ne02_fdv, s01, s02, s03);
 }
 
@@ -914,7 +921,7 @@ static __global__ void convert_bf16_seam_vec4(const void * __restrict__ vx, void
     }
 }
 
-template <typename src_t, typename dst_t>
+template <typename src_t, typename dst_t, bool clamp = false>
 static void convert_unary_cont_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     if constexpr ((std::is_same_v<src_t, float> && std::is_same_v<dst_t, nv_bfloat16>) ||
                   (std::is_same_v<src_t, nv_bfloat16> && std::is_same_v<dst_t, float>)) {
@@ -925,7 +932,7 @@ static void convert_unary_cont_cuda(const void * vx, dst_t * y, const int64_t k,
             return;
         }
     }
-    convert_unary_cuda<src_t>(vx, y, k, 1, 1, 1, k, k, k, stream);
+    convert_unary_cuda<src_t, dst_t, clamp>(vx, y, k, 1, 1, 1, k, k, k, stream);
 }
 
 to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
@@ -1041,6 +1048,11 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
         case GGML_TYPE_NVFP4:
             return dequantize_row_nvfp4_cuda;
         case GGML_TYPE_F32:
+#if defined(GGML_USE_HIP)
+            if (ggml_hip_fp16_clamp_enabled()) {
+                return convert_unary_cont_cuda<float, half, true>;
+            }
+#endif
             return convert_unary_cont_cuda<float>;
         case GGML_TYPE_BF16:
             return convert_unary_cont_cuda<nv_bfloat16>;
@@ -1111,6 +1123,11 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
 to_fp16_nc_cuda_t ggml_get_to_fp16_nc_cuda(ggml_type type) {
     switch (type) {
         case GGML_TYPE_F32:
+#if defined(GGML_USE_HIP)
+            if (ggml_hip_fp16_clamp_enabled()) {
+                return convert_unary_cuda<float, half, true>;
+            }
+#endif
             return convert_unary_cuda<float>;
         case GGML_TYPE_Q1_0:
             return dequantize_block_cuda<QK1_0, QR1_0, dequantize_q1_0>;
@@ -1287,6 +1304,11 @@ bool ggml_cuda_h20_convert_f16(ggml_type type, const void * x, half * y, int64_t
     }
     constexpr int nt = 256;
     if (type == GGML_TYPE_F32) {
+#if defined(GGML_USE_HIP)
+        if (ggml_hip_fp16_clamp_enabled()) {
+            return false;
+        }
+#endif
         if ((uintptr_t) x % 16 != 0) {
             return false;
         }
