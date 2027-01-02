@@ -530,6 +530,15 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
 
         // "l_last" is the layer output name that build_cvec and imatrix look for
         cb(res_hc, "l_last", il);
+
+        if (il == cparams.stopharm_tap_il) {
+            // Keep l_last intact, including when the final residual is reused as h_nextn.
+            GGML_ASSERT(res_hc->type == GGML_TYPE_F32 && ggml_is_contiguous(res_hc));
+            GGML_ASSERT(res_hc->ne[0] == n_embd && res_hc->ne[1] == hc);
+            ggml_tensor * tap = ggml_cont_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
+            cb(tap, "l_out", il);
+            ggml_build_forward_expand(gf, tap);
+        }
     }
 
     if (want_last_layer_inp) {

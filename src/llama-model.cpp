@@ -3185,6 +3185,14 @@ int32_t llama_model_n_embd(const llama_model * model) {
     return model->hparams.n_embd;
 }
 
+// V15P1-STOPHARM-QWEN4-HC-TAP-1: QWEN4EXP's per-layer hidden is the [n_embd, hc] hyper-connection residual
+int32_t llama_model_stopharm_tap_dim(const llama_model * model) {
+    if (model->arch == LLM_ARCH_QWEN4EXP) {
+        return model->hparams.n_embd_out();
+    }
+    return model->hparams.n_embd;
+}
+
 int32_t llama_model_n_embd_inp(const llama_model * model) {
     return model->hparams.n_embd_inp();
 }

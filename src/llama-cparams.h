@@ -66,6 +66,7 @@ struct llama_cparams {
     float  moe_cache_cpu_share;
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
+    int32_t stopharm_tap_il = -1;          // export the post-layer residual at this block only
     bool layer_inp_attn_mix = false;        // taps read the pre-attention HC mix (qwen4exp only)
 
     // MoE-Spec budget (arXiv:2602.16052) for spec-dec verification batches:

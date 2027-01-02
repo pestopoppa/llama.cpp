@@ -193,12 +193,17 @@ static std::vector<float> compute_hc_mean_from_res_hc(
 struct tap_capture {
     std::vector<float> mix[3];
     std::vector<float> res_hc[3];
+    std::vector<int> stopharm_layers;
 };
 
 static bool tap_capture_cb(struct ggml_tensor * t, bool ask, void * user_data) {
     auto * cap = static_cast<tap_capture *>(user_data);
     std::vector<float> * dst = nullptr;
     for (int il = 0; il < 3; ++il) {
+        if (ask && t->name == "l_out-" + std::to_string(il)) {
+            CHECK(t->flags & GGML_TENSOR_FLAG_OUTPUT);
+            cap->stopharm_layers.push_back(il);
+        }
         if (t->name == "hc_mixed-" + std::to_string(il) && cap->mix[il].empty()) { dst = &cap->mix[il]; }
         if (t->name == "l_last-"   + std::to_string(il))                          { dst = &cap->res_hc[il]; }
     }
@@ -295,6 +300,65 @@ static run_result run(const char * gguf_source, const char * cli, const char * e
     return r;
 }
 
+static void test_stopharm_tap() {
+    auto model = make_qwen4exp_target(N_LAYER, N_EMBD, N_VOCAB, 1001u);
+    REQUIRE(model);
+    CHECK(llama_model_stopharm_tap_dim(model.get()) == HC*N_EMBD);
+    tap_capture cap;
+    auto cp = small_cparams();
+    cp.cb_eval = tap_capture_cb;
+    cp.cb_eval_user_data = &cap;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    REQUIRE(ctx);
+    CHECK(llama_get_stopharm_tap_layer(ctx.get()) == -1);
+    CHECK(!llama_set_stopharm_tap_layer(ctx.get(), N_LAYER));
+
+    // The final layer gathers only the requested outputs. Earlier layers still have all four rows.
+    std::vector<float> baseline;
+    const struct { int layer; bool nextn; } cases[] = {
+        { -1, false }, { 0, false }, { 2, false }, { -1, false }, { 2, true },
+    };
+    for (const auto & [il, nextn] : cases) {
+        llama_set_embeddings_nextn(ctx.get(), nextn, false);
+        cap = {};
+        llama_memory_clear(llama_get_memory(ctx.get()), true);
+        REQUIRE(llama_set_stopharm_tap_layer(ctx.get(), il));
+        CHECK(!llama_get_stopharm_tap_hidden(ctx.get(), -1));
+        llama_batch batch = llama_batch_init(N_TOK, 0, 1);
+        for (int i = 0; i < (int) N_TOK; ++i) {
+            common_batch_add(batch, i + 1, i, { 0 }, i % 2 == 1);
+        }
+        const int ret = llama_decode(ctx.get(), batch);
+        llama_batch_free(batch);
+        REQUIRE(ret == 0);
+        const float * logits = llama_get_logits(ctx.get());
+        REQUIRE(logits);
+        if (baseline.empty()) {
+            baseline.assign(logits, logits + 2*N_VOCAB);
+        }
+        CHECK(cap.stopharm_layers == (il < 0 ? std::vector<int>{} : std::vector<int>{ il }));
+        if (!nextn) {
+            CHECK(std::memcmp(logits, baseline.data(), baseline.size()*sizeof(float)) == 0);
+        }
+        CHECK(!llama_get_stopharm_tap_hidden(ctx.get(), 0));
+        if (il < 0) {
+            CHECK(!llama_get_stopharm_tap_hidden(ctx.get(), -1));
+            continue;
+        }
+        const bool gathered = !nextn && il == (int) N_LAYER - 1;
+        if (!nextn) { REQUIRE(cap.res_hc[il].size() == (gathered ? 2 : N_TOK)*HC*N_EMBD); }
+        for (int i = 0; i < 2; ++i) {
+            const float * tap = llama_get_stopharm_tap_hidden(ctx.get(), 2*i + 1);
+            REQUIRE(tap);
+            CHECK(tap == llama_get_stopharm_tap_hidden(ctx.get(), i - 2));
+            const float * ref = nextn ? llama_get_embeddings_nextn_ith(ctx.get(), 2*i + 1)
+                                      : cap.res_hc[il].data() + (gathered ? i : 2*i + 1)*HC*N_EMBD;
+            REQUIRE(ref);
+            CHECK(std::memcmp(tap, ref, HC*N_EMBD*sizeof(float)) == 0);
+        }
+    }
+}
+
 static void test_taps() {
     printf("[test_taps]\n");
     const run_result def  = run(nullptr, nullptr, nullptr);
@@ -373,6 +437,7 @@ int main() {
     ggml_backend_load_all();
     llama_backend_init();
 
+    test_stopharm_tap();
     test_taps();
     test_precedence();
     test_rejects();

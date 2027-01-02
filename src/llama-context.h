@@ -127,8 +127,9 @@ struct llama_context {
 
     // V15-STOPHARM-IN-SERVER-PROBE-HOOK-1 single-layer hidden tap (-1 = off)
     bool          stopharm_tap_set(int32_t il);
-    int32_t       stopharm_tap_layer() const { return stopharm_tap_il; }
+    int32_t       stopharm_tap_layer() const { return cparams.stopharm_tap_il; }
     const float * stopharm_tap_ith(int32_t i);
+    int64_t       stopharm_tap_dim() const; // floats per tap row (n_embd; n_embd*hc for QWEN4EXP)
     float * get_embeddings_seq(llama_seq_id seq_id);
 
     float * get_embeddings_nextn();
@@ -602,8 +603,7 @@ private:
     std::unique_ptr<llama_moer_extract> moer_extract;
 
     // V15-STOPHARM-IN-SERVER-PROBE-HOOK-1: -1 = off (no graph mutation, no copy)
-    int32_t              stopharm_tap_il = -1;
-    std::vector<float>   stopharm_tap;        // [n_outputs * n_embd], row order == logits rows
+    std::vector<float>   stopharm_tap;        // [n_outputs * stopharm_tap_dim()], row order == logits rows
     std::vector<uint8_t> stopharm_tap_ok;     // [n_outputs] row was captured in the last decode
     void stopharm_tap_extract(ggml_cgraph * gf, const llama_ubatch & ubatch, int64_t n_outputs_prev, int64_t n_outputs_ub);
 };

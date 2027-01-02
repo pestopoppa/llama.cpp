@@ -1328,9 +1328,12 @@ extern "C" {
     // Returns false if layer_idx is out of range. Changing the tap resets the graph cache.
     LLAMA_API bool llama_set_stopharm_tap_layer(struct llama_context * ctx, int32_t layer_idx);
     LLAMA_API int32_t llama_get_stopharm_tap_layer(const struct llama_context * ctx);
-    // F32 [n_embd] hidden of batch token i (same indexing as llama_get_logits_ith; negative = from last output).
+    // F32 [llama_model_stopharm_tap_dim()] hidden of batch token i (same indexing as llama_get_logits_ith; negative = from last output).
     // Returns NULL if the tap is off, i is not an output, or the layer tensor was not found in the last graph.
     LLAMA_API const float * llama_get_stopharm_tap_hidden(struct llama_context * ctx, int32_t i);
+    // V15P1-STOPHARM-QWEN4-HC-TAP-1: floats per tap row. n_embd, except QWEN4EXP: n_embd * hc (the full
+    // hyper-connection residual [hc, n_embd] of the tapped layer, stream-major, e.g. 4 * 2048 = 8192).
+    LLAMA_API int32_t llama_model_stopharm_tap_dim(const struct llama_model * model);
 
     // Get the embeddings for a sequence id
     // Returns NULL if pooling_type is LLAMA_POOLING_TYPE_NONE

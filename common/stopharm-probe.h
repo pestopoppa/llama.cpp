@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -75,6 +76,20 @@ void common_stopharm_features(const float * h, const float * h_prev, int32_t d, 
 // GELU(x) = 0.5 * x * (1 + erf(x / sqrt(2)))
 float common_stopharm_gelu(float x);
 
+// V15P1-STOPHARM-QWEN4-HC-TAP-1: probe / manifest / model compatibility. The probe input width must equal the
+// model's tap width (llama_model_stopharm_tap_dim: n_embd, or n_embd * hc on hyper-connection models); the
+// manifest's hidden_size may state either the tap width or the model's n_embd (Qwen4-35B-A3B: 2048, probe 8192).
+bool common_stopharm_compatible(const common_stopharm_manifest & man, const common_stopharm_probe & probe,
+                                int32_t tap_dim, int32_t n_embd, int32_t n_layer);
+
+// V15P1-STOPHARM-DFLASH2-VERIFY-LOOP-1: telemetry of one generated token (attached to exactly that token's chunk)
+struct common_stopharm_step_event {
+    bool  has_prob  = false;   // a checkpoint was evaluated at this step (with this step's row hidden)
+    float prob      = -1.0f;   // its P(stop_harm)
+    bool  triggered = false;   // slot triggered state right after that evaluation
+    bool  forced    = false;   // this step's token is a forced close-suffix token (enforce)
+};
+
 // ------------------------------------------------------------------------------------------- per-slot state
 struct common_stopharm_slot_state {
     static constexpr int32_t ENT_WINDOW = 8;
@@ -92,6 +107,7 @@ struct common_stopharm_slot_state {
     // outputs
     float   last_prob      = -1.0f;        // last evaluated P(stop_harm), -1 = none yet
     bool    has_new_prob   = false;        // set when a checkpoint was evaluated this step
+    bool    last_triggered = false;        // `triggered` right after the evaluation that produced last_prob
     bool    triggered      = false;        // first checkpoint with P <= tau reached
     int32_t trigger_pos    = -1;
     int32_t n_ckpt         = 0;
@@ -100,6 +116,21 @@ struct common_stopharm_slot_state {
     size_t suffix_pos = 0;
     int32_t next_suffix_token(common_stopharm_mode mode, const std::vector<int32_t> & suffix);
     void reset(bool starts_inside_think);
+
+    // true only while an enforce trigger is still feeding the forced close suffix (speculation pauses for it)
+    bool is_injecting_suffix(common_stopharm_mode mode, size_t suffix_len) const {
+        return mode == COMMON_STOPHARM_ENFORCE && triggered && suffix_pos < suffix_len;
+    }
+
+    // First half of one generated-token step, before the token is known. `logits` is the row that samples the
+    // token; `hidden` (called only if a checkpoint is pending) returns the tap row of the same position, i.e. the
+    // hidden of the previous token as input. Evaluates the pending checkpoint, records it in `ev`, and returns the
+    // forced suffix token in `forced` (-1 = sample normally) and the row's top-20 entropy in `entropy`.
+    // Returns false (err set) if a needed row is unavailable. has_new_prob is left as eval_checkpoint sets it.
+    bool begin_step(common_stopharm_mode mode, const common_stopharm_probe & probe, double tau,
+                    const std::vector<int32_t> & suffix, const std::function<const float *()> & hidden,
+                    const float * logits, int32_t n_vocab, common_stopharm_step_event & ev,
+                    int32_t & forced, float & entropy, std::string & err);
 
     float mean_ent8() const;
 
@@ -111,6 +142,24 @@ struct common_stopharm_slot_state {
     // Marks `triggered` if prob <= tau (and not already triggered).
     float eval_checkpoint(const common_stopharm_probe & probe, const float * hidden, double tau);
 };
+
+// V15P1-STOPHARM-DFLASH2-VERIFY-LOOP-1: StopHarm over one speculative verify block.
+// accepted[i] was produced by verify row i (row 0 fed the anchor = the last committed token, row i > 0 fed
+// accepted[i-1]), so stepping i = first .. M-1 with (hidden(i), logits(i)) is exactly M - first single-token
+// steps (begin_step + on_token) of the non-speculative decode. Rows before `first` were already stepped (a replay
+// round's re-accepted prefix) and their events[0 .. first-1] must be pre-filled by the caller.
+// On an enforce trigger at row i the block is cut to i + 1 tokens, accepted[i] = the forced suffix token,
+// events[i].forced = true, and i_forced = i (else -1); the caller must then rewind its sampler to accepted[0..i].
+// On return events.size() == accepted.size() and has_new_prob == false (telemetry lives in `events`).
+// Returns false (err set) if a row is unavailable.
+bool common_stopharm_walk_verify(common_stopharm_slot_state & sh, common_stopharm_mode mode,
+                                 const common_stopharm_probe & probe, double tau, const std::vector<int32_t> & suffix,
+                                 std::vector<int32_t> & accepted, size_t first,
+                                 std::vector<common_stopharm_step_event> & events,
+                                 const std::function<const float *(size_t)> & hidden,
+                                 const std::function<const float *(size_t)> & logits, int32_t n_vocab,
+                                 const std::function<std::string(int32_t)> & piece,
+                                 int32_t & i_forced, std::string & err);
 
 // true if text ends inside an open <think> block (last "<think>" after last "</think>")
 bool common_stopharm_text_inside_think(const std::string & text);

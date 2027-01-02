@@ -599,11 +599,19 @@ struct server_batch {
     }
 };
 
+struct server_stopharm_state : common_stopharm_slot_state {
+    size_t suffix_len = 0;
+    bool serial = false;
+    // Survives a checkpoint restore. Only the replay bonus needs a new event.
+    std::vector<common_stopharm_step_event> events;
+    llama_tokens tree_main; // original proposals for replaying rejection draws on a winning sibling
+};
+
 struct server_slot {
     int id;
     common_stopharm_mode stopharm_mode = COMMON_STOPHARM_OFF;
     double stopharm_tau = -1;
-    std::unique_ptr<common_stopharm_slot_state> stopharm;
+    std::unique_ptr<server_stopharm_state> stopharm;
 
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
@@ -889,7 +897,15 @@ struct server_slot {
         stopping_word  = "";
         n_sent_text    = 0;
 
-        if (can_speculate()) {
+        // A slot finishing during suffix injection still owns its speculative state.
+        if (spec) {
+            if (stopharm) {
+                spec_draft_p.clear();
+                spec_prompt.clear();
+                spec_tree_cols_pending.clear();
+                spec_tree_cols = 0;
+                spec_tree_batch_round = false;
+            }
             spec_draft.clear();
             spec_dists.clear();
             spec_i_batch.clear();
@@ -1029,7 +1045,18 @@ struct server_slot {
     }
 
     bool can_speculate() const {
-        return spec && !stopharm;
+        if (!spec) {
+            return false;
+        }
+        if (!stopharm) {
+            return true;
+        }
+        // Serial verify overwrites the rows before the walk. Finish a committed replay
+        // even when its last token started the forced suffix.
+        if (stopharm->serial) {
+            return false;
+        }
+        return spec_is_replay || !stopharm->is_injecting_suffix(stopharm_mode, stopharm->suffix_len);
     }
 
     void add_token(const completion_token_output & token) {
@@ -2112,8 +2139,11 @@ private:
             }
             stopharm_suffix = common_tokenize(vocab, manifest.close_suffix, false, true);
             // HF hidden_states[0] is the embedding, block indices start at zero.
-            if (manifest.hidden_size != stopharm_probe.d_hidden || llama_model_n_embd(model_tgt) != manifest.hidden_size ||
-                stopharm_suffix.empty() || manifest.layer_index < 1 || manifest.layer_index > llama_model_n_layer(model_tgt)) {
+            // V15P1-STOPHARM-QWEN4-HC-TAP-1: the probe width is the tap width (n_embd * hc on QWEN4EXP); the manifest
+            // may state either the tap width or the model's n_embd
+            if (!common_stopharm_compatible(manifest, stopharm_probe, llama_model_stopharm_tap_dim(model_tgt),
+                                            llama_model_n_embd(model_tgt), llama_model_n_layer(model_tgt)) ||
+                stopharm_suffix.empty()) {
                 SRV_ERR("%s", "incompatible StopHarm model, layer or suffix\n");
                 return false;
             }
@@ -3692,8 +3722,9 @@ private:
 
             if (slot.stopharm_mode != COMMON_STOPHARM_OFF) {
                 llama_set_stopharm_tap_layer(ctx_tgt, stopharm_manifest.layer_index - 1);
-                slot.stopharm = std::make_unique<common_stopharm_slot_state>();
+                slot.stopharm = std::make_unique<server_stopharm_state>();
                 slot.stopharm->inside_think = common_stopharm_text_inside_think(task.tokens.detokenize(ctx_tgt, true));
+                slot.stopharm->suffix_len = stopharm_suffix.size();
             }
             bool backend_sampling = !slot.stopharm;
 
@@ -3726,6 +3757,10 @@ private:
         }
 
         slot.task = std::make_unique<const server_task>(std::move(task));
+        if (slot.stopharm) {
+            slot.temp_round = common_sampler_get_temp(slot.smpl.get());
+            slot.stopharm->serial = use_serial_speculative_verify(slot);
+        }
 
         slot.state = slot.task->is_child()
             ? SLOT_STATE_WAIT_OTHER // wait for the parent to process prompt
@@ -3806,6 +3841,9 @@ private:
             // but the last of a multi-byte character silently lost its prob/pit record.
             result.text_to_send = "";
             slot.add_token(result);
+            if (slot.stopharm && slot.stopharm->has_new_prob && slot.task->params.stream) {
+                send_partial_response(slot, result, false);
+            }
         }
 
         // if context shifting is disabled, make sure that we don't run out of context
@@ -4056,7 +4094,7 @@ private:
             if (slot.stopharm && slot.stopharm->has_new_prob) {
                 res->has_stop_harm = true;
                 res->stop_harm_prob = slot.stopharm->last_prob;
-                res->stop_harm_triggered = slot.stopharm->triggered;
+                res->stop_harm_triggered = slot.stopharm->last_triggered;
                 slot.stopharm->has_new_prob = false;
             }
         }
@@ -6310,6 +6348,10 @@ private:
             if (slot.smpl) {
                 slot.temp_round = common_sampler_get_temp(slot.smpl.get());
             }
+            if (slot.stopharm && slot.spec_draft.empty()) {
+                slot.stopharm->serial = use_serial_speculative_verify(slot);
+                slot.stopharm->tree_main.clear();
+            }
 
             // check if we can batch this slot with the previous one
             if (!slot_batched) {
@@ -6496,13 +6538,20 @@ private:
             }
 
             if (!draft.empty()) {
-                // a serially verified round never needs a rollback, so it needs no checkpoint either
+                // Enforce can cut a winning tree path back to its anchor, even on a full match.
+                size_t max_rollback = draft.size();
+                if (slot.stopharm) {
+                    for (const auto & alt : slot.spec_tree_alts) {
+                        max_rollback = std::max(max_rollback, alt.size());
+                    }
+                }
                 const bool use_ckpt_tgt = !use_serial_speculative_verify(slot) && (
                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                   (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_tgt)));
+                   (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && max_rollback > llama_n_rs_seq(ctx_tgt)));
 
-                const bool use_ckpt_dft =
-                   (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_dft));
+                // A target restore rewinds the anchor too. Keep the matching recurrent draft checkpoint.
+                const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
+                    (max_rollback > llama_n_rs_seq(ctx_dft) || (slot.stopharm && use_ckpt_tgt));
 
                 if (use_ckpt_tgt) {
                     //const int64_t t_start = ggml_time_us();
@@ -7272,6 +7321,11 @@ private:
     // GPU-ZOS-2 C1: can any acceptance count of this round read smpl_save? Same predicate as use_ckpt_tgt in
     // post_decode with the worst case n_rollback = n_draft, plus the LLAMA_SPEC_EXACT drop/redecode bonus path.
     bool zos2_need_save(const server_slot & slot, size_t n_draft) const {
+        // V15P1: a StopHarm enforce trigger inside the block rewinds the sampler to the pre-round clone (and this
+        // also keeps StopHarm slots out of the GPU-ZOS-2 overlap, whose predicate requires need_save == false)
+        if (slot.stopharm) {
+            return true;
+        }
         if (use_serial_speculative_verify(slot)) {
             return false;
         }
@@ -7625,6 +7679,9 @@ private:
 
                 // the prompt holds anchor + MAIN draft; the accept path rolls back by the winner's length
                 common_dtree_swap_winner_draft(slot.prompt.tokens, slot.spec_draft.size(), slot.spec_tree_alts[best]);
+                if (slot.stopharm && !slot.spec_tree_rrs_tokens.empty()) {
+                    slot.stopharm->tree_main = std::move(slot.spec_draft);
+                }
                 slot.spec_draft   = slot.spec_tree_alts[best];
                 slot.spec_i_batch = slot.spec_tree_i_batch[best];
                 slot.n_tree_alt_wins++;
@@ -7999,6 +8056,12 @@ private:
             return false; // a rejection round: the batched path's own rollback handles it
         }
 
+        // V15P1: StopHarm reads the hidden/logits rows of this round's verify batch, which the re-decode below
+        // would overwrite; such slots keep the stock bonus row
+        if (slot.stopharm) {
+            return false;
+        }
+
         if (slot.spec_ckpt.empty() || params_base.n_parallel != 1 || !smpl_save) {
             if (!spec_exact_warned) {
                 SLT_WRN(slot, "%s", "LLAMA_SPEC_EXACT drop/redecode needs a speculative checkpoint and -np 1; using the stock bonus row\n");
@@ -8160,7 +8223,7 @@ private:
                 slot.state = SLOT_STATE_GENERATING;
                 slot.gen_ckpt.begin_generation(slot.prompt.n_tokens(), gen_ckpt_config());
 
-                if (slot.can_speculate()) {
+                if (slot.spec) { // a phase change can enable batched verification later
                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
                 }
             } else if (slot.state != SLOT_STATE_GENERATING) {
@@ -8180,23 +8243,17 @@ private:
             auto * sh = slot.stopharm.get();
             float entropy = 0;
             if (sh) {
-                if (sh->pending_ckpt >= 0) {
-                    const float * hidden = llama_get_stopharm_tap_hidden(ctx_tgt, tok_idx);
-                    if (!hidden) {
-                        send_error(*slot.task, "StopHarm hidden row unavailable");
-                        slot.release();
-                        return;
-                    }
-                    sh->eval_checkpoint(stopharm_probe, hidden, slot.stopharm_tau);
-                }
-                id = sh->next_suffix_token(slot.stopharm_mode, stopharm_suffix);
-                const float * logits = llama_get_logits_ith(ctx_tgt, tok_idx);
-                if (!logits) {
-                    send_error(*slot.task, "StopHarm logits unavailable");
+                // V15P1: the same step the speculative verify walk takes per row (common_stopharm_walk_verify)
+                common_stopharm_step_event ev;
+                std::string err;
+                if (!sh->begin_step(slot.stopharm_mode, stopharm_probe, slot.stopharm_tau, stopharm_suffix,
+                                    [&]() { return llama_get_stopharm_tap_hidden(ctx_tgt, tok_idx); },
+                                    llama_get_logits_ith(ctx_tgt, tok_idx), llama_vocab_n_tokens(vocab),
+                                    ev, id, entropy, err)) {
+                    send_error(*slot.task, err);
                     slot.release();
                     return;
                 }
-                entropy = common_stopharm_top20_entropy(logits, llama_vocab_n_tokens(vocab));
             }
             const bool forced = id != LLAMA_TOKEN_NULL;
             if (!forced) {
@@ -8280,6 +8337,9 @@ private:
                 }
                 if (slot.spec_is_replay) {
                     return; // INF50: a replay round re-accepts in phase 2, never re-verifies
+                }
+                if (slot.stopharm) {
+                    return; // V15P1: unreachable (need_save), phase 2 verifies with a saved sampler + verify rows
                 }
 
                 GGML_ASSERT(slot.spec_i_batch.size() == slot.spec_draft.size() + 1);
@@ -8402,12 +8462,18 @@ private:
                         // so the clone is skipped and smpl_save stays null (spec_exact_bonus treats null as "no").
                     } else {
                         scoped_timer t_clone(t_zos2_clone, n_zos2_clone);
-                    smpl_save.reset(common_sampler_clone(slot.smpl.get()));
+                        smpl_save.reset(common_sampler_clone(slot.smpl.get()));
                     }
 
                     GGML_ASSERT(slot.spec_i_batch.size() == n_draft + 1);
 
-                    if (want_probs) {
+                    // All consumers, including the sampler, index the same decode view.
+                    if (slot.stopharm && off != 0) {
+                        for (auto & idx : slot.spec_i_batch) {
+                            idx -= off;
+                        }
+                    }
+                    if (want_probs || slot.stopharm) {
                         verify_idxs = slot.spec_i_batch;
                     }
 
@@ -8417,7 +8483,32 @@ private:
                     std::vector<std::vector<llama_token_data>> * out_dists = want_dist ? &verify_dists : nullptr;
                     {
                         scoped_timer t_verify(t_zos2_verify, n_zos2_verify);
-                    if (slot.spec_is_replay) {
+                    if (slot.spec_is_replay && slot.stopharm) {
+                        // Re-accept the prefix even if this batch's draws differ. Forced tokens consume no draw.
+                        auto & sh = *slot.stopharm;
+                        GGML_ASSERT(sh.events.size() == n_draft);
+                        size_t i = 0;
+                        accepted = spec_replay_accept<llama_token>(verify_idxs, slot.spec_draft,
+                            [&](int32_t row) {
+                                if (i < n_draft && sh.events[i].forced) {
+                                    return slot.spec_draft[i];
+                                }
+                                if (i == n_draft && sh.is_injecting_suffix(slot.stopharm_mode, sh.suffix_len)) {
+                                    return stopharm_suffix[sh.suffix_pos];
+                                }
+                                const auto id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, row);
+                                if (out_dists) {
+                                    const auto * cur = common_sampler_get_candidates(slot.smpl.get(), true);
+                                    verify_dists.resize(i + 1);
+                                    verify_dists[i].assign(cur->data, cur->data + cur->size);
+                                }
+                                return id;
+                            },
+                            [&](llama_token id) {
+                                common_sampler_accept(slot.smpl.get(), id, true);
+                                ++i;
+                            });
+                    } else if (slot.spec_is_replay) {
                         // upstream a14280f (#33373): every temperature, incl. temp 0 - the replayed tokens were
                         // accepted before the checkpoint restore; only the bonus row is sampled
                         accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft);
@@ -8448,7 +8539,9 @@ private:
                     }
                     }
                     slot.spec_i_batch.clear();
-                    common_speculative_log_round(spec.get(), slot.id, n_draft, accepted.size() - 1);
+                    if (!slot.stopharm) {
+                        common_speculative_log_round(spec.get(), slot.id, n_draft, accepted.size() - 1);
+                    }
 
                     if (spec_exact == SPEC_EXACT_DROP || spec_exact == SPEC_EXACT_REDECODE) {
                         exact_handled = spec_exact_bonus(slot, accepted, smpl_save);
@@ -8469,6 +8562,41 @@ private:
                 }
 
                 GGML_ASSERT(accepted.size() >= 1);
+
+                // Cut the block before tree commit, rollback accounting and drafter acceptance.
+                if (auto * sh = slot.stopharm.get()) {
+                    GGML_ASSERT(!serial_verify && smpl_save && verify_idxs.size() == n_draft + 1);
+
+                    auto & sh_events = sh->events;
+                    const size_t first = slot.spec_is_replay ? n_draft : 0;
+                    GGML_ASSERT(!slot.spec_is_replay || (sh_events.size() == first && accepted.size() == first + 1));
+
+                    const int32_t n_vocab_sh = llama_vocab_n_tokens(vocab);
+                    int32_t i_forced = -1;
+                    std::string err;
+                    const bool ok = common_stopharm_walk_verify(*sh, slot.stopharm_mode, stopharm_probe,
+                        slot.stopharm_tau, stopharm_suffix, accepted, first, sh_events,
+                        [&](size_t i) { return llama_get_stopharm_tap_hidden(ctx_tgt, verify_idxs[i]); },
+                        [&](size_t i) { return llama_get_logits_ith(ctx_tgt, verify_idxs[i]); },
+                        n_vocab_sh,
+                        [&](int32_t tok) { return common_token_to_piece(ctx_tgt, tok, true); },
+                        i_forced, err);
+                    if (!ok) {
+                        slot.prompt_clear(); // the uncommitted verify rows cannot be reused
+                        send_error(*slot.task, err);
+                        slot.release();
+                        return;
+                    }
+                    if (!slot.spec_is_replay) {
+                        common_speculative_log_round(spec.get(), slot.id, n_draft, accepted.size() - 1);
+                    }
+                    if (i_forced >= 0) {
+                        verify_idxs.resize(accepted.size());
+                        if (verify_dists.size() > accepted.size()) {
+                            verify_dists.resize(accepted.size());
+                        }
+                    }
+                }
 
                 // [AK-DTREE-2] batch-mode tree round: commit exactly the anchor + the drafts the sampler accepted
                 if (!slot.spec_tree_cols_pending.empty()) {
@@ -8499,6 +8627,9 @@ private:
                         slot.spec_is_replay = true;
                         slot.spec_draft = std::move(accepted);
                         slot.spec_dists.clear();
+                        if (slot.stopharm) {
+                            slot.spec_tree_cols = 0; // replay only the committed chain
+                        }
 
                         const auto & ckpt = slot.spec_ckpt;
 
@@ -8537,6 +8668,30 @@ private:
                         }
 
                         return;
+                    }
+                }
+
+                // Rewind only on commit. A restore needs the original clone, and a replay
+                // already injecting the suffix skipped both forced draws above.
+                if (slot.stopharm && slot.stopharm->events.back().forced && slot.stopharm->suffix_pos == 1) {
+                    const auto & main = slot.stopharm->tree_main.empty() ? slot.spec_draft : slot.stopharm->tree_main;
+                    bool use_q = !slot.spec_is_replay && slot.sampling_temp() > 0.0f &&
+                        common_dtree_rrs_q_ok(slot.spec_dists.size(), main.size(),
+                            ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART,
+                            ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS, llama_n_rs_seq(ctx_tgt));
+                    slot.smpl = std::move(smpl_save);
+                    for (size_t i = 0; i < accepted.size(); ++i) {
+                        if (!slot.stopharm->events[i].forced) {
+                            if (use_q && i < main.size()) {
+                                bool acc;
+                                common_sampler_spec_reject_step(slot.smpl.get(), ctx_tgt, verify_idxs[i],
+                                                                main[i], slot.spec_dists[i], &acc);
+                                use_q = accepted[i] == main[i];
+                            } else {
+                                common_sampler_sample(slot.smpl.get(), ctx_tgt, verify_idxs[i]);
+                            }
+                        }
+                        common_sampler_accept(slot.smpl.get(), accepted[i], true);
                     }
                 }
 
@@ -8626,26 +8781,32 @@ private:
 
             scoped_timer t_emit(t_zos2_emit, n_zos2_emit);
             // OPT-176: coalesce this round's streamed tokens (no per-token metadata in the chunk)
+            // (V15P1: never under StopHarm -- its per-token stop_harm_prob / stop_harm_triggered go on their own chunk)
             stream_batching = ids.size() > 1 && batch_stream_tokens_enabled() && slot.task->params.stream &&
                 slot.task->params.sampling.n_probs == 0 && !slot.task->params.timings_per_token &&
-                slot.task->params.res_type != TASK_RESPONSE_TYPE_OAI_RESP;
+                slot.task->params.res_type != TASK_RESPONSE_TYPE_OAI_RESP && !slot.stopharm;
             struct stream_batch_guard {
                 server_context_impl & ctx;
                 ~stream_batch_guard() { ctx.flush_stream_pending(); ctx.stream_batching = false; }
             } stream_guard{*this};
             std::string gen_ckpt_round_text;
+            GGML_ASSERT(!slot.stopharm || slot.stopharm->events.size() == ids.size());
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;
 
+                // V15P1: a forced close-suffix token is rendered with special pieces and carries no probabilities,
+                // exactly as on the non-speculative path
+                const bool forced = slot.stopharm && slot.stopharm->events[i].forced;
+
                 result.tok          = ids[i];
-                result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
+                result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, forced || accept_special_token(slot, result.tok));
                 result.prob         = 1.0f; // overwritten below when n_probs > 0 and a capture is available
                 if (params_base.checkpoint_gen_boundaries && i + 1 < ids.size()) {
                     gen_ckpt_round_text.append(result.text_to_send);
                 }
 
                 // SPEC-PIT.1 diag: PIT masses from the target post-chain dist that verified this token
-                if (pit_diag) {
+                if (pit_diag && !forced) {
                     if (i < serial_probs.size()) {
                         result.has_pit           = serial_probs[i].has_pit;
                         result.pit_prob          = serial_probs[i].pit_prob;
@@ -8666,7 +8827,7 @@ private:
                     result.probs    = std::move(serial_probs[i].probs);
                     result.pit_less = serial_probs[i].pit_less;
                     result.pit_tie  = serial_probs[i].pit_tie;
-                } else if (want_post_sampling_dist && i < verify_dists.size()) {
+                } else if (want_post_sampling_dist && !forced && i < verify_dists.size()) {
                     const auto & cur_p = verify_dists[i];
 
                     if (slot.task->params.pit_probs) {
@@ -8694,11 +8855,21 @@ private:
                             cur_p[k].p
                         });
                     }
-                } else if (want_probs && !want_post_sampling_dist && i < verify_idxs.size()) {
+                } else if (want_probs && !forced && !want_post_sampling_dist && i < verify_idxs.size()) {
                     populate_token_probs(slot, result, false, params_base.special, verify_idxs[i]);
                 }
 
                 slot.n_decoded += 1;
+
+                // V15P1: this token's StopHarm event, consumed by send_partial_response on this token's chunk
+                if (auto * sh = slot.stopharm.get()) {
+                    const auto & ev = sh->events[i];
+                    sh->has_new_prob = ev.has_prob;
+                    if (ev.has_prob) {
+                        sh->last_prob      = ev.prob;
+                        sh->last_triggered = ev.triggered;
+                    }
+                }
 
                 if (!process_token(result, slot)) {
                     // generation stopped inside the accepted draft (stop string, EOG, n_predict): ids[i..n-2] are in

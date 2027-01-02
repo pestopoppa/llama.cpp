@@ -370,7 +370,8 @@ float common_stopharm_slot_state::eval_checkpoint(const common_stopharm_probe & 
         triggered   = true;
         trigger_pos = pending_ckpt;
     }
-    pending_ckpt = -1;
+    last_triggered = triggered;
+    pending_ckpt   = -1;
     return p;
 }
 
@@ -382,4 +383,84 @@ int32_t common_stopharm_slot_state::next_suffix_token(common_stopharm_mode mode,
     inside_think = false;
     think_closed = true;
     return suffix[suffix_pos++];
+}
+
+// ------------------------------------------------------------------------------------------------ V15P1 helpers
+bool common_stopharm_compatible(const common_stopharm_manifest & man, const common_stopharm_probe & probe,
+                                int32_t tap_dim, int32_t n_embd, int32_t n_layer) {
+    // HF hidden_states[0] is the embedding, block indices start at zero.
+    return probe.loaded() && n_embd > 0 && tap_dim > 0 && tap_dim % n_embd == 0 &&
+           probe.d_hidden == tap_dim && probe.d_in == (int64_t) tap_dim + 6 &&
+           (man.hidden_size == tap_dim || man.hidden_size == n_embd) &&
+           man.layer_index >= 1 && man.layer_index <= n_layer;
+}
+
+bool common_stopharm_slot_state::begin_step(common_stopharm_mode mode, const common_stopharm_probe & probe, double tau,
+                                            const std::vector<int32_t> & suffix, const std::function<const float *()> & hidden,
+                                            const float * logits, int32_t n_vocab, common_stopharm_step_event & ev,
+                                            int32_t & forced, float & entropy, std::string & err) {
+    ev = common_stopharm_step_event();
+    forced = -1;
+    has_new_prob = false;
+    if (!logits || n_vocab <= 0) {
+        err = "StopHarm logits unavailable";
+        return false;
+    }
+    if (pending_ckpt >= 0) {
+        const float * h = hidden ? hidden() : nullptr;
+        if (!h) {
+            err = "StopHarm hidden row unavailable";
+            return false;
+        }
+        ev.prob      = eval_checkpoint(probe, h, tau);
+        ev.has_prob  = true;
+        ev.triggered = triggered;
+    }
+    forced    = next_suffix_token(mode, suffix);
+    entropy   = common_stopharm_top20_entropy(logits, n_vocab);
+    ev.forced = forced >= 0;
+    return true;
+}
+
+bool common_stopharm_walk_verify(common_stopharm_slot_state & sh, common_stopharm_mode mode,
+                                 const common_stopharm_probe & probe, double tau, const std::vector<int32_t> & suffix,
+                                 std::vector<int32_t> & accepted, size_t first,
+                                 std::vector<common_stopharm_step_event> & events,
+                                 const std::function<const float *(size_t)> & hidden,
+                                 const std::function<const float *(size_t)> & logits, int32_t n_vocab,
+                                 const std::function<std::string(int32_t)> & piece,
+                                 int32_t & i_forced, std::string & err) {
+    i_forced = -1;
+    if (first > accepted.size() || events.size() < first) {
+        err = "StopHarm verify walk: inconsistent replay prefix";
+        return false;
+    }
+    if (first < accepted.size() && !piece) {
+        err = "StopHarm token piece unavailable";
+        return false;
+    }
+    sh.has_new_prob = false;
+    events.resize(accepted.size());
+    for (size_t i = first; i < accepted.size(); ++i) {
+        int32_t forced  = -1;
+        float   entropy = 0.0f;
+        const bool ok = sh.begin_step(mode, probe, tau, suffix, [&]() { return hidden ? hidden(i) : nullptr; },
+                                      logits ? logits(i) : nullptr, n_vocab,
+                                      events[i], forced, entropy, err);
+        sh.has_new_prob = false;
+        if (!ok) {
+            return false;
+        }
+        if (forced >= 0) {
+            // the rows after i were verified for a continuation that never happens: cut the block here
+            accepted.resize(i + 1);
+            events.resize(i + 1);
+            accepted[i] = forced;
+            i_forced    = (int32_t) i;
+            sh.on_token(entropy, piece(forced));
+            break;
+        }
+        sh.on_token(entropy, piece(accepted[i]));
+    }
+    return true;
 }

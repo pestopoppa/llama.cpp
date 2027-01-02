@@ -3781,8 +3781,8 @@ int llama_context::decode(const llama_batch & batch_inp) {
         return -2;
     };
 
-    if (stopharm_tap_il >= 0) {
-        stopharm_tap.resize((size_t) n_outputs_all * model.hparams.n_embd);
+    if (cparams.stopharm_tap_il >= 0) {
+        stopharm_tap.resize((size_t) n_outputs_all * stopharm_tap_dim());
         stopharm_tap_ok.assign(n_outputs_all, 0);
     }
 
@@ -4103,7 +4103,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
             copy_tensor_async_candidates(res->t_candidates,     sampling.candidates, stride, sampling.candidates_count, seq_to_output_row, sched.get());
         }
 
-        if (stopharm_tap_il >= 0 && n_outputs > 0) {
+        if (cparams.stopharm_tap_il >= 0 && n_outputs > 0) {
             stopharm_tap_extract(res->get_gf(), ubatch, n_outputs_prev, n_outputs);
         }
 
@@ -4455,8 +4455,9 @@ void llama_context::output_reorder() {
         }
 
         if (i1 < stopharm_tap_ok.size()) {
-            std::swap_ranges(stopharm_tap.begin() + i0*n_embd, stopharm_tap.begin() + (i0 + 1)*n_embd,
-                             stopharm_tap.begin() + i1*n_embd);
+            const uint64_t n_tap = stopharm_tap_dim();
+            std::swap_ranges(stopharm_tap.begin() + i0*n_tap, stopharm_tap.begin() + (i0 + 1)*n_tap,
+                             stopharm_tap.begin() + i1*n_tap);
             std::swap(stopharm_tap_ok[i0], stopharm_tap_ok[i1]);
         }
 
@@ -4924,18 +4925,29 @@ bool llama_context::stopharm_tap_set(int32_t il) {
     if (il < -1 || il >= (int32_t) model.hparams.n_layer()) {
         return false;
     }
-    if (il != stopharm_tap_il) {
-        stopharm_tap_il = il;
-        stopharm_tap.clear();
-        stopharm_tap_ok.clear();
+    if (il != cparams.stopharm_tap_il) {
+        // A lazy logits download can still reference the graph being invalidated.
+        if (logits_lazy_t != nullptr) {
+            synchronize();
+            logits_lazy_flush();
+        }
+        cparams.stopharm_tap_il = il;
+        std::vector<float>().swap(stopharm_tap);
+        std::vector<uint8_t>().swap(stopharm_tap_ok);
         graph_cache_reset(); // the l_out output flag is set at graph build time
     }
     return true;
 }
 
+// V15P1-STOPHARM-QWEN4-HC-TAP-1: per-token width of the tap row. QWEN4EXP taps the whole hyper-connection
+// residual [n_embd, hc] (== the reference's layers[layer-1] output [seq, hc, n_embd] -> [seq, hc*n_embd]).
+int64_t llama_context::stopharm_tap_dim() const {
+    return llama_model_stopharm_tap_dim(&model);
+}
+
 void llama_context::stopharm_tap_extract(ggml_cgraph * gf, const llama_ubatch & ubatch, int64_t n_outputs_prev, int64_t n_outputs_ub) {
     char want[32];
-    snprintf(want, sizeof(want), "l_out-%d", stopharm_tap_il);
+    snprintf(want, sizeof(want), "l_out-%d", cparams.stopharm_tap_il);
     ggml_tensor * t = nullptr;
     for (int k = ggml_graph_n_nodes(gf) - 1; k >= 0; --k) {
         ggml_tensor * n = ggml_graph_node(gf, k);
@@ -4944,8 +4956,8 @@ void llama_context::stopharm_tap_extract(ggml_cgraph * gf, const llama_ubatch & 
             break;
         }
     }
-    const int64_t n_embd = model.hparams.n_embd;
-    if (t == nullptr || t->ne[0] != n_embd || t->nb[0] != sizeof(float)) {
+    const int64_t dim = stopharm_tap_dim();
+    if (t == nullptr || t->ne[0] != dim || t->nb[0] != sizeof(float)) {
         return; // rows stay flagged invalid -> llama_get_stopharm_tap_hidden returns NULL
     }
     const int64_t nr = ggml_nrows(t);
@@ -4960,14 +4972,14 @@ void llama_context::stopharm_tap_extract(ggml_cgraph * gf, const llama_ubatch & 
             continue;
         }
         const size_t dst = (size_t) (n_outputs_prev + o);
-        ggml_backend_tensor_get(t, stopharm_tap.data() + dst*n_embd, r*t->nb[1], n_embd*sizeof(float));
+        ggml_backend_tensor_get(t, stopharm_tap.data() + dst*dim, r*t->nb[1], dim*sizeof(float));
         stopharm_tap_ok[dst] = 1;
         ++o;
     }
 }
 
 const float * llama_context::stopharm_tap_ith(int32_t i) {
-    if (stopharm_tap_il < 0) {
+    if (cparams.stopharm_tap_il < 0) {
         return nullptr;
     }
     output_reorder();
@@ -4980,7 +4992,7 @@ const float * llama_context::stopharm_tap_ith(int32_t i) {
     if (j < 0 || (size_t) j >= stopharm_tap_ok.size() || !stopharm_tap_ok[j]) {
         return nullptr;
     }
-    return stopharm_tap.data() + (size_t) j*model.hparams.n_embd;
+    return stopharm_tap.data() + (size_t) j*stopharm_tap_dim();
 }
 
 llm_graph_cb llama_context::graph_get_cb() const {
@@ -4996,7 +5008,7 @@ llm_graph_cb llama_context::graph_get_cb() const {
         }
 
         // V15-STOPHARM: only when the tap is on (il >= 0); off = untouched graph
-        if (stopharm_tap_il >= 0 && il == stopharm_tap_il && strcmp(name, "l_out") == 0) {
+        if (cparams.stopharm_tap_il >= 0 && il == cparams.stopharm_tap_il && strcmp(name, "l_out") == 0) {
             ggml_set_output(cur);
         }
 
