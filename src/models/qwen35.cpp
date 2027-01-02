@@ -587,8 +587,10 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
     // kv_mode="first" on passes k >= 1: compute fresh Q + gate only, skip K/V projection and KV write
     const bool skip_kv_write = !write_kv && cparams.dca_chunk_size == 0;
     // AK-BW-27B-ATTN-KV-CONCAT arm (b): one MUL_MAT over the zero-copy [wq|wk|wv] view, Q|gate / K / V split as views
-    // (bound only under LLAMA_QKV_CONCAT=1; LoRA adapters see wq/wk/wv by identity, so they keep the separate path)
-    const bool use_cat = !skip_kv_write && L.wqkv_cat != nullptr && (!hdmd || !hdmd->qkv_folded(L)) && (loras == nullptr || loras->empty());
+    // (bound only under LLAMA_QKV_CONCAT=1; LoRA adapters see wq/wk/wv by identity, so disable concat whenever any
+    // LoRA adapter is loaded on the model — otherwise warmup in-place V5I repack of wqkv_cat corrupts wk/wv when
+    // runtime LoRA toggles on/off under --lora-init-without-apply)
+    const bool use_cat = !skip_kv_write && L.wqkv_cat != nullptr && (!hdmd || !hdmd->qkv_folded(L)) && model.loras.empty() && (loras == nullptr || loras->empty());
 
     ggml_tensor * Qcur_full = nullptr;
     ggml_tensor * Kcur      = nullptr;

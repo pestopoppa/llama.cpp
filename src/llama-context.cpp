@@ -2300,12 +2300,14 @@ bool llama_context::bifocal_gpu_prepare_batch(llama_context & draft, const llama
                 return false;
             }
             anchor = it->second.slot;
-            for (int p = std::max(0, refresh - gpu.refresh_stride); p < refresh; ++p) {
-                it = seq.ring.find(p);
-                if (it == seq.ring.end()) {
-                    return false;
+            if (seq.cached_refresh != refresh) {
+                for (int p = std::max(0, refresh - gpu.refresh_stride); p < refresh; ++p) {
+                    it = seq.ring.find(p);
+                    if (it == seq.ring.end()) {
+                        return false;
+                    }
+                    recent[n_recent++] = it->second.slot;
                 }
-                recent[n_recent++] = it->second.slot;
             }
         }
         if (!gpu.ops->compute_step_async(gpu.state, backend, id, &view, zero_only,

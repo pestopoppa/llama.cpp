@@ -249,8 +249,12 @@ common_bifocal_anchor_residual common_bifocal_anchor_residual::load_gguf(const s
         throw std::runtime_error("invalid BIFOCAL attention geometry");
     }
 
-    const auto * a = ggml_get_tensor(ctx.get(), "bifocal.anchor.k_adapter");
-    const auto * w = ggml_get_tensor(ctx.get(), "bifocal.anchor.res_out");
+    auto get_bifocal_tensor = [&](const char * legacy_name, const char * short_name) {
+        const auto * t = ggml_get_tensor(ctx.get(), legacy_name);
+        return t ? t : ggml_get_tensor(ctx.get(), short_name);
+    };
+    const auto * a = get_bifocal_tensor("bifocal.anchor.k_adapter", "bifocal.k_adapter");
+    const auto * w = get_bifocal_tensor("bifocal.anchor.res_out", "bifocal.res_out");
     if (!a || a->type != GGML_TYPE_BF16 || a->ne[0] != r.head_dim || a->ne[1] != r.head_dim ||
             a->ne[2] != r.n_kv_heads || a->ne[3] != 1 ||
             !w || w->type != GGML_TYPE_BF16 || w->ne[0] != r.n_kv_heads * r.group * r.head_dim ||
@@ -275,19 +279,19 @@ common_bifocal_anchor_residual common_bifocal_anchor_residual::load_gguf(const s
                 throw std::runtime_error("invalid BIFOCAL residual norm epsilon");
             }
         }
-        const auto gate = [&](const char * name, int min_len, int max_len) {
-            const auto * t = ggml_get_tensor(ctx.get(), name);
+        const auto gate = [&](const char * legacy_name, const char * short_name, int min_len, int max_len) {
+            const auto * t = get_bifocal_tensor(legacy_name, short_name);
             if (!t || t->type != GGML_TYPE_F32 || !ggml_is_vector(t) || t->ne[0] < min_len || t->ne[0] > max_len) {
-                throw std::runtime_error(std::string("invalid BIFOCAL gate: ") + name);
+                throw std::runtime_error(std::string("invalid BIFOCAL gate: ") + legacy_name);
             }
             const auto * data = static_cast<const float *>(t->data);
             if (!std::all_of(data, data + t->ne[0], [](float x) { return std::isfinite(x); })) {
-                throw std::runtime_error(std::string("non-finite BIFOCAL gate: ") + name);
+                throw std::runtime_error(std::string("non-finite BIFOCAL gate: ") + legacy_name);
             }
             return std::vector<float>(data, data + t->ne[0]);
         };
-        r.alpha_gate = gate("bifocal.anchor.alpha_gate", r.hidden, r.hidden);
-        r.slot_gate  = gate("bifocal.anchor.slot_gate", 1, 64);
+        r.alpha_gate = gate("bifocal.anchor.alpha_gate", "bifocal.alpha_gate", r.hidden, r.hidden);
+        r.slot_gate  = gate("bifocal.anchor.slot_gate", "bifocal.slot_gate", 1, 64);
     }
     unpack(a, r.k_adapter);
     unpack(w, r.res_out);
@@ -347,8 +351,10 @@ void common_bifocal_anchor_residual::apply_residual(const float * q, int n_token
 }
 
 ggml_bifocal_gpu_config common_bifocal_anchor_residual::gpu_config(int n_seq_max) const {
+    // Keep headroom for refresh_stride + (refresh_stride - 1) + B verify writes (e.g. stride=32, B=16 -> >=79)
+    const int q_ring_cap = std::max(128, 4 * refresh_stride);
     return { version, near_window, far_slots, refresh_stride, n_kv_heads, group, head_dim, hidden,
-             int(slot_gate.size()), n_seq_max, 64, attention_scale, res_norm_eps, k_adapter.data(), res_out.data(),
+             int(slot_gate.size()), n_seq_max, q_ring_cap, attention_scale, res_norm_eps, k_adapter.data(), res_out.data(),
              version == 2 ? alpha_gate.data() : nullptr, version == 2 ? slot_gate.data() : nullptr };
 }
 
