@@ -200,7 +200,11 @@ bool common_stopharm_load_manifest(const std::string & path, common_stopharm_man
         m.weights_sha256 = j.value("weights_sha256", std::string());
         m.weights_file   = j.value("weights_file", std::string());
         for (auto it = j.at("thresholds").begin(); it != j.at("thresholds").end(); ++it) {
-            m.thresholds.emplace_back(it.key(), it.value().at("tau").get<double>());
+            const auto & entry = it.value();
+            if (!entry.contains("tau") || entry.at("tau").is_null()) {
+                continue; // skip uncertified operating points (tau: null)
+            }
+            m.thresholds.emplace_back(it.key(), entry.at("tau").get<double>());
         }
         man = std::move(m);
     } catch (const std::exception & e) {
